@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# RENDERED by `busbar-release plugin heal`, in part: the busbar-plugin-sdk row and the block between the BEGIN
+# and END RENDERED markers in [patch.crates-io]. The row names the engine on the forge by the sdk tag of the
+# `.busbar-ref` revision (git, tag, and version = the tag's version). The block is core's root
+# [patch.crates-io] at that revision, the rows this Cargo.lock reaches, only while the sdk's json or memio
+# feature is on (a patch applies only at the consuming root). Heal rewrites both, so a hand edit is overwritten.
+# Everything else in this file is this repository's own.
+#
+# One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
+# busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
+# (crate `busbar-plane-tools-plugin`). Its one busbar dependency is busbar-plugin-sdk (git, the engine on the forge; the pin is in `.busbar-ref`); there is no test
+# kit: plain unit tests only, conformance runs in CI from testing/conformance/cases.toml. No sibling-checkout path
+# dependency ships in any manifest.
+#
+# THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below holds only the rows this
+# workspace's members name, each exactly as busbar's own root `[workspace.dependencies]` (third-party
+# rows) at busbar 767e236d8b98e04805366b11dac31446d7723dba or the plugin-only rows of busbar's
+# `fleet/deps.toml` at 767e236d8b98e04805366b11dac31446d7723dba states it. A member takes a crate with
+# `{ workspace = true }` (adding features if it needs them); a crate in neither fleet table is a new
+# `deps.toml` row in busbar first, then its row here. Heal seeds resolution from busbar's lock at the pin; this
+# plugin retains its own Cargo.lock and CI checks its pinned core revision and dependency policy.
+# These table-source revisions record generated dependency provenance independently of the
+# runtime SDK revision in `.busbar-ref`; repinning the SDK does not regenerate these tables.
+[workspace]
+resolver = "2"
+members = [
+    "plane-tools",
+    "plane-tools-plugin",
+]
+
+# SDK-SAFE-TEST-HOST §10.6 check 4: no member feature starts with `test` or forwards to a
+# contract test feature or a loader/facade feature (`dropped-in` is the packaging switch).
+[workspace.metadata.busbar]
+test-only-features = []
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.98"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/GetBusbar/busbar-plane-mcp"
+
+# The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
+# spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
+# today trips as needless_update. Members take it with `[lints] workspace = true`.
+[workspace.lints.clippy]
+needless_update = "allow"
+# Fleet bad-pattern rules (clippy.toml block). The list is raised to deny only inside module trees that
+# carry the request-path marker; everywhere else these three stay off.
+disallowed_macros = "allow"
+disallowed_methods = "allow"
+disallowed_types = "allow"
+# Always on, every crate and target: each one's suggested fix is itself allowed.
+assigning_clones = "deny"
+cloned_instead_of_copied = "deny"
+stable_sort_primitive = "deny"
+unnecessary_to_owned = "deny"
+mutex_atomic = "deny"
+rc_buffer = "deny"
+large_stack_arrays = "deny"
+large_futures = "deny"
+
+[workspace.dependencies]
+# THE ONE busbar crate a plugin names: the plugin SDK, from the engine on the forge (heal renders this row by tag `engine-green`).
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", tag = "engine-green", version = "=1.6.0-rc.2", features = ["json", "json-schema", "net", "codec", "config", "date"] }
+# busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
+base64 = "0.22"
+ring = "0.17"
+foldhash = "0.2"
+httpdate = "1.0"
+indexmap = { version = "2", features = ["serde"] }
+jsonschema = { version = "0.49", default-features = false }
+serde = { version = "1", features = ["derive", "rc"] }
+stats_alloc = { version = "0.1.10", features = ["nightly"] }
+tracing = "0.1.44"
+url = "2"
+zeroize = "1"
+# busbar fleet/deps.toml [plugin-deps], at 767e236d8b98e04805366b11dac31446d7723dba
+percent-encoding = "2"
+
+[patch.crates-io]
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar cf519db360d3c706c9ca966e43b2c809e639f739 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# Native HTTP allocation projection and serializer provenance (adopted transport cohort).
+http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
+# YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options
+# (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content), offered
+# upstream; forks of the exact published versions (2.2.0) plus those commits.
+serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "cda48920bb6a79b12fb9bc92164da5defe598782" }
+granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6597ae7f5622872c6e242af590342de05300d601" }
+# JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
+# (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
+sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
+# END RENDERED by `busbar-release plugin heal`
+
+[profile.release]
+# Fleet release profile: fat LTO, single CGU, stripped symbols; panic stays unwind for FFI catch_unwind.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
