@@ -139,7 +139,6 @@ fn program_section(secret: &SourceFixture) -> serde_yaml::Value {
 
 fn exchange_section(server: &TlsToolServer, secret: &SourceFixture) -> serde_yaml::Value {
     let mut tools = server.section();
-    tools["fs"]["allow_private"] = true.into();
     tools["fs"]["aud"] = format!("https://127.0.0.1:{}", server.port).into();
     tools["fs"]["tools_allow"]["write_file"] = serde_yaml::from_str(&format!(
         "{{ schema_hash: \"{}\" }}",

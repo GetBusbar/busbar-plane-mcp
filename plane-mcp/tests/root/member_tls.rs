@@ -12,7 +12,6 @@ use tool_door::{send, try_rig_tools, Rig, TlsToolServer, CALL};
 
 fn tools(server: &TlsToolServer) -> serde_yaml::Value {
     let mut tools = server.section();
-    tools["fs"]["allow_private"] = true.into();
     tools["fs"]["tls"] =
         serde_yaml::to_value(serde_json::json!({"ca_cert_pem":server.ca_pem})).unwrap();
     tools

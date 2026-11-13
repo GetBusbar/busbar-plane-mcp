@@ -50,7 +50,7 @@ pub enum ArgWhy {
     /// The value has no host component to judge.
     NoHost(String),
     /// `dest.judge` answered `DEST_METADATA`: a cloud-metadata endpoint, by name, address or the
-    /// deployment's own list. Refused unconditionally, `allow_private` or not.
+    /// deployment's own list. Refused unconditionally.
     CloudMetadata(String),
     /// `dest.judge` answered `DEST_OBFUSCATED`: an alternate IPv4 encoding (`2130706433`,
     /// `0x7f000001`, `127.1`) that a resolver expands but a canonical IP-literal check misses.
@@ -85,9 +85,9 @@ impl std::fmt::Display for ArgWhy {
             ArgWhy::NoHost(v) => write!(f, "`{v}` has no host to check"),
             ArgWhy::CloudMetadata(h) => write!(
                 f,
-                "`{h}` is a cloud-metadata endpoint; that is refused unconditionally, because an \
-                 operator opting a server into private addressing has said nothing about the \
-                 service whose whole value to an attacker is that it hands out credentials"
+                "`{h}` is a cloud-metadata endpoint; that is refused unconditionally: no \
+                 configuration admits the service whose whole value to an attacker is that it \
+                 hands out credentials"
             ),
             ArgWhy::ObfuscatedHost(h) => write!(
                 f,
@@ -96,9 +96,9 @@ impl std::fmt::Display for ArgWhy {
             ),
             ArgWhy::InternalHost(h) => write!(
                 f,
-                "`{h}` is an internal address; set this server's `allow_private` if reaching \
-                 internal hosts through its tools is deliberate (the deployment's destination \
-                 rules still apply)"
+                "`{h}` is an internal address; a host a tool argument names is never admitted to a \
+                 private, loopback or link-local address, whatever the deployment allows (only \
+                 operator-configured destinations may be private)"
             ),
             ArgWhy::Refused(h, verdict) => write!(
                 f,

@@ -28,7 +28,7 @@ use busbar_contract::abi::plane::{
     AdminRoute, BillableClass, OpClass, PinMechanism, PlaneTail, RecordChain, RecordRetention,
     TrustKey, ANSWER_LAYOUT, CHAIN_DIGESTS_SCOPE, CHAIN_LENGTH_PREFIXED, INGRESS_REQUEST_RESPONSE,
     INGRESS_RESPONSE_STREAM, MECHANISM_PEER_KEY, MECHANISM_ROOT, SHAPE_PIECEWISE, TRUST_PIN,
-    TRUST_PRIVATE_REACH, TRUST_REVERIFY_TTL,
+    TRUST_REVERIFY_TTL,
 };
 use busbar_contract::abi::sdk::door::abi_str;
 use busbar_contract::abi::sdk::plane::dealt_section;
@@ -254,12 +254,6 @@ const TRUST_KEYS: &[TrustKey] = &[
         k.key = abi_str("verify_ttl");
         k.role = TRUST_REVERIFY_TTL;
         k.default = abi_str(DEFAULT_MCP_VERIFY_TTL);
-        k
-    },
-    {
-        let mut k = TrustKey::EMPTY;
-        k.key = abi_str("allow_private");
-        k.role = TRUST_PRIVATE_REACH;
         k
     },
     {

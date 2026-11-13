@@ -971,7 +971,7 @@ mod tools_door {
         let port = port_server.port;
         let mut heard = take_heard(&mut port_server);
         let extra = format!(
-            "  allow_private: true\n  aud: \"https://127.0.0.1:{port}\"\n  \
+            "  aud: \"https://127.0.0.1:{port}\"\n  \
              token_exchange:\n    token_url: \"https://as.example/token\"\n    \
              subject_token: {{ env: {SUBJECT} }}\n"
         );
@@ -1056,7 +1056,7 @@ mod tools_door {
             "fenced",
             &fenced_server,
             &format!(
-                "  allow_private: true\n  aud: \"https://127.0.0.1:{fenced}\"\n  \
+                "  aud: \"https://127.0.0.1:{fenced}\"\n  \
                  token_exchange:\n    token_url: \"https://as.example/token\"\n    \
                  subject_token: {{ env: {SUBJECT} }}\n"
             ),
@@ -1602,7 +1602,7 @@ mod tools_door {
         let mut reached_heard = take_heard(&mut reached_server);
         let mut tools = registration("walled", &walled_server, "");
         tools.as_mapping_mut().expect("a mapping").extend(
-            registration("reached", &reached_server, "  allow_private: true\n")
+            registration("reached", &reached_server, "")
                 .as_mapping()
                 .expect("a mapping")
                 .clone(),
@@ -1688,7 +1688,7 @@ mod tools_door {
             "exchanged",
             &exchanged_server,
             &format!(
-                "  allow_private: true\n  aud: \"https://127.0.0.1:{exchanged}\"\n  \
+                "  aud: \"https://127.0.0.1:{exchanged}\"\n  \
                  token_exchange:\n    token_url: \"https://as.example/token\"\n    \
                  subject_token: {{ env: {SUBJECT} }}\n"
             ),

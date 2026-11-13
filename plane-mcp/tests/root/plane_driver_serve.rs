@@ -59,7 +59,7 @@ async fn actual_mcp_health_calls(
     );
     let snapshot = open_door(
         &plugin,
-        br#"{"x":{"url":"http://127.0.0.1:1","allow_private":true,"pin":{"mechanism":"unpinned"}}}"#,
+        br#"{"x":{"url":"http://127.0.0.1:1","pin":{"mechanism":"unpinned"}}}"#,
         b"{}",
         None,
     ).expect("the actual MCP door opens its registered health subject");
@@ -94,7 +94,7 @@ async fn actual_mcp_health_calls(
     ));
 
     let section = serde_yaml::from_str(
-        r#"x: {url: 'http://127.0.0.1:1', allow_private: true, pin: {mechanism: unpinned}}"#,
+        r#"x: {url: 'http://127.0.0.1:1', pin: {mechanism: unpinned}}"#,
     )
     .expect("the same actual MCP section parses for host admission");
     let driver = Arc::new(
