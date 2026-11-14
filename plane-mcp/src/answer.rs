@@ -4,11 +4,12 @@
 //! THE ANSWERS THE PLANE GIVES FROM WHAT IT HOLDS: every request whose answer is the generation's
 //! catalogue or the section's own content, and that reaches no far end.
 
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 
-use crate::catalogue::{complete, Catalogue, CACHE_SCOPE, CACHE_TTL_MS};
+use crate::catalogue::{Catalogue, CACHE_SCOPE, CACHE_TTL_MS};
 use crate::checks::SUPPORTED_PROTOCOL_VERSIONS;
-use crate::codec::{IMPLEMENTED_METHODS, PROTOCOL_VERSION};
+use crate::codec::{IMPLEMENTED_METHODS, PROTOCOL_VERSION, RESULT_TYPE_COMPLETE};
 use crate::reads;
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{
@@ -62,52 +63,203 @@ fn discover_visible(
     admit: &impl Fn(&str, &str) -> bool,
     hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> Vec<u8> {
-    let tools: Vec<_> = catalogue
-        .tools_for(admit)
-        .into_iter()
-        .filter(|tool| !hidden(tool) && crate::apps::model_visible(tool.meta.as_ref(), true))
-        .collect();
+    let listed = catalogue.tools_for(admit);
+    let tools = || {
+        listed
+            .iter()
+            .copied()
+            .filter(|tool| !hidden(tool) && crate::apps::model_visible(tool.meta.as_ref(), true))
+    };
     let prompts = catalogue.prompts_for(admit);
     let resources = catalogue.resources_for(admit);
     let templates = catalogue.resource_templates_for(admit);
-    let mut servers: Vec<&str> = tools
-        .iter()
-        .map(|t| t.server.as_str())
-        .chain(prompts.iter().map(|p| p.server.as_str()))
-        .chain(resources.iter().map(|r| r.server.as_str()))
-        .chain(templates.iter().map(|r| r.server.as_str()))
-        .collect();
-    servers.sort_unstable();
-    servers.dedup();
-    complete(
-        id,
-        json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
-            "serverInfo": { "name": "busbar", "version": crate::plane_door::VERSION },
-            "_meta": { "io.modelcontextprotocol/serverInfo": { "name": "busbar", "version": crate::plane_door::VERSION } },
-            "capabilities": {
-                "tools": { "listChanged": true },
-                "prompts": { "listChanged": true },
-                "resources": { "listChanged": true, "subscribe": true },
-                "completions": {},
-                "logging": {},
-                "extensions": { TASKS_EXTENSION_ID: {} },
+    let servers = SortedDistinct(|| {
+        tools()
+            .map(|t| t.server.as_str())
+            .chain(prompts.iter().map(|p| p.server.as_str()))
+            .chain(resources.iter().map(|r| r.server.as_str()))
+            .chain(templates.iter().map(|r| r.server.as_str()))
+    });
+    let result = Discover {
+        meta: DiscoverMeta {
+            server_info: SERVER_INFO,
+        },
+        cache_scope: CACHE_SCOPE,
+        capabilities: Capabilities {
+            completions: Empty {},
+            extensions: Extensions { tasks: Empty {} },
+            logging: Empty {},
+            prompts: ListChanged { list_changed: true },
+            resources: ResourcesCapability {
+                list_changed: true,
+                subscribe: true,
             },
-            "methods": IMPLEMENTED_METHODS,
-            "servers": servers,
-            "counts": {
-                "tools": tools.len(),
-                "prompts": prompts.len(),
-                "resources": resources.len(),
-                "resourceTemplates": templates.len(),
-            },
-            "registryEmpty": catalogue.is_empty(),
-            "cacheScope": CACHE_SCOPE,
-            "ttlMs": CACHE_TTL_MS,
-        }),
-    )
+            tools: ListChanged { list_changed: true },
+        },
+        counts: Counts {
+            prompts: prompts.len(),
+            resource_templates: templates.len(),
+            resources: resources.len(),
+            tools: tools().count(),
+        },
+        methods: IMPLEMENTED_METHODS,
+        protocol_version: PROTOCOL_VERSION,
+        registry_empty: catalogue.is_empty(),
+        result_type: RESULT_TYPE_COMPLETE,
+        server_info: SERVER_INFO,
+        servers,
+        supported_versions: SUPPORTED_PROTOCOL_VERSIONS,
+        ttl_ms: CACHE_TTL_MS,
+    };
+    complete_typed(id, &result)
 }
+
+/// A successful answer whose result is already a typed shape carrying its own `resultType`: its
+/// members are declared in the byte order the DOM form sorted them in, so the bytes are the same.
+pub(crate) fn complete_typed(id: &Value, result: &impl Serialize) -> Vec<u8> {
+    busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(result))
+}
+
+/// `server/discover`'s result. Members in byte order (the order the DOM form wrote them in).
+#[derive(Serialize)]
+struct Discover<S> {
+    #[serde(rename = "_meta")]
+    meta: DiscoverMeta,
+    #[serde(rename = "cacheScope")]
+    cache_scope: &'static str,
+    capabilities: Capabilities,
+    counts: Counts,
+    methods: &'static [&'static str],
+    #[serde(rename = "protocolVersion")]
+    protocol_version: &'static str,
+    #[serde(rename = "registryEmpty")]
+    registry_empty: bool,
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+    #[serde(rename = "serverInfo")]
+    server_info: ServerInfo,
+    servers: S,
+    #[serde(rename = "supportedVersions")]
+    supported_versions: &'static [&'static str],
+    #[serde(rename = "ttlMs")]
+    ttl_ms: i64,
+}
+
+/// The `_meta` of `server/discover`.
+#[derive(Serialize)]
+struct DiscoverMeta {
+    #[serde(rename = "io.modelcontextprotocol/serverInfo")]
+    server_info: ServerInfo,
+}
+
+/// The server's name and version.
+#[derive(Clone, Copy, Serialize)]
+struct ServerInfo {
+    name: &'static str,
+    version: &'static str,
+}
+
+/// This server's name and version, as every answer states them.
+const SERVER_INFO: ServerInfo = ServerInfo {
+    name: "busbar",
+    version: crate::plane_door::VERSION,
+};
+
+/// An empty JSON object, `{}`.
+#[derive(Serialize)]
+struct Empty {}
+
+/// The advertised capabilities. Members in byte order.
+#[derive(Serialize)]
+struct Capabilities {
+    completions: Empty,
+    extensions: Extensions,
+    logging: Empty,
+    prompts: ListChanged,
+    resources: ResourcesCapability,
+    tools: ListChanged,
+}
+
+/// The extensions advertised unconditionally.
+#[derive(Serialize)]
+struct Extensions {
+    #[serde(rename = "io.modelcontextprotocol/tasks")]
+    tasks: Empty,
+}
+
+/// A list capability: `{"listChanged":..}`.
+#[derive(Serialize)]
+struct ListChanged {
+    #[serde(rename = "listChanged")]
+    list_changed: bool,
+}
+
+/// The resources capability.
+#[derive(Serialize)]
+struct ResourcesCapability {
+    #[serde(rename = "listChanged")]
+    list_changed: bool,
+    subscribe: bool,
+}
+
+/// What this caller reaches, counted. Members in byte order (`resourceTemplates` sorts before
+/// `resources`).
+#[derive(Serialize)]
+struct Counts {
+    prompts: usize,
+    #[serde(rename = "resourceTemplates")]
+    resource_templates: usize,
+    resources: usize,
+    tools: usize,
+}
+
+/// The distinct strings an iterator yields, written in ascending order without collecting them:
+/// each element is the least one above the one before (the server names a caller reaches are few).
+struct SortedDistinct<F>(F);
+
+impl<'a, F, I> Serialize for SortedDistinct<F>
+where
+    F: Fn() -> I,
+    I: Iterator<Item = &'a str>,
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut last: Option<&'a str> = None;
+        while let Some(next) = (self.0)().filter(|s| last.is_none_or(|l| *s > l)).min() {
+            seq.serialize_element(next)?;
+            last = Some(next);
+        }
+        seq.end()
+    }
+}
+
+/// `completion/complete`'s answer here: no values. Members in byte order.
+#[derive(Serialize)]
+struct CompletionResult {
+    completion: Completion,
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+}
+
+/// No completion values.
+#[derive(Serialize)]
+struct Completion {
+    #[serde(rename = "hasMore")]
+    has_more: bool,
+    total: u32,
+    values: [&'static str; 0],
+}
+
+/// The empty completion, whole.
+const NO_COMPLETION: CompletionResult = CompletionResult {
+    completion: Completion {
+        has_more: false,
+        total: 0,
+        values: [],
+    },
+    result_type: RESULT_TYPE_COMPLETE,
+};
 
 /// ANSWER ONE ARRIVAL from what the plane holds. `params` is the request body's `params`;
 /// `hidden` is the kernel's trust verdict for a listed tool: `true` hides it.
@@ -154,8 +306,7 @@ pub fn answer(
             } else if op == OP_TASK_GET || op == OP_TASK_UPDATE || op == OP_TASK_CANCEL {
                 Answer::refused(&crate::call::task_verb(id, params))
             } else if op == OP_COMPLETION {
-                let empty = json!({ "completion": { "values": [], "hasMore": false, "total": 0 } });
-                Answer::ok(complete(id, empty))
+                Answer::ok(complete_typed(id, &NO_COMPLETION))
             } else if op == OP_DISCOVER {
                 Answer::ok(discover_visible(catalogue, id, admit, hidden))
             } else {
