@@ -638,3 +638,27 @@ fn the_final_rounds_state_re_sent_without_answers_does_not_proceed() {
 
 #[path = "reported_asks.rs"]
 mod reported;
+
+/// The streamed, chunked digest hashes exactly the serialisation `to_vec` builds, at every size
+/// around the chunk boundaries and with escapes, nesting and exact numbers.
+#[test]
+fn the_streamed_digest_is_the_digest_of_the_whole_serialisation() {
+    let mut values = vec![
+        json!({}),
+        json!(null),
+        json!({"a": [1, 2.5, -0.0, null, true], "b": {"c": "\u{1}\"\\\n\u{7f}é😀"}}),
+        crate::codec::wire_json::parse(br#"{"n":18446744073709551617,"e":1e+400,"f":0.1000}"#)
+            .unwrap(),
+    ];
+    for n in (0..1100).chain([2047, 2048, 2049, 70_000]) {
+        values.push(json!({ "path": "x".repeat(n) }));
+        values.push(json!({ "q": "\"".repeat(n % 300), "list": vec![n; n % 40] }));
+    }
+    for v in &values {
+        assert_eq!(
+            digest_arguments(v),
+            busbar_contract::redacted::sha256_hex(&serde_json::to_vec(v).unwrap_or_default()),
+            "{v}"
+        );
+    }
+}

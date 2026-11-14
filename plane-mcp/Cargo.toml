@@ -34,6 +34,9 @@ base64 = { workspace = true }
 indexmap = { workspace = true }
 # The fleet's ECMA-262 property-pattern matcher; no schema/format validation of tool arguments.
 jsonschema = { workspace = true }
+# SHA-256 of a call's arguments on the request path: ring uses the CPU's SHA instructions (the
+# contract's `sha256_hex` is sha2's portable code here). Already in the graph through the contract.
+ring = { workspace = true }
 serde = { workspace = true }
 # The object notation the codec speaks. The adapter hands values across the seam and never invents
 # a second parser.

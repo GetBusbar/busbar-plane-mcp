@@ -207,12 +207,27 @@ pub(super) fn owner_of(caller: &str) -> Owner {
 }
 
 /// READ ONE ARRIVAL on the endpoint (`verb`, `target`, `body`, and a reader over its head fields).
+#[cfg(test)]
 pub(super) fn arrive(
     held: Option<&Held>,
     verb: &str,
     target: &str,
     body: &[u8],
     field: &dyn Fn(&str) -> Option<String>,
+) -> SessionArrived {
+    arrive_keeping(held, verb, target, body, field, &mut None)
+}
+
+/// `arrive`, and, when it answers [`SessionArrived::Stateless`] after reading `body`, that
+/// reading kept in `parsed` (`Some(parse(body).ok())`): the arrival decides the stateless path on
+/// the same document, and need not read it again.
+pub(super) fn arrive_keeping(
+    held: Option<&Held>,
+    verb: &str,
+    target: &str,
+    body: &[u8],
+    field: &dyn Fn(&str) -> Option<String>,
+    parsed: &mut Option<Option<Value>>,
 ) -> SessionArrived {
     let session = field(adapt::H_SESSION_ID).filter(|s| !s.is_empty());
     let (mount, query) = target
@@ -283,7 +298,10 @@ pub(super) fn arrive(
                     None,
                     value,
                 )),
-                _ => SessionArrived::Stateless,
+                (_, value) => {
+                    *parsed = Some(value);
+                    SessionArrived::Stateless
+                }
             }
         }
         _ => SessionArrived::NotAllowed,
@@ -1765,7 +1783,21 @@ impl Negotiating {
         binding: &str,
         original: OutboundRequest,
     ) -> Self {
-        let profile = crate::codec::wire_json::parse(&original.body).ok()
+        let read = crate::codec::wire_json::parse(&original.body).ok();
+        Self::begin_read(plane, member, binding, original, read)
+    }
+
+    /// [`Self::begin`], given `read`, the reading of `original`'s body
+    /// (`wire_json::parse(&original.body).ok()`): the request is read once, not once per question
+    /// asked of it.
+    pub(super) fn begin_read(
+        plane: &McpDoor,
+        member: &str,
+        binding: &str,
+        original: OutboundRequest,
+        read: Option<Value>,
+    ) -> Self {
+        let profile = read.as_ref()
             .and_then(|v| v.pointer("/params/_meta/io.modelcontextprotocol~1clientCapabilities/extensions/io.modelcontextprotocol~1ui").cloned());
         let binding = profile
             .map(|p| serde_json::json!([binding, p]).to_string())
@@ -1773,9 +1805,9 @@ impl Negotiating {
         let key = crate::tool_sessions::upstream_key(member, &binding);
         let (remembered, session_id) = remembered(plane, &key);
 
-        let original = match session_id {
-            Some(_) => original,
-            None => with_progress_token(plane, original),
+        let (original, read) = match session_id {
+            Some(_) => (original, read),
+            None => with_progress_token_read(plane, original, read),
         };
         let stateless_known = remembered
             .as_ref()
@@ -1788,10 +1820,19 @@ impl Negotiating {
             || !remembered
                 .as_ref()
                 .is_some_and(|r| r.revision.has_sessions());
+        let original_id = read
+            .as_ref()
+            .and_then(|v| v.get("id").cloned())
+            .filter(|v| !v.is_null());
         let mut negotiator =
-            Negotiator::new(original, remembered, super::VERSION).with_session_id(session_id);
+            Negotiator::with_original_id(original, original_id, remembered, super::VERSION)
+                .with_session_id(session_id);
         let first = negotiator.start();
         let reply_id = match &first {
+            // The first hop is the original itself, byte for byte: its id is the one read.
+            Action::Send { request } if request.body == negotiator.original().body => {
+                read.as_ref().and_then(|v| v.get("id").cloned())
+            }
             Action::Send { request } => request_id(request),
             _ => None,
         };
@@ -2215,24 +2256,37 @@ fn request_id(request: &OutboundRequest) -> Option<Value> {
 
 /// `request` with the progress token it carries (when it asks for progress at all) replaced by one
 /// no other request of this instance carries: `busbar-` and an id from the instance's one counter.
-fn with_progress_token(plane: &McpDoor, mut request: OutboundRequest) -> OutboundRequest {
-    let Ok(mut body) = crate::codec::wire_json::parse(&request.body) else {
-        return request;
+/// Given `read`, the reading of `request`'s body, and answering the reading of the body it
+/// answers with.
+fn with_progress_token_read(
+    plane: &McpDoor,
+    mut request: OutboundRequest,
+    read: Option<Value>,
+) -> (OutboundRequest, Option<Value>) {
+    let Some(mut body) = read else {
+        return (request, None);
     };
     let Some(token) = body
         .pointer_mut("/params/_meta/progressToken")
         .filter(|t| !t.is_null())
     else {
-        return request;
+        return (request, Some(body));
     };
     let Some(n) = plane.upstreams.with(&(), |t| t.map(|t| t.take_id())) else {
-        return request;
+        return (request, Some(body));
     };
     *token = Value::from(format!("busbar-{n}"));
-    if let Ok(bytes) = serde_json::to_vec(&body) {
-        request.body = bytes;
+    match serde_json::to_vec(&body) {
+        Ok(bytes) => {
+            request.body = bytes;
+            (request, Some(body))
+        }
+        // The body is unchanged, and so is its reading.
+        Err(_) => {
+            let read = crate::codec::wire_json::parse(&request.body).ok();
+            (request, read)
+        }
     }
-    request
 }
 
 /// `body` (one JSON-RPC answer) with its top-level `id` put back to `id` when it is `sent`, the

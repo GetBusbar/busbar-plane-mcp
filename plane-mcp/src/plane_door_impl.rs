@@ -1142,14 +1142,18 @@ slot!(
                 && r.carrier == crate::tool_claims::CARRIER_HTTP
         });
         let head_field = |name: &str| head(fields, name).map(str::to_string);
+        // The arrival body as the session machinery read it, when it read it and left it to the
+        // stateless path.
+        let mut parsed_arrival = None;
         let arrived = if endpoint {
             let held = plane.current();
-            door_sessions::arrive(
+            door_sessions::arrive_keeping(
                 held.as_deref(),
                 claim.map_or("POST", |r| r.verb),
                 input.target().as_str().unwrap_or_default(),
                 body,
                 &head_field,
+                &mut parsed_arrival,
             )
         } else if claim.is_some_and(|r| r.verb != "POST") {
             door_sessions::SessionArrived::NotAllowed
@@ -1241,9 +1245,14 @@ slot!(
             session_unit = Some(door_sessions::SessionUnit::Line);
         }
         let own_body = line_body.as_deref().or(task_body.as_deref());
+        let arrival_body = own_body.is_none() && session_body.is_none();
         let body: &[u8] = own_body.or(session_body.as_deref()).unwrap_or(body);
-        // THE BODY IS PARSED ONCE: decided, framed, routed and kept from this one document.
-        let value = crate::codec::wire_json::parse(body).ok();
+        // THE BODY IS PARSED ONCE: decided, framed, routed and kept from this one document (the
+        // session machinery's reading of the same arrival body, when it made one).
+        let value = match parsed_arrival {
+            Some(value) if arrival_body => value,
+            _ => crate::codec::wire_json::parse(body).ok(),
+        };
         // A line's or a continuation's own body implies the fields it is decided under.
         let mirrored = match (own_body, value.as_ref()) {
             (Some(_), Some(v)) => crate::codec::mirrored(v),
@@ -2833,13 +2842,13 @@ pub fn decide_ask<S: SealHost>(
         now,
         roots_epoch: site.roots_epoch,
     };
-    crate::ask::decide(
+    crate::ask::decide_digesting(
         site.rounds,
         cap,
         capabilities,
         retry,
         bind,
-        &crate::ask::digest_arguments(arguments),
+        &|| std::borrow::Cow::Owned(crate::ask::digest_arguments(arguments)),
         seal.map(|s| s as &mut dyn crate::ask::Seal),
     )
 }
@@ -3341,14 +3350,15 @@ fn send_to_member(
         scoped(&mut outbound.fields, scope.as_deref());
 
         let mut original = door_sessions::original(&def.url, &outbound);
-        unit.apps_profile.effective(&def.apps).apply(&mut original);
+        let read = unit.apps_profile.effective(&def.apps).apply(&mut original);
 
         let partition = door_connections::partition(plane, ticket, caller, unit, member);
-        let negotiating = door_sessions::Negotiating::begin(
+        let negotiating = door_sessions::Negotiating::begin_read(
             plane,
             member,
             partition.as_deref().unwrap_or(caller),
             original,
+            read,
         );
         if let Some(first) = negotiating.first_request() {
             outbound.fields.clone_from(&first.headers);
