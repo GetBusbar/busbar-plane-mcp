@@ -1909,8 +1909,8 @@ pub(crate) mod tool_door {
             .durability
             .lock()
             .expect("unpoisoned")
-            .audit_records
-            .clone();
+            .audit_records()
+            .to_vec();
         let counted = |class: &str| -> Vec<busbar_contract::Count> {
             records
                 .iter()
@@ -4795,8 +4795,8 @@ mod task_continuation {
             .durability
             .lock()
             .expect("unpoisoned")
-            .audit_records
-            .clone();
+            .audit_records()
+            .to_vec();
         let calls: Vec<_> = records
             .iter()
             .filter(|r| {
