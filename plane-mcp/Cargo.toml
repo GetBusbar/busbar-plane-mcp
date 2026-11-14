@@ -35,6 +35,8 @@ indexmap = { workspace = true }
 # The fleet's ECMA-262 property-pattern matcher; no schema/format validation of tool arguments.
 jsonschema = { workspace = true }
 serde = { workspace = true }
+# The fleet's request-path hasher (bad-pattern rules: no SipHash std maps on the request path).
+foldhash = { workspace = true }
 # The object notation the codec speaks. The adapter hands values across the seam and never invents
 # a second parser.
 serde_json = { workspace = true, features = ["arbitrary_precision"] }

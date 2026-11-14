@@ -122,10 +122,7 @@ fn a_call_with_no_name_is_malformed_and_logged_with_no_tool() {
     assert_eq!((r.status, r.code), (400, crate::codec::CODE_INVALID_PARAMS));
     assert_eq!(r.message, "`params.name` is required and must be a string.");
     let line = line.expect("logged");
-    assert_eq!(
-        (line.tool.as_str(), line.reason.as_str()),
-        ("", "malformed_params")
-    );
+    assert_eq!((line.tool.as_str(), line.reason), ("", "malformed_params"));
     assert_eq!(
         line.audit, None,
         "the served engine audited no malformed call"
@@ -464,7 +461,7 @@ fn the_hosts_verdict_decides_an_argument_url() {
     );
     let line = line.expect("logged");
     assert_eq!(
-        (line.outcome, line.reason.as_str()),
+        (line.outcome, line.reason),
         ("refused", "tool_argument_refused")
     );
 }
@@ -587,7 +584,7 @@ fn a_result_is_stamped_and_dispatched() {
     assert_eq!(status, 200);
     assert_eq!(body["id"], json!(7));
     assert_eq!(body["result"]["resultType"], json!("complete"));
-    assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
+    assert_eq!((line.outcome, line.reason), ("dispatched", ""));
     assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", true)));
     let (_, empty, _) = answer_of(settle_far(r#"{"jsonrpc":"2.0","id":0,"result":{ }}"#));
     assert_eq!(empty["result"], json!({ "resultType": "complete" }));
@@ -618,7 +615,7 @@ fn a_result_reaches_its_caller_as_the_upstream_sent_it() {
         serde_json::from_str::<Value>(sent).expect("json"),
         "the upstream's result, unchanged"
     );
-    assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
+    assert_eq!((line.outcome, line.reason), ("dispatched", ""));
 }
 
 #[test]
@@ -631,7 +628,7 @@ fn structured_output_breaking_the_published_schema_is_relayed_unchanged() {
         serde_json::from_str::<Value>(sent).expect("json"),
         "the upstream's result, as it came"
     );
-    assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
+    assert_eq!((line.outcome, line.reason), ("dispatched", ""));
     assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", true)));
 }
 
@@ -647,7 +644,7 @@ fn an_upstream_error_is_a_tool_failure_naming_the_server() {
         "The MCP server `fs` did not complete this tool call: MCP upstream answered JSON-RPC error -32601: nope"
     );
     assert_eq!(
-        (line.outcome, line.reason.as_str()),
+        (line.outcome, line.reason),
         ("dispatched", "upstream_failed")
     );
     assert_eq!(
@@ -674,7 +671,7 @@ fn p_item_empty_reply_only_a_real_result_settles_complete() {
     let (status, body, line) = answer_of(settle_far(r#"{"jsonrpc":"2.0","id":0,"result":{}}"#));
     assert_eq!(status, 200);
     assert_eq!(body["result"], json!({ "resultType": "complete" }));
-    assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
+    assert_eq!((line.outcome, line.reason), ("dispatched", ""));
 
     let (status, body, line) = answer_of(settle_far(r#"{"jsonrpc":"2.0","id":0}"#));
     assert_eq!(status, 200);
@@ -687,7 +684,7 @@ fn p_item_empty_reply_only_a_real_result_settles_complete() {
         "{text}"
     );
     assert_eq!(
-        (line.outcome, line.reason.as_str()),
+        (line.outcome, line.reason),
         ("dispatched", "upstream_failed"),
         "an empty envelope is the upstream's failure, never a delivered result"
     );
@@ -1008,7 +1005,7 @@ fn assert_bound_refused(settled: Settled, key: &str, limit: &str) {
     );
     assert!(message.contains(limit), "and its limit {limit}: {message}");
     assert_eq!(
-        (line.outcome, line.reason.as_str()),
+        (line.outcome, line.reason),
         ("refused", "sampling_bound_exceeded")
     );
 }
@@ -1086,10 +1083,7 @@ fn sampling_temperature_outside_the_range_is_refused_at_the_edges_relays() {
         .as_str()
         .unwrap()
         .contains("not a number"));
-    assert_eq!(
-        (line.outcome, line.reason.as_str()),
-        ("refused", "ask_malformed")
-    );
+    assert_eq!((line.outcome, line.reason), ("refused", "ask_malformed"));
     assert_relayed(sampling_settle(&def, json!({ "temperature": 0.2 })));
     assert_relayed(sampling_settle(&def, json!({ "temperature": 1.5 })));
 

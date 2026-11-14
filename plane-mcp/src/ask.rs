@@ -72,6 +72,13 @@ mod authored {
         pub fn params(&self) -> &serde_json::Value {
             &self.params
         }
+
+        /// The ask taken apart, its key, method and `params` moved out: what a parked task
+        /// keeps of it.
+        #[must_use]
+        pub fn into_parts(self) -> (String, String, serde_json::Value) {
+            (self.key, self.method, self.params)
+        }
     }
 }
 
@@ -409,6 +416,10 @@ impl AskRefusal {
         let (status, code, data) = match self {
             AskRefusal::StateRejected(_) => (400, crate::codec::CODE_INVALID_PARAMS, reason),
             AskRefusal::NoDeclaredCapability { required, .. } => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal names the capabilities the round needs"
+                )]
                 let caps: Map<String, Value> = required
                     .iter()
                     .map(|k| ((*k).to_string(), json!({})))
@@ -421,11 +432,18 @@ impl AskRefusal {
             }
             _ => (403, crate::codec::CODE_REFUSED, reason),
         };
+        // busbar:expect(bp::clone_alloc, reason = "error: a refusal's body echoes the request id")
+        let id = Some(id.clone());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal is answered in words"
+        )]
+        let message: String = self.to_string();
         crate::tool_arrival::Refusal {
             status,
-            id: Some(id.clone()),
+            id,
             code,
-            message: self.to_string(),
+            message,
             data: Some(data),
         }
     }
@@ -541,6 +559,10 @@ pub fn decide(
     args_digest: &str,
     seal: Option<&mut dyn Seal>,
 ) -> AskDecision {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: only a refusal names the capability"
+    )]
     let capability = || bind.capability.to_string();
     let mut seal = seal;
 
@@ -623,6 +645,10 @@ pub fn decide(
             .and_then(Value::as_object)
             .is_some_and(|m| shown_previous.iter().all(|ask| m.contains_key(ask.key())));
         if !answered {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: an unanswered retry is refused naming what was asked"
+            )]
             let previous = previous_round
                 .keys()
                 .cloned()
@@ -654,6 +680,7 @@ pub fn decide(
     };
     let asks = asks_for_round(this_round, caller_capabilities);
     if asks.is_empty() {
+        // busbar:expect(bp::fresh_buffer, reason = "error: the refusal lists the capabilities the round needs")
         let mut required: Vec<&'static str> = Vec::new();
         for (key, cfg) in this_round {
             if let Some(k) = CallerAsk::from_config(key, cfg).capability_key() {
@@ -713,13 +740,22 @@ pub fn input_required_result(id: &Value, asks: &[CallerAsk], request_state: &str
 /// The keys of a child's requests the retry did not answer, joined; `None` when it answered all.
 fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
     let answered = retry.responses.and_then(Value::as_object);
-    let missing: Vec<&str> = child
+    let mut missing = child
         .asks
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| !answered.is_some_and(|m| m.contains_key(*key)))
-        .collect();
-    (!missing.is_empty()).then(|| missing.join(", "))
+        .filter(|key| !answered.is_some_and(|m| m.contains_key(*key)));
+    let first = missing.next()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: an unanswered retry is refused naming every key it left"
+    )]
+    let mut joined: String = first.to_owned();
+    for key in missing {
+        joined.push_str(", ");
+        joined.push_str(key);
+    }
+    Some(joined)
 }
 
 /// A relayed state standing `ttl_secs`: a task parked on its caller's answer waits as long as the

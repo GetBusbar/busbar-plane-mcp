@@ -37,6 +37,8 @@
 //! What is not here is the kernel's: the trust lifecycle (pin, sightings, demotion), the hook gate
 //! and rewrite, the outbound credential, the breaker and the pool walk, the budget and the meter.
 
+use std::borrow::Cow;
+
 use serde_json::{json, Map, Value};
 
 use crate::answer::TASKS_EXTENSION_ID;
@@ -84,7 +86,12 @@ fn bounded_name(name: &str) -> String {
     while !name.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…[{} bytes]", &name[..end], name.len())
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: an oversized name is rendered only on its refusal"
+    )]
+    let rendered: String = format!("{}…[{} bytes]", &name[..end], name.len());
+    rendered
 }
 
 /// The status of a successful answer.
@@ -119,7 +126,7 @@ pub struct CallLine {
     /// `dispatched` or `refused`.
     pub outcome: &'static str,
     /// The reason token; empty on a plain dispatch.
-    pub reason: String,
+    pub reason: &'static str,
     /// The admin audit row the call writes as it ends; `None` for a refusal the served engine
     /// audited nothing for (a malformed request, a header that disagrees with its body).
     pub audit: Option<AuditRow>,
@@ -175,26 +182,31 @@ impl AuditRow {
 
 impl CallLine {
     /// A refusal before the name resolved: audited as a rejected call of the name asked for.
-    fn asked(name: &str, reason: &str) -> Self {
+    fn asked(name: &str, reason: &'static str) -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a call refused before resolution logs the name it asked for"
+        )]
+        let tool: String = name.to_string();
         CallLine {
             server: String::new(),
-            tool: name.to_string(),
+            tool,
             tool_digest: String::new(),
             outcome: vocab::OUTCOME_REFUSED,
-            reason: reason.to_string(),
+            reason,
             audit: Some(AuditRow::tool(name, false)),
         }
     }
 
     /// A call that resolved to `entry`: audited applied only for a plain dispatch (a dispatch with a
     /// reason came back badly; a refusal never went).
-    fn resolved(entry: &ToolEntry, outcome: &'static str, reason: &str) -> Self {
+    fn resolved(entry: &ToolEntry, outcome: &'static str, reason: &'static str) -> Self {
         CallLine {
             server: entry.server.clone(),
             tool: entry.namespaced.clone(),
             tool_digest: entry.schema_hash.clone().unwrap_or_default(),
             outcome,
-            reason: reason.to_string(),
+            reason,
             audit: Some(AuditRow::tool(
                 &entry.namespaced,
                 outcome == vocab::OUTCOME_DISPATCHED && reason.is_empty(),
@@ -281,9 +293,11 @@ pub(crate) fn error(
     message: String,
     data: Option<Value>,
 ) -> Refusal {
+    // busbar:expect(bp::clone_alloc, reason = "error: a refusal's body echoes the request id")
+    let id = Some(id.clone());
     Refusal {
         status,
-        id: Some(id.clone()),
+        id,
         code,
         message,
         data,
@@ -304,7 +318,12 @@ fn catalogue_refusal(status: u32, id: &Value, message: String, reason: &str) -> 
 /// The words of a tool the caller cannot reach: one sentence whether it does not exist or the
 /// caller may not see it, so the catalogue does not leak what it hides.
 fn not_exposed(name: &str) -> String {
-    format!("`{name}` is not a tool this server exposes")
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the sentence of a refused call names the tool"
+    )]
+    let sentence: String = format!("`{name}` is not a tool this server exposes");
+    sentence
 }
 
 /// The answer to a call the caller is not granted: `404`, the same
@@ -344,15 +363,20 @@ pub fn client_declares_tasks(capabilities: &Value) -> bool {
 /// `400`, which `MissingRequiredClientCapabilityError` fixes, naming what to add.
 #[must_use]
 pub fn missing_tasks_capability(id: &Value) -> Refusal {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal's sentence names the undeclared extension"
+    )]
+    let message: String = format!(
+        "This request needs the `{TASKS_EXTENSION_ID}` extension, and it was not declared in \
+         `params._meta.io.modelcontextprotocol/clientCapabilities.extensions`. Declare it — \
+         per session or on this one request — and retry."
+    );
     error(
         STATUS_BAD_REQUEST,
         id,
         CODE_MISSING_CLIENT_CAPABILITY,
-        format!(
-            "This request needs the `{TASKS_EXTENSION_ID}` extension, and it was not declared in \
-             `params._meta.io.modelcontextprotocol/clientCapabilities.extensions`. Declare it — \
-             per session or on this one request — and retry."
-        ),
+        message,
         Some(json!({
             "reason": "tasks_extension_not_declared",
             "requiredCapabilities": { "extensions": { TASKS_EXTENSION_ID: {} } },
@@ -372,13 +396,12 @@ pub fn task_verb(id: &Value, params: Option<&Value>) -> Refusal {
         None => "`params.taskId` is required and must be a string.",
         Some(_) => "No task with that `taskId` exists for this caller.",
     };
-    error(
-        STATUS_BAD_REQUEST,
-        id,
-        CODE_INVALID_PARAMS,
-        message.to_string(),
-        None,
-    )
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a task verb refused after the extension gate"
+    )]
+    let message: String = message.to_string();
+    error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None)
 }
 
 /// SEP-2243: the first disagreement between a tool's `x-mcp-header` properties and the caller's
@@ -392,56 +415,95 @@ pub fn custom_param_mismatch(
     if let Err(error) = crate::adapt::validate_param_annotations(entry.input_schema.as_ref()) {
         return Some(error);
     }
-    let mut suffixes = std::collections::BTreeSet::new();
-    for (path, suffix) in crate::adapt::annotated_params(entry.input_schema.as_ref()) {
-        if !crate::adapt::param_suffix_valid(&suffix) {
-            return Some(
+    let annotated = crate::adapt::annotated_params(entry.input_schema.as_ref());
+    for (at, (path, suffix)) in annotated.iter().enumerate() {
+        if !crate::adapt::param_suffix_valid(suffix) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a malformed annotation is refused in words"
+            )]
+            let refusal: String =
                 "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token."
-                    .to_string(),
-            );
+                    .to_string();
+            return Some(refusal);
         }
-        if !suffixes.insert(suffix.to_ascii_lowercase()) {
-            return Some(
+        if annotated[..at]
+            .iter()
+            .any(|(_, seen)| seen.eq_ignore_ascii_case(suffix))
+        {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a repeated annotation is refused in words"
+            )]
+            let refusal: String =
                 "The tool's `x-mcp-header` annotations repeat a header name after case folding."
-                    .to_string(),
-            );
+                    .to_string();
+            return Some(refusal);
         }
-        let property = path.join(".");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the dotted property is spelled only in a mismatch's refusal"
+        )]
+        let property = || path.join(".");
 
-        let header_name = format!("mcp-param-{}", suffix.to_ascii_lowercase());
+        let mut header_name = format!("mcp-param-{suffix}");
+        header_name.make_ascii_lowercase();
         let value = header(&header_name);
         let header_value = value.as_deref().map(str::trim);
-        let body = crate::adapt::argument_at(arguments, &path).and_then(crate::adapt::param_text);
+        let body = crate::adapt::argument_at(arguments, path).and_then(crate::adapt::param_text);
         match (header_value, body.as_deref()) {
             (None, None) => continue,
             (None, Some(_)) => {
-                return Some(format!(
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal names the property and its header"
+                )]
+                let refusal: String = format!(
                     "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
                      sets it must also carry the `Mcp-Param-{suffix}` header. Without it an \
-                     intermediary routes on a parameter it cannot see."
-                ))
+                     intermediary routes on a parameter it cannot see.",
+                    property = property()
+                );
+                return Some(refusal);
             }
             (Some(_), None) => {
-                return Some(format!(
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal names the header and its property"
+                )]
+                let refusal: String = format!(
                     "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
                      is absent or is not a string, an integer or a boolean, so there is nothing \
-                     for it to mirror."
-                ))
+                     for it to mirror.",
+                    property = property()
+                );
+                return Some(refusal);
             }
             (Some(header_value), Some(body)) => {
                 let Some(decoded) = decode_sentinel(header_value) else {
-                    return Some(format!(
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the refusal names the header whose sentinel is not Base64"
+                    )]
+                    let refusal: String = format!(
                         "The `Mcp-Param-{suffix}` header carries a `=?base64?…?=` sentinel whose \
                          contents are not valid Base64. It is refused rather than decoded \
                          leniently: two intermediaries that disagree about the same bytes are two \
                          different requests."
-                    ));
+                    );
+                    return Some(refusal);
                 };
                 if decoded != body {
-                    return Some(format!(
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the refusal names the header and its property"
+                    )]
+                    let refusal: String = format!(
                         "The `Mcp-Param-{suffix}` header does not match the body's \
-                         `arguments.{property}`."
-                    ));
+                         `arguments.{property}`.",
+                        property = property()
+                    );
+                    return Some(refusal);
                 }
             }
         }
@@ -471,7 +533,7 @@ pub const REASON_UNKNOWN_TOOL: &str = "unknown_tool";
 /// operator has not granted, and every other distrust, is refused (`403`).
 fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Option<Admission> {
     let server = &entry.server;
-    let refused = |message: String, reason: &str| {
+    let refused = |message: String, reason: &'static str| {
         Admission::Refused(
             catalogue_refusal(STATUS_FORBIDDEN, id, message, reason),
             Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason)),
@@ -480,16 +542,16 @@ fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Opti
     let code = match trust {
         Trust::Verdict(code) => code,
         Trust::Unreached(reason) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: an unreachable server's failure names why"
+            )]
+            let why: String =
+                format!("busbar could not reach it to verify its tool list: {reason}");
             return Some(Admission::Unreached(
-                complete(
-                    id,
-                    upstream_failure_result(
-                        server,
-                        &format!("busbar could not reach it to verify its tool list: {reason}"),
-                    ),
-                ),
+                complete(id, upstream_failure_result(server, &why)),
                 CallLine::resolved(entry, vocab::OUTCOME_REFUSED, vocab::REASON_UPSTREAM_FAILED),
-            ))
+            ));
         }
     };
     Some(match code {
@@ -502,35 +564,53 @@ fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Opti
                 REASON_UNKNOWN_TOOL,
             )),
         ),
-        DISTRUST_NOT_APPROVED => Admission::Refused(
-            catalogue_refusal(
-                STATUS_FORBIDDEN,
-                id,
-                format!("`{name}` is registered but has not been approved, so it does not serve"),
-                "not_approved",
-            ),
-            Some(CallLine::resolved(
-                entry,
-                vocab::OUTCOME_REFUSED,
-                "not_approved",
-            )),
-        ),
+        DISTRUST_NOT_APPROVED => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the unapproved tool"
+            )]
+            let message: String =
+                format!("`{name}` is registered but has not been approved, so it does not serve");
+            Admission::Refused(
+                catalogue_refusal(STATUS_FORBIDDEN, id, message, "not_approved"),
+                Some(CallLine::resolved(
+                    entry,
+                    vocab::OUTCOME_REFUSED,
+                    "not_approved",
+                )),
+            )
+        }
 
-        DISTRUST_CHANGED | DISTRUST_QUARANTINED => refused(
-            format!(
+        DISTRUST_CHANGED | DISTRUST_QUARANTINED => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the quarantined server"
+            )]
+            let message: String = format!(
                 "MCP server `{server}` is quarantined, so it serves nothing; review its changes \
                  and approve it again"
-            ),
-            "quarantined",
-        ),
-        DISTRUST_UNSIGHTED => refused(
-            format!("MCP server `{server}` has not been verified yet, so it serves nothing"),
-            "pending",
-        ),
-        _ => refused(
-            format!("MCP server `{server}` is not one this door may trust, so it serves nothing"),
-            vocab::REASON_NOT_SERVING,
-        ),
+            );
+            refused(message, "quarantined")
+        }
+        DISTRUST_UNSIGHTED => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the unverified server"
+            )]
+            let message: String =
+                format!("MCP server `{server}` has not been verified yet, so it serves nothing");
+            refused(message, "pending")
+        }
+        _ => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the untrusted server"
+            )]
+            let message: String = format!(
+                "MCP server `{server}` is not one this door may trust, so it serves nothing"
+            );
+            refused(message, vocab::REASON_NOT_SERVING)
+        }
     })
 }
 
@@ -546,19 +626,31 @@ pub(crate) fn admits_entry(
         return Err(not_exposed(&entry.namespaced));
     }
     if let Trust::Unreached(reason) = &trust {
-        return Err(format!(
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: an unreachable server's refusal names it and why"
+        )]
+        let refusal: String = format!(
             "The MCP server `{}` did not complete this tool call: busbar could not reach it to \
              verify its tool list: {reason}",
             entry.server
-        ));
+        );
+        return Err(refusal);
     }
     match trust_answer(&Value::Null, &entry.namespaced, entry, trust) {
         None => Ok(()),
         Some(Admission::Refused(refusal, _)) => Err(refusal.message),
-        Some(_) => Err(format!(
-            "MCP server `{}` is not one this door may trust, so it serves nothing",
-            entry.server
-        )),
+        Some(_) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the untrusted server"
+            )]
+            let refusal: String = format!(
+                "MCP server `{}` is not one this door may trust, so it serves nothing",
+                entry.server
+            );
+            Err(refusal)
+        }
     }
 }
 
@@ -575,31 +667,29 @@ pub fn admit_trusted(
     ask: &mut dyn FnMut(&ToolEntry, &Value) -> crate::ask::AskDecision,
 ) -> Admission {
     let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a call without a name is refused in words"
+        )]
+        let message: String = "`params.name` is required and must be a string.".to_string();
         return Admission::Refused(
-            error(
-                STATUS_BAD_REQUEST,
-                id,
-                CODE_INVALID_PARAMS,
-                "`params.name` is required and must be a string.".to_string(),
-                None,
-            ),
+            error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
             Some(CallLine::asked("", vocab::REASON_MALFORMED).unaudited()),
         );
     };
     if name.len() > MAX_TOOL_NAME_BYTES {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: an oversized name is refused with its length"
+        )]
+        let message: String = format!(
+            "`params.name` is {} bytes, longer than the {MAX_TOOL_NAME_BYTES} this \
+             deployment retains for a tool name. Refused; the per-call log and the audit \
+             record a bounded rendering of it, never the name itself.",
+            name.len()
+        );
         return Admission::Refused(
-            error(
-                STATUS_BAD_REQUEST,
-                id,
-                CODE_INVALID_PARAMS,
-                format!(
-                    "`params.name` is {} bytes, longer than the {MAX_TOOL_NAME_BYTES} this \
-                     deployment retains for a tool name. Refused; the per-call log and the audit \
-                     record a bounded rendering of it, never the name itself.",
-                    name.len()
-                ),
-                None,
-            ),
+            error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
             Some(CallLine::asked(
                 &bounded_name(name),
                 REASON_TOOL_NAME_TOO_LONG,
@@ -629,16 +719,16 @@ pub fn admit_trusted(
         return answer;
     }
 
-    let line = |reason: &str| Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason));
+    let line =
+        |reason: &'static str| Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason));
     if !arguments.is_object() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: arguments that are not an object are refused in words"
+        )]
+        let message: String = "`params.arguments` must be an object when present.".to_string();
         return Admission::Refused(
-            error(
-                STATUS_BAD_REQUEST,
-                id,
-                CODE_INVALID_PARAMS,
-                "`params.arguments` must be an object when present.".to_string(),
-                None,
-            ),
+            error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
             line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
         );
     }
@@ -706,31 +796,26 @@ pub fn admit_trusted(
     }
 
     if let Some(responses) = &answered {
-        let declared: std::collections::BTreeSet<&str> = entry
-            .ask_caller
-            .iter()
-            .flat_map(|round| round.keys().map(String::as_str))
-            .collect();
-        let sealed: std::collections::BTreeSet<String> = arguments
-            .as_object()
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default();
-        if let Some(offending) = responses
-            .keys()
-            .find(|k| !declared.contains(k.as_str()) || sealed.contains(*k))
-        {
+        let sealed = arguments.as_object();
+        if let Some(offending) = responses.keys().find(|k| {
+            !entry
+                .ask_caller
+                .iter()
+                .any(|round| round.contains_key(k.as_str()))
+                || sealed.is_some_and(|o| o.contains_key(k.as_str()))
+        }) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the undeclared answer and the tool"
+            )]
+            let message: String = format!(
+                "the answer named `{offending}`, which is not one of the inputs `{}` \
+                 requested — an answer may only supply what was asked for, and may never \
+                 rewrite an argument the confirmation was shown for.",
+                entry.namespaced
+            );
             return Admission::Refused(
-                catalogue_refusal(
-                    STATUS_NOT_FOUND,
-                    id,
-                    format!(
-                        "the answer named `{offending}`, which is not one of the inputs `{}` \
-                         requested — an answer may only supply what was asked for, and may never \
-                         rewrite an argument the confirmation was shown for.",
-                        entry.namespaced
-                    ),
-                    vocab::REASON_NOT_GRANTED,
-                ),
+                catalogue_refusal(STATUS_NOT_FOUND, id, message, vocab::REASON_NOT_GRANTED),
                 line(REASON_ANSWER_UNDECLARED),
             );
         }
@@ -752,16 +837,15 @@ pub fn admit_trusted(
     {
         match params.and_then(|p| p.get("inputResponses")) {
             Some(value) if !value.is_object() => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: input responses that are not an object are refused in words"
+                )]
+                let message: String = "`params.inputResponses` must be an object.".to_string();
                 return Admission::Refused(
-                    error(
-                        STATUS_BAD_REQUEST,
-                        id,
-                        CODE_INVALID_PARAMS,
-                        "`params.inputResponses` must be an object.".to_string(),
-                        None,
-                    ),
+                    error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
                     line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
-                )
+                );
             }
             value => value.cloned(),
         }
@@ -833,19 +917,26 @@ pub fn judge_arguments(
         });
     match checked {
         Ok(_) => Admission::Go(admitted),
-        Err(refused) => Admission::Refused(
-            catalogue_refusal(
-                STATUS_FORBIDDEN,
-                &admitted.id,
-                refused.to_string(),
-                REASON_TOOL_ARGUMENT_REFUSED,
-            ),
-            Some(CallLine::resolved(
-                entry,
-                vocab::OUTCOME_REFUSED,
-                REASON_TOOL_ARGUMENT_REFUSED,
-            )),
-        ),
+        Err(refused) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the argument guard's refusal is rendered in words"
+            )]
+            let message: String = refused.to_string();
+            Admission::Refused(
+                catalogue_refusal(
+                    STATUS_FORBIDDEN,
+                    &admitted.id,
+                    message,
+                    REASON_TOOL_ARGUMENT_REFUSED,
+                ),
+                Some(CallLine::resolved(
+                    entry,
+                    vocab::OUTCOME_REFUSED,
+                    REASON_TOOL_ARGUMENT_REFUSED,
+                )),
+            )
+        }
     }
 }
 
@@ -876,7 +967,9 @@ pub fn invocation(request: Value) -> Option<busbar_contract::ir::invoke::InvokeR
         return None;
     }
     let params = request.get_mut("params")?;
-    let tool = params.get("name")?.as_str()?.to_string();
+    let Value::String(tool) = params.get_mut("name")?.take() else {
+        return None;
+    };
     Some(busbar_contract::ir::invoke::InvokeReq {
         tool,
         arguments: params
@@ -945,6 +1038,26 @@ pub fn path_of(url: &str) -> String {
     }
 }
 
+/// [`path_of`] on a URL already owned: its own buffer cut down to the path and query in place,
+/// no copy made.
+fn into_path(mut url: String) -> String {
+    if let Some(fragment) = url.find('#') {
+        url.truncate(fragment);
+    }
+    let authority = url.find("://").map_or(0, |at| at + 3);
+    match url[authority..].find(['/', '?']) {
+        Some(at) if url[authority + at..].starts_with('/') => {
+            url.replace_range(..authority + at, "")
+        }
+        Some(at) => url.replace_range(..authority + at, "/"),
+        None => {
+            url.clear();
+            url.push('/');
+        }
+    }
+    url
+}
+
 /// THE REQUEST FOR ONE ROUND to `member`'s registration `def`, with the continuation that answers
 /// the previous round's ask.
 #[must_use]
@@ -971,11 +1084,13 @@ pub fn outbound(
         admitted.entry.input_schema.as_ref(),
         Some(&admitted.arguments),
     ) {
-        request.headers.push((name.to_ascii_lowercase(), value));
+        let mut name = name;
+        name.make_ascii_lowercase();
+        request.headers.push((name, value));
     }
     Some(OutboundCall {
         verb: "POST",
-        target: path_of(&request.url),
+        target: into_path(request.url),
         fields: request.headers,
         body: request.body,
     })
@@ -1061,7 +1176,7 @@ fn failure_answer(
     admitted: &AdmittedCall,
     reason: &str,
     outcome: &'static str,
-    why: &str,
+    why: &'static str,
 ) -> Settled {
     Settled::Answer {
         status: STATUS_OK,
@@ -1078,32 +1193,44 @@ fn failure_answer(
 /// deliver.
 #[must_use]
 pub fn last_sse_data(raw: &[u8]) -> Vec<u8> {
-    event_stream_data(&String::from_utf8_lossy(raw))
-        .pop()
-        .map(String::into_bytes)
-        .unwrap_or_default()
+    match event_stream_data(&String::from_utf8_lossy(raw)).last() {
+        Some(Cow::Owned(joined)) => joined.into_bytes(),
+        Some(Cow::Borrowed(data)) => data.as_bytes().to_vec(),
+        None => Vec::new(),
+    }
 }
 
 /// The `data` of every event in a complete event-stream body that carries any, in arrival order:
 /// its `data:` lines joined with `\n`, an event ending only at a blank line; incomplete final events are discarded.
-fn event_stream_data(text: &str) -> Vec<String> {
+/// An event of one `data:` line is its own slice of `text`; only a multi-line one is joined.
+fn event_stream_data(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut events = Vec::new();
-    let mut current: Option<Vec<&str>> = None;
-    for line in event_stream_lines(text) {
-        if let Some(rest) = line.strip_prefix("data:") {
-            current
-                .get_or_insert_with(Vec::new)
-                .push(rest.strip_prefix(' ').unwrap_or(rest));
-        } else if line == "data" {
-            current.get_or_insert_with(Vec::new).push("");
-        } else if line.is_empty() {
-            if let Some(done) = current.take() {
-                events.push(done.join("\n"));
-            }
+    let mut lines = event_stream_lines(text);
+    std::iter::from_fn(move || {
+        let mut current: Option<Cow<'_, str>> = None;
+        for line in lines.by_ref() {
+            let data = match line.strip_prefix("data:") {
+                Some(rest) => rest.strip_prefix(' ').unwrap_or(rest),
+                None if line == "data" => "",
+                None => {
+                    if line.is_empty() && current.is_some() {
+                        return current;
+                    }
+                    continue;
+                }
+            };
+            current = Some(match current.take() {
+                None => Cow::Borrowed(data),
+                Some(Cow::Borrowed(first)) => Cow::Owned([first, data].join("\n")),
+                Some(Cow::Owned(mut joined)) => {
+                    joined.push('\n');
+                    joined.push_str(data);
+                    Cow::Owned(joined)
+                }
+            });
         }
-    }
-    events
+        None
+    })
 }
 
 /// THE LINES OF A COMPLETE EVENT-STREAM BODY, ended as the event-stream grammar ends them: CRLF, a
@@ -1135,7 +1262,6 @@ pub fn progress_frames(raw: &[u8]) -> Vec<Value> {
 pub(crate) fn progress_frames_bounded(raw: &[u8], limit: usize) -> Vec<Value> {
     use crate::client::peer::{NotificationEffect, ServerMessage};
     event_stream_data(&String::from_utf8_lossy(raw))
-        .into_iter()
         .filter_map(|d| crate::codec::wire_json::parse_str(d.trim()).ok())
         .filter(|frame| {
             matches!(
@@ -1166,12 +1292,18 @@ pub fn upstream_ask_field(value: &Value) -> Option<&'static str> {
 /// failure, busbar-attributed and naming the server, in one text block.
 #[must_use]
 pub fn upstream_failure_result(server: &str, reason: &str) -> Value {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: an upstream failure names the server and why"
+    )]
+    let text: String =
+        format!("The MCP server `{server}` did not complete this tool call: {reason}");
     json!({
         "resultType": RESULT_TYPE_COMPLETE,
         "isError": true,
         "content": [{
             "type": "text",
-            "text": format!("The MCP server `{server}` did not complete this tool call: {reason}"),
+            "text": text,
         }],
     })
 }
@@ -1351,13 +1483,15 @@ pub fn settle_call_as(
     sent_id: impl Into<Value>,
 ) -> Settled {
     if (300..400).contains(&status) {
-        return upstream_failed(
-            admitted,
-            &format!(
-                "MCP upstream answered HTTP {status}, a redirect; busbar never follows one, and \
-                 nothing it carried is read"
-            ),
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a redirect is refused with its status"
+        )]
+        let reason: String = format!(
+            "MCP upstream answered HTTP {status}, a redirect; busbar never follows one, and \
+             nothing it carried is read"
         );
+        return upstream_failed(admitted, &reason);
     }
     let sent_id = sent_id.into();
     let body = answer_body(raw, sse, &sent_id);
@@ -1372,9 +1506,9 @@ pub fn settle_call_as(
         RpcOutcome::InputRequired { kind } => {
             let payload = crate::codec::wire_json::parse(&body)
                 .ok()
-                .and_then(|v| v.get("result").cloned())
+                .and_then(|mut v| v.get_mut("result").map(Value::take))
                 .unwrap_or_else(|| json!({}));
-            match judge_ask(admitted, def, round, kind, &payload) {
+            match judge_ask(admitted, def, round, kind, payload) {
                 Ok(settled) => settled,
                 Err(refusal) => ask_refused(admitted, &refusal),
             }
@@ -1386,7 +1520,8 @@ pub fn settle_call_as(
 /// the response; they do not replace it.
 pub(crate) fn answer_body(raw: &[u8], sse: bool, sent_id: &Value) -> Vec<u8> {
     if sse {
-        let events = event_stream_data(&String::from_utf8_lossy(raw));
+        let text = String::from_utf8_lossy(raw);
+        let events: Vec<Cow<'_, str>> = event_stream_data(&text).collect();
         events
             .iter()
             .rev()
@@ -1408,7 +1543,11 @@ pub(crate) fn answer_body(raw: &[u8], sse: bool, sent_id: &Value) -> Vec<u8> {
 /// Why one round's answer is an UPSTREAM FAILURE (the call went out and the far end did not answer
 /// it), in the engine's words; `None` for a result or an ask.
 fn failure_reason(status: u32, outcome: &RpcOutcome) -> Option<String> {
-    match outcome {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: an upstream failure is reported in words"
+    )]
+    let reason: Option<String> = match outcome {
         RpcOutcome::Error { code, message } => Some(format!(
             "MCP upstream answered JSON-RPC error {code}: {message}"
         )),
@@ -1421,7 +1560,8 @@ fn failure_reason(status: u32, outcome: &RpcOutcome) -> Option<String> {
              to this call: {reason}"
         )),
         RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. } => None,
-    }
+    };
+    reason
 }
 
 /// What one round's far-end answer is to a TASK (SEP-2663's statuses, the served engine's task
@@ -1458,15 +1598,20 @@ pub fn leg_of(settled: &Settled, raw: &[u8], sse: bool, sent_id: impl Into<Value
         .pointer("/error/message")
         .or_else(|| answer.pointer("/result/content/0/text"))
         .and_then(Value::as_str)
-        .unwrap_or(&line.reason);
-    Leg::Failed(words.to_string())
+        .unwrap_or(line.reason);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a task's failed leg keeps the failure's words"
+    )]
+    let failed: String = words.to_string();
+    Leg::Failed(failed)
 }
 
 /// The call-log line of a call answered on the task path under `reason`: `refused`, because at the
 /// moment the caller is answered nothing has gone out (the served engine recorded a task it created
 /// as `refused`/`task_created`).
 #[must_use]
-pub fn task_line(entry: &ToolEntry, reason: &str) -> CallLine {
+pub fn task_line(entry: &ToolEntry, reason: &'static str) -> CallLine {
     let mut line = CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason);
     if let Some(row) = &mut line.audit {
         row.applied = reason == vocab::REASON_TASK_CREATED;
@@ -1481,21 +1626,28 @@ fn judge_ask(
     def: Option<&McpServerDefCfg>,
     round: u32,
     kind: wire::ServerAsk,
-    payload: &Value,
+    payload: Value,
 ) -> Result<Settled, AskRefusal> {
-    let server = admitted.entry.server.clone();
+    let server = || admitted.entry.server.clone();
     let cap = def
         .and_then(|d| d.max_input_required_rounds)
         .unwrap_or(DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);
     if round >= cap {
-        return Err(AskRefusal::RoundCapExceeded { server, cap });
+        return Err(AskRefusal::RoundCapExceeded {
+            server: server(),
+            cap,
+        });
     }
     let grants = def.map(|d| d.grants).unwrap_or_default();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed ask is refused in words"
+    )]
     let requests = payload
         .get("inputRequests")
         .and_then(Value::as_object)
         .ok_or_else(|| AskRefusal::Malformed {
-            server: server.clone(),
+            server: server(),
             reason: "inputRequests is not an object".to_string(),
         })?;
     for request in requests.values() {
@@ -1507,30 +1659,40 @@ fn judge_ask(
                     | crate::tools_config::ASK_SAMPLING
             )
         ) {
-            return Err(AskRefusal::Malformed {
-                server,
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: an ask of an unknown method is refused in words"
+            )]
+            let refusal = AskRefusal::Malformed {
+                server: server(),
                 reason: "inputRequests contains an unrecognized method".to_string(),
-            });
+            };
+            return Err(refusal);
         }
     }
-    let mut kinds: Vec<wire::ServerAsk> = requests
+    if let Some(denied) = requests
         .values()
         .map(|r| wire::ServerAsk::of_method(r.get("method").and_then(Value::as_str)))
-        .collect();
-    kinds.push(kind);
-    if let Some(denied) = kinds.into_iter().find(|k| !grants.allows(*k)) {
-        return Err(AskRefusal::Ungranted {
-            server,
+        .chain(std::iter::once(kind))
+        .find(|k| !grants.allows(*k))
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: an ungranted ask is refused naming its kind"
+        )]
+        let refusal = AskRefusal::Ungranted {
+            server: server(),
             kind: denied.key().to_string(),
-        });
+        };
+        return Err(refusal);
     }
     judge_sampling_bounds(
-        &server,
+        &admitted.entry.server,
         &def.map(|d| d.sampling_bounds).unwrap_or_default(),
         requests.values(),
     )?;
     Ok(Settled::Relay {
-        result: payload.clone(),
+        result: payload,
         round,
         child: None,
     })
@@ -1544,12 +1706,17 @@ pub fn judge_input_response(
     forwarded: usize,
 ) -> Result<(), AskRefusal> {
     if forwarded as u64 > u64::from(bounds.max_input_response_bytes) {
-        return Err(AskRefusal::SamplingBound {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: an oversized reply is refused naming its bound"
+        )]
+        let refusal = AskRefusal::SamplingBound {
             server: server.to_string(),
             key: INPUT_RESPONSE_BOUND_KEY,
             limit: bounds.max_input_response_bytes.to_string(),
             got: format!("{forwarded} bytes"),
-        });
+        };
+        return Err(refusal);
     }
     Ok(())
 }
@@ -1563,21 +1730,29 @@ pub fn judge_sampling_bounds<'a>(
     bounds: &SamplingBoundsCfg,
     requests: impl IntoIterator<Item = &'a Value>,
 ) -> Result<(), AskRefusal> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a bound's refusal names the server"
+    )]
     let refuse = |key: &'static str, limit: String, got: String| AskRefusal::SamplingBound {
         server: server.to_string(),
         key,
         limit,
         got,
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed ask's refusal names the server and the field"
+    )]
+    let malformed = |reason: &str| AskRefusal::Malformed {
+        server: server.to_string(),
+        reason: reason.to_string(),
+    };
     for request in requests {
         if request.get("method").and_then(Value::as_str) != Some(crate::tools_config::ASK_SAMPLING)
         {
             continue;
         }
-        let malformed = |reason: &str| AskRefusal::Malformed {
-            server: server.to_string(),
-            reason: reason.to_string(),
-        };
         let params = request
             .get("params")
             .and_then(Value::as_object)
@@ -1589,11 +1764,16 @@ pub fn judge_sampling_bounds<'a>(
         };
         let count = messages.map_or(0, Vec::len);
         if count as u64 > u64::from(bounds.max_messages) {
-            return Err(refuse(
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal states the bound and the count"
+            )]
+            let refusal = refuse(
                 "max_messages",
                 bounds.max_messages.to_string(),
                 format!("{count} messages"),
-            ));
+            );
+            return Err(refusal);
         }
         let mut prompt_bytes = match params.get("systemPrompt") {
             None => 0,
@@ -1622,11 +1802,16 @@ pub fn judge_sampling_bounds<'a>(
             }
         }
         if prompt_bytes as u64 > u64::from(bounds.max_prompt_bytes) {
-            return Err(refuse(
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal states the bound and the prompt's size"
+            )]
+            let refusal = refuse(
                 "max_prompt_bytes",
                 bounds.max_prompt_bytes.to_string(),
                 format!("{prompt_bytes} prompt bytes"),
-            ));
+            );
+            return Err(refusal);
         }
         if let Some(stops) = params.get("stopSequences") {
             let stops = stops
@@ -1636,11 +1821,16 @@ pub fn judge_sampling_bounds<'a>(
                 return Err(malformed("a sampling stop sequence is not a string"));
             }
             if stops.len() as u64 > u64::from(bounds.max_stop_sequences) {
-                return Err(refuse(
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal states the bound and the count"
+                )]
+                let refusal = refuse(
                     "max_stop_sequences",
                     bounds.max_stop_sequences.to_string(),
                     format!("{} stop sequences", stops.len()),
-                ));
+                );
+                return Err(refusal);
             }
             if let Some(longest) = stops
                 .iter()
@@ -1649,21 +1839,23 @@ pub fn judge_sampling_bounds<'a>(
                 .filter(|n| *n as u64 > u64::from(bounds.max_stop_sequence_bytes))
                 .max()
             {
-                return Err(refuse(
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal states the bound and the longest stop"
+                )]
+                let refusal = refuse(
                     "max_stop_sequence_bytes",
                     bounds.max_stop_sequence_bytes.to_string(),
                     format!("a {longest}-byte stop sequence"),
-                ));
+                );
+                return Err(refusal);
             }
         }
         if let Some(t) = params.get("temperature") {
-            let temperature =
-                t.as_f64()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| AskRefusal::Malformed {
-                        server: server.to_string(),
-                        reason: "temperature is not a number".to_string(),
-                    })?;
+            let temperature = t
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| malformed("temperature is not a number"))?;
             let min = f64::from(bounds.temperature_min_milli) / 1000.0;
             let max = f64::from(bounds.temperature_max_milli) / 1000.0;
             if !(min..=max).contains(&temperature) {
@@ -1672,11 +1864,16 @@ pub fn judge_sampling_bounds<'a>(
                 } else {
                     ("temperature_min_milli", bounds.temperature_min_milli)
                 };
-                return Err(refuse(
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal states the range and the temperature"
+                )]
+                let refusal = refuse(
                     key,
                     format!("{limit} thousandths ({min}..={max})"),
                     format!("temperature {t}"),
-                ));
+                );
+                return Err(refusal);
             }
         }
     }
@@ -1693,18 +1890,23 @@ pub fn relayed_line(entry: &ToolEntry) -> CallLine {
 /// The call-log line of a relayed ask's retry refused under `reason` (its state, or the work handle
 /// it is correlated under): audited as busbar's ask of its caller, rejected.
 #[must_use]
-pub fn retry_refused_line(entry: &ToolEntry, reason: &str) -> CallLine {
+pub fn retry_refused_line(entry: &ToolEntry, reason: &'static str) -> CallLine {
     CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason).asking(false)
 }
 
 /// An upstream ask busbar declined: `403`, `-32000`, the refusal's words and reason.
 #[must_use]
 pub fn ask_refused(admitted: &AdmittedCall, refusal: &AskRefusal) -> Settled {
-    forbidden(admitted, refusal.to_string(), refusal.audit_reason())
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a declined ask is refused in words"
+    )]
+    let message: String = refusal.to_string();
+    forbidden(admitted, message, refusal.audit_reason())
 }
 
 /// `admitted`'s call refused after it went out: `403`, `-32000`, `message` and `reason`.
-fn forbidden(admitted: &AdmittedCall, message: String, reason: &str) -> Settled {
+fn forbidden(admitted: &AdmittedCall, message: String, reason: &'static str) -> Settled {
     Settled::Answer {
         status: STATUS_FORBIDDEN,
         body: catalogue_refusal(STATUS_FORBIDDEN, &admitted.id, message, reason).body(),
@@ -1716,7 +1918,11 @@ fn forbidden(admitted: &AdmittedCall, message: String, reason: &str) -> Settled 
 /// (Law 11).
 fn completed(admitted: &AdmittedCall, value: &Value, body: &[u8]) -> Settled {
     if let Some(field) = upstream_ask_field(value) {
-        let message = format!(
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a complete result carrying an ask is refused naming the field"
+        )]
+        let message: String = format!(
             "MCP server `{}` answered with a complete result that still carries an ask's \
              `{field}`. An upstream's ask is relayed to you only as an input-required \
              result, under the operator's grant; this answer is neither a complete result \
@@ -1749,7 +1955,9 @@ fn completed(admitted: &AdmittedCall, value: &Value, body: &[u8]) -> Settled {
 /// under the caller's id.
 fn relayed(id: &Value, value: &Value, body: &[u8]) -> Vec<u8> {
     let Some(sent) = result_bytes(body) else {
-        return complete(id, value.clone());
+        // busbar:expect(bp::clone_alloc, reason = "error: a body whose result span cannot be read is re-serialized")
+        let value = value.clone();
+        return complete(id, value);
     };
     let result = match sent.trim_start().strip_prefix('{') {
         Some(members) if value.get("resultType").is_none() => {

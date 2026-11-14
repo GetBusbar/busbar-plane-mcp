@@ -45,6 +45,7 @@ base64 = { workspace = true }
 # Same source dependencies for ordinary actual-private-code integration tests.
 serde = { workspace = true }
 indexmap = { workspace = true }
+foldhash = { workspace = true }
 jsonschema = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
