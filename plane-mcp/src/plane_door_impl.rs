@@ -1627,12 +1627,15 @@ impl crate::ask::Seal for DoorSeal<'_> {
 
             std::task::Poll::Ready(Ok(won)) => won,
 
-            // No record store: degrade to the per-node in-memory ledger.
-            std::task::Poll::Ready(Err(ServiceError::Unserved)) => true,
-            // The store actively refused the claim (quota, permission): do not
-            // treat this as won — the fleet-wide single-use guarantee is lost.
-            std::task::Poll::Ready(Err(ServiceError::Declined(Outcome::Refused))) => false,
-
+            // The host keeps no claim ledger for this instance: it serves no `records.claim`
+            // (UNSERVED), or it REFUSES the claim because no store is bound or the instance is
+            // granted none. Single use is then the per-node ledger's, which reserved this
+            // nonce above: the documented posture of a deployment with no shared store.
+            std::task::Poll::Ready(Err(
+                ServiceError::Unserved | ServiceError::Declined(Outcome::Refused),
+            )) => true,
+            // A bound store that could not take the claim (its queue full, its write failed)
+            // answers FAILED: never won, so the fleet-wide single-use guarantee holds.
             std::task::Poll::Ready(Err(_)) => false,
         }
     }
