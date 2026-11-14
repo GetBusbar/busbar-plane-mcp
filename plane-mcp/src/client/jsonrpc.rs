@@ -173,10 +173,6 @@ impl ToolPages {
 
     /// Validate and retain one page, refusing loops, duplicate tools and malformed lists.
     pub fn take(&mut self, mut result: serde_json::Value) -> Result<Paged, String> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refused page is reported in words"
-        )]
         let refused = |why: &str| why.to_string();
         crate::trust::validate_tools(&result)?;
         let next = match result.get("nextCursor") {
@@ -212,10 +208,6 @@ impl ToolPages {
                 .and_then(serde_json::Value::as_str)
                 .expect("observe checked names");
             if !self.names.insert(name.to_string()) {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: a duplicate tool is refused by name"
-                )]
                 let refusal: String = format!("the tool list names `{name}` more than once");
                 return Err(refusal);
             }
@@ -254,10 +246,6 @@ pub fn next_list_request(
     template: &OutboundRequest,
     cursor: &str,
 ) -> Result<OutboundRequest, String> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an outgoing list that cannot be paged is reported in words"
-    )]
     let refused = |why: &str| why.to_string();
     let mut body: serde_json::Value = crate::codec::wire_json::parse(&template.body)
         .map_err(|_| refused("the outgoing tools/list is not JSON"))?;
@@ -400,10 +388,6 @@ pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome
     use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply};
 
     let Ok(value) = crate::codec::wire_json::parse(body) else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a body that is not JSON is reported in words"
-        )]
         let reason: String = "upstream response is not valid JSON".to_string();
         return RpcOutcome::Malformed(reason);
     };
@@ -421,10 +405,6 @@ pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome
             Some(code) => RpcOutcome::Error { code, message },
 
             None => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: an error object without an integer code is reported in words"
-                )]
                 let reason: String =
                     format!("upstream error object has no integer `code` (message: {message})");
                 RpcOutcome::Malformed(reason)

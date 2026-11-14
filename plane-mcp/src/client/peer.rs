@@ -142,20 +142,12 @@ pub fn classify(value: &serde_json::Value) -> Option<ServerMessage> {
         return Some(ServerMessage::Notification(n));
     }
     let Some(id) = obj.get("id").cloned() else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a notification of an unknown method is reported by name"
-        )]
         let method: String = method.to_string();
         return Some(ServerMessage::UnknownNotification(method));
     };
     Some(match request_of(method) {
         Some(verb) => ServerMessage::Request { id, verb },
         None => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a request of an unknown method is refused by name"
-            )]
             let method: String = method.to_string();
             ServerMessage::UnknownRequest { id, method }
         }
@@ -203,10 +195,6 @@ pub fn answer(
         return None;
     }
     let kind = ask.key();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an ungranted ask is refused naming the server and the grant"
-    )]
     let message: String = format!(
         "server `{server}` asked for `{kind}` and its registry entry carries no `{kind}` \
          grant, so the ask is not relayed to busbar's caller. Set \
@@ -219,7 +207,6 @@ pub fn answer(
 /// A REFUSAL of an ask of the child's own: `-32001`, `message`, and the audit reason word in `data`.
 pub fn refused(id: &serde_json::Value, reason: &str, message: String) -> serde_json::Value {
     let data = serde_json::json!({ "reason": reason });
-    // busbar:expect(bp::clone_alloc, reason = "error: a refusal's body echoes the request id")
     let id = id.clone();
     error_body(id, ASK_REFUSED, &message, Some(data))
 }
@@ -227,16 +214,11 @@ pub fn refused(id: &serde_json::Value, reason: &str, message: String) -> serde_j
 /// The `-32601` a child gets for a request busbar does not implement: answered, never dropped (a
 /// dropped request is a child blocked on a reply forever).
 pub fn method_not_found(id: &serde_json::Value, method: &str) -> serde_json::Value {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an unimplemented method is refused by name"
-    )]
     let message: String = format!(
         "busbar's MCP client leg does not implement `{method}`; it answers `ping` and gates \
          `roots/list`, `sampling/createMessage` and `elicitation/create` on the operator's \
          per-server grants."
     );
-    // busbar:expect(bp::clone_alloc, reason = "error: a refusal's body echoes the request id")
     let id = id.clone();
     error_body(id, CODE_METHOD_NOT_FOUND, &message, None)
 }

@@ -35,10 +35,10 @@ fn a_newer_host_ask_still_replaces_the_local_live_view() {
     let mut host = local.clone();
     host.status = Status::InputRequired;
     host.updated_ms = 101;
-    host.input_requests = indexmap::IndexMap::from([(
+    host.input_requests = vec![(
         "confirm".to_string(),
         json!({"method":"elicitation/create"}),
-    )]);
+    )];
     local.hosted(host.clone());
     assert_eq!(local.status(), Status::InputRequired);
     assert_eq!(
@@ -51,10 +51,10 @@ fn a_newer_host_ask_still_replaces_the_local_live_view() {
 fn an_equal_clock_partial_answer_is_not_replaced_by_older_records() {
     let mut local = Task::new("task", "alice", 7, "digest", 100);
     local.status = Status::InputRequired;
-    local.input_requests = indexmap::IndexMap::from([
+    local.input_requests = vec![
         ("one".to_string(), json!({})),
         ("two".to_string(), json!({})),
-    ]);
+    ];
     let stale = local.clone();
     let answers = json!({"one":"accepted"}).as_object().unwrap().clone();
     assert!(local.deliver(&answers, 100));
@@ -67,7 +67,7 @@ fn an_equal_clock_partial_answer_is_not_replaced_by_older_records() {
 fn a_taken_resume_keeps_its_equal_clock_acknowledged_state() {
     let mut local = Task::new("task", "alice", 7, "digest", 100);
     local.status = Status::InputRequired;
-    local.input_requests = indexmap::IndexMap::from([("one".to_string(), json!({}))]);
+    local.input_requests = vec![("one".to_string(), json!({}))];
     local.asked = Some((0, json!({"name":"tool"})));
     let stale = local.clone();
     assert!(local.deliver(&json!({"one":"accepted"}).as_object().unwrap().clone(), 100));
@@ -83,7 +83,7 @@ fn equal_clock_host_progress_is_read_when_no_update_was_accepted() {
     let mut local = Task::new("task", "alice", 7, "digest", 100);
     let mut host = local.clone();
     host.status = Status::InputRequired;
-    host.input_requests = indexmap::IndexMap::from([("one".to_string(), json!({}))]);
+    host.input_requests = vec![("one".to_string(), json!({}))];
     local.hosted(host);
     assert_eq!(local.status(), Status::InputRequired);
     assert_eq!(local.detailed()["inputRequests"], json!({"one":{}}));

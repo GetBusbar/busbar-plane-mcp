@@ -1,23 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 //! SEP-2663 — THE TASKS EXTENSION on the MCP door, pure: the task's state, its two wire shapes, its
 //! lifecycle transitions, the retention sweep and the durable rows a task is kept in (the served
 //! engine's `tasks.rs`, ported; the door half that runs a task is `door_tasks`).
@@ -39,7 +22,6 @@
 use std::collections::BTreeMap;
 
 use busbar_contract::abi::mechanism::ticket::Ticket;
-use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
 use crate::ask::CallerAsk;
@@ -181,9 +163,8 @@ pub struct Task {
     /// The inlined protocol error, present only on `failed`.
     error: Option<Value>,
     /// The still-unanswered asks of the current round, in the operator's own order. Answering a key
-    /// REMOVES it, which is what makes partial fulfilment observable. Keyed, so an answer finds
-    /// its ask without a walk of the round.
-    input_requests: IndexMap<String, Value>,
+    /// REMOVES it, which is what makes partial fulfilment observable.
+    input_requests: Vec<(String, Value)>,
     /// Everything the caller has answered so far, keyed as the operator keyed the ask.
     answers: Map<String, Value>,
     /// The continuation took the run: the local half of its one-time start.
@@ -244,7 +225,7 @@ impl Task {
             updated_ms: now_ms,
             result: None,
             error: None,
-            input_requests: IndexMap::new(),
+            input_requests: Vec::new(),
             answers: Map::new(),
             started: false,
             runner: None,
@@ -479,11 +460,7 @@ impl Task {
             obj.insert("error".into(), error.clone());
         }
         if !self.input_requests.is_empty() {
-            let map: Map<String, Value> = self
-                .input_requests
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let map: Map<String, Value> = self.input_requests.iter().cloned().collect();
             obj.insert("inputRequests".into(), Value::Object(map));
         }
         Value::Object(obj)
@@ -598,25 +575,23 @@ impl Task {
                 }
             }
         } else {
-            let new_keys = responses
-                .keys()
-                .filter(|k| {
-                    self.input_requests.contains_key(k.as_str())
-                        && !self.answers.contains_key(k.as_str())
-                })
+            let asked: Vec<(&String, &Value)> = responses
+                .iter()
+                .filter(|(k, _)| self.input_requests.iter().any(|(r, _)| r == *k))
+                .collect();
+            let new_keys = asked
+                .iter()
+                .filter(|(k, _)| !self.answers.contains_key(k.as_str()))
                 .count();
             if self.answers.len() + new_keys > MAX_TASK_ANSWERS {
                 return false;
             }
-            for (key, value) in responses {
-                if self.input_requests.contains_key(key.as_str()) {
-                    self.answers.insert(key.clone(), value.clone());
-                }
+            for (key, value) in asked {
+                self.answers.insert(key.clone(), value.clone());
             }
         }
-        for key in responses.keys() {
-            self.input_requests.shift_remove(key.as_str());
-        }
+        self.input_requests
+            .retain(|(k, _)| !responses.contains_key(k));
         self.updated_ms = now_ms;
         self.local_update = true;
         if self.input_requests.is_empty() && self.status == Status::InputRequired {

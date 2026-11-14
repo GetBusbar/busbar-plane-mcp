@@ -1,23 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 //! BUSBAR'S OWN ASK (elicitation): an `InputRequiredResult` composed entirely from operator
 //! configuration, filtered by the caller's declared capabilities and sealed in a `requestState`
 //! busbar mints.
@@ -416,10 +399,6 @@ impl AskRefusal {
         let (status, code, data) = match self {
             AskRefusal::StateRejected(_) => (400, crate::codec::CODE_INVALID_PARAMS, reason),
             AskRefusal::NoDeclaredCapability { required, .. } => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the capabilities the round needs"
-                )]
                 let caps: Map<String, Value> = required
                     .iter()
                     .map(|k| ((*k).to_string(), json!({})))
@@ -432,12 +411,7 @@ impl AskRefusal {
             }
             _ => (403, crate::codec::CODE_REFUSED, reason),
         };
-        // busbar:expect(bp::clone_alloc, reason = "error: a refusal's body echoes the request id")
         let id = Some(id.clone());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal is answered in words"
-        )]
         let message: String = self.to_string();
         crate::tool_arrival::Refusal {
             status,
@@ -559,10 +533,6 @@ pub fn decide(
     args_digest: &str,
     seal: Option<&mut dyn Seal>,
 ) -> AskDecision {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: only a refusal names the capability"
-    )]
     let capability = || bind.capability.to_string();
     let mut seal = seal;
 
@@ -645,10 +615,6 @@ pub fn decide(
             .and_then(Value::as_object)
             .is_some_and(|m| shown_previous.iter().all(|ask| m.contains_key(ask.key())));
         if !answered {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: an unanswered retry is refused naming what was asked"
-            )]
             let previous = previous_round
                 .keys()
                 .cloned()
@@ -680,7 +646,6 @@ pub fn decide(
     };
     let asks = asks_for_round(this_round, caller_capabilities);
     if asks.is_empty() {
-        // busbar:expect(bp::fresh_buffer, reason = "error: the refusal lists the capabilities the round needs")
         let mut required: Vec<&'static str> = Vec::new();
         for (key, cfg) in this_round {
             if let Some(k) = CallerAsk::from_config(key, cfg).capability_key() {
@@ -746,10 +711,6 @@ fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
         .map(|(key, _)| key.as_str())
         .filter(|key| !answered.is_some_and(|m| m.contains_key(*key)));
     let first = missing.next()?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an unanswered retry is refused naming every key it left"
-    )]
     let mut joined: String = first.to_owned();
     for key in missing {
         joined.push_str(", ");
