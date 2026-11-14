@@ -523,9 +523,6 @@ pub struct McpServerDefCfg {
     /// The server-initiated request grants. Absent ⇒ all denied.
     #[serde(default)]
     pub grants: crate::client::jsonrpc::ServerRequestGrants,
-    /// Whether this upstream may live on a private / loopback / CGNAT address. Metadata stays refused.
-    #[serde(default)]
-    pub allow_private: bool,
     /// RFC 8693 token exchange for this upstream; absent = no credential. The scope is derived per call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_exchange: Option<TokenExchangeCfg>,
@@ -593,7 +590,7 @@ impl McpOAuthCfg {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenExchangeCfg {
-    /// The operator's authorization server token endpoint (HTTPS, or HTTP with explicit `allow_private`, vetted at boot).
+    /// The operator's authorization server token endpoint (HTTPS, or HTTP to a loopback host, vetted at boot).
     pub token_url: String,
     /// BUSBAR'S OWN token, the subject of the exchange, never the caller's.
     pub subject_token: busbar_contract::secret_ref::SecretRef,
@@ -653,6 +650,31 @@ impl std::fmt::Debug for ChildEnvValue {
             ChildEnvValue::Plain(_) => f.write_str("Plain(<redacted>)"),
             ChildEnvValue::Secret(r) => f.debug_tuple("Secret").field(r).finish(),
         }
+    }
+}
+
+/// Whether `url` is plaintext `http://` to a LOOPBACK host (`localhost`, `*.localhost`, `127/8`,
+/// `::1`): the one plaintext a registration's own URL may use at 1.6.0. Every other host needs
+/// https; a per-destination plaintext opt-in in core's `advanced.allow_destinations` arrives later.
+pub(crate) fn http_to_loopback(url: &str) -> bool {
+    let Ok(parts) = busbar_contract::net::parse_url(url) else {
+        return false;
+    };
+    if !parts.scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let host = parts
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    match busbar_contract::net::host_ip(&host) {
+        Some(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Some(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => host == "localhost" || host.ends_with(".localhost"),
     }
 }
 
@@ -956,11 +978,6 @@ fn validate_endpoint(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
             def.upstream_credentials.is_some(),
             "`upstream_credentials:` selects how busbar credentials a NETWORK hop, and \
              `transport: stdio` makes none. A child process's credential belongs in `env:`.",
-        ),
-        (
-            def.allow_private,
-            "`allow_private:` widens the addressing check for a network hop, and \
-             `transport: stdio` makes none. Drop it.",
         ),
     ] {
         if set {
@@ -1279,12 +1296,11 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
     }
 
     if let Some(tx) = &def.token_exchange {
-        let private_ok = def.allow_private && tx.token_url.starts_with("http://");
-        if !(tx.token_url.starts_with("https://") || private_ok) {
+        if !(tx.token_url.starts_with("https://") || http_to_loopback(&tx.token_url)) {
             return Err(format!(
                 "{at}: `token_exchange.token_url:` must be https (it receives busbar's own subject \
-                 token); plaintext http is permitted only on a registration that also sets \
-                 `allow_private: true`. Got `{}`.",
+                 token); plaintext http is permitted only to a loopback host (`localhost`, \
+                 `127.0.0.1`, `[::1]`). Got `{}`.",
                 url_for_display(&tx.token_url)
             ));
         }

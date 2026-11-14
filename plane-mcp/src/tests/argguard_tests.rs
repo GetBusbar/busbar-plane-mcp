@@ -335,7 +335,7 @@ fn the_encodings_the_transport_guard_handles_are_refused_in_arguments_too() {
 /// same split `super::ssrf` draws, and it has to be the same one — an operator saying "this server
 /// is on our internal network" has said nothing about the credential-vending endpoint.
 #[test]
-fn allow_private_admits_internal_hosts_and_never_admits_metadata() {
+fn a_judge_admitting_internal_hosts_never_admits_metadata() {
     assert!(matches!(
         guard(
             &nested_uri_schema(),
@@ -369,7 +369,7 @@ fn allow_private_admits_internal_hosts_and_never_admits_metadata() {
             .expect_err("metadata is refused under every policy");
         assert!(
             matches!(err.why, ArgWhy::CloudMetadata(_)),
-            "`{url}` under allow_private: {err:?}"
+            "`{url}` under a judge admitting internal hosts: {err:?}"
         );
     }
 

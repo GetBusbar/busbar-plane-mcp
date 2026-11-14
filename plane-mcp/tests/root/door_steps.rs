@@ -2186,7 +2186,7 @@ pub(crate) mod tool_door {
         busbar_contract::yaml::from_str(&format!(
             "fs:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  \
              pin: {{ mechanism: cert_spki, key: \"{pin}\" }}\n  \
-             allow_private: true\n  aud: \"https://127.0.0.1:{port}\"\n  \
+             aud: \"https://127.0.0.1:{port}\"\n  \
              token_exchange:\n    token_url: \"{TOKEN_URL}\"\n    \
              subject_token: {{ env: {SUBJECT_VAR} }}\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{}\" }}\n    \

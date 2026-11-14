@@ -36,13 +36,18 @@ Off by default: a document that writes neither section below never uses the plan
     Plaintext HTTP and stdio reject `tls:` rather than silently ignoring it. An absent `tls:` keeps
     existing trust unchanged. `client_identity` stays at its existing sibling location; there is no
     nested `tls.client_identity` spelling.
-    The bundle does not widen `allow_private` or another server's trust. Changing it on reload
+    The bundle does not widen the destination policy or another server's trust. Changing it on reload
     changes new connections; retained work keeps its previous generation's scoped trust until it ends.
   - `<id>.tools_allow`, `prompts_allow`, `resources_allow`, `resource_templates_allow`: what it may
     publish.
-  - `<id>.verify_ttl`, `timeout`, `aud`, `grants`, `allow_private`, `token_exchange`,
+  - `<id>.verify_ttl`, `timeout`, `aud`, `grants`, `token_exchange`,
     `max_input_required_rounds`, `max_caller_ask_rounds`, `sampling_bounds`,
     `upstream_credentials`, `hooks`: the per-server rules.
+  - Private destinations: one core setting, `advanced.allow_destinations`, governs every outbound
+    connection. The per-server `allow_private` is retired (core refuses it, BUSBAR-3135;
+    `busbar --migrate-config` moves it). A host a tool argument names is always judged strictly:
+    it is never admitted to a private, loopback or cloud-metadata address. `token_exchange.token_url`
+    is `https://`, or `http://` to a loopback host only.
   - `tools.hooks`: hooks attached to every server; `tools.upstream_credentials: own`: the default
     credential mode. `passthrough` is refused both here and per server: upstream access must use
     the server's own credential or its configured token exchange.

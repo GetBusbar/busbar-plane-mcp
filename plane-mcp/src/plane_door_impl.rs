@@ -1462,25 +1462,17 @@ fn ask_entitlements(
 
 /// The kernel's destination judge on a host a call's arguments name (`dest.judge`, called where
 /// the argument guard runs): the deployment's egress rules under its default class, private
-/// reach refused outright for a registration that was granted none (`allow_private`, as
-/// `DEST_REFUSE_PRIVATE`).
+/// reach ALWAYS refused (`DEST_REFUSE_PRIVATE`). A tool argument is content a caller or an
+/// upstream wrote, never operator configuration, so no registration and no allowlist entry widens
+/// it.
 fn dest_verdict(
     services: StaticServices,
     handle: CompletionHandle,
-    held: &Held,
-    entry: &crate::catalogue::ToolEntry,
+    _held: &Held,
+    _entry: &crate::catalogue::ToolEntry,
     dest: &str,
 ) -> Option<u64> {
-    let reach = held
-        .section
-        .servers
-        .get(&entry.server)
-        .is_some_and(|d| d.allow_private);
-    let flags = if reach {
-        0
-    } else {
-        busbar_contract::abi::host::service::DEST_REFUSE_PRIVATE
-    };
+    let flags = busbar_contract::abi::host::service::DEST_REFUSE_PRIVATE;
     let class = busbar_contract::abi::host::conn::connector::EGRESS_DEFAULT;
     match services.dest_judge_as(handle, dest, class, flags, None) {
         std::task::Poll::Ready(Ok(judged)) => Some(judged.verdict),

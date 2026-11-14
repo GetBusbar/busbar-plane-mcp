@@ -555,10 +555,6 @@
             "roots": false
           }
         },
-        "allow_private": {
-          "type": "boolean",
-          "default": false
-        },
         "token_exchange": {
           "anyOf": [
             {
@@ -750,9 +746,6 @@
                     ]
                   }
                 }
-              },
-              "allow_private": {
-                "const": false
               },
               "token_exchange": {
                 "type": "null"
@@ -947,21 +940,12 @@
           }
         },
         {
-          "if": {
-            "properties": {
-              "allow_private": {
-                "const": false
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "token_exchange": {
-                "properties": {
-                  "token_url": {
-                    "type": "string",
-                    "pattern": "^https://"
-                  }
+          "properties": {
+            "token_exchange": {
+              "properties": {
+                "token_url": {
+                  "type": "string",
+                  "pattern": "^(https://|http://(localhost|127\\.[0-9.]+|\\[::1\\])(:[0-9]+)?(/|$))"
                 }
               }
             }

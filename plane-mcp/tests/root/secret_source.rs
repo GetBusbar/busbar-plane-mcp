@@ -145,12 +145,8 @@ fn exchange_section(
     secret: &SourceFixture,
 ) -> busbar_contract::yaml::Value {
     let mut tools = server.section();
-    *tools.at_mut("fs").at_mut("allow_private") = true.into();
-    *tools.at_mut("fs").at_mut("aud") = format!("https://127.0.0.1:{}", server.port).into();
-    *tools
-        .at_mut("fs")
-        .at_mut("tools_allow")
-        .at_mut("write_file") = busbar_contract::yaml::from_str(&format!(
+    tools["fs"]["aud"] = format!("https://127.0.0.1:{}", server.port).into();
+    tools["fs"]["tools_allow"]["write_file"] = serde_yaml::from_str(&format!(
         "{{ schema_hash: \"{}\" }}",
         surface("write_digest"),
     ))

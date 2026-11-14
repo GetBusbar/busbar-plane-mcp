@@ -7,8 +7,7 @@
 use busbar_contract::abi::mechanism::call::AbiStr;
 use busbar_contract::abi::plane::check::check_tail;
 use busbar_contract::abi::plane::{
-    CLAIM_EXACT, CLAIM_OPEN, MECHANISM_PEER_KEY, MECHANISM_ROOT, TRUST_PIN, TRUST_PRIVATE_REACH,
-    TRUST_REVERIFY_TTL,
+    CLAIM_EXACT, CLAIM_OPEN, MECHANISM_PEER_KEY, MECHANISM_ROOT, TRUST_PIN, TRUST_REVERIFY_TTL,
 };
 
 use super::test_support::read_tools_section;
@@ -48,7 +47,6 @@ fn text(a: AbiStr) -> String {
     [
         "pin",
         "verify_ttl",
-        "allow_private",
         crate::tools_config::TOOL_APPROVALS_KEY,
         crate::tools_config::TOOL_APPROVAL_FIELD,
         crate::tools_config::DEFAULT_MCP_VERIFY_TTL,
@@ -92,11 +90,6 @@ fn the_tails_trust_keys_are_the_grammars() {
                 "verify_ttl".to_string(),
                 TRUST_REVERIFY_TTL,
                 crate::tools_config::DEFAULT_MCP_VERIFY_TTL.to_string()
-            ),
-            (
-                "allow_private".to_string(),
-                TRUST_PRIVATE_REACH,
-                String::new()
             ),
             (
                 crate::tools_config::TOOL_APPROVALS_KEY.to_string(),

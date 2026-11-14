@@ -15,8 +15,7 @@ use std::time::Duration;
 
 fn member(server: &TlsToolServer) -> Value {
     let mut tools = server.section();
-    *tools.at_mut("fs").at_mut("allow_private") = Value::Bool(true);
-    *tools.at_mut("fs").at_mut("tls") = busbar_contract::yaml::to_value(serde_json::json!({
+    tools["fs"]["tls"] = serde_yaml::to_value(serde_json::json!({
         "ca_cert_pem": server.ca_pem,
     }))
     .unwrap();
@@ -99,7 +98,6 @@ async fn member_ca_does_not_allow_missing_wrong_roots_or_a_wrong_spki() {
     let (instance, tools) = match case.as_str() {
         "missing" => {
             let mut tools = server.section();
-            *tools.at_mut("fs").at_mut("allow_private") = Value::Bool(true);
             ("member-ca-missing-root", tools)
         }
         "wrong-root" => {
@@ -295,8 +293,7 @@ async fn member_ca_is_scoped_to_members_and_separately_built_root_owners() {
     let _one = crate::root::PUBLISHING.lock().await;
     let mut server = TlsToolServer::member_ca_fixture("127.0.0.1", false, false).await;
     let mut tools = member(&server);
-    *tools.at_mut("other") = server.section().at("fs").clone();
-    *tools.at_mut("other").at_mut("allow_private") = Value::Bool(true);
+    tools["other"] = server.section()["fs"].clone();
     let first = root_rig("member-ca-isolation-first", server.port, tools)
         .await
         .unwrap();
@@ -307,7 +304,6 @@ async fn member_ca_is_scoped_to_members_and_separately_built_root_owners() {
     refused_before_http(&first, &mut server, "other_read_file").await;
 
     let mut untrusted = server.section();
-    *untrusted.at_mut("fs").at_mut("allow_private") = Value::Bool(true);
 
     let before = server.http_bytes.load(Ordering::SeqCst);
     let port = server.port;

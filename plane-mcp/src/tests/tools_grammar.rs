@@ -1230,7 +1230,6 @@ fn tls_pins_refuse_plaintext_endpoints_with_their_wire_token() {
     for mechanism in ["cert_spki", "mtls"] {
         let error = grammar(json!({"fs": {
             "url": "http://127.0.0.1/mcp",
-            "allow_private": true,
             "pin": {"mechanism": mechanism, "key": "AAAA"}
         }}))
         .expect_err("a TLS pin cannot authenticate a plaintext endpoint");
@@ -1239,5 +1238,44 @@ fn tls_pins_refuse_plaintext_endpoints_with_their_wire_token() {
             "{error}"
         );
         assert!(error.contains("no TLS handshake to verify"), "{error}");
+    }
+}
+
+/// `token_exchange.token_url:` is https, or plaintext http to a LOOPBACK host only: the retired
+/// `allow_private` no longer lifts the scheme gate, and no other host is plaintext at 1.6.0.
+#[test]
+fn a_plaintext_token_url_is_admitted_only_to_loopback() {
+    let with = |token_url: &str| {
+        json!({"fs": {
+            "url": "https://tools.internal/mcp",
+            "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+            "aud": "https://tools.internal",
+            "token_exchange": {
+                "token_url": token_url,
+                "subject_token": {"module": "fixture-env-source", "settings": {"name": "BUSBAR_SUBJECT"}},
+            },
+            "tools_allow": { "read_file": {} },
+        }})
+    };
+    for loopback in [
+        "http://127.0.0.1:8443/token",
+        "http://localhost/token",
+        "http://LOCALHOST./token",
+        "http://[::1]:9/token",
+        "https://as.internal/token",
+    ] {
+        assert!(door_validate(&with(loopback)).is_ok(), "{loopback}");
+    }
+    for refused in [
+        "http://10.0.0.5/token",
+        "http://as.internal/token",
+        "http://as.example.com/token",
+        "http://localhost.evil.test/token",
+    ] {
+        let err = door_validate(&with(refused)).expect_err(refused);
+        assert!(
+            err.contains("plaintext http is permitted only to a loopback host"),
+            "{refused}: {err}"
+        );
     }
 }

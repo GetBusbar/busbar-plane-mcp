@@ -13,9 +13,8 @@ use tool_door::{send, try_rig_tools, Rig, TlsToolServer, CALL};
 
 fn tools(server: &TlsToolServer) -> busbar_contract::yaml::Value {
     let mut tools = server.section();
-    *tools.at_mut("fs").at_mut("allow_private") = true.into();
-    *tools.at_mut("fs").at_mut("tls") =
-        busbar_contract::yaml::to_value(serde_json::json!({"ca_cert_pem":server.ca_pem})).unwrap();
+    tools["fs"]["tls"] =
+        serde_yaml::to_value(serde_json::json!({"ca_cert_pem":server.ca_pem})).unwrap();
     tools
 }
 

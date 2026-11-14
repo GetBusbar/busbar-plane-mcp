@@ -2052,11 +2052,11 @@ fn a_tasks_call_to_a_pool_twin_the_caller_is_not_granted_is_never_sent() {
     assert_failed(&get(&d, 3, &task), "not a tool this server exposes");
 }
 
-/// M2-1 [HIGH], the pool's twin: the arguments the continuation sends to the twin are
-/// judged under the twin's own registration (its private reach), as the synchronous call
-/// judges the twin it admits.
+/// A tool argument naming a private host is refused whatever is configured: `dest.judge` is
+/// always asked with `DEST_REFUSE_PRIVATE` (a tool argument is content, never operator
+/// configuration), so neither the registration nor its pool twin is ever sent it.
 #[test]
-fn a_tasks_call_to_a_pool_twin_is_judged_under_the_twins_own_reach() {
+fn a_private_tool_argument_host_is_refused_whatever_is_configured() {
     let _serial = fresh();
     let tool = json!({"read_file": {"task_support": "required", "schema_hash": "h1"}});
     let mut s = json!({
@@ -2064,28 +2064,37 @@ fn a_tasks_call_to_a_pool_twin_is_judged_under_the_twins_own_reach() {
             "url": "https://up.example/st",
             "pin": pin(),
             "verify_ttl": "1h",
-            "allow_private": true,
             "tools_allow": tool,
         },
         "st2": {"url": "https://up.example/st2", "pin": pin(), "verify_ttl": "1h", "tools_allow": tool},
     });
     s["pools"] = json!({"p": {"members": ["st", "st2"]}});
     let d = open(&s);
-    let task = create_with(
-        &d,
-        1,
-        "st",
-        "st_read_file",
-        &json!({"from": "http://10.0.0.1/data"}),
-    );
-    let sent = run(&d, 2, "st2", &last_nested());
-    assert!(
-        !sent.far,
-        "a private address the twin may not reach was sent to it: {}",
-        sent.text()
-    );
-    let read = get(&d, 3, &task).json();
-    assert_eq!(read["result"]["status"], json!("failed"), "{read}");
+    for (unit, member) in [(1, "st"), (2, "st2")] {
+        let body = call(
+            &format!("{member}_read_file"),
+            &json!({"from": "http://10.0.0.1/data"}),
+        );
+        let arrived = d.arrive(unit, &body);
+        assert_eq!(arrived.outcome, Outcome::Ready, "{arrived:?}");
+        d.piece(unit, &Given::attempt(ALICE, member));
+        let refused = d.piece(unit, &Given::caller(ALICE, &body));
+        assert!(
+            !refused.far,
+            "a private argument host was sent to {member}: {}",
+            refused.text()
+        );
+        assert!(
+            refused.text().contains("10.0.0.1"),
+            "the refusal names the host for {member}: {}",
+            refused.text()
+        );
+        assert!(
+            refused.json()["result"]["taskId"].is_null(),
+            "no task is created for {member}: {}",
+            refused.text()
+        );
+    }
 }
 
 #[path = "support/reported_budget.rs"]
