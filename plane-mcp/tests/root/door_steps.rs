@@ -1774,6 +1774,7 @@ pub(crate) mod tool_door {
         fn commit(
             &self,
             candidate: busbar_contract::persistence::PreparedCandidate,
+            key: busbar_contract::persistence::CommitKey,
         ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>
         {
             Box::pin(async move {
@@ -1792,7 +1793,7 @@ pub(crate) mod tool_door {
                 {
                     return Err(Failure::Refused);
                 }
-                self.0.commit(candidate).await
+                self.0.commit(candidate, key).await
             })
         }
     }
