@@ -363,7 +363,10 @@ pub(super) fn arrive_keeping(
                     None,
                     value,
                 )),
-                (_, value) => SessionArrived::Stateless(Document::Read(value)),
+                (_, value) => {
+                    *parsed = Some(value);
+                    SessionArrived::Stateless
+                }
             }
         }
         _ => SessionArrived::NotAllowed,

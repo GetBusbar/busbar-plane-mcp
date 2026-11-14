@@ -1302,6 +1302,15 @@ slot!(
         if line_unit.as_ref().is_some_and(|u| u.raised) {
             session_unit = Some(door_sessions::SessionUnit::Line);
         }
+        let own_body = line_body.as_deref().or(task_body.as_deref());
+        let arrival_body = own_body.is_none() && session_body.is_none();
+        let body: &[u8] = own_body.or(session_body.as_deref()).unwrap_or(body);
+        // THE BODY IS PARSED ONCE: decided, framed, routed and kept from this one document (the
+        // session machinery's reading of the same arrival body, when it made one).
+        let value = match parsed_arrival {
+            Some(value) if arrival_body => value,
+            _ => crate::codec::wire_json::parse(body).ok(),
+        };
         // A line's or a continuation's own body implies the fields it is decided under.
         let mirrored = match (own_body, value.as_ref()) {
             (Some(_), Some(v)) => crate::codec::mirrored(v),
@@ -2890,7 +2899,7 @@ pub fn decide_ask<S: SealHost>(
         capabilities,
         retry,
         bind,
-        args_digest,
+        &|| std::borrow::Cow::Owned(crate::ask::digest_arguments(arguments)),
         seal.map(|s| s as &mut dyn crate::ask::Seal),
     )
 }

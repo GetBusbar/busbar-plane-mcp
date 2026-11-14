@@ -1087,7 +1087,7 @@ impl<'a> SchemaReferences<'a> {
             recursive: Vec::new(),
             identifier_bytes: 0,
         };
-        // The artificial retrieval URI is a constant: parsed once per process.
+        // The pinned base is a constant: read once per process, shared by every walk.
         static BASE: std::sync::OnceLock<Option<std::sync::Arc<url::Url>>> =
             std::sync::OnceLock::new();
         let base = BASE
