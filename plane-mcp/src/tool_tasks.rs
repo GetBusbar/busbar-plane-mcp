@@ -122,7 +122,7 @@ impl Status {
 
     /// The status a token names.
     #[must_use]
-    pub fn of_token(token: &str) -> Option<Self> {
+    pub(crate) fn of_token(token: &str) -> Option<Self> {
         [
             Status::Working,
             Status::InputRequired,
@@ -665,7 +665,7 @@ impl Task {
 
     /// An ACTIVE task nothing has touched for longer than [`ACTIVE_TASK_ABANDON_MS`].
     #[must_use]
-    pub fn is_abandoned(&self, now_ms: u64) -> bool {
+    pub(crate) fn is_abandoned(&self, now_ms: u64) -> bool {
         !self.status.is_terminal()
             && now_ms.saturating_sub(self.updated_ms) > ACTIVE_TASK_ABANDON_MS
     }

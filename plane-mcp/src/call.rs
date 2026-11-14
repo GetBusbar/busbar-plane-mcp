@@ -53,7 +53,7 @@ pub const REASON_TOOL_ARGUMENT_REFUSED: &str = "tool_argument_refused";
 pub const MAX_TOOL_NAME_BYTES: usize = 256;
 
 /// The call-log and audit reason of a call whose `params.name` is past [`MAX_TOOL_NAME_BYTES`].
-pub const REASON_TOOL_NAME_TOO_LONG: &str = "tool_name_too_long";
+pub(crate) const REASON_TOOL_NAME_TOO_LONG: &str = "tool_name_too_long";
 
 /// How many bytes of an oversized name its log line and audit row keep.
 const OVERSIZED_NAME_PREFIX_BYTES: usize = 64;
@@ -80,7 +80,7 @@ const STATUS_FORBIDDEN: u32 = 403;
 const STATUS_NOT_FOUND: u32 = 404;
 
 /// The call-log reason of a call refused for a mirrored-header disagreement.
-pub const REASON_CUSTOM_PARAM_MISMATCH: &str = "custom_param_mismatch";
+pub(crate) const REASON_CUSTOM_PARAM_MISMATCH: &str = "custom_param_mismatch";
 /// The call-log reason of a `task_support: required` call from a caller that declared no tasks.
 pub const REASON_TASKS_UNDECLARED: &str = "tasks_capability_undeclared";
 /// The call-log reason of an answer naming an input busbar did not ask for.
@@ -447,7 +447,7 @@ pub enum Trust {
 }
 
 /// The refusal reason of a tool the server does not offer (the catalogue's own word).
-pub const REASON_UNKNOWN_TOOL: &str = "unknown_tool";
+pub(crate) const REASON_UNKNOWN_TOOL: &str = "unknown_tool";
 
 /// THE KERNEL'S VERDICT RENDERED in this dialect's words: `None` when it serves. An item the kernel
 /// never sighted is not found (`404`, as a name the catalogue does not carry); one it knows and the
@@ -1146,7 +1146,7 @@ pub fn upstream_ask_field(value: &Value) -> Option<&'static str> {
 /// The tool-execution-error RESULT for an upstream leg that failed: `isError: true` with the
 /// failure, busbar-attributed and naming the server, in one text block.
 #[must_use]
-pub fn upstream_failure_result(server: &str, reason: &str) -> Value {
+pub(crate) fn upstream_failure_result(server: &str, reason: &str) -> Value {
     json!({
         "resultType": RESULT_TYPE_COMPLETE,
         "isError": true,

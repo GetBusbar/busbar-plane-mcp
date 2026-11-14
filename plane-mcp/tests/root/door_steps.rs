@@ -195,50 +195,9 @@ pub(crate) mod tool_door {
         (status, headers, bytes.to_vec())
     }
 
-    pub(crate) async fn tool_server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
-        tool_server_listing(Arc::new(std::sync::Mutex::new(tool_listing()))).await
-    }
-
-    pub(crate) async fn tool_server_listing(
-        tools: Arc<std::sync::Mutex<serde_json::Value>>,
-    ) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
-        tool_server_answering(Arc::new(move |request: &str| {
-            if request.contains("\"tools/list\"") {
-                let list = tools.lock().map(|t| t.clone()).unwrap_or_default();
-                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": list}})
-                    .to_string()
-            } else {
-                ANSWER.to_string()
-            }
-        }))
-        .await
-    }
-
-    pub(crate) async fn tool_server_answering(
-        answer: Arc<dyn Fn(&str) -> String + Send + Sync>,
-    ) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
-        tool_server_replying(Arc::new(move |request: &str| (200, answer(request)))).await
-    }
-
     pub(crate) type Replies = Arc<dyn Fn(&str) -> (u16, String) + Send + Sync>;
 
     pub(crate) const STALL: u16 = 0;
-
-    pub(crate) async fn tool_server_replying(
-        answer: Replies,
-    ) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a loopback port");
-        let port = listener.local_addr().expect("its address").port();
-        let (sent, heard) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(tool_connection(socket, sent.clone(), Arc::clone(&answer)));
-            }
-        });
-        (port, heard)
-    }
 
     async fn tool_request<S: tokio::io::AsyncRead + Unpin>(
         socket: &mut S,
@@ -714,17 +673,9 @@ pub(crate) mod tool_door {
         }
     }
 
-    async fn down_port() -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a loopback port");
-        listener.local_addr().expect("its address").port()
-    }
-
     pub(crate) struct Rig {
         pub(crate) router: axum::Router,
 
-        pub(crate) admin: axum::Router,
         pub(crate) gov: Arc<GovState>,
         pub(crate) app: Arc<busbar_kernel::state::App>,
         pub(crate) key: Arc<busbar_contract::records::VirtualKey>,
@@ -758,22 +709,6 @@ pub(crate) mod tool_door {
     }
 
     impl Rig {
-        async fn new(
-            instance: &'static str,
-            port: u16,
-            allowed_pools: Option<Vec<String>>,
-        ) -> Self {
-            Self::with(
-                instance,
-                port,
-                allowed_pools,
-                None,
-                None,
-                Footing::own(),
-                &|app| app,
-            )
-            .await
-        }
 
         pub(crate) async fn with(
             instance: &'static str,
@@ -1195,7 +1130,7 @@ pub(crate) mod tool_door {
                 .iter()
                 .map(|d| (d.path.clone(), d.method.as_str().to_string(), d.auth))
                 .collect();
-            let (router, admin, _handle) = busbar_kernel::build_split_routers_serving(
+            let (router, _admin, _handle) = busbar_kernel::build_split_routers_serving(
                 Arc::clone(&app),
                 doors,
                 1 << 20,
@@ -1204,7 +1139,6 @@ pub(crate) mod tool_door {
             );
             Ok(Rig {
                 router,
-                admin,
                 gov,
                 app,
                 key,
@@ -1259,33 +1193,6 @@ pub(crate) mod tool_door {
         pub(crate) fn all_ended(&self) -> bool {
             self.money_steps.open_units() == 0 && self.post.open_units() == 0
         }
-    }
-
-    pub(crate) async fn rig_with(
-        instance: &'static str,
-        port: u16,
-        allowed_pools: Option<Vec<String>>,
-        configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
-    ) -> Rig {
-        Rig::with(
-            instance,
-            port,
-            allowed_pools,
-            None,
-            None,
-            Footing::own(),
-            configure,
-        )
-        .await
-    }
-
-    pub(crate) async fn rig_on(
-        instance: &'static str,
-        port: u16,
-        tools: busbar_contract::yaml::Value,
-        footing: Footing<'_>,
-    ) -> Rig {
-        Rig::with(instance, port, None, None, Some(tools), footing, &|app| app).await
     }
 
     pub(crate) async fn rig_tools(
@@ -3047,10 +2954,6 @@ pub(crate) mod door_boundary {
             Arc::clone(slot),
         );
         app
-    }
-
-    fn slot(row: &'static PlaneDecl, port: u16) -> Arc<dyn std::any::Any + Send + Sync> {
-        slot_over(row, section(port))
     }
 
     pub(crate) fn slot_over(

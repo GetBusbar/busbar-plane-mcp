@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 use crate::statement;
 
 #[path = "../../tests/support/door_facts.rs"]
-#[allow(dead_code)]
 pub(crate) mod stated;
 
 #[test]

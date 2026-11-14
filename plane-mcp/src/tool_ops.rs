@@ -21,29 +21,6 @@
 //! of its own; the caller's answer goes back to the upstream on the same unit). A
 //! NOTIFICATION is neither: it carries no identifier, obliges no answer, and the specification
 //! forbids replying to one.
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the whole operation vocabulary is stated here; some rows are read only by the tests"
-    )
-)]
 
 use busbar_contract::ids::OpClassId;
 
@@ -90,27 +67,27 @@ pub const OP_SUBSCRIPTIONS_LISTEN: OpClassId = OpClassId::new("subscriptions_lis
 ///
 /// This is provider-initiated: the upstream sends it and busbar relays it to the caller, who answers
 /// it or not. busbar runs no completion for it and opens no unit of another plane.
-pub const OP_SAMPLING: OpClassId = OpClassId::new("sampling");
+pub(crate) const OP_SAMPLING: OpClassId = OpClassId::new("sampling");
 
 /// An upstream asking which roots it may work under, mid-call.
-pub const OP_ROOTS_LIST: OpClassId = OpClassId::new("roots_list");
+pub(crate) const OP_ROOTS_LIST: OpClassId = OpClassId::new("roots_list");
 
 /// An upstream asking the caller for something, mid-call.
-pub const OP_ELICITATION: OpClassId = OpClassId::new("elicitation");
+pub(crate) const OP_ELICITATION: OpClassId = OpClassId::new("elicitation");
 
 /// A message that obliges no answer.
 pub const OP_NOTIFICATION: OpClassId = OpClassId::new("notification");
 
 /// Authorize a caller-owned upstream connection.
-pub const OP_CONNECTION_AUTHORIZE: OpClassId = OpClassId::new("connection_authorize");
+pub(crate) const OP_CONNECTION_AUTHORIZE: OpClassId = OpClassId::new("connection_authorize");
 /// Consume its one-use OAuth callback.
-pub const OP_CONNECTION_CALLBACK: OpClassId = OpClassId::new("connection_callback");
+pub(crate) const OP_CONNECTION_CALLBACK: OpClassId = OpClassId::new("connection_callback");
 /// Rotate a caller-owned upstream credential.
-pub const OP_CONNECTION_REFRESH: OpClassId = OpClassId::new("connection_refresh");
+pub(crate) const OP_CONNECTION_REFRESH: OpClassId = OpClassId::new("connection_refresh");
 /// Withdraw upstream consent and custody.
-pub const OP_CONNECTION_REVOKE: OpClassId = OpClassId::new("connection_revoke");
+pub(crate) const OP_CONNECTION_REVOKE: OpClassId = OpClassId::new("connection_revoke");
 /// Discover the current caller's upstream tools.
-pub const OP_CONNECTION_DISCOVER: OpClassId = OpClassId::new("connection_discover");
+pub(crate) const OP_CONNECTION_DISCOVER: OpClassId = OpClassId::new("connection_discover");
 
 /// Every operation class this plane's units can be, in declaration order.
 pub const OP_CLASSES: &[OpClassId] = &[

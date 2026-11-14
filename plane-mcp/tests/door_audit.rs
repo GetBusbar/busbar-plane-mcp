@@ -3,10 +3,7 @@
 
 //! Exercises MCP clock, routing and capacity invariants through the public C ABI with host-service stand-ins.
 
-#![allow(unsafe_code, dead_code)]
-
 #[path = "support/door_facts.rs"]
-#[allow(dead_code)]
 mod door_facts;
 
 #[path = "support/invoke_projection_custody.rs"]
@@ -951,7 +948,6 @@ fn opens(section: &str) -> Option<Door> {
     };
     let f = lifecycle().open.expect("the door opens");
     // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-    #[allow(unused_unsafe)]
     let ret = unsafe {
         f(
             std::ptr::null_mut(),
@@ -1045,7 +1041,6 @@ impl Door {
         o.head = out_head::<PlaneDriveOut>();
         let f = lifecycle().drive.expect("drive");
         // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1109,7 +1104,6 @@ impl Door {
         o.head = out_head::<ArriveOut>();
         let f = ops().arrive.expect("arrive");
         // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1186,7 +1180,6 @@ impl Door {
             o.head = out_head::<OnPieceOut>();
             let f = ops().on_piece.expect("on_piece");
             // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-            #[allow(unused_unsafe)]
             let ret = unsafe {
                 f(
                     self.instance,
@@ -1458,7 +1451,6 @@ impl Door {
         o.head = out_head::<ServeOut>();
         let f = ops().serve.expect("serve");
         // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1515,7 +1507,6 @@ impl Door {
         o.head = out_head::<ArriveOut>();
         let f = ops().arrive.expect("arrive");
         // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -2104,7 +2095,6 @@ fn unitless_kernel_refusal(d: &Door, status: u32, reason: u32) -> (Outcome, u32,
     o.head = out_head::<RefusalOut>();
     let f = ops().refusal.expect("refusal");
     // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-    #[allow(unused_unsafe)]
     let ret = unsafe {
         f(
             d.instance,
