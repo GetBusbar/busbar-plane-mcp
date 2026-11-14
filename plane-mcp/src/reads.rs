@@ -13,15 +13,20 @@
 //! resources not found and not granted are one `404` + `-32602`; a uri two reachable approvals answer is
 //! `409` + `-32000` naming them.
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use serde_json::{json, Map, Value};
+use serde::ser::{SerializeSeq, Serializer};
+use serde::Serialize;
+use serde_json::{json, Value};
 
+use crate::answer::complete_typed;
 use crate::call::error;
 use crate::catalogue::{
-    complete, Catalogue, Lookup, PromptEntry, ResourceEntry, ResourceTemplateEntry,
+    Catalogue, Lookup, PromptEntry, ResourceEntry, ResourceTemplateEntry, CACHE_SCOPE, CACHE_TTL_MS,
 };
-use crate::codec::{CODE_INVALID_PARAMS, CODE_REFUSED};
+use crate::codec::{CODE_INVALID_PARAMS, CODE_REFUSED, RESULT_TYPE_COMPLETE};
 use crate::sanitize::normalise;
 use crate::tool_arrival::Refusal;
 use crate::tools_config::PromptContentCfg;
@@ -60,67 +65,148 @@ fn string_param<'a>(params: Option<&'a Value>, key: &str) -> Option<&'a str> {
 
 /// Substitute `{arg}` placeholders from `params.arguments`, in ONE pass over the template: an
 /// argument's value is never read for placeholders, and an unknown placeholder is left as written.
-/// Only string arguments substitute.
-fn substitute_arguments(template: &str, params: Option<&Value>) -> Result<String, ()> {
+/// Only string arguments substitute; with no arguments the template is the text, borrowed.
+fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result<Cow<'t, str>, ()> {
     let Some(args) = params
         .and_then(|p| p.get("arguments"))
         .and_then(Value::as_object)
     else {
         return (template.len() <= MAX_RENDER_BYTES)
-            .then(|| template.to_string())
+            .then_some(Cow::Borrowed(template))
             .ok_or(());
     };
-    substitute_with(template, |name| args.get(name).and_then(Value::as_str))
+    substitute_with(template, |name| args.get(name).and_then(Value::as_str)).map(Cow::Owned)
 }
 
 /// The `messages` a prompt renders, in whichever form the operator declared: substituted first,
-/// normalised second.
-fn render_messages(prompt: &PromptEntry, params: Option<&Value>) -> Result<Vec<Value>, ()> {
-    let mut remaining = MAX_RENDER_BYTES;
-    let mut render = |s: &str| {
-        let text = substitute_arguments(s, params)?;
-        remaining = remaining.checked_sub(text.len()).ok_or(())?;
-        Ok::<_, ()>(normalise(&text))
-    };
-    if prompt.messages.is_empty() {
-        return Ok(vec![json!({
-            "role": "user",
-            "content": {
-                "type": "text",
-                "text": render(prompt.template.as_deref().unwrap_or(""))?,
-            },
-        })]);
-    }
-    prompt
-        .messages
-        .iter()
-        .map(|m| {
-            let content = match &m.content {
-                PromptContentCfg::Text { text } => json!({ "type": "text", "text": render(text)? }),
-                PromptContentCfg::Image { data, mime_type } => {
-                    json!({ "type": "image", "data": data, "mimeType": mime_type })
-                }
-                PromptContentCfg::Audio { data, mime_type } => {
-                    json!({ "type": "audio", "data": data, "mimeType": mime_type })
-                }
-                PromptContentCfg::Resource { resource } => {
-                    let mut r = Map::new();
-                    r.insert("uri".into(), render(&resource.uri)?.into());
-                    if let Some(m) = &resource.mime_type {
-                        r.insert("mimeType".into(), m.clone().into());
-                    }
-                    if let Some(t) = &resource.text {
-                        r.insert("text".into(), render(t)?.into());
-                    }
-                    if let Some(b) = &resource.blob {
-                        r.insert("blob".into(), b.clone().into());
-                    }
-                    json!({ "type": "resource", "resource": r })
-                }
-            };
-            Ok(json!({ "role": m.role, "content": content }))
+/// normalised second, each text as it is written. A text past the rendering bound fails the write
+/// and marks `failed`, which the answer reads as its refusal.
+struct Messages<'a> {
+    prompt: &'a PromptEntry,
+    params: Option<&'a Value>,
+    remaining: Cell<usize>,
+    failed: Cell<bool>,
+}
+
+impl Messages<'_> {
+    fn render<E: serde::ser::Error>(&self, s: &str) -> Result<String, E> {
+        let rendered = substitute_arguments(s, self.params).ok().and_then(|text| {
+            let left = self.remaining.get().checked_sub(text.len())?;
+            self.remaining.set(left);
+            Some(normalise(&text))
+        });
+        rendered.ok_or_else(|| {
+            self.failed.set(true);
+            E::custom("the rendering byte limit")
         })
-        .collect()
+    }
+}
+
+/// One rendered message. Members in byte order.
+#[derive(Serialize)]
+struct Message<'a, C> {
+    content: C,
+    role: &'a str,
+}
+
+/// A `text` content block.
+#[derive(Serialize)]
+struct TextContent {
+    text: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// An `image` or `audio` content block.
+#[derive(Serialize)]
+struct DataContent<'a> {
+    data: &'a str,
+    #[serde(rename = "mimeType")]
+    mime_type: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// A `resource` content block.
+#[derive(Serialize)]
+struct ResourceContent<'a> {
+    resource: EmbeddedResource<'a>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// The resource a `resource` block embeds, its uri and text rendered. Members in byte order.
+#[derive(Serialize)]
+struct EmbeddedResource<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob: Option<&'a str>,
+    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    mime_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    uri: String,
+}
+
+impl Serialize for Messages<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        if self.prompt.messages.is_empty() {
+            let text = self.render::<S::Error>(self.prompt.template.as_deref().unwrap_or(""))?;
+            seq.serialize_element(&Message {
+                content: TextContent { text, kind: "text" },
+                role: "user",
+            })?;
+            return seq.end();
+        }
+        for m in &self.prompt.messages {
+            let role = m.role.as_str();
+            match &m.content {
+                PromptContentCfg::Text { text } => seq.serialize_element(&Message {
+                    content: TextContent {
+                        text: self.render::<S::Error>(text)?,
+                        kind: "text",
+                    },
+                    role,
+                })?,
+                PromptContentCfg::Image { data, mime_type } => seq.serialize_element(&Message {
+                    content: DataContent {
+                        data,
+                        mime_type,
+                        kind: "image",
+                    },
+                    role,
+                })?,
+                PromptContentCfg::Audio { data, mime_type } => seq.serialize_element(&Message {
+                    content: DataContent {
+                        data,
+                        mime_type,
+                        kind: "audio",
+                    },
+                    role,
+                })?,
+                PromptContentCfg::Resource { resource } => {
+                    let uri = self.render::<S::Error>(&resource.uri)?;
+                    let text = match &resource.text {
+                        Some(t) => Some(self.render::<S::Error>(t)?),
+                        None => None,
+                    };
+                    seq.serialize_element(&Message {
+                        content: ResourceContent {
+                            resource: EmbeddedResource {
+                                blob: resource.blob.as_deref(),
+                                mime_type: resource.mime_type.as_deref(),
+                                text,
+                                uri,
+                            },
+                            kind: "resource",
+                        },
+                        role,
+                    })?;
+                }
+            }
+        }
+        seq.end()
+    }
 }
 
 /// The prompt `params.name` names, under the caller's grants.
@@ -136,6 +222,10 @@ pub fn prompt_named<'c>(
     admit: &impl Fn(&str, &str) -> bool,
 ) -> Result<&'c PromptEntry, Refusal> {
     let Some(name) = string_param(params, "name") else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal owns its message"
+        )]
         return Err(error(
             crate::checks::STATUS,
             id,
@@ -146,42 +236,73 @@ pub fn prompt_named<'c>(
     };
     check_selector(id, name)?;
     catalogue.prompt_for(admit, name).ok_or_else(|| {
-        error(
-            STATUS_NOT_FOUND,
-            id,
-            CODE_INVALID_PARAMS,
-            format!("`{name}` is not a prompt this server exposes."),
-            None,
-        )
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal names the prompt it did not find"
+        )]
+        let message = format!("`{name}` is not a prompt this server exposes.");
+        error(STATUS_NOT_FOUND, id, CODE_INVALID_PARAMS, message, None)
     })
 }
 
-/// `prompts/get`'s answer for a prompt [`prompt_named`] found.
+/// `prompts/get`'s result. Members in byte order.
+#[derive(Serialize)]
+struct PromptResult<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    messages: Messages<'a>,
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+}
+
+/// `prompts_get`'s answer for a prompt [`prompt_named`] found.
 pub fn prompts_get(
     prompt: &PromptEntry,
     id: &Value,
     params: Option<&Value>,
 ) -> Result<Vec<u8>, Refusal> {
-    let mut result =
-        json!({"messages": render_messages(prompt, params).map_err(|()| render_refusal(id))?});
-    if let Some(description) = prompt.description.as_deref() {
-        result["description"] = normalise(description).into();
+    let result = PromptResult {
+        description: prompt.description.as_deref().map(normalise),
+        messages: Messages {
+            prompt,
+            params,
+            remaining: Cell::new(MAX_RENDER_BYTES),
+            failed: Cell::new(false),
+        },
+        result_type: RESULT_TYPE_COMPLETE,
+    };
+    let body = complete_typed(id, &result);
+    if result.messages.failed.get() {
+        return Err(render_refusal(id));
     }
-    Ok(complete(id, result))
+    Ok(body)
 }
 
 /// One `contents` entry: the uri, its media type, and the blob or else the text (normalised).
-fn content(uri: &str, mime_type: Option<&String>, blob: Option<&String>, text: &str) -> Value {
-    let mut content = Map::new();
-    content.insert("uri".into(), uri.into());
-    if let Some(m) = mime_type {
-        content.insert("mimeType".into(), m.clone().into());
+/// Members in byte order.
+#[derive(Serialize)]
+struct Content<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob: Option<&'a str>,
+    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    mime_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    uri: &'a str,
+}
+
+fn content<'a>(
+    uri: &'a str,
+    mime_type: Option<&'a String>,
+    blob: Option<&'a String>,
+    text: &str,
+) -> Content<'a> {
+    Content {
+        blob: blob.map(String::as_str),
+        mime_type: mime_type.map(String::as_str),
+        text: blob.is_none().then(|| normalise(text)),
+        uri,
     }
-    match blob {
-        Some(blob) => content.insert("blob".into(), blob.clone().into()),
-        None => content.insert("text".into(), normalise(text).into()),
-    };
-    Value::Object(content)
 }
 
 /// `template` with each `{name}` that `bindings` holds replaced by its value, in ONE pass over the
@@ -190,7 +311,6 @@ fn content(uri: &str, mime_type: Option<&String>, blob: Option<&String>, text: &
 fn substitute(template: &str, bindings: &BTreeMap<String, String>) -> Result<String, ()> {
     substitute_with(template, |name| bindings.get(name).map(String::as_str))
 }
-
 fn substitute_with<'a>(
     template: &str,
     binding: impl Fn(&str) -> Option<&'a str>,
@@ -231,32 +351,50 @@ fn substitute_with<'a>(
     Ok(out)
 }
 
-fn concrete_content(res: &ResourceEntry) -> Value {
+fn concrete_content(res: &ResourceEntry) -> Content<'_> {
     let text = res.text.as_deref().unwrap_or("");
     content(&res.uri, res.mime_type.as_ref(), res.blob.as_ref(), text)
 }
 
-fn templated_content(
-    requested: &str,
-    template: &ResourceTemplateEntry,
+fn templated_content<'a>(
+    requested: &'a str,
+    template: &'a ResourceTemplateEntry,
     bindings: &BTreeMap<String, String>,
-) -> Result<Value, ()> {
+) -> Result<Content<'a>, ()> {
     let text = substitute(template.text.as_deref().unwrap_or_default(), bindings)?;
     Ok(content(requested, template.mime_type.as_ref(), None, &text))
 }
 
 fn ambiguous(id: &Value, uri: &str, candidates: &[String]) -> Refusal {
-    error(
-        409,
-        id,
-        CODE_REFUSED,
-        format!(
-            "`{uri}` is answered by more than one approval you are granted ({}). \
-             Narrow the grant so exactly one of them applies.",
-            candidates.join(", ")
-        ),
-        Some(json!({ "reason": "resource_ambiguous", "candidates": candidates })),
-    )
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal names every approval that answered"
+    )]
+    let message = format!(
+        "`{uri}` is answered by more than one approval you are granted ({}). \
+         Narrow the grant so exactly one of them applies.",
+        candidates.join(", ")
+    );
+    #[expect(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "error: the refusal's data names every approval that answered"
+    )]
+    let data = json!({ "reason": "resource_ambiguous", "candidates": candidates });
+    error(409, id, CODE_REFUSED, message, Some(data))
+}
+
+/// `resources/read`'s result. Members in byte order.
+#[derive(Serialize)]
+struct ReadResult<'a> {
+    #[serde(rename = "cacheScope")]
+    cache_scope: &'static str,
+    contents: [Content<'a>; 1],
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+    #[serde(rename = "ttlMs")]
+    ttl_ms: i64,
 }
 
 /// `resources/read`: a concrete approval first, a template second, never a guess between two.
@@ -273,6 +411,10 @@ pub fn resources_read(
     admit: &impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<u8>, Refusal> {
     let Some(uri) = string_param(params, "uri") else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal owns its message"
+        )]
         return Err(error(
             crate::checks::STATUS,
             id,
@@ -291,18 +433,35 @@ pub fn resources_read(
             }
             Lookup::Ambiguous(candidates) => return Err(ambiguous(id, uri, &candidates)),
             Lookup::NotFound => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal names the uri it did not find"
+                )]
+                let message = format!("`{uri}` is not a resource this server exposes.");
+                #[expect(
+                    clippy::disallowed_macros,
+                    clippy::disallowed_methods,
+                    clippy::disallowed_types,
+                    reason = "error: the refusal's data names the uri it did not find"
+                )]
+                let data = json!({"uri": uri});
                 return Err(error(
                     STATUS_NOT_FOUND,
                     id,
                     CODE_INVALID_PARAMS,
-                    format!("`{uri}` is not a resource this server exposes."),
-                    Some(json!({"uri": uri})),
-                ))
+                    message,
+                    Some(data),
+                ));
             }
         },
     };
-    let result = crate::catalogue::cache_hints(json!({ "contents": [content] }));
-    Ok(complete(id, result))
+    let result = ReadResult {
+        cache_scope: CACHE_SCOPE,
+        contents: [content],
+        result_type: RESULT_TYPE_COMPLETE,
+        ttl_ms: CACHE_TTL_MS,
+    };
+    Ok(complete_typed(id, &result))
 }
 
 #[cfg(test)]

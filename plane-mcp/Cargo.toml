@@ -32,6 +32,8 @@ busbar-contract = { workspace = true }
 # (owner PLUGIN LIBRARIES ruling, 2026-09-28).
 base64 = { workspace = true }
 indexmap = { workspace = true }
+# The shared fast hasher behind every hash map on the request path.
+foldhash = { workspace = true }
 # The fleet's ECMA-262 property-pattern matcher; no schema/format validation of tool arguments.
 jsonschema = { workspace = true }
 # SHA-256 of a call's arguments on the request path: ring uses the CPU's SHA instructions (the

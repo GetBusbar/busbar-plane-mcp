@@ -45,18 +45,22 @@ pub const MAX_LIVE_ASK_ROUNDS: u32 = 8;
 /// One success envelope.
 #[must_use]
 pub fn result(id: &Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    let mut envelope = json!({ "jsonrpc": "2.0", "id": id });
+    envelope["result"] = result;
+    envelope
 }
 
 /// One method-not-found envelope.
-fn unsupported(id: &Value, message: &str) -> Value {
-    busbar_contract::jsonrpc::error_body(
-        id.clone(),
-        crate::codec::CODE_METHOD_NOT_FOUND,
-        message,
-        None,
-    )
+fn unsupported(id: Value, message: &str) -> Value {
+    busbar_contract::jsonrpc::error_body(id, crate::codec::CODE_METHOD_NOT_FOUND, message, None)
 }
+
+/// What the stateless revision tells a client in its `initialize` answer, written out once (the
+/// assertion below holds the revision in it to [`PROTOCOL_VERSION`]).
+const INSTRUCTIONS: &str = "This server speaks MCP revision 2026-07-28: no handshake is required, \
+                            and every request states its protocol version and client capabilities \
+                            in `params._meta`.";
+const _: () = assert!(matches!(PROTOCOL_VERSION.as_bytes(), b"2026-07-28"));
 
 /// The `initialize` answer to a client that names no session revision: the stateless revision,
 /// which needs no handshake and says so.
@@ -68,11 +72,7 @@ pub fn initialize_result(id: &Value) -> Value {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": capabilities(),
             "serverInfo": server_info(),
-            "instructions": format!(
-                "This server speaks MCP revision {PROTOCOL_VERSION}: no handshake is required, \
-                 and every request states its protocol version and client capabilities in \
-                 `params._meta`."
-            ),
+            "instructions": INSTRUCTIONS,
         }),
     )
 }
@@ -157,7 +157,6 @@ pub fn era(value: &Value) -> Era {
             return Era::Answer(serde_json::from_slice(&refusal.body()).expect("a refusal is JSON"))
         }
     };
-    let id = &id;
     match method {
         crate::adapt::METHOD_INITIALIZE => match value
             .pointer("/params/protocolVersion")
@@ -165,11 +164,11 @@ pub fn era(value: &Value) -> Era {
         {
             Some(requested) if requested != PROTOCOL_VERSION => {
                 let revision = crate::revision::negotiate(Some(requested));
-                Era::Opened(revision, session_initialize_result(id, revision))
+                Era::Opened(revision, session_initialize_result(&id, revision))
             }
-            _ => Era::Answer(initialize_result(id)),
+            _ => Era::Answer(initialize_result(&id)),
         },
-        crate::adapt::METHOD_PING => Era::Answer(result(id, json!({}))),
+        crate::adapt::METHOD_PING => Era::Answer(result(&id, json!({}))),
         "logging/setLevel" => Era::Answer(unsupported(
             id,
             "the line carrier does not carry `logging/setLevel` in any revision (it declares no \
@@ -331,8 +330,15 @@ impl LiveAsk {
         let (key, method, params) = self.queued.pop()?;
         self.current = key;
         let params = params.as_ref().map(crate::codec::json);
+        // The id's JSON string, `"busbar:<n>"`, written on the stack: the prefix needs no escape.
+        let mut id = [0u8; ASK_ID_PREFIX.len() + 22];
+        let free = {
+            let mut cursor = &mut id[..];
+            let _ = std::io::Write::write_fmt(&mut cursor, format_args!("\"{ASK_ID_PREFIX}{n}\""));
+            cursor.len()
+        };
         let mut line = busbar_contract::jsonrpc::request_bytes(
-            &crate::codec::json(&format!("{ASK_ID_PREFIX}{n}")),
+            &id[..id.len() - free],
             &method,
             params.as_deref(),
         );

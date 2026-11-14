@@ -17,8 +17,6 @@
 //!   `SubscriptionsListenResult`, correlated to the request that opened it.
 //! - QUIET IS NOT NOTHING: an idle stream says it is alive every [`KEEPALIVE_NS`].
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use busbar_contract::jsonrpc::{error_body, INVALID_REQUEST};
@@ -37,6 +35,13 @@ pub const KEEPALIVE_NS: u64 = 15 * 1_000_000_000;
 /// checked on the raw (deduplicated) request, before entitlement narrows it, and refused, never
 /// truncated.
 pub const MAX_SUBSCRIBED_URIS: usize = 64;
+
+/// The refusal of a listen naming more than [`MAX_SUBSCRIBED_URIS`] distinct uris, written out
+/// once (the assertion below holds the number in it to the ceiling).
+const TOO_MANY_URIS: &str = "`params.notifications.resourceSubscriptions` names more than 64 \
+                             distinct uris; a `subscriptions/listen` call may watch at most 64 \
+                             at once. Open a second subscription for the rest.";
+const _: () = assert!(MAX_SUBSCRIBED_URIS == 64);
 
 /// The notification that acknowledges a subscription.
 pub const ACKNOWLEDGED: &str = "notifications/subscriptions/acknowledged";
@@ -79,19 +84,22 @@ impl Filter {
         Value::Object(out)
     }
 
-    /// Read a requested filter; a shape the protocol does not define reads as no category.
-    fn read(notifications: Option<&Value>) -> Self {
+    /// Read a requested filter; a shape the protocol does not define reads as no category. Its
+    /// `resourceSubscriptions` keeps only the uris `entitled` reaches; the count beside it is the
+    /// request's own distinct uris, before that narrowing (read until it passes the ceiling).
+    fn read(notifications: Option<&Value>, entitled: impl Fn(&str) -> bool) -> (Self, usize) {
         let Some(n) = notifications.and_then(Value::as_object) else {
-            return Filter::default();
+            return (Filter::default(), 0);
         };
         let mut lists = [false; 3];
         for (slot, (key, _)) in lists.iter_mut().zip(KINDS) {
             match n.get(key) {
                 None => {}
                 Some(Value::Bool(b)) => *slot = *b,
-                Some(_) => return Filter::default(),
+                Some(_) => return (Filter::default(), 0),
             }
         }
+        let mut distinct = 0;
         let resources = match n.get("resourceSubscriptions") {
             None => None,
             Some(Value::Array(a)) => {
@@ -99,20 +107,23 @@ impl Filter {
                 let mut uris = Vec::new();
                 for u in a {
                     let Some(u) = u.as_str() else {
-                        return Filter::default();
+                        return (Filter::default(), 0);
                     };
                     if seen.insert(u) {
-                        uris.push(u.to_string());
-                        if uris.len() > MAX_SUBSCRIBED_URIS {
+                        distinct += 1;
+                        if distinct > MAX_SUBSCRIBED_URIS {
                             break;
+                        }
+                        if entitled(u) {
+                            uris.push(u.to_string());
                         }
                     }
                 }
                 Some(uris)
             }
-            Some(_) => return Filter::default(),
+            Some(_) => return (Filter::default(), 0),
         };
-        Filter { lists, resources }
+        (Filter { lists, resources }, distinct)
     }
 }
 
@@ -164,6 +175,8 @@ pub struct Listen {
     /// The listen request's own id: the subscription's only durable name.
     pub id: Value,
     accepted: Filter,
+    /// Whether any list-changed category was accepted (read once, at open).
+    watches_lists: bool,
     meta: Value,
     phase: Phase,
     opened_ns: u64,
@@ -171,8 +184,8 @@ pub struct Listen {
 }
 
 /// A refusal envelope for an invalid listen request.
-fn invalid(id: &Value, message: &str) -> Value {
-    error_body(id.clone(), crate::codec::CODE_INVALID_PARAMS, message, None)
+fn invalid(id: Value, message: &str) -> Value {
+    error_body(id, crate::codec::CODE_INVALID_PARAMS, message, None)
 }
 
 impl Listen {
@@ -207,33 +220,22 @@ impl Listen {
                     })
             });
             if !valid {
-                return Err(invalid(&id, "`params.notifications` must be an object with boolean list categories and an array of string resource subscriptions"));
+                return Err(invalid(id, "`params.notifications` must be an object with boolean list categories and an array of string resource subscriptions"));
             }
         }
-        let requested = Filter::read(params.and_then(|p| p.get("notifications")));
-        if let Some(uris) = &requested.resources {
-            if uris.len() > MAX_SUBSCRIBED_URIS {
-                return Err(invalid(
-                    &id,
-                    &format!(
-                        "`params.notifications.resourceSubscriptions` names more than \
-                         {MAX_SUBSCRIBED_URIS} distinct uris; a `subscriptions/listen` call may \
-                         watch at most {MAX_SUBSCRIBED_URIS} at once. Open a second subscription \
-                         for the rest."
-                    ),
-                ));
-            }
+        let (requested, distinct) =
+            Filter::read(params.and_then(|p| p.get("notifications")), &entitled);
+        if requested.resources.is_some() && distinct > MAX_SUBSCRIBED_URIS {
+            return Err(invalid(id, TOO_MANY_URIS));
         }
         let accepted = Filter {
             lists: requested.lists,
-            resources: requested
-                .resources
-                .map(|uris| uris.into_iter().filter(|u| entitled(u)).collect::<Vec<_>>())
-                .filter(|kept| !kept.is_empty()),
+            resources: requested.resources.filter(|kept| !kept.is_empty()),
         };
-        if !accepted.lists.iter().any(|on| *on) && accepted.resources.is_none() {
+        let watches_lists = accepted.lists.iter().any(|on| *on);
+        if !watches_lists && accepted.resources.is_none() {
             return Err(invalid(
-                &id,
+                id,
                 "`params.notifications` opts in to no category this server delivers for you. \
                  busbar delivers `toolsListChanged`, `promptsListChanged`, \
                  `resourcesListChanged`, and `resourceSubscriptions` for uris your grant reaches \
@@ -245,6 +247,7 @@ impl Listen {
         Ok(Listen {
             id,
             accepted,
+            watches_lists,
             meta,
             phase: Phase::Acknowledge,
             opened_ns: now_ns,
@@ -274,6 +277,7 @@ impl Listen {
     /// THE NEXT STEP at `now_ns`, over the live `catalogue` under the caller's grants `admit`,
     /// with its permission re-asked (`standing`), and the upstream announcements `updates` (each
     /// `(server, uri)`) recorded since the last step.
+    #[cfg(test)]
     pub fn step(
         &mut self,
         catalogue: &Catalogue,
@@ -338,25 +342,25 @@ impl Listen {
                 generation: at,
                 seen,
             } => {
-                let mut changed = Vec::new();
-                let fresh = if self.accepted.lists.iter().any(|on| *on) {
+                let mut changed = [false; 3];
+                let fresh = if self.watches_lists {
                     change_keys_visible(catalogue, admit, hidden)
                 } else {
                     *seen
                 };
                 if *at != generation || fresh != *seen {
                     *at = generation;
-                    for (i, (_, method)) in KINDS.into_iter().enumerate() {
-                        if fresh[i] != seen[i] && self.accepted.lists[i] {
-                            changed.push(method);
-                        }
+                    for (i, slot) in changed.iter_mut().enumerate() {
+                        *slot = fresh[i] != seen[i] && self.accepted.lists[i];
                     }
                     *seen = fresh;
                 }
-                let mut out: Vec<Value> = changed
-                    .into_iter()
-                    .map(|m| self.notification(m, json!({})))
-                    .collect();
+                let mut out: Vec<Value> = Vec::new();
+                for (on, (_, method)) in changed.into_iter().zip(KINDS) {
+                    if on {
+                        out.push(self.notification(method, Value::Null));
+                    }
+                }
 
                 if let Some(uris) = &self.accepted.resources {
                     let mut visible = BTreeMap::new();

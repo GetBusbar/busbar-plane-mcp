@@ -423,6 +423,7 @@ version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
  "busbar-contract",
+ "foldhash",
  "indexmap",
  "jsonschema",
  "percent-encoding",
@@ -447,6 +448,7 @@ dependencies = [
  "busbar-transport-http",
  "busbar-transport-stdio",
  "busbar-transport-tcp",
+ "foldhash",
  "indexmap",
  "jsonschema",
  "percent-encoding",
