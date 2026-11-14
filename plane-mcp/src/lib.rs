@@ -30,6 +30,8 @@ mod line;
 mod local_output;
 mod local_renderer;
 mod plane_door;
+/// The plane's own count probes: each single-path derivation counted where it is computed.
+mod probe;
 mod program_trust;
 mod statement;
 mod tool_arrival;

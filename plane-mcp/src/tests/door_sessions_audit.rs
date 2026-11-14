@@ -75,7 +75,8 @@ fn connection_operations_reach_dispatch_inside_a_validated_session() {
             (name == adapt::H_SESSION_ID).then(|| "session".to_string())
         }) else { panic!("session arrival for {method}"); };
         assert!(matches!(arrival.unit, SessionUnit::Message { kind: Kind::Dispatch, checked: None, .. }), "{method} still awaits session ownership validation");
-        let raised: Value = serde_json::from_slice(arrival.dispatch.as_ref().expect("connection operation dispatch")).unwrap();
+        assert!(arrival.dispatch, "connection operation dispatch");
+        let Document::Read(Some(raised)) = &arrival.document else { panic!("the raised {method}") };
         assert_eq!(raised["method"], method);
         assert_eq!(raised["params"]["server"], "fs");
         assert_eq!(raised["params"]["_meta"][crate::codec::META_PROTOCOL_VERSION], crate::codec::PROTOCOL_VERSION);
@@ -83,4 +84,54 @@ fn connection_operations_reach_dispatch_inside_a_validated_session() {
     }
     assert_eq!(adapt::session_method(Some("connections/unknown"), true), SessionMethod::NotFound);
     assert_eq!(adapt::session_method(Some("connections/discover"), false), SessionMethod::Accept);
+}
+
+/// SP-P1: the caller's body is parsed once in Arrive, whatever the session machinery makes of it.
+fn read_once(body: &[u8], session: Option<&str>) -> (u32, ArrivalRead) {
+    let probe = crate::probe::Scope::open();
+    let field = |name: &str| {
+        session
+            .filter(|_| name == adapt::H_SESSION_ID)
+            .map(str::to_string)
+    };
+    let arrived = arrive(None, "POST", "/mcp", body, &field);
+    let taken = read(arrived, None, body);
+    (probe.count(crate::probe::Derive::CallerBody), taken)
+}
+
+#[test]
+fn a_stateless_post_is_parsed_once_in_arrive() {
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fs_read","arguments":{"n":1.50}}}"#;
+    let (parses, read) = read_once(body, None);
+    assert_eq!(parses, 1, "SP-P1: the stateless body is parsed once");
+    assert!(read.unit.is_none() && !read.local && read.mirror.is_empty());
+    assert_eq!(read.value, crate::codec::wire_json::parse(body).ok());
+}
+
+#[test]
+fn a_raised_session_message_is_parsed_once_in_arrive() {
+    let body = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fs_read","arguments":{"n":1.50}}}"#;
+    let (parses, read) = read_once(body, Some("session"));
+    assert_eq!(parses, 1, "SP-P1: the raised message is not serialized and parsed again");
+    assert!(read.unit.is_some() && !read.local);
+    let mut raised = crate::codec::wire_json::parse(body).unwrap();
+    adapt::raise(&mut raised).unwrap();
+    assert_eq!(read.value, Some(raised), "the document decided on is the raised message");
+    assert_eq!(read.value.as_ref().unwrap()["params"]["arguments"]["n"].to_string(), "1.50");
+}
+
+#[test]
+fn a_session_local_message_is_parsed_once_in_arrive() {
+    let body = br#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+    let (parses, read) = read_once(body, Some("session"));
+    assert_eq!(parses, 1, "SP-P1: a message the session answers is parsed once");
+    assert!(read.unit.is_some() && read.local);
+    assert_eq!(read.value, crate::codec::wire_json::parse(body).ok());
+}
+
+#[test]
+fn an_unparseable_post_is_read_as_no_document() {
+    let (parses, read) = read_once(b"{not json", None);
+    assert_eq!(parses, 1);
+    assert!(read.value.is_none());
 }

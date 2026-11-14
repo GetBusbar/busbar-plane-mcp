@@ -180,20 +180,76 @@ pub(super) enum Kind {
 /// One arrival the session machinery takes.
 pub(super) struct Arrival {
     pub(super) unit: SessionUnit,
-    /// The raised body the one dispatch decides on; `None` = the unit is answered here.
-    pub(super) dispatch: Option<Vec<u8>>,
+    /// The one dispatch decides on the raised message ([`Arrival::document`]); `false` = the unit
+    /// is answered here.
+    pub(super) dispatch: bool,
+    /// The document the arrival is read from: the raised message for a dispatch, the caller's
+    /// own for a unit answered here.
+    pub(super) document: Document,
     /// The head fields the raised body implies: read ahead of the caller's own.
     pub(super) mirror: Vec<(String, String)>,
 }
 
+/// THE CALLER'S DOCUMENT as arrival found it, so its body is parsed once (SP-P1).
+pub(super) enum Document {
+    /// Not read on arrival (a verb with no document of its own): read where it is decided.
+    Unread,
+    /// Read on arrival: the document, or `None` for a body that is no JSON.
+    Read(Option<Value>),
+}
+
 /// What `arrive` makes of an arrival on the endpoint.
 pub(super) enum SessionArrived {
-    /// The stateless path, untouched.
-    Stateless,
+    /// The stateless path, untouched, with the caller's document as arrival read it.
+    Stateless(Document),
     /// `405`.
     NotAllowed,
     /// The session machinery's.
     Session(Box<Arrival>),
+}
+
+/// What the Arrive slot reads off one arrival before it decides.
+pub(super) struct ArrivalRead {
+    /// The session machinery's unit, when the arrival is the session revisions'.
+    pub(super) unit: Option<SessionUnit>,
+    /// A session unit the session answers itself: nothing for the one dispatch to decide.
+    pub(super) local: bool,
+    /// The head fields a raised session message implies: read ahead of the caller's own.
+    pub(super) mirror: Vec<(String, String)>,
+    /// THE ONE DOCUMENT the arrival is decided, framed, routed and kept from.
+    pub(super) value: Option<Value>,
+}
+
+/// THE ARRIVAL READ: `arrived` (never [`SessionArrived::NotAllowed`], refused before), the
+/// document decided on being `own` (a line's or a task continuation's own body) when there is one,
+/// else a raised session message's, else the caller's `body`.
+pub(super) fn read(arrived: SessionArrived, own: Option<&[u8]>, body: &[u8]) -> ArrivalRead {
+    let (unit, dispatch, document, mirror) = match arrived {
+        SessionArrived::Session(a) => {
+            let a = *a;
+            (Some(a.unit), a.dispatch, a.document, a.mirror)
+        }
+        SessionArrived::Stateless(document) => (None, false, document, Vec::new()),
+        SessionArrived::NotAllowed => (None, false, Document::Unread, Vec::new()),
+    };
+    let local = unit.is_some() && !dispatch;
+    let value = match (own, document) {
+        (Some(own), _) => caller_document(own),
+        (None, Document::Read(value)) => value,
+        (None, Document::Unread) => caller_document(body),
+    };
+    ArrivalRead {
+        unit,
+        local,
+        mirror,
+        value,
+    }
+}
+
+/// The caller's body parsed into the one document its arrival is read from.
+fn caller_document(body: &[u8]) -> Option<Value> {
+    crate::probe::tick(crate::probe::Derive::CallerBody);
+    crate::codec::wire_json::parse(body).ok()
 }
 
 /// THE OWNER a unit's session is bound to: the kernel's caller reference (derived from the
@@ -244,22 +300,28 @@ pub(super) fn arrive_keeping(
             if !opens {
                 return SessionArrived::NotAllowed;
             }
-            local(SessionUnit::Stream {
-                session,
-                last_event_id: field(adapt::H_LAST_EVENT_ID),
-                mount: mount.to_string(),
-                header: field(H_PROTOCOL_VERSION),
-            })
+            local(
+                SessionUnit::Stream {
+                    session,
+                    last_event_id: field(adapt::H_LAST_EVENT_ID),
+                    mount: mount.to_string(),
+                    header: field(H_PROTOCOL_VERSION),
+                },
+                Document::Unread,
+            )
         }
         "DELETE" => match session {
-            Some(session) => local(SessionUnit::Delete {
-                session,
-                header: field(H_PROTOCOL_VERSION),
-            }),
+            Some(session) => local(
+                SessionUnit::Delete {
+                    session,
+                    header: field(H_PROTOCOL_VERSION),
+                },
+                Document::Unread,
+            ),
             None => SessionArrived::NotAllowed,
         },
         "POST" => {
-            let value = crate::codec::wire_json::parse(body).ok();
+            let value = caller_document(body);
             let message_session = adapt::message_session_of(query).map(str::to_string);
             let kind = match &value {
                 Some(v) => adapt::classify_post(v, session.as_deref(), message_session.as_deref()),
@@ -268,22 +330,25 @@ pub(super) fn arrive_keeping(
                 None => adapt::PostKind::Stateless,
             };
             match (kind, value) {
-                (adapt::PostKind::Initialize, Some(v)) => match crate::tool_arrival::request(&v) {
-                    Ok(busbar_contract::jsonrpc::Envelope::Request { id, .. }) => {
-                        local(SessionUnit::Open {
-                            capabilities: v.pointer("/params/capabilities").cloned(),
-                            id,
-                            requested: v
-                                .pointer("/params/protocolVersion")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                        })
-                    }
-                    Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => {
-                        local(SessionUnit::Notification)
-                    }
-                    Err(refusal) => local(SessionUnit::Rejected(Box::new(refusal))),
-                },
+                (adapt::PostKind::Initialize, Some(v)) => {
+                    let unit = match crate::tool_arrival::request(&v) {
+                        Ok(busbar_contract::jsonrpc::Envelope::Request { id, .. }) => {
+                            SessionUnit::Open {
+                                capabilities: v.pointer("/params/capabilities").cloned(),
+                                id,
+                                requested: v
+                                    .pointer("/params/protocolVersion")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                            }
+                        }
+                        Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => {
+                            SessionUnit::Notification
+                        }
+                        Err(refusal) => SessionUnit::Rejected(Box::new(refusal)),
+                    };
+                    local(unit, Document::Read(Some(v)))
+                }
                 (adapt::PostKind::InSession, value) => SessionArrived::Session(message(
                     held,
                     session.unwrap_or_default(),
@@ -298,21 +363,19 @@ pub(super) fn arrive_keeping(
                     None,
                     value,
                 )),
-                (_, value) => {
-                    *parsed = Some(value);
-                    SessionArrived::Stateless
-                }
+                (_, value) => SessionArrived::Stateless(Document::Read(value)),
             }
         }
         _ => SessionArrived::NotAllowed,
     }
 }
 
-/// A unit the session machinery answers itself.
-fn local(unit: SessionUnit) -> SessionArrived {
+/// A unit the session machinery answers itself, read from `document`.
+fn local(unit: SessionUnit, document: Document) -> SessionArrived {
     SessionArrived::Session(Box::new(Arrival {
         unit,
-        dispatch: None,
+        dispatch: false,
+        document,
         mirror: Vec::new(),
     }))
 }
@@ -342,7 +405,8 @@ fn message(
         };
         return Box::new(Arrival {
             unit: unit(Kind::Refused(Box::new(refusal))),
-            dispatch: None,
+            dispatch: false,
+            document: Document::Read(None),
             mirror: Vec::new(),
         });
     };
@@ -366,7 +430,8 @@ fn message(
     if let Err(refused) = envelope {
         return Box::new(Arrival {
             unit: unit(Kind::Refused(Box::new(refused))),
-            dispatch: None,
+            dispatch: false,
+            document: Document::Read(Some(value)),
             mirror: Vec::new(),
         });
     }
@@ -375,13 +440,19 @@ fn message(
         .and_then(Value::as_str)
         .map(str::to_string);
     let has_id = value.get("id").is_some_and(|i| !i.is_null());
-    let (kind, dispatch, mirror) = match adapt::session_method(method.as_deref(), has_id) {
-        SessionMethod::Accept => (Kind::Accept(value), None, Vec::new()),
+    // A message answered here keeps its own value; the arrival is read from a copy of it.
+    let here = |kind: fn(Value) -> Kind, value: Value| {
+        let document = Document::Read(Some(value.clone()));
+        (kind(value), false, document, Vec::<(String, String)>::new())
+    };
+    let (kind, dispatch, document, mirror) = match adapt::session_method(method.as_deref(), has_id)
+    {
+        SessionMethod::Accept => here(Kind::Accept, value),
         SessionMethod::Ping | SessionMethod::Session | SessionMethod::NotFound => {
-            (Kind::Here(value), None, Vec::new())
+            here(Kind::Here, value)
         }
         SessionMethod::Dispatch => match adapt::raise(&mut value) {
-            None => (Kind::Here(value), None, Vec::new()),
+            None => here(Kind::Here, value),
             Some(()) => {
                 let mut mirror: Vec<(String, String)> = crate::codec::mirrored(&value)
                     .into_iter()
@@ -398,14 +469,15 @@ fn message(
                         mirror.push((name.to_ascii_lowercase(), v));
                     }
                 }
-                let dispatch = serde_json::to_vec(&value).unwrap_or_default();
-                (Kind::Dispatch, Some(dispatch), mirror)
+                // The raised message is the document itself: never serialized to be parsed again.
+                (Kind::Dispatch, true, Document::Read(Some(value)), mirror)
             }
         },
     };
     Box::new(Arrival {
         unit: unit(kind),
         dispatch,
+        document,
         mirror,
     })
 }

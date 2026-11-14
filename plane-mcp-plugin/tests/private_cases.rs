@@ -116,6 +116,8 @@ mod plane_door {
         include!("support/private_child_work.rs");
     }
 }
+#[path = "../../plane-mcp/src/probe.rs"]
+mod probe;
 #[path = "../../plane-mcp/src/program_trust.rs"]
 mod program_trust;
 #[path = "../../plane-mcp/src/statement.rs"]
