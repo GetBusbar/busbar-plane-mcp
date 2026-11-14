@@ -1571,13 +1571,12 @@ fn running(
                     ) {
                         Poll::Pending => return Step::Pending,
 
-                        Poll::Ready(
-                            Ok(true)
-                            | Err(
-                                ServiceError::Declined(AbiOutcome::Refused)
-                                | ServiceError::Unserved,
-                            ),
-                        ) => run.claim_done = true,
+                        // UNSERVED: the host keeps no claim ledger here, so this node's own
+                        // run is the only one. A REFUSED claim (a misconfigured grant) is never
+                        // read as won: it is unavailable, below, rather than falling open.
+                        Poll::Ready(Ok(true) | Err(ServiceError::Unserved)) => {
+                            run.claim_done = true;
+                        }
                         Poll::Ready(Ok(false)) => return not_run(unit, run),
                         Poll::Ready(Err(_)) => return claim_unavailable(unit, run),
                     }
