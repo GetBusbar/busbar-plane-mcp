@@ -1777,3 +1777,67 @@ fn invalid_initial_upstream_answer_is_reasked_without_a_completed_tool_error() {
     );
     assert!(result.get("isError").is_none());
 }
+
+/// THE RELAYED ANSWER IS THE CONTRACT'S ENVELOPE. `relayed` writes the caller's answer in one
+/// allocation; the bytes are the ones the earlier build made (`resultType` spliced into a
+/// `String`, then `busbar_contract::jsonrpc::result_bytes`), over results with and without
+/// `resultType`, empty and spaced objects, non-object results, escapes, odd ids and a result the
+/// span reader declines (duplicate `result`, trailing bytes).
+#[test]
+fn a_relayed_answer_is_the_contracts_envelope_byte_for_byte() {
+    fn oracle(id: &Value, value: &Value, body: &[u8]) -> Vec<u8> {
+        let Some(sent) = result_bytes(body) else {
+            return complete(id, value.clone());
+        };
+        let result = match sent.trim_start().strip_prefix('{') {
+            Some(members) if value.get("resultType").is_none() => {
+                let mut out = format!("{{\"resultType\":\"{RESULT_TYPE_COMPLETE}\"");
+                if !members.trim_start().starts_with('}') {
+                    out.push(',');
+                }
+                out.push_str(members);
+                std::borrow::Cow::Owned(out)
+            }
+            _ => std::borrow::Cow::Borrowed(sent),
+        };
+        busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), result.as_bytes())
+    }
+    let bodies: &[&[u8]] = &[
+        br#"{"jsonrpc":"2.0","id":0,"result":{"content":[{"type":"text","text":"hi"}]}}"#,
+        br#"{"jsonrpc":"2.0","id":0,"result":{}}"#,
+        br#"{"jsonrpc":"2.0","id":0,"result": {  }  }"#,
+        br#"{"jsonrpc":"2.0","id":0,"result":{ "a" : 1 } }"#,
+        br#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"complete","content":[]}}"#,
+        br#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"other"}}"#,
+        br#"{"jsonrpc":"2.0","id":0,"result":[1,2]}"#,
+        br#"{"jsonrpc":"2.0","id":0,"result":"text"}"#,
+        br#"{"jsonrpc":"2.0","id":0,"result":{"t":"\"}\\\u00e9"}}"#,
+        br#"{"result":{"x":1},"jsonrpc":"2.0","id":0}"#,
+        br#"{"jsonrpc":"2.0","id":0,"result":{"x":1},"result":{"y":2}}"#,
+        br#"{"jsonrpc":"2.0","id":0,"result":{"x":1}} trailing"#,
+        b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"x\":1}}\n\t ",
+    ];
+    let ids = [
+        json!(30),
+        json!("s-1"),
+        json!("\u{1}\"\\"),
+        crate::codec::wire_json::parse(b"18446744073709551617").unwrap(),
+        json!(null),
+    ];
+    for body in bodies {
+        let value = crate::codec::wire_json::parse(body)
+            .ok()
+            .and_then(|v| v.get("result").cloned())
+            .unwrap_or(Value::Null);
+        for id in &ids {
+            let ours = relayed(id, &value, body);
+            assert_eq!(
+                ours,
+                oracle(id, &value, body),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            assert_eq!(ours.len(), ours.capacity(), "one exact allocation");
+        }
+    }
+}

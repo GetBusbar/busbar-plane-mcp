@@ -453,6 +453,45 @@ const SPECIAL_SCHEMES: [&str; 6] = ["http", "https", "ws", "wss", "ftp", "file"]
 /// as `http: the protocol` is not one), and no host could be read from it. `None`: it names no
 /// host.
 fn whatwg_host(value: &str) -> Option<Option<String>> {
+    if !may_open_with_scheme(value) {
+        return None;
+    }
+    whatwg_host_read(value)
+}
+
+/// Whether `value`, WHATWG-cleaned ([`whatwg_cleaned`]), opens with an RFC 3986 scheme and its `:`
+/// (an ASCII letter, then letters, digits, `+`, `-` or `.`). Every reading [`whatwg_host_read`]
+/// can answer other than `None` needs it: the contract's `parse_url` refuses a value without one
+/// (`NoScheme`), every special scheme is one, and [`opens_with_authority`] asks for one before
+/// `://` (the first `:` of a value whose first `:` is not the scheme's is no scheme character).
+/// Cleaning never removes a `:`, so the scan stops at the first byte that settles it: prose (the
+/// common string argument) at its first space, without the cleaned copy or a URL read.
+fn may_open_with_scheme(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] <= 0x1f || bytes[i] == b' ') {
+        i += 1;
+    }
+    let mut opened = false;
+    for &b in &bytes[i..] {
+        match b {
+            b':' => return opened,
+            b'\t' | b'\n' | b'\r' => {}
+            b if !opened => {
+                if !b.is_ascii_alphabetic() {
+                    return false;
+                }
+                opened = true;
+            }
+            b if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// [`whatwg_host`] read in full (the URL readers run).
+fn whatwg_host_read(value: &str) -> Option<Option<String>> {
     let cleaned = whatwg_cleaned(value);
     let special = special_scheme(&cleaned);
     let read = match special {
@@ -874,9 +913,17 @@ impl<'a> SchemaReferences<'a> {
             recursive: Vec::new(),
             identifier_bytes: 0,
         };
-        let base = url::Url::parse("https://schema.invalid/__pinned__/")
-            .map_err(|_| ArgWhy::SchemaRef("schema base".into()))?;
-        let base = std::sync::Arc::new(base);
+        // The pinned base is a constant: read once per process, shared by every walk.
+        static BASE: std::sync::OnceLock<Option<std::sync::Arc<url::Url>>> =
+            std::sync::OnceLock::new();
+        let base = BASE
+            .get_or_init(|| {
+                url::Url::parse("https://schema.invalid/__pinned__/")
+                    .ok()
+                    .map(std::sync::Arc::new)
+            })
+            .clone()
+            .ok_or_else(|| ArgWhy::SchemaRef("schema base".into()))?;
         index.resources.insert(base.to_string(), root);
         index.visit(root, &base)?;
         Ok(index)

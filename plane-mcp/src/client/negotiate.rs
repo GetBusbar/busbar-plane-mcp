@@ -102,6 +102,7 @@ impl Negotiator {
     /// Carries `original` (a stateless request) to its upstream, starting from what busbar
     /// `remembered` about that upstream. `client_version` names busbar in `initialize`.
     #[must_use]
+    #[cfg(test)]
     pub fn new(
         original: OutboundRequest,
         remembered: Option<Remembered>,
@@ -111,6 +112,18 @@ impl Negotiator {
             .ok()
             .and_then(|v| v.get("id").cloned())
             .filter(|v| !v.is_null());
+        Self::with_original_id(original, original_id, remembered, client_version)
+    }
+
+    /// `Self::new`, given `original_id`: the non-null `id` of `original`'s body, as `Self::new`
+    /// reads it (for a caller that has read the body already).
+    #[must_use]
+    pub fn with_original_id(
+        original: OutboundRequest,
+        original_id: Option<Value>,
+        remembered: Option<Remembered>,
+        client_version: &str,
+    ) -> Self {
         Self {
             original,
             original_id,

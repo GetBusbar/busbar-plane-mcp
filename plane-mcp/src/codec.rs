@@ -17,6 +17,20 @@ pub fn json(value: &impl serde::Serialize) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_default()
 }
 
+/// Whether `serde_json::Map` keeps its members in key order (its default) rather than in
+/// insertion order (`preserve_order`, which another crate in the final link can turn on): the
+/// order a hand-written object must follow to be the bytes `to_vec` of a `Map` writes. Probed
+/// once.
+pub(crate) fn map_keys_sorted() -> bool {
+    static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SORTED.get_or_init(|| {
+        let mut probe = serde_json::Map::new();
+        probe.insert("b".to_string(), serde_json::Value::Null);
+        probe.insert("a".to_string(), serde_json::Value::Null);
+        probe.keys().next().map(String::as_str) == Some("a")
+    })
+}
+
 /// The discriminator on a result that asks the caller for something first.
 pub const RESULT_TYPE_INPUT_REQUIRED: &str = "input_required";
 
