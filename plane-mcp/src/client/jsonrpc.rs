@@ -188,8 +188,8 @@ pub enum Paged {
 #[derive(Debug, Default)]
 pub struct ToolPages {
     first: Option<serde_json::Value>,
-    cursors: std::collections::HashSet<String>,
-    names: std::collections::HashSet<String>,
+    cursors: foldhash::HashSet<String>,
+    names: foldhash::HashSet<String>,
     bytes: usize,
     pages: u32,
 }
