@@ -1201,18 +1201,14 @@ slot!(
                 && r.carrier == crate::tool_claims::CARRIER_HTTP
         });
         let head_field = |name: &str| head(fields, name).map(str::to_string);
-        // The arrival body as the session machinery read it, when it read it and left it to the
-        // stateless path.
-        let mut parsed_arrival = None;
         let arrived = if endpoint {
             let held = plane.current();
-            door_sessions::arrive_keeping(
+            door_sessions::arrive(
                 held.as_deref(),
                 claim.map_or("POST", |r| r.verb),
                 input.target().as_str().unwrap_or_default(),
                 body,
                 &head_field,
-                &mut parsed_arrival,
             )
         } else if claim.is_some_and(|r| r.verb != "POST") {
             door_sessions::SessionArrived::NotAllowed
@@ -1302,15 +1298,6 @@ slot!(
         if line_unit.as_ref().is_some_and(|u| u.raised) {
             session_unit = Some(door_sessions::SessionUnit::Line);
         }
-        let own_body = line_body.as_deref().or(task_body.as_deref());
-        let arrival_body = own_body.is_none() && session_body.is_none();
-        let body: &[u8] = own_body.or(session_body.as_deref()).unwrap_or(body);
-        // THE BODY IS PARSED ONCE: decided, framed, routed and kept from this one document (the
-        // session machinery's reading of the same arrival body, when it made one).
-        let value = match parsed_arrival {
-            Some(value) if arrival_body => value,
-            _ => crate::codec::wire_json::parse(body).ok(),
-        };
         // A line's or a continuation's own body implies the fields it is decided under.
         let mirrored = match (own_body, value.as_ref()) {
             (Some(_), Some(v)) => crate::codec::mirrored(v),
@@ -2899,7 +2886,7 @@ pub fn decide_ask<S: SealHost>(
         capabilities,
         retry,
         bind,
-        &|| std::borrow::Cow::Owned(crate::ask::digest_arguments(arguments)),
+        &|| std::borrow::Cow::Borrowed(args_digest),
         seal.map(|s| s as &mut dyn crate::ask::Seal),
     )
 }

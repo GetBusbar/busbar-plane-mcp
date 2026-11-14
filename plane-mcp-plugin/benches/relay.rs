@@ -11,9 +11,8 @@
 //! - `BUSBAR_BENCH_SITES=1`: one extra call per case that prints every allocation's call site.
 //! - `BUSBAR_BENCH_PROF=<case>:<n>`: run one case n times and exit (for a profiler).
 
-#[path = "../../plane-mcp/tests/support/door_facts.rs"]
-#[allow(dead_code)]
-mod door_facts;
+#[path = "support/relay_facts.rs"]
+mod relay_facts;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -33,7 +32,7 @@ use busbar_plugin_loader::dispatch::{
     Plugin,
 };
 
-use door_facts::{
+use relay_facts::{
     H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, PROTOCOL_VERSION, RELAY_CALL, RELAY_FAR_ERROR,
     RELAY_FAR_OK, RELAY_FAR_SSE, RELAY_SECTION,
 };
@@ -219,7 +218,7 @@ fn arrive(p: &Plugin<Plane>, unit: u64, body: &'static [u8], fields: &[Field]) -
     );
     (a.input.head, a.out.head) = (in_head(), out_head());
     a.input.unit = unit;
-    a.input.claim = door_facts::claim("POST", "/mcp", "http");
+    a.input.claim = relay_facts::claim("POST", "/mcp", "http");
     (a.input.method, a.input.target) = (text(b"POST"), text(b"/mcp"));
     a.input.body = octets(body);
     (a.input.fields, a.input.fields_len) = (fields.as_ptr(), fields.len());

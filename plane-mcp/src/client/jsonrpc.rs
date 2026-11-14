@@ -93,7 +93,10 @@ pub fn tools_call_id(
         members[4].1 = continuation.get("requestState");
     }
     if crate::codec::map_keys_sorted() {
-        members.sort_unstable_by_key(|(key, _)| *key);
+        // The five keys in byte order (`_meta`, `arguments`, `inputResponses`, `name`,
+        // `requestState`): a fixed permutation, so nothing is sorted per call.
+        members.swap(0, 2);
+        members.swap(2, 3);
     }
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(request_id),

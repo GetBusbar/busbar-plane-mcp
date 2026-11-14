@@ -94,7 +94,7 @@ async fn actual_mcp_health_calls(
     ));
 
     let section = busbar_contract::yaml::from_str(
-        r#"x: {url: 'http://127.0.0.1:1', allow_private: true, pin: {mechanism: unpinned}}"#,
+        r#"x: {url: 'http://127.0.0.1:1', pin: {mechanism: unpinned}}"#,
     )
     .expect("the same actual MCP section parses for host admission");
     let driver = Arc::new(

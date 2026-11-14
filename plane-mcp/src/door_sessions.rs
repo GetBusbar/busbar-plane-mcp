@@ -263,27 +263,12 @@ pub(super) fn owner_of(caller: &str) -> Owner {
 }
 
 /// READ ONE ARRIVAL on the endpoint (`verb`, `target`, `body`, and a reader over its head fields).
-#[cfg(test)]
 pub(super) fn arrive(
     held: Option<&Held>,
     verb: &str,
     target: &str,
     body: &[u8],
     field: &dyn Fn(&str) -> Option<String>,
-) -> SessionArrived {
-    arrive_keeping(held, verb, target, body, field, &mut None)
-}
-
-/// `arrive`, and, when it answers [`SessionArrived::Stateless`] after reading `body`, that
-/// reading kept in `parsed` (`Some(parse(body).ok())`): the arrival decides the stateless path on
-/// the same document, and need not read it again.
-pub(super) fn arrive_keeping(
-    held: Option<&Held>,
-    verb: &str,
-    target: &str,
-    body: &[u8],
-    field: &dyn Fn(&str) -> Option<String>,
-    parsed: &mut Option<Option<Value>>,
 ) -> SessionArrived {
     let session = field(adapt::H_SESSION_ID).filter(|s| !s.is_empty());
     let (mount, query) = target
@@ -363,10 +348,7 @@ pub(super) fn arrive_keeping(
                     None,
                     value,
                 )),
-                (_, value) => {
-                    *parsed = Some(value);
-                    SessionArrived::Stateless
-                }
+                (_, value) => SessionArrived::Stateless(Document::Read(value)),
             }
         }
         _ => SessionArrived::NotAllowed,

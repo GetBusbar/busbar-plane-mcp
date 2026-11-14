@@ -507,6 +507,7 @@ pub struct Bind<'a> {
 /// and the hex answered are `sha256_hex(&serde_json::to_vec(arguments).unwrap_or_default())`'s.
 #[must_use]
 pub fn digest_arguments(arguments: &Value) -> String {
+    crate::probe::tick(crate::probe::Derive::ArgumentsDigest);
     let mut hashing = Hashing {
         context: ring::digest::Context::new(&ring::digest::SHA256),
         buf: [0; HASHING_CHUNK],
