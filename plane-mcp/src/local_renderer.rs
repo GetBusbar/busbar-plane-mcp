@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use crate::revision::Revision;
@@ -753,10 +754,10 @@ fn boundary_segment<'a>(
 /// Normalise the virtual concatenation, sharing each original source's interior summary across
 /// repeated argument occurrences. The only non-source-sized state is one shared-rope frame per
 /// physical substitution site; no expanded opener stack or expanded output string is allocated.
-fn normalise_spans<'a>(
+fn normalise_spans<'a, S: BuildHasher>(
     pieces: &[Span],
     reusable: &[bool],
-    cache: &mut HashMap<usize, Option<SourceSummary>>,
+    cache: &mut HashMap<usize, Option<SourceSummary>, S>,
     source: &impl Fn(usize) -> &'a str,
 ) -> Result<Vec<Rope>, LengthOverflow> {
     let mut stack = Openers::default();
@@ -1017,7 +1018,7 @@ struct Plan {
 struct Builder {
     input: Input,
     substitutions: BTreeMap<String, usize>,
-    summaries: HashMap<usize, Option<SourceSummary>>,
+    summaries: foldhash::HashMap<usize, Option<SourceSummary>>,
     work_bytes: usize,
     work_operations: usize,
     parts: Vec<Part>,
@@ -1581,7 +1582,7 @@ impl Local {
         let mut builder = Builder {
             input,
             substitutions,
-            summaries: HashMap::new(),
+            summaries: foldhash::HashMap::default(),
             work_bytes: MAX_RENDERED_BYTES,
             work_operations: MAX_NORMALISE_OPERATIONS,
             parts: Vec::new(),
@@ -1695,7 +1696,7 @@ impl Local {
         let mut builder = Builder {
             input,
             substitutions,
-            summaries: HashMap::new(),
+            summaries: foldhash::HashMap::default(),
             work_bytes: MAX_RENDERED_BYTES,
             work_operations: MAX_NORMALISE_OPERATIONS,
             parts: Vec::new(),
