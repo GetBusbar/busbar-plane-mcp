@@ -745,7 +745,7 @@ pub(super) fn far(
             "The upstream response exceeds the response bound.",
         ));
     }
-    state.bytes.extend_from_slice(input.bytes().bytes());
+    busbar_contract::secure::append(&mut state.bytes, input.bytes().bytes());
     if input.flags() & PIECE_LAST == 0 {
         return Some(Step::Taken);
     }
