@@ -232,7 +232,7 @@ fn a_connection_step_derives_its_discovery_key_once() {
         1,
         "SP-P4: the step derives its discovery key once"
     );
-    let crate::trust::Sighting::Seen(seen) = listed.sighting else {
+    let crate::trust::Sighting::Seen(seen) = &*listed.sighting else {
         panic!("the bound connection's discovery is read")
     };
     assert!(seen.capabilities.contains_key("read"));
