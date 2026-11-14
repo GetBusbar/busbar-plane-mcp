@@ -126,7 +126,7 @@ pub struct CallLine {
     /// `dispatched` or `refused`.
     pub outcome: &'static str,
     /// The reason token; empty on a plain dispatch.
-    pub reason: &'static str,
+    pub reason: Cow<'static, str>,
     /// The admin audit row the call writes as it ends; `None` for a refusal the served engine
     /// audited nothing for (a malformed request, a header that disagrees with its body).
     pub audit: Option<AuditRow>,
@@ -193,7 +193,7 @@ impl CallLine {
             tool,
             tool_digest: String::new(),
             outcome: vocab::OUTCOME_REFUSED,
-            reason,
+            reason: Cow::Borrowed(reason),
             audit: Some(AuditRow::tool(name, false)),
         }
     }
@@ -206,7 +206,7 @@ impl CallLine {
             tool: entry.namespaced.clone(),
             tool_digest: entry.schema_hash.clone().unwrap_or_default(),
             outcome,
-            reason,
+            reason: Cow::Borrowed(reason),
             audit: Some(AuditRow::tool(
                 &entry.namespaced,
                 outcome == vocab::OUTCOME_DISPATCHED && reason.is_empty(),
@@ -1598,7 +1598,7 @@ pub fn leg_of(settled: &Settled, raw: &[u8], sse: bool, sent_id: impl Into<Value
         .pointer("/error/message")
         .or_else(|| answer.pointer("/result/content/0/text"))
         .and_then(Value::as_str)
-        .unwrap_or(line.reason);
+        .unwrap_or(&line.reason);
     #[expect(
         clippy::disallowed_methods,
         reason = "error: a task's failed leg keeps the failure's words"
