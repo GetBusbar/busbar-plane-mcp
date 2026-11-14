@@ -420,6 +420,14 @@ fn walk<'a>(
     }
 }
 
+/// The refusal a failed judgement of the leaf at `pointer` becomes, naming the declared format.
+fn refused_at<'p>(
+    pointer: &'p str,
+    declared_format: Option<&'p str>,
+) -> impl FnOnce(ArgWhy) -> ArgRefusal + 'p {
+    move |why| refusal(pointer, declared_format, why)
+}
+
 /// One string leaf: declared first, then the undeclared `http(s)://` detector. `nodes` is the
 /// position's schema set already [`expanded`].
 fn judge_string(
@@ -431,18 +439,18 @@ fn judge_string(
 ) -> Result<(), ArgRefusal> {
     scan.strings_seen += 1;
     let trimmed = s.trim();
-    let refused = |declared_format: Option<&str>| move |why| refusal(pointer, declared_format, why);
     let mut declared = urlish_formats(nodes).peekable();
     if declared.peek().is_some() {
         scan.declared_judged += 1;
         for (format, kind) in declared {
-            judge_argument(kind, trimmed, judge).map_err(refused(Some(format)))?;
+            judge_argument(kind, trimmed, judge).map_err(refused_at(pointer, Some(format)))?;
         }
         return Ok(());
     }
     if starts_with_http(trimmed) {
         scan.undeclared_judged += 1;
-        return judge_argument(Urlish::AbsoluteUrl, trimmed, judge).map_err(refused(None));
+        return judge_argument(Urlish::AbsoluteUrl, trimmed, judge)
+            .map_err(refused_at(pointer, None));
     }
     if let Some(found) = whatwg_host(s) {
         scan.undeclared_judged += 1;
@@ -451,7 +459,7 @@ fn judge_string(
                 .and_then(|()| judge_rfc_authority(&whatwg_cleaned(s), judge)),
             None => Err(ArgWhy::NoHost(excerpt(s))),
         }
-        .map_err(refused(None));
+        .map_err(refused_at(pointer, None));
     }
     Ok(())
 }
@@ -1277,12 +1285,13 @@ fn child_for_key<'a>(
 
 /// Use the fleet's JSON Schema engine's ECMA-262 translation, not Rust regex syntax. Compile each
 /// distinct expression once for this walk; no tool arguments or matchers survive the call.
-fn pattern_matches<'a>(
+/// The walk keys the cache by the schema's own borrowed expression (`&str`); any owned key works too.
+fn pattern_matches<'a, K: Ord + From<&'a str>>(
     pattern: &'a str,
     key: &str,
-    patterns: &mut BTreeMap<&'a str, jsonschema::Validator>,
+    patterns: &mut BTreeMap<K, jsonschema::Validator>,
 ) -> Result<bool, ArgWhy> {
-    let matcher = match patterns.entry(pattern) {
+    let matcher = match patterns.entry(K::from(pattern)) {
         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::btree_map::Entry::Vacant(entry) => {
             let schema = serde_json::json!({"pattern": pattern});
