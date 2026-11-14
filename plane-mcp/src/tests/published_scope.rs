@@ -280,3 +280,46 @@ fn apps_dispatch_keeps_ordinary_catalogue_bytes_and_cache_hints() {
     door_apps::list(&McpDoor::default(), Ticket::NONE, "bob", &mut unit, &held, &Default::default());
     assert_eq!(unit.pending.unwrap().bytes, expected);
 }
+
+/// WASTE-PLANES W3: reading one server's published tool list shares the published copy rather
+/// than deep-copying every tool name and digest it holds.
+#[test]
+fn published_in_does_not_copy_the_sighting() {
+    use std::borrow::Borrow;
+    let cfg = statement::test_support::read_tools_section(
+        br#"{
+        "source": {"url":"https://source.example", "pin":{"mechanism":"unpinned"},
+            "tools_allow":{"read":{"schema_hash":"sha256:a"}}}
+    }"#,
+    )
+    .unwrap();
+    let held = Held::of(1, cfg);
+    let plane = McpDoor::default();
+    let capabilities = (0..200)
+        .map(|i| (format!("tool_{i}"), format!("sha256:{i:064x}")))
+        .collect();
+    publish(
+        &plane,
+        &list_key(&held, "source"),
+        crate::trust::Sighting::Seen(crate::trust::Observation { capabilities }),
+    );
+    let address = |list: &PublishedList| -> usize {
+        let sighting: &crate::trust::Sighting = list.sighting.borrow();
+        match sighting {
+            crate::trust::Sighting::Seen(seen) => {
+                assert_eq!(seen.capabilities.len(), 200);
+                std::ptr::from_ref(&seen.capabilities) as usize
+            }
+            other => panic!("published: {other:?}"),
+        }
+    };
+    let (first, second) = (
+        published_in(&plane, &held, "source"),
+        published_in(&plane, &held, "source"),
+    );
+    assert_eq!(
+        address(&first),
+        address(&second),
+        "both readers hold the one published list, not two copies of it"
+    );
+}
