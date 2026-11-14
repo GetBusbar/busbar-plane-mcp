@@ -447,6 +447,7 @@ dependencies = [
  "busbar-transport-http",
  "busbar-transport-stdio",
  "busbar-transport-tcp",
+ "foldhash",
  "indexmap",
  "jsonschema",
  "rcgen",
