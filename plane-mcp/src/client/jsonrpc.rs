@@ -416,9 +416,8 @@ pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome {
 pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome {
     use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply};
 
-    let Ok(value) = crate::codec::wire_json::parse(body) else {
-        let reason: String = "upstream response is not valid JSON".to_string();
-        return RpcOutcome::Malformed(reason);
+    let Ok(mut value) = crate::codec::wire_json::parse(body) else {
+        return RpcOutcome::Malformed("upstream response is not valid JSON".to_string());
     };
     // The contract's reader answers a result by cloning it; it judges only that a `result` member
     // is THERE (and the `jsonrpc`, `id` and `error` members), never what it holds. The result is

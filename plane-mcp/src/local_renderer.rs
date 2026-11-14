@@ -7,8 +7,6 @@
 //! operations, so caller substitutions cannot amplify synchronous work without bound.
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use crate::revision::Revision;
@@ -1569,7 +1567,7 @@ impl Local {
         let mut builder = Builder {
             input,
             substitutions,
-            summaries: foldhash::HashMap::default(),
+            summaries: HashMap::default(),
             work_bytes: MAX_RENDERED_BYTES,
             work_operations: MAX_NORMALISE_OPERATIONS,
             parts: Vec::new(),
@@ -1682,7 +1680,7 @@ impl Local {
         let mut builder = Builder {
             input,
             substitutions,
-            summaries: foldhash::HashMap::default(),
+            summaries: HashMap::default(),
             work_bytes: MAX_RENDERED_BYTES,
             work_operations: MAX_NORMALISE_OPERATIONS,
             parts: Vec::new(),

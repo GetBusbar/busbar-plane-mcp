@@ -450,10 +450,8 @@ fn splice_result(text: &str) -> Option<Vec<u8>> {
 
                 Some(k) => (inner[k].value_end, m.value_end),
 
-            None => (inner[0].key_start, m.value_end),
-        });
-    }
-    cuts.sort();
+                None => (inner[0].key_start, m.value_end),
+            });
     let mut out = Vec::with_capacity(text.len());
     let mut at = 0;
     for (from, to) in cuts {

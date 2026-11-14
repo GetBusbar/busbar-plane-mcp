@@ -1222,9 +1222,7 @@ pub fn upstream_ask_field(value: &Value) -> Option<&'static str> {
 /// The tool-execution-error RESULT for an upstream leg that failed: `isError: true` with the
 /// failure, busbar-attributed and naming the server, in one text block.
 #[must_use]
-pub fn upstream_failure_result(server: &str, reason: &str) -> Value {
-    let text: String =
-        format!("The MCP server `{server}` did not complete this tool call: {reason}");
+pub(crate) fn upstream_failure_result(server: &str, reason: &str) -> Value {
     json!({
         "resultType": RESULT_TYPE_COMPLETE,
         "isError": true,

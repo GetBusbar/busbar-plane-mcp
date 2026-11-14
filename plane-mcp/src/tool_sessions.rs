@@ -12,6 +12,29 @@
 //! idle session gives way, and an open past a ceiling with none to give is refused. An evicted,
 //! expired or foreign session answers exactly as an unknown one does (404, and the client
 //! re-initialises), so a leaked id is not a probe. An all-zero entropy buffer is refused.
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the session table's full surface is stated here; some of it is read only by the tests"
+    )
+)]
 
 use std::collections::{BTreeMap, VecDeque};
 

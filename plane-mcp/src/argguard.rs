@@ -404,8 +404,8 @@ fn excerpt(value: &str) -> String {
 struct Inspect<'a> {
     /// The pinned schema resource index.
     references: SchemaReferences<'a>,
-    /// Each distinct `patternProperties` expression, compiled once for this walk.
-    patterns: BTreeMap<&'a str, jsonschema::Validator>,
+    /// Each distinct `patternProperties` expression, compiled once for the plan.
+    patterns: &'a Patterns,
 }
 
 /// The value-driven walk. The VALUE drives and the schema rides alongside, which is what lets the
@@ -1335,7 +1335,7 @@ fn percent_decoded(fragment: &str) -> Option<String> {
 fn child_for_key<'a>(
     nodes: &[&'a Value],
     key: &str,
-    patterns: &mut BTreeMap<&'a str, jsonschema::Validator>,
+    patterns: &Patterns,
 ) -> Result<Vec<&'a Value>, ArgWhy> {
     let mut out = Vec::new();
     for &node in nodes {
@@ -1376,19 +1376,25 @@ fn child_for_key<'a>(
 }
 
 /// Use the fleet's JSON Schema engine's ECMA-262 translation, not Rust regex syntax. Compile each
-/// distinct expression once for this walk; no tool arguments or matchers survive the call.
-/// The walk keys the cache by the schema's own borrowed expression (`&str`); any owned key works too.
-fn pattern_matches<'a, K: Ord + From<&'a str>>(
-    pattern: &'a str,
-    key: &str,
-    patterns: &mut BTreeMap<K, jsonschema::Validator>,
-) -> Result<bool, ArgWhy> {
-    let matcher = match patterns.entry(K::from(pattern)) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            let schema = serde_json::json!({"pattern": pattern});
-            let matcher = jsonschema::validator_for(&schema).map_err(|_| ArgWhy::SchemaPattern)?;
-            entry.insert(matcher)
+/// distinct expression once for the plan; no tool arguments survive the call.
+fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool, ArgWhy> {
+    let matcher = {
+        let mut compiled = patterns
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match compiled.get(pattern) {
+            Some(matcher) => matcher.clone(),
+            None => {
+                #[cfg(test)]
+                counts::bump(&counts::PATTERN_COMPILES);
+                let schema = serde_json::json!({"pattern": pattern});
+                let matcher = jsonschema::validator_for(&schema)
+                    .ok()
+                    .map(std::sync::Arc::new);
+                compiled.insert(pattern.to_string(), matcher.clone());
+                matcher
+            }
         }
     };
     let Some(matcher) = matcher else {

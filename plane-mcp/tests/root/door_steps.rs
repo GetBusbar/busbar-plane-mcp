@@ -1195,6 +1195,33 @@ pub(crate) mod tool_door {
         }
     }
 
+    pub(crate) async fn rig_with(
+        instance: &'static str,
+        port: u16,
+        allowed_pools: Option<Vec<String>>,
+        configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
+    ) -> Rig {
+        Rig::with(
+            instance,
+            port,
+            allowed_pools,
+            None,
+            None,
+            Footing::own(),
+            configure,
+        )
+        .await
+    }
+
+    pub(crate) async fn rig_on(
+        instance: &'static str,
+        port: u16,
+        tools: busbar_contract::yaml::Value,
+        footing: Footing<'_>,
+    ) -> Rig {
+        Rig::with(instance, port, None, None, Some(tools), footing, &|app| app).await
+    }
+
     pub(crate) async fn rig_tools(
         instance: &'static str,
         port: u16,
@@ -1696,7 +1723,7 @@ pub(crate) mod tool_door {
         fn commit(
             &self,
             candidate: busbar_contract::persistence::PreparedCandidate,
-            commit_key: busbar_contract::persistence::CommitKey,
+            key: busbar_contract::persistence::CommitKey,
         ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>
         {
             Box::pin(async move {
@@ -1715,7 +1742,7 @@ pub(crate) mod tool_door {
                 {
                     return Err(Failure::Refused);
                 }
-                self.0.commit(candidate, commit_key).await
+                self.0.commit(candidate, key).await
             })
         }
     }
