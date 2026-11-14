@@ -485,7 +485,7 @@ dependencies = [
 [[package]]
 name = "busbar-store-memory"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar-store-memory?rev=a71a54668edf1161a440ca3057527ad83477943a#a71a54668edf1161a440ca3057527ad83477943a"
+source = "git+https://github.com/GetBusbar/busbar-store-memory?rev=f39cff35694ebf47b415e5cdca2080a28f903dff#f39cff35694ebf47b415e5cdca2080a28f903dff"
 dependencies = [
  "busbar-contract",
  "getrandom 0.3.4",
