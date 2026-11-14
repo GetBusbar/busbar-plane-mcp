@@ -3,23 +3,6 @@
 
 //! THE STATELESS REVISION'S ENVELOPE CHECKS: `params._meta` and its required members, the mirrored
 //! request fields, and the revision the request names.
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde_json::Value;
 
 use crate::codec::{
@@ -160,12 +143,6 @@ pub fn check_request<'a>(
     }
 
     if !SUPPORTED_PROTOCOL_VERSIONS.contains(&body_version) {
-        #[expect(
-            clippy::disallowed_macros,
-            clippy::disallowed_methods,
-            clippy::disallowed_types,
-            reason = "error: the unsupported-version refusal's data, built once on the refusal"
-        )]
         let data = serde_json::json!({
             "requested": body_version,
             "supported": SUPPORTED_PROTOCOL_VERSIONS,

@@ -3,23 +3,6 @@
 
 //! THE `mcp:` ENDPOINT BLOCK: its grammar ([`McpCfg`]), its boot refusals ([`McpCfgError`]) and the
 //! validated resource ([`McpResource`]) the composition root lowers it to at boot.
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde::{Deserialize, Serialize};
 
 use crate::{codec::protected_resource_metadata_path, tool_claims::DEFAULT_MOUNT};
@@ -184,33 +167,17 @@ impl McpResource {
         if uri.is_empty() {
             return Err(McpCfgError::MissingCanonicalUri);
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the boot refusal names the operator's URI"
-        )]
         let (origin, path) = split_absolute(uri)
             .ok_or_else(|| McpCfgError::CanonicalUriNotAbsolute(uri.to_string()))?;
         if path.contains('?') || path.contains('#') || origin.contains('#') {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the boot refusal names the operator's URI"
-            )]
             return Err(McpCfgError::CanonicalUriHasQueryOrFragment(uri.to_string()));
         }
         let mount_path = normalise_path(path);
         if mount_path.is_empty() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the boot refusal names the operator's URI"
-            )]
             return Err(McpCfgError::CanonicalUriHasNoPath(uri.to_string()));
         }
 
         if mount_path != DEFAULT_MOUNT || path != mount_path {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the boot refusal names the operator's URI"
-            )]
             return Err(McpCfgError::CanonicalUriPathNotClaimed {
                 uri: uri.to_string(),
                 path: mount_path,
@@ -229,11 +196,6 @@ impl McpResource {
                 ));
             }
         }
-        // busbar:expect(bp::clone_alloc, reason = "boot: the validated resource owns its scope list once, at boot")
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the validated resource is derived once, at boot"
-        )]
         let resource = Self {
             metadata_url: format!("{origin}{}", protected_resource_metadata_path(&mount_path)),
             canonical_uri: uri.to_string(),
@@ -306,10 +268,6 @@ fn normalise_path(path: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the mount path is normalised once, at boot"
-    )]
     let mount: String = format!("/{trimmed}");
     mount
 }

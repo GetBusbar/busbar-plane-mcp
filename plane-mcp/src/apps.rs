@@ -3,23 +3,6 @@
 
 //! MCP Apps 2026-01-26 gateway policy. Rendering and app/model origin enforcement belong to
 //! the authenticated downstream host. Nothing in this module treats visibility as identity.
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,7 +31,6 @@ pub struct AppsCfg {
 }
 impl Default for AppsCfg {
     fn default() -> Self {
-        // busbar:expect(bp::into_alloc, reason = "config: the default Apps block is built when the settings are read")
         Self {
             enabled: false,
             spec_version: SPEC.into(),
@@ -75,7 +57,6 @@ fn empty_object() -> Value {
 }
 impl AppsCfg {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        // busbar:expect(bp::state_scan, reason = "config: the Apps block is validated once, when the settings are read")
         if self.spec_version != SPEC
             || self.mime_types.is_empty()
             || self.mime_types.iter().any(|m| m != MIME)

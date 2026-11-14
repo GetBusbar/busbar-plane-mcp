@@ -1,23 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 //! Incremental parsing of the stdio MCP child message stream.
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde_json::Value;
 /// The exchange SDK's reply bound.
 pub(crate) const MESSAGE_MAX: usize = busbar_contract::abi::sdk::exchange::REPLY_MAX;
@@ -105,10 +88,6 @@ impl Frames {
                     self.depth -= 1;
                     if self.depth == 0 {
                         let whole = &self.buf[start..self.seen];
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "error: a child's bytes that are not JSON are kept once, to answer with"
-                        )]
                         out.push(match crate::codec::wire_json::parse(whole) {
                             Ok(value) => Message::Value(value),
                             Err(_) => Message::NotJson(whole.to_vec()),

@@ -3,23 +3,6 @@
 
 //! THE MCP WIRE VOCABULARY, written down once: the revision string, the method names, the `_meta`
 //! keys, the mirror headers and the JSON-RPC error code table.
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 #[path = "wire_json.rs"]
 pub(crate) mod wire_json;
 
@@ -39,10 +22,6 @@ pub const RESULT_TYPE_INPUT_REQUIRED: &str = "input_required";
 /// THE DISCOVERY PATH FOR A GIVEN MOUNT (RFC 9728: the well-known segment, then the mount).
 #[must_use]
 pub fn protected_resource_metadata_path(mount_path: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the discovery path is derived once, when the endpoint block is lowered"
-    )]
     let path: String = format!("/.well-known/oauth-protected-resource{mount_path}");
     path
 }

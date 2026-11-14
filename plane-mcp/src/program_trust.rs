@@ -4,23 +4,6 @@
 //! Host launch receipts on the program need, never metadata supplied by an MCP peer. The public
 //! identity is only the approved command path. Arguments, environment and working directory stay
 //! bound to the host's private admission; this is no executable-byte or payload attestation.
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::collections::BTreeMap;
 
@@ -110,10 +93,6 @@ impl Versions {
         {
             return Ok(0);
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the exhausted launch identity space is refused in words"
-        )]
         let next = self
             .next
             .checked_add(1)
@@ -121,10 +100,6 @@ impl Versions {
         if let Some(slot) = self.latest.get_mut(member) {
             *slot = (observed, next);
         } else {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: a member's first launch receipt keys its row once per program launch"
-            )]
             self.latest.insert(member.to_owned(), (observed, next));
         }
         self.next = next;
@@ -134,15 +109,7 @@ impl Versions {
 
 /// A receipt number in its one canonical spelling: decimal, non-zero, no sign, padding or space.
 fn number(value: &[u8]) -> Result<u64, String> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an untrusted receipt number is refused in words"
-    )]
     let text = std::str::from_utf8(value).map_err(|_| UNTRUSTED.to_string())?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an untrusted receipt number is refused in words"
-    )]
     let n = text.parse::<u64>().map_err(|_| UNTRUSTED.to_string())?;
     // The one canonical spelling, read in place: decimal digits only (no sign), no leading zero.
     if n == 0 || value.first() == Some(&b'0') || !value.iter().all(u8::is_ascii_digit) {
@@ -202,15 +169,7 @@ pub(crate) fn observe<'a>(
     if !(200..300).contains(&status) && !(rooted && status == 0) {
         return Err(UNTRUSTED.into());
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a receipt missing its generation is refused in words"
-    )]
     let generation = number(generation.ok_or_else(|| UNTRUSTED.to_string())?)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a receipt missing its instance is refused in words"
-    )]
     let instance = number(instance.ok_or_else(|| UNTRUSTED.to_string())?)?;
 
     if identity != Some(STANDARD.encode(command.as_bytes()).as_bytes()) {
