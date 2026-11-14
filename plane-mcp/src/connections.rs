@@ -261,8 +261,8 @@ impl Connections {
         let revision = self.revision()?;
         // Revision binding prevents accidental reuse of a previously consumed state within this
         // instance, even if a driver mistakenly reuses entropy. Secure entropy is still required.
-        let mut seed = Zeroizing::new(Vec::from(state_entropy));
-        seed.extend_from_slice(&revision.to_be_bytes());
+        // One exact allocation (LINT-RULES LR-117).
+        let seed = Zeroizing::new([&state_entropy[..], &revision.to_be_bytes()].concat());
         let state = URL_SAFE_NO_PAD.encode(sha256(&seed));
         let verifier = Zeroizing::new(URL_SAFE_NO_PAD.encode(verifier_entropy));
         let challenge = URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes()));
