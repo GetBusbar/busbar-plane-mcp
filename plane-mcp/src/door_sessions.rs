@@ -196,6 +196,45 @@ pub(super) enum SessionArrived {
     Session(Box<Arrival>),
 }
 
+/// What the Arrive slot reads off one arrival before it decides.
+pub(super) struct ArrivalRead {
+    /// The session machinery's unit, when the arrival is the session revisions'.
+    pub(super) unit: Option<SessionUnit>,
+    /// A session unit the session answers itself: nothing for the one dispatch to decide.
+    pub(super) local: bool,
+    /// The head fields a raised session message implies: read ahead of the caller's own.
+    pub(super) mirror: Vec<(String, String)>,
+    /// THE ONE DOCUMENT the arrival is decided, framed, routed and kept from.
+    pub(super) value: Option<Value>,
+}
+
+/// THE ARRIVAL READ: `arrived` (never [`SessionArrived::NotAllowed`], refused before), the
+/// document decided on being `own` (a line's or a task continuation's own body) when there is one,
+/// else a raised session message's, else the caller's `body`.
+pub(super) fn read(arrived: SessionArrived, own: Option<&[u8]>, body: &[u8]) -> ArrivalRead {
+    let (unit, dispatch, mirror) = match arrived {
+        SessionArrived::Session(a) => {
+            let a = *a;
+            (Some(a.unit), a.dispatch, a.mirror)
+        }
+        SessionArrived::Stateless | SessionArrived::NotAllowed => (None, None, Vec::new()),
+    };
+    let local = unit.is_some() && dispatch.is_none();
+    let body = own.or(dispatch.as_deref()).unwrap_or(body);
+    ArrivalRead {
+        unit,
+        local,
+        mirror,
+        value: caller_document(body),
+    }
+}
+
+/// The caller's body parsed into the one document its arrival is read from.
+fn caller_document(body: &[u8]) -> Option<Value> {
+    crate::probe::tick(crate::probe::Derive::CallerBody);
+    crate::codec::wire_json::parse(body).ok()
+}
+
 /// THE OWNER a unit's session is bound to: the kernel's caller reference (derived from the
 /// principal's key id), or the ungoverned chain's one constant.
 pub(super) fn owner_of(caller: &str) -> Owner {
@@ -244,7 +283,7 @@ pub(super) fn arrive(
             None => SessionArrived::NotAllowed,
         },
         "POST" => {
-            let value = crate::codec::wire_json::parse(body).ok();
+            let value = caller_document(body);
             let message_session = adapt::message_session_of(query).map(str::to_string);
             let kind = match &value {
                 Some(v) => adapt::classify_post(v, session.as_deref(), message_session.as_deref()),

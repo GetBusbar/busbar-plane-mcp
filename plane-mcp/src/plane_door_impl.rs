@@ -1156,22 +1156,13 @@ slot!(
         } else {
             door_sessions::SessionArrived::Stateless
         };
-        let (mut session_unit, session_body, session_mirror) = match arrived {
-            door_sessions::SessionArrived::NotAllowed => {
-                return refused_arrival(
-                    &mut out,
-                    statement::STATUS_METHOD_NOT_ALLOWED,
-                    NOT_ALLOWED_TEXT.to_string(),
-                )
-            }
-            door_sessions::SessionArrived::Stateless => (None, None, Vec::new()),
-            door_sessions::SessionArrived::Session(a) => {
-                let a = *a;
-                (Some(a.unit), a.dispatch, a.mirror)
-            }
-        };
-        // A session unit the session answers itself: nothing for the one dispatch to decide.
-        let session_local = session_unit.is_some() && session_body.is_none();
+        if matches!(arrived, door_sessions::SessionArrived::NotAllowed) {
+            return refused_arrival(
+                &mut out,
+                statement::STATUS_METHOD_NOT_ALLOWED,
+                NOT_ALLOWED_TEXT.to_string(),
+            );
+        }
         // A task's continuation: the task it runs, and the
         // call it carries, decided below as the `tools/call` it is.
         let task_run = (input.claim() as usize == statement::TASK_RUN_ROUTE)
@@ -1236,14 +1227,18 @@ slot!(
         let line_silent = matches!(line_dispatch, Some(None));
         let line_body = line_dispatch.flatten();
         let line_unit = line_arrival.map(|a| a.unit);
+        let own_body = line_body.as_deref().or(task_body.as_deref());
+        // THE BODY IS PARSED ONCE: decided, framed, routed and kept from this one document.
+        let door_sessions::ArrivalRead {
+            unit: mut session_unit,
+            local: session_local,
+            mirror: session_mirror,
+            value,
+        } = door_sessions::read(arrived, own_body, body);
         // A line raised from its carrier session's negotiated revision is lowered back.
         if line_unit.as_ref().is_some_and(|u| u.raised) {
             session_unit = Some(door_sessions::SessionUnit::Line);
         }
-        let own_body = line_body.as_deref().or(task_body.as_deref());
-        let body: &[u8] = own_body.or(session_body.as_deref()).unwrap_or(body);
-        // THE BODY IS PARSED ONCE: decided, framed, routed and kept from this one document.
-        let value = crate::codec::wire_json::parse(body).ok();
         // A line's or a continuation's own body implies the fields it is decided under.
         let mirrored = match (own_body, value.as_ref()) {
             (Some(_), Some(v)) => crate::codec::mirrored(v),
