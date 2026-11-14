@@ -104,7 +104,9 @@ pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
     if (400..500).contains(&status) {
         return StepOutcome::Answered;
     }
-    let error = value.and_then(|v| v.get("error").filter(|e| e.is_object()).cloned());
+    let error = value
+        .and_then(|mut v| v.get_mut("error").map(Value::take))
+        .filter(Value::is_object);
     let Some(error) = error else {
         return StepOutcome::Answered;
     };
@@ -113,21 +115,23 @@ pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .to_ascii_lowercase();
+        .trim()
+        .trim_end_matches('.');
     let names_session = matches!(
         code,
         Some(CODE_INVALID_REQUEST | CODE_INVALID_PARAMS | CODE_REFUSED)
-    ) && matches!(
-        message.trim().trim_end_matches('.'),
-        "server not initialized"
-            | "server is not initialized"
-            | "not initialized"
-            | "bad request: no valid session id provided"
-            | "no valid session id provided"
-            | "missing session id"
-            | "session id is required"
-            | "invalid session id"
-    );
+    ) && [
+        "server not initialized",
+        "server is not initialized",
+        "not initialized",
+        "bad request: no valid session id provided",
+        "no valid session id provided",
+        "missing session id",
+        "session id is required",
+        "invalid session id",
+    ]
+    .into_iter()
+    .any(|known| message.eq_ignore_ascii_case(known));
     if names_session {
         StepOutcome::Refused4xx
     } else {
@@ -421,23 +425,25 @@ impl EventReader {
             self.held = 0;
             return;
         }
-        let line = String::from_utf8_lossy(&self.line).into_owned();
-        self.line.clear();
-        if line.starts_with(':') {
-            self.held = self.data.len() + self.event.as_ref().map_or(0, String::len);
-            return;
-        }
-        let (field, value) = line.split_once(':').unwrap_or((&line, ""));
-        let value = value.strip_prefix(' ').unwrap_or(value);
-        match field {
-            "event" => self.event = (!value.is_empty()).then(|| value.to_string()),
-            "data" => {
-                self.data.push_str(value);
-                self.data.push('\n');
-                self.has_data = true;
+        // The line is read where it lies and its buffer handed back for the next one.
+        let bytes = std::mem::take(&mut self.line);
+        let line = String::from_utf8_lossy(&bytes);
+        if !line.starts_with(':') {
+            let (field, value) = line.split_once(':').unwrap_or((&line, ""));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match field {
+                "event" => self.event = (!value.is_empty()).then(|| value.to_string()),
+                "data" => {
+                    self.data.push_str(value);
+                    self.data.push('\n');
+                    self.has_data = true;
+                }
+                _ => {}
             }
-            _ => {}
         }
+        drop(line);
+        self.line = bytes;
+        self.line.clear();
         self.held = self.data.len() + self.event.as_ref().map_or(0, String::len);
     }
 }

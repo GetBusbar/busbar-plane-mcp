@@ -55,6 +55,13 @@ mod authored {
         pub fn params(&self) -> &serde_json::Value {
             &self.params
         }
+
+        /// The ask taken apart, its key, method and `params` moved out: what a parked task
+        /// keeps of it.
+        #[must_use]
+        pub fn into_parts(self) -> (String, String, serde_json::Value) {
+            (self.key, self.method, self.params)
+        }
     }
 }
 
@@ -404,11 +411,13 @@ impl AskRefusal {
             }
             _ => (403, crate::codec::CODE_REFUSED, reason),
         };
+        let id = Some(id.clone());
+        let message: String = self.to_string();
         crate::tool_arrival::Refusal {
             status,
-            id: Some(id.clone()),
+            id,
             code,
-            message: self.to_string(),
+            message,
             data: Some(data),
         }
     }
@@ -784,13 +793,18 @@ pub fn input_required_result(id: &Value, asks: &[CallerAsk], request_state: &str
 /// The keys of a child's requests the retry did not answer, joined; `None` when it answered all.
 fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
     let answered = retry.responses.and_then(Value::as_object);
-    let missing: Vec<&str> = child
+    let mut missing = child
         .asks
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| !answered.is_some_and(|m| m.contains_key(*key)))
-        .collect();
-    (!missing.is_empty()).then(|| missing.join(", "))
+        .filter(|key| !answered.is_some_and(|m| m.contains_key(*key)));
+    let first = missing.next()?;
+    let mut joined: String = first.to_owned();
+    for key in missing {
+        joined.push_str(", ");
+        joined.push_str(key);
+    }
+    Some(joined)
 }
 
 /// A relayed state standing `ttl_secs`: a task parked on its caller's answer waits as long as the

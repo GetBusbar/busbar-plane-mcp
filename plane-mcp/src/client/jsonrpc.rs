@@ -202,28 +202,31 @@ impl ToolPages {
 
     /// Validate and retain one page, refusing loops, duplicate tools and malformed lists.
     pub fn take(&mut self, mut result: serde_json::Value) -> Result<Paged, String> {
+        let refused = |why: &str| why.to_string();
         crate::trust::validate_tools(&result)?;
         let next = match result.get("nextCursor") {
             None | Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::String(cursor)) => Some(cursor.clone()),
             Some(_) => {
-                return Err("the tool list has a nextCursor that is not a string".to_string());
+                return Err(refused(
+                    "the tool list has a nextCursor that is not a string",
+                ));
             }
         };
         let bytes = json(&result).len();
         self.bytes = self
             .bytes
             .checked_add(bytes)
-            .ok_or_else(|| "the paginated tool list exceeds the reply byte range".to_string())?;
+            .ok_or_else(|| refused("the paginated tool list exceeds the reply byte range"))?;
         if self.bytes > busbar_contract::abi::sdk::exchange::REPLY_MAX {
-            return Err(
-                "the paginated tool list exceeds the existing reply byte bound".to_string(),
-            );
+            return Err(refused(
+                "the paginated tool list exceeds the existing reply byte bound",
+            ));
         }
         self.pages = self
             .pages
             .checked_add(1)
-            .ok_or_else(|| "the tool-list page identity is exhausted".to_string())?;
+            .ok_or_else(|| refused("the tool-list page identity is exhausted"))?;
         let tools = result
             .get("tools")
             .and_then(serde_json::Value::as_array)
@@ -234,7 +237,8 @@ impl ToolPages {
                 .and_then(serde_json::Value::as_str)
                 .expect("observe checked names");
             if !self.names.insert(name.to_string()) {
-                return Err(format!("the tool list names `{name}` more than once"));
+                let refusal: String = format!("the tool list names `{name}` more than once");
+                return Err(refusal);
             }
         }
         if self.first.is_none() && next.is_none() {
@@ -256,9 +260,9 @@ impl ToolPages {
             .extend(tools);
         match next {
             Some(cursor) if self.cursors.insert(cursor.clone()) => Ok(Paged::Next(cursor)),
-            Some(_) => Err(
-                "the tool list repeated a cursor, so no complete catalogue can be read".to_string(),
-            ),
+            Some(_) => Err(refused(
+                "the tool list repeated a cursor, so no complete catalogue can be read",
+            )),
             None => Ok(Paged::Done(
                 self.first.take().expect("a retained first page"),
             )),
@@ -271,12 +275,13 @@ pub fn next_list_request(
     template: &OutboundRequest,
     cursor: &str,
 ) -> Result<OutboundRequest, String> {
+    let refused = |why: &str| why.to_string();
     let mut body: serde_json::Value = crate::codec::wire_json::parse(&template.body)
-        .map_err(|_| "the outgoing tools/list is not JSON".to_string())?;
+        .map_err(|_| refused("the outgoing tools/list is not JSON"))?;
     let params = body
         .get_mut("params")
         .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| "the outgoing tools/list has no params object".to_string())?;
+        .ok_or_else(|| refused("the outgoing tools/list has no params object"))?;
     params.insert("cursor".to_string(), cursor.into());
     Ok(OutboundRequest {
         url: template.url.clone(),
@@ -411,8 +416,9 @@ pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome {
 pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome {
     use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply};
 
-    let Ok(mut value) = crate::codec::wire_json::parse(body) else {
-        return RpcOutcome::Malformed("upstream response is not valid JSON".to_string());
+    let Ok(value) = crate::codec::wire_json::parse(body) else {
+        let reason: String = "upstream response is not valid JSON".to_string();
+        return RpcOutcome::Malformed(reason);
     };
     // The contract's reader answers a result by cloning it; it judges only that a `result` member
     // is THERE (and the `jsonrpc`, `id` and `error` members), never what it holds. The result is
@@ -434,9 +440,11 @@ pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome
         Reply::Error { code, message } => match code.as_ref().and_then(serde_json::Value::as_i64) {
             Some(code) => RpcOutcome::Error { code, message },
 
-            None => RpcOutcome::Malformed(format!(
-                "upstream error object has no integer `code` (message: {message})"
-            )),
+            None => {
+                let reason: String =
+                    format!("upstream error object has no integer `code` (message: {message})");
+                RpcOutcome::Malformed(reason)
+            }
         },
         Reply::Result(_) => {
             let result = held_result.unwrap_or_default();

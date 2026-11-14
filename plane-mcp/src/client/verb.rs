@@ -86,16 +86,9 @@ impl UpstreamVerb {
         }
     }
 
-    /// The `Mcp-Name` header's value: the `params` member `crate::codec::name_source_of` names.
-    fn target(&self) -> Option<String> {
-        let source = crate::codec::name_source_of(self.method())?;
-        self.params()
-            .get(source)
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-    }
-
     /// BUILD the request through the shared envelope. `request_id` is ignored for a notification.
+    /// The `Mcp-Name` header's value is the `params` member `crate::codec::name_source_of` names,
+    /// read from the very `params` the body carries.
     pub fn build(
         &self,
         url: &str,
@@ -113,17 +106,20 @@ impl UpstreamVerb {
             );
         }
         let method = self.method();
-        let params = crate::codec::json(&params);
+        let body_params = crate::codec::json(&params);
         let body = if self.is_notification() {
-            busbar_contract::jsonrpc::notification_bytes(method, Some(&params))
+            busbar_contract::jsonrpc::notification_bytes(method, Some(&body_params))
         } else {
             busbar_contract::jsonrpc::request_bytes(
                 &crate::codec::json(&request_id),
                 method,
-                Some(&params),
+                Some(&body_params),
             )
         };
-        envelope(url, method, self.target().as_deref(), body, authorization)
+        let name = crate::codec::name_source_of(method)
+            .and_then(|source| params.get(source))
+            .and_then(serde_json::Value::as_str);
+        envelope(url, method, name, body, authorization)
     }
 }
 

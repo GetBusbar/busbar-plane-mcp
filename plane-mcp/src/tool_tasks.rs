@@ -501,10 +501,11 @@ impl Task {
             .into_iter()
             .filter(|a| !self.answers.contains_key(a.key()))
             .map(|a| {
-                (
-                    a.key().to_string(),
-                    json!({ "method": a.method(), "params": a.params() }),
-                )
+                let (key, method, params) = a.into_parts();
+                let mut request = Map::new();
+                request.insert("method".into(), Value::String(method));
+                request.insert("params".into(), params);
+                (key, Value::Object(request))
             })
             .collect();
         if !self.input_requests.is_empty() {
@@ -544,7 +545,9 @@ impl Task {
     /// goes to the member with the caller's answers), `None` before, and `None` to any later caller.
     pub fn take_relay(&mut self) -> Option<RelayPark> {
         let park = self.relay.as_ref()?;
-        if park.keys.iter().any(|k| !park.responses.contains_key(k)) {
+        // `responses` only ever holds keys `keys` names (`deliver` keeps no other, and the live
+        // state is written from this one), so every key is answered exactly when the two counts meet.
+        if park.responses.len() < park.keys.len() {
             return None;
         }
         self.relay.take()
@@ -633,7 +636,10 @@ impl Task {
     pub fn fail(&mut self, code: i64, message: String, now_ms: u64) -> bool {
         let moved = self.end(Status::Failed, now_ms);
         if moved {
-            self.error = Some(json!({ "code": code, "message": message }));
+            let mut error = Map::new();
+            error.insert("code".into(), Value::from(code));
+            error.insert("message".into(), Value::String(message));
+            self.error = Some(Value::Object(error));
             self.result = None;
         }
         moved
@@ -673,13 +679,7 @@ impl Task {
     /// The task's durable row as it now stands.
     #[must_use]
     pub fn row(&self) -> Vec<u8> {
-        WorkRow {
-            status: self.status,
-            created_ms: self.created_ms,
-            updated_ms: self.updated_ms,
-            digest: self.digest.clone(),
-        }
-        .bytes()
+        row_bytes(self.status, self.created_ms, self.updated_ms, &self.digest)
     }
 
     /// The terminal value its result chunks carry: `{"result": …}` or `{"error": …}`; `None` for a
@@ -779,14 +779,7 @@ impl WorkRow {
     /// The row's bytes: `t1|<status>|<created>|<updated>|<digest>`.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
-        format!(
-            "{ROW_V1}|{}|{}|{}|{}",
-            self.status.token(),
-            self.created_ms,
-            self.updated_ms,
-            self.digest
-        )
-        .into_bytes()
+        row_bytes(self.status, self.created_ms, self.updated_ms, &self.digest)
     }
 
     /// A row read back; `None` for bytes that are not one.
@@ -800,6 +793,15 @@ impl WorkRow {
             digest: digest.to_string(),
         })
     }
+}
+
+/// A task's durable row from its parts: `t1|<status>|<created>|<updated>|<digest>`.
+fn row_bytes(status: Status, created_ms: u64, updated_ms: u64, digest: &str) -> Vec<u8> {
+    format!(
+        "{ROW_V1}|{}|{created_ms}|{updated_ms}|{digest}",
+        status.token()
+    )
+    .into_bytes()
 }
 
 /// THE DIGEST of the call a continuation runs (the published name, the arguments as admitted and the
@@ -836,15 +838,59 @@ pub fn result_chunks(id: &str, terminal: &Value) -> Result<Records, usize> {
 /// `value`'s bytes cut into plane records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`; `Err`
 /// its length in bytes when it would take more than [`MAX_RESULT_CHUNKS`].
 fn chunked(key: impl Fn(u32) -> Vec<u8>, value: &Value) -> Result<Records, usize> {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    let chunks: Vec<&[u8]> = bytes.chunks(RESULT_CHUNK_BYTES).collect();
-    if chunks.len() > MAX_RESULT_CHUNKS {
-        return Err(bytes.len());
+    let mut out = Chunker {
+        key,
+        records: Records::new(),
+        len: 0,
+    };
+    if serde_json::to_writer(&mut out, value).is_err() {
+        return Ok(Records::new());
     }
-    Ok((0u32..)
-        .zip(chunks)
-        .map(|(n, c)| (key(n), c.to_vec()))
-        .collect())
+    if out.len > kept_bytes() {
+        return Err(out.len);
+    }
+    Ok(out.records)
+}
+
+/// The serializer's output cut straight into plane records of at most [`RESULT_CHUNK_BYTES`],
+/// keyed `key(n)`: no buffer of the whole value, and no chunk copied twice. Past
+/// [`MAX_RESULT_CHUNKS`] it only counts the bytes, which the caller refuses by length.
+struct Chunker<K> {
+    key: K,
+    records: Records,
+    len: usize,
+}
+
+impl<K: Fn(u32) -> Vec<u8>> std::io::Write for Chunker<K> {
+    fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
+        let written = bytes.len();
+        self.len = self.len.saturating_add(written);
+        while !bytes.is_empty() {
+            let full = self
+                .records
+                .last()
+                .is_none_or(|(_, chunk)| chunk.len() == RESULT_CHUNK_BYTES);
+            if full {
+                if self.records.len() == MAX_RESULT_CHUNKS {
+                    break;
+                }
+                let n = u32::try_from(self.records.len()).unwrap_or(u32::MAX);
+                self.records
+                    .push(((self.key)(n), Vec::with_capacity(RESULT_CHUNK_BYTES)));
+            }
+            let Some((_, chunk)) = self.records.last_mut() else {
+                break;
+            };
+            let take = (RESULT_CHUNK_BYTES - chunk.len()).min(bytes.len());
+            chunk.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The key of chunk `n` of task `id`'s live state: ordered, apart from its result's.
@@ -940,7 +986,11 @@ fn fields<'a, const N: usize>(bytes: &'a [u8], version: &str) -> Option<[&'a str
     if parts.next()? != version {
         return None;
     }
-    parts.collect::<Vec<_>>().try_into().ok()
+    let mut fields = [""; N];
+    for field in &mut fields {
+        *field = parts.next()?;
+    }
+    parts.next().is_none().then_some(fields)
 }
 
 /// The terminal value read back from its chunks (in key order); `None` when they do not make one.
