@@ -248,7 +248,10 @@ macro_rules! slot {
             type Out = $out;
             type State = McpDoor;
             fn call($inst: Instance<'_, McpDoor, busbar_contract::plugin::markers::PlaneKind>, $input: Lent<'_, $in>, $o: Out<'_, $out>)
-                -> Outcome $body
+                -> Outcome {
+                let _piece = Piece::open();
+                $body
+            }
         }
     };
 }
@@ -806,9 +809,65 @@ fn clock(
     ticket: Ticket,
     issued: &mut u32,
 ) -> Option<busbar_contract::abi::host::service::ClockReading> {
-    services?
-        .clock_now(door_tasks::handle(ticket, issued, &mut None))
-        .ok()
+    clock_with(ticket, || {
+        services?
+            .clock_now(door_tasks::handle(ticket, issued, &mut None))
+            .ok()
+    })
+}
+
+/// A clock reading kept for one ticket.
+type KeptReading = (Ticket, busbar_contract::abi::host::service::ClockReading);
+
+thread_local! {
+    /// The open [`Piece`]'s clock on this thread: `None` = no piece is open; `Some(None)` = one is
+    /// open and has read no clock yet.
+    static PIECE_CLOCK: std::cell::Cell<Option<Option<KeptReading>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// ONE PIECE: a slot's one call into the plane, opened at its entry and closed when it returns
+/// (SP-P10). Until the host states its clock in the piece input, a piece reads the host's clock
+/// once per ticket and every later reading in it is that one.
+pub(crate) struct Piece {
+    previous: Option<Option<KeptReading>>,
+}
+
+impl Piece {
+    /// Open a piece on this thread; the one it interrupts (if any) is restored when it closes.
+    pub(crate) fn open() -> Self {
+        Self {
+            previous: PIECE_CLOCK.with(|piece| piece.replace(Some(None))),
+        }
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        PIECE_CLOCK.with(|piece| piece.set(previous));
+    }
+}
+
+/// The kernel's clock on `ticket`, `read` being the crossing to the host: inside an open
+/// [`Piece`], the piece's one reading on `ticket` once it has one; a failed read is kept as no
+/// reading, so the next one crosses again.
+pub(crate) fn clock_with(
+    ticket: Ticket,
+    read: impl FnOnce() -> Option<busbar_contract::abi::host::service::ClockReading>,
+) -> Option<busbar_contract::abi::host::service::ClockReading> {
+    let open = PIECE_CLOCK.with(std::cell::Cell::get);
+    if let Some(Some((kept, reading))) = open {
+        if kept == ticket {
+            return Some(reading);
+        }
+    }
+    crate::probe::tick(crate::probe::Derive::HostClock);
+    let reading = read();
+    if let (Some(_), Some(reading)) = (open, reading) {
+        PIECE_CLOCK.with(|piece| piece.set(Some(Some((ticket, reading)))));
+    }
+    reading
 }
 
 /// The call log's `ts`: the kernel's wall clock in whole Unix seconds. `None` = no call record
@@ -2402,10 +2461,7 @@ fn answer_body(
 
     let verdict = called.map(|entry| {
         let list = if door_connections::enabled(&held, &entry.server) {
-            door_connections::list_for(
-                plane, caller, &entry.server,
-                wall_ms(services, ticket, &mut unit.issued).unwrap_or(u64::MAX), &held, &unit.apps_profile,
-            )
+            door_connections::called_list(plane, ticket, caller, unit, &held, &entry.server)
         } else {
             published_in(plane, &held, &entry.server)
         };
@@ -2459,7 +2515,7 @@ fn answer_body(
                 .find(|(n, _)| n == name)
                 .map(|(_, v)| v.clone())
         };
-        let mut ask = |entry: &crate::catalogue::ToolEntry, arguments: &Value| {
+        let mut ask = |entry: &crate::catalogue::ToolEntry, sent_digest: &str| {
             decide_ask(
                 &held,
                 Site {
@@ -2471,7 +2527,7 @@ fn answer_body(
                     rounds: &entry.ask_caller,
                 },
                 params.as_ref(),
-                arguments,
+                sent_digest,
                 seal.as_mut(),
             )
         };
@@ -2637,7 +2693,8 @@ fn answer_body(
                     capability: &prompt.namespaced,
                     rounds: &prompt.ask_caller,
                 };
-                let decided = decide_ask(&held, site, params.as_ref(), &arguments, seal.as_mut());
+                let digest = crate::ask::digest_arguments(&arguments);
+                let decided = decide_ask(&held, site, params.as_ref(), &digest, seal.as_mut());
                 if seal.is_some_and(|s| s.pending) {
                     return Some(Step::Pending);
                 }
@@ -2766,7 +2823,8 @@ pub struct Site<'a> {
 }
 
 /// BUSBAR'S OWN ASK for one request ([`crate::ask::decide`]), bound to the unit's principal, the
-/// generation's catalogue and the request's arguments, sealed by `seal` ([`DoorSeal`]); `None` (no
+/// generation's catalogue and the digest of the request's arguments as sent (`args_digest`, taken
+/// once where the request is admitted: [`crate::ask::digest_arguments`]), sealed by `seal` ([`DoorSeal`]); `None` (no
 /// host services) or a host that signs nothing is a deployment with no sealer, and a capability that
 /// asks its caller is refused as one with no signing key refuses it.
 #[doc(hidden)]
@@ -2774,7 +2832,7 @@ pub fn decide_ask<S: SealHost>(
     held: &Held,
     site: Site<'_>,
     params: Option<&Value>,
-    arguments: &Value,
+    args_digest: &str,
     seal: Option<&mut S>,
 ) -> AskDecision {
     let cap = held
@@ -2832,7 +2890,7 @@ pub fn decide_ask<S: SealHost>(
         capabilities,
         retry,
         bind,
-        &|| std::borrow::Cow::Owned(crate::ask::digest_arguments(arguments)),
+        args_digest,
         seal.map(|s| s as &mut dyn crate::ask::Seal),
     )
 }

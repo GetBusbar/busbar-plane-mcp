@@ -22,6 +22,11 @@ pub(super) struct Unit {
     status: u32,
     bytes: zeroize::Zeroizing<Vec<u8>>,
     fields: Vec<(String, String)>,
+    /// THE DISCOVERY KEY this unit's step derived for the connection (SP-P4): at its bind, or at
+    /// the last page of its discovery. The steps after it on the unit (the trust verdict's list,
+    /// the relay's session partition) read it and never derive it again; the host's custody
+    /// re-checks the binding itself at every outbound bind.
+    discovery: Option<DiscoveryKey>,
 }
 enum Permit {
     Authorize(ExchangePermit),
@@ -148,6 +153,7 @@ pub(super) fn scoped_key(
     held: &Held,
     profile: &crate::apps::Profile,
 ) -> Option<DiscoveryKey> {
+    crate::probe::tick(crate::probe::Derive::DiscoveryKey);
     let mut key = bound_key(plane, caller, server, now)?;
     let cfg = &held.section.servers.get(server)?.apps;
     if cfg.enabled {
@@ -155,6 +161,31 @@ pub(super) fn scoped_key(
         key.approval_revision = held.catalogue.generation();
     }
     Some(key)
+}
+/// The discovery key `unit`'s connection step derived for `server`, carried (SP-P4).
+fn carried<'u>(unit: &'u CallUnit, server: &str) -> Option<&'u DiscoveryKey> {
+    unit.connection
+        .as_ref()
+        .filter(|c| c.key.upstream == server)?
+        .discovery
+        .as_ref()
+}
+/// THE LIST A CALL TO `server` IS JUDGED AGAINST: the one the unit's connection step discovered,
+/// under the key that step derived; a unit whose step derived none (no connection step ran on it
+/// for `server`) derives it here, at the host's clock now.
+pub(super) fn called_list(
+    plane: &McpDoor,
+    ticket: Ticket,
+    caller: &str,
+    unit: &mut CallUnit,
+    held: &Held,
+    server: &str,
+) -> PublishedList {
+    if let Some(key) = carried(unit, server) {
+        return plane.connection_lists.get(key).unwrap_or_default();
+    }
+    let now = wall_ms(plane.services, ticket, &mut unit.issued).unwrap_or(u64::MAX);
+    list_for(plane, caller, server, now, held, &unit.apps_profile)
 }
 pub(super) fn list_for(
     plane: &McpDoor,
@@ -429,6 +460,7 @@ pub(super) fn answer(
             status: 0,
             bytes: zeroize::Zeroizing::new(Vec::new()),
             fields: Vec::new(),
+            discovery: None,
         });
     }
     let mut state = unit.connection.take()?;
@@ -683,9 +715,11 @@ pub(super) fn answer(
                         negotiating: Box::new(n),
                         pages: crate::client::jsonrpc::ToolPages::default(),
                     };
+                    state.discovery = Some(discovery);
                     Some(emit(unit, request))
                 } else {
                     state.phase = Phase::Bound;
+                    state.discovery = Some(discovery);
                     None
                 }
             }
@@ -911,13 +945,14 @@ pub(super) fn far(
                             let sighting = sighting_of(Ok(response), CONNECT_REQUEST_ID);
                             plane.connection_checked.insert(k.clone(), now);
                             plane.connection_lists.insert(
-                                k,
+                                k.clone(),
                                 PublishedList {
                                     generation: state.public.revision,
                                     sighting,
                                 },
                             );
                             state.phase = Phase::Bound;
+                            state.discovery = Some(k);
                             unit.connection = Some(state);
                             if custom(unit).is_some() {
                                 Some(respond(unit, serde_json::json!({"discovered":true})))
@@ -950,6 +985,9 @@ pub(super) fn partition(
     unit: &mut CallUnit,
     member: &str,
 ) -> Option<String> {
+    if let Some(key) = carried(unit, member) {
+        return Some(key.session_key());
+    }
     let now = wall_ms(plane.services, ticket, &mut unit.issued)?;
     scoped_key(
         plane,

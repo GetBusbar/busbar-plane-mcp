@@ -498,65 +498,8 @@ pub struct Bind<'a> {
 /// and the hex answered are `sha256_hex(&serde_json::to_vec(arguments).unwrap_or_default())`'s.
 #[must_use]
 pub fn digest_arguments(arguments: &Value) -> String {
-    let mut hashing = Hashing {
-        context: ring::digest::Context::new(&ring::digest::SHA256),
-        buf: [0; HASHING_CHUNK],
-        len: 0,
-    };
-    let digest = match serde_json::to_writer(&mut hashing, arguments) {
-        Ok(()) => hashing.finish(),
-        // As `to_vec(..).unwrap_or_default()`: a serialisation that fails hashes nothing.
-        Err(_) => ring::digest::digest(&ring::digest::SHA256, b""),
-    };
-    lower_hex(digest.as_ref())
-}
-
-/// The bytes [`Hashing`] gathers before it hands them to the hash.
-const HASHING_CHUNK: usize = 512;
-
-/// A writer hashing what is written, in [`HASHING_CHUNK`] pieces (serde_json writes a value in
-/// many small pieces; one hash update each would cost more than the copy).
-struct Hashing {
-    context: ring::digest::Context,
-    buf: [u8; HASHING_CHUNK],
-    len: usize,
-}
-
-impl Hashing {
-    fn finish(mut self) -> ring::digest::Digest {
-        self.context.update(&self.buf[..self.len]);
-        self.context.finish()
-    }
-}
-
-impl std::io::Write for Hashing {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.len + bytes.len() > HASHING_CHUNK {
-            self.context.update(&self.buf[..self.len]);
-            self.len = 0;
-            if bytes.len() >= HASHING_CHUNK {
-                self.context.update(bytes);
-                return Ok(bytes.len());
-            }
-        }
-        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// `bytes` in lowercase hex (`hex::encode`).
-fn lower_hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(char::from(DIGITS[usize::from(b >> 4)]));
-        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
-    }
-    out
+    crate::probe::tick(crate::probe::Derive::ArgumentsDigest);
+    busbar_contract::redacted::sha256_hex(&serde_json::to_vec(arguments).unwrap_or_default())
 }
 
 /// THE ASKS OF ONE ROUND busbar makes of its caller from inside a task, filtered to the capabilities

@@ -18,7 +18,7 @@ fn admit_call(
     params: Option<&Value>,
     header: &impl Fn(&str) -> Option<String>,
     admit: &impl Fn(&str, &str) -> bool,
-    ask: &mut dyn FnMut(&ToolEntry, &Value) -> crate::ask::AskDecision,
+    ask: &mut dyn FnMut(&ToolEntry, &str) -> crate::ask::AskDecision,
 ) -> Admission {
     admit_trusted(
         catalogue,
@@ -77,18 +77,18 @@ fn params(name: &str, arguments: Value) -> Value {
     json!({ "name": name, "arguments": arguments, "_meta": {} })
 }
 
-fn proceed(_: &ToolEntry, _: &Value) -> crate::ask::AskDecision {
+fn proceed(_: &ToolEntry, _: &str) -> crate::ask::AskDecision {
     crate::ask::AskDecision::Proceed
 }
 
 /// Busbar's own exchange completed with `p`'s `inputResponses` as every round's answers.
-fn answering(p: &Value) -> impl FnMut(&ToolEntry, &Value) -> crate::ask::AskDecision {
+fn answering(p: &Value) -> impl FnMut(&ToolEntry, &str) -> crate::ask::AskDecision {
     let answers = p
         .get("inputResponses")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    move |_: &ToolEntry, _: &Value| crate::ask::AskDecision::Answered(answers.clone())
+    move |_: &ToolEntry, _: &str| crate::ask::AskDecision::Answered(answers.clone())
 }
 
 fn no_header(_: &str) -> Option<String> {
@@ -924,7 +924,7 @@ fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
 /// the tool; a task created is the call applied; a task that could not start is rejected.
 #[test]
 fn an_ask_of_the_caller_and_a_task_are_audited_in_the_engines_words() {
-    let mut ask = |_: &ToolEntry, _: &Value| crate::ask::AskDecision::Ask {
+    let mut ask = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Ask {
         asks: Vec::new(),
         request_state: "s".to_string(),
     };
@@ -1210,7 +1210,7 @@ const TWO_ROUNDS: &str = r#"{"fs": {"url": "https://mcp.example/fs", "pin": {"me
 
 /// `p` admitted with busbar's own ask decided over `seal`, as the door decides it.
 fn admit_asking(cat: &Catalogue, seal: &mut Plain, p: &Value) -> Admission {
-    let mut ask = |entry: &ToolEntry, arguments: &Value| {
+    let mut ask = |entry: &ToolEntry, sent_digest: &str| {
         let retry = crate::ask::Retry {
             responses: p.get("inputResponses"),
             state: p.get("requestState").and_then(Value::as_str),
@@ -1229,7 +1229,7 @@ fn admit_asking(cat: &Catalogue, seal: &mut Plain, p: &Value) -> Admission {
             &json!({ "elicitation": {} }),
             retry,
             bind,
-            &crate::ask::digest_arguments(arguments),
+            sent_digest,
             Some(&mut *seal),
         )
     };
@@ -1289,7 +1289,7 @@ fn a_relayed_asks_retry_goes_out_with_busbars_own_answers_merged_again() {
     .expect("a leg reads");
     let retry = json!({ "name": "fs_confirm", "arguments": { "n": 1 },
         "inputResponses": { "u": { "action": "accept" } }, "requestState": "ours", "_meta": {} });
-    let mut relayed = |_: &ToolEntry, _: &Value| crate::ask::AskDecision::Relayed(leg.clone());
+    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone());
     let a = go(admit_call(
         &catalogue(),
         &json!(1),
@@ -1374,7 +1374,7 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
     };
     let retry = json!({ "name": "fs_confirm", "arguments": { "n": 1 },
         "inputResponses": { "u": true }, "requestState": "ours", "_meta": {} });
-    let mut relayed = |_: &ToolEntry, _: &Value| crate::ask::AskDecision::Relayed(leg.clone());
+    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone());
     let again = go(admit_call(
         &cat,
         &json!(1),
