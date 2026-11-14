@@ -1154,7 +1154,7 @@ slot!(
         } else if claim.is_some_and(|r| r.verb != "POST") {
             door_sessions::SessionArrived::NotAllowed
         } else {
-            door_sessions::SessionArrived::Stateless
+            door_sessions::SessionArrived::Stateless(door_sessions::Document::Unread)
         };
         if matches!(arrived, door_sessions::SessionArrived::NotAllowed) {
             return refused_arrival(

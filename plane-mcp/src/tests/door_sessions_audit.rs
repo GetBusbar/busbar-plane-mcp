@@ -75,7 +75,8 @@ fn connection_operations_reach_dispatch_inside_a_validated_session() {
             (name == adapt::H_SESSION_ID).then(|| "session".to_string())
         }) else { panic!("session arrival for {method}"); };
         assert!(matches!(arrival.unit, SessionUnit::Message { kind: Kind::Dispatch, checked: None, .. }), "{method} still awaits session ownership validation");
-        let raised: Value = serde_json::from_slice(arrival.dispatch.as_ref().expect("connection operation dispatch")).unwrap();
+        assert!(arrival.dispatch, "connection operation dispatch");
+        let Document::Read(Some(raised)) = &arrival.document else { panic!("the raised {method}") };
         assert_eq!(raised["method"], method);
         assert_eq!(raised["params"]["server"], "fs");
         assert_eq!(raised["params"]["_meta"][crate::codec::META_PROTOCOL_VERSION], crate::codec::PROTOCOL_VERSION);
