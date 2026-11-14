@@ -41,7 +41,6 @@ jsonschema = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 # The fleet's request-path hasher (bad-pattern rules: no SipHash std maps on the request path).
-foldhash = { workspace = true }
 # The object notation the codec speaks. The adapter hands values across the seam and never invents
 # a second parser.
 serde_json = { workspace = true }
