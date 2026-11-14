@@ -1159,7 +1159,7 @@ pub(crate) mod tool_door {
             );
             let money_steps = Arc::clone(&composed.money);
             let live = Arc::clone(&composed.live);
-            let plane_key = composed.facts.plane.clone();
+            let plane_key = composed.facts.plane.lane_prefix().to_string();
             let audience = composed.snapshot.audience.clone();
             served.post = Some(Arc::clone(&post));
             app.auth = Arc::new(
