@@ -446,6 +446,7 @@ dependencies = [
  "busbar-transport-tcp",
  "indexmap",
  "jsonschema",
+ "percent-encoding",
  "rcgen",
  "rustls",
  "serde",
