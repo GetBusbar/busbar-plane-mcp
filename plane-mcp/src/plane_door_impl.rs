@@ -849,14 +849,25 @@ impl Drop for Piece {
     }
 }
 
-/// The kernel's clock on `ticket`, `read` being the crossing to the host.
+/// The kernel's clock on `ticket`, `read` being the crossing to the host: inside an open
+/// [`Piece`], the piece's one reading on `ticket` once it has one; a failed read is kept as no
+/// reading, so the next one crosses again.
 pub(crate) fn clock_with(
     ticket: Ticket,
     read: impl FnOnce() -> Option<busbar_contract::abi::host::service::ClockReading>,
 ) -> Option<busbar_contract::abi::host::service::ClockReading> {
-    let _ = ticket;
+    let open = PIECE_CLOCK.with(std::cell::Cell::get);
+    if let Some(Some((kept, reading))) = open {
+        if kept == ticket {
+            return Some(reading);
+        }
+    }
     crate::probe::tick(crate::probe::Derive::HostClock);
-    read()
+    let reading = read();
+    if let (Some(_), Some(reading)) = (open, reading) {
+        PIECE_CLOCK.with(|piece| piece.set(Some(Some((ticket, reading)))));
+    }
+    reading
 }
 
 /// The call log's `ts`: the kernel's wall clock in whole Unix seconds. `None` = no call record
