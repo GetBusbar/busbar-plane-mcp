@@ -404,17 +404,24 @@ pub(crate) mod tool_door {
         }
 
         pub(crate) async fn member_ca_fixture(name: &str, expired: bool, mutual: bool) -> Self {
-            Self::member_ca_fixture_gate(name, expired, mutual, None).await
+            Self::member_ca_fixture_gate(name, expired, mutual, false, None).await
+        }
+
+        /// A fixture serving a SELF-SIGNED `CA:FALSE` leaf (its own issuer, no CA above it):
+        /// `ca_pem` is that leaf, the root an operator would configure as `tls.ca_cert_pem`.
+        pub(crate) async fn self_signed_fixture() -> Self {
+            Self::member_ca_fixture_gate("127.0.0.1", false, false, true, None).await
         }
 
         pub(crate) async fn member_ca_gated(release: tokio::sync::watch::Receiver<bool>) -> Self {
-            Self::member_ca_fixture_gate("127.0.0.1", false, false, Some(release)).await
+            Self::member_ca_fixture_gate("127.0.0.1", false, false, false, Some(release)).await
         }
 
         async fn member_ca_fixture_gate(
             name: &str,
             expired: bool,
             mutual: bool,
+            self_signed: bool,
             gate: Option<tokio::sync::watch::Receiver<bool>>,
         ) -> Self {
             let answer: Replies = Arc::new(|request| {
@@ -452,13 +459,14 @@ pub(crate) mod tool_door {
                 })
             });
             let mut fixture =
-                Self::with_handler_security(handler, None, name, expired, mutual).await;
+                Self::with_handler_security(handler, None, name, expired, mutual, self_signed)
+                    .await;
             fixture.http_bytes = http_bytes;
             fixture
         }
 
         async fn with_handler(handler: TlsToolHandler, limit: Option<usize>) -> Self {
-            Self::with_handler_security(handler, limit, "127.0.0.1", false, false).await
+            Self::with_handler_security(handler, limit, "127.0.0.1", false, false, false).await
         }
 
         async fn with_handler_security(
@@ -467,6 +475,7 @@ pub(crate) mod tool_door {
             name: &str,
             expired: bool,
             mutual: bool,
+            self_signed: bool,
         ) -> Self {
             use rcgen::PublicKeyData as _;
             busbar_core_connector::tls::install_crypto_provider();
@@ -481,7 +490,19 @@ pub(crate) mod tool_door {
                 params.not_before = rcgen::date_time_ymd(2000, 1, 1);
                 params.not_after = rcgen::date_time_ymd(2001, 1, 1);
             }
-            let leaf = params.signed_by(&leaf_key, &issuer).expect("the leaf");
+            let leaf = if self_signed {
+                params.is_ca = rcgen::IsCa::ExplicitNoCa;
+                params.self_signed(&leaf_key).expect("the self-signed leaf")
+            } else {
+                params.signed_by(&leaf_key, &issuer).expect("the leaf")
+            };
+            // The root the fixture's own client trusts and `ca_pem` reports: the CA, or a
+            // self-signed leaf as its own root.
+            let (root_der, root_pem) = if self_signed {
+                (leaf.der().to_vec(), leaf.pem())
+            } else {
+                (ca.der().to_vec(), ca.pem())
+            };
             let client_key = rcgen::KeyPair::generate().expect("client key");
             let client = rcgen::CertificateParams::new(vec!["member-client".into()])
                 .unwrap()
@@ -511,7 +532,7 @@ pub(crate) mod tool_door {
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
             let tls = busbar_core_connector::tls::client::build_client_config(
                 &busbar_contract::transport::trust::EgressTrust {
-                    extra_anchors: vec![ca.der().to_vec()],
+                    extra_anchors: vec![root_der.clone()],
                     ..Default::default()
                 },
             )
@@ -558,8 +579,8 @@ pub(crate) mod tool_door {
                 heard,
                 pin,
                 tls: Arc::new(tls),
-                ca_der: ca.der().to_vec(),
-                ca_pem: ca.pem(),
+                ca_der: root_der,
+                ca_pem: root_pem,
                 client_cert_pem: client.pem(),
                 client_key_pem: client_key.serialize_pem(),
                 client_presented,

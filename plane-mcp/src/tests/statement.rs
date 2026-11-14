@@ -29,6 +29,10 @@ const PLANE_KINDS: [&str; 4] = [
     crate::tool_records::KIND_TASK,
 ];
 
+/// The pinned core's `docs/mcp.md` against [`PIN_MECHANISMS`] (design mcp-issuer §5).
+#[path = "docs_pin_sync.rs"]
+mod docs_pin_sync;
+
 /// A tail string read back through the `&'static str` it was built from: the tail's strings are
 /// constants of this crate, so a string this test knows is found by address and length.
 fn text(a: AbiStr) -> String {
