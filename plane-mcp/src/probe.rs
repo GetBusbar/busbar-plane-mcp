@@ -17,12 +17,18 @@ pub(crate) enum Derive {
     CallerBody,
     /// A call's arguments serialized and digested (SP-P2).
     ArgumentsDigest,
+    /// A per-user connection's discovery key derived for a step (SP-P4).
+    DiscoveryKey,
 }
 
 #[cfg(test)]
 impl Derive {
     /// Every id, in counter order (declaration order).
-    const ALL: [Derive; 2] = [Derive::CallerBody, Derive::ArgumentsDigest];
+    const ALL: [Derive; 3] = [
+        Derive::CallerBody,
+        Derive::ArgumentsDigest,
+        Derive::DiscoveryKey,
+    ];
 
     const fn slot(self) -> usize {
         self as usize

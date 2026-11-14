@@ -145,3 +145,82 @@ fn connection_methods_are_distinct_operations_and_route_only_to_named_member() {
         assert_eq!(key("verified", "configured").downstream_client, "verified");
     }
 }
+
+/// A `tools/call` unit of `caller` under `held`.
+fn call_unit(held: &Arc<Held>) -> CallUnit {
+    CallUnit {
+        apps_profile: crate::apps::Profile::default(),
+        app_read: None,
+        key: 1,
+        held: Some(Arc::clone(held)),
+        disposition: Disposition::Notice {
+            method: String::new(),
+        },
+        params: Some(json!({ "name": "server_read" })),
+        framing: None,
+        param_fields: Vec::new(),
+        ticket: None,
+        issued: 0,
+        entitled: BTreeMap::new(),
+        member: None,
+        attempt: 0,
+        relay: None,
+        pending: None,
+        claim: None,
+        verified: None,
+        joined_fetch: None,
+        program: None,
+        program_list: None,
+        readied: None,
+        program_ready: None,
+        task: None,
+        line: None,
+        child_work: ChildWork::default(),
+        session: None,
+        negotiating: None,
+        connection: None,
+    }
+}
+
+fn connected_held() -> Arc<Held> {
+    let section = statement::test_support::read_tools_section(
+        br#"{"server": {"url": "https://upstream.test/mcp", "pin": {"mechanism": "unpinned"}}}"#,
+    )
+    .expect("the section reads");
+    Arc::new(Held::of(1, section))
+}
+
+/// SP-P4: one `tools/call` step on a per-user connection derives its discovery key once, at the
+/// bind; the trust verdict's list and the relay's session partition read it.
+#[test]
+fn a_connection_step_derives_its_discovery_key_once() {
+    let plane = McpDoor::default();
+    let held = connected_held();
+    let expected = activate(&plane, "bob");
+    plane
+        .connection_lists
+        .insert(expected.clone(), sighting("read"));
+    let mut unit = call_unit(&held);
+    let ticket = Ticket {
+        slot: 1,
+        generation: 1,
+    };
+    let probe = crate::probe::Scope::open();
+    // The bind's derivation.
+    let bound = scoped_key(&plane, "bob", "server", 1300, &held, &unit.apps_profile)
+        .expect("the bound connection's key");
+    assert_eq!(bound, expected);
+    // The trust verdict's list, then the relay's session partition.
+    let listed = list_for(&plane, "bob", "server", 1300, &held, &unit.apps_profile);
+    let parted = partition(&plane, ticket, "bob", &mut unit, "server");
+    assert_eq!(
+        probe.count(crate::probe::Derive::DiscoveryKey),
+        1,
+        "SP-P4: the step derives its discovery key once"
+    );
+    let crate::trust::Sighting::Seen(seen) = listed.sighting else {
+        panic!("the bound connection's discovery is read")
+    };
+    assert!(seen.capabilities.contains_key("read"));
+    assert_eq!(parted, Some(expected.session_key()));
+}

@@ -148,6 +148,7 @@ pub(super) fn scoped_key(
     held: &Held,
     profile: &crate::apps::Profile,
 ) -> Option<DiscoveryKey> {
+    crate::probe::tick(crate::probe::Derive::DiscoveryKey);
     let mut key = bound_key(plane, caller, server, now)?;
     let cfg = &held.section.servers.get(server)?.apps;
     if cfg.enabled {
