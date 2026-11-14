@@ -1891,3 +1891,87 @@ fn property_key_bytes_count_toward_pattern_cross_product_work() {
     let error = guard(&schema, &Value::Object(args), public()).unwrap_err();
     assert_eq!(error.why, ArgWhy::WorkExceeded);
 }
+
+/// THE SCHEME PRE-CHECK ONLY SKIPS WHAT THE READERS WOULD NOT READ. Every value the cheap
+/// `may_open_with_scheme` turns away is one the full `whatwg_host_read` answers `None` for, over
+/// every sequence of up to four pieces of URL and prose spelling (and some long prose), so
+/// `whatwg_host` answers exactly what it answered before the pre-check.
+#[test]
+fn the_scheme_precheck_skips_only_values_no_reader_reads() {
+    use super::{may_open_with_scheme, whatwg_host_read};
+    let pieces: &[&str] = &[
+        "http",
+        "HTTPS",
+        "ftp",
+        "file",
+        "ws",
+        "x+y.z-1",
+        "1a",
+        "a",
+        " ",
+        "\t",
+        "\n",
+        "\r",
+        "\u{1}",
+        "\u{7f}",
+        ":",
+        "//",
+        "\\",
+        "@",
+        "é",
+        "ｈ",
+        "[::1]",
+        "%41",
+        "?",
+        "#",
+        "/",
+        "evil.com",
+        "127.0.0.1",
+        ":80",
+    ];
+    let mut skipped = 0_u32;
+    let mut check = |value: &str| {
+        if !may_open_with_scheme(value) {
+            skipped += 1;
+            assert_eq!(whatwg_host_read(value), None, "{value:?}");
+        }
+    };
+    let mut idx = [0_usize; 4];
+    let mut value = String::new();
+    for len in 1..=4 {
+        idx[..len].fill(0);
+        loop {
+            value.clear();
+            for &i in &idx[..len] {
+                value.push_str(pieces[i]);
+            }
+            check(&value);
+            let mut k = 0;
+            while k < len {
+                idx[k] += 1;
+                if idx[k] < pieces.len() {
+                    break;
+                }
+                idx[k] = 0;
+                k += 1;
+            }
+            if k == len {
+                break;
+            }
+        }
+    }
+    for prose in [
+        "The quick brown fox: see http://evil.example/x for more.",
+        "Note: nothing here.",
+        "line one\nhttp://10.0.0.1/ on line two",
+        " \t https://example.com",
+        "path/to:file",
+    ] {
+        check(prose);
+        check(&prose.repeat(200));
+    }
+    assert!(
+        skipped > 100_000,
+        "the pre-check skipped only {skipped} values"
+    );
+}

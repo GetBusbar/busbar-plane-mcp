@@ -1343,7 +1343,12 @@ pub fn settle_call_as(
         );
     }
     let sent_id = sent_id.into();
-    let body = answer_body(raw, sse, &sent_id);
+    // A whole answer is read where it lies; a stream's correlated event is its own copy.
+    let body: std::borrow::Cow<'_, [u8]> = if sse {
+        std::borrow::Cow::Owned(answer_body(raw, sse, &sent_id))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     match wire::parse_response_id(&body, &sent_id) {
         RpcOutcome::Result(value) => completed(admitted, &value, &body),
         failure @ (RpcOutcome::Error { .. }
@@ -1734,19 +1739,47 @@ fn relayed(id: &Value, value: &Value, body: &[u8]) -> Vec<u8> {
     let Some(sent) = result_bytes(body) else {
         return complete(id, value.clone());
     };
-    let result = match sent.trim_start().strip_prefix('{') {
+    // The result, as `{"resultType":"complete"` ahead of the upstream's own members when it named
+    // no `resultType`, else the upstream's bytes alone: written once, straight into the answer.
+    let (opened, comma, members) = match sent.trim_start().strip_prefix('{') {
         Some(members) if value.get("resultType").is_none() => {
-            let mut out = format!("{{\"resultType\":\"{RESULT_TYPE_COMPLETE}\"");
-            if !members.trim_start().starts_with('}') {
-                out.push(',');
-            }
-            out.push_str(members);
-            std::borrow::Cow::Owned(out)
+            (true, !members.trim_start().starts_with('}'), members)
         }
-        _ => std::borrow::Cow::Borrowed(sent),
+        _ => (false, false, sent),
     };
-    busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), result.as_bytes())
+    let id = crate::codec::json(id);
+    let opening_len = if opened {
+        RESULT_TYPE_OPENING.len() + RESULT_TYPE_COMPLETE.len() + 1 + usize::from(comma)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(
+        ENVELOPE_ID.len() + id.len() + ENVELOPE_RESULT.len() + opening_len + members.len() + 1,
+    );
+    out.extend_from_slice(ENVELOPE_ID);
+    out.extend_from_slice(&id);
+    out.extend_from_slice(ENVELOPE_RESULT);
+    if opened {
+        out.extend_from_slice(RESULT_TYPE_OPENING);
+        out.extend_from_slice(RESULT_TYPE_COMPLETE.as_bytes());
+        out.push(b'"');
+        if comma {
+            out.push(b',');
+        }
+    }
+    out.extend_from_slice(members.as_bytes());
+    out.push(b'}');
+    out
 }
+
+/// The contract's success envelope (`busbar_contract::jsonrpc::result_bytes`), around the id:
+/// `{"id":<id>,"jsonrpc":"2.0","result":<result>}`. A test holds [`relayed`] to the contract's
+/// writer byte for byte.
+const ENVELOPE_ID: &[u8] = b"{\"id\":";
+/// See [`ENVELOPE_ID`].
+const ENVELOPE_RESULT: &[u8] = b",\"jsonrpc\":\"2.0\",\"result\":";
+/// The member a relayed result that named no `resultType` opens with, up to its value.
+const RESULT_TYPE_OPENING: &[u8] = b"{\"resultType\":\"";
 
 /// The upstream's `result` member as it sits in `body` (an answer serde_json already read): its
 /// value's own bytes, found by the SDK's span scanner, never re-written.

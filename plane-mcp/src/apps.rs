@@ -130,8 +130,17 @@ impl Profile {
             json!({"extensions": {EXTENSION: {"mimeTypes": self.0}}})
         }
     }
-    pub(crate) fn apply(&self, request: &mut crate::client::jsonrpc::OutboundRequest) {
-        if let Ok(mut body) = crate::codec::wire_json::parse(&request.body) {
+    /// `request` with this profile's client capabilities stated, re-serialised; the document its
+    /// body now holds (`parse(&request.body).ok()`: the reading of what was just serialised), so
+    /// the negotiation that carries it need not read it again.
+    pub(crate) fn apply(
+        &self,
+        request: &mut crate::client::jsonrpc::OutboundRequest,
+    ) -> Option<Value> {
+        let Ok(mut body) = crate::codec::wire_json::parse(&request.body) else {
+            return None;
+        };
+        {
             let caps = &mut body["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES];
             if caps.is_null() {
                 *caps = json!({});
@@ -146,6 +155,8 @@ impl Profile {
             }
             request.body = crate::codec::json(&body);
         }
+        // A serialisation that failed left an empty body, which reads as nothing.
+        (!request.body.is_empty()).then_some(body)
     }
 }
 

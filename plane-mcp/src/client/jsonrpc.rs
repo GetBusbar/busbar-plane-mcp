@@ -77,25 +77,54 @@ pub fn tools_call_id(
     if let (Some(meta), Some(token)) = (meta.as_object_mut(), progress_token) {
         meta.insert("progressToken".to_string(), token.into());
     }
-    let mut params = serde_json::json!({
-        "name": name,
-        "arguments": arguments,
-        "_meta": meta,
-    });
-
-    if let (Some(params), Some(continuation)) = (params.as_object_mut(), continuation) {
-        for key in ["inputResponses", "requestState"] {
-            if let Some(value) = continuation.get(key) {
-                params.insert(key.to_string(), value.clone());
-            }
-        }
+    // `params` is the object `json!({"name", "arguments", "_meta"})` with the continuation's
+    // members inserted after them, written as serde_json writes that `Map` (in its member order)
+    // without first copying the caller's arguments into a second value tree.
+    let name_value = serde_json::Value::String(name.to_string());
+    let mut members: [(&str, Option<&serde_json::Value>); 5] = [
+        ("name", Some(&name_value)),
+        ("arguments", Some(arguments)),
+        ("_meta", Some(&meta)),
+        ("inputResponses", None),
+        ("requestState", None),
+    ];
+    if let Some(continuation) = continuation {
+        members[3].1 = continuation.get("inputResponses");
+        members[4].1 = continuation.get("requestState");
+    }
+    if crate::codec::map_keys_sorted() {
+        members.sort_unstable_by_key(|(key, _)| *key);
     }
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(request_id),
         "tools/call",
-        Some(&json(&params)),
+        Some(&object_bytes(&members)),
     );
     envelope(url, "tools/call", Some(name), body, authorization)
+}
+
+/// The JSON object of `members` (keys that need no escaping; absent values skipped), in the order
+/// given: what `serde_json::to_vec` writes for a `Map` holding them in that order.
+fn object_bytes(members: &[(&str, Option<&serde_json::Value>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.push(b'{');
+    let mut first = true;
+    for (key, value) in members {
+        let Some(value) = value else { continue };
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'"');
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(b"\":");
+        if serde_json::to_writer(&mut out, value).is_err() {
+            // As `json(&params)`: a document that cannot be written is written as nothing.
+            return Vec::new();
+        }
+    }
+    out.push(b'}');
+    out
 }
 
 /// The progress token corresponding to the exact typed id sent to a child.
@@ -382,9 +411,16 @@ pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome {
 pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome {
     use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply};
 
-    let Ok(value) = crate::codec::wire_json::parse(body) else {
+    let Ok(mut value) = crate::codec::wire_json::parse(body) else {
         return RpcOutcome::Malformed("upstream response is not valid JSON".to_string());
     };
+    // The contract's reader answers a result by cloning it; it judges only that a `result` member
+    // is THERE (and the `jsonrpc`, `id` and `error` members), never what it holds. The result is
+    // moved out first (`null` left in its place) and is the one answered, not a deep copy.
+    let held_result = value
+        .as_object_mut()
+        .and_then(|members| members.get_mut("result"))
+        .map(std::mem::take);
     let reply = match read_response(&value, sent_id) {
         Ok(reply) => reply,
         Err(e) => {
@@ -402,16 +438,19 @@ pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome
                 "upstream error object has no integer `code` (message: {message})"
             )),
         },
-        Reply::Result(result) => match input_required_kind(&result) {
-            Some(ask) => RpcOutcome::InputRequired { kind: ask },
-            None => RpcOutcome::Result(result),
-        },
+        Reply::Result(_) => {
+            let result = held_result.unwrap_or_default();
+            match input_required_kind(&result) {
+                Some(ask) => RpcOutcome::InputRequired { kind: ask },
+                None => RpcOutcome::Result(result),
+            }
+        }
     }
 }
 
 /// Recognise an `InputRequiredResult` (MRTR: `resultType: "input_required"`, its asks a map at
 /// `inputRequests`) and the MOST PRIVILEGED ask it names ([`ServerAsk::of_method`]).
-fn input_required_kind(result: &serde_json::Value) -> Option<ServerAsk> {
+pub(crate) fn input_required_kind(result: &serde_json::Value) -> Option<ServerAsk> {
     let obj = result.as_object()?;
     let by_spec = obj.get("resultType").and_then(|v| v.as_str()) == Some("input_required");
 

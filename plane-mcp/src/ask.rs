@@ -492,9 +492,71 @@ pub struct Bind<'a> {
 }
 
 /// The digest of a request's arguments: SHA-256 over their serialisation (key-ordered), hex.
+///
+/// The serialisation is streamed into the hash through a stack buffer (no copy of the arguments
+/// is built), and the hash is ring's, which uses the CPU's SHA-256 instructions; the bytes hashed
+/// and the hex answered are `sha256_hex(&serde_json::to_vec(arguments).unwrap_or_default())`'s.
 #[must_use]
 pub fn digest_arguments(arguments: &Value) -> String {
-    busbar_contract::redacted::sha256_hex(&serde_json::to_vec(arguments).unwrap_or_default())
+    let mut hashing = Hashing {
+        context: ring::digest::Context::new(&ring::digest::SHA256),
+        buf: [0; HASHING_CHUNK],
+        len: 0,
+    };
+    let digest = match serde_json::to_writer(&mut hashing, arguments) {
+        Ok(()) => hashing.finish(),
+        // As `to_vec(..).unwrap_or_default()`: a serialisation that fails hashes nothing.
+        Err(_) => ring::digest::digest(&ring::digest::SHA256, b""),
+    };
+    lower_hex(digest.as_ref())
+}
+
+/// The bytes [`Hashing`] gathers before it hands them to the hash.
+const HASHING_CHUNK: usize = 512;
+
+/// A writer hashing what is written, in [`HASHING_CHUNK`] pieces (serde_json writes a value in
+/// many small pieces; one hash update each would cost more than the copy).
+struct Hashing {
+    context: ring::digest::Context,
+    buf: [u8; HASHING_CHUNK],
+    len: usize,
+}
+
+impl Hashing {
+    fn finish(mut self) -> ring::digest::Digest {
+        self.context.update(&self.buf[..self.len]);
+        self.context.finish()
+    }
+}
+
+impl std::io::Write for Hashing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.len + bytes.len() > HASHING_CHUNK {
+            self.context.update(&self.buf[..self.len]);
+            self.len = 0;
+            if bytes.len() >= HASHING_CHUNK {
+                self.context.update(bytes);
+                return Ok(bytes.len());
+            }
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `bytes` in lowercase hex (`hex::encode`).
+fn lower_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
 }
 
 /// THE ASKS OF ONE ROUND busbar makes of its caller from inside a task, filtered to the capabilities
@@ -515,6 +577,7 @@ pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Value) -> Vec<CallerAs
 /// The decision, in order: no rounds; the presented state opened and matched; the
 /// cap; a completed exchange redeemed once; an unanswered retry; the round's asks filtered by the
 /// caller's capabilities; a fresh state sealed.
+#[cfg(test)]
 pub fn decide(
     rounds: &[AskRoundCfg],
     cap: u32,
@@ -524,6 +587,31 @@ pub fn decide(
     args_digest: &str,
     seal: Option<&mut dyn Seal>,
 ) -> AskDecision {
+    decide_digesting(
+        rounds,
+        cap,
+        caller_capabilities,
+        retry,
+        bind,
+        &|| std::borrow::Cow::Borrowed(args_digest),
+        seal,
+    )
+}
+
+/// `decide`, with the arguments' digest computed only if the decision reads it (at most once):
+/// a call with no ask rounds and no presented state, the common call, never does.
+pub fn decide_digesting<'d>(
+    rounds: &[AskRoundCfg],
+    cap: u32,
+    caller_capabilities: &Value,
+    retry: Retry<'_>,
+    bind: Bind<'_>,
+    args_digest: &dyn Fn() -> std::borrow::Cow<'d, str>,
+    seal: Option<&mut dyn Seal>,
+) -> AskDecision {
+    let digest = std::cell::OnceCell::new();
+    let digest = &digest;
+    let args_digest = || -> &str { digest.get_or_init(args_digest) };
     let capability = || bind.capability.to_string();
     let mut seal = seal;
 
@@ -535,7 +623,7 @@ pub fn decide(
                 Err(error) => return AskDecision::Refuse(AskRefusal::StateRejected(error)),
             };
             if let Some(leg) = opened.upstream.clone() {
-                if let Err(e) = opened.matches(bind, args_digest) {
+                if let Err(e) = opened.matches(bind, args_digest()) {
                     return AskDecision::Refuse(AskRefusal::StateRejected(e));
                 }
 
@@ -574,7 +662,7 @@ pub fn decide(
             let Some(opened) = opened_state.take() else {
                 return no_sealer();
             };
-            if let Err(e) = opened.matches(bind, args_digest) {
+            if let Err(e) = opened.matches(bind, args_digest()) {
                 return AskDecision::Refuse(AskRefusal::StateRejected(e));
             }
             if opened
@@ -664,7 +752,7 @@ pub fn decide(
     let Some(request_state) = seal.mint(&AskState {
         roots_epoch: exchange_asks_roots.then_some(bind.roots_epoch),
         answers: (!answers.is_empty()).then_some(answers),
-        ..AskState::minted(bind, args_digest, next_round, nonce, DEFAULT_TTL_SECS)
+        ..AskState::minted(bind, args_digest(), next_round, nonce, DEFAULT_TTL_SECS)
     }) else {
         return no_sealer();
     };

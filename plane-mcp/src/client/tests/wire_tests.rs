@@ -273,3 +273,111 @@ fn audit_continuation_state_without_responses_is_preserved() {
     assert_eq!(body["params"]["requestState"], "opaque");
     assert!(body["params"].get("inputResponses").is_none());
 }
+
+/// THE HAND-WRITTEN `params` ARE THE `json!` TREE'S BYTES. `tools_call_id` writes `params`
+/// without building a second value tree; its request is the one the earlier code made
+/// (`json!({"name", "arguments", "_meta"})`, the continuation's members inserted, `to_vec`), over
+/// every advertised capability set, continuations with either, both or neither member, typed
+/// ids and arguments with escapes and exact numbers.
+#[test]
+fn the_written_params_are_the_json_trees_bytes() {
+    use crate::client::jsonrpc::{progress_token, tools_call_id, AdvertisedCaps};
+    use crate::codec::{json, PROTOCOL_VERSION};
+    use serde_json::{json as tree, Value};
+    fn oracle(
+        key: &crate::identity::ToolKey,
+        arguments: &Value,
+        request_id: &Value,
+        advertise: AdvertisedCaps,
+        continuation: Option<&Value>,
+    ) -> Vec<u8> {
+        let name = key.tool();
+        let progress_token: Option<String> = advertise.progress.then(|| progress_token(request_id));
+        let mut capabilities = serde_json::Map::new();
+        for (on, cap) in [
+            (advertise.roots, "roots"),
+            (advertise.sampling, "sampling"),
+            (advertise.elicitation, "elicitation"),
+        ] {
+            if on {
+                capabilities.insert(cap.to_string(), tree!({}));
+            }
+        }
+        let mut meta = tree!({
+            META_PROTOCOL_VERSION: PROTOCOL_VERSION,
+            META_CLIENT_CAPABILITIES: capabilities,
+        });
+        if let (Some(meta), Some(token)) = (meta.as_object_mut(), progress_token) {
+            meta.insert("progressToken".to_string(), token.into());
+        }
+        let mut params = tree!({
+            "name": name,
+            "arguments": arguments,
+            "_meta": meta,
+        });
+        if let (Some(params), Some(continuation)) = (params.as_object_mut(), continuation) {
+            for key in ["inputResponses", "requestState"] {
+                if let Some(value) = continuation.get(key) {
+                    params.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        busbar_contract::jsonrpc::request_bytes(
+            &json(request_id),
+            "tools/call",
+            Some(&json(&params)),
+        )
+    }
+    let key =
+        crate::identity::ToolKey::new(crate::identity::ServerId::new("fs").unwrap(), "read_file")
+            .unwrap();
+    let exact =
+        crate::codec::wire_json::parse(br#"{"n":18446744073709551617,"e":1e+400}"#).unwrap();
+    let arguments = [
+        tree!({}),
+        tree!({"path": "/a"}),
+        tree!({"z": 1, "a": [true, null, 2.5], "m": {"q": "\"\\\n\u{1}é"}}),
+        exact.clone(),
+        tree!("not an object"),
+    ];
+    let continuations = [
+        None,
+        Some(tree!({})),
+        Some(tree!({"inputResponses": {"r": {"roots": []}}})),
+        Some(tree!({"requestState": "sealed"})),
+        Some(tree!({"requestState": "s", "inputResponses": {"x": exact}, "other": 1})),
+    ];
+    for arguments in &arguments {
+        for continuation in &continuations {
+            for bits in 0..16_u8 {
+                let advertise = AdvertisedCaps {
+                    roots: bits & 1 != 0,
+                    sampling: bits & 2 != 0,
+                    elicitation: bits & 4 != 0,
+                    progress: bits & 8 != 0,
+                };
+                for id in [Value::from(0), Value::from("t-1"), Value::from(u64::MAX)] {
+                    let ours = tools_call_id(
+                        "https://mcp.example/fs",
+                        &key,
+                        arguments,
+                        &id,
+                        None,
+                        advertise,
+                        continuation.as_ref(),
+                    );
+                    assert_eq!(
+                        String::from_utf8_lossy(&ours.body),
+                        String::from_utf8_lossy(&oracle(
+                            &key,
+                            arguments,
+                            &id,
+                            advertise,
+                            continuation.as_ref()
+                        )),
+                    );
+                }
+            }
+        }
+    }
+}
