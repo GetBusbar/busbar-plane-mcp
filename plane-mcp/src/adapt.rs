@@ -190,10 +190,10 @@ pub(crate) fn param_suffix_valid(suffix: &str) -> bool {
 
 /// Validate annotation grammar before treating the schema as a complete header contract.
 pub(crate) fn validate_param_annotations(schema: Option<&Value>) -> Result<(), String> {
-    fn visit(
-        schema: &Value,
+    fn visit<'a>(
+        schema: &'a Value,
         depth: usize,
-        seen: &mut std::collections::BTreeSet<String>,
+        seen: &mut std::collections::BTreeSet<Folded<'a>>,
     ) -> Result<(), String> {
         let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
             return Ok(());
@@ -205,9 +205,13 @@ pub(crate) fn validate_param_annotations(schema: Option<&Value>) -> Result<(), S
         }
         for definition in properties.values() {
             if let Some(raw) = definition.get("x-mcp-header") {
-                let suffix = raw.as_str().filter(|s| param_suffix_valid(s)).ok_or_else(||
-                    "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token.".to_string())?;
-                if !seen.insert(suffix.to_ascii_lowercase()) {
+                let Some(suffix) = raw.as_str().filter(|s| param_suffix_valid(s)) else {
+                    #[expect(clippy::disallowed_methods, reason = "error: the refusal owns its message")]
+                    return Err(
+                        "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token.".to_string(),
+                    );
+                };
+                if !seen.insert(Folded(suffix)) {
                     return Err("The tool's `x-mcp-header` annotations repeat a header name after case folding.".into());
                 }
             } else {
@@ -220,6 +224,36 @@ pub(crate) fn validate_param_annotations(schema: Option<&Value>) -> Result<(), S
         visit(schema, 0, &mut std::collections::BTreeSet::new())?;
     }
     Ok(())
+}
+
+/// A header suffix compared as its ASCII case-folded spelling, without folding a copy.
+#[derive(Clone, Copy)]
+struct Folded<'a>(&'a str);
+
+impl Folded<'_> {
+    fn folded(&self) -> impl Iterator<Item = u8> + '_ {
+        self.0.bytes().map(|b| b.to_ascii_lowercase())
+    }
+}
+
+impl PartialEq for Folded<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for Folded<'_> {}
+
+impl PartialOrd for Folded<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Folded<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.folded().cmp(other.folded())
+    }
 }
 
 fn annotations(schema: &Value, path: &mut Vec<String>, found: &mut Vec<(Vec<String>, String)>) {
@@ -266,22 +300,72 @@ pub fn param_mirror(
     input_schema: Option<&Value>,
     arguments: Option<&Value>,
 ) -> Vec<(String, String)> {
-    let Some(arguments) = arguments else {
-        return Vec::new();
+    let mut mirror = Vec::new();
+    if let (Some(schema), Some(arguments)) = (input_schema, arguments) {
+        mirror_into(schema, arguments, 0, &mut mirror);
+    }
+    mirror
+}
+
+/// The mirror's walk: the schema's `properties` and the arguments side by side, so an annotation
+/// is read where its argument is and no path to it is built ([`annotations`]'s order and depth).
+fn mirror_into(
+    schema: &Value,
+    arguments: &Value,
+    depth: usize,
+    mirror: &mut Vec<(String, String)>,
+) {
+    if depth >= MAX_PARAM_DEPTH {
+        return;
+    }
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return;
     };
-    annotated_params(input_schema)
-        .into_iter()
-        .filter_map(|(path, suffix)| {
-            if !param_suffix_valid(&suffix) {
-                return None;
+    for (property, definition) in props {
+        let Some(argument) = arguments.get(property) else {
+            continue;
+        };
+        match definition.get("x-mcp-header").and_then(Value::as_str) {
+            Some(suffix) => {
+                if !param_suffix_valid(suffix) {
+                    continue;
+                }
+                let mut digits = [0u8; 40];
+                let Some(text) = param_str(argument, &mut digits) else {
+                    continue;
+                };
+                let mut name = String::with_capacity(PARAM_HEADER_PREFIX.len() + suffix.len());
+                name.push_str(PARAM_HEADER_PREFIX);
+                name.push_str(suffix);
+                name.make_ascii_lowercase();
+                mirror.push((name, crate::client::jsonrpc::encode_sentinel(text)));
             }
-            let text = param_text(argument_at(arguments, &path)?)?;
-            Some((
-                format!("mcp-param-{}", suffix.to_ascii_lowercase()),
-                crate::client::jsonrpc::encode_sentinel(&text),
-            ))
-        })
-        .collect()
+            None => mirror_into(definition, argument, depth + 1, mirror),
+        }
+    }
+}
+
+/// The field-name prefix of a custom parameter header.
+const PARAM_HEADER_PREFIX: &str = "mcp-param-";
+
+/// [`param_text`], borrowed: a string as it is, a boolean as `true` or `false`, an integer in
+/// decimal written into `digits`.
+fn param_str<'a>(value: &'a Value, digits: &'a mut [u8; 40]) -> Option<&'a str> {
+    match value {
+        Value::String(s) => Some(s),
+        Value::Bool(true) => Some("true"),
+        Value::Bool(false) => Some("false"),
+        Value::Number(n) if n.is_i64() || n.is_u64() => {
+            let free = {
+                let mut cursor = &mut digits[..];
+                std::io::Write::write_fmt(&mut cursor, format_args!("{n}")).ok()?;
+                cursor.len()
+            };
+            let written: &'a [u8] = &digits[..digits.len() - free];
+            std::str::from_utf8(written).ok()
+        }
+        _ => None,
+    }
 }
 
 /// The stateless revision's result members no session revision defines.
@@ -352,22 +436,23 @@ fn splice_result(text: &str) -> Option<Vec<u8>> {
     }
 
     let inner = members(text.as_bytes(), top.last("result")?.value_start)?.members;
-    let removed: Vec<bool> = inner
-        .iter()
-        .map(|m| STATELESS_ONLY_MEMBERS.contains(&m.key.as_str()))
-        .collect();
-    let last_kept = (0..inner.len()).rev().find(|&i| !removed[i]);
-    let mut cuts: Vec<(usize, usize)> = Vec::new();
-    for (i, m) in inner.iter().enumerate().filter(|(i, _)| removed[*i]) {
-        cuts.push(match last_kept {
-            Some(k) if i < k => (m.key_start, inner[i + 1].key_start),
+    let removed = |i: usize| STATELESS_ONLY_MEMBERS.contains(&inner[i].key.as_str());
+    let last_kept = (0..inner.len()).rev().find(|&i| !removed(i));
+    // The cuts come out in text order: before the last kept member each runs from its own key to
+    // the next key, after it each runs from the last kept value's end to its own, and with nothing
+    // kept each runs from the first key; so they are applied as they are made.
+    let cuts =
+        inner
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| removed(i))
+            .map(|(i, m)| match last_kept {
+                Some(k) if i < k => (m.key_start, inner[i + 1].key_start),
 
-            Some(k) => (inner[k].value_end, m.value_end),
+                Some(k) => (inner[k].value_end, m.value_end),
 
-            None => (inner[0].key_start, m.value_end),
-        });
-    }
-    cuts.sort_unstable();
+                None => (inner[0].key_start, m.value_end),
+            });
     let mut out = Vec::with_capacity(text.len());
     let mut at = 0;
     for (from, to) in cuts {

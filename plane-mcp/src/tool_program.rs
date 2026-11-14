@@ -31,8 +31,6 @@
 //! * Every id busbar sends a child is its own: a call's carries the unit, so concurrent exchanges on
 //!   one child never share one ([`call_id`], [`list_id`]).
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 type Host = KindHost<busbar_contract::plugin::markers::PlaneKind>;
 
 use std::collections::VecDeque;
@@ -346,6 +344,10 @@ impl Correlator {
             }
         }
         if self.frames.overgrown() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the abandoned exchange owns its reason"
+            )]
             return Err(format!(
                 "stdio MCP child wrote a message of more than {MESSAGE_MAX} bytes; \
                  the read is abandoned rather than grown to whatever the child chooses"
@@ -369,28 +371,34 @@ impl Correlator {
             }
             return Ok(());
         };
-        self.interleaved_bytes = self
-            .interleaved_bytes
-            .saturating_add(value.to_string().len());
+        self.interleaved_bytes = self.interleaved_bytes.saturating_add(json_len(&value));
         if self.interleaved_bytes > MESSAGE_MAX {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the abandoned exchange owns its reason"
+            )]
             return Err("stdio MCP child exceeded the interleaved message byte limit".to_string());
         }
         self.interleaved = self.interleaved.saturating_add(1);
         if self.interleaved > MAX_INTERLEAVED_MESSAGES {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the abandoned exchange owns its reason"
+            )]
             return Err(format!(
                 "stdio MCP child sent more than {MAX_INTERLEAVED_MESSAGES} messages of its own \
                  while busbar waited for one answer; the exchange is abandoned rather than \
                  served at whatever rate the child chooses"
             ));
         }
-        self.own(&value, own, (wait, generation), member, peer);
+        self.own(value, own, (wait, generation), member, peer);
         Ok(())
     }
 
     /// One message of the child's own, handled.
     fn own(
         &mut self,
-        value: &Value,
+        value: Value,
         message: ServerMessage,
         (wait, generation): (&Value, u64),
         member: &str,
@@ -412,7 +420,7 @@ impl Correlator {
                             .and_then(Value::as_str)
                             == Some(token.as_str())
                         {
-                            self.progress.push(value.clone());
+                            self.progress.push(value);
                         }
                     }
                     NotificationEffect::Log => {}
@@ -426,7 +434,10 @@ impl Correlator {
             {
                 match peer.owner(generation, &id) {
                     AskOwner::Call(call) if self.relays && *wait == call => {
-                        let mut request = value.as_object().cloned().unwrap_or_default();
+                        let mut request = match value {
+                            Value::Object(request) => request,
+                            _ => Default::default(),
+                        };
                         request.remove("jsonrpc");
                         request.remove("id");
                         self.asks.push(ChildAsk {
@@ -437,16 +448,17 @@ impl Correlator {
                     }
                     AskOwner::Refuse => {
                         let kind = verb.ask().map(|a| a.key()).unwrap_or_default();
-                        Some(crate::client::peer::refused(
-                            &id,
-                            UNATTRIBUTED,
-                            format!(
-                                "server `{member}` asked for `{kind}` while busbar was relaying it \
-                                 no call, and a request over stdio names no call it serves, so the \
-                                 ask has no caller to go to; it is refused rather than put to \
-                                 another caller."
-                            ),
-                        ))
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "error: the refused ask names the server and what it asked for"
+                        )]
+                        let message = format!(
+                            "server `{member}` asked for `{kind}` while busbar was relaying it \
+                             no call, and a request over stdio names no call it serves, so the \
+                             ask has no caller to go to; it is refused rather than put to \
+                             another caller."
+                        );
+                        Some(crate::client::peer::refused(&id, UNATTRIBUTED, message))
                     }
                     AskOwner::Call(_) | AskOwner::Refused => None,
                 }
@@ -464,6 +476,23 @@ impl Correlator {
                 .push_back(serde_json::to_vec(&reply).unwrap_or_default());
         }
     }
+}
+
+/// The length of `value`'s compact JSON text, counted as it is written and never held.
+fn json_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
 /// What a [`ProgramExchange`] came to.
@@ -503,7 +532,7 @@ pub struct ProgramExchange {
     issued: u32,
     service_limit: u32,
     stream: u64,
-    buf: Box<[u8]>,
+    buf: Vec<u8>,
     slot: Box<ReplyPiece>,
     corr: Correlator,
     generation: u64,
@@ -621,7 +650,7 @@ impl ProgramExchange {
             issued: 0,
             service_limit: EXCHANGE_SERVICES,
             stream: 0,
-            buf: vec![0; READ_CHUNK].into_boxed_slice(),
+            buf: vec![0; READ_CHUNK],
             slot: Box::default(),
             corr: Correlator::default(),
             generation: 0,
@@ -738,6 +767,10 @@ impl ProgramExchange {
                         Poll::Ready(Ok(got)) => {
                             self.issued += 1;
                             if got.piece.kind != REPLY_HEAD {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "error: the failed exchange owns its reason"
+                                )]
                                 self.fail(CLOSED.to_string());
                                 continue;
                             }
@@ -800,6 +833,10 @@ impl ProgramExchange {
                         Poll::Ready(Ok(written)) => {
                             self.issued += 1;
                             if written == 0 || written > message.len() - offset {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "error: the failed exchange owns its reason"
+                                )]
                                 self.fail("stdio MCP host made invalid write progress".to_string());
                                 continue;
                             }
@@ -879,8 +916,20 @@ impl ProgramExchange {
                                         Err(e) => self.fail(e),
                                     }
                                 }
-                                REPLY_HEAD => self.fail(crate::program_trust::REPEATED.to_string()),
-                                REPLY_END | REPLY_ACK => self.fail(CLOSED.to_string()),
+                                REPLY_HEAD => {
+                                    #[expect(
+                                        clippy::disallowed_methods,
+                                        reason = "error: the failed exchange owns its reason"
+                                    )]
+                                    self.fail(crate::program_trust::REPEATED.to_string());
+                                }
+                                REPLY_END | REPLY_ACK => {
+                                    #[expect(
+                                        clippy::disallowed_methods,
+                                        reason = "error: the failed exchange owns its reason"
+                                    )]
+                                    self.fail(CLOSED.to_string());
+                                }
                                 _ => {}
                             }
                         }
@@ -936,7 +985,13 @@ impl ProgramExchange {
                 return Ok(());
             }
         }
-        Err("stdio MCP child returned an invalid or failed initialization response".to_string())
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refused greeting owns its reason"
+        )]
+        let reason =
+            "stdio MCP child returned an invalid or failed initialization response".to_string();
+        Err(reason)
     }
 
     /// Discovery must positively identify the supported modern revision. A generic result,
@@ -966,7 +1021,13 @@ impl ProgramExchange {
                 return Ok(());
             }
         }
-        Err("stdio MCP child did not discover a supported modern protocol revision".to_string())
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refused greeting owns its reason"
+        )]
+        let reason =
+            "stdio MCP child did not discover a supported modern protocol revision".to_string();
+        Err(reason)
     }
 }
 

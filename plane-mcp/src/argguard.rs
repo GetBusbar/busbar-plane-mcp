@@ -11,6 +11,7 @@ use busbar_contract::abi::host::service::{
 use busbar_contract::net::{extract_normalized_host, url_host_to_ascii};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// THE HOST'S JUDGE, as the walk asks it: one host an argument names (an IPv6 literal bracketed,
 /// as `dest.judge` reads a `host[:port]`), answered with the host's `DEST_*` verdict, or `None`
@@ -218,7 +219,6 @@ pub fn guard(
             .or_insert_with(|| judge(host))
     };
     let mut scan = ArgScan::default();
-    let mut pointer = String::new();
     let mut inspect = Inspect {
         references: SchemaReferences::new(schema).map_err(|why| ArgRefusal {
             pointer: String::new(),
@@ -227,7 +227,10 @@ pub fn guard(
         })?,
         patterns: BTreeMap::new(),
     };
-    walk(
+    // The pointer buffer is this thread's, reused call to call (a nested walk takes an empty one).
+    let mut pointer = POINTER.take();
+    pointer.clear();
+    let walked = walk(
         &[schema],
         arguments,
         &mut pointer,
@@ -235,8 +238,15 @@ pub fn guard(
         &mut cached_judge,
         &mut scan,
         &mut inspect,
-    )?;
+    );
+    POINTER.set(pointer);
+    walked?;
     Ok(scan)
+}
+
+thread_local! {
+    /// The JSON Pointer the walk builds as it descends, kept between calls on this thread.
+    static POINTER: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
 }
 
 /// Bound the cross product before schema expansion, regex evaluation or reference searches.
@@ -304,13 +314,32 @@ fn inspection_budget(schema: &Value, arguments: &Value) -> Result<(), ArgWhy> {
     }
 }
 
+/// The refusal of the string at `pointer`, naming the schema format that put it in scope.
+fn refusal(pointer: &str, declared_format: Option<&str>, why: ArgWhy) -> ArgRefusal {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal owns the format it names"
+    )]
+    let declared_format = declared_format.map(|f| f.to_string());
+    ArgRefusal {
+        pointer: excerpt(pointer),
+        declared_format,
+        why,
+    }
+}
+
 /// A bounded diagnostic excerpt; do not copy hostile argument strings into errors wholesale.
+/// Made only for a refusal.
 fn excerpt(value: &str) -> String {
     const LIMIT: usize = 256;
     let mut end = value.len().min(LIMIT);
     while !value.is_char_boundary(end) {
         end -= 1;
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal owns its excerpt"
+    )]
     let mut out = value[..end].to_string();
     if end < value.len() {
         out.push('…');
@@ -323,7 +352,7 @@ struct Inspect<'a> {
     /// The pinned schema resource index.
     references: SchemaReferences<'a>,
     /// Each distinct `patternProperties` expression, compiled once for this walk.
-    patterns: BTreeMap<String, jsonschema::Validator>,
+    patterns: BTreeMap<&'a str, jsonschema::Validator>,
 }
 
 /// The value-driven walk. The VALUE drives and the schema rides alongside, which is what lets the
@@ -356,7 +385,7 @@ fn walk<'a>(
             for (k, v) in map {
                 let mark = pointer.len();
                 pointer.push('/');
-                pointer.push_str(&escape_token(k));
+                push_token(pointer, k);
                 let children =
                     child_for_key(&nodes, k, &mut inspect.patterns).map_err(|why| ArgRefusal {
                         pointer: excerpt(pointer),
@@ -372,7 +401,7 @@ fn walk<'a>(
             for (i, v) in items.iter().enumerate() {
                 let mark = pointer.len();
                 pointer.push('/');
-                pointer.push_str(&i.to_string());
+                let _ = write!(pointer, "{i}");
                 walk(
                     &child_for_index(&nodes, i),
                     v,
@@ -402,15 +431,9 @@ fn judge_string(
 ) -> Result<(), ArgRefusal> {
     scan.strings_seen += 1;
     let trimmed = s.trim();
-    let refused = |declared_format: Option<String>| {
-        move |why| ArgRefusal {
-            pointer: excerpt(pointer),
-            declared_format,
-            why,
-        }
-    };
-    let declared = urlish_formats(nodes);
-    if !declared.is_empty() {
+    let refused = |declared_format: Option<&str>| move |why| refusal(pointer, declared_format, why);
+    let mut declared = urlish_formats(nodes).peekable();
+    if declared.peek().is_some() {
         scan.declared_judged += 1;
         for (format, kind) in declared {
             judge_argument(kind, trimmed, judge).map_err(refused(Some(format)))?;
@@ -462,14 +485,17 @@ fn whatwg_host(value: &str) -> Option<Option<String>> {
             FileHost::Unread => None,
         },
         Some((scheme, after)) if scheme.eq_ignore_ascii_case("ftp") => {
-            busbar_contract::net::parse_url(&format!("http:{after}"))
+            joined(&["http:", after], busbar_contract::net::parse_url)
                 .ok()
                 .map(|p| p.host)
         }
         _ => busbar_contract::net::parse_url(value).ok().map(|p| p.host),
     };
     match read {
-        Some(host) => Some(Some(host.to_ascii_lowercase())),
+        Some(mut host) => {
+            host.make_ascii_lowercase();
+            Some(Some(host))
+        }
         None => {
             let raw_url = !cleaned
                 .chars()
@@ -527,7 +553,10 @@ fn file_host(after: &str) -> FileHost {
     if authority.is_empty() {
         return FileHost::Path;
     }
-    match busbar_contract::net::parse_url(&format!("http://{authority}/")) {
+    match joined(
+        &["http://", authority, "/"],
+        busbar_contract::net::parse_url,
+    ) {
         Ok(parts) => FileHost::Named(parts.host),
         Err(_) => FileHost::Unread,
     }
@@ -546,7 +575,7 @@ fn reference_host(value: &str) -> Option<Option<String>> {
         (Some('/' | '\\'), Some('/' | '\\'))
     );
     if network_path {
-        return whatwg_host(&format!("https:{cleaned}"));
+        return joined(&["https:", &*cleaned], whatwg_host);
     }
     None
 }
@@ -563,11 +592,18 @@ fn starts_with_http(v: &str) -> bool {
 
 /// The WHATWG URL parser's first step, as a connecting stack applies it: leading and trailing C0
 /// controls and spaces trimmed, then every tab, LF and CR removed (`ht\ttp://` is `http://`).
-fn whatwg_cleaned(v: &str) -> String {
-    v.trim_matches(|c: char| c <= '\u{1f}' || c == ' ')
-        .chars()
-        .filter(|c| !matches!(*c, '\t' | '\n' | '\r'))
-        .collect()
+/// Borrowed unless a tab or newline sits inside the trimmed value.
+fn whatwg_cleaned(v: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = v.trim_matches(|c: char| c <= '\u{1f}' || c == ' ');
+    if !trimmed.contains(['\t', '\n', '\r']) {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    std::borrow::Cow::Owned(
+        trimmed
+            .chars()
+            .filter(|c| !matches!(*c, '\t' | '\n' | '\r'))
+            .collect(),
+    )
 }
 
 /// Whether `cleaned` names the `http` or `https` scheme, in any case.
@@ -598,7 +634,9 @@ fn judge_argument(kind: Urlish, value: &str, judge: &mut Judge<'_>) -> Result<()
                 return judge_absolute(value, judge);
             }
             judge_host(value, judge)?;
-            judge_rfc_authority(&format!("//{}", whatwg_cleaned(value)), judge)
+            joined(&["//", &*whatwg_cleaned(value)], |authority| {
+                judge_rfc_authority(authority, judge)
+            })
         }
     }
 }
@@ -643,24 +681,63 @@ fn judge_rfc_authority(cleaned: &str, judge: &mut Judge<'_>) -> Result<(), ArgWh
 /// the plane reads the host and holds no rule about it.
 fn judge_host(raw: &str, judge: &mut Judge<'_>) -> Result<(), ArgWhy> {
     let host = dial_host(raw).ok_or_else(|| ArgWhy::NoHost(excerpt(raw)))?;
-    let dest = if host.contains(':') {
-        format!("[{host}]")
+    if host.contains(':') {
+        joined(&["[", host.as_str(), "]"], |dest| {
+            judge_dest(&host, dest, judge)
+        })
     } else {
-        host.clone()
-    };
-    ask(&host, &dest, judge)?;
-    let dialled = url::Host::parse(&dest)
-        .map(|h| h.to_string())
-        .map_err(|_| ArgWhy::NoHost(host.clone()))?;
-    if dialled != dest {
-        let bare = dialled
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(&dialled)
-            .to_string();
-        ask(&bare, &dialled, judge)?;
+        judge_dest(&host, &host, judge)
     }
-    Ok(())
+}
+
+/// `host` asked of the judge as `dest`, then as the name a WHATWG host reader dials, when that
+/// differs.
+fn judge_dest(host: &str, dest: &str, judge: &mut Judge<'_>) -> Result<(), ArgWhy> {
+    ask(host, dest, judge)?;
+    let Ok(parsed) = url::Host::parse(dest) else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal owns the host it names"
+        )]
+        let named = host.to_string();
+        return Err(ArgWhy::NoHost(named));
+    };
+    scratch(|dialled| {
+        let _ = write!(dialled, "{parsed}");
+        if dialled.as_str() != dest {
+            let bare = dialled
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(dialled);
+            ask(bare, dialled, judge)?;
+        }
+        Ok(())
+    })
+}
+
+thread_local! {
+    /// The text buffers the URL readings are written into, kept between calls on this thread: one
+    /// per nesting level, taken while in use and handed back after.
+    static SCRATCH: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `f` over one of this thread's cleared text buffers.
+fn scratch<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    let mut buffer = SCRATCH.with_borrow_mut(Vec::pop).unwrap_or_default();
+    buffer.clear();
+    let out = f(&mut buffer);
+    SCRATCH.with_borrow_mut(|pool| pool.push(buffer));
+    out
+}
+
+/// `f` over `parts`, written end to end into one of this thread's text buffers.
+fn joined<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R {
+    scratch(|buffer| {
+        for part in parts {
+            buffer.push_str(part);
+        }
+        f(buffer)
+    })
 }
 
 /// One host asked of the judge, its verdict rendered as the refusal.
@@ -690,22 +767,25 @@ fn dial_host(raw: &str) -> Option<String> {
     if read.is_ascii() {
         return Some(read);
     }
-    let mapped = url_host_to_ascii(&read).ok()?;
-    let host = mapped.strip_suffix('.').unwrap_or(mapped.as_ref());
-    (!host.is_empty() && host.is_ascii()).then(|| host.to_string())
+    // A non-ASCII host is always mapped to a new name (only an ASCII one is handed back as it is).
+    let std::borrow::Cow::Owned(mut host) = url_host_to_ascii(&read).ok()? else {
+        return None;
+    };
+    if host.ends_with('.') {
+        host.pop();
+    }
+    (!host.is_empty() && host.is_ascii()).then_some(host)
 }
 
 /// Normalize a bare host the same way a URL's host component is normalized, by routing it through
 /// the same reader: an IPv6 literal is bracketed so the reader sees an authority rather than a
 /// host:port, and everything else is passed as written.
 fn normalize_host(raw: &str) -> Option<String> {
-    extract_normalized_host(
-        &if busbar_contract::net::host_ip(raw).is_some_and(|ip| ip.is_ipv6()) {
-            format!("https://[{raw}]/")
-        } else {
-            format!("https://{raw}/")
-        },
-    )
+    if busbar_contract::net::host_ip(raw).is_some_and(|ip| ip.is_ipv6()) {
+        joined(&["https://[", raw, "]/"], extract_normalized_host)
+    } else {
+        joined(&["https://", raw, "/"], extract_normalized_host)
+    }
 }
 
 /// Drop a `:port` suffix from an authority, leaving a bracketed IPv6 literal intact for
@@ -722,28 +802,42 @@ fn strip_port(authority: &str) -> &str {
 
 /// RFC 6901 token escaping: `~` becomes `~0` and `/` becomes `~1`, in that order, so a key
 /// containing either cannot forge a different pointer than the one it is at.
-fn escape_token(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
+/// The escaped token is written straight onto `pointer`, one character at a time.
+fn push_token(pointer: &mut String, key: &str) {
+    for c in key.chars() {
+        match c {
+            '~' => pointer.push_str("~0"),
+            '/' => pointer.push_str("~1"),
+            c => pointer.push(c),
+        }
+    }
 }
 
 /// Every URL-ish `format` declared for this position, in declaration order. Overlapping property
 /// patterns apply together, so a relative-reference declaration cannot mask a hostname declaration.
-fn urlish_formats(nodes: &[&Value]) -> Vec<(String, Urlish)> {
-    let mut out = Vec::new();
-    for node in nodes {
-        let Some(format) = node.get("format").and_then(Value::as_str) else {
-            continue;
-        };
+fn urlish_formats<'n>(nodes: &'n [&Value]) -> impl Iterator<Item = (&'n str, Urlish)> + 'n {
+    nodes.iter().filter_map(|node| {
+        let format = node.get("format").and_then(Value::as_str)?;
+        Some((format, urlish_kind(format)?))
+    })
+}
 
-        let kind = match format.to_ascii_lowercase().as_str() {
-            "uri-reference" | "iri-reference" => Urlish::Reference,
-            "hostname" | "idn-hostname" | "ipv4" | "ipv6" => Urlish::Host,
-            "uri" | "iri" | "url" => Urlish::AbsoluteUrl,
-            _ => continue,
-        };
-        out.push((format.to_string(), kind));
-    }
-    out
+/// What a `format` keyword names, compared case-insensitively; `None` for one that is not URL-ish.
+fn urlish_kind(format: &str) -> Option<Urlish> {
+    const KINDS: [(&str, Urlish); 9] = [
+        ("uri-reference", Urlish::Reference),
+        ("iri-reference", Urlish::Reference),
+        ("hostname", Urlish::Host),
+        ("idn-hostname", Urlish::Host),
+        ("ipv4", Urlish::Host),
+        ("ipv6", Urlish::Host),
+        ("uri", Urlish::AbsoluteUrl),
+        ("iri", Urlish::AbsoluteUrl),
+        ("url", Urlish::AbsoluteUrl),
+    ];
+    KINDS
+        .into_iter()
+        .find_map(|(name, kind)| format.eq_ignore_ascii_case(name).then_some(kind))
 }
 
 /// A schema node plus every subschema that applies at the SAME position, so a URL-ish format
@@ -803,32 +897,37 @@ fn expand_into<'a>(
         let mut applied: Vec<&'a Value> = Vec::new();
         for key in SAME_POSITION_LISTS {
             if let Some(branches) = node.get(key).and_then(Value::as_array) {
-                applied.extend(branches);
+                applied.extend(branches.iter().filter(|s| s.is_object()));
             }
         }
         for key in SAME_POSITION_SINGLES {
-            if let Some(arm) = node.get(key) {
+            if let Some(arm) = node.get(key).filter(|s| s.is_object()) {
                 applied.push(arm);
             }
         }
         for key in SAME_POSITION_MAPS {
             if let Some(dependents) = node.get(key).and_then(Value::as_object) {
-                applied.extend(dependents.values());
+                applied.extend(dependents.values().filter(|s| s.is_object()));
             }
         }
         for key in REFERENCES {
             if let Some(reference) = node.get(key) {
-                let target = reference
+                let Some(target) = reference
                     .as_str()
                     .and_then(|spelled| references.resolve(node, spelled))
-                    .ok_or_else(|| {
-                        ArgWhy::SchemaRef(
-                            reference
-                                .as_str()
-                                .map_or_else(|| "non-string reference".to_string(), excerpt),
-                        )
-                    })?;
-                applied.push(target);
+                else {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: a refusal owns the reference it names"
+                    )]
+                    let named = reference
+                        .as_str()
+                        .map_or_else(|| "non-string reference".to_string(), excerpt);
+                    return Err(ArgWhy::SchemaRef(named));
+                };
+                if target.is_object() {
+                    applied.push(target);
+                }
                 // Dynamic scope can select an outer anchor. Inspect every possible pinned
                 // override as well as the static target; never silently treat it as $ref.
                 if key == "$dynamicRef" {
@@ -837,17 +936,23 @@ fn expand_into<'a>(
                             references
                                 .dynamic
                                 .iter()
-                                .filter_map(|(anchor, schema)| (anchor == name).then_some(*schema)),
+                                .filter_map(|(anchor, schema)| (anchor == name).then_some(*schema))
+                                .filter(|s| s.is_object()),
                         );
                     }
                 } else if key == "$recursiveRef"
                     && target.get("$recursiveAnchor").and_then(Value::as_bool) == Some(true)
                 {
-                    applied.extend(references.recursive.iter().copied());
+                    applied.extend(
+                        references
+                            .recursive
+                            .iter()
+                            .copied()
+                            .filter(|s| s.is_object()),
+                    );
                 }
             }
         }
-        applied.retain(|schema| schema.is_object());
         expand_into(references, &applied, out, seen, budget - 1)?;
     }
     Ok(())
@@ -1041,7 +1146,11 @@ fn schema_uri(base: &url::Url, reference: &str) -> Option<url::Url> {
     }
     percent_decoded(reference)?;
     let document = reference.split('#').next()?;
-    if document.to_ascii_lowercase().contains("%2e") {
+    if document
+        .as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"%2e"))
+    {
         return None;
     }
     if reference.starts_with('#') || reference.is_empty() {
@@ -1126,7 +1235,7 @@ fn percent_decoded(fragment: &str) -> Option<String> {
 fn child_for_key<'a>(
     nodes: &[&'a Value],
     key: &str,
-    patterns: &mut BTreeMap<String, jsonschema::Validator>,
+    patterns: &mut BTreeMap<&'a str, jsonschema::Validator>,
 ) -> Result<Vec<&'a Value>, ArgWhy> {
     let mut out = Vec::new();
     for &node in nodes {
@@ -1168,12 +1277,12 @@ fn child_for_key<'a>(
 
 /// Use the fleet's JSON Schema engine's ECMA-262 translation, not Rust regex syntax. Compile each
 /// distinct expression once for this walk; no tool arguments or matchers survive the call.
-fn pattern_matches(
-    pattern: &str,
+fn pattern_matches<'a>(
+    pattern: &'a str,
     key: &str,
-    patterns: &mut BTreeMap<String, jsonschema::Validator>,
+    patterns: &mut BTreeMap<&'a str, jsonschema::Validator>,
 ) -> Result<bool, ArgWhy> {
-    let matcher = match patterns.entry(pattern.to_string()) {
+    let matcher = match patterns.entry(pattern) {
         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::btree_map::Entry::Vacant(entry) => {
             let schema = serde_json::json!({"pattern": pattern});
