@@ -206,7 +206,6 @@ pub(crate) fn validate_param_annotations(schema: Option<&Value>) -> Result<(), S
         for definition in properties.values() {
             if let Some(raw) = definition.get("x-mcp-header") {
                 let Some(suffix) = raw.as_str().filter(|s| param_suffix_valid(s)) else {
-                    #[expect(clippy::disallowed_methods, reason = "error: the refusal owns its message")]
                     return Err(
                         "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token.".to_string(),
                     );

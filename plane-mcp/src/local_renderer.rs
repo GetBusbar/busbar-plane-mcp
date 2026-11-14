@@ -6,8 +6,9 @@
 //! Planning admits at most 64 MiB of virtual text and encoded output, and 65,536 normalization
 //! operations, so caller substitutions cannot amplify synchronous work without bound.
 
-use foldhash::HashMap;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use crate::revision::Revision;
@@ -753,10 +754,10 @@ fn boundary_segment<'a>(
 /// Normalise the virtual concatenation, sharing each original source's interior summary across
 /// repeated argument occurrences. The only non-source-sized state is one shared-rope frame per
 /// physical substitution site; no expanded opener stack or expanded output string is allocated.
-fn normalise_spans<'a>(
+fn normalise_spans<'a, S: BuildHasher>(
     pieces: &[Span],
     reusable: &[bool],
-    cache: &mut HashMap<usize, Option<SourceSummary>>,
+    cache: &mut HashMap<usize, Option<SourceSummary>, S>,
     source: &impl Fn(usize) -> &'a str,
 ) -> Result<Vec<Rope>, LengthOverflow> {
     let mut stack = Openers::default();
@@ -1017,7 +1018,7 @@ struct Plan {
 struct Builder {
     input: Input,
     substitutions: BTreeMap<String, usize>,
-    summaries: HashMap<usize, Option<SourceSummary>>,
+    summaries: foldhash::HashMap<usize, Option<SourceSummary>>,
     work_bytes: usize,
     work_operations: usize,
     parts: Vec<Part>,
@@ -1325,10 +1326,6 @@ impl Builder {
 }
 
 fn unrepresentable(id: &Value) -> crate::tool_arrival::Refusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal owns its message"
-    )]
     let message =
         "The local result exceeds the rendering work or encoded-length budget.".to_string();
     crate::call::error(500, id, crate::codec::CODE_REFUSED, message, None)
@@ -1339,21 +1336,11 @@ fn resource_ambiguous(
     uri: &str,
     candidates: &[String],
 ) -> crate::tool_arrival::Refusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names every approval that answered"
-    )]
     let message = format!(
         "`{uri}` is answered by more than one approval you are granted ({}). \
          Narrow the grant so exactly one of them applies.",
         candidates.join(", ")
     );
-    #[expect(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "error: the refusal's data names every approval that answered"
-    )]
     let data = serde_json::json!({"reason": "resource_ambiguous", "candidates": candidates});
     crate::call::error(409, id, crate::codec::CODE_REFUSED, message, Some(data))
 }
@@ -1522,10 +1509,6 @@ impl Local {
                     .is_some_and(|args| args.values().all(Value::is_string))
             })
         {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal owns its message"
-            )]
             return Err(crate::call::error(
                 400,
                 &id,
@@ -1538,10 +1521,6 @@ impl Local {
             .catalogue
             .prompt_for(&|_, _| true, &published)
             .ok_or_else(|| {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the prompt it did not find"
-                )]
                 let message = format!("`{published}` is not a prompt this server exposes.");
                 crate::call::error(404, &id, crate::codec::CODE_REFUSED, message, None)
             })?;
@@ -1553,10 +1532,6 @@ impl Local {
                 )
             })
         {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal owns its message"
-            )]
             return Err(crate::call::error(
                 400,
                 &id,
@@ -1594,7 +1569,7 @@ impl Local {
         let mut builder = Builder {
             input,
             substitutions,
-            summaries: HashMap::default(),
+            summaries: foldhash::HashMap::default(),
             work_bytes: MAX_RENDERED_BYTES,
             work_operations: MAX_NORMALISE_OPERATIONS,
             parts: Vec::new(),
@@ -1618,10 +1593,6 @@ impl Local {
             .and_then(|params| params.get("uri"))
             .and_then(Value::as_str)
         else {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal owns its message"
-            )]
             return Err(crate::call::error(
                 crate::checks::STATUS,
                 &id,
@@ -1670,17 +1641,7 @@ impl Local {
                 }
                 Lookup::Ambiguous(candidates) => Err(resource_ambiguous(&id, uri, &candidates)),
                 Lookup::NotFound => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the refusal names the uri it did not find"
-                    )]
                     let message = format!("`{uri}` is not a resource this server exposes.");
-                    #[expect(
-                        clippy::disallowed_macros,
-                        clippy::disallowed_methods,
-                        clippy::disallowed_types,
-                        reason = "error: the refusal's data names the uri it did not find"
-                    )]
                     let data = serde_json::json!({"uri": uri});
                     let code = if legacy {
                         -32002
@@ -1721,7 +1682,7 @@ impl Local {
         let mut builder = Builder {
             input,
             substitutions,
-            summaries: HashMap::default(),
+            summaries: foldhash::HashMap::default(),
             work_bytes: MAX_RENDERED_BYTES,
             work_operations: MAX_NORMALISE_OPERATIONS,
             parts: Vec::new(),

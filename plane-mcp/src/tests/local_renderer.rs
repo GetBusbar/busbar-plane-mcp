@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -21,7 +22,7 @@ fn normalised(sources: &[&str], sequence: &[usize]) -> String {
     let ropes = normalise_spans(
         &pieces,
         &vec![true; sources.len()],
-        &mut foldhash::HashMap::default(),
+        &mut HashMap::new(),
         &|index| sources[index],
     )
     .expect("physical source spans fit");
