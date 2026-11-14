@@ -284,6 +284,8 @@ fn inspection_budget(schema: &Value, arguments: &Value) -> Result<(), ArgWhy> {
         Ok(())
     }
     let (mut schemas, mut refs, mut patterns) = (0, 0, 0);
+    #[cfg(test)]
+    counts::bump(&counts::SCHEMA_WEIGHS);
     weight(schema, 0, &mut schemas, &mut refs, &mut patterns)?;
     let (mut values, mut unused_refs, mut unused_patterns) = (0, 0, 0);
     weight(
@@ -1176,6 +1178,8 @@ fn pattern_matches(
     let matcher = match patterns.entry(pattern.to_string()) {
         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::btree_map::Entry::Vacant(entry) => {
+            #[cfg(test)]
+            counts::bump(&counts::PATTERN_COMPILES);
             let schema = serde_json::json!({"pattern": pattern});
             let matcher = jsonschema::validator_for(&schema).map_err(|_| ArgWhy::SchemaPattern)?;
             entry.insert(matcher)
@@ -1226,6 +1230,30 @@ fn child_for_index<'a>(nodes: &[&'a Value], index: usize) -> Vec<&'a Value> {
         }
     }
     out
+}
+
+/// Test-only occurrence counters: how many times the schema half of the guard ran, per test
+/// thread.
+#[cfg(test)]
+pub(crate) mod counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Weight walks of a pinned schema.
+        pub(crate) static SCHEMA_WEIGHS: Cell<usize> = const { Cell::new(0) };
+        /// `patternProperties` expressions compiled.
+        pub(crate) static PATTERN_COMPILES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Count one occurrence on `counter`.
+    pub(crate) fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
+        counter.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The occurrences counted on `counter` so far on this thread.
+    pub(crate) fn get(counter: &'static std::thread::LocalKey<Cell<usize>>) -> usize {
+        counter.with(Cell::get)
+    }
 }
 
 #[cfg(test)]

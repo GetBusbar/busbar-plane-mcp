@@ -1777,3 +1777,48 @@ fn invalid_initial_upstream_answer_is_reasked_without_a_completed_tool_error() {
     );
     assert!(result.get("isError").is_none());
 }
+
+/// WASTE-PLANES W2: the schema half of the argument guard (its weight walk and every
+/// `patternProperties` compile) is built once per catalogue generation and tool, not once per
+/// call. Each call still walks its own arguments; a new generation builds once again.
+#[test]
+fn schema_plan_built_once_per_generation() {
+    use crate::argguard::counts::{get, PATTERN_COMPILES, SCHEMA_WEIGHS};
+    let schema = json!({"type": "object", "patternProperties": {
+        "^x-": {"type": "string"},
+        "^y-": {"type": "string"}
+    }});
+    let call = |entry: &ToolEntry| {
+        let mut call = admitted();
+        call.entry = entry.clone();
+        call.arguments = json!({"x-a": "v", "y-b": "w"});
+        let judged = judge_arguments(Admission::Go(call), &mut |_, _| {
+            Some(busbar_contract::abi::host::service::DEST_ALLOWED)
+        });
+        assert!(matches!(judged, Admission::Go(_)), "admitted");
+    };
+    let entry = entry_with_schema(&schema);
+    let (weighs, compiles) = (get(&SCHEMA_WEIGHS), get(&PATTERN_COMPILES));
+    for _ in 0..50 {
+        call(&entry);
+    }
+    assert_eq!(
+        get(&SCHEMA_WEIGHS) - weighs,
+        1,
+        "one schema walk per generation"
+    );
+    assert_eq!(
+        get(&PATTERN_COMPILES) - compiles,
+        2,
+        "each pattern compiled once per generation"
+    );
+    let next = entry_with_schema(&schema);
+    call(&next);
+    call(&next);
+    assert_eq!(
+        get(&SCHEMA_WEIGHS) - weighs,
+        2,
+        "the next generation builds once"
+    );
+    assert_eq!(get(&PATTERN_COMPILES) - compiles, 4);
+}
