@@ -3,6 +3,22 @@
 
 //! THE STATELESS REVISION'S ENVELOPE CHECKS: `params._meta` and its required members, the mirrored
 //! request fields, and the revision the request names.
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 
 use serde_json::Value;
 
@@ -51,18 +67,18 @@ impl Refused {
 /// A `Mcp-Name` (or `Mcp-Param-*`) value with this revision's `=?base64?…?=` sentinel decoded, or the
 /// value as it stands when it carries none.
 #[must_use]
-pub fn decode_sentinel(value: &str) -> Option<String> {
+pub fn decode_sentinel(value: &str) -> Option<std::borrow::Cow<'_, str>> {
     use base64::Engine as _;
     let Some(inner) = value
         .strip_prefix("=?base64?")
         .and_then(|v| v.strip_suffix("?="))
     else {
-        return Some(value.to_string());
+        return Some(std::borrow::Cow::Borrowed(value));
     };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(inner)
         .ok()?;
-    String::from_utf8(bytes).ok()
+    String::from_utf8(bytes).ok().map(std::borrow::Cow::Owned)
 }
 
 /// THE CHECKS, in the served order. `field` reads one request head field by its lower-case name.
@@ -136,7 +152,7 @@ pub fn check_request<'a>(
                 "The `Mcp-Name` header carries a `=?base64?…?=` sentinel that is not valid Base64.",
             ));
         };
-        if body_name != Some(decoded.as_str()) {
+        if body_name != Some(&*decoded) {
             return Err(Refused::header_mismatch(
                 "The `Mcp-Name` header does not match the body's target name.",
             ));
@@ -144,13 +160,20 @@ pub fn check_request<'a>(
     }
 
     if !SUPPORTED_PROTOCOL_VERSIONS.contains(&body_version) {
+        #[expect(
+            clippy::disallowed_macros,
+            clippy::disallowed_methods,
+            clippy::disallowed_types,
+            reason = "error: the unsupported-version refusal's data, built once on the refusal"
+        )]
+        let data = serde_json::json!({
+            "requested": body_version,
+            "supported": SUPPORTED_PROTOCOL_VERSIONS,
+        });
         return Err(Refused {
             code: CODE_UNSUPPORTED_PROTOCOL_VERSION,
             message: "This server does not implement the requested MCP protocol version.",
-            data: Some(serde_json::json!({
-                "requested": body_version,
-                "supported": SUPPORTED_PROTOCOL_VERSIONS,
-            })),
+            data: Some(data),
         });
     }
     Ok(())

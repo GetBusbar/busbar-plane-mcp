@@ -18,6 +18,22 @@
 //! The tail's strings, the route table and the admin routes are stated here as constants. The
 //! engine that still serves MCP states the same facts in its own declaration and router, and a test
 //! on the engine's side pins the two equal, entry by entry, until the engine is gone.
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 
 use busbar_contract::abi::host::conn::connector::{
     Need, DIRECTION_OUTBOUND, EGRESS_OPERATOR_INFRASTRUCTURE, EGRESS_PROVIDER, KEEP_NAMED,
@@ -296,18 +312,30 @@ pub fn op_class_index(op: busbar_contract::ids::OpClassId) -> Option<u32> {
 /// `2024-11-05` stream instead).
 pub const STATUS_METHOD_NOT_ALLOWED: u32 = 405;
 
+/// An OAuth-style error object (`{"error", "error_description"}`), serialized from borrowed words.
+#[derive(serde::Serialize)]
+struct OAuthError {
+    error: &'static str,
+    error_description: &'static str,
+}
+
 /// The body of a GET or DELETE the endpoint does not serve: what each revision opens instead.
 #[must_use]
 pub fn method_not_allowed_body() -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "error": "method_not_allowed",
-        "error_description":
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the method-not-allowed refusal's body, written once per refusal"
+    )]
+    let body: Vec<u8> = serde_json::to_vec(&OAuthError {
+        error: "method_not_allowed",
+        error_description:
             "A GET or DELETE here must name an MCP session (Mcp-Session-Id). MCP 2026-07-28 is \
              POST only; 2025-11-25 and 2025-06-18 open a session with a POSTed `initialize`; a \
              2024-11-05 client opens its event stream with a GET that accepts text/event-stream \
              and names no MCP-Protocol-Version.",
-    }))
-    .unwrap_or_default()
+    })
+    .unwrap_or_default();
+    body
 }
 
 /// The status an arrival from a browser origin the deployment does not admit is refused with.
@@ -317,12 +345,17 @@ pub const STATUS_FORBIDDEN_ORIGIN: u32 = 403;
 /// rendered them): an OAuth-style error object, not a JSON-RPC one.
 #[must_use]
 pub fn forbidden_origin_body() -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "error": "invalid_origin",
-        "error_description":
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the forbidden-origin refusal's body, written once per refusal"
+    )]
+    let body: Vec<u8> = serde_json::to_vec(&OAuthError {
+        error: "invalid_origin",
+        error_description:
             "This Origin is not allowed. Browser origins must be listed in mcp.allowed_origins.",
-    }))
-    .unwrap_or_default()
+    })
+    .unwrap_or_default();
+    body
 }
 
 /// THE BROWSER ORIGINS the deployment admits beyond loopback: the `mcp:` block's
@@ -339,14 +372,25 @@ pub fn allowed_origins(owned: &[u8]) -> Result<Vec<String>, String> {
 
 /// The `mcp:` block among the sections `owned` keys by name; `None` when it writes none.
 fn mcp_block(owned: &[u8]) -> Result<Option<crate::endpoint::McpCfg>, String> {
+    use serde::Deserialize as _;
     if owned.is_empty() {
         return Ok(None);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "config: the owned sections are read once per generation, at open, refusing in serde's words"
+    )]
     let value: serde_json::Value = serde_json::from_slice(owned).map_err(|e| e.to_string())?;
-    value
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: the endpoint block is read once per generation, at open, refusing in serde's words"
+    )]
+    let block: Result<Option<crate::endpoint::McpCfg>, String> = value
         .get(ENDPOINT_SECTION)
-        .map(|block| serde_json::from_value(block.clone()).map_err(|e| e.to_string()))
-        .transpose()
+        .map(|block| crate::endpoint::McpCfg::deserialize(block).map_err(|e| e.to_string()))
+        .transpose();
+    block
 }
 
 const TAIL_VALUE: PlaneTail = {
@@ -456,8 +500,13 @@ pub mod test_support;
 /// # Errors
 ///
 /// The first rule the section breaks, in the grammar's words.
-fn read_tools_value(section: serde_json::Value) -> Result<ToolsCfg, String> {
-    let cfg = serde_json::from_value::<ToolsCfg>(section).map_err(|e| e.to_string())?;
+fn read_tools_value<'de>(section: impl serde::Deserializer<'de>) -> Result<ToolsCfg, String> {
+    use serde::Deserialize as _;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: the section is read once per generation, refusing in serde's words"
+    )]
+    let cfg = ToolsCfg::deserialize(section).map_err(|e| e.to_string())?;
 
     crate::tools_config::validate_published_names(&cfg)?;
     Ok(cfg)
@@ -520,6 +569,11 @@ pub fn read_open(
     if settings.is_empty() {
         return Ok((ToolsCfg::default(), std::collections::BTreeMap::new()));
     }
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "config: the settings are read once per generation, at open, refusing in serde's words"
+    )]
     let mut value: serde_json::Value =
         serde_json::from_slice(settings).map_err(|e| e.to_string())?;
     let stated = value
@@ -530,9 +584,14 @@ pub fn read_open(
         let map = stated
             .as_object()
             .ok_or("the section's pools are not a map")?;
+        #[expect(
+            clippy::disallowed_methods,
+            clippy::disallowed_types,
+            reason = "config: a pool's lists are read once per generation, at open, refusing in serde's words"
+        )]
         let list = |v: Option<&serde_json::Value>| -> Result<Vec<String>, String> {
             v.map_or(Ok(Vec::new()), |v| {
-                serde_json::from_value::<Vec<String>>(v.clone()).map_err(|e| e.to_string())
+                <Vec<String> as serde::Deserialize>::deserialize(v).map_err(|e| e.to_string())
             })
         };
         for (name, pool) in map {
@@ -553,10 +612,15 @@ pub fn read_open(
 #[must_use]
 pub fn under_public_url(public_url: &str) -> (String, String) {
     let base = public_url.trim_end_matches('/');
-    (
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: the endpoint is derived once per generation, at open"
+    )]
+    let endpoint: (String, String) = (
         format!("{base}{DEFAULT_MOUNT}"),
         format!("{base}{DEFAULT_METADATA}"),
-    )
+    );
+    endpoint
 }
 
 /// THE ENDPOINT THE PLANE STATES ITS CLAIMS UNDER : its own
@@ -574,12 +638,21 @@ pub fn admitted_endpoint(
 ) -> Result<Option<(String, String)>, String> {
     match mcp_block(owned)? {
         Some(cfg) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "config: the endpoint block is judged once per generation, refusing in its grammar's words"
+            )]
             let resource =
                 crate::endpoint::McpResource::from_cfg(&cfg).map_err(|e| e.to_string())?;
-            Ok(Some((
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "config: the endpoint is derived once per generation, at open"
+            )]
+            let endpoint = (
                 resource.canonical_uri().to_string(),
                 resource.metadata_url().to_string(),
-            )))
+            );
+            Ok(Some(endpoint))
         }
         None => Ok(public_url.map(under_public_url)),
     }
@@ -596,15 +669,27 @@ pub fn resource_facts(owned: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let Some(cfg) = mcp_block(owned)? else {
         return Ok(None);
     };
+    /// The facts object, serialized from the resource's borrowed lists.
+    #[derive(serde::Serialize)]
+    struct Facts<'a> {
+        authorization_servers: &'a [String],
+        scopes_supported: &'a [String],
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: the endpoint block is judged once per generation, refusing in its grammar's words"
+    )]
     let resource = crate::endpoint::McpResource::from_cfg(&cfg).map_err(|e| e.to_string())?;
-    Ok(Some(
-        serde_json::json!({
-            "authorization_servers": resource.authorization_servers(),
-            "scopes_supported": resource.scopes_supported(),
-        })
-        .to_string()
-        .into_bytes(),
-    ))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: the resource facts are written once per generation, at open"
+    )]
+    let facts = serde_json::to_vec(&Facts {
+        authorization_servers: resource.authorization_servers(),
+        scopes_supported: resource.scopes_supported(),
+    })
+    .unwrap_or_default();
+    Ok(Some(facts))
 }
 
 /// One generation's snapshot under `admitted` (the endpoint's audience and metadata document,
@@ -615,6 +700,10 @@ pub fn snapshot_spec_with(
     admitted: Option<(String, String)>,
     facts: Option<Vec<u8>>,
 ) -> SnapshotSpec {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: each generation's snapshot states its claims once, at open"
+    )]
     let (audience, resource_metadata, claims) = match admitted {
         Some((a, m)) => (
             Some(a),
@@ -623,17 +712,22 @@ pub fn snapshot_spec_with(
         ),
         None => (None, None, Vec::new()),
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: each generation's snapshot states its admin routes once, at open"
+    )]
+    let admin_routes = ADMIN_ROUTES
+        .iter()
+        .zip(ADMIN_VERBS)
+        .zip(ADMIN_AUDIT)
+        .map(|((r, (verb, target)), audit)| AdminRouteSpec {
+            audit_verb: (*audit).to_string(),
+            ..AdminRouteSpec::new(verb, target, r.flags)
+        })
+        .collect();
     SnapshotSpec {
         claims,
-        admin_routes: ADMIN_ROUTES
-            .iter()
-            .zip(ADMIN_VERBS)
-            .zip(ADMIN_AUDIT)
-            .map(|((r, (verb, target)), audit)| AdminRouteSpec {
-                audit_verb: (*audit).to_string(),
-                ..AdminRouteSpec::new(verb, target, r.flags)
-            })
-            .collect(),
+        admin_routes,
         openapi: None,
         resource_facts: facts.filter(|_| audience.is_some()),
         audience,

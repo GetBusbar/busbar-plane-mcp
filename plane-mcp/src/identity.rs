@@ -4,6 +4,22 @@
 //! THE ROUTING KEY: `{server}_{tool}`, a pair that renders, never a string that is parsed. A
 //! server id may not contain `_`, so the rendering splits one way and one `mcp_tool` grant names
 //! one tool.
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 
 use std::fmt;
 
@@ -65,6 +81,10 @@ fn legal(what: &'static str, name: &str) -> Result<(), NameError> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal names the illegal name"
+        )]
         return Err(NameError::IllegalCharacter {
             what,
             name: name.to_string(),
@@ -83,6 +103,10 @@ impl ServerId {
     pub fn new(id: &str) -> Result<Self, NameError> {
         legal("server id", id)?;
         if id.contains(SEP) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the server id"
+            )]
             return Err(NameError::ServerIdHasSeparator(id.to_string()));
         }
         Ok(Self(id.to_string()))

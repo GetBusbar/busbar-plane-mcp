@@ -4,6 +4,22 @@
 //! MARKUP-NORMALISATION, and nothing more: strips HTML-like tags from the text busbar composes and
 //! serves itself (catalogue names and descriptions, section-answered prompts and resources). An
 //! upstream's result is its own (Law 11). This is the fixed floor, not a semantic-injection defence.
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 
 /// Strip instruction-injection markup from one string: anything that lexes as a tag (`<`, an
 /// optional `/`, then an ASCII letter, `!` or `?`, up to `>`) is removed and its inner text kept;

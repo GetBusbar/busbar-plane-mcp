@@ -5,6 +5,22 @@
 //! The transport performs token exchanges and the host retains credentials for governed dispatch.
 //! The embedding driver must serialize a successful completion and its host credential binding
 //! with revocation; a successful transition alone does not install or revoke host credentials.
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -261,9 +277,10 @@ impl Connections {
         let revision = self.revision()?;
         // Revision binding prevents accidental reuse of a previously consumed state within this
         // instance, even if a driver mistakenly reuses entropy. Secure entropy is still required.
-        let mut seed = Zeroizing::new(Vec::from(state_entropy));
-        seed.extend_from_slice(&revision.to_be_bytes());
-        let state = URL_SAFE_NO_PAD.encode(sha256(&seed));
+        let mut seed = Zeroizing::new([0u8; 40]);
+        seed[..32].copy_from_slice(&state_entropy);
+        seed[32..].copy_from_slice(&revision.to_be_bytes());
+        let state = URL_SAFE_NO_PAD.encode(sha256(seed.as_slice()));
         let verifier = Zeroizing::new(URL_SAFE_NO_PAD.encode(verifier_entropy));
         let challenge = URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes()));
         let connection = self.entries.get_mut(key).ok_or(Error::ConsentRequired)?;
@@ -329,11 +346,18 @@ impl Connections {
         now_ms: u64,
         expires_at_ms: u64,
     ) -> Result<PublicConnection, Error> {
+        // The permit is spent here: it is taken apart, never lent back.
+        let ExchangePermit {
+            key,
+            revision,
+            deadline_ms,
+            ..
+        } = permit;
         self.complete(
-            &permit.key,
-            permit.revision,
+            &key,
+            revision,
             Status::Exchanging,
-            permit.deadline_ms,
+            deadline_ms,
             now_ms,
             expires_at_ms,
         )
@@ -371,11 +395,17 @@ impl Connections {
         now_ms: u64,
         expires_at_ms: u64,
     ) -> Result<PublicConnection, Error> {
+        // The permit is spent here: it is taken apart, never lent back.
+        let RefreshPermit {
+            key,
+            revision,
+            deadline_ms,
+        } = permit;
         self.complete(
-            &permit.key,
-            permit.revision,
+            &key,
+            revision,
             Status::Refreshing,
-            permit.deadline_ms,
+            deadline_ms,
             now_ms,
             expires_at_ms,
         )
@@ -384,13 +414,10 @@ impl Connections {
     /// Release a failed refresh without changing consent. A late failure cannot change a revoked
     /// or newer connection; an expired access binding remains unusable after this transition.
     pub fn fail_refresh(&mut self, permit: RefreshPermit) -> Result<(), Error> {
-        let connection = self
-            .entries
-            .get_mut(&permit.key)
-            .ok_or(Error::StaleCompletion)?;
-        if connection.generation != permit.revision
-            || connection.public.status != Status::Refreshing
-        {
+        // The permit is spent here: it is taken apart, never lent back.
+        let RefreshPermit { key, revision, .. } = permit;
+        let connection = self.entries.get_mut(&key).ok_or(Error::StaleCompletion)?;
+        if connection.generation != revision || connection.public.status != Status::Refreshing {
             return Err(Error::StaleCompletion);
         }
         connection.public.status = Status::Active;

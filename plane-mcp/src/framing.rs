@@ -14,6 +14,22 @@
 //!
 //! The log records describe BUSBAR, never an upstream: an upstream's own records would arrive at
 //! busbar's caller under busbar's name. Their `logger` is prefixed `busbar.` so that stays visible.
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 
 use serde_json::{json, Value};
 
@@ -142,8 +158,8 @@ fn weight<'a>(params: impl Iterator<Item = &'a str>) -> f32 {
 }
 
 /// One `message` event carrying `data` as it is: one `data:` line per line of it.
-fn push_raw_event(out: &mut String, data: &str) {
-    out.push_str("event: message\n");
+fn push_raw_event(out: &mut Vec<u8>, data: &str) {
+    out.extend_from_slice(b"event: message\n");
     let mut rest = data;
     loop {
         let (line, next) = match rest.find(['\r', '\n']) {
@@ -153,15 +169,15 @@ fn push_raw_event(out: &mut String, data: &str) {
             }
             None => (rest, None),
         };
-        out.push_str("data: ");
-        out.push_str(line);
-        out.push('\n');
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
         match next {
             Some(next) => rest = next,
             None => break,
         }
     }
-    out.push('\n');
+    out.push(b'\n');
 }
 
 /// One answer as an event stream: each of `frames`, then the answer, one `message` event each.
@@ -174,31 +190,33 @@ fn push_raw_event(out: &mut String, data: &str) {
 pub fn event_stream(body: &[u8], frames: &[Value]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(body).ok()?;
     serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
-    let mut out = String::new();
+    let mut out = Vec::new();
     for frame in frames {
         push_event(&mut out, frame);
     }
     push_raw_event(&mut out, text);
-    Some(out.into_bytes())
+    Some(out)
 }
 
 /// Messages as an event stream: one `message` event each, in order.
 #[must_use]
 pub fn events(frames: &[Value]) -> Vec<u8> {
-    let mut out = String::new();
+    let mut out = Vec::new();
     for frame in frames {
         push_event(&mut out, frame);
     }
-    out.into_bytes()
+    out
 }
 
-fn push_event(out: &mut String, value: &Value) {
-    use std::fmt::Write as _;
-    let _ = write!(
-        out,
-        "event: message\ndata: {}\n\n",
-        serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
-    );
+/// One `message` event carrying `value`, written straight into `out` (`null` if it cannot be).
+fn push_event(out: &mut Vec<u8>, value: &Value) {
+    out.extend_from_slice(b"event: message\ndata: ");
+    let mark = out.len();
+    if serde_json::to_writer(&mut *out, value).is_err() {
+        out.truncate(mark);
+        out.extend_from_slice(b"null");
+    }
+    out.extend_from_slice(b"\n\n");
 }
 
 /// How one request's answer is framed, decided at its arrival.

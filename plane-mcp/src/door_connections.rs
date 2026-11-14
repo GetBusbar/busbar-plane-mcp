@@ -326,11 +326,11 @@ pub(super) fn answer(
                     .unwrap_or_default()
                     .to_owned();
                 let mut binding = oauth.binding();
-                binding.issuer = params
+                params
                     .get("iss")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
-                    .to_owned();
+                    .clone_into(&mut binding.issuer);
                 let Some(code) = params
                     .get_mut("code")
                     .and_then(Cred::take)

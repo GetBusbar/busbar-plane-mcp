@@ -10,5 +10,7 @@ pub fn read_tools_section(settings: &[u8]) -> Result<ToolsCfg, String> {
     if settings.is_empty() {
         return Ok(ToolsCfg::default());
     }
-    read_tools_value(serde_json::from_slice(settings).map_err(|e| e.to_string())?)
+    read_tools_value(
+        serde_json::from_slice::<serde_json::Value>(settings).map_err(|e| e.to_string())?,
+    )
 }

@@ -13,6 +13,22 @@
 //! 3. The stateless revision's envelope checks ([`crate::checks`]).
 //! 4. A method this dispatch does not carry is `404` + `-32601`. A method only an upstream may send
 //!    is one a caller may not, so it reads the same.
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 
 use serde_json::Value;
 
@@ -45,11 +61,9 @@ impl Refusal {
     /// The refusal as the wire carries it: the one JSON-RPC error envelope.
     #[must_use]
     pub fn body(&self) -> Vec<u8> {
+        let id = self.id.as_ref().map(crate::codec::json);
         busbar_contract::jsonrpc::error_bytes(
-            self.id
-                .as_ref()
-                .map_or(b"null".to_vec(), crate::codec::json)
-                .as_slice(),
+            id.as_deref().unwrap_or(b"null"),
             self.code,
             &self.message,
             self.data.as_ref().map(crate::codec::json).as_deref(),
@@ -80,6 +94,10 @@ pub enum Disposition {
 /// line housekeeping use this before changing state, just as the stateless dispatch does.
 pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refusal> {
     use busbar_contract::jsonrpc::Envelope;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: an envelope that is not a request is refused in its own words"
+    )]
     let envelope = busbar_contract::jsonrpc::read(value).map_err(|invalid| Refusal {
         status: STATUS,
         id: (!invalid.id.is_null()).then_some(invalid.id),
@@ -88,6 +106,10 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
         data: None,
     })?;
     if let Envelope::Request { id, method } = &envelope {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: an invalid request's refusal carries its sentence"
+        )]
         let invalid = |message: &str| Refusal {
             status: STATUS,
             id: Some(id.clone()),
@@ -110,6 +132,10 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
                             _ => member.is_object(),
                         };
                         if !valid {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "error: the refusal names the mistyped member"
+                            )]
                             return Err(invalid(&format!("`params.{name}` has an invalid type.")));
                         }
                     }
@@ -117,6 +143,10 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
                 if let Some(info) = params.get("clientInfo") {
                     for name in ["name", "version"] {
                         if info.get(name).is_some_and(|member| !member.is_string()) {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "error: the refusal names the mistyped member"
+                            )]
                             return Err(invalid(&format!(
                                 "`params.clientInfo.{name}` must be a string when present."
                             )));
@@ -133,6 +163,10 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
 /// field by its lower-case name.
 pub fn decide<'a>(value: Option<&Value>, field: impl Fn(&str) -> Option<&'a str>) -> Disposition {
     let Some(value) = value else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a body that is not JSON is refused in words"
+        )]
         return Disposition::Refused(Refusal {
             status: STATUS,
             id: None,
@@ -152,6 +186,10 @@ pub fn decide<'a>(value: Option<&Value>, field: impl Fn(&str) -> Option<&'a str>
         busbar_contract::jsonrpc::Envelope::Request { id, method } => (id, method),
     };
     if let Err(refused) = check_request(value, &method, field) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a request failing its envelope checks is refused in words"
+        )]
         return Disposition::Refused(Refusal {
             status: STATUS,
             id: Some(id),
@@ -160,16 +198,21 @@ pub fn decide<'a>(value: Option<&Value>, field: impl Fn(&str) -> Option<&'a str>
             data: refused.data,
         });
     }
-    match ops::method_row_for(&method).filter(|row| row.sender == Sender::Client) {
-        Some(row) => Disposition::Request { row, id },
-        None => Disposition::Refused(Refusal {
+    let Some(row) = ops::method_row_for(&method).filter(|row| row.sender == Sender::Client) else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: an unimplemented method is refused by name"
+        )]
+        let message = format!("Method `{method}` is not implemented by this server.");
+        return Disposition::Refused(Refusal {
             status: STATUS_NOT_FOUND,
             id: Some(id),
             code: CODE_METHOD_NOT_FOUND,
-            message: format!("Method `{method}` is not implemented by this server."),
+            message,
             data: None,
-        }),
-    }
+        });
+    };
+    Disposition::Request { row, id }
 }
 
 #[cfg(test)]
