@@ -44,3 +44,5 @@ zeroize = { workspace = true }
 # UTS #46 mapping (`ｌｏｃａｌｈｏｓｔ` is `localhost`) and the IPv4 number reading (`0x` is `0.0.0.0`),
 # the reading a fetching upstream dials. Pure parsing; busbar's own row, already in its lock.
 url = { workspace = true }
+# The argument guard's fragment escapes (RFC 3986 percent codec); the strict-escape check stays ours.
+percent-encoding = { workspace = true }

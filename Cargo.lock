@@ -422,6 +422,7 @@ dependencies = [
  "busbar-contract",
  "indexmap",
  "jsonschema",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tracing",
