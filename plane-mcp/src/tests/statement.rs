@@ -33,6 +33,12 @@ const PLANE_KINDS: [&str; 4] = [
 #[path = "docs_pin_sync.rs"]
 mod docs_pin_sync;
 
+/// The tail's pin mechanism tokens, read here beside [`text`]'s table: a tail string is found by
+/// address, so the constant is read in this module.
+fn mechanism_tokens() -> Vec<String> {
+    PIN_MECHANISMS.iter().map(|m| text(m.token)).collect()
+}
+
 /// A tail string read back through the `&'static str` it was built from: the tail's strings are
 /// constants of this crate, so a string this test knows is found by address and length.
 fn text(a: AbiStr) -> String {

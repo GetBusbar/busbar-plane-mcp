@@ -3,11 +3,9 @@
 
 //! THE DOCS DO NOT ADVERTISE A PIN MECHANISM THE CODE REFUSES (design mcp-issuer §5): the
 //! `pin.mechanism` row of core's `docs/mcp.md`, at the core rev this plane pins, against the
-//! plane's own [`PIN_MECHANISMS`]. Every mechanism the plane accepts appears in the row; one it
+//! plane's own `PIN_MECHANISMS`. Every mechanism the plane accepts appears in the row; one it
 //! refuses appears only where the row marks it refused. A core doc regression fails here at the
 //! next routine pin bump.
-
-use super::*;
 
 /// The pinned core checkout's `docs/<page>`, found through `cargo metadata`: the `busbar-contract`
 /// manifest lies at `crates/busbar-contract/Cargo.toml` in cargo's checkout of core.
@@ -76,8 +74,7 @@ fn the_pinned_core_docs_list_every_accepted_mechanism_and_no_refused_one_unmarke
     let (row, cells) = mechanism_row(&doc);
     let raw: Vec<&str> = row.split('|').collect();
     let mut accepted = 0;
-    for abi in PIN_MECHANISMS {
-        let token = super::text(abi.token);
+    for token in super::mechanism_tokens() {
         if refused(&token) {
             let quoted = format!("`{token}`");
             for cell in raw.iter().filter(|c| c.contains(&quoted)) {
