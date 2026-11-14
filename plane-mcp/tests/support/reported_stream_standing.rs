@@ -2,7 +2,7 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 
 static LIVE: AtomicBool = AtomicBool::new(true);
-pub(super) fn entitlement() -> u64 {
+pub(super) fn grant_standing() -> u64 {
     if LIVE.load(Ordering::SeqCst) {
         ENTITLED
     } else {

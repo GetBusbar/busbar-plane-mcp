@@ -48,8 +48,8 @@ pub fn caller_downscope(
     wildcard: bool,
     granted: &impl Fn(&str) -> bool,
 ) -> String {
-    let mut scopes: Vec<&str> = if wildcard {
-        vec![called]
+    let scopes: std::collections::BTreeSet<&str> = if wildcard {
+        std::collections::BTreeSet::from([called])
     } else {
         catalogue
             .tools_for(&|kind: &str, name: &str| {
@@ -63,16 +63,14 @@ pub fn caller_downscope(
             .map(|t| t.namespaced.as_str())
             .collect()
     };
-    scopes.sort();
-    scopes.dedup();
-    scopes.join(" ")
+    scopes.into_iter().collect::<Vec<_>>().join(" ")
 }
 
 /// The scope of the door's own fetch from the registration `server` (`def`): every tool it approves
 /// at a digest, under its `publish_as` name or its canonical `{server}_{tool}` default.
 #[must_use]
 pub fn registration_scope(server: &str, def: &McpServerDefCfg) -> String {
-    let mut scopes: Vec<String> = def
+    let scopes: std::collections::BTreeSet<String> = def
         .tools_allow
         .iter()
         .filter(|(_, allow)| {
@@ -88,9 +86,7 @@ pub fn registration_scope(server: &str, def: &McpServerDefCfg) -> String {
                 .unwrap_or_else(|| crate::tools_config::namespaced(server, tool))
         })
         .collect();
-    scopes.sort();
-    scopes.dedup();
-    scopes.join(" ")
+    scopes.into_iter().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether the registration `def` is bound to the token exchange: it states a `token_exchange:`

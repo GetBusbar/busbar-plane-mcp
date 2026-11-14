@@ -21,7 +21,7 @@
 
 type StaticServices = KindStaticServices<busbar_contract::plugin::markers::PlaneKind>;
 
-use super::{admit, ask_entitlements, write, CallUnit, Held, McpDoor, Pending, Written, MAX_UNITS};
+use super::{admit, ask_grants, write, CallUnit, Held, McpDoor, Pending, Written, MAX_UNITS};
 use crate::catalogue::Lookup;
 use crate::framing::{events, CACHE_CONTROL, CONTENT_TYPE, EVENT_STREAM, NO_STORE};
 use crate::subscribe::{Listen, Standing, Step as ListenStep, KEEPALIVE_NS, MAX_LIFETIME_NS};
@@ -478,7 +478,7 @@ pub(super) fn mono_ns(
 /// may see each time it looks.
 pub(super) fn entitled_afresh(plane: &McpDoor, ticket: Ticket, unit: &mut CallUnit, held: &Held) {
     unit.entitled.clear();
-    ask_entitlements(plane.services, ticket, unit, &held.catalogue.grants());
+    ask_grants(plane.services, ticket, unit, &held.catalogue.grants());
 }
 
 /// The permission, re-asked this frame: the kernel re-resolves the unit's principal live; one

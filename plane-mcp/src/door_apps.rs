@@ -266,7 +266,7 @@ fn authorized(
         .remove(&format!("{}:{}", statement::SCOPE, mapping.server));
     unit.entitled
         .remove(&format!("{}:{}", statement::SCOPE_TOOL, mapping.tool));
-    ask_entitlements(
+    ask_grants(
         plane.services,
         ticket,
         unit,
@@ -303,7 +303,7 @@ pub(super) fn preflight(
     {
         return Some(refuse(unit, "UI resource belongs to another session."));
     }
-    ask_entitlements(
+    ask_grants(
         plane.services,
         ticket,
         unit,

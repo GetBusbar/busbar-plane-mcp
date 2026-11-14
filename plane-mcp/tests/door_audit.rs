@@ -152,7 +152,7 @@ extern "C" fn entitled(_: HostCtx, _: *const c_void, out: *mut ServiceOut) -> Ra
     answer(
         out,
         Outcome::Ready,
-        line_subscription_cases::entitlement(),
+        line_subscription_cases::grant_standing(),
         0,
     )
 }

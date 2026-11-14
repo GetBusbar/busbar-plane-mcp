@@ -67,7 +67,7 @@ extern "C" fn entitled(_: HostCtx, _: *const c_void, out: *mut ServiceOut) -> Ra
     answer(
         out,
         Outcome::Ready,
-        reported_stream_standing::entitlement(),
+        reported_stream_standing::grant_standing(),
         0,
     )
 }

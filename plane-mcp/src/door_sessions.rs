@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use super::door_listen::{self, mono_ns};
 use super::door_tasks::handle;
 use super::{
-    admit, ask_entitlements, exchange_at, wall_ms, write, CallUnit, Held, McpDoor, Pending, Step,
+    admit, ask_grants, exchange_at, wall_ms, write, CallUnit, Held, McpDoor, Pending, Step,
     Written,
 };
 use crate::adapt::{self, SessionMethod};
@@ -761,7 +761,7 @@ fn written(unit: &mut CallUnit, pending: Pending) -> Step {
 /// The discovery document this caller is entitled to, as `initialize` answers from it.
 fn discovery(plane: &McpDoor, ticket: Ticket, unit: &mut CallUnit, id: &Value) -> Option<Value> {
     let held = unit.held.clone().or_else(|| plane.current())?;
-    ask_entitlements(plane.services, ticket, unit, &held.catalogue.grants());
+    ask_grants(plane.services, ticket, unit, &held.catalogue.grants());
     let document = crate::answer::discover(&held.catalogue, id, &admit(&unit.entitled));
     crate::codec::wire_json::parse(&document)
         .ok()?
@@ -891,7 +891,7 @@ fn here(
             let Some(held) = unit.held.clone().or_else(|| plane.current()) else {
                 return invalid("this node publishes no MCP catalogue yet");
             };
-            ask_entitlements(plane.services, ticket, unit, &held.catalogue.grants());
+            ask_grants(plane.services, ticket, unit, &held.catalogue.grants());
             let admit = admit(&unit.entitled);
             if !matches!(held.catalogue.resource_by_uri(&admit, uri), Lookup::One(_)) {
                 return invalid("`params.uri` names no resource this caller may read.");

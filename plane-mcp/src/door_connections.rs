@@ -254,7 +254,7 @@ pub(super) fn answer(
     let Some(now) = wall_ms(Some(services), ticket, &mut unit.issued) else {
         return Some(refused(unit, "The host clock is unavailable."));
     };
-    ask_entitlements(Some(services), ticket, unit, &[(statement::SCOPE, &server)]);
+    ask_grants(Some(services), ticket, unit, &[(statement::SCOPE, &server)]);
     if !admit(&unit.entitled)(statement::SCOPE, &server) {
         return Some(refused(unit, "The member is not granted to this caller."));
     }

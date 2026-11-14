@@ -5,7 +5,7 @@ use super::*;
 
 static ENTITLEMENT: AtomicU64 = AtomicU64::new(ENTITLED);
 
-pub(super) fn entitlement() -> u64 {
+pub(super) fn grant_standing() -> u64 {
     ENTITLEMENT.load(Ordering::SeqCst)
 }
 

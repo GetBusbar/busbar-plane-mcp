@@ -2011,7 +2011,7 @@ mod both_ways {
         );
     }
 
-    /// THE ENTITLEMENT BINDING: what a caller sees and may call is the kernel's answer for it.
+    /// THE GRANT BINDING: what a caller sees and may call is the kernel's answer for it.
     #[test]
     fn what_a_caller_sees_and_calls_is_what_the_kernel_entitles() {
         let granted = relay_script(&linked(&served(ALL)));

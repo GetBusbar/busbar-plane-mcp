@@ -1483,7 +1483,7 @@ slot!(
 
 /// THE KERNEL'S ENTITLEMENT ANSWERS for `unit`'s principal, one per grant in `grants` not yet
 /// asked: `entitlement.check` of `"<kind>:<name>"`.
-fn ask_entitlements(
+fn ask_grants(
     services: Option<StaticServices>,
     ticket: Ticket,
     unit: &mut CallUnit,
@@ -2215,7 +2215,7 @@ fn admit_task_send(
     for (kind, name) in grants {
         unit.entitled.remove(&format!("{kind}:{name}"));
     }
-    ask_entitlements(plane.services, ticket, unit, &grants);
+    ask_grants(plane.services, ticket, unit, &grants);
     let mut list = published_in(plane, held, &entry.server);
 
     if matches!(*list.sighting, crate::trust::Sighting::Failed(_)) {
@@ -2434,7 +2434,7 @@ fn answer_body(
         (None, _) if matches!(&disposition, Disposition::Notice { .. }) => Vec::new(),
         (None, _) => held.catalogue.grants(),
     };
-    ask_entitlements(services, ticket, unit, &grants);
+    ask_grants(services, ticket, unit, &grants);
 
     if let Some(t) = called.filter(|t| {
         let admit = admit(&unit.entitled);
@@ -3462,7 +3462,7 @@ fn exchange_scope(
         .iter()
         .map(|n| (statement::SCOPE_TOOL, n.as_str()))
         .collect();
-    ask_entitlements(services, ticket, unit, &grants);
+    ask_grants(services, ticket, unit, &grants);
     let admit = admit(&unit.entitled);
     let entitled = |name: &str| admit(statement::SCOPE_TOOL, name);
     Some(crate::tool_scope::caller_downscope(
