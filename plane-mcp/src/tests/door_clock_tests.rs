@@ -274,3 +274,65 @@ fn initial_upstream_answers_do_not_bypass_local_asks_or_presented_state() {
         "initial upstream data cannot excuse presented state"
     );
 }
+
+/// One server whose tool asks nothing of its caller.
+fn tooled() -> Held {
+    let section = statement::test_support::read_tools_section(
+        br#"{"fs": {"url": "https://mcp.example/fs", "pin": {"mechanism": "unpinned"},
+            "tools_allow": {"draft": {}}}}"#,
+    )
+    .expect("the section reads");
+    Held::of(1, section)
+}
+
+/// SP-P2: a `tools/call` digests the arguments its caller sent once, at admission; the door's own
+/// ask reads that digest and never serializes the arguments again.
+#[test]
+fn a_tools_call_digests_its_arguments_once() {
+    let held = tooled();
+    let spent = Keyed::new();
+    let params =
+        json!({ "name": "fs_draft", "arguments": { "path": "/a", "n": 1.50 }, "_meta": {} });
+    let probe = crate::probe::Scope::open();
+    let admission = with_seal(&MINTS, &spent, |seal| {
+        crate::call::admit_trusted(
+            &held.catalogue,
+            &json!(1),
+            Some(&params),
+            &|_| None,
+            &crate::tests::everyone,
+            &mut |_| {
+                crate::call::Trust::Verdict(busbar_contract::abi::host::service::DISTRUST_NONE)
+            },
+            &mut |entry, arguments| {
+                decide_ask(
+                    &held,
+                    Site {
+                        principal: "k",
+                        roots_epoch: 0,
+                        method: codec::METHOD_TOOLS_CALL,
+                        server: &entry.server,
+                        capability: &entry.namespaced,
+                        rounds: &entry.ask_caller,
+                    },
+                    Some(&params),
+                    arguments,
+                    Some(&mut *seal),
+                )
+            },
+        )
+    });
+    assert_eq!(
+        probe.count(crate::probe::Derive::ArgumentsDigest),
+        1,
+        "SP-P2: the arguments are digested once per tools/call"
+    );
+    let crate::call::Admission::Go(admitted) = admission else {
+        panic!("the call is admitted: {admission:?}");
+    };
+    assert_eq!(
+        admitted.sent_digest,
+        ask::digest_arguments(&params["arguments"]),
+        "the digest is the arguments as the caller sent them"
+    );
+}

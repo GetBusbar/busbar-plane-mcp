@@ -15,12 +15,14 @@
 pub(crate) enum Derive {
     /// The caller's arrival body parsed into a document (SP-P1).
     CallerBody,
+    /// A call's arguments serialized and digested (SP-P2).
+    ArgumentsDigest,
 }
 
 #[cfg(test)]
 impl Derive {
     /// Every id, in counter order (declaration order).
-    const ALL: [Derive; 1] = [Derive::CallerBody];
+    const ALL: [Derive; 2] = [Derive::CallerBody, Derive::ArgumentsDigest];
 
     const fn slot(self) -> usize {
         self as usize

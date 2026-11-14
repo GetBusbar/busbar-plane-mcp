@@ -494,6 +494,7 @@ pub struct Bind<'a> {
 /// The digest of a request's arguments: SHA-256 over their serialisation (key-ordered), hex.
 #[must_use]
 pub fn digest_arguments(arguments: &Value) -> String {
+    crate::probe::tick(crate::probe::Derive::ArgumentsDigest);
     busbar_contract::redacted::sha256_hex(&serde_json::to_vec(arguments).unwrap_or_default())
 }
 
