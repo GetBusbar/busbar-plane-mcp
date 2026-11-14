@@ -206,12 +206,25 @@ fn a_connection_step_derives_its_discovery_key_once() {
         generation: 1,
     };
     let probe = crate::probe::Scope::open();
-    // The bind's derivation.
+    // The bind's derivation, carried on the unit's connection as the bind carries it.
     let bound = scoped_key(&plane, "bob", "server", 1300, &held, &unit.apps_profile)
         .expect("the bound connection's key");
     assert_eq!(bound, expected);
+    let k = key("bob", "server");
+    unit.connection = Some(Unit {
+        public: table(&plane, |t| t.get(&k).cloned()).expect("the connection"),
+        key: k,
+        scope_url: "https://upstream.test/mcp".into(),
+        token_url: "https://issuer.test/token".into(),
+        phase: Phase::Bound,
+        handle: None,
+        status: 0,
+        bytes: zeroize::Zeroizing::new(Vec::new()),
+        fields: Vec::new(),
+        discovery: Some(bound),
+    });
     // The trust verdict's list, then the relay's session partition.
-    let listed = list_for(&plane, "bob", "server", 1300, &held, &unit.apps_profile);
+    let listed = called_list(&plane, ticket, "bob", &mut unit, &held, "server");
     let parted = partition(&plane, ticket, "bob", &mut unit, "server");
     assert_eq!(
         probe.count(crate::probe::Derive::DiscoveryKey),

@@ -2404,10 +2404,7 @@ fn answer_body(
 
     let verdict = called.map(|entry| {
         let list = if door_connections::enabled(&held, &entry.server) {
-            door_connections::list_for(
-                plane, caller, &entry.server,
-                wall_ms(services, ticket, &mut unit.issued).unwrap_or(u64::MAX), &held, &unit.apps_profile,
-            )
+            door_connections::called_list(plane, ticket, caller, unit, &held, &entry.server)
         } else {
             published_in(plane, &held, &entry.server)
         };
