@@ -344,10 +344,6 @@ impl Correlator {
             }
         }
         if self.frames.overgrown() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the abandoned exchange owns its reason"
-            )]
             return Err(format!(
                 "stdio MCP child wrote a message of more than {MESSAGE_MAX} bytes; \
                  the read is abandoned rather than grown to whatever the child chooses"
@@ -373,18 +369,10 @@ impl Correlator {
         };
         self.interleaved_bytes = self.interleaved_bytes.saturating_add(json_len(&value));
         if self.interleaved_bytes > MESSAGE_MAX {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the abandoned exchange owns its reason"
-            )]
             return Err("stdio MCP child exceeded the interleaved message byte limit".to_string());
         }
         self.interleaved = self.interleaved.saturating_add(1);
         if self.interleaved > MAX_INTERLEAVED_MESSAGES {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the abandoned exchange owns its reason"
-            )]
             return Err(format!(
                 "stdio MCP child sent more than {MAX_INTERLEAVED_MESSAGES} messages of its own \
                  while busbar waited for one answer; the exchange is abandoned rather than \
@@ -448,10 +436,6 @@ impl Correlator {
                     }
                     AskOwner::Refuse => {
                         let kind = verb.ask().map(|a| a.key()).unwrap_or_default();
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "error: the refused ask names the server and what it asked for"
-                        )]
                         let message = format!(
                             "server `{member}` asked for `{kind}` while busbar was relaying it \
                              no call, and a request over stdio names no call it serves, so the \
@@ -767,10 +751,6 @@ impl ProgramExchange {
                         Poll::Ready(Ok(got)) => {
                             self.issued += 1;
                             if got.piece.kind != REPLY_HEAD {
-                                #[expect(
-                                    clippy::disallowed_methods,
-                                    reason = "error: the failed exchange owns its reason"
-                                )]
                                 self.fail(CLOSED.to_string());
                                 continue;
                             }
@@ -833,10 +813,6 @@ impl ProgramExchange {
                         Poll::Ready(Ok(written)) => {
                             self.issued += 1;
                             if written == 0 || written > message.len() - offset {
-                                #[expect(
-                                    clippy::disallowed_methods,
-                                    reason = "error: the failed exchange owns its reason"
-                                )]
                                 self.fail("stdio MCP host made invalid write progress".to_string());
                                 continue;
                             }
@@ -917,17 +893,9 @@ impl ProgramExchange {
                                     }
                                 }
                                 REPLY_HEAD => {
-                                    #[expect(
-                                        clippy::disallowed_methods,
-                                        reason = "error: the failed exchange owns its reason"
-                                    )]
                                     self.fail(crate::program_trust::REPEATED.to_string());
                                 }
                                 REPLY_END | REPLY_ACK => {
-                                    #[expect(
-                                        clippy::disallowed_methods,
-                                        reason = "error: the failed exchange owns its reason"
-                                    )]
                                     self.fail(CLOSED.to_string());
                                 }
                                 _ => {}
@@ -985,10 +953,6 @@ impl ProgramExchange {
                 return Ok(());
             }
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refused greeting owns its reason"
-        )]
         let reason =
             "stdio MCP child returned an invalid or failed initialization response".to_string();
         Err(reason)
@@ -1021,10 +985,6 @@ impl ProgramExchange {
                 return Ok(());
             }
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refused greeting owns its reason"
-        )]
         let reason =
             "stdio MCP child did not discover a supported modern protocol revision".to_string();
         Err(reason)

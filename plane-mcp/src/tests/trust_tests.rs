@@ -102,12 +102,8 @@ fn the_views_state_reads_the_kernels_trust_state_and_the_last_sighting() {
     assert_eq!(state(&drifted, &pulled), State::Quarantined);
     let d = drift(&drifted, &pulled);
     assert_eq!(
-        (
-            d.changed().collect::<Vec<_>>(),
-            d.added().collect::<Vec<_>>(),
-            d.removed().collect::<Vec<_>>()
-        ),
-        (vec!["read"], vec!["extra"], Vec::<&str>::new())
+        (d.changed, d.added, d.removed),
+        (vec!["read".to_string()], vec!["extra".to_string()], vec![])
     );
 
     assert_eq!(
@@ -115,16 +111,13 @@ fn the_views_state_reads_the_kernels_trust_state_and_the_last_sighting() {
         State::Quarantined,
         "`extra` is still added"
     );
-    assert!(drift(&same, &pulled).changed().next().is_none());
+    assert!(drift(&same, &pulled).changed.is_empty());
     let failed = Sighting::Failed("down".to_string());
     assert_eq!(state(&same, &failed), State::Error);
     assert_eq!(state(&[], &good), State::Pending);
     assert_eq!(state(&[item("read", "new", None)], &good), State::Pending);
     let gone = seen(json!([]));
-    assert_eq!(
-        drift(&same, &gone).removed().collect::<Vec<_>>(),
-        vec!["read"]
-    );
+    assert_eq!(drift(&same, &gone).removed, vec!["read".to_string()]);
 }
 
 /// The views name every field the served engine's did, in its order.

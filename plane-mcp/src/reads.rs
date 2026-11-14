@@ -222,10 +222,6 @@ pub fn prompt_named<'c>(
     admit: &impl Fn(&str, &str) -> bool,
 ) -> Result<&'c PromptEntry, Refusal> {
     let Some(name) = string_param(params, "name") else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal owns its message"
-        )]
         return Err(error(
             crate::checks::STATUS,
             id,
@@ -236,10 +232,6 @@ pub fn prompt_named<'c>(
     };
     check_selector(id, name)?;
     catalogue.prompt_for(admit, name).ok_or_else(|| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the prompt it did not find"
-        )]
         let message = format!("`{name}` is not a prompt this server exposes.");
         error(STATUS_NOT_FOUND, id, CODE_INVALID_PARAMS, message, None)
     })
@@ -366,21 +358,11 @@ fn templated_content<'a>(
 }
 
 fn ambiguous(id: &Value, uri: &str, candidates: &[String]) -> Refusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names every approval that answered"
-    )]
     let message = format!(
         "`{uri}` is answered by more than one approval you are granted ({}). \
          Narrow the grant so exactly one of them applies.",
         candidates.join(", ")
     );
-    #[expect(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "error: the refusal's data names every approval that answered"
-    )]
     let data = json!({ "reason": "resource_ambiguous", "candidates": candidates });
     error(409, id, CODE_REFUSED, message, Some(data))
 }
@@ -411,10 +393,6 @@ pub fn resources_read(
     admit: &impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<u8>, Refusal> {
     let Some(uri) = string_param(params, "uri") else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal owns its message"
-        )]
         return Err(error(
             crate::checks::STATUS,
             id,
@@ -433,17 +411,7 @@ pub fn resources_read(
             }
             Lookup::Ambiguous(candidates) => return Err(ambiguous(id, uri, &candidates)),
             Lookup::NotFound => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the uri it did not find"
-                )]
                 let message = format!("`{uri}` is not a resource this server exposes.");
-                #[expect(
-                    clippy::disallowed_macros,
-                    clippy::disallowed_methods,
-                    clippy::disallowed_types,
-                    reason = "error: the refusal's data names the uri it did not find"
-                )]
                 let data = json!({"uri": uri});
                 return Err(error(
                     STATUS_NOT_FOUND,

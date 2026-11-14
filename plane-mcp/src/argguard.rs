@@ -377,10 +377,6 @@ fn inspection_budget(schema: Weight, arguments: &Value) -> Result<(), ArgWhy> {
 
 /// The refusal of the string at `pointer`, naming the schema format that put it in scope.
 fn refusal(pointer: &str, declared_format: Option<&str>, why: ArgWhy) -> ArgRefusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal owns the format it names"
-    )]
     let declared_format = declared_format.map(|f| f.to_string());
     ArgRefusal {
         pointer: excerpt(pointer),
@@ -397,10 +393,6 @@ fn excerpt(value: &str) -> String {
     while !value.is_char_boundary(end) {
         end -= 1;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal owns its excerpt"
-    )]
     let mut out = value[..end].to_string();
     if end < value.len() {
         out.push('…');
@@ -803,10 +795,6 @@ fn judge_host(raw: &str, judge: &mut Judge<'_>) -> Result<(), ArgWhy> {
 fn judge_dest(host: &str, dest: &str, judge: &mut Judge<'_>) -> Result<(), ArgWhy> {
     ask(host, dest, judge)?;
     let Ok(parsed) = url::Host::parse(dest) else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal owns the host it names"
-        )]
         let named = host.to_string();
         return Err(ArgWhy::NoHost(named));
     };
@@ -1024,10 +1012,6 @@ fn expand_into<'a>(
                     .as_str()
                     .and_then(|spelled| references.resolve(node, spelled))
                 else {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: a refusal owns the reference it names"
-                    )]
                     let named = reference
                         .as_str()
                         .map_or_else(|| "non-string reference".to_string(), excerpt);

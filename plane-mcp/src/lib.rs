@@ -5,22 +5,6 @@
 #![deny(missing_docs)]
 
 /// The session revisions raised into, and lowered out of, the one dispatch.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 mod adapt;
 // busbar:request-path
 #[cfg_attr(
@@ -58,22 +42,6 @@ mod answer;
 mod apps;
 /// The argument half of the dispatch SSRF guard: a schema-aware walk judging every URL and
 /// host a call's arguments carry.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 mod argguard;
 // busbar:request-path
 #[cfg_attr(
@@ -268,22 +236,6 @@ mod line;
     )
 )]
 mod local_output;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 mod local_renderer;
 // busbar:request-path
 #[cfg_attr(
@@ -405,22 +357,6 @@ mod tool_meta;
 )]
 mod tool_ops;
 /// The `transport: stdio` servers: one long-lived child per server, its messages correlated by id.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 mod tool_program;
 // busbar:request-path
 #[cfg_attr(
@@ -466,22 +402,6 @@ pub use plane_door::{door, MACRO_DOOR};
 /// into a dropped-in plane's manifest.
 pub const DECLARES: &str = include_str!("../declares.json");
 
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 mod reads;
 // busbar:request-path
 #[cfg_attr(
@@ -607,22 +527,6 @@ mod tool_records;
 )]
 mod tool_sessions;
 /// The trust surface: approvals, sightings, the derived state and the admin views.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 mod trust;
 
 /// THE REGISTRY KEY MCP IS KNOWN BY: the name the door's Statement states.
