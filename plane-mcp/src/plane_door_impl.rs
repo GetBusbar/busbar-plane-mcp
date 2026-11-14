@@ -1646,7 +1646,9 @@ impl crate::ask::Seal for DoorSeal<'_> {
 struct PublishedList {
     /// Moved by one on every publish of the server's list; `0` = never published.
     generation: u64,
-    sighting: crate::trust::Sighting,
+    /// Immutable once published, so a reader's copy shares it (a refcount, never a copy of every
+    /// tool name and digest).
+    sighting: Arc<crate::trust::Sighting>,
 }
 
 /// PUBLISH `sighting` as `server`'s tool list, under its next generation, in ONE swap: a reader
@@ -1661,7 +1663,7 @@ fn publish(plane: &McpDoor, key: &ListKey, sighting: crate::trust::Sighting) -> 
             key.clone(),
             PublishedList {
                 generation,
-                sighting,
+                sighting: Arc::new(sighting),
             },
         );
         generation
@@ -2098,7 +2100,7 @@ fn trust_of(
 ) -> crate::call::Trust {
     use crate::call::Trust;
     use crate::trust::Sighting;
-    let digest = match &list.sighting {
+    let digest = match &*list.sighting {
         Sighting::Failed(reason) => return Trust::Unreached(reason.clone()),
         Sighting::Seen(observed) => match observed.capabilities.get(&entry.tool) {
             Some(digest) => Some(digest.as_str()),
@@ -2137,7 +2139,7 @@ fn hidden_tools(
         let hides = match trust_of(plane, ticket, issued, entry, list) {
             crate::call::Trust::Verdict(DISTRUST_QUARANTINED) => true,
             crate::call::Trust::Verdict(DISTRUST_CHANGED) => {
-                matches!(list.sighting, crate::trust::Sighting::Seen(_))
+                matches!(*list.sighting, crate::trust::Sighting::Seen(_))
             }
             _ => false,
         };
@@ -2168,14 +2170,12 @@ fn admit_task_send(
     ask_entitlements(plane.services, ticket, unit, &grants);
     let mut list = published_in(plane, held, &entry.server);
 
-    if matches!(list.sighting, crate::trust::Sighting::Failed(_)) {
-        list.sighting = crate::trust::Sighting::Never;
+    if matches!(*list.sighting, crate::trust::Sighting::Failed(_)) {
+        list.sighting = Arc::new(crate::trust::Sighting::Never);
     }
     let trust = trust_of(plane, ticket, &mut unit.issued, entry, &list);
     crate::call::admits_entry(entry, &admit(&unit.entitled), trust)?;
-    let empty_schema = serde_json::json!({"type":"object"});
-    let schema = entry.input_schema.as_ref().unwrap_or(&empty_schema);
-    crate::argguard::guard(schema, arguments, |dest| {
+    crate::argguard::guard_planned(entry.schema_plan(), entry.guarded_schema(), arguments, |dest| {
         let h = door_tasks::handle(ticket, &mut unit.issued, &mut None);
         plane
             .services
@@ -2439,7 +2439,7 @@ fn answer_body(
         for entry in held.catalogue.tools_for(&admit(&unit.entitled)) {
             if door_connections::enabled(&held, &entry.server) {
                 let list = door_connections::list_for(plane, caller, &entry.server, now, &held, &unit.apps_profile);
-                if !matches!(&list.sighting,crate::trust::Sighting::Seen(seen) if seen.capabilities.contains_key(&entry.tool))
+                if !matches!(&*list.sighting,crate::trust::Sighting::Seen(seen) if seen.capabilities.contains_key(&entry.tool))
                 {
                     hidden.insert(entry.namespaced.clone());
                 }

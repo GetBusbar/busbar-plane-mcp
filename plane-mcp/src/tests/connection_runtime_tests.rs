@@ -37,7 +37,7 @@ fn sighting(tool: &str) -> PublishedList {
     };
     PublishedList {
         generation: 1,
-        sighting: sighting_of(Ok(response), 1),
+        sighting: std::sync::Arc::new(sighting_of(Ok(response), 1)),
     }
 }
 #[test]
@@ -48,13 +48,14 @@ fn user_discovery_never_uses_another_credentials_cache_or_global_sighting() {
     assert_ne!(bob.session_key(), joe.session_key());
     plane.connection_lists.insert(bob, sighting("bob_private"));
     plane.connection_lists.insert(joe, sighting("joe_private"));
-    let crate::trust::Sighting::Seen(bob) = list(&plane, "bob-key", "server", 2000).sighting else {
+    let bob_list = list(&plane, "bob-key", "server", 2000);
+    let crate::trust::Sighting::Seen(bob) = &*bob_list.sighting else {
         panic!("Bob discovery")
     };
     assert!(bob.capabilities.contains_key("bob_private"));
     assert!(!bob.capabilities.contains_key("joe_private"));
     assert!(matches!(
-        list(&plane, "other-key", "server", 2000).sighting,
+        *list(&plane, "other-key", "server", 2000).sighting,
         crate::trust::Sighting::Never
     ));
     assert!(plane.sightings.with_all(|s| s.is_empty()));
@@ -67,7 +68,7 @@ fn expiry_revocation_and_refresh_fence_cache_and_sessions() {
         .connection_lists
         .insert(before.clone(), sighting("private"));
     assert!(matches!(
-        list(&plane, "bob", "server", 10000).sighting,
+        *list(&plane, "bob", "server", 10000).sighting,
         crate::trust::Sighting::Never
     ));
     let after = table(&plane, |t| {
@@ -78,13 +79,13 @@ fn expiry_revocation_and_refresh_fence_cache_and_sessions() {
     });
     assert_ne!(before.session_key(), after.session_key());
     assert!(matches!(
-        list(&plane, "bob", "server", 2200).sighting,
+        *list(&plane, "bob", "server", 2200).sighting,
         crate::trust::Sighting::Never
     ));
     plane.connection_lists.insert(after, sighting("new"));
     table(&plane, |t| t.revoke(&key("bob", "server")).unwrap());
     assert!(matches!(
-        list(&plane, "bob", "server", 2200).sighting,
+        *list(&plane, "bob", "server", 2200).sighting,
         crate::trust::Sighting::Never
     ));
 }

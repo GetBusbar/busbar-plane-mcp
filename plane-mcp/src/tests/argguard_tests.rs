@@ -1891,3 +1891,69 @@ fn property_key_bytes_count_toward_pattern_cross_product_work() {
     let error = guard(&schema, &Value::Object(args), public()).unwrap_err();
     assert_eq!(error.why, ArgWhy::WorkExceeded);
 }
+
+/// WASTE-PLANES W2: a plan reused across calls answers exactly what a fresh walk of the schema
+/// answers: the same scan, the same refusal at the same pointer, call after call.
+#[test]
+fn guard_answers_identical_with_plan() {
+    let deep = (0..40).fold(
+        json!({"type": "string"}),
+        |inner, _| json!({"type": "object", "properties": {"a": inner}}),
+    );
+    let cases = [
+        (
+            json!({"type": "object", "properties": {"u": {"type": "string", "format": "uri"}}}),
+            vec![
+                json!({"u": "https://example.com/a"}),
+                json!({"u": "ftp://example.com/a"}),
+                json!({"u": "http://169.254.169.254/"}),
+                json!({"other": "https://example.com/"}),
+            ],
+        ),
+        (
+            json!({"type": "object", "patternProperties": {
+                "^x-": {"type": "string", "format": "uri"},
+                "(": {"type": "string"}
+            }}),
+            vec![
+                json!({"x-a": "https://example.com/"}),
+                json!({"x-a": "not a url"}),
+                json!({"y": "https://example.com/"}),
+                json!({}),
+            ],
+        ),
+        (
+            json!({"$defs": {"u": {"type": "string", "format": "uri"}},
+                "type": "object", "properties": {"r": {"$ref": "#/$defs/u"}}}),
+            vec![
+                json!({"r": "https://example.com/"}),
+                json!({"r": "gopher://x/"}),
+            ],
+        ),
+        (
+            deep,
+            vec![json!({"a": {"a": "https://example.com/"}}), json!({})],
+        ),
+        (
+            json!({"type": "object"}),
+            vec![json!({"a": ["https://example.com/", {"b": "http://10.0.0.1/"}]})],
+        ),
+    ];
+    for (schema, arguments) in cases {
+        let plan = super::SchemaPlan::new(&schema);
+        for _ in 0..3 {
+            for args in &arguments {
+                assert_eq!(
+                    super::guard_planned(&plan, &schema, args, public()),
+                    guard(&schema, args, public()),
+                    "{schema} / {args}"
+                );
+                assert_eq!(
+                    super::guard_planned(&plan, &schema, args, private_ok()),
+                    guard(&schema, args, private_ok()),
+                    "{schema} / {args}"
+                );
+            }
+        }
+    }
+}

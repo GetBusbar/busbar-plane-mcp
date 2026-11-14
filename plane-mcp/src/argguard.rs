@@ -204,9 +204,61 @@ pub struct ArgScan {
 pub fn guard(
     schema: &Value,
     arguments: &Value,
+    judge: impl FnMut(&str) -> Option<u64>,
+) -> Result<ArgScan, ArgRefusal> {
+    guard_planned(&SchemaPlan::new(schema), schema, arguments, judge)
+}
+
+/// THE SCHEMA HALF OF THE GUARD, built once per pinned schema: its inspection weight and the
+/// `patternProperties` expressions compiled so far. A tool's plan lives as long as its catalogue
+/// generation ([`crate::catalogue::ToolEntry::schema_plan`]); a new generation is a new catalogue,
+/// and the old plans drop with it. Only the schema is planned: every call still walks its own
+/// arguments, and still asks the host of every host they carry.
+pub struct SchemaPlan {
+    /// The schema's inspection weight, or why the schema alone already exceeds the budget.
+    weight: Result<Weight, ArgWhy>,
+    /// Each distinct `patternProperties` expression a walk has reached, compiled once.
+    patterns: Patterns,
+}
+
+impl SchemaPlan {
+    /// The plan of `schema`.
+    #[must_use]
+    pub fn new(schema: &Value) -> Self {
+        #[cfg(test)]
+        counts::bump(&counts::SCHEMA_WEIGHS);
+        SchemaPlan {
+            weight: weigh(schema),
+            patterns: Patterns::default(),
+        }
+    }
+}
+
+/// Each distinct `patternProperties` expression, compiled once when a walk first reaches it (an
+/// expression that does not compile is kept as `None`, and still refuses only when a key reaches
+/// it). Keyed by the expression, so an entry answers the same for any schema that names it.
+#[derive(Default)]
+struct Patterns(std::sync::Mutex<BTreeMap<String, Compiled>>);
+
+/// One expression as compiled: `None` where it does not compile.
+type Compiled = Option<std::sync::Arc<jsonschema::Validator>>;
+
+/// [`guard`] with the schema half already planned: `plan` is [`SchemaPlan::new`] of `schema`.
+///
+/// # Errors
+///
+/// As [`guard`].
+pub fn guard_planned(
+    plan: &SchemaPlan,
+    schema: &Value,
+    arguments: &Value,
     mut judge: impl FnMut(&str) -> Option<u64>,
 ) -> Result<ArgScan, ArgRefusal> {
-    inspection_budget(schema, arguments).map_err(|why| ArgRefusal {
+    match &plan.weight {
+        Ok(weight) => inspection_budget(*weight, arguments),
+        Err(why) => Err(why.clone()),
+    }
+    .map_err(|why| ArgRefusal {
         pointer: String::new(),
         declared_format: None,
         why,
@@ -225,7 +277,7 @@ pub fn guard(
             declared_format: None,
             why,
         })?,
-        patterns: BTreeMap::new(),
+        patterns: &plan.patterns,
     };
     walk(
         &[schema],
@@ -242,7 +294,17 @@ pub fn guard(
 /// Bound the cross product before schema expansion, regex evaluation or reference searches.
 /// References may search the entire schema, so their cost is included in the schema weight.
 const MAX_INSPECTION_WORK: usize = 1_000_000;
-fn inspection_budget(schema: &Value, arguments: &Value) -> Result<(), ArgWhy> {
+/// What one value weighs against [`MAX_INSPECTION_WORK`]: its nodes (strings by length), the
+/// reference keywords it holds, and the bytes of its `patternProperties` expressions.
+#[derive(Clone, Copy, Debug, Default)]
+struct Weight {
+    nodes: usize,
+    refs: usize,
+    patterns: usize,
+}
+
+/// The [`Weight`] of `value`; `Err` where its depth or its nodes alone exceed the bound.
+fn weigh(value: &Value) -> Result<Weight, ArgWhy> {
     fn weight(
         value: &Value,
         depth: usize,
@@ -283,21 +345,18 @@ fn inspection_budget(schema: &Value, arguments: &Value) -> Result<(), ArgWhy> {
         }
         Ok(())
     }
-    let (mut schemas, mut refs, mut patterns) = (0, 0, 0);
-    #[cfg(test)]
-    counts::bump(&counts::SCHEMA_WEIGHS);
-    weight(schema, 0, &mut schemas, &mut refs, &mut patterns)?;
-    let (mut values, mut unused_refs, mut unused_patterns) = (0, 0, 0);
-    weight(
-        arguments,
-        0,
-        &mut values,
-        &mut unused_refs,
-        &mut unused_patterns,
-    )?;
-    let work = schemas
-        .saturating_mul(refs + 1)
-        .saturating_add(patterns)
+    let mut w = Weight::default();
+    weight(value, 0, &mut w.nodes, &mut w.refs, &mut w.patterns)?;
+    Ok(w)
+}
+
+/// Whether `arguments` may be walked against a schema of weight `schema`.
+fn inspection_budget(schema: Weight, arguments: &Value) -> Result<(), ArgWhy> {
+    let values = weigh(arguments)?.nodes;
+    let work = schema
+        .nodes
+        .saturating_mul(schema.refs + 1)
+        .saturating_add(schema.patterns)
         .saturating_mul(values);
     if work > MAX_INSPECTION_WORK {
         Err(ArgWhy::WorkExceeded)
@@ -320,12 +379,12 @@ fn excerpt(value: &str) -> String {
     out
 }
 
-/// Resource scopes and property patterns compiled once for this walk.
+/// Resource scopes for this walk, and the plan's compiled property patterns.
 struct Inspect<'a> {
     /// The pinned schema resource index.
     references: SchemaReferences<'a>,
-    /// Each distinct `patternProperties` expression, compiled once for this walk.
-    patterns: BTreeMap<String, jsonschema::Validator>,
+    /// Each distinct `patternProperties` expression, compiled once for the plan.
+    patterns: &'a Patterns,
 }
 
 /// The value-driven walk. The VALUE drives and the schema rides alongside, which is what lets the
@@ -360,7 +419,7 @@ fn walk<'a>(
                 pointer.push('/');
                 pointer.push_str(&escape_token(k));
                 let children =
-                    child_for_key(&nodes, k, &mut inspect.patterns).map_err(|why| ArgRefusal {
+                    child_for_key(&nodes, k, inspect.patterns).map_err(|why| ArgRefusal {
                         pointer: excerpt(pointer),
                         declared_format: None,
                         why,
@@ -876,9 +935,17 @@ impl<'a> SchemaReferences<'a> {
             recursive: Vec::new(),
             identifier_bytes: 0,
         };
-        let base = url::Url::parse("https://schema.invalid/__pinned__/")
-            .map_err(|_| ArgWhy::SchemaRef("schema base".into()))?;
-        let base = std::sync::Arc::new(base);
+        // The artificial retrieval URI is a constant: parsed once per process.
+        static BASE: std::sync::OnceLock<Option<std::sync::Arc<url::Url>>> =
+            std::sync::OnceLock::new();
+        let base = BASE
+            .get_or_init(|| {
+                url::Url::parse("https://schema.invalid/__pinned__/")
+                    .ok()
+                    .map(std::sync::Arc::new)
+            })
+            .clone()
+            .ok_or_else(|| ArgWhy::SchemaRef("schema base".into()))?;
         index.resources.insert(base.to_string(), root);
         index.visit(root, &base)?;
         Ok(index)
@@ -1128,7 +1195,7 @@ fn percent_decoded(fragment: &str) -> Option<String> {
 fn child_for_key<'a>(
     nodes: &[&'a Value],
     key: &str,
-    patterns: &mut BTreeMap<String, jsonschema::Validator>,
+    patterns: &Patterns,
 ) -> Result<Vec<&'a Value>, ArgWhy> {
     let mut out = Vec::new();
     for &node in nodes {
@@ -1169,21 +1236,29 @@ fn child_for_key<'a>(
 }
 
 /// Use the fleet's JSON Schema engine's ECMA-262 translation, not Rust regex syntax. Compile each
-/// distinct expression once for this walk; no tool arguments or matchers survive the call.
-fn pattern_matches(
-    pattern: &str,
-    key: &str,
-    patterns: &mut BTreeMap<String, jsonschema::Validator>,
-) -> Result<bool, ArgWhy> {
-    let matcher = match patterns.entry(pattern.to_string()) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            #[cfg(test)]
-            counts::bump(&counts::PATTERN_COMPILES);
-            let schema = serde_json::json!({"pattern": pattern});
-            let matcher = jsonschema::validator_for(&schema).map_err(|_| ArgWhy::SchemaPattern)?;
-            entry.insert(matcher)
+/// distinct expression once for the plan; no tool arguments survive the call.
+fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool, ArgWhy> {
+    let matcher = {
+        let mut compiled = patterns
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match compiled.get(pattern) {
+            Some(matcher) => matcher.clone(),
+            None => {
+                #[cfg(test)]
+                counts::bump(&counts::PATTERN_COMPILES);
+                let schema = serde_json::json!({"pattern": pattern});
+                let matcher = jsonschema::validator_for(&schema)
+                    .ok()
+                    .map(std::sync::Arc::new);
+                compiled.insert(pattern.to_string(), matcher.clone());
+                matcher
+            }
         }
+    };
+    let Some(matcher) = matcher else {
+        return Err(ArgWhy::SchemaPattern);
     };
     let key = Value::String(key.to_string());
     let matched = matcher.validate(&key);

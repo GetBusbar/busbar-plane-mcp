@@ -914,7 +914,7 @@ pub(super) fn far(
                                 k,
                                 PublishedList {
                                     generation: state.public.revision,
-                                    sighting,
+                                    sighting: std::sync::Arc::new(sighting),
                                 },
                             );
                             state.phase = Phase::Bound;

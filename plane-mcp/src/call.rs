@@ -794,26 +794,23 @@ pub fn judge_arguments(
         return admission;
     };
     let entry = &admitted.entry;
-    let undeclared;
-    let schema = match &entry.input_schema {
-        Some(schema) => schema,
-        None => {
-            undeclared = json!({ "type": "object" });
-            &undeclared
+    let checked = crate::argguard::guard_planned(
+        entry.schema_plan(),
+        entry.guarded_schema(),
+        &admitted.arguments,
+        |dest| judge(entry, dest),
+    )
+    .and_then(|scan| {
+        if let Some(responses) = admitted
+            .relay
+            .as_ref()
+            .and_then(|r| r.continuation.get("inputResponses"))
+            .or(admitted.initial_input_responses.as_ref())
+        {
+            crate::argguard::guard(&Value::Null, responses, |dest| judge(entry, dest))?;
         }
-    };
-    let checked = crate::argguard::guard(schema, &admitted.arguments, |dest| judge(entry, dest))
-        .and_then(|scan| {
-            if let Some(responses) = admitted
-                .relay
-                .as_ref()
-                .and_then(|r| r.continuation.get("inputResponses"))
-                .or(admitted.initial_input_responses.as_ref())
-            {
-                crate::argguard::guard(&Value::Null, responses, |dest| judge(entry, dest))?;
-            }
-            Ok(scan)
-        });
+        Ok(scan)
+    });
     match checked {
         Ok(_) => Admission::Go(admitted),
         Err(refused) => Admission::Refused(
