@@ -1891,3 +1891,29 @@ fn property_key_bytes_count_toward_pattern_cross_product_work() {
     let error = guard(&schema, &Value::Object(args), public()).unwrap_err();
     assert_eq!(error.why, ArgWhy::WorkExceeded);
 }
+
+/// A FRAGMENT'S ESCAPES ARE STRICT: `%` must be followed by two hex digits (either case), the
+/// decoding must be UTF-8, and anything else refuses the whole fragment. A sign is not a hex digit,
+/// so `%+F` is malformed rather than the byte 0x0F.
+#[test]
+fn fragment_escapes_are_strict_hex_pairs() {
+    let table: &[(&str, Option<&str>)] = &[
+        ("", Some("")),
+        ("/$defs/h", Some("/$defs/h")),
+        ("h%6fst", Some("host")),
+        ("%2F%2f", Some("//")),
+        ("%E2%9C%93", Some("✓")),
+        ("%", None),
+        ("%4", None),
+        ("a%", None),
+        ("%G1", None),
+        ("%%41", None),
+        ("%+F", None),
+        ("%-1", None),
+        ("%FF", None),
+        ("%C3%28", None),
+    ];
+    for (raw, want) in table {
+        assert_eq!(super::percent_decoded(raw).as_deref(), *want, "{raw:?}");
+    }
+}
