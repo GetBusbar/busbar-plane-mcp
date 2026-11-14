@@ -2461,7 +2461,7 @@ fn answer_body(
                 .find(|(n, _)| n == name)
                 .map(|(_, v)| v.clone())
         };
-        let mut ask = |entry: &crate::catalogue::ToolEntry, arguments: &Value| {
+        let mut ask = |entry: &crate::catalogue::ToolEntry, sent_digest: &str| {
             decide_ask(
                 &held,
                 Site {
@@ -2473,7 +2473,7 @@ fn answer_body(
                     rounds: &entry.ask_caller,
                 },
                 params.as_ref(),
-                arguments,
+                sent_digest,
                 seal.as_mut(),
             )
         };
@@ -2639,7 +2639,8 @@ fn answer_body(
                     capability: &prompt.namespaced,
                     rounds: &prompt.ask_caller,
                 };
-                let decided = decide_ask(&held, site, params.as_ref(), &arguments, seal.as_mut());
+                let digest = crate::ask::digest_arguments(&arguments);
+                let decided = decide_ask(&held, site, params.as_ref(), &digest, seal.as_mut());
                 if seal.is_some_and(|s| s.pending) {
                     return Some(Step::Pending);
                 }
@@ -2768,7 +2769,8 @@ pub struct Site<'a> {
 }
 
 /// BUSBAR'S OWN ASK for one request ([`crate::ask::decide`]), bound to the unit's principal, the
-/// generation's catalogue and the request's arguments, sealed by `seal` ([`DoorSeal`]); `None` (no
+/// generation's catalogue and the digest of the request's arguments as sent (`args_digest`, taken
+/// once where the request is admitted: [`crate::ask::digest_arguments`]), sealed by `seal` ([`DoorSeal`]); `None` (no
 /// host services) or a host that signs nothing is a deployment with no sealer, and a capability that
 /// asks its caller is refused as one with no signing key refuses it.
 #[doc(hidden)]
@@ -2776,7 +2778,7 @@ pub fn decide_ask<S: SealHost>(
     held: &Held,
     site: Site<'_>,
     params: Option<&Value>,
-    arguments: &Value,
+    args_digest: &str,
     seal: Option<&mut S>,
 ) -> AskDecision {
     let cap = held
@@ -2834,7 +2836,7 @@ pub fn decide_ask<S: SealHost>(
         capabilities,
         retry,
         bind,
-        &crate::ask::digest_arguments(arguments),
+        args_digest,
         seal.map(|s| s as &mut dyn crate::ask::Seal),
     )
 }

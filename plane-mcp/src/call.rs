@@ -555,7 +555,7 @@ pub fn admit_trusted(
     header: &impl Fn(&str) -> Option<String>,
     admit: &impl Fn(&str, &str) -> bool,
     trust: &mut dyn FnMut(&ToolEntry) -> Trust,
-    ask: &mut dyn FnMut(&ToolEntry, &Value) -> crate::ask::AskDecision,
+    ask: &mut dyn FnMut(&ToolEntry, &str) -> crate::ask::AskDecision,
 ) -> Admission {
     let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
         return Admission::Refused(
@@ -641,7 +641,8 @@ pub fn admit_trusted(
 
     let mut relay = None;
     let mut answered = None;
-    match ask(entry, &arguments) {
+    // Busbar's own ask is bound to the digest of the arguments as sent: computed once, above.
+    match ask(entry, &sent_digest) {
         crate::ask::AskDecision::Proceed => {}
 
         crate::ask::AskDecision::Answered(answers) => answered = Some(answers),

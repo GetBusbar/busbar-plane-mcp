@@ -113,7 +113,8 @@ fn decide_on(
     params: &Value,
 ) -> AskDecision {
     with_seal(table, spent, |seal| {
-        decide_ask(&held(), site(rounds), Some(params), &json!({}), Some(seal))
+        let digest = ask::digest_arguments(&json!({}));
+        decide_ask(&held(), site(rounds), Some(params), &digest, Some(seal))
     })
 }
 
@@ -304,7 +305,7 @@ fn a_tools_call_digests_its_arguments_once() {
             &mut |_| {
                 crate::call::Trust::Verdict(busbar_contract::abi::host::service::DISTRUST_NONE)
             },
-            &mut |entry, arguments| {
+            &mut |entry, sent_digest| {
                 decide_ask(
                     &held,
                     Site {
@@ -316,7 +317,7 @@ fn a_tools_call_digests_its_arguments_once() {
                         rounds: &entry.ask_caller,
                     },
                     Some(&params),
-                    arguments,
+                    sent_digest,
                     Some(&mut *seal),
                 )
             },
