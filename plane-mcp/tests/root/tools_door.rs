@@ -7,6 +7,7 @@ mod tools_door {
     use std::time::{Duration, Instant};
 
     use axum::http::StatusCode;
+    use busbar_contract::yaml::ValueExt as _;
     use busbar_kernel::governance::PLANE_LANE_SEP;
 
     use crate::root::serve::plane_mcp_door::hook_parity;
@@ -22,10 +23,14 @@ mod tools_door {
         std::mem::replace(&mut server.heard, tokio::sync::mpsc::unbounded_channel().1)
     }
 
-    fn registration(server: &str, peer: &TlsToolServer, extra: &str) -> serde_yaml::Value {
+    fn registration(
+        server: &str,
+        peer: &TlsToolServer,
+        extra: &str,
+    ) -> busbar_contract::yaml::Value {
         let port = peer.port;
         let pin = &peer.pin;
-        serde_yaml::from_str(&format!(
+        busbar_contract::yaml::from_str(&format!(
             "{server}:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{pin}\" }}\n{extra}  \
              tools_allow:\n    read_file: {{ schema_hash: \"{}\" }}\n",
             tool_digest()
@@ -280,7 +285,7 @@ mod tools_door {
         let good_pin = good_server.pin.clone();
         let mut good_heard = take_heard(&mut good_server);
         let d = tool_digest();
-        let tools: serde_yaml::Value = serde_yaml::from_str(&format!(
+        let tools: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&format!(
             "fs:\n  url: \"https://127.0.0.1:{bad}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{bad_pin}\" }}\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{d}\" }}\n\
              fs2:\n  url: \"https://127.0.0.1:{good}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{good_pin}\" }}\n  \
@@ -381,11 +386,11 @@ mod tools_door {
     }
 
     fn pooled(
-        section: serde_yaml::Value,
+        section: busbar_contract::yaml::Value,
         name: &str,
         members: &[&str],
         repeatable: &[&str],
-    ) -> serde_yaml::Value {
+    ) -> busbar_contract::yaml::Value {
         let key = surface("section");
         let pools: std::collections::BTreeMap<
             String,
@@ -416,7 +421,7 @@ mod tools_door {
         let twin_pin = twin_server.pin.clone();
         let mut twin_heard = take_heard(&mut twin_server);
         let d = tool_digest();
-        let tools: serde_yaml::Value = serde_yaml::from_str(&format!(
+        let tools: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&format!(
             "fs:\n  url: \"https://127.0.0.1:{primary}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{primary_pin}\" }}\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{d}\" }}\n\
              fs2:\n  url: \"https://127.0.0.1:{twin}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{twin_pin}\" }}\n  \
@@ -1781,7 +1786,7 @@ mod tools_door {
         let port = port_server.port;
         let port_pin = port_server.pin.clone();
         let mut heard = take_heard(&mut port_server);
-        let tools: serde_yaml::Value = serde_yaml::from_str(&format!(
+        let tools: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&format!(
             "cat:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{port_pin}\" }}\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{}\" }}\n    \
              write_file: {{ schema_hash: \"{}\" }}\n    stat: {{ schema_hash: \"{}\" }}\n",
@@ -1895,7 +1900,7 @@ mod tools_door {
         let port = port_server.port;
         let port_pin = port_server.pin.clone();
         let mut heard = take_heard(&mut port_server);
-        let tools: serde_yaml::Value = serde_yaml::from_str(&format!(
+        let tools: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&format!(
             "cat:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{port_pin}\" }}\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{}\" }}\n    \
              write_file: {{ schema_hash: \"{}\" }}\n    stat: {{ schema_hash: \"{}\" }}\n",
@@ -2066,7 +2071,7 @@ mod tools_door {
         let port = port_server.port;
         let port_pin = port_server.pin.clone();
         let mut heard = take_heard(&mut port_server);
-        let tools: serde_yaml::Value = serde_yaml::from_str(&format!(
+        let tools: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&format!(
             "cat:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{port_pin}\" }}\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{}\" }}\n    \
              write_file: {{ schema_hash: \"{}\" }}\n    stat: {{ schema_hash: \"{}\" }}\n",
@@ -2079,7 +2084,7 @@ mod tools_door {
         let (server, tool) = (grant_field("scope_server"), grant_field("scope_tool"));
         let bound = |yaml: &str| {
             let binding: busbar_kernel::config::RoleBindingCfg =
-                serde_yaml::from_str(yaml).expect("a plane grant is a role-binding key");
+                busbar_contract::yaml::from_str(yaml).expect("a plane grant is a role-binding key");
             let table = std::collections::BTreeMap::from([("readers".to_string(), binding)]);
             let principal = busbar_kernel::auth::Principal {
                 id: "sso-reader".to_string(),
@@ -2230,7 +2235,7 @@ mod tools_door {
         .expect("the call reached the server");
     }
 
-    fn reload(rig: &Rig, section: &serde_yaml::Value) {
+    fn reload(rig: &Rig, section: &busbar_contract::yaml::Value) {
         use crate::root::loader::dispatch::{in_head, out_head, Frame};
         use busbar_contract::abi::mechanism::call::{Blob, Outcome as AbiOutcome, BLOB_JSON};
         use busbar_contract::abi::mechanism::lifecycle::RefreshIn;
@@ -2394,7 +2399,7 @@ mod tools_door {
         let port = port_server.port;
         let port_pin = port_server.pin.clone();
         let mut heard = take_heard(&mut port_server);
-        let tools: serde_yaml::Value = serde_yaml::from_str(&format!(
+        let tools: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&format!(
             "stall:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{port_pin}\" }}\n  timeout: 2s\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{}\", task_support: optional }}\n",
             tool_digest()
@@ -2436,7 +2441,7 @@ mod tools_door {
         let port = port_server.port;
         let port_pin = port_server.pin.clone();
         let mut heard = take_heard(&mut port_server);
-        let tools: serde_yaml::Value = serde_yaml::from_str(&format!(
+        let tools: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&format!(
             "flaky:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{port_pin}\" }}\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{}\", task_support: optional }}\n",
             tool_digest()

@@ -4,6 +4,7 @@
 //! Protocol lifecycle through the actual gateway and TLS upstream. No browser-rendering claim.
 use super::tool_door::{self, Rig, TlsToolServer};
 use crate::root::serve::planes_tests::PUBLISHING;
+use busbar_contract::yaml::ValueExt as _;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -166,14 +167,15 @@ async fn actual_mcp_apps_tls_sessions_visibility_resources_and_revocation() {
     })).await;
     let issuer = format!("https://127.0.0.1:{}", server.port);
     let mut section = server.section();
-    section["fs"]["upstream_credentials"] = "connection".into();
-    section["fs"]["oauth"] = serde_yaml::to_value(json!({"issuer":issuer,"resource":format!("{issuer}/rpc"),"client_id":"public-client","redirect_uri":"https://client.test/callback","authorization_endpoint":format!("{issuer}/authorize"),"token_endpoint":format!("{issuer}/token"),"scopes":["read"]})).unwrap();
-    section["fs"]["apps"] = serde_yaml::to_value(
+    *section.at_mut("fs").at_mut("upstream_credentials") = "connection".into();
+    *section.at_mut("fs").at_mut("oauth") = busbar_contract::yaml::to_value(json!({"issuer":issuer,"resource":format!("{issuer}/rpc"),"client_id":"public-client","redirect_uri":"https://client.test/callback","authorization_endpoint":format!("{issuer}/authorize"),"token_endpoint":format!("{issuer}/token"),"scopes":["read"]})).unwrap();
+    *section.at_mut("fs").at_mut("apps") = busbar_contract::yaml::to_value(
         json!({"enabled":true,"max_resource_bytes":4096,"resources":{URI:{"ui":{}}}}),
     )
     .unwrap();
-    section["fs"]["tools_allow"] = serde_yaml::to_value(approved()).unwrap();
-    section["alt"] = section["fs"].clone();
+    *section.at_mut("fs").at_mut("tools_allow") =
+        busbar_contract::yaml::to_value(approved()).unwrap();
+    *section.at_mut("alt") = section.at("fs").clone();
     let rig = server.rig("mcp-apps-owner", section, &|app| app).await;
     let bob = rig.bound_token();
     let (_, joe) = rig

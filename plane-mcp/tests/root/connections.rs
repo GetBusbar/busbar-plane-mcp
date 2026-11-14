@@ -4,6 +4,7 @@
 //! Owner cell: real MCP door, authenticated callers, host custody and a real TLS upstream.
 use super::tool_door::{self, Rig, TlsToolServer};
 use crate::root::serve::planes_tests::PUBLISHING;
+use busbar_contract::yaml::ValueExt as _;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -97,8 +98,8 @@ async fn actual_mcp_tls_connections_isolate_bob_joe_refresh_and_revoke() {
     })).await;
     let issuer = format!("https://127.0.0.1:{}", server.port);
     let mut tools = server.section();
-    tools["fs"]["upstream_credentials"] = "connection".into();
-    tools["fs"]["oauth"]=serde_yaml::to_value(json!({"issuer":issuer,"resource":format!("{issuer}/rpc"),"client_id":"public-client","redirect_uri":"https://client.test/callback","authorization_endpoint":format!("{issuer}/authorize"),"token_endpoint":format!("{issuer}/token"),"scopes":["read"]})).unwrap();
+    *tools.at_mut("fs").at_mut("upstream_credentials") = "connection".into();
+    *tools.at_mut("fs").at_mut("oauth")=busbar_contract::yaml::to_value(json!({"issuer":issuer,"resource":format!("{issuer}/rpc"),"client_id":"public-client","redirect_uri":"https://client.test/callback","authorization_endpoint":format!("{issuer}/authorize"),"token_endpoint":format!("{issuer}/token"),"scopes":["read"]})).unwrap();
     let rig = server.rig("mcp-custody-owner", tools, &|app| app).await;
     let bob = rig.bound_token();
     let (_, joe) = rig

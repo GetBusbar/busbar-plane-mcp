@@ -6,6 +6,7 @@ use crate::root::serve::secret_source_tests as scan;
 use axum::http::{HeaderMap, StatusCode};
 use busbar_contract::secret::SecretAxis;
 use busbar_contract::secret_ref::SecretRef;
+use busbar_contract::yaml::{MappingExt as _, ValueExt as _};
 
 struct SourceFixture {
     reference: SecretRef,
@@ -90,72 +91,80 @@ use crate::root::serve::plane_mcp_door::tool_door::{
 use scan::rendered;
 use std::sync::{Arc, Mutex};
 
-fn program_section(secret: &SourceFixture) -> serde_yaml::Value {
-    let mut fs = serde_yaml::Mapping::new();
-    fs.insert(
-        "transport".into(),
+fn program_section(secret: &SourceFixture) -> busbar_contract::yaml::Value {
+    let mut fs = busbar_contract::yaml::Mapping::new();
+    fs.insert_key(
+        "transport",
         crate::root::serve::lines::carrier()
             .expect("this build links a line carrier")
             .into(),
     );
-    fs.insert("command".into(), "/bin/sh".into());
-    fs.insert(
-        "cwd".into(),
+    fs.insert_key("command", "/bin/sh".into());
+    fs.insert_key(
+        "cwd",
         std::env::current_dir()
             .expect("an absolute fixture cwd")
             .to_str()
             .expect("a UTF-8 fixture cwd")
             .into(),
     );
-    fs.insert(
-        "args".into(),
-        serde_yaml::Value::Sequence(vec![
+    fs.insert_key(
+        "args",
+        busbar_contract::yaml::Value::Array(vec![
             "-c".into(),
             crate::root::serve::plane_mcp_door::program_member::script().into(),
         ]),
     );
     let reference = authored(secret);
-    let environment: serde_yaml::Mapping =
-        serde_yaml::from_str(&format!("{{ env: {{ TOKEN: {reference} }} }}")).expect("a reference");
+    let environment: busbar_contract::yaml::Mapping =
+        busbar_contract::yaml::from_str(&format!("{{ env: {{ TOKEN: {reference} }} }}"))
+            .expect("a reference");
     for (key, value) in environment {
-        fs.insert(key, value);
+        fs.insert_key(key, value);
     }
-    fs.insert(
-        "pin".into(),
-        serde_yaml::from_str("{ mechanism: local_program, key: \"/bin/sh\" }").expect("a pin"),
+    fs.insert_key(
+        "pin",
+        busbar_contract::yaml::from_str("{ mechanism: local_program, key: \"/bin/sh\" }")
+            .expect("a pin"),
     );
-    fs.insert(
-        "tools_allow".into(),
-        serde_yaml::from_str(&format!(
+    fs.insert_key(
+        "tools_allow",
+        busbar_contract::yaml::from_str(&format!(
             "{{ read_file: {{ schema_hash: \"{}\" }} }}",
             tool_digest()
         ))
         .expect("an approval"),
     );
-    let mut tools = serde_yaml::Mapping::new();
-    tools.insert("fs".into(), serde_yaml::Value::Mapping(fs));
-    serde_yaml::Value::Mapping(tools)
+    let mut tools = busbar_contract::yaml::Mapping::new();
+    tools.insert_key("fs", busbar_contract::yaml::Value::Map(fs.into()));
+    busbar_contract::yaml::Value::Map(tools.into())
 }
 
-fn exchange_section(server: &TlsToolServer, secret: &SourceFixture) -> serde_yaml::Value {
+fn exchange_section(
+    server: &TlsToolServer,
+    secret: &SourceFixture,
+) -> busbar_contract::yaml::Value {
     let mut tools = server.section();
-    tools["fs"]["allow_private"] = true.into();
-    tools["fs"]["aud"] = format!("https://127.0.0.1:{}", server.port).into();
-    tools["fs"]["tools_allow"]["write_file"] = serde_yaml::from_str(&format!(
+    *tools.at_mut("fs").at_mut("allow_private") = true.into();
+    *tools.at_mut("fs").at_mut("aud") = format!("https://127.0.0.1:{}", server.port).into();
+    *tools
+        .at_mut("fs")
+        .at_mut("tools_allow")
+        .at_mut("write_file") = busbar_contract::yaml::from_str(&format!(
         "{{ schema_hash: \"{}\" }}",
         surface("write_digest"),
     ))
     .expect("an approval");
-    tools["fs"]["tools_allow"]["stat"] = serde_yaml::from_str(&format!(
-        "{{ schema_hash: \"{}\" }}",
-        surface("stat_digest"),
-    ))
+    *tools.at_mut("fs").at_mut("tools_allow").at_mut("stat") = busbar_contract::yaml::from_str(
+        &format!("{{ schema_hash: \"{}\" }}", surface("stat_digest"),),
+    )
     .expect("an approval");
-    tools["fs"]["token_exchange"] = serde_yaml::to_value(serde_json::json!({
-        "token_url": "https://as.example/token",
-        "subject_token": authored(secret),
-    }))
-    .expect("an exchange with a reference");
+    *tools.at_mut("fs").at_mut("token_exchange") =
+        busbar_contract::yaml::to_value(serde_json::json!({
+            "token_url": "https://as.example/token",
+            "subject_token": authored(secret),
+        }))
+        .expect("an exchange with a reference");
     tools
 }
 

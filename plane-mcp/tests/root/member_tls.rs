@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use crate::root::serve::plane_mcp_door::{door_boundary, tool_door};
 use crate::root::serve::planes_tests::PUBLISHING;
+use busbar_contract::yaml::ValueExt as _;
 use tool_door::{send, try_rig_tools, Rig, TlsToolServer, CALL};
 
-fn tools(server: &TlsToolServer) -> serde_yaml::Value {
+fn tools(server: &TlsToolServer) -> busbar_contract::yaml::Value {
     let mut tools = server.section();
-    tools["fs"]["allow_private"] = true.into();
-    tools["fs"]["tls"] =
-        serde_yaml::to_value(serde_json::json!({"ca_cert_pem":server.ca_pem})).unwrap();
+    *tools.at_mut("fs").at_mut("allow_private") = true.into();
+    *tools.at_mut("fs").at_mut("tls") =
+        busbar_contract::yaml::to_value(serde_json::json!({"ca_cert_pem":server.ca_pem})).unwrap();
     tools
 }
 
@@ -42,7 +43,10 @@ async fn succeeds(rig: &Rig) {
     );
 }
 
-fn applied(rig: &Rig, tools: serde_yaml::Value) -> std::sync::Arc<busbar_kernel::state::App> {
+fn applied(
+    rig: &Rig,
+    tools: busbar_contract::yaml::Value,
+) -> std::sync::Arc<busbar_kernel::state::App> {
     let row = door_boundary::row();
     let slot = door_boundary::slot_over(row, tools);
     std::sync::Arc::new(door_boundary::dispatched((*rig.app).clone(), row, &slot))
@@ -77,11 +81,12 @@ async fn actual_mcp_member_ca_and_sibling_client_identity_complete_mutual_tls() 
     std::env::set_var(&cert_var, &server.client_cert_pem);
     std::env::set_var(&key_var, &server.client_key_pem);
     let mut tools = tools(&server);
-    tools["fs"]["client_identity"] = serde_yaml::to_value(serde_json::json!({
-        "cert": super::fill_reference(&cert_var),
-        "key": super::fill_reference(&key_var),
-    }))
-    .unwrap();
+    *tools.at_mut("fs").at_mut("client_identity") =
+        busbar_contract::yaml::to_value(serde_json::json!({
+            "cert": super::fill_reference(&cert_var),
+            "key": super::fill_reference(&key_var),
+        }))
+        .unwrap();
     let rig = try_rig_tools("member-tls-mutual", server.port, tools)
         .await
         .expect("normal member identity composition");
@@ -129,7 +134,7 @@ async fn actual_mcp_member_ca_rotation_and_rejected_apply_preserve_serving_gener
     while second.heard.try_recv().is_ok() {}
     let second_bytes = second.http_bytes.load(Ordering::SeqCst);
     let mut obsolete = rotated.clone();
-    obsolete["fs"]["tls"]["ca_cert_pem"] = first.ca_pem.clone().into();
+    *obsolete.at_mut("fs").at_mut("tls").at_mut("ca_cert_pem") = first.ca_pem.clone().into();
     rig.live.apply(&applied(&rig, obsolete)).await;
     let (status, body) = tokio::time::timeout(
         Duration::from_secs(15),
@@ -160,7 +165,7 @@ async fn actual_mcp_member_ca_rotation_and_rejected_apply_preserve_serving_gener
     while second.heard.try_recv().is_ok() {}
     let good = rig.live.current().generation;
     let mut malformed = rotated;
-    malformed["fs"]["tls"]["ca_cert_pem"] = "not a certificate".into();
+    *malformed.at_mut("fs").at_mut("tls").at_mut("ca_cert_pem") = "not a certificate".into();
     rig.live.apply(&applied(&rig, malformed)).await;
     assert_eq!(
         rig.live.current().generation,
