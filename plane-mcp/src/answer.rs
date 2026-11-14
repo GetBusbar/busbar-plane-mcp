@@ -77,7 +77,7 @@ fn discover_visible(
         .chain(resources.iter().map(|r| r.server.as_str()))
         .chain(templates.iter().map(|r| r.server.as_str()))
         .collect();
-    servers.sort_unstable();
+    servers.sort();
     servers.dedup();
     complete(
         id,

@@ -62,7 +62,7 @@ fn write_canonical(value: &Value, out: &mut String) {
     match value {
         Value::Object(map) => {
             let mut sorted: Vec<_> = map.iter().collect();
-            sorted.sort_unstable_by_key(|(a, _)| *a);
+            sorted.sort_by_key(|(a, _)| *a);
             out.push('{');
             for (i, (k, v)) in sorted.iter().enumerate() {
                 if i > 0 {
