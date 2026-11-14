@@ -222,7 +222,7 @@ pub fn first_in_line(
 }
 
 /// The audit word a child's ask that no call owns is refused under.
-pub const UNATTRIBUTED: &str = "ask_unattributed";
+pub(crate) const UNATTRIBUTED: &str = "ask_unattributed";
 
 /// ONE EXCHANGE'S READING of a child's messages: its answer by id, the replies it owes the child,
 /// and the progress it relays.

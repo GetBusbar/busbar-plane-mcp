@@ -37,7 +37,7 @@ pub const H_SESSION_ID: &str = "mcp-session-id";
 /// The request header a resuming GET names its cursor in.
 pub const H_LAST_EVENT_ID: &str = "last-event-id";
 /// The query member the `2024-11-05` message address carries the session in.
-pub const QUERY_SESSION_ID: &str = "sessionId";
+pub(crate) const QUERY_SESSION_ID: &str = "sessionId";
 
 /// How a POST to the endpoint is to be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

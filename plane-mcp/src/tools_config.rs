@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// The separator between a server id and a tool name in the `{server}_{tool}` namespaced routing
 /// key. Stated once because it is the ROUTING KEY: the catalogue builds it, the scope
 /// grant `mcp_tool` names it, and dispatch parses nothing back out of it.
-pub const NAMESPACE_SEP: &str = "_";
+pub(crate) const NAMESPACE_SEP: &str = "_";
 
 /// `{server}_{tool}`: the routing key. One function, so the catalogue, the grant value and every
 /// operator-facing rendering are the same string by construction.
@@ -38,7 +38,7 @@ pub const ASK_ROOTS: &str = "roots/list";
 
 /// THE CLOSED SET of methods a `tools_allow.<tool>.ask_caller` round may name. Boot refuses any
 /// other: dispatch would silently drop it and the confirmation gate with it.
-pub const ASK_METHODS: &[&str] = &[ASK_ELICITATION, ASK_SAMPLING, ASK_ROOTS];
+pub(crate) const ASK_METHODS: &[&str] = &[ASK_ELICITATION, ASK_SAMPLING, ASK_ROOTS];
 
 /// `tools.<server>.pin.mechanism`: which authenticity root this registration has. The `Mcp` prefix
 /// keeps the config-schema fingerprint's flat ident map from clashing with a sibling plane's.

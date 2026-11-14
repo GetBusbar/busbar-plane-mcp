@@ -88,7 +88,7 @@ pub const SECRET_REFS: &[AbiStr] = &[
 
 /// The far end's response fields the plane reads: the answer's media type (a JSON document or an
 /// event stream) and a session revision's session id.
-pub const KEEP_RESPONSE_HEADERS: &[AbiStr] = &[
+pub(crate) const KEEP_RESPONSE_HEADERS: &[AbiStr] = &[
     abi_str(crate::framing::CONTENT_TYPE),
     abi_str(crate::adapt::H_SESSION_ID),
 ];
@@ -104,7 +104,7 @@ pub const NEED_PROGRAM: u32 = 1;
 pub const NEED_TOKEN: u32 = 2;
 
 /// Host-generated launch fields retained on the program need's first successful lease head.
-pub const KEEP_PROGRAM_HEADERS: &[AbiStr] = &[
+pub(crate) const KEEP_PROGRAM_HEADERS: &[AbiStr] = &[
     abi_str(busbar_contract::conn::PROGRAM_GENERATION_FIELD),
     abi_str(busbar_contract::conn::PROGRAM_INSTANCE_FIELD),
     abi_str(busbar_contract::conn::PROGRAM_IDENTITY_FIELD),
@@ -422,7 +422,7 @@ pub const LINE_ROUTE: usize = 6;
 
 /// The word each admin verb is audited under (`connect` reaches the operator's estate and can
 /// quarantine a server, so it is audited; the two reads are not), in [`ADMIN_VERBS`] order.
-pub const ADMIN_AUDIT: &[&str] = &["connect", "", ""];
+pub(crate) const ADMIN_AUDIT: &[&str] = &["connect", "", ""];
 
 /// THE TRUST VERBS' OpenAPI FRAGMENT, each path relative to the admin mount (the kernel keys it
 /// under the mount): the served engine's text. Each verb's `200` names its typed body by `$ref`,
