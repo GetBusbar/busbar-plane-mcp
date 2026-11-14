@@ -6,7 +6,6 @@
 #![allow(unsafe_code)]
 
 #[path = "support/door_facts.rs"]
-#[allow(dead_code)]
 mod door_facts;
 
 #[path = "support/completion_retirement_host.rs"]

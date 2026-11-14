@@ -17,8 +17,6 @@
 //!   `SubscriptionsListenResult`, correlated to the request that opened it.
 //! - QUIET IS NOT NOTHING: an idle stream says it is alive every [`KEEPALIVE_NS`].
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use busbar_contract::jsonrpc::{error_body, INVALID_REQUEST};

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-#![allow(dead_code)]
-
 use busbar_contract::abi::mechanism::call::{Blob, OutHead};
 use busbar_contract::abi::mechanism::extensions;
 

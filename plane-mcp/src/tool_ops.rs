@@ -22,8 +22,6 @@
 //! NOTIFICATION is neither: it carries no identifier, obliges no answer, and the specification
 //! forbids replying to one.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use busbar_contract::ids::OpClassId;
 
 /// Ask the server what it is and what it supports.

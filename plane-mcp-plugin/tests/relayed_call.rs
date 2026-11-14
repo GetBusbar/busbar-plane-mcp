@@ -8,7 +8,6 @@
 //! the call record is `record::call_suffix`'s.
 
 #[path = "../../plane-mcp/tests/support/door_facts.rs"]
-#[allow(dead_code)]
 mod door_facts;
 
 use std::sync::Arc;

@@ -13,8 +13,6 @@
 //! expired or foreign session answers exactly as an unknown one does (404, and the client
 //! re-initialises), so a leaked id is not a probe. An all-zero entropy buffer is refused.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::revision::Revision;

@@ -273,7 +273,6 @@ fn program_door() -> Door {
     let mut output: PlaneOpenOut = z();
     output.open.head = out_head::<PlaneOpenOut>();
     // SAFETY: both records have the layout and lifetime required by the door's own OPEN slot.
-    #[allow(unused_unsafe)]
     let result = unsafe {
         lifecycle().open.unwrap()(
             std::ptr::null_mut(),

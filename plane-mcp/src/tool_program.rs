@@ -31,8 +31,6 @@
 //! * Every id busbar sends a child is its own: a call's carries the unit, so concurrent exchanges on
 //!   one child never share one ([`call_id`], [`list_id`]).
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 type Host = KindHost<busbar_contract::plugin::markers::PlaneKind>;
 
 use std::collections::VecDeque;

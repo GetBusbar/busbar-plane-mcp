@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The stdio message parser's allocation bound, measured on the actual production source.
-#[allow(dead_code)]
 #[path = "../../plane-mcp/src/program_frames.rs"]
 mod program_frames;
-#[allow(dead_code)]
 #[path = "../../plane-mcp/src/wire_json.rs"]
 pub(crate) mod wire_json;
 mod codec {

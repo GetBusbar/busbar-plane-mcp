@@ -795,7 +795,6 @@ fn open_with(section: &str) -> Door {
     };
     let f = lifecycle().open.expect("the door opens");
     // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-    #[allow(unused_unsafe)]
     let ret = unsafe {
         f(
             std::ptr::null_mut(),
@@ -844,7 +843,6 @@ impl Door {
         };
         let f = lifecycle().tick.expect("tick");
         // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -878,7 +876,6 @@ impl Door {
         o.head = out_head::<PlaneDriveOut>();
         let f = lifecycle().drive.expect("drive");
         // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -956,7 +953,6 @@ impl Door {
         o.cancel.head = out_head::<PlaneCancelOut>();
         let f = lifecycle().cancel.expect("cancel");
         // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1009,7 +1005,6 @@ impl Door {
         o.head = out_head::<ArriveOut>();
         let f = ops().arrive.expect("arrive");
         // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1077,7 +1072,6 @@ impl Door {
             o.head = out_head::<OnPieceOut>();
             let f = ops().on_piece.expect("on_piece");
             // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-            #[allow(unused_unsafe)]
             let ret = unsafe {
                 f(
                     self.instance,

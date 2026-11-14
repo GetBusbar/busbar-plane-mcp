@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ordinary private-state assertions compile the same actual production source.
-#![allow(dead_code)]
 /// The session revisions raised into, and lowered out of, the one dispatch.
 #[path = "../../plane-mcp/src/adapt.rs"]
 mod adapt;
@@ -44,9 +43,7 @@ mod line;
 mod local_output;
 #[path = "../../plane-mcp/src/local_renderer.rs"]
 mod local_renderer;
-#[allow(dead_code)]
 mod plane_door {
-    #[allow(dead_code, unused_imports)]
     mod actual_legacy_driver {
         include!("../../plane-mcp/src/legacy_wire.rs");
         mod tests {
@@ -179,6 +176,5 @@ mod tests;
 
 // Same ordinary actual-product ABI scenarios, now invoking this integration binary's actual
 // production door so its passive private Instance observations can also be asserted.
-#[allow(unused_imports)]
 #[path = "support/private_sessions.rs"]
 mod actual_sessions;

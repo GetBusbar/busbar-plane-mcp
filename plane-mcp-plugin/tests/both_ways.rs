@@ -4,7 +4,6 @@
 //! The plane's door driven both ways: linked and dropped in, one script through every plane op.
 
 #[path = "../../plane-mcp/tests/support/door_facts.rs"]
-#[allow(dead_code)]
 mod door_facts;
 
 fn loaded_door() -> busbar_plugin_loader::dispatch::LoadedDoor {

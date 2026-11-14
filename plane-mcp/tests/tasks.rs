@@ -6,7 +6,6 @@
 #![allow(unsafe_code)]
 
 #[path = "support/door_facts.rs"]
-#[allow(dead_code)]
 mod door_facts;
 
 #[path = "support/queued_deadline.rs"]
@@ -889,7 +888,6 @@ fn open_on(tables: &'static Tables, section: &Value) -> Door {
     };
     let f = lifecycle().open.expect("the door opens");
     // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-    #[allow(unused_unsafe)]
     let ret = unsafe {
         f(
             std::ptr::null_mut(),
@@ -1093,7 +1091,6 @@ impl Door {
         o.head = out_head::<ArriveOut>();
         let f = ops().arrive.expect("arrive");
         // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1186,7 +1183,6 @@ impl Door {
             o.head = out_head::<OnPieceOut>();
             let f = ops().on_piece.expect("on_piece");
             // SAFETY: the slot is the door's own, called with an in and an out of the types it declares.
-            #[allow(unused_unsafe)]
             let ret = unsafe {
                 f(
                     self.instance,
