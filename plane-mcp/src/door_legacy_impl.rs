@@ -247,7 +247,6 @@ pub(super) fn call(
 }
 
 /// Legacy call orchestration with the POST exchange supplied by the caller.
-#[allow(clippy::too_many_arguments)]
 fn call_using(
     ticket: Ticket,
     plane: &McpDoor,

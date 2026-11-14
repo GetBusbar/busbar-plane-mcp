@@ -56,9 +56,7 @@ fn a_failed_reply_write_keeps_the_answer_already_read() {
         "srv",
         &def,
         &mut relay,
-        Some(1),
-        bytes,
-        true,
+        (Some(1), bytes, true),
     );
     match settled {
         Far::Settled(Ok(answer)) => {

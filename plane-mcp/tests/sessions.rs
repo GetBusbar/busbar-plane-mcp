@@ -3,8 +3,6 @@
 
 //! Exercises caller-isolated 2025-06-18 sessions and 2024-11-05 legacy streams through the MCP C ABI with host stand-ins.
 
-#![allow(unsafe_code)]
-
 #[path = "support/door_facts.rs"]
 mod door_facts;
 

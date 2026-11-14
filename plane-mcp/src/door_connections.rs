@@ -10,6 +10,7 @@ use crate::connections::{
 };
 use busbar_contract::abi::sdk::cred::{Cred, FormBody, Seal, SealedWrite};
 use busbar_contract::abi::sdk::services::OutboundScope;
+use busbar_contract::secure::SecureVec;
 use std::task::Poll;
 
 pub(super) struct Unit {
@@ -20,7 +21,7 @@ pub(super) struct Unit {
     phase: Phase,
     handle: Option<u32>,
     status: u32,
-    bytes: zeroize::Zeroizing<Vec<u8>>,
+    bytes: SecureVec,
     fields: Vec<(String, String)>,
     /// THE DISCOVERY KEY this unit's step derived for the connection (SP-P4): at its bind, or at
     /// the last page of its discovery. The steps after it on the unit (the trust verdict's list,
@@ -458,7 +459,7 @@ pub(super) fn answer(
             phase,
             handle: None,
             status: 0,
-            bytes: zeroize::Zeroizing::new(Vec::new()),
+            bytes: SecureVec::new(),
             fields: Vec::new(),
             discovery: None,
         });
@@ -765,13 +766,15 @@ pub(super) fn far(
             })
             .collect();
     }
+    // The bound is checked before the append; a growth the secure buffer cannot make is refused
+    // the same way (SecureVec wipes what it held on every growth and on clear).
     if state
         .bytes
         .len()
         .saturating_add(input.bytes().bytes().len())
         > REPLY_MAX
+        || state.bytes.extend(input.bytes().bytes()).is_err()
     {
-        state.bytes.fill(0);
         state.bytes.clear();
         state.phase = Phase::Bound;
         return Some(refused(
@@ -779,7 +782,6 @@ pub(super) fn far(
             "The upstream response exceeds the response bound.",
         ));
     }
-    busbar_contract::secure::append(&mut state.bytes, input.bytes().bytes());
     if input.flags() & PIECE_LAST == 0 {
         return Some(Step::Taken);
     }
@@ -851,7 +853,7 @@ pub(super) fn far(
                 &state.key.upstream,
                 state.status as u16,
                 std::mem::take(&mut state.fields),
-                std::mem::take(&mut *state.bytes),
+                std::mem::take(&mut state.bytes).into_vec(),
             );
             match answer {
                 door_sessions::Governed::Send(request) => {

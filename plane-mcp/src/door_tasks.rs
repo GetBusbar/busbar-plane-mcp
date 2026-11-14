@@ -1193,36 +1193,28 @@ pub(super) fn resume(
 /// `inputRequests` verbatim under busbar's sealed state, bound to the principal, the tool (`digest`:
 /// the arguments as sent) and the member that asked, nesting the upstream's own state; the
 /// continuation ends with the handle live, and `tasks/update` answers it. A deployment that cannot
-/// seal the state fails the task in the refusal's words. `server` is the asking registration's,
-/// `answered` the length of the document it answered with.
-#[allow(clippy::too_many_arguments)]
+/// seal the state fails the task in the refusal's words. The ask is `(result, round, child)`: the
+/// upstream's `result`, the round it asked in and the child leg it nests. `server` is the asking
+/// registration's, `answered` the length of the document it answered with.
 pub(super) fn continuation_asked(
     plane: &McpDoor,
     ticket: Ticket,
     principal: &str,
     unit: &mut CallUnit,
-    result: &Value,
-    round: u32,
-    child: Option<crate::ask::ChildLeg>,
+    ask: (&Value, u32, Option<crate::ask::ChildLeg>),
     asked: (&str, &str, Option<usize>),
 ) -> Step {
     with_run(unit, |unit, run| {
-        asking(
-            plane, ticket, principal, unit, run, result, round, child, asked,
-        )
+        asking(plane, (ticket, principal), unit, run, ask, asked)
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn asking(
     plane: &McpDoor,
-    ticket: Ticket,
-    principal: &str,
+    (ticket, principal): (Ticket, &str),
     unit: &mut CallUnit,
     run: &mut Run,
-    result: &Value,
-    round: u32,
-    child: Option<crate::ask::ChildLeg>,
+    (result, round, child): (&Value, u32, Option<crate::ask::ChildLeg>),
     (server, digest, answered): (&str, &str, Option<usize>),
 ) -> Step {
     run.heard(answered);
@@ -1450,7 +1442,6 @@ fn relayed_leg(
     Poll::Ready(opened.and_then(Result::ok))
 }
 
-#[allow(clippy::too_many_lines)]
 fn running(
     plane: &McpDoor,
     ticket: Ticket,
@@ -1798,7 +1789,6 @@ fn kept_end(reference: &str, end: End) -> End {
 /// member-send the synchronous call uses ([`super::send_to_member`]): the caller's down-scope to a `token_exchange:` member, the client ladder, a stdio
 /// member's child, the bound on the caller's reply to a relayed ask. Every host the arguments name
 /// is asked of `dest.judge` on `ticket`. `Err` = the task ends here, in the engine's words.
-#[allow(clippy::too_many_lines)]
 fn call(
     plane: &McpDoor,
     ticket: Ticket,
@@ -2034,13 +2024,9 @@ pub(super) fn verb(
     let step = verbing(
         plane,
         services,
-        ticket,
-        principal,
+        (ticket, principal),
         unit,
-        op,
-        id,
-        &task_id,
-        params.as_ref(),
+        (op, id, &task_id, params.as_ref()),
         &mut st,
     );
     if unit.task.is_none() {
@@ -2049,17 +2035,14 @@ pub(super) fn verb(
     step
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The verb is `(op, id, task_id, params)`: its operation class, the request id, the task it names
+/// and its params.
 fn verbing(
     plane: &McpDoor,
     services: StaticServices,
-    ticket: Ticket,
-    principal: &str,
+    (ticket, principal): (Ticket, &str),
     unit: &mut CallUnit,
-    op: busbar_contract::ids::OpClassId,
-    id: &Value,
-    task_id: &str,
-    params: Option<&Value>,
+    (op, id, task_id, params): (busbar_contract::ids::OpClassId, &Value, &str, Option<&Value>),
     st: &mut Verb,
 ) -> Step {
     let mut task = match resolve(plane, services, ticket, principal, unit, task_id, st) {

@@ -4280,9 +4280,8 @@ mod spent_ledger {
         }
         let _one = PUBLISHING.lock().await;
         if std::env::var_os(CHILD).is_some() {
-            use std::io::Read as _;
-            let mut bytes = zeroize::Zeroizing::new(Vec::new());
-            std::io::stdin().read_to_end(&mut bytes).unwrap();
+            let mut bytes = busbar_contract::secure::SecureVec::new();
+            std::io::copy(&mut std::io::stdin(), &mut bytes).unwrap();
             let handoff: Handoff = serde_json::from_slice(&bytes).unwrap();
             let tls = busbar_core_connector::tls::client::build_client_config(
                 &busbar_contract::transport::trust::EgressTrust {
@@ -4370,7 +4369,7 @@ mod spent_ledger {
             token: node_a.token.clone(),
             state,
         };
-        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&handoff).unwrap());
+        let bytes = busbar_contract::secure::SecureVec::from(serde_json::to_vec(&handoff).unwrap());
         let exact = std::thread::current().name().unwrap().to_string();
         tokio::task::spawn_blocking(move || {
             use std::io::Write as _;

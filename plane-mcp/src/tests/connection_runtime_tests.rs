@@ -220,7 +220,7 @@ fn a_connection_step_derives_its_discovery_key_once() {
         phase: Phase::Bound,
         handle: None,
         status: 0,
-        bytes: zeroize::Zeroizing::new(Vec::new()),
+        bytes: busbar_contract::secure::SecureVec::new(),
         fields: Vec::new(),
         discovery: Some(bound),
     });

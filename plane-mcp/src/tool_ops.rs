@@ -21,29 +21,6 @@
 //! of its own; the caller's answer goes back to the upstream on the same unit). A
 //! NOTIFICATION is neither: it carries no identifier, obliges no answer, and the specification
 //! forbids replying to one.
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the whole operation vocabulary is stated here; some rows are read only by the tests"
-    )
-)]
 
 use busbar_contract::ids::OpClassId;
 

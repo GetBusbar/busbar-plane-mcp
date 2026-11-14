@@ -55,7 +55,6 @@ ring = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 busbar-kernel = { workspace = true }
 
-zeroize = { workspace = true }
 
 # The relayed call's cost through the real linked door (allocations, held bytes, thread CPU);
 # no bench framework, so no new dependency.

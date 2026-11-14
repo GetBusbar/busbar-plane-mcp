@@ -3590,7 +3590,7 @@ slot!(
                             let far = match head {
                                 Some(Err(reason)) => door_program::Far::Settled(Err(reason)),
                                 head => door_program::far(plane, ticket, member, def, program,
-                                    head.and_then(Result::ok), bytes, last),
+                                    (head.and_then(Result::ok), bytes, last)),
                             };
                             let wait = program.wait.clone();
                             relay.frames.extend(std::mem::take(&mut program.corr.progress));
@@ -3831,9 +3831,7 @@ slot!(
                                 ticket,
                                 principal,
                                 unit,
-                                &result,
-                                round,
-                                child,
+                                (&result, round, child),
                                 (&server, &digest, answered),
                             ));
                         }

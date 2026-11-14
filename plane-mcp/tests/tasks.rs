@@ -3,8 +3,6 @@
 
 //! Exercises MCP tasks, nested continuations and host-record results through the public C ABI with host-service stand-ins.
 
-#![allow(unsafe_code)]
-
 #[path = "support/door_facts.rs"]
 mod door_facts;
 

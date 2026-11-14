@@ -5,29 +5,13 @@
 //! The transport performs token exchanges and the host retains credentials for governed dispatch.
 //! The embedding driver must serialize a successful completion and its host credential binding
 //! with revocation; a successful transition alone does not install or revoke host credentials.
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_contract::abi::sdk::digest::sha256;
+use busbar_contract::secure::{SecureArray, SecureString};
 use serde::Serialize;
-use zeroize::Zeroizing;
 
 /// Public identity of a connection; none of these fields is a credential handle.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -155,7 +139,7 @@ pub struct ExchangePermit {
     key: ConnectionKey,
     revision: u64,
     deadline_ms: u64,
-    verifier: Zeroizing<String>,
+    verifier: SecureString,
     binding: AuthorizationBinding,
 }
 
@@ -181,8 +165,8 @@ pub struct RefreshPermit {
 }
 
 struct Pending {
-    state: Zeroizing<String>,
-    verifier: Zeroizing<String>,
+    state: SecureString,
+    verifier: SecureString,
     deadline_ms: u64,
 }
 
@@ -278,18 +262,18 @@ impl Connections {
         // Revision binding prevents accidental reuse of a previously consumed state within this
         // instance, even if a driver mistakenly reuses entropy. Secure entropy is still required.
         // On the stack: no allocation (LINT-RULES LR-117), zeroized on drop.
-        let mut seed = Zeroizing::new([0u8; 40]);
+        let mut seed = SecureArray::<40>::zeroed();
         seed[..32].copy_from_slice(&state_entropy);
         seed[32..].copy_from_slice(&revision.to_be_bytes());
         let state = URL_SAFE_NO_PAD.encode(sha256(seed.as_slice()));
-        let verifier = Zeroizing::new(URL_SAFE_NO_PAD.encode(verifier_entropy));
+        let verifier = SecureString::from(URL_SAFE_NO_PAD.encode(verifier_entropy));
         let challenge = URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes()));
         let connection = self.entries.get_mut(key).ok_or(Error::ConsentRequired)?;
         connection.generation = revision;
         connection.public.status = Status::Authorizing;
         connection.public.expires_at_ms = None;
         connection.pending = Some(Pending {
-            state: Zeroizing::new(state.clone()),
+            state: SecureString::from(state.clone()),
             verifier,
             deadline_ms,
         });

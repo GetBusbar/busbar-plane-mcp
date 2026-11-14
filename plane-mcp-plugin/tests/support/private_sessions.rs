@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-#![allow(unsafe_code)]
-
 use crate::tests::door_facts_tests::stated as door_facts;
 #[path = "../../../plane-mcp/tests/support/carrier_retirement.rs"]
 mod carrier_retirement;

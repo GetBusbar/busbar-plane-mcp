@@ -874,16 +874,15 @@ pub(super) enum Far {
 /// lease of their own (only to the same generation) and its progress kept; the end without an
 /// answer fails the call with [`crate::tool_program::CLOSED`]. A failure writing the replies the
 /// child is owed fails a call still unanswered, never one whose answer was already read.
-#[allow(clippy::too_many_arguments)]
+/// The piece is `(head, bytes, last)`: the head's generation when this piece carries it, the body
+/// bytes, and whether it ends the answer.
 pub(super) fn far(
     plane: &McpDoor,
     ticket: Ticket,
     member: &str,
     def: &crate::tools_config::McpServerDefCfg,
     relay: &mut ProgramRelay,
-    head: Option<u64>,
-    bytes: &[u8],
-    last: bool,
+    (head, bytes, last): (Option<u64>, &[u8], bool),
 ) -> Far {
     if relay.replying.is_none() && relay.settled.is_none() {
         if let Some(generation) = head {
