@@ -73,26 +73,29 @@ fn discover_visible(
     let prompts = catalogue.prompts_for(admit);
     let resources = catalogue.resources_for(admit);
     let templates = catalogue.resource_templates_for(admit);
-    let servers = SortedDistinct(|| {
-        tools()
-            .map(|t| t.server.as_str())
-            .chain(prompts.iter().map(|p| p.server.as_str()))
-            .chain(resources.iter().map(|r| r.server.as_str()))
-            .chain(templates.iter().map(|r| r.server.as_str()))
-    });
-    let result = Discover {
-        meta: DiscoverMeta {
-            server_info: SERVER_INFO,
-        },
-        cache_scope: CACHE_SCOPE,
-        capabilities: Capabilities {
-            completions: Empty {},
-            extensions: Extensions { tasks: Empty {} },
-            logging: Empty {},
-            prompts: ListChanged { list_changed: true },
-            resources: ResourcesCapability {
-                list_changed: true,
-                subscribe: true,
+    let mut servers: Vec<&str> = tools
+        .iter()
+        .map(|t| t.server.as_str())
+        .chain(prompts.iter().map(|p| p.server.as_str()))
+        .chain(resources.iter().map(|r| r.server.as_str()))
+        .chain(templates.iter().map(|r| r.server.as_str()))
+        .collect();
+    servers.sort();
+    servers.dedup();
+    complete(
+        id,
+        json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
+            "serverInfo": { "name": "busbar", "version": crate::plane_door::VERSION },
+            "_meta": { "io.modelcontextprotocol/serverInfo": { "name": "busbar", "version": crate::plane_door::VERSION } },
+            "capabilities": {
+                "tools": { "listChanged": true },
+                "prompts": { "listChanged": true },
+                "resources": { "listChanged": true, "subscribe": true },
+                "completions": {},
+                "logging": {},
+                "extensions": { TASKS_EXTENSION_ID: {} },
             },
             tools: ListChanged { list_changed: true },
         },

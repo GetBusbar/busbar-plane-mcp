@@ -63,7 +63,7 @@ pub fn caller_downscope(
             .map(|t| t.namespaced.as_str())
             .collect()
     };
-    scopes.sort_unstable();
+    scopes.sort();
     scopes.dedup();
     scopes.join(" ")
 }
@@ -88,7 +88,7 @@ pub fn registration_scope(server: &str, def: &McpServerDefCfg) -> String {
                 .unwrap_or_else(|| crate::tools_config::namespaced(server, tool))
         })
         .collect();
-    scopes.sort_unstable();
+    scopes.sort();
     scopes.dedup();
     scopes.join(" ")
 }
