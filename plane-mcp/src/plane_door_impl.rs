@@ -248,7 +248,10 @@ macro_rules! slot {
             type Out = $out;
             type State = McpDoor;
             fn call($inst: Instance<'_, McpDoor, busbar_contract::plugin::markers::PlaneKind>, $input: Lent<'_, $in>, $o: Out<'_, $out>)
-                -> Outcome $body
+                -> Outcome {
+                let _piece = Piece::open();
+                $body
+            }
         }
     };
 }
@@ -806,9 +809,54 @@ fn clock(
     ticket: Ticket,
     issued: &mut u32,
 ) -> Option<busbar_contract::abi::host::service::ClockReading> {
-    services?
-        .clock_now(door_tasks::handle(ticket, issued, &mut None))
-        .ok()
+    clock_with(ticket, || {
+        services?
+            .clock_now(door_tasks::handle(ticket, issued, &mut None))
+            .ok()
+    })
+}
+
+/// A clock reading kept for one ticket.
+type KeptReading = (Ticket, busbar_contract::abi::host::service::ClockReading);
+
+thread_local! {
+    /// The open [`Piece`]'s clock on this thread: `None` = no piece is open; `Some(None)` = one is
+    /// open and has read no clock yet.
+    static PIECE_CLOCK: std::cell::Cell<Option<Option<KeptReading>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// ONE PIECE: a slot's one call into the plane, opened at its entry and closed when it returns
+/// (SP-P10). Until the host states its clock in the piece input, a piece reads the host's clock
+/// once per ticket and every later reading in it is that one.
+pub(crate) struct Piece {
+    previous: Option<Option<KeptReading>>,
+}
+
+impl Piece {
+    /// Open a piece on this thread; the one it interrupts (if any) is restored when it closes.
+    pub(crate) fn open() -> Self {
+        Self {
+            previous: PIECE_CLOCK.with(|piece| piece.replace(Some(None))),
+        }
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        PIECE_CLOCK.with(|piece| piece.set(previous));
+    }
+}
+
+/// The kernel's clock on `ticket`, `read` being the crossing to the host.
+pub(crate) fn clock_with(
+    ticket: Ticket,
+    read: impl FnOnce() -> Option<busbar_contract::abi::host::service::ClockReading>,
+) -> Option<busbar_contract::abi::host::service::ClockReading> {
+    let _ = ticket;
+    crate::probe::tick(crate::probe::Derive::HostClock);
+    read()
 }
 
 /// The call log's `ts`: the kernel's wall clock in whole Unix seconds. `None` = no call record

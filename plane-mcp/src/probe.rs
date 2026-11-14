@@ -19,15 +19,18 @@ pub(crate) enum Derive {
     ArgumentsDigest,
     /// A per-user connection's discovery key derived for a step (SP-P4).
     DiscoveryKey,
+    /// The host's clock crossed for a reading (SP-P10).
+    HostClock,
 }
 
 #[cfg(test)]
 impl Derive {
     /// Every id, in counter order (declaration order).
-    const ALL: [Derive; 3] = [
+    const ALL: [Derive; 4] = [
         Derive::CallerBody,
         Derive::ArgumentsDigest,
         Derive::DiscoveryKey,
+        Derive::HostClock,
     ];
 
     const fn slot(self) -> usize {
