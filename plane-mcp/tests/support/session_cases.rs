@@ -136,6 +136,13 @@ static HOST_SLOTS: HostSlots = HostSlots {
     ticket_mint: None,
     ticket_take: None,
     hook_child: None,
+    directory_get: None,
+    directory_lookup: None,
+    directory_scan: None,
+    directory_count: None,
+    directory_create: None,
+    directory_apply: None,
+    directory_delete: None,
 };
 
 /// The upstream that requires a session.
