@@ -1799,7 +1799,7 @@ pub(crate) mod tool_door {
                 if settles
                     && self
                         .1
-                        .fetch_update(
+                        .try_update(
                             std::sync::atomic::Ordering::SeqCst,
                             std::sync::atomic::Ordering::SeqCst,
                             |n| n.checked_sub(1),
