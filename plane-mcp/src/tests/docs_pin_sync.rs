@@ -89,7 +89,7 @@ fn the_pinned_core_docs_list_every_accepted_mechanism_and_no_refused_one_unmarke
         } else {
             accepted += 1;
             assert!(
-                cells.iter().any(|c| *c == token),
+                cells.contains(&token),
                 "docs/mcp.md's `pin.mechanism` row is missing the accepted `{token}`: {row}"
             );
         }
