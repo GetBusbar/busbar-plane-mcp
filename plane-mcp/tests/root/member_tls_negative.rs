@@ -144,6 +144,40 @@ async fn member_ca_keeps_certificate_name_and_time_validation() {
     isolated_fixture_done(TEST, &case);
 }
 
+/// A `cert_spki` PIN DOES NOT STAND IN FOR A CHAIN, AND THE CALL SAYS SO (design mcp-issuer §3.1,
+/// §3.2, §4): a server serving a self-signed `CA:FALSE` leaf, pinned to that leaf's key, with no
+/// `tls.ca_cert_pem`, is refused at its handshake. The tool error says busbar could not VERIFY the
+/// tool list (the server answered the handshake; "could not reach" would be false) and carries the
+/// connector's explanation that the certificate does not chain to a trusted root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_self_signed_server_without_its_root_is_refused_as_unverified_not_unreached() {
+    let _one = crate::root::PUBLISHING.lock().await;
+    let mut server = TlsToolServer::self_signed_fixture().await;
+    let mut tools = server.section();
+    tools["fs"]["allow_private"] = Value::Bool(true);
+    let rig = root_rig("member-self-signed-no-root", server.port, tools)
+        .await
+        .unwrap();
+    let before = server.http_bytes.load(Ordering::SeqCst);
+    let body = call(&rig, "fs_read_file").await;
+    assert_eq!(
+        body["result"]["isError"], true,
+        "TLS failure is a tool error: {body}"
+    );
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("could not verify its tool list"), "{body}");
+    assert!(text.contains("does not chain"), "{body}");
+    assert!(!text.contains("could not reach"), "{body}");
+    assert_eq!(
+        server.http_bytes.load(Ordering::SeqCst),
+        before,
+        "no HTTP byte reached the refused server"
+    );
+    server.close().await;
+}
+
 struct IdentityEnv {
     certificate: String,
     key: String,
