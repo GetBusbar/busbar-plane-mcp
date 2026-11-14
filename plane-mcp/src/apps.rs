@@ -6,6 +6,7 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const EXTENSION: &str = "io.modelcontextprotocol/ui";
@@ -19,7 +20,7 @@ pub struct AppsCfg {
     /// Disabled unless explicitly enabled by the operator.
     pub enabled: bool,
     /// Pinned extension version.
-    pub spec_version: String,
+    pub spec_version: Cow<'static, str>,
     /// Supported UI types; intersected with the downstream session's advertised types.
     pub mime_types: Vec<String>,
     /// Maximum decoded HTML bytes per resource response.
@@ -33,7 +34,7 @@ impl Default for AppsCfg {
     fn default() -> Self {
         Self {
             enabled: false,
-            spec_version: SPEC.into(),
+            spec_version: Cow::Borrowed(SPEC),
             mime_types: vec![MIME.into()],
             max_resource_bytes: 1_048_576,
             allow_legacy_resource_meta: false,

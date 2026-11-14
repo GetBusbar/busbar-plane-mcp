@@ -140,7 +140,7 @@ fn red_a_session_is_unknown_to_every_other_principal_and_credential() {
     assert_eq!(t.revision(&id, &owner("mallory"), 1), None);
     let other_credential = Owner {
         principal: "alice".into(),
-        credential: "key-2".into(),
+        credential: "key-2".to_owned(),
     };
     assert_eq!(t.revision(&id, &other_credential, 1), None);
     assert!(

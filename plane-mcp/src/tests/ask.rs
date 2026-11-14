@@ -381,7 +381,7 @@ fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
 fn a_relayed_asks_retry_is_pinned_spent_once_and_bound_to_its_caller() {
     let mut seal = Plain::default();
     let leg = UpstreamLeg {
-        member: "fs".into(),
+        member: "fs".to_owned(),
         state: Some(json!("upstream-state")),
         round: 1,
         child: None,
@@ -457,7 +457,7 @@ fn the_relayed_result_keeps_the_upstreams_requests_verbatim() {
 /// A stdio child's two requests, relayed: the keys the caller was handed, the child's own ids.
 fn child_leg() -> UpstreamLeg {
     UpstreamLeg {
-        member: "fs".into(),
+        member: "fs".to_owned(),
         state: None,
         round: 1,
         child: Some(ChildLeg {
@@ -525,7 +525,7 @@ fn a_childs_relayed_ask_is_answered_whole_by_the_caller_and_spent_once() {
 fn a_tasks_relayed_state_opens_once_for_its_caller_and_call() {
     let mut seal = Plain::default();
     let leg = UpstreamLeg {
-        member: "fs".into(),
+        member: "fs".to_owned(),
         state: Some(json!("theirs")),
         round: 1,
         child: None,
@@ -560,10 +560,10 @@ fn a_tasks_relayed_state_opens_once_for_its_caller_and_call() {
             principal: "k".into(),
             method: "tools/call".into(),
             capability: "fs_confirm".into(),
-            args_digest: "d".into(),
+            args_digest: "d".to_owned(),
             generation: 1,
             round: 0,
-            nonce: "own".into(),
+            nonce: "own".to_owned(),
             issued_at: 100,
             ttl_secs: 300,
             roots_epoch: None,

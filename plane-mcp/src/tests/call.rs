@@ -1366,7 +1366,7 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
     let answers = own_answers(&sent);
     assert_eq!(answers, json!({ "ok": true }).as_object().cloned());
     let leg = crate::ask::UpstreamLeg {
-        member: "fs".into(),
+        member: "fs".to_owned(),
         state: None,
         round: 1,
         child: None,

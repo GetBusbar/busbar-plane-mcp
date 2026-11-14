@@ -5,18 +5,18 @@ use super::*;
 
 fn key(user: &str) -> ConnectionKey {
     ConnectionKey {
-        user: user.into(),
-        upstream: "calendar".into(),
-        downstream_client: "assistant".into(),
+        user: user.to_owned(),
+        upstream: "calendar".to_owned(),
+        downstream_client: "assistant".to_owned(),
     }
 }
 
 fn binding() -> AuthorizationBinding {
     AuthorizationBinding {
-        issuer: "https://login.example".into(),
-        resource: "https://calendar.example/mcp".into(),
-        redirect_uri: "https://busbar.example/oauth/callback".into(),
-        client_id: "busbar".into(),
+        issuer: "https://login.example".to_owned(),
+        resource: "https://calendar.example/mcp".to_owned(),
+        redirect_uri: "https://busbar.example/oauth/callback".to_owned(),
+        client_id: "busbar".to_owned(),
     }
 }
 
@@ -25,7 +25,7 @@ fn consent(connections: &mut Connections, key: &ConnectionKey) {
         .grant_consent(
             key.clone(),
             binding(),
-            BTreeSet::from(["calendar.read".into()]),
+            ["calendar.read".to_owned()].into_iter().collect(),
         )
         .unwrap();
 }
@@ -61,7 +61,7 @@ fn bob_and_joe_consent_discovery_and_sessions_are_isolated() {
     assert_ne!(bob_partition, joe_partition);
     assert_ne!(bob_partition.session_key(), joe_partition.session_key());
     let another_client = ConnectionKey {
-        downstream_client: "other-assistant".into(),
+        downstream_client: "other-assistant".to_owned(),
         ..bob.clone()
     };
     assert_eq!(
@@ -288,7 +288,7 @@ fn invalid_consent_and_capacity_are_refused_without_replacing_existing_consent()
         "https://user:pass@login.example",
     ] {
         let binding = AuthorizationBinding {
-            issuer: issuer.into(),
+            issuer: issuer.to_owned(),
             ..binding()
         };
         assert_eq!(

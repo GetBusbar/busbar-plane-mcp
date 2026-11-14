@@ -9,7 +9,9 @@ const PUBLISHED: &str = "ui://gateway/member/dashboard";
 fn config(ui: Value, digest: Option<String>) -> AppsCfg {
     AppsCfg {
         enabled: true,
-        resources: BTreeMap::from([(ORIGINAL.into(), ResourcePolicy { digest, ui })]),
+        resources: [(ORIGINAL.to_owned(), ResourcePolicy { digest, ui })]
+            .into_iter()
+            .collect(),
         ..AppsCfg::default()
     }
 }

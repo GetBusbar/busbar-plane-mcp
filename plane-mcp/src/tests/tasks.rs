@@ -503,7 +503,7 @@ fn a_live_tasks_state_reads_back_from_its_records() {
         status: Status::Working,
         created_ms: T0,
         updated_ms: T0,
-        digest: "d1".into(),
+        digest: "d1".to_owned(),
     };
     let mut own = task("k");
     own.park(vec![elicitation("b"), elicitation("a")], T0 + 1);
