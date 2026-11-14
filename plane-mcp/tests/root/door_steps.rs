@@ -858,6 +858,7 @@ pub(crate) mod tool_door {
             };
             let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let wall = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let refused_claims = footing.refused_claims;
             let (late, store) = records_composed(
                 footing.ledger,
                 Arc::clone(&gov),
@@ -871,6 +872,7 @@ pub(crate) mod tool_door {
                     inner: late.served(),
                     wall: Arc::clone(&wall),
                     work_observations: Arc::clone(&work_observations),
+                    refused_claims,
                 }),
                 busbar_kernel::host_services::caller_binding(),
             ));
@@ -1368,6 +1370,7 @@ pub(crate) mod tool_door {
         inner: Arc<dyn busbar_contract::services::HostServices>,
         wall: Arc<std::sync::atomic::AtomicU64>,
         work_observations: Arc<std::sync::Mutex<Vec<ObservedWork>>>,
+        refused_claims: Option<&'static str>,
     }
 
     impl busbar_contract::services::HostServices for Clocked {
@@ -1450,6 +1453,11 @@ pub(crate) mod tool_door {
             ttl_ms: u64,
             later: busbar_contract::services::Later,
         ) -> busbar_contract::services::Ran {
+            if let Some(why) = self.refused_claims {
+                return busbar_contract::services::Ran::Now(
+                    busbar_contract::services::Stored::refused(why),
+                );
+            }
             self.inner.records_claim(caller, kind, key, ttl_ms, later)
         }
         fn sign(
@@ -1685,6 +1693,10 @@ pub(crate) mod tool_door {
         pub(crate) guarded: bool,
 
         pub(crate) tls: Option<Arc<rustls::ClientConfig>>,
+
+        /// The host refuses every `records.claim` for this reason, as it does a misconfigured
+        /// claim grant (an instance not admitted, an undeclared kind): `None`, the kernel answers.
+        pub(crate) refused_claims: Option<&'static str>,
     }
 
     impl Footing<'_> {
@@ -1697,6 +1709,7 @@ pub(crate) mod tool_door {
                 fee_cents: None,
                 guarded: false,
                 tls: None,
+                refused_claims: None,
             }
         }
     }
@@ -4236,6 +4249,60 @@ mod spent_ledger {
             "with no shared ledger node B has nothing to consult: {second:?}"
         );
         server.close().await;
+    }
+
+    /// A host that REFUSES the claim (a misconfigured grant: the instance not admitted for its
+    /// records, its approval kind undeclared) keeps the approval single use by refusing the
+    /// redemption. Only a host that keeps no claim ledger at all (UNSERVED) leaves single use to
+    /// the per-node ledger; a refusal never falls open to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_misconfigured_claim_grant_refuses_the_redemption_rather_than_falling_open() {
+        let _one = PUBLISHING.lock().await;
+        for why in [
+            busbar_kernel::host_services::NOT_ADMITTED,
+            busbar_kernel::host_services::NOT_A_KIND,
+        ] {
+            let server = TlsToolServer::new().await;
+            let node_a = server
+                .rig_with_footing(
+                    INSTANCE,
+                    tools(&server),
+                    Footing {
+                        ledger: Ledger::Unbound,
+                        refused_claims: Some(why),
+                        ..Footing::own()
+                    },
+                    &|app| app,
+                )
+                .await;
+            let node_b = server
+                .rig_with_footing(
+                    INSTANCE,
+                    tools(&server),
+                    Footing {
+                        ledger: Ledger::Unbound,
+                        book: Some(&node_a),
+                        refused_claims: Some(why),
+                        ..Footing::own()
+                    },
+                    &|app| app,
+                )
+                .await;
+            let state = ask(&node_a).await;
+            let first = redeem(&node_a, &state).await;
+            assert!(
+                !proceeded(&first),
+                "a host refusing the claim ({why}) must refuse the redemption, not leave it to the \
+                 per-node ledger: {first:?}"
+            );
+            let second = redeem(&node_b, &state).await;
+            assert!(
+                !proceeded(&second),
+                "a second node behind the same refusing host ({why}) must not redeem either: \
+                 {second:?}"
+            );
+            server.close().await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
