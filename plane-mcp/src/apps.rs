@@ -3,7 +3,6 @@
 
 //! MCP Apps 2026-01-26 gateway policy. Rendering and app/model origin enforcement belong to
 //! the authenticated downstream host. Nothing in this module treats visibility as identity.
-
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -219,13 +218,14 @@ pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Val
     let values = visibility
         .as_array()
         .ok_or("UI visibility must be an array")?;
-    let mut normalized = BTreeSet::new();
+    let mut normalized: BTreeSet<&'static str> = BTreeSet::new();
     for value in values {
-        let v = value
-            .as_str()
-            .filter(|v| matches!(*v, "model" | "app"))
-            .ok_or("Invalid UI visibility")?;
-        if !normalized.insert(v.to_owned()) {
+        let v = match value.as_str() {
+            Some("model") => "model",
+            Some("app") => "app",
+            _ => return Err("Invalid UI visibility".into()),
+        };
+        if !normalized.insert(v) {
             return Err("Duplicate UI visibility".into());
         }
     }
@@ -359,9 +359,9 @@ pub(crate) fn resource_result(
     {
         return Err("UI read returned an unexpected URI or MIME type".into());
     }
-    let bytes = match (content.get("text"), content.get("blob")) {
+    let bytes: std::borrow::Cow<'_, [u8]> = match (content.get("text"), content.get("blob")) {
         (Some(Value::String(text)), None) if text.len() <= cfg.max_resource_bytes => {
-            text.as_bytes().to_vec()
+            std::borrow::Cow::Borrowed(text.as_bytes())
         }
         (None, Some(Value::String(blob)))
             if blob.len()
@@ -371,27 +371,34 @@ pub(crate) fn resource_result(
                     .div_ceil(3)
                     .saturating_add(4) =>
         {
-            base64::engine::general_purpose::STANDARD
-                .decode(blob)
-                .map_err(|_| "Invalid UI base64")?
+            std::borrow::Cow::Owned(
+                base64::engine::general_purpose::STANDARD
+                    .decode(blob)
+                    .map_err(|_| "Invalid UI base64")?,
+            )
         }
         _ => return Err("UI resource needs exactly one bounded text or blob content".into()),
     };
     if bytes.len() > cfg.max_resource_bytes || std::str::from_utf8(&bytes).is_err() {
         return Err("UI HTML is oversized or not UTF-8".into());
     }
-    let ui = content
-        .get("_meta")
-        .and_then(|m| m.get("ui"))
-        .cloned()
-        .unwrap_or_else(empty_object);
-    security_metadata(&ui)?;
-    if ui != policy.ui {
+    // The served metadata is judged in place; an absent `_meta.ui` is `{}`.
+    let ui = content.get("_meta").and_then(|m| m.get("ui"));
+    let drifted = match ui {
+        Some(ui) => {
+            security_metadata(ui)?;
+            *ui != policy.ui
+        }
+        None => policy.ui.as_object().is_none_or(|o| !o.is_empty()),
+    };
+    if drifted {
         return Err("UI security metadata drifted from its approved policy".into());
     }
-    if policy.digest.as_ref().is_some_and(|expected| {
-        *expected != format!("sha256:{}", busbar_contract::redacted::sha256_hex(&bytes))
-    }) {
+    if policy
+        .digest
+        .as_ref()
+        .is_some_and(|expected| !digest_is(expected, &bytes))
+    {
         return Err("UI resource content digest drifted".into());
     }
     content["uri"] = published.into();
@@ -403,6 +410,18 @@ pub(crate) fn resource_result(
     }
     content["_meta"]["io.busbar/mutable"] = policy.digest.is_none().into();
     Ok(())
+}
+
+/// Whether `expected` is `sha256:` then the lower-case hex SHA-256 of `bytes`, compared in place.
+fn digest_is(expected: &str, bytes: &[u8]) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = busbar_contract::abi::sdk::digest::sha256(bytes);
+    expected.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 2 * digest.len()
+            && hex.as_bytes().chunks_exact(2).zip(digest).all(|(pair, b)| {
+                pair[0] == HEX[usize::from(b >> 4)] && pair[1] == HEX[usize::from(b & 0x0f)]
+            })
+    })
 }
 
 #[cfg(test)]

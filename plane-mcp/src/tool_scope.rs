@@ -17,6 +17,22 @@
 //! whose request varied by iteration order could neither be cached nor compared). The plane states
 //! the scope on the request it hands the host (`abi::auth::SCOPE_REQUEST_FIELD`); the host carries
 //! it into the member binding's auth call and the wire never sees it.
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 
 use crate::catalogue::Catalogue;
 use crate::tools_config::McpServerDefCfg;

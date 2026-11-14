@@ -1,3 +1,21 @@
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use crate::local_renderer::Local;
@@ -21,7 +39,10 @@ pub(super) fn buffered(mut local: Local) -> Result<String, ()> {
 
 #[derive(Clone, Debug)]
 enum Part {
-    Bytes { bytes: Vec<u8>, sent: usize },
+    Bytes {
+        bytes: Cow<'static, [u8]>,
+        sent: usize,
+    },
     Local(Local),
 }
 
@@ -52,22 +73,26 @@ impl Output {
     }
 
     pub(super) fn bytes(&mut self, bytes: Vec<u8>) {
+        self.piece(Cow::Owned(bytes));
+    }
+
+    fn piece(&mut self, bytes: Cow<'static, [u8]>) {
         if !bytes.is_empty() {
             self.parts.push_back(Part::Bytes { bytes, sent: 0 });
         }
     }
 
     pub(super) fn event(&mut self, local: Local, id: Option<&str>) {
-        let mut prefix = b"event: message\n".to_vec();
-        if let Some(id) = id {
-            prefix.extend_from_slice(b"id: ");
-            prefix.extend_from_slice(id.as_bytes());
-            prefix.push(b'\n');
+        match id {
+            None => self.piece(Cow::Borrowed(b"event: message\ndata: ")),
+            Some(id) => {
+                self.piece(Cow::Borrowed(b"event: message\nid: "));
+                self.piece(Cow::Owned(id.as_bytes().to_vec()));
+                self.piece(Cow::Borrowed(b"\ndata: "));
+            }
         }
-        prefix.extend_from_slice(b"data: ");
-        self.bytes(prefix);
         self.parts.push_back(Part::Local(local));
-        self.bytes(b"\n\n".to_vec());
+        self.piece(Cow::Borrowed(b"\n\n"));
     }
 
     pub(super) fn done(&self) -> bool {

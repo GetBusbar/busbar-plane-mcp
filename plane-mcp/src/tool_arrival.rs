@@ -13,7 +13,6 @@
 //! 3. The stateless revision's envelope checks ([`crate::checks`]).
 //! 4. A method this dispatch does not carry is `404` + `-32601`. A method only an upstream may send
 //!    is one a caller may not, so it reads the same.
-
 use serde_json::Value;
 
 use crate::checks::{check_request, STATUS};
@@ -45,11 +44,9 @@ impl Refusal {
     /// The refusal as the wire carries it: the one JSON-RPC error envelope.
     #[must_use]
     pub fn body(&self) -> Vec<u8> {
+        let id = self.id.as_ref().map(crate::codec::json);
         busbar_contract::jsonrpc::error_bytes(
-            self.id
-                .as_ref()
-                .map_or(b"null".to_vec(), crate::codec::json)
-                .as_slice(),
+            id.as_deref().unwrap_or(b"null"),
             self.code,
             &self.message,
             self.data.as_ref().map(crate::codec::json).as_deref(),
@@ -160,16 +157,17 @@ pub fn decide<'a>(value: Option<&Value>, field: impl Fn(&str) -> Option<&'a str>
             data: refused.data,
         });
     }
-    match ops::method_row_for(&method).filter(|row| row.sender == Sender::Client) {
-        Some(row) => Disposition::Request { row, id },
-        None => Disposition::Refused(Refusal {
+    let Some(row) = ops::method_row_for(&method).filter(|row| row.sender == Sender::Client) else {
+        let message = format!("Method `{method}` is not implemented by this server.");
+        return Disposition::Refused(Refusal {
             status: STATUS_NOT_FOUND,
             id: Some(id),
             code: CODE_METHOD_NOT_FOUND,
-            message: format!("Method `{method}` is not implemented by this server."),
+            message,
             data: None,
-        }),
-    }
+        });
+    };
+    Disposition::Request { row, id }
 }
 
 #[cfg(test)]

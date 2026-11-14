@@ -3,7 +3,6 @@
 
 //! THE `mcp:` ENDPOINT BLOCK: its grammar ([`McpCfg`]), its boot refusals ([`McpCfgError`]) and the
 //! validated resource ([`McpResource`]) the composition root lowers it to at boot.
-
 use serde::{Deserialize, Serialize};
 
 use crate::{codec::protected_resource_metadata_path, tool_claims::DEFAULT_MOUNT};
@@ -197,7 +196,7 @@ impl McpResource {
                 ));
             }
         }
-        Ok(Self {
+        let resource = Self {
             metadata_url: format!("{origin}{}", protected_resource_metadata_path(&mount_path)),
             canonical_uri: uri.to_string(),
             authorization_servers: cfg
@@ -206,7 +205,8 @@ impl McpResource {
                 .map(|s| s.trim().to_string())
                 .collect(),
             scopes_supported: cfg.scopes_supported.clone(),
-        })
+        };
+        Ok(resource)
     }
 
     /// THE audience. Compared for equality by the verifier; never parsed again.
@@ -268,7 +268,8 @@ fn normalise_path(path: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    format!("/{trimmed}")
+    let mount: String = format!("/{trimmed}");
+    mount
 }
 
 #[cfg(test)]

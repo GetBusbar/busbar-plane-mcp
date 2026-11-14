@@ -3694,7 +3694,7 @@ slot!(
                                     relay.sse = far_type
                                         .is_some_and(|t| t.starts_with(EVENT_STREAM));
                                     if let Some(n) = unit.negotiating.as_mut() {
-                                        n.walk_session = far_session.clone();
+                                        n.walk_session.clone_from(&far_session);
                                     }
                                 }
                                 // AN UPSTREAM'S ANSWER IS BOUNDED as the SDK bounds a reply: one

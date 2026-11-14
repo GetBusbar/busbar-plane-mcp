@@ -4,7 +4,6 @@
 //! Host launch receipts on the program need, never metadata supplied by an MCP peer. The public
 //! identity is only the approved command path. Arguments, environment and working directory stay
 //! bound to the host's private admission; this is no executable-byte or payload attestation.
-
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::collections::BTreeMap;
 
@@ -98,7 +97,11 @@ impl Versions {
             .next
             .checked_add(1)
             .ok_or_else(|| "the stdio MCP launch identity space is exhausted".to_string())?;
-        self.latest.insert(member.to_owned(), (observed, next));
+        if let Some(slot) = self.latest.get_mut(member) {
+            *slot = (observed, next);
+        } else {
+            self.latest.insert(member.to_owned(), (observed, next));
+        }
         self.next = next;
         Ok(next)
     }
@@ -108,7 +111,8 @@ impl Versions {
 fn number(value: &[u8]) -> Result<u64, String> {
     let text = std::str::from_utf8(value).map_err(|_| UNTRUSTED.to_string())?;
     let n = text.parse::<u64>().map_err(|_| UNTRUSTED.to_string())?;
-    if n == 0 || n.to_string().as_bytes() != value {
+    // The one canonical spelling, read in place: decimal digits only (no sign), no leading zero.
+    if n == 0 || value.first() == Some(&b'0') || !value.iter().all(u8::is_ascii_digit) {
         return Err(UNTRUSTED.into());
     }
     Ok(n)

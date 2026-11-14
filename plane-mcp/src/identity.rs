@@ -4,7 +4,6 @@
 //! THE ROUTING KEY: `{server}_{tool}`, a pair that renders, never a string that is parsed. A
 //! server id may not contain `_`, so the rendering splits one way and one `mcp_tool` grant names
 //! one tool.
-
 use std::fmt;
 
 /// Why a server id or tool name was refused. Both arms are construction-time refusals: a malformed

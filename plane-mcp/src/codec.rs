@@ -3,7 +3,6 @@
 
 //! THE MCP WIRE VOCABULARY, written down once: the revision string, the method names, the `_meta`
 //! keys, the mirror headers and the JSON-RPC error code table.
-
 #[path = "wire_json.rs"]
 pub(crate) mod wire_json;
 
@@ -37,7 +36,8 @@ pub const RESULT_TYPE_INPUT_REQUIRED: &str = "input_required";
 /// THE DISCOVERY PATH FOR A GIVEN MOUNT (RFC 9728: the well-known segment, then the mount).
 #[must_use]
 pub fn protected_resource_metadata_path(mount_path: &str) -> String {
-    format!("/.well-known/oauth-protected-resource{mount_path}")
+    let path: String = format!("/.well-known/oauth-protected-resource{mount_path}");
+    path
 }
 
 /// THE STATELESS REVISION: the one the plane's dispatch is written against, and the one busbar
