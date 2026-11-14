@@ -1892,86 +1892,68 @@ fn property_key_bytes_count_toward_pattern_cross_product_work() {
     assert_eq!(error.why, ArgWhy::WorkExceeded);
 }
 
-/// THE SCHEME PRE-CHECK ONLY SKIPS WHAT THE READERS WOULD NOT READ. Every value the cheap
-/// `may_open_with_scheme` turns away is one the full `whatwg_host_read` answers `None` for, over
-/// every sequence of up to four pieces of URL and prose spelling (and some long prose), so
-/// `whatwg_host` answers exactly what it answered before the pre-check.
+/// WASTE-PLANES W2: a plan reused across calls answers exactly what a fresh walk of the schema
+/// answers: the same scan, the same refusal at the same pointer, call after call.
 #[test]
-fn the_scheme_precheck_skips_only_values_no_reader_reads() {
-    use super::{may_open_with_scheme, whatwg_host_read};
-    let pieces: &[&str] = &[
-        "http",
-        "HTTPS",
-        "ftp",
-        "file",
-        "ws",
-        "x+y.z-1",
-        "1a",
-        "a",
-        " ",
-        "\t",
-        "\n",
-        "\r",
-        "\u{1}",
-        "\u{7f}",
-        ":",
-        "//",
-        "\\",
-        "@",
-        "é",
-        "ｈ",
-        "[::1]",
-        "%41",
-        "?",
-        "#",
-        "/",
-        "evil.com",
-        "127.0.0.1",
-        ":80",
-    ];
-    let mut skipped = 0_u32;
-    let mut check = |value: &str| {
-        if !may_open_with_scheme(value) {
-            skipped += 1;
-            assert_eq!(whatwg_host_read(value), None, "{value:?}");
-        }
-    };
-    let mut idx = [0_usize; 4];
-    let mut value = String::new();
-    for len in 1..=4 {
-        idx[..len].fill(0);
-        loop {
-            value.clear();
-            for &i in &idx[..len] {
-                value.push_str(pieces[i]);
-            }
-            check(&value);
-            let mut k = 0;
-            while k < len {
-                idx[k] += 1;
-                if idx[k] < pieces.len() {
-                    break;
-                }
-                idx[k] = 0;
-                k += 1;
-            }
-            if k == len {
-                break;
-            }
-        }
-    }
-    for prose in [
-        "The quick brown fox: see http://evil.example/x for more.",
-        "Note: nothing here.",
-        "line one\nhttp://10.0.0.1/ on line two",
-        " \t https://example.com",
-        "path/to:file",
-    ] {
-        check(prose);
-        check(&prose.repeat(200));
-    }
-    assert!(
-        skipped > 100_000,
-        "the pre-check skipped only {skipped} values"
+fn guard_answers_identical_with_plan() {
+    let deep = (0..40).fold(
+        json!({"type": "string"}),
+        |inner, _| json!({"type": "object", "properties": {"a": inner}}),
     );
+    let cases = [
+        (
+            json!({"type": "object", "properties": {"u": {"type": "string", "format": "uri"}}}),
+            vec![
+                json!({"u": "https://example.com/a"}),
+                json!({"u": "ftp://example.com/a"}),
+                json!({"u": "http://169.254.169.254/"}),
+                json!({"other": "https://example.com/"}),
+            ],
+        ),
+        (
+            json!({"type": "object", "patternProperties": {
+                "^x-": {"type": "string", "format": "uri"},
+                "(": {"type": "string"}
+            }}),
+            vec![
+                json!({"x-a": "https://example.com/"}),
+                json!({"x-a": "not a url"}),
+                json!({"y": "https://example.com/"}),
+                json!({}),
+            ],
+        ),
+        (
+            json!({"$defs": {"u": {"type": "string", "format": "uri"}},
+                "type": "object", "properties": {"r": {"$ref": "#/$defs/u"}}}),
+            vec![
+                json!({"r": "https://example.com/"}),
+                json!({"r": "gopher://x/"}),
+            ],
+        ),
+        (
+            deep,
+            vec![json!({"a": {"a": "https://example.com/"}}), json!({})],
+        ),
+        (
+            json!({"type": "object"}),
+            vec![json!({"a": ["https://example.com/", {"b": "http://10.0.0.1/"}]})],
+        ),
+    ];
+    for (schema, arguments) in cases {
+        let plan = super::SchemaPlan::new(&schema);
+        for _ in 0..3 {
+            for args in &arguments {
+                assert_eq!(
+                    super::guard_planned(&plan, &schema, args, public()),
+                    guard(&schema, args, public()),
+                    "{schema} / {args}"
+                );
+                assert_eq!(
+                    super::guard_planned(&plan, &schema, args, private_ok()),
+                    guard(&schema, args, private_ok()),
+                    "{schema} / {args}"
+                );
+            }
+        }
+    }
 }

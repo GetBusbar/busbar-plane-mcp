@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use super::super::pattern_matches;
+use super::super::{pattern_matches, Patterns};
 use super::ArgWhy;
 use serde_json::json;
-use std::collections::BTreeMap;
 
 #[test]
 fn a_real_pattern_engine_error_is_refused_while_an_ordinary_nonmatch_is_not() {
@@ -21,11 +20,26 @@ fn a_real_pattern_engine_error_is_refused_while_an_ordinary_nonmatch_is_not() {
         error.kind(),
         jsonschema::error::ValidationErrorKind::BacktrackLimitExceeded { .. }
     ));
-    let mut patterns = BTreeMap::from([(pattern.to_string(), validator)]);
+    let patterns = Patterns::default();
+    patterns
+        .0
+        .lock()
+        .unwrap()
+        .insert(pattern.to_string(), Some(std::sync::Arc::new(validator)));
     assert_eq!(
-        pattern_matches(pattern, "abc", &mut patterns),
+        pattern_matches(pattern, "abc", &patterns),
         Err(ArgWhy::SchemaPattern)
     );
-    assert_eq!(pattern_matches("z", "abc", &mut patterns), Ok(false));
-    assert_eq!(pattern_matches("abc", "abc", &mut patterns), Ok(true));
+    assert_eq!(pattern_matches("z", "abc", &patterns), Ok(false));
+    assert_eq!(pattern_matches("abc", "abc", &patterns), Ok(true));
+    assert_eq!(
+        pattern_matches("(", "abc", &patterns),
+        Err(ArgWhy::SchemaPattern),
+        "an expression that does not compile refuses"
+    );
+    assert_eq!(
+        pattern_matches("(", "abc", &patterns),
+        Err(ArgWhy::SchemaPattern),
+        "and keeps refusing from the plan"
+    );
 }

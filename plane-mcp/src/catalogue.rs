@@ -34,8 +34,13 @@ pub struct ToolEntry {
     /// The approved schema hash; a blank one is none.
     pub schema_hash: Option<String>,
     description: Option<String>,
+    /// Set once, when the catalogue is built: the argument guard's plan ([`Self::schema_plan`])
+    /// is derived from it for the generation.
     pub(crate) input_schema: Option<Value>,
     pub(crate) output_schema: Option<Value>,
+    /// The argument guard's plan of the input schema, built on the tool's first call and shared
+    /// by every copy of the entry for its generation.
+    pub(crate) plan: PlanCell,
     /// The rounds of input asked of the caller before this tool is called; empty = none.
     pub ask_caller: Vec<AskRoundCfg>,
     /// Whether a call may, or must, be answered with a task.
@@ -43,6 +48,29 @@ pub struct ToolEntry {
     /// The rounds of input asked of the caller from INSIDE a task, before its upstream call.
     pub task_ask_caller: Vec<AskRoundCfg>,
 }
+
+/// A tool's [`crate::argguard::SchemaPlan`] cell, shared by every copy of its entry: derived
+/// data of the entry's input schema, so it takes no part in comparing two entries.
+#[derive(Clone, Default)]
+pub(crate) struct PlanCell(std::sync::Arc<std::sync::OnceLock<crate::argguard::SchemaPlan>>);
+
+impl PartialEq for PlanCell {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for PlanCell {}
+
+impl std::fmt::Debug for PlanCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlanCell")
+    }
+}
+
+/// The schema an undeclared tool's arguments are guarded against.
+static UNDECLARED_SCHEMA: std::sync::LazyLock<Value> =
+    std::sync::LazyLock::new(|| json!({ "type": "object" }));
 
 /// One listed prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +290,7 @@ impl Catalogue {
                         ask_caller: allow.ask_caller.clone(),
                         task_support: allow.task_support,
                         task_ask_caller: allow.task_ask_caller.clone(),
+                        plan: PlanCell::default(),
                     },
                 );
             }
@@ -477,6 +506,21 @@ impl Catalogue {
 }
 
 impl ToolEntry {
+    /// The pinned schema the argument guard walks a call's arguments against: the approved input
+    /// schema, else an undeclared tool's `{"type":"object"}`.
+    #[must_use]
+    pub(crate) fn guarded_schema(&self) -> &Value {
+        self.input_schema.as_ref().unwrap_or(&UNDECLARED_SCHEMA)
+    }
+
+    /// The argument guard's plan of [`Self::guarded_schema`], built once for the generation.
+    #[must_use]
+    pub(crate) fn schema_plan(&self) -> &crate::argguard::SchemaPlan {
+        self.plan
+            .0
+            .get_or_init(|| crate::argguard::SchemaPlan::new(self.guarded_schema()))
+    }
+
     /// The entry as `tools/list` writes it.
     #[must_use]
     pub fn render(&self) -> Value {
