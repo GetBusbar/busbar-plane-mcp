@@ -3,6 +3,7 @@
 
 #[cfg(all(linked_axis_plane_door, linked_section_pools))]
 pub(crate) mod tool_door {
+    use busbar_contract::yaml::ValueExt as _;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -113,8 +114,8 @@ pub(crate) mod tool_door {
 
     const ANSWER: &str = r#"{"jsonrpc":"2.0","id":0,"result":{"content":[{"type":"text","text":"from the server"}]}}"#;
 
-    pub(crate) fn section(port: u16) -> serde_yaml::Value {
-        serde_yaml::from_str(&format!(
+    pub(crate) fn section(port: u16) -> busbar_contract::yaml::Value {
+        busbar_contract::yaml::from_str(&format!(
             "fs:\n  url: \"http://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: pinned_pubkey, key: \"sha256/K=\" }}\n  \
          tools_allow:\n    read_file: {{ schema_hash: \"{}\" }}\n",
             tool_digest()
@@ -568,14 +569,15 @@ pub(crate) mod tool_door {
             }
         }
 
-        pub(crate) fn section(&self) -> serde_yaml::Value {
+        pub(crate) fn section(&self) -> busbar_contract::yaml::Value {
             let mut value = section(self.port);
-            value["fs"]["url"] =
-                serde_yaml::Value::String(format!("https://127.0.0.1:{}/rpc", self.port));
-            value["fs"]["pin"] = serde_yaml::to_value(serde_json::json!({
-                "mechanism":"cert_spki", "key":self.pin
-            }))
-            .unwrap();
+            *value.at_mut("fs").at_mut("url") =
+                busbar_contract::yaml::Value::Text(format!("https://127.0.0.1:{}/rpc", self.port));
+            *value.at_mut("fs").at_mut("pin") =
+                busbar_contract::yaml::to_value(serde_json::json!({
+                    "mechanism":"cert_spki", "key":self.pin
+                }))
+                .unwrap();
             value
         }
 
@@ -607,7 +609,7 @@ pub(crate) mod tool_door {
         pub(crate) async fn rig(
             &self,
             instance: &'static str,
-            tools: serde_yaml::Value,
+            tools: busbar_contract::yaml::Value,
             configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
         ) -> Rig {
             self.try_rig(instance, tools, configure)
@@ -618,7 +620,7 @@ pub(crate) mod tool_door {
         pub(crate) async fn try_rig(
             &self,
             instance: &'static str,
-            tools: serde_yaml::Value,
+            tools: busbar_contract::yaml::Value,
             configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
         ) -> Result<Rig, String> {
             self.try_rig_with_footing(instance, tools, None, self.footing(), configure)
@@ -628,7 +630,7 @@ pub(crate) mod tool_door {
         pub(crate) async fn rig_with_footing(
             &self,
             instance: &'static str,
-            tools: serde_yaml::Value,
+            tools: busbar_contract::yaml::Value,
             footing: Footing<'_>,
             configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
         ) -> Rig {
@@ -640,7 +642,7 @@ pub(crate) mod tool_door {
         pub(crate) async fn rig_with_grants(
             &self,
             instance: &'static str,
-            tools: serde_yaml::Value,
+            tools: busbar_contract::yaml::Value,
             allowed_pools: Option<Vec<String>>,
             configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
         ) -> Rig {
@@ -652,7 +654,7 @@ pub(crate) mod tool_door {
         async fn try_rig_with_footing(
             &self,
             instance: &'static str,
-            tools: serde_yaml::Value,
+            tools: busbar_contract::yaml::Value,
             allowed_pools: Option<Vec<String>>,
             mut footing: Footing<'_>,
             configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
@@ -756,8 +758,8 @@ pub(crate) mod tool_door {
             instance: &'static str,
             port: u16,
             allowed_pools: Option<Vec<String>>,
-            block: Option<serde_yaml::Value>,
-            tools: Option<serde_yaml::Value>,
+            block: Option<busbar_contract::yaml::Value>,
+            tools: Option<busbar_contract::yaml::Value>,
             footing: Footing<'_>,
             configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
         ) -> Self {
@@ -778,8 +780,8 @@ pub(crate) mod tool_door {
             instance: &'static str,
             port: u16,
             allowed_pools: Option<Vec<String>>,
-            block: Option<serde_yaml::Value>,
-            tools: Option<serde_yaml::Value>,
+            block: Option<busbar_contract::yaml::Value>,
+            tools: Option<busbar_contract::yaml::Value>,
             footing: Footing<'_>,
             configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
         ) -> Result<Self, String> {
@@ -799,8 +801,8 @@ pub(crate) mod tool_door {
             instance: &'static str,
             port: u16,
             allowed_pools: Option<Vec<String>>,
-            block: Option<serde_yaml::Value>,
-            tools: Option<serde_yaml::Value>,
+            block: Option<busbar_contract::yaml::Value>,
+            tools: Option<busbar_contract::yaml::Value>,
             footing: Footing<'_>,
             configure: &impl std::ops::AsyncFn(busbar_kernel::state::App) -> busbar_kernel::state::App,
         ) -> Result<Self, String> {
@@ -1257,7 +1259,7 @@ pub(crate) mod tool_door {
     pub(crate) async fn rig_on(
         instance: &'static str,
         port: u16,
-        tools: serde_yaml::Value,
+        tools: busbar_contract::yaml::Value,
         footing: Footing<'_>,
     ) -> Rig {
         Rig::with(instance, port, None, None, Some(tools), footing, &|app| app).await
@@ -1266,7 +1268,7 @@ pub(crate) mod tool_door {
     pub(crate) async fn rig_tools(
         instance: &'static str,
         port: u16,
-        tools: serde_yaml::Value,
+        tools: busbar_contract::yaml::Value,
         configure: &dyn Fn(busbar_kernel::state::App) -> busbar_kernel::state::App,
     ) -> Rig {
         let row = super::door_boundary::row();
@@ -1287,7 +1289,7 @@ pub(crate) mod tool_door {
     pub(crate) async fn try_rig_tools(
         instance: &'static str,
         port: u16,
-        tools: serde_yaml::Value,
+        tools: busbar_contract::yaml::Value,
     ) -> Result<Rig, String> {
         let row = super::door_boundary::row();
         super::door_boundary::registry(row);
@@ -1817,7 +1819,7 @@ pub(crate) mod tool_door {
         let mut server = TlsToolServer::new().await;
         let mut tools = server.section();
         let another = rcgen::KeyPair::generate().expect("another real key");
-        tools["fs"]["pin"]["key"] = serde_yaml::Value::String(
+        *tools.at_mut("fs").at_mut("pin").at_mut("key") = busbar_contract::yaml::Value::Text(
             busbar_contract::transport::trust::key_pin(&another.subject_public_key_info()),
         );
         let rig = server
@@ -2055,7 +2057,7 @@ pub(crate) mod tool_door {
         let mut server = TlsToolServer::new().await;
         if case == "refused" {
             let mut forwarded = server.section();
-            forwarded["fs"]["upstream_credentials"] = "passthrough".into();
+            *forwarded.at_mut("fs").at_mut("upstream_credentials") = "passthrough".into();
             let refusal = server
                 .try_rig("door-passthrough-refused", forwarded, &|app| app)
                 .await
@@ -2156,10 +2158,10 @@ pub(crate) mod tool_door {
 
     pub(crate) const TOKEN_URL: &str = "https://as.example/token";
 
-    fn exchange_section(server: &TlsToolServer) -> serde_yaml::Value {
+    fn exchange_section(server: &TlsToolServer) -> busbar_contract::yaml::Value {
         let port = server.port;
         let pin = &server.pin;
-        serde_yaml::from_str(&format!(
+        busbar_contract::yaml::from_str(&format!(
             "fs:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  \
              pin: {{ mechanism: cert_spki, key: \"{pin}\" }}\n  \
              allow_private: true\n  aud: \"https://127.0.0.1:{port}\"\n  \
@@ -2305,8 +2307,8 @@ pub(crate) mod tool_door {
         };
         let tools = |bad: &TlsToolServer, good: &TlsToolServer, repeatable: &str| {
             let mut value = bad.section();
-            value["fs2"] = good.section()["fs"].clone();
-            value["pools"] = serde_yaml::to_value(serde_json::json!({
+            *value.at_mut("fs2") = good.section().at("fs").clone();
+            *value.at_mut("pools") = busbar_contract::yaml::to_value(serde_json::json!({
                 "twins": { "members": ["fs","fs2"], "repeatable":
                     if repeatable.is_empty() { Vec::<&str>::new() } else { vec![repeatable] },
                     "member_granted": true }
@@ -2371,7 +2373,7 @@ pub(crate) mod tool_door {
         let _one = PUBLISHING.lock().await;
         let tools = |server: &TlsToolServer, ttl: &str| {
             let mut value = server.section();
-            value["fs"]["verify_ttl"] = ttl.into();
+            *value.at_mut("fs").at_mut("verify_ttl") = ttl.into();
             value
         };
         let drain = |heard: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
@@ -2458,8 +2460,8 @@ pub(crate) mod tool_door {
         let instance = "door-verify-timeout";
         let server = TlsToolServer::replying(Arc::new(|_| (STALL, String::new()))).await;
         let mut section = server.section();
-        section["fs"]["verify_ttl"] = "0s".into();
-        section["fs"]["timeout"] = "1s".into();
+        *section.at_mut("fs").at_mut("verify_ttl") = "0s".into();
+        *section.at_mut("fs").at_mut("timeout") = "1s".into();
         let rig = server.rig(instance, section, &|app| app).await;
 
         let (status, body) = tokio::time::timeout(
@@ -2746,7 +2748,7 @@ pub(crate) mod tool_door {
         let instance = "serve-door-tools-metadata";
         let mut server = TlsToolServer::new().await;
         let port = server.port;
-        let block: serde_yaml::Value = serde_yaml::from_str(&format!(
+        let block: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&format!(
             "canonical_uri: \"http://127.0.0.1{}\"\n\
                  authorization_servers: [\"https://login.example.com\"]\n\
                  scopes_supported: [\"tools:call\"]\n",
@@ -2868,7 +2870,7 @@ pub(crate) mod tool_door {
             );
             sections.insert(
             plane.served().owns[0],
-            serde_yaml::from_str(
+            busbar_contract::yaml::from_str(
                 &format!("canonical_uri: \"https://gw.example{}\"\nauthorization_servers: [\"https://login.example\"]\n", endpoint()),
             )
             .expect("a block"),
@@ -2927,7 +2929,8 @@ pub(crate) mod tool_door {
         }))
         .await;
         let mut tools = server.section();
-        tools["fs"]["grants"] = serde_yaml::to_value(serde_json::json!({"roots":true})).unwrap();
+        *tools.at_mut("fs").at_mut("grants") =
+            busbar_contract::yaml::to_value(serde_json::json!({"roots":true})).unwrap();
         let rig = server.rig(instance, tools, &|app| app).await;
         let heard = &mut server.heard;
         let (status, body) = send(&rig.router, Some(&rig.bound_token()), CALL).await;
@@ -2957,6 +2960,7 @@ pub(crate) mod tool_door {
 
 #[cfg(all(linked_axis_plane_door, linked_section_pools))]
 pub(crate) mod door_boundary {
+    use busbar_contract::yaml::ValueExt as _;
     use std::sync::Arc;
 
     use busbar_contract::abi::mechanism::route::RouteAuth;
@@ -3016,7 +3020,7 @@ pub(crate) mod door_boundary {
 
     pub(crate) fn slot_over(
         row: &'static PlaneDecl,
-        value: serde_yaml::Value,
+        value: busbar_contract::yaml::Value,
     ) -> Arc<dyn std::any::Any + Send + Sync> {
         let value = crate::root::serve::plane_settings(&value);
         let tools = busbar_kernel::plane_driver::door::DoorSection::new(
@@ -3259,7 +3263,7 @@ pub(crate) mod door_boundary {
                 })).expect("the actual model deployment parses");
                 let defs = std::collections::HashMap::from([(
                     "anthropic".to_string(),
-                    serde_yaml::from_str::<busbar_kernel::config::ProviderDef>(&format!(
+                    busbar_contract::yaml::from_str::<busbar_kernel::config::ProviderDef>(&format!(
                         "protocol: anthropic\nbase_url: {base_url}\n"
                     ))
                     .expect("the actual upstream definition parses"),
@@ -3743,8 +3747,11 @@ pub(crate) mod door_boundary {
             let instance = "door-connect-exchange";
             let mut server = super::tool_door::TlsToolServer::listing(listed()).await;
             let mut tools = connect_section(&server, true);
-            tools["fs"]["token_exchange"]["subject_token"]["env"] =
-                "BUSBAR_DOOR_CONNECT_TEST_SUBJECT".into();
+            *tools
+                .at_mut("fs")
+                .at_mut("token_exchange")
+                .at_mut("subject_token")
+                .at_mut("env") = "BUSBAR_DOOR_CONNECT_TEST_SUBJECT".into();
             let slot = slot_over(row, tools.clone());
             let rig = server
                 .rig(instance, tools, &|mut app| {
@@ -3786,7 +3793,7 @@ pub(crate) mod door_boundary {
 
         let mut server = super::tool_door::TlsToolServer::listing(listed()).await;
         let mut tools = server.section();
-        tools["fs"]["upstream_credentials"] = "passthrough".into();
+        *tools.at_mut("fs").at_mut("upstream_credentials") = "passthrough".into();
         let error = match server
             .try_rig("door-connect-passthrough", tools, &|mut app| {
                 let auth_cfg = busbar_kernel::config::AuthCfg {
@@ -3820,15 +3827,16 @@ pub(crate) mod door_boundary {
     fn connect_section(
         server: &super::tool_door::TlsToolServer,
         exchanged: bool,
-    ) -> serde_yaml::Value {
+    ) -> busbar_contract::yaml::Value {
         let mut tools = server.section();
         if exchanged {
-            tools["fs"]["aud"] = format!("https://127.0.0.1:{}", server.port).into();
-            tools["fs"]["token_exchange"] = serde_yaml::from_str(&format!(
-                "token_url: \"{}\"\nsubject_token: {{ env: {APPLY_SUBJECT_VAR} }}\n",
-                super::tool_door::TOKEN_URL,
-            ))
-            .expect("the exchange binding");
+            *tools.at_mut("fs").at_mut("aud") = format!("https://127.0.0.1:{}", server.port).into();
+            *tools.at_mut("fs").at_mut("token_exchange") =
+                busbar_contract::yaml::from_str(&format!(
+                    "token_url: \"{}\"\nsubject_token: {{ env: {APPLY_SUBJECT_VAR} }}\n",
+                    super::tool_door::TOKEN_URL,
+                ))
+                .expect("the exchange binding");
         }
         tools
     }
@@ -3836,8 +3844,8 @@ pub(crate) mod door_boundary {
     async fn connect_across_an_apply(
         instance: &'static str,
         server: &mut super::tool_door::TlsToolServer,
-        before: serde_yaml::Value,
-        after: serde_yaml::Value,
+        before: busbar_contract::yaml::Value,
+        after: busbar_contract::yaml::Value,
     ) -> (u16, serde_json::Value, String) {
         std::env::set_var(APPLY_SUBJECT_VAR, "busbar-own-apply-subject");
         busbar_kernel::preflight::install_linked_auth(
@@ -3883,8 +3891,8 @@ pub(crate) mod door_boundary {
             "the door took the apply"
         );
         assert_eq!(
-            rig.live.current().section["fs"],
-            after["fs"],
+            rig.live.current().section.at("fs"),
+            after.at("fs"),
             "the serving generation took the applied member and its binding"
         );
         let (status, body) = admin_on(&applied, "POST", "/tools/fs/connect").await;
@@ -4017,10 +4025,10 @@ mod spent_ledger {
 
     const ALREADY_SPENT: &str = "state_already_spent";
 
-    fn tools(server: &TlsToolServer) -> serde_yaml::Value {
+    fn tools(server: &TlsToolServer) -> busbar_contract::yaml::Value {
         let port = server.port;
         let pin = &server.pin;
-        serde_yaml::from_str(&format!(
+        busbar_contract::yaml::from_str(&format!(
             "{SERVER}:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  \
              pin: {{ mechanism: cert_spki, key: \"{pin}\" }}\n  \
              prompts_allow:\n    {PROMPT}:\n      template: \"{RENDERED}\"\n      \
@@ -4246,7 +4254,7 @@ mod spent_ledger {
         struct Handoff {
             port: u16,
             ca: Vec<u8>,
-            tools: serde_yaml::Value,
+            tools: busbar_contract::yaml::Value,
             key: busbar_contract::records::VirtualKey,
             token: String,
             state: String,
@@ -4398,10 +4406,10 @@ mod upstream_ask_relay {
         .await
     }
 
-    fn tools(server: &TlsToolServer, granted: bool) -> serde_yaml::Value {
+    fn tools(server: &TlsToolServer, granted: bool) -> busbar_contract::yaml::Value {
         let port = server.port;
         let pin = &server.pin;
-        serde_yaml::from_str(&format!(
+        busbar_contract::yaml::from_str(&format!(
             "fs:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  \
              pin: {{ mechanism: cert_spki, key: \"{pin}\" }}\n  \
              grants: {{ sampling: {granted} }}\n  \
@@ -4527,10 +4535,10 @@ mod task_continuation {
 
     const ANSWER: &str = r#"{"jsonrpc":"2.0","id":0,"result":{"content":[{"type":"text","text":"from the server"}]}}"#;
 
-    fn tools(server: &TlsToolServer, support: &str) -> serde_yaml::Value {
+    fn tools(server: &TlsToolServer, support: &str) -> busbar_contract::yaml::Value {
         let port = server.port;
         let pin = &server.pin;
-        serde_yaml::from_str(&format!(
+        busbar_contract::yaml::from_str(&format!(
             "fs:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{pin}\" }}\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{}\", task_support: {support} }}\n",
             tool_digest()
@@ -4965,7 +4973,7 @@ mod task_continuation {
         let mut server = gated_server(gate).await;
         let port = server.port;
         let pin = &server.pin;
-        let section: serde_yaml::Value = serde_yaml::from_str(&format!(
+        let section: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&format!(
             "fs:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{pin}\" }}\n  \
              tools_allow:\n    read_file:\n      schema_hash: \"{}\"\n      task_support: optional\n      \
              task_ask_caller:\n        - confirm: {{ method: elicitation/create, params: {{ message: \"Go?\" }} }}\n",
@@ -5046,10 +5054,10 @@ mod task_continuation {
         .await
     }
 
-    fn asking_tools(server: &TlsToolServer, granted: bool) -> serde_yaml::Value {
+    fn asking_tools(server: &TlsToolServer, granted: bool) -> busbar_contract::yaml::Value {
         let port = server.port;
         let pin = &server.pin;
-        serde_yaml::from_str(&format!(
+        busbar_contract::yaml::from_str(&format!(
             "fs:\n  url: \"https://127.0.0.1:{port}/rpc\"\n  pin: {{ mechanism: cert_spki, key: \"{pin}\" }}\n  \
              grants: {{ elicitation: {granted} }}\n  \
              tools_allow:\n    read_file: {{ schema_hash: \"{}\", task_support: optional }}\n",
@@ -5788,6 +5796,7 @@ pub(crate) mod hook_parity {
 #[cfg(all(linked_axis_plane_door, linked_section_pools))]
 pub(crate) mod program_member {
     use axum::http::StatusCode;
+    use busbar_contract::yaml::MappingExt as _;
 
     use super::tool_door::{rig_tools, send, tool_digest, tool_listing, CALL};
     use crate::root::serve::planes_tests::PUBLISHING;
@@ -5814,41 +5823,42 @@ pub(crate) mod program_member {
         )
     }
 
-    fn section() -> serde_yaml::Value {
+    fn section() -> busbar_contract::yaml::Value {
         section_running(script())
     }
 
-    pub(crate) fn section_running(script: String) -> serde_yaml::Value {
-        let mut fs = serde_yaml::Mapping::new();
-        fs.insert("transport".into(), "stdio".into());
-        fs.insert("command".into(), "/bin/sh".into());
-        fs.insert(
-            "cwd".into(),
+    pub(crate) fn section_running(script: String) -> busbar_contract::yaml::Value {
+        let mut fs = busbar_contract::yaml::Mapping::new();
+        fs.insert_key("transport", "stdio".into());
+        fs.insert_key("command", "/bin/sh".into());
+        fs.insert_key(
+            "cwd",
             std::env::current_dir()
                 .expect("an absolute fixture cwd")
                 .to_str()
                 .expect("a UTF-8 fixture cwd")
                 .into(),
         );
-        fs.insert(
-            "args".into(),
-            serde_yaml::Value::Sequence(vec!["-c".into(), script.into()]),
+        fs.insert_key(
+            "args",
+            busbar_contract::yaml::Value::Array(vec!["-c".into(), script.into()]),
         );
-        fs.insert(
-            "pin".into(),
-            serde_yaml::from_str("{ mechanism: local_program, key: \"/bin/sh\" }").unwrap(),
+        fs.insert_key(
+            "pin",
+            busbar_contract::yaml::from_str("{ mechanism: local_program, key: \"/bin/sh\" }")
+                .unwrap(),
         );
-        fs.insert(
-            "tools_allow".into(),
-            serde_yaml::from_str(&format!(
+        fs.insert_key(
+            "tools_allow",
+            busbar_contract::yaml::from_str(&format!(
                 "{{ read_file: {{ schema_hash: \"{}\" }} }}",
                 tool_digest()
             ))
             .unwrap(),
         );
-        let mut tools = serde_yaml::Mapping::new();
-        tools.insert("fs".into(), serde_yaml::Value::Mapping(fs));
-        serde_yaml::Value::Mapping(tools)
+        let mut tools = busbar_contract::yaml::Mapping::new();
+        tools.insert_key("fs", busbar_contract::yaml::Value::Map(fs.into()));
+        busbar_contract::yaml::Value::Map(tools.into())
     }
 
     fn text(body: &[u8]) -> String {
@@ -5924,7 +5934,7 @@ mod program_member_supervised {
     use super::tool_door::{rig_tools, send, CALL};
     use crate::root::serve::planes_tests::PUBLISHING;
 
-    fn section(spawns: &std::path::Path) -> serde_yaml::Value {
+    fn section(spawns: &std::path::Path) -> busbar_contract::yaml::Value {
         section_running(format!("echo spawned >> '{}'; exit 1", spawns.display()))
     }
 
@@ -5956,6 +5966,7 @@ mod program_member_supervised {
 #[cfg(all(linked_axis_plane_door, linked_section_pools))]
 mod program_member_ask {
     use axum::http::StatusCode;
+    use busbar_contract::yaml::MappingExt as _;
 
     use super::tool_door::{rig_tools, send, tool_digest, tool_listing, CALL};
     use crate::root::serve::planes_tests::PUBLISHING;
@@ -5977,41 +5988,42 @@ done
         .replace("__LISTING__", &listing)
     }
 
-    fn section(granted: bool) -> serde_yaml::Value {
-        let mut fs = serde_yaml::Mapping::new();
-        fs.insert("transport".into(), "stdio".into());
-        fs.insert("command".into(), "/bin/sh".into());
-        fs.insert(
-            "cwd".into(),
+    fn section(granted: bool) -> busbar_contract::yaml::Value {
+        let mut fs = busbar_contract::yaml::Mapping::new();
+        fs.insert_key("transport", "stdio".into());
+        fs.insert_key("command", "/bin/sh".into());
+        fs.insert_key(
+            "cwd",
             std::env::current_dir()
                 .expect("an absolute fixture cwd")
                 .to_str()
                 .expect("a UTF-8 fixture cwd")
                 .into(),
         );
-        fs.insert(
-            "args".into(),
-            serde_yaml::Value::Sequence(vec!["-c".into(), script().into()]),
+        fs.insert_key(
+            "args",
+            busbar_contract::yaml::Value::Array(vec!["-c".into(), script().into()]),
         );
-        fs.insert(
-            "pin".into(),
-            serde_yaml::from_str("{ mechanism: local_program, key: \"/bin/sh\" }").unwrap(),
+        fs.insert_key(
+            "pin",
+            busbar_contract::yaml::from_str("{ mechanism: local_program, key: \"/bin/sh\" }")
+                .unwrap(),
         );
-        fs.insert(
-            "grants".into(),
-            serde_yaml::from_str(&format!("{{ sampling: {granted} }}")).unwrap(),
+        fs.insert_key(
+            "grants",
+            busbar_contract::yaml::from_str(&format!("{{ sampling: {granted} }}")).unwrap(),
         );
-        fs.insert(
-            "tools_allow".into(),
-            serde_yaml::from_str(&format!(
+        fs.insert_key(
+            "tools_allow",
+            busbar_contract::yaml::from_str(&format!(
                 "{{ read_file: {{ schema_hash: \"{}\" }} }}",
                 tool_digest()
             ))
             .unwrap(),
         );
-        let mut tools = serde_yaml::Mapping::new();
-        tools.insert("fs".into(), serde_yaml::Value::Mapping(fs));
-        serde_yaml::Value::Mapping(tools)
+        let mut tools = busbar_contract::yaml::Mapping::new();
+        tools.insert_key("fs", busbar_contract::yaml::Value::Map(fs.into()));
+        busbar_contract::yaml::Value::Map(tools.into())
     }
 
     async fn call(

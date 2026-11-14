@@ -8,14 +8,15 @@ use crate::root::serve::plane_mcp_door::tool_door::{
     send, send_as, try_rig_tools, Rig, TlsToolServer, CALL,
 };
 use axum::http::StatusCode;
-use serde_yaml::Value;
+use busbar_contract::yaml::Value;
+use busbar_contract::yaml::ValueExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 fn member(server: &TlsToolServer) -> Value {
     let mut tools = server.section();
-    tools["fs"]["allow_private"] = Value::Bool(true);
-    tools["fs"]["tls"] = serde_yaml::to_value(serde_json::json!({
+    *tools.at_mut("fs").at_mut("allow_private") = Value::Bool(true);
+    *tools.at_mut("fs").at_mut("tls") = busbar_contract::yaml::to_value(serde_json::json!({
         "ca_cert_pem": server.ca_pem,
     }))
     .unwrap();
@@ -98,17 +99,18 @@ async fn member_ca_does_not_allow_missing_wrong_roots_or_a_wrong_spki() {
     let (instance, tools) = match case.as_str() {
         "missing" => {
             let mut tools = server.section();
-            tools["fs"]["allow_private"] = Value::Bool(true);
+            *tools.at_mut("fs").at_mut("allow_private") = Value::Bool(true);
             ("member-ca-missing-root", tools)
         }
         "wrong-root" => {
             let mut tools = member(&server);
-            tools["fs"]["tls"]["ca_cert_pem"] = Value::String(other.ca_pem.clone());
+            *tools.at_mut("fs").at_mut("tls").at_mut("ca_cert_pem") =
+                Value::Text(other.ca_pem.clone());
             ("member-ca-wrong-root", tools)
         }
         "wrong-spki" => {
             let mut tools = member(&server);
-            tools["fs"]["pin"]["key"] = Value::String(other.pin.clone());
+            *tools.at_mut("fs").at_mut("pin").at_mut("key") = Value::Text(other.pin.clone());
             ("member-ca-wrong-spki", tools)
         }
         _ => unreachable!(),
@@ -169,11 +171,12 @@ impl IdentityEnv {
     }
 
     fn configure(&self, tools: &mut Value) {
-        tools["fs"]["client_identity"] = serde_yaml::to_value(serde_json::json!({
-            "cert": super::fill_reference(&self.certificate),
-            "key": super::fill_reference(&self.key),
-        }))
-        .expect("ordinary identity secret references");
+        *tools.at_mut("fs").at_mut("client_identity") =
+            busbar_contract::yaml::to_value(serde_json::json!({
+                "cert": super::fill_reference(&self.certificate),
+                "key": super::fill_reference(&self.key),
+            }))
+            .expect("ordinary identity secret references");
     }
 }
 
@@ -242,7 +245,8 @@ async fn member_ca_is_scoped_to_members_and_separately_built_root_owners() {
             .parse()
             .unwrap();
         let tools =
-            serde_yaml::from_str(&std::env::var("BUSBAR_TLS_OTHER_TOOLS").unwrap()).unwrap();
+            busbar_contract::yaml::from_str(&std::env::var("BUSBAR_TLS_OTHER_TOOLS").unwrap())
+                .unwrap();
         let other = root_rig("member-ca-isolation-other-owner", port, tools)
             .await
             .unwrap();
@@ -257,8 +261,8 @@ async fn member_ca_is_scoped_to_members_and_separately_built_root_owners() {
     let _one = crate::root::PUBLISHING.lock().await;
     let mut server = TlsToolServer::member_ca_fixture("127.0.0.1", false, false).await;
     let mut tools = member(&server);
-    tools["other"] = server.section()["fs"].clone();
-    tools["other"]["allow_private"] = Value::Bool(true);
+    *tools.at_mut("other") = server.section().at("fs").clone();
+    *tools.at_mut("other").at_mut("allow_private") = Value::Bool(true);
     let first = root_rig("member-ca-isolation-first", server.port, tools)
         .await
         .unwrap();
@@ -269,11 +273,11 @@ async fn member_ca_is_scoped_to_members_and_separately_built_root_owners() {
     refused_before_http(&first, &mut server, "other_read_file").await;
 
     let mut untrusted = server.section();
-    untrusted["fs"]["allow_private"] = Value::Bool(true);
+    *untrusted.at_mut("fs").at_mut("allow_private") = Value::Bool(true);
 
     let before = server.http_bytes.load(Ordering::SeqCst);
     let port = server.port;
-    let tools = serde_yaml::to_string(&untrusted).unwrap();
+    let tools = busbar_contract::yaml::to_string(&untrusted).unwrap();
     let output = tokio::task::spawn_blocking(move || {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST.split_once("::").unwrap().1, "--nocapture"])
@@ -357,7 +361,7 @@ async fn member_ca_is_not_inherited_by_another_declared_need_on_the_same_connect
     let _one = crate::root::PUBLISHING.lock().await;
     let mut server = TlsToolServer::member_ca_fixture("127.0.0.1", false, false).await;
     let tools = member(&server);
-    let target = tools["fs"]["url"].as_str().unwrap().to_string();
+    let target = tools.at("fs").at("url").as_str().unwrap().to_string();
     let rig = root_rig("member-ca-need-boundary", server.port, tools)
         .await
         .unwrap();

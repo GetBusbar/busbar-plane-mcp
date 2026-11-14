@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use busbar_contract::abi::mechanism::call::{Blob, Outcome as AbiOutcome, BLOB_JSON};
 use busbar_contract::abi::mechanism::lifecycle::RefreshIn;
 use busbar_contract::abi::plane::PlaneRefreshOut;
+use busbar_contract::yaml::ValueExt as _;
 use http_body_util::BodyExt as _;
 
 use super::tool_door::{protocol_version, surface, tool_digest, Rig, TlsToolServer};
@@ -102,17 +103,17 @@ async fn read_until(
     want(heard)
 }
 
-fn section_with(server: &TlsToolServer, extra: &[&str]) -> serde_yaml::Value {
+fn section_with(server: &TlsToolServer, extra: &[&str]) -> busbar_contract::yaml::Value {
     let mut section = server.section();
     for name in extra {
-        section["fs"]["tools_allow"][*name] =
-            serde_yaml::to_value(serde_json::json!({ "schema_hash": tool_digest() }))
+        *section.at_mut("fs").at_mut("tools_allow").at_mut(*name) =
+            busbar_contract::yaml::to_value(serde_json::json!({ "schema_hash": tool_digest() }))
                 .expect("an approval");
     }
     section
 }
 
-fn refresh(rig: &Rig, section: &serde_yaml::Value) {
+fn refresh(rig: &Rig, section: &busbar_contract::yaml::Value) {
     let settings = serde_json::to_vec(section).expect("json");
     let mut frame = Frame::new(
         RefreshIn {
