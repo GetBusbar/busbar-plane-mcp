@@ -52,9 +52,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "a425d51fae7c535f6558ddb072a6c8ac1a38e5e2" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "a425d51fae7c535f6558ddb072a6c8ac1a38e5e2" }
-"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "a425d51fae7c535f6558ddb072a6c8ac1a38e5e2" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
+"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
 "busbar-transport-http" = { "git" = "https://github.com/GetBusbar/busbar-transport-http", "rev" = "21c84b7e3228930f7b5994a97df485cbba1c25e6" }
 "busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "d6fec0a84363c1508e40484ef545b265ce9a940a" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
@@ -135,8 +135,8 @@ url = "2"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1"
 zeroize = "1"
-"busbar-kernel" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "a425d51fae7c535f6558ddb072a6c8ac1a38e5e2" }
-"busbar-store-memory" = { "git" = "https://github.com/GetBusbar/busbar-store-memory", "rev" = "6a2dbaa95ed42b5f809f1d2ca55c872554fe274a" }
+"busbar-kernel" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
+"busbar-store-memory" = { "git" = "https://github.com/GetBusbar/busbar-store-memory", "rev" = "528cf1ed00eea4787b01c033b2f631aa7d1b66b1" }
 "metrics-exporter-prometheus" = { "default-features" = false, "version" = "0.18.3" }
 "serde_yaml" = { "package" = "serde_yaml_ng", "version" = "0.10" }
 "tikv-jemalloc-ctl" = "0.6"
