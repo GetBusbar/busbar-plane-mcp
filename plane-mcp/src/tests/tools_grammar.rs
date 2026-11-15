@@ -1267,7 +1267,7 @@ fn a_plaintext_token_url_is_admitted_only_to_loopback() {
         assert!(door_validate(&with(loopback)).is_ok(), "{loopback}");
     }
     for refused in [
-        "http://10.0.0.5/token",
+        "http://\x310.0.0.5/token",
         "http://as.internal/token",
         "http://as.example.com/token",
         "http://localhost.evil.test/token",

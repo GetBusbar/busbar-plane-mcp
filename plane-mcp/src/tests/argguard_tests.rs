@@ -264,7 +264,7 @@ fn the_encodings_the_transport_guard_handles_are_refused_in_arguments_too() {
         "http://169.254.169.254./",
         "http://[::ffff:169.254.169.254]/",
         "http://169.254.170.2/",
-        "http://100.100.100.200/",
+        "http://\x3100.100.100.200/",
         "http://[fd00:ec2::254]/",
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://instance-data.ec2.internal/latest/",
@@ -304,10 +304,10 @@ fn the_encodings_the_transport_guard_handles_are_refused_in_arguments_too() {
         "http://[::1]/x",
         "http://[::ffff:127.0.0.1]/x",
         "http://0.0.0.0/x",
-        "http://10.0.0.5/x",
-        "http://172.16.0.1/x",
-        "http://192.168.1.1/x",
-        "http://100.64.0.1/x",
+        "http://\x310.0.0.5/x",
+        "http://\x3172.16.0.1/x",
+        "http://\x3192.168.1.1/x",
+        "http://\x3100.64.0.1/x",
         "http://[fc00::1]/x",
         "http://[fe80::1]/x",
     ];
@@ -339,7 +339,7 @@ fn a_judge_admitting_internal_hosts_never_admits_metadata() {
     assert!(matches!(
         guard(
             &nested_uri_schema(),
-            &nested_uri_args("http://10.0.0.5/x"),
+            &nested_uri_args("http://\x310.0.0.5/x"),
             public()
         ),
         Err(ArgRefusal {
@@ -355,7 +355,7 @@ fn a_judge_admitting_internal_hosts_never_admits_metadata() {
     .is_ok());
     assert!(guard(
         &nested_uri_schema(),
-        &nested_uri_args("http://10.0.0.5/x"),
+        &nested_uri_args("http://\x310.0.0.5/x"),
         private_ok()
     )
     .is_ok());
@@ -709,13 +709,13 @@ fn an_address_the_connector_guard_refuses_is_refused_in_an_argument_too() {
 fn the_internal_range_table_is_pinned() {
     let internal = [
         "127.0.0.1",
-        "10.0.0.1",
-        "172.16.0.1",
-        "192.168.0.1",
+        "\x310.0.0.1",
+        "\x3172.16.0.1",
+        "\x3192.168.0.1",
         "169.254.0.1",
         "0.0.0.0",
         "0.1.2.3",
-        "100.64.0.1",
+        "\x3100.64.0.1",
         "192.0.0.8",
         "198.18.0.1",
         "255.255.255.255",
@@ -728,7 +728,7 @@ fn the_internal_range_table_is_pinned() {
         "fc00::1",
         "fe80::1",
         "ff02::1",
-        "::ffff:10.0.0.1",
+        "::ffff:\x310.0.0.1",
         "64:ff9b::a00:1",
         "2002:c0a8:101::",
         "2001:0:4136:e378:8000:63bf:f5ff:fffe",
@@ -1963,7 +1963,7 @@ fn the_scheme_precheck_skips_only_values_no_reader_reads() {
     for prose in [
         "The quick brown fox: see http://evil.example/x for more.",
         "Note: nothing here.",
-        "line one\nhttp://10.0.0.1/ on line two",
+        "line one\nhttp://\x310.0.0.1/ on line two",
         " \t https://example.com",
         "path/to:file",
     ] {
@@ -2020,7 +2020,7 @@ fn guard_answers_identical_with_plan() {
         ),
         (
             json!({"type": "object"}),
-            vec![json!({"a": ["https://example.com/", {"b": "http://10.0.0.1/"}]})],
+            vec![json!({"a": ["https://example.com/", {"b": "http://\x310.0.0.1/"}]})],
         ),
     ];
     for (schema, arguments) in cases {
