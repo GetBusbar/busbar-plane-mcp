@@ -94,6 +94,8 @@ mod ask;
     )
 )]
 mod call;
+/// What the plane keeps per line carrier: its revision, its live asks, its subscriptions.
+mod carrier;
 mod catalogue;
 // busbar:request-path
 #[cfg_attr(
@@ -168,6 +170,8 @@ mod describe;
 mod identity;
 /// The upstream session ladder: a member that refuses the stateless revision is reached by opening a session.
 mod ladder;
+/// The line carrier's own meanings: the stdio-era verbs, the answers to busbar's asks, the live ask.
+mod line;
 /// `open` is the plane's migration: older settings converted, core config handed over.
 mod migrate;
 // busbar:request-path
@@ -226,6 +230,10 @@ mod session;
 /// The session revisions on records: arrival rules, the session record, lowering and the legacy stream's words.
 mod sessions;
 // busbar:request-path
+/// The line carrier's lines, before and after the one dispatch.
+mod line_flow;
+/// `subscriptions/listen` on HTTP and on a line.
+mod listen_flow;
 #[cfg_attr(
     not(test),
     deny(
@@ -242,6 +250,10 @@ mod sessions;
     )
 )]
 mod statement;
+/// `subscriptions/listen`'s state machine.
+mod subscribe;
+/// The tasks extension's flow: create, run, park, `tasks/get`, `tasks/update`, `tasks/cancel`.
+mod task_flow;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -310,6 +322,8 @@ mod tool_ops;
     )
 )]
 mod tool_scope;
+/// SEP-2663 tasks on core's records: the task's state, shapes and transitions, pure.
+mod tool_tasks;
 mod tools_config;
 /// What a registered server was last seen to offer, judged against what was approved, and the admin views.
 mod trust;
@@ -387,6 +401,7 @@ impl Open for Mcp {
             catalogue,
             resource: settled.resource,
             public_url: settled.public_url,
+            carriers: carrier::Carriers::default(),
             converted,
             ungoverned_stream_noted: std::sync::atomic::AtomicBool::new(false),
         })

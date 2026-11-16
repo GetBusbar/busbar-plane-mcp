@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE LINE CARRIER ON THE PLANE (IF 12.23): what a line is before it is an MCP request. Each line of the
+//! process's stdin is its own request session; every meaning a line has beyond the one dispatch is read here,
+//! against the state the plane keeps per carrier ([`crate::carrier`]):
+//!
+//! - a line that ANSWERS one of busbar's own asks leads to the next ask (written with EMIT, the line itself
+//!   answered with nothing) or, once every ask is answered, to the retry: the request as the caller sent it,
+//!   carrying the answers, which then goes through the whole dispatch under the caller's own id;
+//! - a `notifications/cancelled` drops the asks its request was waiting on;
+//! - the stdio-era verbs (`initialize` negotiating a session revision, `ping`, and the refusals of the verbs the
+//!   carrier does not carry) are answered here, and a session revision, once negotiated, is kept per carrier:
+//!   each following line is raised into the stateless shape and its answer lowered;
+//! - an `input_required` answer is not answered but livened: its asks become requests busbar writes on the
+//!   carrier.
+//!
+//! Nothing here is written outside an answer or an EMIT; the plane never owns the writer.
+
+use std::borrow::Cow;
+
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::host::{Host, HostExt};
+use busbar_plugin_abi::records::Out;
+use serde_json::Value;
+
+use crate::adapt::{self, Lowered};
+use crate::carrier::Live;
+use crate::line::{self, Era};
+use crate::revision::Revision;
+use crate::session::Call;
+use crate::wire;
+use crate::Mcp;
+
+/// A line body is one line: a body that spans lines is written compact.
+#[must_use]
+pub(crate) fn one_line(body: &[u8]) -> Cow<'_, [u8]> {
+    if !body.contains(&b'\n') {
+        return Cow::Borrowed(body);
+    }
+    match crate::codec::wire_json::parse(body) {
+        Ok(value) => Cow::Owned(crate::codec::json(&value)),
+        Err(_) => Cow::Borrowed(body),
+    }
+}
+
+/// An answer lowered into the revision the carrier negotiated: the answer's own bytes, or, for a result that
+/// revision cannot express, an error under the request's id.
+#[must_use]
+pub(crate) fn lowered(body: &[u8], revision: Revision, id: &Value) -> Vec<u8> {
+    if revision == Revision::R2026_07_28 {
+        return body.to_vec();
+    }
+    match adapt::lower_answer(body) {
+        Some(Lowered::Unchanged) | None => body.to_vec(),
+        Some(Lowered::Spliced(bytes)) => bytes,
+        Some(Lowered::Inexpressible) => busbar_contract::jsonrpc::error_bytes(
+            &crate::codec::json(id),
+            crate::codec::CODE_INTERNAL,
+            "this result cannot be expressed in the revision this session negotiated",
+            None,
+        ),
+    }
+}
+
+impl Mcp {
+    /// READ ONE LINE of carrier `carrier` before the dispatch decides on it. `Ok(true)` = the line is answered
+    /// (its answer, or nothing, written); `Ok(false)` = `value` is the request the dispatch decides on, the
+    /// retry of a livened ask or the line raised into the stateless shape.
+    pub(crate) fn line_arrival(
+        &self,
+        h: &Host,
+        call: &mut Call,
+        value: &mut Option<Value>,
+        out: &mut Out<'_>,
+    ) -> Result<bool, Fail> {
+        let carrier = call.carrier;
+        let now = h.mono_ns();
+        call.now_ns = now;
+        let Some(message) = value.as_mut() else {
+            return Ok(false);
+        };
+        if let Some(reply) = line::reply(message) {
+            return match self.carriers.replied(carrier, reply, now) {
+                Live::Nothing => self.line_answer(call, out, &[]),
+                Live::Ask(ask) => {
+                    wire::emit(out, carrier, &ask)?;
+                    self.line_answer(call, out, &[])
+                }
+                Live::Fallback(body) => self.line_answer(call, out, &body),
+                Live::Retry(retry, round) => {
+                    call.live_round = round;
+                    call.revision = self.carriers.revision(carrier);
+                    call.original = Some(retry.clone());
+                    *message = retry;
+                    Ok(false)
+                }
+            };
+        }
+        if let Some(id) = line::cancelled(message) {
+            self.carriers.cancel(carrier, &id);
+        }
+        match line::era(message) {
+            Era::Dispatch => {}
+            Era::Answer(answer) => {
+                return self.line_answer(call, out, &crate::codec::json(&answer));
+            }
+            Era::Opened(revision, answer) => {
+                self.carriers.set_revision(carrier, revision);
+                return self.line_answer(call, out, &crate::codec::json(&answer));
+            }
+        }
+        let stateless = message
+            .pointer("/params/_meta")
+            .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))
+            .is_some();
+        if let Some(revision) = self.carriers.revision(carrier).filter(|_| !stateless) {
+            if adapt::raise(message).is_some() {
+                call.revision = Some(revision);
+            }
+        }
+        call.original = Some(message.clone());
+        Ok(false)
+    }
+
+    /// Answer a line with `body` (nothing, for a body that is empty).
+    fn line_answer(&self, call: &mut Call, out: &mut Out<'_>, body: &[u8]) -> Result<bool, Fail> {
+        call.answer(out, 200, body)?;
+        Ok(true)
+    }
+
+    /// An `input_required` answer: on a line carrier its asks become requests busbar writes on the carrier (the
+    /// first now, the line answered with nothing); anywhere else, or when the carrier can hold no more, it is
+    /// the request's answer as it is.
+    pub(crate) fn answer_input_required(
+        &self,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        body: &[u8],
+    ) -> Result<(), Fail> {
+        if s.line && s.carrier != 0 {
+            let parsed = crate::codec::wire_json::parse(body).ok();
+            let result = parsed.as_ref().and_then(|v| v.get("result"));
+            let original = s.original.clone();
+            if let (Some(original), Some(result)) = (original, result) {
+                let held = (original, body.to_vec(), s.live_round);
+                if let Some(first) = self.carriers.liven(s.carrier, held, result, s.now_ns) {
+                    wire::emit(out, s.carrier, &first)?;
+                    return s.answer(out, 200, &[]);
+                }
+            }
+        }
+        s.answer(out, 200, body)
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/line_flow_tests.rs"]
+mod tests;

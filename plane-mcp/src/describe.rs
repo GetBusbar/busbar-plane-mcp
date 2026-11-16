@@ -26,8 +26,13 @@ pub const ERRORS: &[u16] = &[7108];
 pub(crate) const INSTANCE_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The methods this plane implements beside the four every plane has: `render` (a core refusal in MCP's error
-/// shape) and `demux` (which attachment of a member's channel an inbound message belongs to).
-pub(crate) const METHODS: u64 = plane::REQUIRED | plane::M_RENDER | plane::M_DEMUX;
+/// shape), `demux` (which attachment of a member's channel an inbound message belongs to) and `admin` (the line
+/// carriers' tick, and the end of a carrier).
+pub(crate) const METHODS: u64 = plane::REQUIRED | plane::M_RENDER | plane::M_DEMUX | plane::M_ADMIN;
+
+/// How often core calls `admin(ADMIN_TICK)`, in seconds: what the line carriers' asks, subscriptions and
+/// keepalives are stepped on.
+pub(crate) const TICK_S: u64 = 1;
 
 /// `RouteRec.methods` bits (the transport method encoding, IF §8.6 / §12.26).
 const GET: u32 = 1;
@@ -164,5 +169,6 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         };
         d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
     }
+    d.item(tag::D_TICK_S, &TICK_S.to_le_bytes());
     d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
 }

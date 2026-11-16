@@ -131,3 +131,10 @@ fn the_declares_file_holds_no_diagnostics() {
         })
     );
 }
+
+/// The line carriers' tick and carrier end are `admin` calls: the plane declares the method and its period.
+#[test]
+fn the_plane_declares_admin_and_its_tick() {
+    assert_eq!(METHODS & plane::M_ADMIN, plane::M_ADMIN);
+    assert_eq!(crate::describe::TICK_S, 1);
+}
