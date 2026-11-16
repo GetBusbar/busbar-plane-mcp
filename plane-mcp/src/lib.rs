@@ -239,6 +239,7 @@ mod revision;
     reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod reads;
+mod roots;
 #[cfg_attr(
     not(test),
     deny(

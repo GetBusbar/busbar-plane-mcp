@@ -153,6 +153,8 @@ struct ProbeJob {
 pub struct Call {
     admin: Option<AdminJob>,
     probe: Option<ProbeJob>,
+    /// The caller's roots epoch, read with the first round of answers (0 = never moved).
+    roots_epoch: u64,
     stage: Stage,
     line: bool,
     principal: String,
@@ -195,6 +197,7 @@ impl Call {
         Call {
             admin: None,
             probe: None,
+            roots_epoch: 0,
             stage: Stage::Answered,
             line,
             principal,
@@ -488,9 +491,15 @@ impl Plane for Mcp {
                 }
                 return Ok(call);
             }
-            Disposition::Notice { .. } => {
+            Disposition::Notice { method } => {
                 call.stage = Stage::Answered;
                 call.responded = true;
+                if crate::roots::announces(method) {
+                    // The caller's roots moved: a fresh epoch, so every ask sealed under the old one is stale.
+                    let epoch =
+                        crate::roots::moved(h.random::<8>().map_err(|_| Fail::unsupported())?);
+                    wire::store_caller(out, crate::roots::KEY, &epoch, crate::roots::TTL_S)?;
+                }
                 if line {
                     wire::respond_line(out, &[])?;
                 } else {
@@ -1039,6 +1048,9 @@ impl Mcp {
                 call.trusts.push((entry.server.clone(), entry.tool.clone()));
                 call.waiting |= wait::TRUST;
             }
+            // The epoch an ask state is sealed under, and a presented one is judged against.
+            wire::lookup_caller(out, crate::roots::KEY)?;
+            call.waiting |= wait::LOOKUP;
             if let Some(state) = params
                 .as_ref()
                 .and_then(|p| p.get("requestState"))
@@ -1136,7 +1148,12 @@ impl Mcp {
                         let value = usize::try_from(head.key_len)
                             .ok()
                             .and_then(|n| tail.get(n..));
-                        if let (Some(value), Some((id, _))) = (value, s.loaded.as_ref()) {
+                        let key = usize::try_from(head.key_len)
+                            .ok()
+                            .and_then(|n| tail.get(..n));
+                        if key == Some(crate::roots::KEY.as_bytes()) {
+                            s.roots_epoch = value.map_or(0, crate::roots::epoch);
+                        } else if let (Some(value), Some((id, _))) = (value, s.loaded.as_ref()) {
                             if let Ok(state) = serde_json::from_slice::<AskState>(value) {
                                 let id = id.clone();
                                 s.loaded = Some((id, state));
@@ -1252,6 +1269,7 @@ impl Mcp {
         let loaded = s.loaded.clone();
         let principal = s.principal.clone();
         let now = s.now;
+        let roots_epoch = s.roots_epoch;
         let mut seal_state = (Vec::new(), None);
         let admission = {
             let mut ask = |entry: &ToolEntry, digest: &str| {
@@ -1261,8 +1279,15 @@ impl Mcp {
                     minted: Vec::new(),
                     redeemed: None,
                 };
-                let decision =
-                    self.decide_ask(entry, params.as_ref(), digest, &principal, now, &mut seal);
+                let decision = self.decide_ask(
+                    entry,
+                    params.as_ref(),
+                    digest,
+                    &principal,
+                    now,
+                    roots_epoch,
+                    &mut seal,
+                );
                 seal_state = (seal.minted, seal.redeemed);
                 decision
             };
@@ -1323,6 +1348,7 @@ impl Mcp {
         args_digest: &str,
         principal: &str,
         now: u64,
+        roots_epoch: u64,
         seal: &mut RecordSeal<'_>,
     ) -> AskDecision {
         let cap = self
@@ -1355,7 +1381,7 @@ impl Mcp {
             capability: &entry.namespaced,
             generation: self.catalogue.generation(),
             now,
-            roots_epoch: 0,
+            roots_epoch,
         };
         crate::ask::decide_digesting(
             &entry.ask_caller,
@@ -1793,7 +1819,7 @@ impl Mcp {
             capability: &admitted.entry.namespaced,
             generation: self.catalogue.generation(),
             now: s.now,
-            roots_epoch: 0,
+            roots_epoch: s.roots_epoch,
         };
         let state =
             crate::ask::relay_state_for(bind, &admitted.sent_digest, leg, ASK_TTL_S, &mut seal);
