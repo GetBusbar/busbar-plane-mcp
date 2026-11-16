@@ -508,20 +508,20 @@ pub struct Bind<'a> {
 /// The digest of a request's arguments: SHA-256 over their serialisation (key-ordered), hex.
 ///
 /// The serialisation is streamed into the hash through a stack buffer (no copy of the arguments
-/// is built), and the hash is ring's, which uses the CPU's SHA-256 instructions; the bytes hashed
+/// is built), and the hash uses the swappable crypto facade; the bytes hashed
 /// and the hex answered are `sha256_hex(&serde_json::to_vec(arguments).unwrap_or_default())`'s.
 #[must_use]
 pub fn digest_arguments(arguments: &Value) -> String {
     crate::probe::tick(crate::probe::Derive::ArgumentsDigest);
     let mut hashing = Hashing {
-        context: ring::digest::Context::new(&ring::digest::SHA256),
+        context: busbar_contract::crypto::Sha256::new(),
         buf: [0; HASHING_CHUNK],
         len: 0,
     };
     let digest = match serde_json::to_writer(&mut hashing, arguments) {
         Ok(()) => hashing.finish(),
         // As `to_vec(..).unwrap_or_default()`: a serialisation that fails hashes nothing.
-        Err(_) => ring::digest::digest(&ring::digest::SHA256, b""),
+        Err(_) => busbar_contract::crypto::sha256(b""),
     };
     lower_hex(digest.as_ref())
 }
@@ -532,13 +532,13 @@ const HASHING_CHUNK: usize = 512;
 /// A writer hashing what is written, in [`HASHING_CHUNK`] pieces (serde_json writes a value in
 /// many small pieces; one hash update each would cost more than the copy).
 struct Hashing {
-    context: ring::digest::Context,
+    context: busbar_contract::crypto::Sha256,
     buf: [u8; HASHING_CHUNK],
     len: usize,
 }
 
 impl Hashing {
-    fn finish(mut self) -> ring::digest::Digest {
+    fn finish(mut self) -> [u8; 32] {
         self.context.update(&self.buf[..self.len]);
         self.context.finish()
     }

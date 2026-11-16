@@ -39,8 +39,6 @@ indexmap = { workspace = true }
 foldhash = { workspace = true }
 # The fleet's ECMA-262 property-pattern matcher; no schema/format validation of tool arguments.
 jsonschema = { workspace = true }
-# SHA-256 of a call's arguments on the request path and of the settings bag (the catalogue generation).
-ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
