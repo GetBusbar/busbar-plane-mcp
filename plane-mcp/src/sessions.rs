@@ -31,15 +31,15 @@ pub(crate) const MAX_SUBSCRIPTIONS: usize = 256;
 /// The ceiling on one subscribed uri, in bytes.
 pub(crate) const MAX_URI_BYTES: usize = 2048;
 
+/// The declared error number raised when a legacy stream opens on the ungoverned chain (`docs/diagnostics.json`).
+pub(crate) const UNGOVERNED_STREAM: u16 = 7108;
+
 /// The status of a session that is not the caller's (unknown, ended, expired, or another owner's).
 pub(crate) const STATUS_NOT_FOUND: u32 = 404;
 /// The status of a session request whose version header disagrees with its session.
 pub(crate) const STATUS_BAD_REQUEST: u32 = 400;
 /// The status of a verb a session's endpoint does not serve as it came.
 pub(crate) const STATUS_METHOD_NOT_ALLOWED: u32 = crate::statement::STATUS_METHOD_NOT_ALLOWED;
-
-/// The key suffix of the mailbox entry that tells a legacy stream its session ended.
-const END_SUFFIX: &str = "~end";
 
 /// The record key of one session.
 pub(crate) fn session_key(id: &str) -> String {
@@ -56,24 +56,20 @@ pub(crate) fn mailbox_key(id: &str, now_ns: u64, salt: &str, seq: u32) -> String
     format!("lg/{id}/{now_ns:020}-{salt}-{seq:04}")
 }
 
-/// The key of the mailbox entry that ends a legacy stream.
-pub(crate) fn mailbox_end_key(id: &str) -> String {
-    format!("lg/{id}/{END_SUFFIX}")
-}
-
-/// Whether a mailbox key is the end entry.
-pub(crate) fn is_end_key(key: &str) -> bool {
-    key.ends_with(END_SUFFIX)
-}
-
 /// 128 bits as 32 lower-case hex digits: a session id.
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    todo!()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 /// Whether `id` is the shape [`hex`] of 16 bytes writes (anything else is no session, and never a key).
 pub(crate) fn valid_id(id: &str) -> bool {
-    todo!()
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// What a session is: its revision, how it is carried, and the two things its own verbs keep.
@@ -182,7 +178,65 @@ pub(crate) fn arrive(
     version: Option<&str>,
     body: Option<&Value>,
 ) -> Arrival {
-    todo!()
+    let session = session.filter(|s| !s.is_empty());
+    let known = |id: &str, carriage: Carriage, then: Then| {
+        if valid_id(id) {
+            Arrival::Session {
+                id: id.to_owned(),
+                carriage,
+                header: version.map(str::to_owned),
+                then,
+            }
+        } else {
+            Arrival::Unknown
+        }
+    };
+    match verb {
+        "GET" => {
+            let streams = accept.is_some_and(|a| a.contains("text/event-stream"));
+            if streams && session.is_none() && revision::sessionless_get_streams(version) {
+                Arrival::OpenStream
+            } else {
+                Arrival::NotAllowed
+            }
+        }
+        "DELETE" => match session {
+            Some(id) => known(id, Carriage::Endpoint, Then::Delete),
+            None => Arrival::NotAllowed,
+        },
+        "POST" => {
+            let at = adapt::message_session_of(Some(query));
+            let kind = match body {
+                Some(value) => adapt::classify_post(value, session, at),
+                None if at.is_some() => PostKind::EventStreamMessage,
+                None if session.is_some() => PostKind::InSession,
+                None => PostKind::Stateless,
+            };
+            match (kind, body) {
+                (PostKind::Initialize, Some(value)) => match crate::tool_arrival::request(value) {
+                    Ok(busbar_contract::jsonrpc::Envelope::Request { id, .. }) => Arrival::Open {
+                        id,
+                        requested: value
+                            .pointer("/params/protocolVersion")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    },
+                    Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => Arrival::Notice,
+                    Err(refusal) => Arrival::Rejected(refusal),
+                },
+                (PostKind::InSession, _) => known(
+                    session.unwrap_or_default(),
+                    Carriage::Endpoint,
+                    Then::Message,
+                ),
+                (PostKind::EventStreamMessage, _) => {
+                    known(at.unwrap_or_default(), Carriage::Address, Then::Message)
+                }
+                _ => Arrival::Stateless,
+            }
+        }
+        _ => Arrival::NotAllowed,
+    }
 }
 
 /// Whether the session record may be served on this carriage and header: the address carries exactly
@@ -193,7 +247,16 @@ pub(crate) fn admits(
     carriage: Carriage,
     header: Option<&str>,
 ) -> Result<Revision, u32> {
-    todo!()
+    let Some(revision) = rec.revision() else {
+        return Err(STATUS_NOT_FOUND);
+    };
+    if rec.legacy != (carriage == Carriage::Address) {
+        return Err(STATUS_NOT_FOUND);
+    }
+    if carriage == Carriage::Endpoint && revision::header_disagrees(revision, header) {
+        return Err(STATUS_BAD_REQUEST);
+    }
+    Ok(revision)
 }
 
 /// What a message in a session is.
@@ -225,7 +288,54 @@ pub(crate) enum Step {
 
 /// Reads one message of a session. `legacy` = it arrived at the message address.
 pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
-    todo!()
+    let Some(mut value) = message else {
+        return Step::Refuse(Refusal {
+            status: STATUS_BAD_REQUEST,
+            id: None,
+            code: busbar_contract::jsonrpc::PARSE_ERROR,
+            message: "The body is not JSON.".to_owned(),
+            data: None,
+        });
+    };
+    if value.get("method").is_none() {
+        // A client's response to a request of the server's.
+        return Step::Accepted;
+    }
+    let (id, method) = match crate::tool_arrival::request(&value) {
+        Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => return Step::Accepted,
+        Ok(busbar_contract::jsonrpc::Envelope::Request { id, method }) => (id, method),
+        Err(refusal) => return Step::Refuse(refusal),
+    };
+    if legacy && method == adapt::METHOD_INITIALIZE {
+        return Step::Initialize { id };
+    }
+    match adapt::session_method(Some(&method), true) {
+        SessionMethod::Accept => Step::Accepted,
+        SessionMethod::Ping => Step::Ping(id),
+        SessionMethod::Dispatch => {
+            if adapt::raise(&mut value).is_none() {
+                return Step::Refuse(Refusal {
+                    status: STATUS_BAD_REQUEST,
+                    id: Some(id),
+                    code: crate::codec::CODE_INVALID_PARAMS,
+                    message: "`params` must be an object when present.".to_owned(),
+                    data: None,
+                });
+            }
+            Step::Dispatch(Box::new(value))
+        }
+        SessionMethod::Session => {
+            let params = value.get_mut("params").map(Value::take);
+            Step::State { id, method, params }
+        }
+        SessionMethod::NotFound => Step::Refuse(Refusal {
+            status: 200,
+            id: Some(id),
+            code: crate::codec::CODE_METHOD_NOT_FOUND,
+            message: format!("Method `{method}` is not implemented by this server."),
+            data: None,
+        }),
+    }
 }
 
 /// What a session's own verb did to its record, and the answer it gives.
@@ -235,7 +345,46 @@ pub(crate) fn state_verb(
     method: &str,
     params: Option<&Value>,
 ) -> Result<Vec<u8>, Refusal> {
-    todo!()
+    let invalid = |message: &str| Refusal {
+        status: 200,
+        id: Some(id.clone()),
+        code: crate::codec::CODE_INVALID_PARAMS,
+        message: message.to_owned(),
+        data: None,
+    };
+    match method {
+        "resources/subscribe" | "resources/unsubscribe" => {
+            let uri = params
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| invalid("`params.uri` must be a non-empty string."))?;
+            if uri.len() > MAX_URI_BYTES {
+                return Err(invalid("`params.uri` is longer than this server keeps."));
+            }
+            if method == "resources/subscribe" {
+                if !rec.subs.iter().any(|s| s == uri) {
+                    if rec.subs.len() >= MAX_SUBSCRIPTIONS {
+                        return Err(invalid(
+                            "This session already holds the most subscriptions.",
+                        ));
+                    }
+                    rec.subs.push(uri.to_owned());
+                }
+            } else {
+                rec.subs.retain(|s| s != uri);
+            }
+        }
+        _ => {
+            let level = params
+                .and_then(|p| p.get("level"))
+                .and_then(Value::as_str)
+                .filter(|l| !l.is_empty())
+                .ok_or_else(|| invalid("`params.level` must be a non-empty string."))?;
+            rec.log = Some(level.to_owned());
+        }
+    }
+    Ok(empty_result(id))
 }
 
 /// A JSON-RPC answer whose result is the empty object.
@@ -250,14 +399,47 @@ pub(crate) fn initialize_answer(
     discovery: &[u8],
     revision: Revision,
 ) -> Option<Vec<u8>> {
-    todo!()
+    let answer: Value = serde_json::from_slice(discovery).ok()?;
+    let result = adapt::initialize_result(answer.get("result")?, revision);
+    Some(busbar_contract::jsonrpc::result_bytes(
+        &crate::codec::json(id),
+        &crate::codec::json(&result),
+    ))
 }
 
 /// The status and body a session's client receives for one dispatch answer: the result in the session
 /// revision's shape (one it cannot carry becomes an error), every JSON-RPC answer at `200` but a
 /// malformed message, which keeps its refusal status.
 pub(crate) fn lowered(status: u32, body: &[u8]) -> (u32, Vec<u8>) {
-    todo!()
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return (status, body.to_vec());
+    };
+    let Some(envelope) = parsed.as_object().filter(|o| o.contains_key("jsonrpc")) else {
+        return (status, body.to_vec());
+    };
+    let id = envelope.get("id").cloned().unwrap_or(Value::Null);
+    let malformed = envelope
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_i64)
+        .is_some_and(|code| {
+            code == busbar_contract::jsonrpc::PARSE_ERROR
+                || code == crate::codec::CODE_INVALID_REQUEST
+        });
+    let kept = if malformed { status } else { 200 };
+    match adapt::lower_answer(body) {
+        None | Some(adapt::Lowered::Unchanged) => (kept, body.to_vec()),
+        Some(adapt::Lowered::Spliced(spliced)) => (kept, spliced),
+        Some(adapt::Lowered::Inexpressible) => (
+            200,
+            busbar_contract::jsonrpc::error_bytes(
+                &crate::codec::json(&id),
+                crate::codec::CODE_INTERNAL,
+                "This answer needs a revision that this session's revision does not define.",
+                None,
+            ),
+        ),
+    }
 }
 
 /// One answer as the event the legacy stream carries it in.

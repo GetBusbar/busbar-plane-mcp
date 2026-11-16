@@ -403,12 +403,10 @@ fn the_legacy_stream_opens_with_the_endpoint_event_and_carries_answers_as_messag
 }
 
 #[test]
-fn mailbox_keys_order_by_the_clock_and_the_end_key_sorts_last() {
+fn mailbox_keys_order_by_the_clock_then_the_sequence() {
     let early = mailbox_key(ID, 5, "aa", 0);
     let later = mailbox_key(ID, 10, "aa", 0);
-    assert!(early < later);
-    assert!(later < mailbox_end_key(ID));
+    let second = mailbox_key(ID, 10, "aa", 1);
+    assert!(early < later && later < second);
     assert!(early.starts_with(&mailbox_prefix(ID)));
-    assert!(is_end_key(&mailbox_end_key(ID)));
-    assert!(!is_end_key(&early));
 }

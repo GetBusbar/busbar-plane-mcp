@@ -162,7 +162,7 @@ struct ServerInfo {
 /// This server's name and version, as every answer states them.
 const SERVER_INFO: ServerInfo = ServerInfo {
     name: "busbar",
-    version: crate::plane_door::VERSION,
+    version: "1.6.0",
 };
 
 /// An empty JSON object, `{}`.

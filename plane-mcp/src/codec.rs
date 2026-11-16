@@ -54,6 +54,9 @@ pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion
 /// refusal rather than the empty capability set.
 pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 
+/// The `_meta` member a request names a log level in (the frames only a stream carries).
+pub const META_LOGGING_LEVEL: &str = "io.busbar/loggingLevel";
+
 /// The header mirroring the body's `method`. REQUIRED on every request.
 pub const H_MCP_METHOD: &str = "mcp-method";
 /// The header mirroring the target name on methods selected by [`name_source_of`], including task verbs.
@@ -123,8 +126,7 @@ pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let meta = value.get("params").and_then(|p| p.get("_meta"));
     let wants_stream = meta.is_some_and(|m| {
-        m.get(crate::framing::META_LOGGING_LEVEL).is_some()
-            || m.get("progressToken").is_some_and(|t| !t.is_null())
+        m.get(META_LOGGING_LEVEL).is_some() || m.get("progressToken").is_some_and(|t| !t.is_null())
     });
     out.push((
         "accept".to_string(),

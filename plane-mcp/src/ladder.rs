@@ -90,7 +90,8 @@ pub(crate) struct Ladder {
 
 /// Whether the stateless attempt's answer says the member needs a session.
 pub(crate) fn begins(status: u32, raw: &[u8]) -> bool {
-    todo!()
+    u16::try_from(status)
+        .is_ok_and(|status| compat::stateless_outcome(status, raw) == StepOutcome::Refused4xx)
 }
 
 fn request_of(call: &OutboundCall) -> OutboundRequest {
@@ -113,7 +114,25 @@ fn call_of(verb: &'static str, request: OutboundRequest) -> OutboundCall {
 impl Ladder {
     /// Begin the climb from the stateless attempt `first` of `template`: the `initialize` to send.
     pub(crate) fn start(template: OutboundCall, first: Answer) -> (Self, Exchange) {
-        todo!()
+        let request = compat::initialize_request(
+            &request_of(&template),
+            &template.target,
+            ASKED,
+            CLIENT_VERSION,
+        );
+        let send = Exchange {
+            exchange: exchange::INITIALIZE,
+            call: call_of("POST", request),
+        };
+        let ladder = Ladder {
+            rung: Rung::Initializing,
+            template,
+            revision: None,
+            session: None,
+            first,
+            held: None,
+        };
+        (ladder, send)
     }
 
     /// The exchange the ladder waits on.
@@ -124,23 +143,76 @@ impl Ladder {
     /// `initialize` was answered (`session` = the `Mcp-Session-Id` its head carried): the member's
     /// revision when it is one this plane speaks, else the stateless answer is the call's.
     pub(crate) fn initialized(&mut self, answer: &Answer, session: Option<&str>) -> Next {
-        todo!()
+        let body = if answer.sse {
+            last_sse_data(&answer.raw)
+        } else {
+            answer.raw.clone()
+        };
+        let offered = (200..300)
+            .contains(&answer.status)
+            .then(|| compat::offered_revision(&body))
+            .flatten();
+        let Some(revision) = offered else {
+            return Next::Settle(self.first.clone());
+        };
+        self.revision = Some(revision);
+        self.session = session.filter(|s| !s.is_empty()).map(str::to_owned);
+        self.rung = Rung::Initialized;
+        let request = compat::initialized_notification(
+            &request_of(&self.template),
+            &self.template.target,
+            revision,
+            self.session.as_deref(),
+        );
+        Next::Send(Exchange {
+            exchange: exchange::INITIALIZED,
+            call: call_of("POST", request),
+        })
     }
 
     /// The notification was answered (or not: a member owes it nothing): the call, lowered.
     pub(crate) fn notified(&mut self) -> Option<Exchange> {
-        todo!()
+        let revision = self.revision?;
+        self.rung = Rung::Calling;
+        let request = compat::lower_request(
+            &request_of(&self.template),
+            &self.template.target,
+            revision,
+            self.session.as_deref(),
+            None,
+        );
+        Some(Exchange {
+            exchange: exchange::CALL,
+            call: call_of("POST", request),
+        })
     }
 
     /// The lowered call was answered: the session is closed, then the answer is the call's.
     pub(crate) fn called(&mut self, answer: Answer) -> Next {
-        todo!()
+        let (Some(revision), Some(session)) = (self.revision, self.session.as_deref()) else {
+            return Next::Settle(answer);
+        };
+        let mut request = compat::lower_request(
+            &request_of(&self.template),
+            &self.template.target,
+            revision,
+            Some(session),
+            None,
+        );
+        request.body.clear();
+        request.headers.retain(|(name, _)| name != "content-type");
+        self.held = Some(answer);
+        self.rung = Rung::Closing;
+        Next::Send(Exchange {
+            exchange: exchange::CLOSE,
+            call: call_of("DELETE", request),
+        })
     }
 
     /// The DELETE was answered, or failed (a member may refuse it: sessions may be undeletable): the
     /// held answer is the call's.
     pub(crate) fn closed(&mut self) -> Option<Answer> {
-        todo!()
+        self.held.take()
     }
 
     /// The ladder's stateless answer, for a rung that failed before the call was sent.

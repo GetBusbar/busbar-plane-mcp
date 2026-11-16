@@ -47,6 +47,9 @@ use crate::tools_config::{McpServerDefCfg, ServerTransport};
 use crate::wire;
 use crate::Mcp;
 
+mod flows;
+mod rungs;
+
 /// How long busbar's own ask state lives (`ask/<id>`).
 const ASK_TTL_S: u64 = crate::ask::DEFAULT_TTL_SECS;
 /// The most of a member's answer the plane holds.
@@ -67,6 +70,7 @@ mod wait {
     pub(super) const LOOKUP: u8 = 4;
     pub(super) const COMMIT: u8 = 8;
     pub(super) const JUDGE: u8 = 16;
+    pub(super) const SESSION: u8 = 32;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +85,8 @@ enum Stage {
     Judging,
     /// FORWARD answered; core drives upstream attempts.
     Forwarded,
+    /// Waiting on the session record (or the DELETE that ends it).
+    Session,
 }
 
 /// Where an exchange with a stdio member's channel stands.
@@ -130,6 +136,18 @@ pub struct Call {
     slot: u64,
     sent_bytes: u64,
     now: u64,
+    /// The session this request is in, or opens.
+    ses: Option<flows::Ses>,
+    /// The request sent to the member, as built for the stateless revision.
+    template: Option<crate::call::OutboundCall>,
+    /// The scope the member's token is asked for (every exchange of the call carries it).
+    up_scope: Option<String>,
+    /// The climb to a member that needs a session.
+    ladder: Option<crate::ladder::Ladder>,
+    /// What the ladder's current exchange answered in its head.
+    rung_status: u32,
+    rung_session: Option<String>,
+    rung_sse: bool,
 }
 
 impl Call {
@@ -163,6 +181,13 @@ impl Call {
             slot: 0,
             sent_bytes: 0,
             now: 0,
+            ses: None,
+            template: None,
+            up_scope: None,
+            ladder: None,
+            rung_status: 0,
+            rung_session: None,
+            rung_sse: false,
         }
     }
 
@@ -179,6 +204,8 @@ impl Call {
         self.responded = true;
         if self.line {
             wire::respond_line(out, body)
+        } else if let Some(ses) = self.ses.as_mut().filter(|s| s.serving()) {
+            ses.deliver(out, status, body)
         } else {
             wire::respond(out, status, "application/json", body)
         }
@@ -332,16 +359,6 @@ impl Plane for Mcp {
             )?;
             return Ok(call);
         }
-        if !line && req.method.get() != "POST" {
-            call.responded = true;
-            wire::respond(
-                out,
-                crate::statement::STATUS_METHOD_NOT_ALLOWED,
-                "application/json",
-                &crate::statement::method_not_allowed_body(),
-            )?;
-            return Ok(call);
-        }
         let body = body.get();
         if body.len() > BODY_MAX {
             let refusal = Refusal {
@@ -354,55 +371,16 @@ impl Plane for Mcp {
             call.refuse(out, &refusal)?;
             return Ok(call);
         }
-        let mut value: Option<Value> = if body.is_empty() {
+        let value: Option<Value> = if body.is_empty() {
             None
         } else {
             crate::codec::wire_json::parse(body).ok()
         };
-        // The headers a message's own fields imply are decided under, ahead of the caller's.
-        let mirrored = value
-            .as_ref()
-            .map(crate::codec::mirrored)
-            .unwrap_or_default();
-        let field = |name: &str| {
-            call.field(name).or_else(|| {
-                mirrored
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.as_str())
-            })
-        };
-        let disposition = decide(value.as_ref(), field);
-        match &disposition {
-            Disposition::Refused(refusal) => {
-                // A notification is never answered on the line, refused or not.
-                if line && value.as_ref().is_some_and(is_notification) {
-                    call.stage = Stage::Answered;
-                    call.responded = true;
-                    wire::respond_line(out, &[])?;
-                } else {
-                    let refusal = refusal.clone();
-                    call.refuse(out, &refusal)?;
-                }
-                return Ok(call);
-            }
-            Disposition::Notice { .. } => {
-                call.stage = Stage::Answered;
-                call.responded = true;
-                if line {
-                    wire::respond_line(out, &[])?;
-                } else {
-                    wire::respond(out, STATUS_ACCEPTED, "application/json", &[])?;
-                }
-                return Ok(call);
-            }
-            Disposition::Request { .. } => {}
+        // The endpoint's session revisions: `initialize`, a request in a session, DELETE, the legacy stream.
+        if !line && self.session_arrival(h, req, &mut call, &value, out)? {
+            return Ok(call);
         }
-        call.params = value
-            .as_mut()
-            .and_then(|v| v.get_mut("params").map(Value::take));
-        call.disposition = Some(disposition);
-        self.gather(h, &mut call, out)?;
+        self.proceed(h, &mut call, value, out)?;
         Ok(call)
     }
 
@@ -416,6 +394,9 @@ impl Plane for Mcp {
         s.failed = false;
         s.raw.clear();
         s.status = 0;
+        s.ladder = None;
+        s.template = None;
+        s.up_scope = None;
         let Some(admitted) = s.admitted.clone() else {
             return wire::attempt(
                 out,
@@ -480,12 +461,15 @@ impl Plane for Mcp {
                 },
             );
             out.put_text(tag::UP_SCOPE, &scope)?;
+            s.up_scope = Some(scope);
         }
         for (name, value) in &call.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &call.body)?;
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
+        // A member that refuses the stateless revision is climbed to with this request as the template.
+        s.template = Some(call);
         Ok(())
     }
 
@@ -639,6 +623,62 @@ fn refusal_of(bytes: &[u8]) -> (u32, String) {
 }
 
 impl Mcp {
+    /// One message decided as the stateless dispatch decides it (a session's raised message too).
+    fn proceed(
+        &self,
+        h: &Host,
+        call: &mut Call,
+        mut value: Option<Value>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let line = call.line;
+        // The headers a message's own fields imply are decided under, ahead of the caller's.
+        let mirrored = value
+            .as_ref()
+            .map(crate::codec::mirrored)
+            .unwrap_or_default();
+        let field = |name: &str| {
+            call.field(name).or_else(|| {
+                mirrored
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+            })
+        };
+        let disposition = decide(value.as_ref(), field);
+        match &disposition {
+            Disposition::Refused(refusal) => {
+                // A notification is never answered on the line, refused or not.
+                if line && value.as_ref().is_some_and(is_notification) {
+                    call.stage = Stage::Answered;
+                    call.responded = true;
+                    wire::respond_line(out, &[])?;
+                } else {
+                    let refusal = refusal.clone();
+                    call.refuse(out, &refusal)?;
+                }
+                return Ok(());
+            }
+            Disposition::Notice { .. } => {
+                call.stage = Stage::Answered;
+                call.responded = true;
+                if line {
+                    wire::respond_line(out, &[])?;
+                } else {
+                    wire::respond(out, STATUS_ACCEPTED, "application/json", &[])?;
+                }
+                return Ok(());
+            }
+            Disposition::Request { .. } => {}
+        }
+        call.params = value
+            .as_mut()
+            .and_then(|v| v.get_mut("params").map(Value::take));
+        call.disposition = Some(disposition);
+        self.gather(h, call, out)?;
+        Ok(())
+    }
+
     /// An admin or continuation route this build does not serve: a JSON answer in its own words.
     fn unserved(&self, mut call: Call, out: &mut Out<'_>, text: &str) -> Result<Call, Fail> {
         let body = serde_json::to_vec(&serde_json::json!({
@@ -726,6 +766,12 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.ses.as_ref().is_some_and(flows::Ses::streams) {
+            return self.stream_core(h, s, flags, bytes, out);
+        }
+        if s.stage == Stage::Session {
+            return self.session_core(h, s, flags, bytes, out);
+        }
         if flags & plane::P_EXHAUSTED != 0 {
             let (status, text) = refusal_of(bytes);
             let refusal = Refusal {
@@ -835,6 +881,9 @@ impl Mcp {
 
     /// Everything core had to say first has been said: decide the request.
     fn evaluate(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        if s.ses.as_ref().is_some_and(flows::Ses::opening) {
+            return self.finish_open(h, s, out);
+        }
         let Some(disposition) = s.disposition.clone() else {
             return Ok(());
         };
@@ -1211,13 +1260,16 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        _exchange: u32,
+        exchange: u32,
         flags: u32,
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if s.channel != Channel::None {
             return self.from_channel(h, s, flags, bytes, out);
+        }
+        if s.ladder.is_some() && exchange != 0 && exchange != crate::ladder::exchange::CALL {
+            return self.from_rung(h, s, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
             let mut status = None;
@@ -1302,7 +1354,7 @@ impl Mcp {
         }
         if flags & plane::P_END != 0 {
             let raw = std::mem::take(&mut s.raw);
-            return self.settle(h, s, s.status, &raw, s.sse, out);
+            return self.answered(h, s, exchange, raw, out);
         }
         Ok(())
     }

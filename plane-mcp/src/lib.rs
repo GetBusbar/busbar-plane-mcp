@@ -353,6 +353,8 @@ pub struct Mcp {
     pub(crate) public_url: Option<String>,
     /// What an older bag converted to, written back by `settled` (None = the bag was canonical).
     converted: Option<Converted>,
+    /// The ungoverned-stream diagnostic was raised (once per instance).
+    ungoverned_stream_noted: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug)]
@@ -386,6 +388,7 @@ impl Open for Mcp {
             resource: settled.resource,
             public_url: settled.public_url,
             converted,
+            ungoverned_stream_noted: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
