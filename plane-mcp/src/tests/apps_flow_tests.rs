@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! MCP Apps through the plane: the session-scoped `ui://` URIs a listing publishes, the mapping record that
+//! carries them to a read, the read relayed to the member, and the reply references rewritten. The Apps
+//! gateway is off unless a member's `apps.enabled` is set and the caller declared the extension; the old
+//! door's wanted behaviour, over the pure functions the `Plane` impl drives.
+
+use serde_json::{json, Value};
+
+use crate::apps::{AppsCfg, Profile, ResourcePolicy, EXTENSION, MIME};
+use crate::apps_flow::{
+    finish_read, profile_of, project_list, published, read_request, record_key, rewrite_reply,
+    Listed, Mapping, RECORD_PREFIX,
+};
+
+const ORIGINAL: &str = "ui://dashboard/index.html";
+
+fn enabled_cfg() -> AppsCfg {
+    AppsCfg {
+        enabled: true,
+        resources: [(
+            ORIGINAL.to_owned(),
+            ResourcePolicy {
+                digest: None,
+                ui: json!({}),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..AppsCfg::default()
+    }
+}
+
+fn offered() -> Profile {
+    Profile::parse(Some(
+        &json!({"extensions": {EXTENSION: {"mimeTypes": [MIME]}}}),
+    ))
+    .unwrap()
+}
+
+fn meta() -> Value {
+    json!({"ui": {"resourceUri": ORIGINAL}})
+}
+
+fn listing() -> Vec<u8> {
+    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+        {"name": "dash", "_meta": {"ui": {"resourceUri": ORIGINAL, "visibility": ["model", "app"]}, "ui/resourceUri": ORIGINAL}},
+        {"name": "plain", "_meta": {"other": 1}},
+        {"name": "off", "_meta": {"ui": {"resourceUri": ORIGINAL}}}
+    ]}}))
+    .unwrap()
+}
+
+#[test]
+fn a_published_uri_is_per_caller_and_per_generation_and_reveals_nothing() {
+    let a = published("bob", 7, "files", ORIGINAL);
+    assert!(a.starts_with("ui://busbar/"));
+    assert_eq!(a, published("bob", 7, "files", ORIGINAL));
+    assert_ne!(a, published("joe", 7, "files", ORIGINAL));
+    assert_ne!(a, published("bob", 8, "files", ORIGINAL));
+    assert_ne!(a, published("bob", 7, "other", ORIGINAL));
+    assert!(!a.contains("bob") && !a.contains("files") && !a.contains("dashboard"));
+}
+
+#[test]
+fn only_a_published_uri_names_a_mapping_record() {
+    let uri = published("bob", 7, "files", ORIGINAL);
+    let key = record_key(&uri).expect("a record key");
+    assert!(key.starts_with(RECORD_PREFIX));
+    assert_eq!(record_key("ui://dashboard/index.html"), None);
+    assert_eq!(record_key("ui://busbar/short"), None);
+    assert_eq!(
+        record_key(&format!("ui://busbar/{}", "zz".repeat(32))),
+        None
+    );
+}
+
+#[test]
+fn the_capability_is_read_from_the_request_meta_and_absent_is_off() {
+    let params = json!({"_meta": {crate::codec::META_CLIENT_CAPABILITIES:
+        {"extensions": {EXTENSION: {"mimeTypes": [MIME]}}}}});
+    assert!(profile_of(Some(&params)).enabled());
+    assert!(!profile_of(Some(&json!({}))).enabled());
+    assert!(!profile_of(None).enabled());
+    let bad = json!({"_meta": {crate::codec::META_CLIENT_CAPABILITIES:
+        {"extensions": {EXTENSION: {"mimeTypes": 5}}}}});
+    assert!(
+        !profile_of(Some(&bad)).enabled(),
+        "a malformed capability is none"
+    );
+}
+
+#[test]
+fn a_listing_publishes_session_uris_for_an_enabled_member_and_a_capable_caller() {
+    let cfg = enabled_cfg();
+    let off = AppsCfg::default();
+    let m = meta();
+    let tool_of = |name: &str| match name {
+        "dash" => Some(Listed {
+            server: "files",
+            apps: &cfg,
+            meta: Some(&m),
+        }),
+        "off" => Some(Listed {
+            server: "legacy",
+            apps: &off,
+            meta: Some(&m),
+        }),
+        _ => None,
+    };
+    let done = project_list(&listing(), &offered(), "bob", 7, tool_of).expect("projected");
+    let doc: Value = serde_json::from_slice(&done.body).unwrap();
+    let tools = doc["result"]["tools"].as_array().unwrap();
+    let uri = published("bob", 7, "files", ORIGINAL);
+    assert_eq!(tools[0]["_meta"]["ui"]["resourceUri"], uri);
+    assert!(
+        tools[0]["_meta"].get("ui/resourceUri").is_none(),
+        "the flat key is dropped"
+    );
+    assert_eq!(tools[1], json!({"name": "plain", "_meta": {"other": 1}}));
+    assert_eq!(done.mappings.len(), 1);
+    let (key, mapping) = &done.mappings[0];
+    assert_eq!(Some(key.as_str()), record_key(&uri).as_deref());
+    assert_eq!(
+        mapping,
+        &Mapping {
+            server: "files".into(),
+            tool: "dash".into(),
+            original: ORIGINAL.into(),
+            generation: 7
+        }
+    );
+}
+
+#[test]
+fn a_caller_without_the_extension_sees_no_ui_metadata_and_no_mapping_is_made() {
+    let cfg = enabled_cfg();
+    let m = meta();
+    let tool_of = |name: &str| {
+        (name == "dash").then(|| Listed {
+            server: "files",
+            apps: &cfg,
+            meta: Some(&m),
+        })
+    };
+    let done = project_list(&listing(), &Profile::default(), "bob", 7, tool_of).unwrap();
+    let doc: Value = serde_json::from_slice(&done.body).unwrap();
+    let dash = &doc["result"]["tools"][0]["_meta"];
+    assert!(dash.get("ui").is_none() && dash.get("ui/resourceUri").is_none());
+    assert!(done.mappings.is_empty());
+}
+
+#[test]
+fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
+    let cfg = enabled_cfg();
+    let reply = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+    "_meta": {"ui": {"resourceUri": ORIGINAL}},
+    "content": [
+        {"type": "text", "text": "ui://dashboard/index.html stays text"},
+        {"type": "resource_link", "uri": ORIGINAL},
+        {"type": "resource", "resource": {"uri": ORIGINAL, "text": "x"}}
+    ]}}))
+    .unwrap();
+    let uri = published("bob", 7, "files", ORIGINAL);
+    let done = rewrite_reply(&reply, "files", "dash", &cfg, true, "bob", 7).expect("rewritten");
+    let doc: Value = serde_json::from_slice(&done.body).unwrap();
+    assert_eq!(doc["result"]["_meta"]["ui"]["resourceUri"], uri);
+    assert_eq!(
+        doc["result"]["content"][0]["text"],
+        "ui://dashboard/index.html stays text"
+    );
+    assert_eq!(doc["result"]["content"][1]["uri"], uri);
+    assert_eq!(doc["result"]["content"][2]["resource"]["uri"], uri);
+    assert_eq!(done.mappings.len(), 1, "one resource, one record");
+
+    let stray = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+        "content": [{"type": "resource_link", "uri": "ui://other/x"}]}}))
+    .unwrap();
+    assert_eq!(
+        rewrite_reply(&stray, "files", "dash", &cfg, true, "bob", 7).unwrap_err(),
+        "Unmapped UI reference in tool reply"
+    );
+    let flat = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+        "_meta": {"ui/resourceUri": ORIGINAL}}}))
+    .unwrap();
+    assert!(rewrite_reply(&flat, "files", "dash", &cfg, true, "bob", 7).is_err());
+}
+
+#[test]
+fn a_caller_without_the_extension_gets_a_reply_with_the_ui_stripped() {
+    let cfg = enabled_cfg();
+    let reply = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+        "_meta": {"ui": {"resourceUri": ORIGINAL}, "ui/resourceUri": ORIGINAL, "keep": 1},
+        "content": [{"type": "text", "text": "hi"}, {"type": "resource_link", "uri": ORIGINAL}]}}))
+    .unwrap();
+    let done = rewrite_reply(&reply, "files", "dash", &cfg, false, "bob", 7).unwrap();
+    let doc: Value = serde_json::from_slice(&done.body).unwrap();
+    assert_eq!(doc["result"]["_meta"], json!({"keep": 1}));
+    assert_eq!(
+        doc["result"]["content"],
+        json!([{"type": "text", "text": "hi"}])
+    );
+    assert!(done.mappings.is_empty());
+}
+
+#[test]
+fn the_read_asks_the_member_for_the_original_with_the_effective_capability() {
+    let cfg = enabled_cfg();
+    let mapping = Mapping {
+        server: "files".into(),
+        tool: "dash".into(),
+        original: ORIGINAL.into(),
+        generation: 7,
+    };
+    let request = read_request(
+        "https://fs.example/rpc",
+        &json!(9),
+        &mapping,
+        &offered().effective(&cfg),
+    );
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["method"], "resources/read");
+    assert_eq!(body["id"], 9);
+    assert_eq!(body["params"]["uri"], ORIGINAL);
+    assert_eq!(
+        body["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+        json!({"extensions": {EXTENSION: {"mimeTypes": [MIME]}}})
+    );
+}
+
+#[test]
+fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
+    let cfg = enabled_cfg();
+    let mapping = Mapping {
+        server: "files".into(),
+        tool: "dash".into(),
+        original: ORIGINAL.into(),
+        generation: 7,
+    };
+    let uri = published("bob", 7, "files", ORIGINAL);
+    let good = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
+        {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}))
+    .unwrap();
+    let done = finish_read(&good, false, &json!(9), &mapping, &uri, &cfg).expect("an answer");
+    let doc: Value = serde_json::from_slice(&done).unwrap();
+    assert_eq!(doc["id"], 9);
+    assert_eq!(doc["result"]["contents"][0]["uri"], uri);
+    assert_eq!(
+        doc["result"]["contents"][0]["_meta"]["io.busbar/mutable"],
+        true
+    );
+
+    let wrong = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
+        {"uri": ORIGINAL, "mimeType": "text/html", "text": "<p>hi</p>"}]}}))
+    .unwrap();
+    assert!(finish_read(&wrong, false, &json!(9), &mapping, &uri, &cfg).is_err());
+    let error = serde_json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": 9, "error": {"code": -1, "message": "no"}}),
+    )
+    .unwrap();
+    assert_eq!(
+        finish_read(&error, false, &json!(9), &mapping, &uri, &cfg).unwrap_err(),
+        "UI resource returned an invalid result."
+    );
+}

@@ -10,6 +10,8 @@ pub(crate) fn everyone(_: &str, _: &str) -> bool {
 
 /// The operator trust verbs, the sighting and the hiding of quarantined tools.
 mod admin_tests;
+/// MCP Apps: published ui:// URIs, the relayed read, the rewritten replies.
+mod apps_flow_tests;
 /// A stdio member's own requests while a call is outstanding (C-MCP-CHANNEL).
 mod child_tests;
 /// The caller-connection verbs over core's CONNECT (C-MCP-CONNECT).
