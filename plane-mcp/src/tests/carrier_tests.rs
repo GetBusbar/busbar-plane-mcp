@@ -125,10 +125,15 @@ fn an_ask_left_unanswered_is_lapsed_by_the_tick() {
         .liven(2, (original(), fallback(), 0), &input_required(), 1_000)
         .expect("a round");
     let cat = catalogue(1, SECTION);
-    assert!(carriers.tick(1_000 + ASK_TIMEOUT_NS - 1, &cat).is_empty());
-    let owed = carriers.tick(1_000 + ASK_TIMEOUT_NS, &cat);
+    assert!(carriers
+        .tick(1_000 + ASK_TIMEOUT_NS - 1, &cat, &|_| false)
+        .is_empty());
+    let owed = carriers.tick(1_000 + ASK_TIMEOUT_NS, &cat, &|_| false);
     assert_eq!(owed, vec![(2, fallback())]);
-    assert!(carriers.tick(u64::MAX, &cat).is_empty(), "lapsed once");
+    assert!(
+        carriers.tick(u64::MAX, &cat, &|_| false).is_empty(),
+        "lapsed once"
+    );
 }
 
 /// A request is livened at most `MAX_LIVE_ASK_ROUNDS` times, and a carrier holds at most `MAX_LIVE_ASKS`.
@@ -214,7 +219,7 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
     assert!(carriers.subscribe(1, listen, everything.clone()));
 
     assert!(
-        carriers.tick(1, &first).is_empty(),
+        carriers.tick(1, &first, &|_| false).is_empty(),
         "nothing moved, nothing is written"
     );
     let more = catalogue(2, SECTION_MORE);
@@ -225,15 +230,15 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
         .collect();
     // The grants a subscription watches under are the ones it opened with: the new tool is not among them.
     assert!(more_grants.len() > everything.len());
-    assert!(carriers.tick(2, &more).is_empty());
+    assert!(carriers.tick(2, &more, &|_| false).is_empty());
 
-    let owed = carriers.tick(KEEPALIVE_NS + 3, &first);
+    let owed = carriers.tick(KEEPALIVE_NS + 3, &first, &|_| false);
     assert_eq!(owed.len(), 1);
     let ping = line_of(&owed[0].1);
     assert_eq!(ping["method"], "ping");
     assert!(ping["id"].as_str().expect("an id").starts_with("busbar:"));
 
-    let owed = carriers.tick(MAX_LIFETIME_NS + 1, &first);
+    let owed = carriers.tick(MAX_LIFETIME_NS + 1, &first, &|_| false);
     let last = line_of(&owed[0].1);
     assert_eq!(
         last["id"], "sub",
@@ -241,7 +246,9 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
     );
     assert_eq!(last["result"]["resultType"], "complete");
     assert!(
-        carriers.tick(MAX_LIFETIME_NS + 2, &first).is_empty(),
+        carriers
+            .tick(MAX_LIFETIME_NS + 2, &first, &|_| false)
+            .is_empty(),
         "ended once"
     );
 }
@@ -284,4 +291,45 @@ fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
     carriers.end(100);
     carriers.set_revision(1_000_000, Revision::R2025_06_18);
     assert_eq!(carriers.revision(1_000_000), Some(Revision::R2025_06_18));
+}
+
+/// A subscription's change detection reads the catalogue as `tools/list` does: a tool the trust book hides is
+/// not in it, so hiding one that was listed is a change and a tool hidden before and after is not.
+#[test]
+fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
+    let cat = catalogue(1, SECTION_MORE);
+    let everything: std::collections::BTreeMap<String, bool> = cat
+        .grants()
+        .into_iter()
+        .map(|(kind, name)| (format!("{kind}:{name}"), true))
+        .collect();
+    let admit = |kind: &str, name: &str| {
+        everything
+            .get(&format!("{kind}:{name}"))
+            .copied()
+            .unwrap_or(false)
+    };
+    let hide_stat = |entry: &crate::catalogue::ToolEntry| entry.tool == "stat";
+    let params = json!({ "notifications": { "toolsListChanged": true } });
+    let open = |hidden: &dyn Fn(&crate::catalogue::ToolEntry) -> bool| {
+        let mut listen =
+            Box::new(Listen::open(Some(&params), json!("sub"), 0, |_| false).expect("opens"));
+        listen.step_visible(&cat, &admit, &hidden, &Standing::Live, &[], 0);
+        listen
+    };
+
+    // Hidden when it opened and hidden on the tick: nothing changed.
+    let carriers = Carriers::default();
+    assert!(carriers.subscribe(1, open(&hide_stat), everything.clone()));
+    assert!(carriers.tick(1, &cat, &hide_stat).is_empty());
+
+    // Listed when it opened and hidden on the tick: the list the caller can read changed.
+    let carriers = Carriers::default();
+    assert!(carriers.subscribe(1, open(&|_| false), everything.clone()));
+    let owed = carriers.tick(1, &cat, &hide_stat);
+    assert_eq!(owed.len(), 1);
+    assert_eq!(
+        line_of(&owed[0].1)["method"],
+        "notifications/tools/list_changed"
+    );
 }

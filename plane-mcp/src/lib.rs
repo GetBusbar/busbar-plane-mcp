@@ -216,6 +216,9 @@ mod roots;
     reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod identity;
+mod held;
+mod link;
+mod stream_quota;
 /// The upstream session ladder: a member that refuses the stateless revision is reached by opening a session.
 mod ladder;
 /// The line carrier's own meanings: the stdio-era verbs, the answers to busbar's asks, the live ask.

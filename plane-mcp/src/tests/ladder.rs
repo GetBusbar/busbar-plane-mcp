@@ -171,8 +171,8 @@ fn a_member_that_cannot_be_spoken_to_leaves_the_stateless_answer_the_calls() {
             sse: false,
         },
         Answer {
-            status: 404,
-            raw: b"{}".to_vec(),
+            status: 401,
+            raw: b"unauthorized".to_vec(),
             sse: false,
         },
     ] {
@@ -202,4 +202,22 @@ fn an_initialize_answered_as_an_event_stream_is_read() {
         ladder.initialized(&answer, Some(SESSION)),
         Next::Send(_)
     ));
+}
+
+#[test]
+fn an_initialize_the_member_refuses_as_not_found_tries_its_older_event_stream() {
+    for status in [400, 404, 405] {
+        let (mut ladder, _) = Ladder::start(template(), refused());
+        let answer = Answer {
+            status,
+            raw: b"{}".to_vec(),
+            sse: false,
+        };
+        let Next::Link(open) = ladder.initialized(&answer, None) else {
+            panic!("a refusal of {status} may be an HTTP+SSE server");
+        };
+        assert_eq!(open.exchange, crate::link::LINK);
+        assert_eq!(open.call.verb, "GET");
+        assert_eq!(ladder.link().first(), refused());
+    }
 }

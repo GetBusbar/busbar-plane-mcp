@@ -10,7 +10,8 @@ use busbar_plugin_abi::records::{Reply, Writer};
 use serde_json::{json, Value};
 
 use crate::admin::{
-    digest_bytes, hides, listing_sighting, read_state, sight_payload, subject, verb_of, view, Verb,
+    contact_failure, contact_key, contact_value, digest_bytes, hides, listing_sighting,
+    read_contact, read_state, sight_payload, subject, verb_of, view, Verb,
 };
 use crate::describe::id;
 use crate::trust::{observe, Sighting};
@@ -255,4 +256,83 @@ fn only_a_quarantined_or_changed_verdict_hides_a_tool() {
             "{shown} is refused at the call, not hidden"
         );
     }
+}
+
+/// A LOOKUP answer holding `value` at `key`, as core writes a hit.
+fn contact_hit(key: &str, value: &[u8]) -> Vec<u8> {
+    let mut tail = key.as_bytes().to_vec();
+    tail.extend_from_slice(value);
+    let mut reply = Reply::new();
+    reply
+        .put_pod_tail(
+            tag::LOOKUP_HIT,
+            &plane::LookupHit {
+                lookup: 0,
+                key_len: key.len() as u32,
+            },
+            &tail,
+        )
+        .expect("a hit");
+    reply.as_bytes().to_vec()
+}
+
+#[test]
+fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
+    assert_eq!(contact_key("fs"), "contact/fs");
+    let reason = "the upstream answered HTTP 302, a redirect";
+    let record = contact_value(reason);
+    assert_eq!(contact_failure(&record).as_deref(), Some(reason));
+    assert_eq!(contact_failure(b""), None, "an empty record is no failure");
+
+    let hit = contact_hit(&contact_key("fs"), &record);
+    assert_eq!(
+        read_contact(&hit, &contact_key("fs")).as_deref(),
+        Some(reason)
+    );
+    assert_eq!(
+        read_contact(&hit, &contact_key("other")),
+        None,
+        "another server's record is not this one's"
+    );
+    assert_eq!(read_contact(&[], &contact_key("fs")), None);
+
+    // The trust book saw the server once; the failure since is the latest word.
+    let bytes = state_answer(
+        plane::DISTRUST_NONE,
+        &[(
+            "read",
+            plane::DISTRUST_NONE,
+            Some([6u8; 32]),
+            Some([6u8; 32]),
+        )],
+    );
+    let state = read_state(&bytes, 0).unwrap();
+    assert!(matches!(state.sighting_after(None), Sighting::Seen(_)));
+    assert_eq!(
+        state.sighting_after(Some(reason.to_owned())),
+        Sighting::Failed(reason.to_owned())
+    );
+    for verb in [Verb::Changes, Verb::Health] {
+        let body: Value = serde_json::from_str(&view(
+            verb,
+            "fs",
+            &def(),
+            &state.sighting_after(Some(reason.to_owned())),
+            &state.items,
+        ))
+        .unwrap();
+        assert_eq!(body["state"], "error", "{verb:?}: {body}");
+        assert!(
+            body.to_string().contains(reason),
+            "{verb:?} reports why: {body}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_record_is_bounded_on_a_character_boundary() {
+    let long = "é".repeat(4_000);
+    let record = contact_value(&long);
+    assert!(record.len() <= 2_048);
+    assert!(std::str::from_utf8(&record).is_ok());
 }
