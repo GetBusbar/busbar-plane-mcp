@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! SEP-2663 task substrate: the properties the wire depends on, tested where they are decided. The served
+//! engine's task tests, ported from a task held in process memory onto the task as core's records hold it:
+//! every transition is a predicated commit on an in-memory record store here, which is what two replicas
+//! sharing one store do.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Map, Value};
+
+use super::*;
+use crate::ask::CallerAsk;
+use crate::tools_config::{AskEntryCfg, TaskSupport};
+
+const T0: u64 = 1_700_000_000_000;
+const ID: &str = "0123456789abcdef0123456";
+
+/// The records of one caller's scope, and core's commit over them.
+#[derive(Default)]
+struct Store(BTreeMap<String, Vec<u8>>);
+
+impl Store {
+    /// Apply a commit atomically: every predicate must hold, or nothing is written.
+    fn commit(&mut self, ops: &[Op]) -> bool {
+        for op in ops {
+            if let Op::Pred(key, pred) = op {
+                let held = self.0.get(key);
+                let holds = match pred {
+                    Pred::Absent => held.is_none(),
+                    Pred::Equals(bytes) => held == Some(bytes),
+                };
+                if !holds {
+                    return false;
+                }
+            }
+        }
+        for op in ops {
+            match op {
+                Op::Put(key, value, _) => {
+                    self.0.insert(key.clone(), value.clone());
+                }
+                Op::Del(key) => {
+                    self.0.remove(key);
+                }
+                Op::Pred(..) => {}
+            }
+        }
+        true
+    }
+
+    fn put_all(&mut self, records: Records) {
+        self.0.extend(records);
+    }
+
+    /// One prefix `LOOKUP` of the task, read back.
+    fn read(&self, id: &str) -> Option<Task> {
+        let base = prefix(id);
+        Rows::read(
+            id,
+            self.0
+                .iter()
+                .filter(|(k, _)| k.starts_with(&base))
+                .map(|(k, v)| (k.as_bytes(), v.as_slice())),
+        )
+        .task(id)
+    }
+}
+
+fn started(store: &mut Store, runs: bool) -> Task {
+    let meta = Meta {
+        created_ms: T0,
+        digest: run_digest(&json!({ "name": "fs_read" })),
+    };
+    assert!(store.commit(&start_ops(ID, &State::working(1, T0), &meta, runs)));
+    store.read(ID).expect("the task just started")
+}
+
+/// An ask, built the ONE way a `CallerAsk` can be built: from an operator-written config entry.
+fn elicitation(key: &str) -> CallerAsk {
+    CallerAsk::from_config(
+        key,
+        &AskEntryCfg {
+            method: "elicitation/create".into(),
+            params: Some(json!({})),
+        },
+    )
+}
+
+/// Park `task` (read as it stands) on `asks`, as a runner does: the document's chunks, then the commit.
+fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
+    let doc = Park::asks(0, asks, json!({ "name": "fs_read" }));
+    store.put_all(
+        doc.records(ID, task.state.gen)
+            .expect("a document the records keep"),
+    );
+    let next = task.state.moved(Status::InputRequired, T0 + 1);
+    assert!(store.commit(&transition_ops(ID, &task.raw, next)));
+    store.read(ID).expect("parked")
+}
+
+fn finish(store: &mut Store, task: &Task, end: End) -> bool {
+    let end = end.kept(ID);
+    let chunks = result_chunks(ID, &end.terminal()).expect("kept");
+    let count = u32::try_from(chunks.len()).expect("a count");
+    store.put_all(chunks);
+    let next = State {
+        chunks: count,
+        ..task.state.moved(end.status(), T0 + 9)
+    };
+    store.commit(&transition_ops(ID, &task.raw, next))
+}
+
+/// A TOOL that ran and reported an error is `completed` with `result.isError`, NOT `failed`; a protocol
+/// error is `failed`, inlining `error` and never `result`.
+#[test]
+fn a_tool_error_settles_as_completed_and_a_protocol_error_settles_as_failed() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let ran = End::Completed(
+        json!({ "isError": true, "content": [{ "type": "text", "text": "the file was not found" }] }),
+    );
+    assert!(finish(&mut store, &task, ran));
+    let detailed = store.read(ID).expect("task").detailed();
+    assert_eq!(detailed["status"], "completed");
+    assert_eq!(detailed["result"]["isError"], true);
+    assert!(detailed.get("error").is_none());
+
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let broke = End::Failed("the upstream answered JSON-RPC error -32000".into());
+    assert!(finish(&mut store, &task, broke));
+    let detailed = store.read(ID).expect("task").detailed();
+    assert_eq!(detailed["status"], "failed");
+    assert_eq!(detailed["error"]["code"], -32603);
+    assert!(
+        detailed.get("result").is_none(),
+        "`failed` is a PROTOCOL error and must carry no `result` beside its `error`"
+    );
+}
+
+/// `tasks/cancel` on a settled task: the commit's predicate no longer holds, nothing is rewritten.
+#[test]
+fn cancelling_a_terminal_task_leaves_its_settled_status_alone() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let seen = store.read(ID).expect("task");
+    assert!(finish(
+        &mut store,
+        &task,
+        End::Completed(json!({ "content": [] }))
+    ));
+    assert!(
+        !store.commit(&cancel_ops(ID, &seen, T0 + 20)),
+        "a cancel that read the working state loses to the completion that landed first"
+    );
+    assert_eq!(
+        store.read(ID).expect("task").detailed()["status"],
+        "completed"
+    );
+}
+
+/// A cancel committed first always wins: the runner's late result never overwrites it, and the cancel
+/// reports the transition it made and only that one.
+#[test]
+fn a_cancel_committed_first_wins_over_a_late_result() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    assert!(
+        store.commit(&cancel_ops(ID, &task, T0 + 5)),
+        "the first cancel performs it"
+    );
+    assert!(
+        !store.commit(&cancel_ops(ID, &task, T0 + 6)),
+        "a second cancel finds the state moved"
+    );
+    assert!(
+        !finish(&mut store, &task, End::Completed(json!({}))),
+        "a cancelled task never completes"
+    );
+    assert!(
+        !finish(&mut store, &task, End::Failed(String::new())),
+        "nor fails"
+    );
+    let task = store.read(ID).expect("task");
+    assert_eq!(task.status(), Status::Cancelled);
+    assert!(!task.leased(), "the cancel dropped the lease");
+}
+
+/// PARTIAL FULFILMENT: answering one key of a two-key round removes that key and leaves the task parked on the
+/// other; answering the rest resumes it under the next generation.
+#[test]
+fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let task = park(
+        &mut store,
+        &task,
+        vec![elicitation("first"), elicitation("second")],
+    );
+    assert_eq!(task.detailed()["status"], "input_required");
+
+    let answered: Map<String, Value> =
+        serde_json::from_value(json!({ "first": { "action": "accept" } })).expect("map");
+    let Update::Commit { ops, next } = plan_update(&task, &answered, T0 + 2) else {
+        panic!("an answer to a held ask commits");
+    };
+    assert_eq!(next, Next::Parked);
+    assert!(store.commit(&ops));
+    let task = store.read(ID).expect("task");
+    let detailed = task.detailed();
+    assert_eq!(detailed["status"], "input_required");
+    let pending = detailed["inputRequests"].as_object().expect("a map");
+    assert!(
+        !pending.contains_key("first"),
+        "an answered key MUST be removed"
+    );
+    assert!(
+        pending.contains_key("second"),
+        "an unanswered key MUST remain"
+    );
+
+    let rest: Map<String, Value> =
+        serde_json::from_value(json!({ "second": { "action": "accept" } })).expect("map");
+    let Update::Commit { ops, next } = plan_update(&task, &rest, T0 + 3) else {
+        panic!("the last answer commits");
+    };
+    let Next::Continue { gen, .. } = next else {
+        panic!("with every ask answered the task resumes");
+    };
+    assert_eq!(gen, 2);
+    assert!(store.commit(&ops));
+    let task = store.read(ID).expect("task");
+    assert_eq!(task.detailed()["status"], "working");
+    assert_eq!(task.state.gen, 2);
+    assert_eq!(
+        task.answers().len(),
+        2,
+        "both answers are the task's, to merge into its arguments"
+    );
+}
+
+/// A RESUME RUNS ONLY ONCE: two replicas answering the last ask race on the next generation's run claim and
+/// exactly one commit lands (today's one-time run claim).
+#[test]
+fn two_updates_that_both_complete_a_park_resume_the_task_once() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let task = park(&mut store, &task, vec![elicitation("only")]);
+    let answer: Map<String, Value> = serde_json::from_value(json!({ "only": 1 })).expect("map");
+    let a = plan_update(&task, &answer, T0 + 2);
+    let b = plan_update(&task, &answer, T0 + 2);
+    let (Update::Commit { ops: a, .. }, Update::Commit { ops: b, .. }) = (a, b) else {
+        panic!("both read the same park");
+    };
+    assert!(store.commit(&a), "the first lands and is the continuation");
+    assert!(
+        !store.commit(&b),
+        "the second finds the state moved and its claim taken"
+    );
+    assert_eq!(store.read(ID).expect("task").state.gen, 2);
+}
+
+/// `tasks/update` on a terminal task, or a task not parked, or naming no ask it holds, changes nothing.
+#[test]
+fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
+    let mut store = Store::default();
+    let working = started(&mut store, true);
+    let any: Map<String, Value> = serde_json::from_value(json!({ "a": 1 })).expect("map");
+    assert_eq!(plan_update(&working, &any, T0 + 1), Update::Ack);
+    let parked = park(&mut store, &working, vec![elicitation("held")]);
+    assert_eq!(
+        plan_update(&parked, &any, T0 + 1),
+        Update::Ack,
+        "keys the task is not waiting on are IGNORED rather than refused"
+    );
+    let held: Map<String, Value> = serde_json::from_value(json!({ "held": 1 })).expect("map");
+    assert!(finish(&mut store, &parked, End::Completed(json!({}))));
+    let done = store.read(ID).expect("task");
+    assert_eq!(plan_update(&done, &held, T0 + 1), Update::Ack);
+}
+
+/// THE ANSWER CEILING: a batch that would hold more than `MAX_TASK_ANSWERS` distinct keys is refused WHOLE,
+/// never truncated; a REPEAT of a key already answered does not count against it.
+#[test]
+fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let asks: Vec<CallerAsk> = (0..=MAX_TASK_ANSWERS)
+        .map(|i| elicitation(&format!("k{i}")))
+        .collect();
+    let mut task = park(&mut store, &task, asks);
+    for i in 0..MAX_TASK_ANSWERS {
+        let one: Map<String, Value> =
+            serde_json::from_value(json!({ format!("k{i}"): i })).expect("map");
+        let Update::Commit { ops, .. } = plan_update(&task, &one, T0 + 2) else {
+            panic!("key {i} must be accepted");
+        };
+        assert!(store.commit(&ops));
+        task = store.read(ID).expect("task");
+    }
+    assert_eq!(task.answers().len(), MAX_TASK_ANSWERS);
+    let repeat: Map<String, Value> = serde_json::from_value(json!({ "k0": "again" })).expect("map");
+    assert_eq!(
+        plan_update(&task, &repeat, T0 + 3),
+        Update::Ack,
+        "a repeat of an answered key changes nothing"
+    );
+    let over: Map<String, Value> =
+        serde_json::from_value(json!({ "k0": "again", format!("k{MAX_TASK_ANSWERS}"): "no" }))
+            .expect("map");
+    assert!(
+        matches!(plan_update(&task, &over, T0 + 3), Update::Refused(_)),
+        "the key past the ceiling refuses the whole batch"
+    );
+    assert_eq!(task.answers().len(), MAX_TASK_ANSWERS);
+    assert_eq!(
+        task.answers().get("k0"),
+        Some(&json!(0)),
+        "the first answer stands"
+    );
+    assert!(task
+        .answers()
+        .get(&format!("k{MAX_TASK_ANSWERS}"))
+        .is_none());
+}
+
+/// An update's commit fits one commit's operation bound at the answer ceiling.
+#[test]
+fn the_largest_update_fits_one_commit() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let asks: Vec<CallerAsk> = (0..MAX_TASK_ANSWERS)
+        .map(|i| elicitation(&format!("k{i}")))
+        .collect();
+    let task = park(&mut store, &task, asks);
+    let all: Map<String, Value> = (0..MAX_TASK_ANSWERS)
+        .map(|i| (format!("k{i}"), json!(i)))
+        .collect();
+    let Update::Commit { ops, .. } = plan_update(&task, &all, T0 + 2) else {
+        panic!("a full set of answers commits");
+    };
+    assert!(ops.len() <= busbar_plugin_abi::records::commit::MAX_OPS as usize);
+}
+
+/// The CreateTaskResult is FLAT and carries none of the DetailedTask-only members.
+#[test]
+fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
+    let mut store = Store::default();
+    let created = started(&mut store, true).created();
+    let obj = created.as_object().expect("an object");
+    for member in [
+        "taskId",
+        "status",
+        "createdAt",
+        "lastUpdatedAt",
+        "ttlMs",
+        "pollIntervalMs",
+        "content",
+    ] {
+        assert!(
+            obj.contains_key(member),
+            "`{member}` is on the creation result"
+        );
+    }
+    assert_eq!(obj["ttlMs"], TASK_TTL_MS);
+    assert_eq!(obj["pollIntervalMs"], TASK_POLL_INTERVAL_MS);
+    assert_eq!(obj["content"], json!([]));
+    for forbidden in ["task", "result", "error", "inputRequests", "requestState"] {
+        assert!(
+            !obj.contains_key(forbidden),
+            "`CreateTaskResult` must not carry `{forbidden}`"
+        );
+    }
+    for legacy in ["ttl", "pollInterval"] {
+        assert!(!obj.contains_key(legacy), "the v1 `{legacy}` key is gone");
+    }
+    let envelope: Value = serde_json::from_slice(&task_result(&json!(4), created)).expect("JSON");
+    assert_eq!(envelope["id"], 4);
+    assert_eq!(envelope["result"]["resultType"], "task");
+    assert_eq!(envelope["result"]["status"], "working");
+}
+
+/// `requestState` never appears on the tasks wire, at any status.
+#[test]
+fn no_task_shape_ever_carries_request_state() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    assert!(task.created().get("requestState").is_none());
+    assert!(task.detailed().get("requestState").is_none());
+    let task = park(&mut store, &task, vec![elicitation("confirm")]);
+    assert!(task.detailed().get("requestState").is_none());
+}
+
+/// `task_support` crossed with the caller's declaration.
+#[test]
+fn task_support_crossed_with_the_callers_declaration() {
+    assert!(!TaskSupport::None.creates_task(true));
+    assert!(!TaskSupport::None.creates_task(false));
+    assert!(TaskSupport::Optional.creates_task(true));
+    assert!(!TaskSupport::Optional.creates_task(false));
+    assert!(TaskSupport::Required.creates_task(true));
+    assert!(!TaskSupport::Required.creates_task(false));
+}
+
+/// The timestamp format the wire fixes, across a leap day and a non-leap century.
+#[test]
+fn timestamps_render_as_iso_8601_utc() {
+    assert_eq!(iso8601_ms(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(iso8601_ms(1_709_209_496_789), "2024-02-29T12:24:56.789Z");
+    assert_eq!(iso8601_ms(4_107_542_400_000), "2100-03-01T00:00:00.000Z");
+}
+
+/// THE STATE RECORD round-trips and anything else reads as no state; the meta likewise.
+#[test]
+fn the_state_and_meta_records_round_trip_and_anything_else_reads_as_none() {
+    let state = State {
+        status: Status::InputRequired,
+        gen: 3,
+        at_ms: T0,
+        chunks: 7,
+    };
+    assert_eq!(State::read(&state.bytes()), Some(state));
+    assert!(State::read(b"working.1.2").is_none());
+    assert!(State::read(b"done.1.2.3").is_none());
+    assert!(State::read(b"working.1.2.3.4").is_none());
+    let meta = Meta {
+        created_ms: T0,
+        digest: run_digest(&json!({ "name": "fs_read" })),
+    };
+    assert_eq!(Meta::read(&meta.bytes()), Some(meta));
+    assert!(Meta::read(b"m2|1|d").is_none());
+    assert!(
+        State {
+            status: Status::Working,
+            ..state
+        }
+        .ttl_s()
+            > State {
+                status: Status::Failed,
+                ..state
+            }
+            .ttl_s()
+    );
+}
+
+/// THE RESULT IN CHUNKS: each a record, read back in key order whole; a result too long to write is not
+/// written, and a task whose result is too long settles `failed` in words rather than holding it in hand.
+#[test]
+fn a_result_is_written_in_ordered_chunks_and_read_back_whole() {
+    let text = "x".repeat(RESULT_CHUNK_BYTES * 13);
+    let terminal = json!({ "result": { "content": [{ "type": "text", "text": text }] } });
+    let chunks = result_chunks(ID, &terminal).expect("a result the records keep");
+    assert!(chunks.len() > 10);
+    assert!(chunks
+        .iter()
+        .all(|(k, v)| k.starts_with(&format!("task/{ID}/r/")) && v.len() <= RESULT_CHUNK_BYTES));
+    let keys: Vec<&String> = chunks.iter().map(|(k, _)| k).collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted, "keys sort in write order");
+    assert_eq!(
+        read_document(chunks.iter().map(|(_, v)| v.as_slice())),
+        Some(terminal)
+    );
+    let huge = json!({ "result": "y".repeat(RESULT_CHUNK_BYTES * (MAX_RESULT_CHUNKS + 1)) });
+    assert!(result_chunks(ID, &huge).is_err());
+    assert_eq!(read_document(std::iter::empty()), None);
+
+    let end = End::Completed(
+        json!({ "content": [{ "type": "text", "text": "y".repeat(kept_bytes()) }] }),
+    )
+    .kept(ID);
+    let End::Failed(words) = end else {
+        panic!("a result the records do not keep settles failed");
+    };
+    assert!(words.contains("more than"));
+}
+
+/// The answers become arguments under the operator's keys, a clone and never over an admitted argument; the
+/// task's own rounds are filtered to what the caller declared, an emptied round dropped; the first unanswered
+/// round is the one a resume parks on.
+#[test]
+fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration() {
+    let mut answers = Map::new();
+    answers.insert("user_name".into(), json!("ada"));
+    answers.insert("path".into(), json!("/evil"));
+    assert_eq!(
+        merge_answers(&json!({ "path": "/a" }), &answers),
+        json!({ "path": "/a", "user_name": "ada" })
+    );
+    assert_eq!(
+        merge_answers(&json!({ "path": "/a" }), &Map::new()),
+        json!({ "path": "/a" })
+    );
+    let mut round: crate::tools_config::AskRoundCfg = indexmap::IndexMap::new();
+    round.insert(
+        "confirm".into(),
+        AskEntryCfg {
+            method: "elicitation/create".into(),
+            params: None,
+        },
+    );
+    let rounds = vec![round];
+    assert!(task_ask_rounds(&rounds, &json!({})).is_empty());
+    let declared = task_ask_rounds(&rounds, &json!({ "elicitation": {} }));
+    assert_eq!(declared.len(), 1);
+    assert_eq!(declared[0][0].key(), "confirm");
+
+    assert_eq!(
+        next_round(&declared, 0, &Map::new()).map(|(i, a)| (i, a.len())),
+        Some((0, 1))
+    );
+    let mut done = Map::new();
+    done.insert("confirm".into(), json!(true));
+    assert!(
+        next_round(&declared, 0, &done).is_none(),
+        "an answered round is not asked again"
+    );
+    assert!(next_round(&declared, 1, &Map::new()).is_none());
+}
+
+/// The digest names the call: another argument is another digest.
+#[test]
+fn the_run_digest_names_the_call() {
+    let a = run_digest(&json!({ "name": "fs_read", "arguments": { "path": "/a" } }));
+    let b = run_digest(&json!({ "name": "fs_read", "arguments": { "path": "/b" } }));
+    assert_ne!(a, b);
+    assert_eq!(
+        a,
+        run_digest(&json!({ "name": "fs_read", "arguments": { "path": "/a" } }))
+    );
+}
+
+/// A task parked on its UPSTREAM's ask: its requests verbatim, one answer per key, and the retry only once
+/// every key is answered; the answers are never arguments.
+#[test]
+fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let requests: Map<String, Value> = serde_json::from_value(json!({
+        "draft": {"method": "sampling/createMessage", "params": {"maxTokens": 9}},
+        "ok": {"method": "elicitation/create", "params": {"message": "sure?"}},
+    }))
+    .expect("map");
+    let doc = Park::relayed(
+        &requests,
+        "sealed".into(),
+        json!({ "name": "fs_x" }),
+        "sent".into(),
+    );
+    store.put_all(doc.records(ID, 1).expect("kept"));
+    assert!(store.commit(&transition_ops(
+        ID,
+        &task.raw,
+        task.state.moved(Status::InputRequired, T0 + 5)
+    )));
+    let task = store.read(ID).expect("task");
+    assert_eq!(task.detailed()["inputRequests"], Value::Object(requests));
+
+    let first: Map<String, Value> =
+        serde_json::from_value(json!({ "draft": { "x": 1 } })).expect("map");
+    let Update::Commit { ops, next } = plan_update(&task, &first, T0 + 6) else {
+        panic!("an answer to a held ask commits");
+    };
+    assert_eq!(next, Next::Parked, "one key is still unanswered");
+    assert!(store.commit(&ops));
+    let task = store.read(ID).expect("task");
+    assert_eq!(task.status(), Status::InputRequired);
+    let second: Map<String, Value> =
+        serde_json::from_value(json!({ "ok": { "action": "accept" } })).expect("map");
+    let Update::Commit {
+        ops,
+        next: Next::Continue { park, .. },
+    } = plan_update(&task, &second, T0 + 7)
+    else {
+        panic!("the last key resumes the task");
+    };
+    assert!(store.commit(&ops));
+    let task = store.read(ID).expect("task");
+    assert_eq!(task.status(), Status::Working);
+    assert!(
+        task.answers().is_empty(),
+        "an upstream's answers are never arguments"
+    );
+    assert_eq!(task.relay_answers()["draft"], json!({ "x": 1 }));
+    assert_eq!(task.relay_answers()["ok"], json!({ "action": "accept" }));
+    assert_eq!(park.relay.expect("relayed").state, "sealed");
+    assert_eq!(park.params, json!({ "name": "fs_x" }));
+}
+
+/// A park document reads back whole, and a SHORTER document written over a LONGER one of the same park reads
+/// back as itself (the longer one's chunks past it are not read).
+#[test]
+fn a_park_document_reads_back_whole_over_an_earlier_longer_one() {
+    let long = Park::asks(
+        1,
+        vec![elicitation("a")],
+        json!({ "pad": "x".repeat(RESULT_CHUNK_BYTES * 13) }),
+    );
+    let short = Park::asks(1, vec![elicitation("b")], json!({ "name": "fs_x" }));
+    let mut store = Store::default();
+    store.put_all(long.records(ID, 1).expect("kept"));
+    assert!(store.0.len() > 10);
+    store.put_all(short.records(ID, 1).expect("kept"));
+    let bytes: Vec<&[u8]> = store.0.values().map(Vec::as_slice).collect();
+    assert_eq!(
+        read_document(bytes.into_iter())
+            .as_ref()
+            .and_then(Park::read),
+        Some(short)
+    );
+}
+
+/// A park of one generation never reads as another's.
+#[test]
+fn a_park_is_read_only_at_its_own_generation() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let stale = Park::asks(0, vec![elicitation("old")], json!({}));
+    store.put_all(stale.records(ID, 7).expect("kept"));
+    let task = park(&mut store, &task, vec![elicitation("now")]);
+    let remaining = task.remaining();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].0, "now");
+}
+
+/// A task left `working` with no lease is one whose runner is gone: the read says so, and a reader's failing
+/// commit under the state it read lands once.
+#[test]
+fn a_working_task_with_no_lease_is_one_whose_runner_is_gone() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    assert!(task.leased());
+    store.0.remove(&lease_key(ID));
+    let gone = store.read(ID).expect("task");
+    assert!(!gone.leased() && gone.status() == Status::Working);
+    let failed = End::Failed("the process running this task is gone".into());
+    let next = State {
+        chunks: 1,
+        ..gone.state.moved(Status::Failed, T0 + 2)
+    };
+    store.put_all(result_chunks(ID, &failed.terminal()).expect("kept"));
+    assert!(store.commit(&transition_ops(ID, &gone.raw, next)));
+    assert!(
+        !store.commit(&transition_ops(ID, &gone.raw, next)),
+        "two readers settling the same gone runner: one lands"
+    );
+}
+
+/// A create claims the id: a second create of it finds it taken.
+#[test]
+fn a_start_claims_its_id_once() {
+    let mut store = Store::default();
+    let meta = Meta {
+        created_ms: T0,
+        digest: String::new(),
+    };
+    assert!(store.commit(&start_ops(ID, &State::working(1, T0), &meta, true)));
+    assert!(!store.commit(&start_ops(ID, &State::working(1, T0), &meta, true)));
+    assert!(store.0.contains_key(&run_key(ID, 1)) && store.0.contains_key(&lease_key(ID)));
+}
+
+/// A task is addressable only in the scope of the caller it was created for: another caller's records are
+/// another scope, so its task id resolves to nothing, indistinguishably from an unknown id.
+#[test]
+fn another_callers_scope_holds_no_such_task() {
+    let mut mine = Store::default();
+    started(&mut mine, true);
+    let theirs = Store::default();
+    assert!(mine.read(ID).is_some());
+    assert!(theirs.read(ID).is_none());
+}

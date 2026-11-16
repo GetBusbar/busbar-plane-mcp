@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! What the plane keeps per line carrier (IF 12.23, C-LINE-CARRIER): the negotiated revision kept across
+//! lines, busbar's own asks as live requests with the retry at the end, an ask nobody answers lapsed by the
+//! tick, a subscription stepped by the tick, and everything dropped when the carrier ends.
+
+use serde_json::{json, Value};
+
+use super::*;
+use crate::line::ASK_TIMEOUT_NS;
+use crate::subscribe::{KEEPALIVE_NS, MAX_LIFETIME_NS};
+
+const SECTION: &[u8] = br#"{
+  "fs": {
+    "url": "https://mcp.example/fs",
+    "pin": {"mechanism": "unpinned"},
+    "tools_allow": {"read_file": {"schema_hash": "sha256:aa"}}
+  }
+}"#;
+
+const SECTION_MORE: &[u8] = br#"{
+  "fs": {
+    "url": "https://mcp.example/fs",
+    "pin": {"mechanism": "unpinned"},
+    "tools_allow": {"read_file": {"schema_hash": "sha256:aa"}, "stat": {"schema_hash": "sha256:cc"}}
+  }
+}"#;
+
+fn catalogue(generation: u64, section: &[u8]) -> Catalogue {
+    Catalogue::build(
+        generation,
+        &crate::statement::test_support::read_tools_section(section).expect("the section reads"),
+    )
+}
+
+fn original() -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": "call-0", "method": "tools/call",
+        "params": { "name": "fs_read_file", "_meta": {} }
+    })
+}
+
+fn input_required() -> Value {
+    json!({
+        "resultType": "input_required",
+        "inputRequests": {
+            "a": { "method": "elicitation/create", "params": { "message": "first" } },
+            "b": { "method": "roots/list", "params": {} }
+        },
+        "requestState": "sealed"
+    })
+}
+
+fn fallback() -> Vec<u8> {
+    br#"{"jsonrpc":"2.0","id":"call-0","result":{"resultType":"input_required"}}"#.to_vec()
+}
+
+fn line_of(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).expect("a line is JSON")
+}
+
+/// (b) A call answered `input_required`: busbar writes its own request (`busbar:<n>`), the caller's answer
+/// leads to the next ask, and the last answer leads to the retry under the caller's own id.
+#[test]
+fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
+    let carriers = Carriers::default();
+    let first = carriers
+        .liven(7, (original(), fallback(), 0), &input_required(), 100)
+        .expect("a round busbar can write");
+    let first = line_of(&first);
+    assert_eq!(first["method"], "elicitation/create");
+    let n1 = first["id"].as_str().expect("an id").to_owned();
+    assert!(n1.starts_with("busbar:"));
+
+    let answered = |n: &str, result: Value| {
+        line::reply(&json!({ "jsonrpc": "2.0", "id": n, "result": result })).expect("an answer")
+    };
+    let Live::Ask(second) = carriers.replied(7, answered(&n1, json!({ "action": "accept" })), 200)
+    else {
+        panic!("the round has a second ask");
+    };
+    let second = line_of(&second);
+    assert_eq!(second["method"], "roots/list");
+    let n2 = second["id"].as_str().expect("an id").to_owned();
+    assert_ne!(n1, n2, "every ask of busbar's is a fresh number");
+
+    let Live::Retry(retry, round) = carriers.replied(7, answered(&n2, json!({ "roots": [] })), 300)
+    else {
+        panic!("the last answer leads to the retry");
+    };
+    assert_eq!(round, 1);
+    assert_eq!(
+        retry["id"], "call-0",
+        "the retry's answer is the caller's answer"
+    );
+    assert_eq!(retry["params"]["requestState"], "sealed");
+    assert_eq!(retry["params"]["inputResponses"]["a"]["action"], "accept");
+    assert_eq!(
+        carriers.replied(7, answered(&n2, json!({})), 400),
+        Live::Nothing
+    );
+}
+
+/// An ask the caller answers with an error hands it the `input_required` result itself.
+#[test]
+fn a_failed_ask_hands_the_caller_the_result_itself() {
+    let carriers = Carriers::default();
+    let first = carriers
+        .liven(1, (original(), fallback(), 0), &input_required(), 0)
+        .expect("a round");
+    let n = line_of(&first)["id"].as_str().expect("an id").to_owned();
+    let failed = line::reply(&json!({
+        "jsonrpc": "2.0", "id": n, "error": { "code": -1, "message": "no" }
+    }))
+    .expect("an answer");
+    assert_eq!(carriers.replied(1, failed, 1), Live::Fallback(fallback()));
+}
+
+/// An ask left unanswered past its timeout is lapsed by the tick, and its caller handed the result itself.
+#[test]
+fn an_ask_left_unanswered_is_lapsed_by_the_tick() {
+    let carriers = Carriers::default();
+    carriers
+        .liven(2, (original(), fallback(), 0), &input_required(), 1_000)
+        .expect("a round");
+    let cat = catalogue(1, SECTION);
+    assert!(carriers.tick(1_000 + ASK_TIMEOUT_NS - 1, &cat).is_empty());
+    let owed = carriers.tick(1_000 + ASK_TIMEOUT_NS, &cat);
+    assert_eq!(owed, vec![(2, fallback())]);
+    assert!(carriers.tick(u64::MAX, &cat).is_empty(), "lapsed once");
+}
+
+/// A request is livened at most `MAX_LIVE_ASK_ROUNDS` times, and a carrier holds at most `MAX_LIVE_ASKS`.
+#[test]
+fn a_carrier_drives_a_bounded_number_of_asks() {
+    let carriers = Carriers::default();
+    assert!(carriers
+        .liven(
+            3,
+            (original(), fallback(), line::MAX_LIVE_ASK_ROUNDS),
+            &input_required(),
+            0
+        )
+        .is_none());
+    for _ in 0..MAX_LIVE_ASKS {
+        assert!(carriers
+            .liven(3, (original(), fallback(), 0), &input_required(), 0)
+            .is_some());
+    }
+    assert!(carriers
+        .liven(3, (original(), fallback(), 0), &input_required(), 0)
+        .is_none());
+    let no_state =
+        json!({ "resultType": "input_required", "inputRequests": { "a": { "method": "m" } } });
+    assert!(Carriers::default()
+        .liven(4, (original(), fallback(), 0), &no_state, 0)
+        .is_none());
+}
+
+/// `notifications/cancelled` drops the asks its request was waiting on, and only those.
+#[test]
+fn a_cancel_drops_the_asks_of_its_request() {
+    let carriers = Carriers::default();
+    carriers.liven(5, (original(), fallback(), 0), &input_required(), 0);
+    let mut other = original();
+    other["id"] = json!("call-1");
+    carriers.liven(5, (other, fallback(), 0), &input_required(), 0);
+    assert!(carriers.cancel(5, &json!("call-0")));
+    assert!(!carriers.cancel(5, &json!("call-0")), "once");
+    assert!(
+        !carriers.cancel(5, &json!(0)),
+        "the number 0 is not the string"
+    );
+    assert!(carriers.cancel(5, &json!("call-1")));
+}
+
+/// (a) The revision a carrier negotiated is kept across its lines; another carrier has none.
+#[test]
+fn a_carrier_keeps_the_revision_it_negotiated() {
+    let carriers = Carriers::default();
+    assert_eq!(carriers.revision(9), None);
+    carriers.set_revision(9, Revision::R2025_06_18);
+    assert_eq!(carriers.revision(9), Some(Revision::R2025_06_18));
+    assert_eq!(carriers.revision(10), None);
+}
+
+/// (c) A subscription: acknowledged by its opening, then the tick emits the change when the catalogue its caller
+/// can see moved, a `ping` when it has been quiet for its keepalive, and its last frame at its bound.
+#[test]
+fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick() {
+    let carriers = Carriers::default();
+    let first = catalogue(1, SECTION);
+    let everything: std::collections::BTreeMap<String, bool> = first
+        .grants()
+        .into_iter()
+        .map(|(kind, name)| (format!("{kind}:{name}"), true))
+        .collect();
+    let admit = |kind: &str, name: &str| {
+        everything
+            .get(&format!("{kind}:{name}"))
+            .copied()
+            .unwrap_or(false)
+    };
+    let params = json!({ "notifications": { "toolsListChanged": true } });
+    let mut listen =
+        Box::new(Listen::open(Some(&params), json!("sub"), 0, |_| false).expect("opens"));
+    let Step::Frames(ack) =
+        listen.step_visible(&first, &admit, &|_| false, &Standing::Live, &[], 0)
+    else {
+        panic!("the acknowledgement is first");
+    };
+    assert_eq!(ack[0]["method"], crate::subscribe::ACKNOWLEDGED);
+    assert!(carriers.subscribe(1, listen, everything.clone()));
+
+    assert!(
+        carriers.tick(1, &first).is_empty(),
+        "nothing moved, nothing is written"
+    );
+    let more = catalogue(2, SECTION_MORE);
+    let more_grants: std::collections::BTreeMap<String, bool> = more
+        .grants()
+        .into_iter()
+        .map(|(kind, name)| (format!("{kind}:{name}"), true))
+        .collect();
+    // The grants a subscription watches under are the ones it opened with: the new tool is not among them.
+    assert!(more_grants.len() > everything.len());
+    assert!(carriers.tick(2, &more).is_empty());
+
+    let owed = carriers.tick(KEEPALIVE_NS + 3, &first);
+    assert_eq!(owed.len(), 1);
+    let ping = line_of(&owed[0].1);
+    assert_eq!(ping["method"], "ping");
+    assert!(ping["id"].as_str().expect("an id").starts_with("busbar:"));
+
+    let owed = carriers.tick(MAX_LIFETIME_NS + 1, &first);
+    let last = line_of(&owed[0].1);
+    assert_eq!(
+        last["id"], "sub",
+        "the bound ends it with the request's own result"
+    );
+    assert_eq!(last["result"]["resultType"], "complete");
+    assert!(
+        carriers.tick(MAX_LIFETIME_NS + 2, &first).is_empty(),
+        "ended once"
+    );
+}
+
+/// A carrier holds a bounded number of subscriptions; one past the bound is refused and evicts nothing.
+#[test]
+fn a_carrier_holds_a_bounded_number_of_subscriptions() {
+    let carriers = Carriers::default();
+    let params = json!({ "notifications": { "toolsListChanged": true } });
+    for n in 0..MAX_SUBSCRIPTIONS {
+        let listen = Box::new(Listen::open(Some(&params), json!(n), 0, |_| false).expect("opens"));
+        assert!(carriers.subscribe(1, listen, Default::default()));
+    }
+    let listen = Box::new(Listen::open(Some(&params), json!("late"), 0, |_| false).expect("opens"));
+    assert!(!carriers.subscribe(1, listen, Default::default()));
+}
+
+/// (d) The end of a carrier drops everything it held, and only its own; the instance holds a bounded number
+/// of carriers.
+#[test]
+fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
+    let carriers = Carriers::default();
+    carriers.set_revision(1, Revision::R2024_11_05);
+    carriers.set_revision(2, Revision::R2025_11_25);
+    carriers.end(1);
+    assert_eq!(carriers.revision(1), None);
+    assert_eq!(carriers.revision(2), Some(Revision::R2025_11_25));
+    carriers.end(1);
+    for id in 100..(100 + MAX_CARRIERS as u64) {
+        carriers.set_revision(id, Revision::R2025_06_18);
+    }
+    assert_eq!(
+        carriers.revision(1_000_000),
+        None,
+        "past the bound a carrier is given no state"
+    );
+    assert!(carriers
+        .liven(1_000_000, (original(), fallback(), 0), &input_required(), 0)
+        .is_none());
+    carriers.end(100);
+    carriers.set_revision(1_000_000, Revision::R2025_06_18);
+    assert_eq!(carriers.revision(1_000_000), Some(Revision::R2025_06_18));
+}
