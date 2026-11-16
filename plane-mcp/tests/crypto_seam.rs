@@ -11,7 +11,7 @@ fn request_digests_use_the_swappable_crypto_facade() {
         assert!(
             !source
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
-                .any(|token| token.starts_with("ring::")),
+                .any(|token| token.trim_start_matches("::").starts_with("ring::")),
             "{name} bypasses the crypto facade"
         );
     }
