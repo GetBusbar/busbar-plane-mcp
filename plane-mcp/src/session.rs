@@ -57,8 +57,8 @@ use crate::projection;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 use crate::tool_arrival::{decide, Disposition, Refusal};
 use crate::tool_ops::{
-    OP_DISCOVER, OP_SUBSCRIPTIONS_LISTEN, OP_TASK_CANCEL, OP_TASK_GET, OP_TASK_UPDATE,
-    OP_TOOLS_LIST, OP_TOOL_CALL,
+    OP_DISCOVER, OP_RESOURCE_READ, OP_SUBSCRIPTIONS_LISTEN, OP_TASK_CANCEL, OP_TASK_GET,
+    OP_TASK_UPDATE, OP_TOOLS_LIST, OP_TOOL_CALL,
 };
 use crate::tools_config::{McpServerDefCfg, ServerTransport};
 use crate::trust::Sighting;
@@ -124,6 +124,7 @@ pub(crate) mod wait {
     pub(crate) const COMMIT: u8 = 8;
     pub(crate) const JUDGE: u8 = 16;
     pub(crate) const SESSION: u8 = 32;
+    pub(crate) const CONNECT: u8 = 64;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,12 @@ pub(crate) enum Stage {
     Redeeming,
     /// Waiting on the destination verdicts.
     Judging,
+    /// A published `ui://` read waits on its mapping record.
+    AppsMap,
+    /// A published `ui://` read waits on the grants and the trust verdict of its tool.
+    AppsGrant,
+    /// A caller-connection verb waits on core's answer to its CONNECT.
+    Connecting,
     /// An admin verb waits on the trust book's state, to render its view.
     Viewing,
     /// FORWARD answered; core drives upstream attempts.
@@ -195,6 +202,21 @@ struct AdminJob {
     sighting: Sighting,
 }
 
+/// A relayed `ui://` read in flight: the published URI asked for, its record key and what the record held.
+#[derive(Debug)]
+struct AppsJob {
+    key: String,
+    published: String,
+    mapping: Option<crate::apps_flow::Mapping>,
+}
+
+/// A caller-connection verb in flight: which, and for which configured upstream.
+#[derive(Debug)]
+struct ConnectJob {
+    verb: crate::connect::Verb,
+    server: String,
+}
+
 /// A health probe in flight: the member it asks and what its listing answered.
 #[derive(Debug)]
 struct ProbeJob {
@@ -214,6 +236,10 @@ pub struct Call {
     pub(crate) principal: String,
     admin: Option<AdminJob>,
     probe: Option<ProbeJob>,
+    /// The caller-connection verb in flight.
+    connect: Option<ConnectJob>,
+    /// The `ui://` read in flight.
+    apps: Option<AppsJob>,
     /// The caller's roots epoch, read with the first round of answers (0 = never moved).
     roots_epoch: u64,
     /// Head fields, lower-case names.
@@ -286,6 +312,8 @@ impl Call {
     fn new(line: bool, principal: String) -> Self {
         Call {
             admin: None,
+            connect: None,
+            apps: None,
             probe: None,
             roots_epoch: 0,
             project: false,
@@ -634,6 +662,9 @@ impl Plane for Mcp {
         s.up_scope = None;
         if let Some(member) = s.listing_member() {
             return self.listing_upstream(s, &member, target, out);
+        }
+        if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
+            return self.apps_upstream(s, target, out);
         }
         let Some(admitted) = s.admitted.clone() else {
             return wire::attempt(
@@ -1325,6 +1356,22 @@ impl Mcp {
         if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
             return self.task_gather(call, out, row.op, &id);
         }
+        if let Some(verb) = crate::connect::verb_of(row.op) {
+            return self.connect_gather(call, out, verb, &id);
+        }
+        if row.op == OP_RESOURCE_READ && self.apps_on() {
+            let uri = call
+                .params
+                .as_ref()
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some((uri, key)) =
+                uri.and_then(|u| crate::apps_flow::record_key(&u).map(|k| (u, k)))
+            {
+                return self.apps_gather(call, out, key, uri);
+            }
+        }
         call.stage = Stage::Gathering;
         if row.op == OP_TOOL_CALL {
             let params = call.params.clone();
@@ -1446,6 +1493,9 @@ impl Mcp {
         if flags & plane::P_JUDGED != 0 {
             s.waiting &= !wait::JUDGE;
         }
+        if flags & plane::P_CONNECT != 0 {
+            s.waiting &= !wait::CONNECT;
+        }
         let mut miss_lookup = flags & plane::P_LOOKUP != 0;
         let mut committed: Option<bool> = None;
         for rec in Records::new(bytes).flatten() {
@@ -1483,6 +1533,11 @@ impl Mcp {
                             .and_then(|n| tail.get(..n));
                         if key == Some(crate::roots::KEY.as_bytes()) {
                             s.roots_epoch = value.map_or(0, crate::roots::epoch);
+                        } else if let (Some(value), Some(job)) = (
+                            value,
+                            s.apps.as_mut().filter(|j| key == Some(j.key.as_bytes())),
+                        ) {
+                            job.mapping = serde_json::from_slice(value).ok();
                         } else if let (Some(value), Some((id, _))) = (value, s.loaded.as_ref()) {
                             if let Ok(state) = serde_json::from_slice::<AskState>(value) {
                                 let id = id.clone();
@@ -1547,7 +1602,398 @@ impl Mcp {
             }
             Stage::Judging => self.after_judge(h, s, out),
             Stage::Viewing => self.render_view(s, bytes, out),
+            Stage::Connecting => self.connect_done(s, bytes, out),
+            Stage::AppsMap => self.apps_mapped(s, out),
+            Stage::AppsGrant => self.apps_granted(s, out),
             _ => Ok(()),
+        }
+    }
+
+    /// Whether any member has the Apps gateway enabled (it is off unless an operator turns it on).
+    fn apps_on(&self) -> bool {
+        self.section.servers.values().any(|d| d.apps.enabled)
+    }
+
+    /// A `resources/read` of a published `ui://` URI: its mapping record is read back first.
+    fn apps_gather(
+        &self,
+        call: &mut Call,
+        out: &mut Out<'_>,
+        key: String,
+        published: String,
+    ) -> Result<(), Fail> {
+        call.stage = Stage::AppsMap;
+        wire::lookup_caller(out, &key)?;
+        call.waiting |= wait::LOOKUP;
+        call.apps = Some(AppsJob {
+            key,
+            published,
+            mapping: None,
+        });
+        Ok(())
+    }
+
+    /// The `ui://` read refused (`403`).
+    fn apps_refused(s: &mut Call, out: &mut Out<'_>, why: &str) -> Result<(), Fail> {
+        let id = match &s.disposition {
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Value::Null,
+        };
+        s.apps = None;
+        let refusal =
+            crate::call::error(403, &id, crate::codec::CODE_REFUSED, why.to_owned(), None);
+        s.refuse(out, &refusal)
+    }
+
+    /// The mapping record is read: a published URI of this catalogue names a tool the caller must be granted
+    /// and the trust book must still approve.
+    fn apps_mapped(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
+            return Self::apps_refused(s, out, "Unknown session UI resource.");
+        };
+        let Some(entry) = self
+            .catalogue
+            .tool(&mapping.tool)
+            .filter(|e| e.server == mapping.server)
+        else {
+            return Self::apps_refused(
+                s,
+                out,
+                "UI resource is not currently authorized in this session.",
+            );
+        };
+        if mapping.generation != self.catalogue.generation() {
+            return Self::apps_refused(
+                s,
+                out,
+                "UI resource is not currently authorized in this session.",
+            );
+        }
+        s.ask_grant(out, SCOPE, &mapping.server)?;
+        s.ask_grant(out, SCOPE_TOOL, &mapping.tool)?;
+        let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
+        wire::trust_serves(out, check, &entry.server, &entry.tool)?;
+        s.trusts.push((entry.server.clone(), entry.tool.clone()));
+        s.waiting |= wait::TRUST;
+        s.stage = Stage::AppsGrant;
+        Ok(())
+    }
+
+    /// The grants and the trust verdict are in: the read goes to the member only if the caller declared the
+    /// extension, the member is enabled and the URI is one the operator approved.
+    fn apps_granted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
+            return Ok(());
+        };
+        let granted = |kind: &str, name: &str| {
+            s.entitled
+                .get(&format!("{kind}:{name}"))
+                .copied()
+                .unwrap_or(false)
+        };
+        let approved = self
+            .catalogue
+            .tool(&mapping.tool)
+            .and_then(|e| s.trusted.get(&(e.server.clone(), e.tool.clone())))
+            == Some(&u64::from(plane::DISTRUST_NONE));
+        let enabled = self.section.servers.get(&mapping.server).is_some_and(|d| {
+            crate::apps_flow::profile_of(s.params.as_ref())
+                .effective(&d.apps)
+                .enabled()
+                && d.apps.resources.contains_key(&mapping.original)
+        });
+        if !granted(SCOPE, &mapping.server)
+            || !granted(SCOPE_TOOL, &mapping.tool)
+            || !approved
+            || !enabled
+        {
+            return Self::apps_refused(
+                s,
+                out,
+                "UI resource is not currently authorized in this session.",
+            );
+        }
+        wire::forward(out, &mapping.server, false)?;
+        s.stage = Stage::Forwarded;
+        Ok(())
+    }
+
+    /// Exchange 0 of the relayed read: the member's `resources/read` of its own URI.
+    fn apps_upstream(
+        &self,
+        s: &mut Call,
+        target: &Target<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
+            return Ok(());
+        };
+        let member = target.upstream.get();
+        let def = member_def(self, member, target.base_path.get());
+        let Some(def) =
+            def.filter(|d| mapping.server == member && d.transport != Some(ServerTransport::Stdio))
+        else {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "UI resources require a supported HTTP upstream.",
+            );
+        };
+        let id = match &s.disposition {
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Value::Null,
+        };
+        let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(&def.apps);
+        let request = crate::apps_flow::read_request(&def.url, &id, &mapping, &effective);
+        out.put_text(generic::H_METHOD, "POST")?;
+        out.put_text(generic::H_PATH, &crate::call::into_path(request.url))?;
+        for (name, value) in &request.headers {
+            out.put_pair(generic::PAIR, name, value.as_bytes())?;
+        }
+        out.put(tag::UP_BODY, &request.body)?;
+        Ok(())
+    }
+
+    /// The member's HTTP answer to the relayed read, piece by piece; its end judges and answers it.
+    fn apps_piece(
+        &self,
+        s: &mut Call,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        const FAILED: &str = "UI resource read failed.";
+        if flags & plane::P_HEAD != 0 {
+            let (status, content_type, _) = read_head(bytes);
+            s.status = status.unwrap_or(0);
+            s.sse = content_type.starts_with("text/event-stream");
+            return Ok(());
+        }
+        if s.failed || s.responded {
+            return Ok(());
+        }
+        if flags & plane::P_ERROR != 0 {
+            s.failed = true;
+            return Self::apps_refused(s, out, FAILED);
+        }
+        if flags & plane::P_BODY != 0 {
+            if s.raw.len().saturating_add(bytes.len()) > ANSWER_MAX {
+                s.failed = true;
+                return Self::apps_refused(
+                    s,
+                    out,
+                    "UI upstream response exceeds the wire byte bound.",
+                );
+            }
+            s.raw.extend_from_slice(bytes);
+        }
+        if flags & plane::P_END == 0 {
+            return Ok(());
+        }
+        let raw = std::mem::take(&mut s.raw);
+        let Some(job) = s.apps.take() else {
+            return Ok(());
+        };
+        let (Some(mapping), true) = (job.mapping, (200..300).contains(&s.status)) else {
+            return Self::apps_refused(s, out, FAILED);
+        };
+        let id = match &s.disposition {
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Value::Null,
+        };
+        let Some(cfg) = self.section.servers.get(&mapping.server).map(|d| &d.apps) else {
+            return Self::apps_refused(s, out, FAILED);
+        };
+        match crate::apps_flow::finish_read(&raw, s.sse, &id, &mapping, &job.published, cfg) {
+            Ok(body) => s.answer(out, 200, &body),
+            Err(why) => Self::apps_refused(s, out, &why),
+        }
+    }
+
+    /// Write the mapping records a rewritten document needs, in the caller's scope.
+    fn apps_records(
+        out: &mut Out<'_>,
+        mappings: &[(String, crate::apps_flow::Mapping)],
+    ) -> Result<(), Fail> {
+        for (key, mapping) in mappings {
+            let value = serde_json::to_vec(mapping).map_err(|_| Fail::unsupported())?;
+            wire::store_caller(out, key, &value, crate::apps_flow::RECORD_TTL_S)?;
+        }
+        Ok(())
+    }
+
+    /// A `tools/list` answer, with each Apps tool's metadata stated for this caller.
+    fn apps_listing(
+        &self,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        status: u32,
+        body: Vec<u8>,
+    ) -> Result<(), Fail> {
+        if status != 200 || !self.apps_on() {
+            return s.answer(out, status, &body);
+        }
+        let profile = crate::apps_flow::profile_of(s.params.as_ref());
+        let projected = crate::apps_flow::project_list(
+            &body,
+            &profile,
+            &s.principal,
+            self.catalogue.generation(),
+            |name| {
+                let entry = self.catalogue.tool(name)?;
+                let def = self.section.servers.get(&entry.server)?;
+                Some(crate::apps_flow::Listed {
+                    server: &entry.server,
+                    apps: &def.apps,
+                    meta: entry.meta.as_ref(),
+                })
+            },
+        );
+        match projected {
+            Ok(done) => {
+                Self::apps_records(out, &done.mappings)?;
+                s.answer(out, 200, &done.body)
+            }
+            Err(why) => Self::apps_refused(s, out, &why),
+        }
+    }
+
+    /// A `tools/call` answer of an Apps member: its UI references published for this caller, or the call refused.
+    fn apps_reply(
+        &self,
+        s: &Call,
+        admitted: &AdmittedCall,
+        out: &mut Out<'_>,
+        status: u32,
+        body: Vec<u8>,
+    ) -> Result<(u32, Vec<u8>), Fail> {
+        let Some(cfg) = self
+            .section
+            .servers
+            .get(&admitted.entry.server)
+            .map(|d| &d.apps)
+            .filter(|a| a.enabled && status == 200)
+        else {
+            return Ok((status, body));
+        };
+        let enabled = crate::apps_flow::profile_of(s.params.as_ref())
+            .effective(cfg)
+            .enabled();
+        match crate::apps_flow::rewrite_reply(
+            &body,
+            &admitted.entry.server,
+            &admitted.entry.namespaced,
+            cfg,
+            enabled,
+            &s.principal,
+            self.catalogue.generation(),
+        ) {
+            Ok(done) => {
+                Self::apps_records(out, &done.mappings)?;
+                Ok((200, done.body))
+            }
+            Err(why) => {
+                let refusal =
+                    crate::call::error(403, &admitted.id, crate::codec::CODE_REFUSED, why, None);
+                Ok((refusal.status, refusal.body()))
+            }
+        }
+    }
+
+    /// A caller-connection verb refused in the old door's words (`403`).
+    fn connect_refused(
+        s: &mut Call,
+        out: &mut Out<'_>,
+        id: &Value,
+        why: crate::connect::Denied,
+    ) -> Result<(), Fail> {
+        let refusal = crate::call::error(
+            403,
+            id,
+            crate::codec::CODE_REFUSED,
+            why.message().to_owned(),
+            None,
+        );
+        s.refuse(out, &refusal)
+    }
+
+    /// `connections/authorize|discover|revoke`: the member must be caller-mode and the caller authenticated
+    /// (`403` before anything is asked), then core is asked whether the caller holds the member's grant.
+    fn connect_gather(
+        &self,
+        call: &mut Call,
+        out: &mut Out<'_>,
+        verb: crate::connect::Verb,
+        id: &Value,
+    ) -> Result<(), Fail> {
+        let params = call.params.clone();
+        let server = match crate::connect::precheck(
+            params.as_ref(),
+            params
+                .as_ref()
+                .and_then(|p| p.get("server"))
+                .and_then(Value::as_str)
+                .is_some_and(|server| self.connectable(server)),
+            &call.principal,
+        ) {
+            Ok(server) => server.to_owned(),
+            Err(why) => return Self::connect_refused(call, out, id, why),
+        };
+        call.stage = Stage::Gathering;
+        call.ask_grant(out, SCOPE, &server)?;
+        call.connect = Some(ConnectJob { verb, server });
+        Ok(())
+    }
+
+    /// The grant is answered: authorizing needs the caller's consent, then core is asked.
+    fn connect_begin(&self, s: &mut Call, out: &mut Out<'_>, id: &Value) -> Result<(), Fail> {
+        let Some(job) = s.connect.as_ref() else {
+            return Ok(());
+        };
+        let (verb, server) = (job.verb, job.server.clone());
+        let granted = s
+            .entitled
+            .get(&format!("{SCOPE}:{server}"))
+            .copied()
+            .unwrap_or(false);
+        if let Err(why) = crate::connect::after_grant(verb, s.params.as_ref(), granted) {
+            s.connect = None;
+            return Self::connect_refused(s, out, id, why);
+        }
+        wire::connect(out, 0, verb.op(), &crate::connect::request_tail(&server)?)?;
+        s.waiting |= wait::CONNECT;
+        s.stage = Stage::Connecting;
+        Ok(())
+    }
+
+    /// Core answered the CONNECT: the verb's result, or its refusal.
+    fn connect_done(&self, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(job) = s.connect.take() else {
+            return Ok(());
+        };
+        let id = match &s.disposition {
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Value::Null,
+        };
+        let Some(answered) = crate::connect::read_answer(bytes, 0) else {
+            return Self::connect_refused(s, out, &id, crate::connect::Denied::HostRefused);
+        };
+        let oauth = self
+            .section
+            .servers
+            .get(&job.server)
+            .and_then(|d| d.oauth.as_ref());
+        match crate::connect::outcome(job.verb, &answered, oauth) {
+            Ok(result) => {
+                let body = busbar_contract::jsonrpc::result_bytes(
+                    &crate::codec::json(&id),
+                    &crate::codec::json(&result),
+                );
+                s.answer(out, 200, &body)
+            }
+            Err(why) => Self::connect_refused(s, out, &id, why),
         }
     }
 
@@ -1572,6 +2018,9 @@ impl Mcp {
         if row.op == OP_SUBSCRIPTIONS_LISTEN {
             return self.listen_open(h, s, out);
         }
+        if s.connect.is_some() {
+            return self.connect_begin(s, out, id);
+        }
         if row.op != OP_TOOL_CALL {
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
             let hidden = |entry: &ToolEntry| {
@@ -1587,7 +2036,13 @@ impl Mcp {
                 hidden,
             );
             return match answered {
-                Answer::Here { status, body } => s.answer(out, status, &body),
+                Answer::Here { status, body } => {
+                    if row.op == OP_TOOLS_LIST {
+                        self.apps_listing(s, out, status, body)
+                    } else {
+                        s.answer(out, status, &body)
+                    }
+                }
                 Answer::Far => {
                     let refusal = Refusal {
                         status: 501,
@@ -2127,6 +2582,9 @@ impl Mcp {
         if s.listing_member().is_some() {
             return self.listing_piece(s, flags, bytes, out);
         }
+        if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
+            return self.apps_piece(s, flags, bytes, out);
+        }
         if s.ladder.is_some() && exchange != 0 && exchange != crate::ladder::exchange::CALL {
             return self.from_rung(h, s, flags, bytes, out);
         }
@@ -2489,6 +2947,7 @@ impl Mcp {
         match settled {
             Settled::Answer { status, body, line } => {
                 self.record_line(out, &line)?;
+                let (status, body) = self.apps_reply(s, admitted, out, status, body)?;
                 if s.awaiting.take().is_some() {
                     // The caller's retry could not be carried to the child: its answer is this refusal.
                     s.answer(out, status, &body)?;
