@@ -124,6 +124,7 @@ pub(crate) mod wait {
     pub(crate) const COMMIT: u8 = 8;
     pub(crate) const JUDGE: u8 = 16;
     pub(crate) const SESSION: u8 = 32;
+    pub(crate) const CONNECT: u8 = 64;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,8 @@ pub(crate) enum Stage {
     Redeeming,
     /// Waiting on the destination verdicts.
     Judging,
+    /// A caller-connection verb waits on core's answer to its CONNECT.
+    Connecting,
     /// An admin verb waits on the trust book's state, to render its view.
     Viewing,
     /// FORWARD answered; core drives upstream attempts.
@@ -195,6 +198,13 @@ struct AdminJob {
     sighting: Sighting,
 }
 
+/// A caller-connection verb in flight: which, and for which configured upstream.
+#[derive(Debug)]
+struct ConnectJob {
+    verb: crate::connect::Verb,
+    server: String,
+}
+
 /// A health probe in flight: the member it asks and what its listing answered.
 #[derive(Debug)]
 struct ProbeJob {
@@ -214,6 +224,8 @@ pub struct Call {
     pub(crate) principal: String,
     admin: Option<AdminJob>,
     probe: Option<ProbeJob>,
+    /// The caller-connection verb in flight.
+    connect: Option<ConnectJob>,
     /// The caller's roots epoch, read with the first round of answers (0 = never moved).
     roots_epoch: u64,
     /// Head fields, lower-case names.
@@ -286,6 +298,7 @@ impl Call {
     fn new(line: bool, principal: String) -> Self {
         Call {
             admin: None,
+            connect: None,
             probe: None,
             roots_epoch: 0,
             project: false,
@@ -1325,6 +1338,9 @@ impl Mcp {
         if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
             return self.task_gather(call, out, row.op, &id);
         }
+        if let Some(verb) = crate::connect::verb_of(row.op) {
+            return self.connect_gather(call, out, verb, &id);
+        }
         call.stage = Stage::Gathering;
         if row.op == OP_TOOL_CALL {
             let params = call.params.clone();
@@ -1446,6 +1462,9 @@ impl Mcp {
         if flags & plane::P_JUDGED != 0 {
             s.waiting &= !wait::JUDGE;
         }
+        if flags & plane::P_CONNECT != 0 {
+            s.waiting &= !wait::CONNECT;
+        }
         let mut miss_lookup = flags & plane::P_LOOKUP != 0;
         let mut committed: Option<bool> = None;
         for rec in Records::new(bytes).flatten() {
@@ -1547,7 +1566,103 @@ impl Mcp {
             }
             Stage::Judging => self.after_judge(h, s, out),
             Stage::Viewing => self.render_view(s, bytes, out),
+            Stage::Connecting => self.connect_done(s, bytes, out),
             _ => Ok(()),
+        }
+    }
+
+    /// A caller-connection verb refused in the old door's words (`403`).
+    fn connect_refused(
+        s: &mut Call,
+        out: &mut Out<'_>,
+        id: &Value,
+        why: crate::connect::Denied,
+    ) -> Result<(), Fail> {
+        let refusal = crate::call::error(
+            403,
+            id,
+            crate::codec::CODE_REFUSED,
+            why.message().to_owned(),
+            None,
+        );
+        s.refuse(out, &refusal)
+    }
+
+    /// `connections/authorize|discover|revoke`: the member must be caller-mode and the caller authenticated
+    /// (`403` before anything is asked), then core is asked whether the caller holds the member's grant.
+    fn connect_gather(
+        &self,
+        call: &mut Call,
+        out: &mut Out<'_>,
+        verb: crate::connect::Verb,
+        id: &Value,
+    ) -> Result<(), Fail> {
+        let params = call.params.clone();
+        let server = match crate::connect::precheck(
+            params.as_ref(),
+            params
+                .as_ref()
+                .and_then(|p| p.get("server"))
+                .and_then(Value::as_str)
+                .is_some_and(|server| self.connectable(server)),
+            &call.principal,
+        ) {
+            Ok(server) => server.to_owned(),
+            Err(why) => return Self::connect_refused(call, out, id, why),
+        };
+        call.stage = Stage::Gathering;
+        call.ask_grant(out, SCOPE, &server)?;
+        call.connect = Some(ConnectJob { verb, server });
+        Ok(())
+    }
+
+    /// The grant is answered: authorizing needs the caller's consent, then core is asked.
+    fn connect_begin(&self, s: &mut Call, out: &mut Out<'_>, id: &Value) -> Result<(), Fail> {
+        let Some(job) = s.connect.as_ref() else {
+            return Ok(());
+        };
+        let (verb, server) = (job.verb, job.server.clone());
+        let granted = s
+            .entitled
+            .get(&format!("{SCOPE}:{server}"))
+            .copied()
+            .unwrap_or(false);
+        if let Err(why) = crate::connect::after_grant(verb, s.params.as_ref(), granted) {
+            s.connect = None;
+            return Self::connect_refused(s, out, id, why);
+        }
+        wire::connect(out, 0, verb.op(), &crate::connect::request_tail(&server)?)?;
+        s.waiting |= wait::CONNECT;
+        s.stage = Stage::Connecting;
+        Ok(())
+    }
+
+    /// Core answered the CONNECT: the verb's result, or its refusal.
+    fn connect_done(&self, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(job) = s.connect.take() else {
+            return Ok(());
+        };
+        let id = match &s.disposition {
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Value::Null,
+        };
+        let Some(answered) = crate::connect::read_answer(bytes, 0) else {
+            return Self::connect_refused(s, out, &id, crate::connect::Denied::HostRefused);
+        };
+        let oauth = self
+            .section
+            .servers
+            .get(&job.server)
+            .and_then(|d| d.oauth.as_ref());
+        match crate::connect::outcome(job.verb, &answered, oauth) {
+            Ok(result) => {
+                let body = busbar_contract::jsonrpc::result_bytes(
+                    &crate::codec::json(&id),
+                    &crate::codec::json(&result),
+                );
+                s.answer(out, 200, &body)
+            }
+            Err(why) => Self::connect_refused(s, out, &id, why),
         }
     }
 
@@ -1571,6 +1686,9 @@ impl Mcp {
         };
         if row.op == OP_SUBSCRIPTIONS_LISTEN {
             return self.listen_open(h, s, out);
+        }
+        if s.connect.is_some() {
+            return self.connect_begin(s, out, id);
         }
         if row.op != OP_TOOL_CALL {
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.

@@ -59,6 +59,9 @@ pub(crate) struct Settled {
     pub section: ToolsCfg,
     /// Core's public base URL, as bound (None when the bag held none).
     pub public_url: Option<String>,
+    /// The members bound to the caller's own connection: core's list at `/caller_upstreams`, or (an older bag, before
+    /// core has written one) the members whose effective `upstream_credentials` is `connection`.
+    pub caller_upstreams: Vec<String>,
     /// The resource facts and admitted origins.
     pub resource: Resource,
 }
@@ -168,7 +171,8 @@ fn current(mut top: Map<String, Value>, format: Option<u64>) -> Result<Settled, 
     let public_url = top
         .remove("public_url")
         .and_then(|v| v.as_str().map(str::to_owned));
-    top.remove("caller_upstreams");
+    let caller_upstreams =
+        string_list(top.remove("caller_upstreams").as_ref(), "caller_upstreams")?;
     let resource = resource_of(top.remove("resource").as_ref())?;
     let servers = match top.remove("servers") {
         None | Some(Value::Null) => Map::new(),
@@ -196,6 +200,7 @@ fn current(mut top: Map<String, Value>, format: Option<u64>) -> Result<Settled, 
         upstreams: Vec::new(),
         section: parse_section(section)?,
         public_url,
+        caller_upstreams,
         resource,
     })
 }
@@ -279,11 +284,24 @@ fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
     // The state the instance serves is the canonical shape's, so both load paths run one reader.
     let mut served = canonical;
     served.extend(servers);
+    let section = parse_section(served)?;
+    let caller_upstreams = section
+        .servers
+        .keys()
+        .filter(|name| {
+            matches!(
+                section.effective_upstream_credentials(name),
+                Some(busbar_contract::config::UpstreamCreds::Connection)
+            )
+        })
+        .cloned()
+        .collect();
     Ok(Settled {
         config,
         upstreams,
-        section: parse_section(served)?,
+        section,
         public_url: None,
+        caller_upstreams,
         resource,
     })
 }
