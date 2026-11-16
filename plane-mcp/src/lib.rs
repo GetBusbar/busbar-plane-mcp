@@ -166,6 +166,8 @@ mod describe;
     )
 )]
 mod identity;
+/// The upstream session ladder: a member that refuses the stateless revision is reached by opening a session.
+mod ladder;
 /// `open` is the plane's migration: older settings converted, core config handed over.
 mod migrate;
 // busbar:request-path
