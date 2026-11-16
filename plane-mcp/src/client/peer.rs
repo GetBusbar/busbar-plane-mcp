@@ -189,7 +189,7 @@ pub fn answer(
     server: &str,
 ) -> Option<serde_json::Value> {
     let Some(ask) = verb.ask() else {
-        return Some(crate::line::result(id, serde_json::json!({})));
+        return Some(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
     };
     if grants.allows(ask) {
         return None;

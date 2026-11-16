@@ -5,11 +5,11 @@
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
-    self, tag, AttemptRec, AuditRec, CommitRec, EntitleRec, Forward, JudgeRec, LookupRec, Respond,
-    StoreRec, TrustRec,
+    self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EntitleRec, Forward, JudgeRec,
+    LookupRec, Respond, SignalRec, StoreRec, TrustRec,
 };
 use busbar_plugin_abi::records::{
-    commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, Writer,
+    commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, U32Rec, Writer,
 };
 
 fn len32(n: usize) -> Result<u32, Fail> {
@@ -206,5 +206,52 @@ pub(crate) fn commit_redeem(out: &mut Out<'_>, check: u32, key: &str) -> Result<
         key.as_bytes(),
     )?;
     out.put_pod_tail(tag::COMMIT, &CommitRec { check, _r: 0 }, tail.as_bytes())?;
+    Ok(())
+}
+
+/// DETACH: the session outlives its client response for `ttl_s`, registered under `key` so a SIGNAL naming it
+/// reaches this session (in this process only).
+pub(crate) fn detach(out: &mut Out<'_>, ttl_s: u64, key: &str) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::DETACH,
+        &DetachRec {
+            ttl_s,
+            flags: 0,
+            _r: 0,
+        },
+        key.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// SIGNAL `key` to the sessions of this instance registered under it, within the caller's verified subject.
+pub(crate) fn signal_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::SIGNAL,
+        &SignalRec {
+            flags: plane::LK_CALLER,
+            _r: 0,
+        },
+        key.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// DELETE of one record key in the caller's scope.
+pub(crate) fn delete_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::DELETE,
+        &U32Rec {
+            value: plane::LK_CALLER,
+            _r: 0,
+        },
+        key.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// FINISH: this session is over.
+pub(crate) fn finish(out: &mut Out<'_>) -> Result<(), Fail> {
+    out.put(tag::FINISH, &[])?;
     Ok(())
 }

@@ -112,6 +112,8 @@ mod catalogue;
     )
 )]
 mod checks;
+/// A stdio member's own requests while a call is outstanding, and what a relayed exchange hands over.
+mod child;
 // busbar:request-path
 #[cfg_attr(
     not(test),
