@@ -221,7 +221,7 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             Some((403, "pending")),
         ),
         (
-            Trust::Verdict(super::DISTRUST_UNKNOWN),
+            Trust::Verdict(u64::from(busbar_plugin_abi::plane::DISTRUST_UNKNOWN)),
             Some((403, "not_serving")),
         ),
         (

@@ -125,19 +125,9 @@ fn every_catalog_row_is_stamped_with_this_plugin_and_is_documented() {
     }
 }
 
-/// `declares.json` keeps the breaker fact and the needs; the diagnostics moved to `docs/diagnostics.json`.
-#[test]
-fn the_declares_file_holds_no_diagnostics() {
-    let declared: serde_json::Value =
-        serde_json::from_str(crate::DECLARES).expect("declares.json is JSON");
-    assert_eq!(
-        declared,
-        serde_json::json!({
-            "breaker": { "bench_below_trip_threshold": false },
-            "needs": ["http", "stdio"],
-        })
-    );
-}
+// TEST-VALUE: MIN-3 removes declares.json (port 1880f83). The live diagnostic
+// declaration is checked by the_declared_errors_are_the_catalog_live_numbers_and_ascending;
+// method/fact declarations are checked by the_methods_cover_the_door_render_and_demux.
 
 /// The line carriers' tick and carrier end are `admin` calls: the plane declares the method and its period.
 #[test]
