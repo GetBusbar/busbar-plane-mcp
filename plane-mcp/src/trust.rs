@@ -175,10 +175,66 @@ pub fn catalogue_hash(observation: &Observation) -> String {
     format!("sha256:{}", sha256_hex(&bytes))
 }
 
-/// The last contact: the SDK's one shape of a sighting
-/// ([`busbar_contract::abi::sdk::trust::Sighting`]), over what the server offered. `Never` is not
-/// a failure: a declaratively approved server has legitimately never been reached.
-pub type Sighting = busbar_contract::abi::sdk::trust::Sighting<Observation>;
+/// The last contact with a server, over what it offered. `Never` is not a failure: a declaratively
+/// approved server has legitimately never been reached.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Sighting<O = Observation> {
+    /// No contact yet.
+    #[default]
+    Never,
+    /// The contact failed, for this reason.
+    Failed(String),
+    /// What the server offered.
+    Seen(O),
+}
+
+impl<O> Sighting<O> {
+    /// What was seen, if anything.
+    #[must_use]
+    pub fn seen(&self) -> Option<&O> {
+        match self {
+            Self::Seen(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    /// Why the last contact failed, if it did.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        match self {
+            Self::Failed(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// The view's state word. `Approved`: something is approved and the trust book holds no drift on
+/// what the server offers; `Quarantined`: it holds a tool drifted or quarantined, or the server
+/// offers what nothing approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Nothing sighted or approved yet.
+    Pending,
+    /// Serving.
+    Approved,
+    /// Drift or an unapproved offer.
+    Quarantined,
+    /// The last contact failed.
+    Error,
+}
+
+impl State {
+    /// The word the views carry.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            State::Pending => "pending",
+            State::Approved => "approved",
+            State::Quarantined => "quarantined",
+            State::Error => "error",
+        }
+    }
+}
 
 /// One item of the kernel's trust state (`trust.state`): the kernel owns every
 /// approval and every verdict; the plane's views read them, they derive none.
@@ -206,12 +262,6 @@ impl KernelItem {
         self.word == "drifted" || self.word == "quarantined"
     }
 }
-
-/// The view's state word: the SDK's one state word of a trust view
-/// ([`busbar_contract::abi::sdk::trust::State`]). `Approved`: something is approved and the kernel
-/// holds no drift on what the server offers; `Quarantined`: the kernel holds a tool drifted or
-/// quarantined, or the server offers what nothing approved.
-pub use busbar_contract::abi::sdk::trust::State;
 
 /// The changes queue: what the server offers now against what the kernel holds approved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

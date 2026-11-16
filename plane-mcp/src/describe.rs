@@ -25,14 +25,9 @@ pub const ERRORS: &[u16] = &[7108];
 /// The JSON Schema of this instance's own settings (core validates the bag against it before `open`).
 pub(crate) const INSTANCE_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// The methods this plane implements beside the four every plane has: `admin` (the trust verbs) and
-/// `probe` (the sighting probe of one member, TGT_SIGHT).
-pub(crate) const METHODS: u64 = plane::M_REQUEST
-    | plane::M_UPSTREAM
-    | plane::M_PIECE
-    | plane::M_END
-    | plane::M_ADMIN
-    | plane::M_PROBE;
+/// The methods this plane implements beside the four every plane has: `render` (a core refusal in MCP's error
+/// shape) and `demux` (which attachment of a member's channel an inbound message belongs to).
+pub(crate) const METHODS: u64 = plane::REQUIRED | plane::M_RENDER | plane::M_DEMUX;
 
 /// `RouteRec.methods` bits (the transport method encoding, IF §8.6 / §12.26).
 const GET: u32 = 1;
@@ -131,10 +126,35 @@ fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
 /// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
 /// (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
-    d.schema(INSTANCE_SCHEMA)
-        .methods(METHODS)
-        .facts(plane::FB_PROBES)
-        .errors(ERRORS);
+    d.schema(INSTANCE_SCHEMA).methods(METHODS).errors(ERRORS);
+    // Where core writes its public base URL and the caller-mode members into the bag, and where an older bag
+    // holds a secret reference (a client identity, a token-exchange subject, a stdio child's environment).
+    d.public_url_path("/public_url")
+        .caller_upstreams_path("/caller_upstreams");
+    for pointer in [
+        "/*/client_identity/cert",
+        "/*/client_identity/key",
+        "/*/token_exchange/subject_token",
+        "/*/env/*",
+        "/tools/*/client_identity/cert",
+        "/tools/*/client_identity/key",
+        "/tools/*/token_exchange/subject_token",
+        "/tools/*/env/*",
+    ] {
+        d.secret_path(pointer);
+    }
+    for (unit, class) in [
+        (plane::UNIT_COUNT, "tool_calls"),
+        (plane::UNIT_BYTES, "bytes"),
+        (plane::UNIT_COUNT, "per_request"),
+    ] {
+        let mut body = Vec::with_capacity(16 + class.len());
+        body.extend_from_slice(&unit.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&f64::NAN.to_le_bytes());
+        body.extend_from_slice(class.as_bytes());
+        d.item(tag::D_USAGE_CLASS, &body);
+    }
     for route in ROUTES {
         let rec = RouteRec {
             route: route.id,

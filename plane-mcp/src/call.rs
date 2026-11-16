@@ -39,11 +39,16 @@ use crate::tool_arrival::Refusal;
 use crate::tools_config::{
     McpServerDefCfg, SamplingBoundsCfg, TaskSupport, DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
 };
-use busbar_contract::abi::host::service::{
-    DISTRUST_CHANGED, DISTRUST_NONE, DISTRUST_NOT_APPROVED, DISTRUST_QUARANTINED,
-    DISTRUST_UNKNOWN_ITEM, DISTRUST_UNSIGHTED,
-};
 use busbar_contract::vocab;
+use busbar_plugin_abi::plane;
+
+/// The `DISTRUST_*` verdicts core's TRUST answers with, in the verdict's width.
+const DISTRUST_CHANGED: u64 = plane::DISTRUST_CHANGED as u64;
+const DISTRUST_NONE: u64 = plane::DISTRUST_NONE as u64;
+const DISTRUST_NOT_APPROVED: u64 = plane::DISTRUST_NOT_APPROVED as u64;
+const DISTRUST_QUARANTINED: u64 = plane::DISTRUST_QUARANTINED as u64;
+const DISTRUST_UNKNOWN_ITEM: u64 = plane::DISTRUST_UNKNOWN_ITEM as u64;
+const DISTRUST_UNSIGHTED: u64 = plane::DISTRUST_UNSIGHTED as u64;
 
 /// The audit reason of a call whose arguments the argument guard refused.
 pub const REASON_TOOL_ARGUMENT_REFUSED: &str = "tool_argument_refused";
@@ -875,33 +880,6 @@ fn advertised(admitted: &AdmittedCall, def: &McpServerDefCfg) -> AdvertisedCaps 
         elicitation: def.grants.elicitation && declares("elicitation"),
         progress: admitted.progress_token.is_some(),
     }
-}
-
-/// THE `{tool, arguments}` PROJECTION of a `tools/call` body, as the hook kind reads an invocation:
-/// the published name and the arguments as the caller sent them, moved out of the parsed request.
-/// `None` for any other body.
-#[must_use]
-pub fn invocation(request: Value) -> Option<busbar_contract::ir::invoke::InvokeReq> {
-    let mut document = busbar_contract::ir::invoke::InvokeReq {
-        tool: String::new(),
-        arguments: request,
-        extra: Default::default(),
-    };
-    let request = &mut document.arguments;
-    if request.get("method")?.as_str()? != crate::codec::METHOD_TOOLS_CALL {
-        return None;
-    }
-    let params = request.get_mut("params")?;
-    let Value::String(tool) = params.get_mut("name")?.take() else {
-        return None;
-    };
-    Some(busbar_contract::ir::invoke::InvokeReq {
-        tool,
-        arguments: params
-            .get_mut("arguments")
-            .map_or_else(|| json!({}), Value::take),
-        extra: busbar_contract::ir::SourceScopedExtra::default(),
-    })
 }
 
 /// A request-stage hook's rewrite, applied to a `tools/call` (`project`'s `rewrite`: the plane

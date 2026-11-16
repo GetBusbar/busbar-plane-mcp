@@ -547,6 +547,14 @@ pub struct McpServerDefCfg {
     /// Hooks attached to this server by bare name; adds to the section-level `tools.hooks:`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<String>,
+    /// Set by `open`'s conversion: this entry's url, tls, client identity, program and credentials are core's
+    /// `upstreams:` config (`CORE_CFG(UPSTREAM)`), so the plane neither holds nor validates them.
+    #[serde(default)]
+    pub core_upstream: bool,
+    /// Set by `open`'s conversion for an entry that carried a `token_exchange:`: its credential is core's
+    /// (`upstreams.<server>.auth`), and the plane states the derived scope on each call.
+    #[serde(default)]
+    pub exchanges_token: bool,
 }
 
 /// Explicit public-client registration at one upstream OAuth issuer. Endpoints are operator
@@ -628,14 +636,14 @@ impl ServerTransport {
 }
 
 /// ONE VALUE in a stdio child's environment: a literal, or a secret reference resolved at spawn.
-/// A literal is a `Cred`, sealed as it is read: the plane holds no child secret as text.
+/// A literal, read only until `open` hands the child environment to core upstream config.
 ///
 /// Consumer configuration retains opaque secret custody and cannot be serialized.
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum ChildEnvValue {
     /// A literal value; first, so a scalar is never read as a reference.
-    Plain(busbar_contract::abi::sdk::cred::Cred),
+    Plain(String),
     /// A secret reference (`{ env: K }` / `{ file: P }`), resolved by the built-in resolver at spawn.
     Secret(busbar_contract::secret_ref::SecretRef),
 }
@@ -1150,15 +1158,23 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
         return Err(format!("{at}: `pinned_pubkey` authenticates nothing in this build because no MCP manifest signature is verified; use `cert_spki` or `mtls` to authenticate the far end"));
     }
 
-    validate_endpoint(&at, def)?;
-    validate_local_program(&at, def)?;
+    if !def.core_upstream {
+        validate_endpoint(&at, def)?;
+    }
+    if !def.core_upstream {
+        validate_local_program(&at, def)?;
+    }
     if let Some(timeout) = &def.timeout {
         busbar_contract::section::entry_timeout_ms(timeout)
             .map_err(|_| format!("{at}: invalid `timeout:` duration"))?;
     }
     def.sampling_bounds.validate(&at)?;
-    validate_client_identity(&at, def)?;
-    validate_tls(&at, def)?;
+    if !def.core_upstream {
+        validate_client_identity(&at, def)?;
+    }
+    if !def.core_upstream {
+        validate_tls(&at, def)?;
+    }
 
     if def.upstream_credentials == Some(UpstreamCreds::Passthrough) {
         return Err(refuse_passthrough(&at, def.token_exchange.is_some()));

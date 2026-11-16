@@ -225,7 +225,7 @@ fn discover_carries_server_info_in_meta() {
     );
     assert_eq!(
         v["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
-        crate::plane_door::VERSION
+        env!("CARGO_PKG_VERSION")
     );
 }
 

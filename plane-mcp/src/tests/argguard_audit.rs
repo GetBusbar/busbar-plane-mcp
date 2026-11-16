@@ -6,7 +6,7 @@
 //! `iri-reference`, is judged exactly as the same format written inline.
 
 use super::{guard, ArgWhy};
-use busbar_contract::abi::host::service::{DEST_ALLOWED, DEST_METADATA};
+use super::{DEST_ALLOWED, DEST_METADATA};
 use serde_json::{json, Value};
 
 /// The cloud-metadata address every case plants.

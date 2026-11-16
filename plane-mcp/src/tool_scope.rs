@@ -81,7 +81,7 @@ pub fn exchanges(
     def: &McpServerDefCfg,
     upstream: Option<busbar_contract::config::UpstreamCreds>,
 ) -> bool {
-    def.token_exchange.is_some()
+    (def.token_exchange.is_some() || def.exchanges_token)
         && upstream != Some(busbar_contract::config::UpstreamCreds::Passthrough)
 }
 

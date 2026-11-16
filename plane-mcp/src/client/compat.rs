@@ -4,7 +4,7 @@
 //! THE CLIENT HALF OF THE SESSION REVISIONS: how busbar, calling an upstream that does not speak
 //! the stateless `2026-07-28` revision, speaks `2025-11-25`, `2025-06-18` or `2024-11-05`. A request
 //! is built once, stateless, and LOWERED here ([`lower_request`]); the answers are read back for
-//! the ladder ([`super::negotiate`]). Pure: no I/O, no clock, no randomness.
+//! the ladder. Pure: no I/O, no clock, no randomness.
 
 use serde_json::Value;
 

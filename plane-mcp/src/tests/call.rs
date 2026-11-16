@@ -198,31 +198,30 @@ fn an_unknown_and_an_ungranted_tool_read_the_same_and_log_apart() {
 
 #[test]
 fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
-    use busbar_contract::abi::host::service as svc;
     let cases: [(Trust, Option<(u32, &str)>); 8] = [
-        (Trust::Verdict(svc::DISTRUST_NONE), None),
+        (Trust::Verdict(super::DISTRUST_NONE), None),
         (
-            Trust::Verdict(svc::DISTRUST_UNKNOWN_ITEM),
+            Trust::Verdict(super::DISTRUST_UNKNOWN_ITEM),
             Some((404, "unknown_tool")),
         ),
         (
-            Trust::Verdict(svc::DISTRUST_NOT_APPROVED),
+            Trust::Verdict(super::DISTRUST_NOT_APPROVED),
             Some((403, "not_approved")),
         ),
         (
-            Trust::Verdict(svc::DISTRUST_CHANGED),
+            Trust::Verdict(super::DISTRUST_CHANGED),
             Some((403, "quarantined")),
         ),
         (
-            Trust::Verdict(svc::DISTRUST_QUARANTINED),
+            Trust::Verdict(super::DISTRUST_QUARANTINED),
             Some((403, "quarantined")),
         ),
         (
-            Trust::Verdict(svc::DISTRUST_UNSIGHTED),
+            Trust::Verdict(super::DISTRUST_UNSIGHTED),
             Some((403, "pending")),
         ),
         (
-            Trust::Verdict(svc::DISTRUST_UNKNOWN),
+            Trust::Verdict(super::DISTRUST_UNKNOWN),
             Some((403, "not_serving")),
         ),
         (
@@ -432,7 +431,7 @@ fn the_hosts_verdict_decides_an_argument_url() {
     let mut asked = Vec::new();
     let a = go(judged(arguments.clone(), &mut |entry, dest| {
         asked.push((entry.tool.clone(), dest.to_string()));
-        Some(busbar_contract::abi::host::service::DEST_ALLOWED)
+        Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
     }));
     assert_eq!(
         a.arguments, arguments,
@@ -450,9 +449,9 @@ fn the_hosts_verdict_decides_an_argument_url() {
 
     let (r, line) = refused(judged(arguments, &mut |_, dest| {
         Some(if dest == "public.example" {
-            busbar_contract::abi::host::service::DEST_METADATA
+            u64::from(busbar_plugin_abi::plane::DEST_METADATA)
         } else {
-            busbar_contract::abi::host::service::DEST_ALLOWED
+            u64::from(busbar_plugin_abi::plane::DEST_ALLOWED)
         })
     }));
     assert_eq!((r.status, r.code), (403, crate::codec::CODE_REFUSED));
@@ -1650,9 +1649,9 @@ fn relayed_input_responses_are_destination_judged() {
     let checked = judge_arguments(Admission::Go(call), &mut |_, host| {
         if host == "169.254.169.254" {
             seen = true;
-            Some(busbar_contract::abi::host::service::DEST_METADATA)
+            Some(u64::from(busbar_plugin_abi::plane::DEST_METADATA))
         } else {
-            Some(busbar_contract::abi::host::service::DEST_ALLOWED)
+            Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
         }
     });
     let (refusal, line) = refused(checked);
@@ -1751,7 +1750,7 @@ fn initial_upstream_input_responses_refuse_malformed_maps_and_nested_destination
     let mut seen = false;
     let checked = judge_arguments(admission, &mut |_, host| {
         seen |= host == "169.254.169.254";
-        Some(busbar_contract::abi::host::service::DEST_METADATA)
+        Some(u64::from(busbar_plugin_abi::plane::DEST_METADATA))
     });
     assert!(seen);
     assert_eq!(refused(checked).0.status, 403);
@@ -1857,7 +1856,7 @@ fn schema_plan_built_once_per_generation() {
         call.entry = entry.clone();
         call.arguments = json!({"x-a": "v", "y-b": "w"});
         let judged = judge_arguments(Admission::Go(call), &mut |_, _| {
-            Some(busbar_contract::abi::host::service::DEST_ALLOWED)
+            Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
         });
         assert!(matches!(judged, Admission::Go(_)), "admitted");
     };

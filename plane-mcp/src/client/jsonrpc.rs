@@ -10,6 +10,9 @@
 //! own). An upstream's `InputRequiredResult` is relayed to the caller only under the operator's
 //! per-server grant ([`ServerRequestGrants`], deny by default), re-read every round.
 
+/// The most a paginated tool list may total, in bytes (the former reply bound).
+const REPLY_MAX: usize = 16 * 1024 * 1024;
+
 use crate::codec::{
     json, H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, META_CLIENT_CAPABILITIES,
     META_PROTOCOL_VERSION, PROTOCOL_VERSION,
@@ -221,7 +224,7 @@ impl ToolPages {
             .bytes
             .checked_add(bytes)
             .ok_or_else(|| refused("the paginated tool list exceeds the reply byte range"))?;
-        if self.bytes > busbar_contract::abi::sdk::exchange::REPLY_MAX {
+        if self.bytes > REPLY_MAX {
             return Err(refused(
                 "the paginated tool list exceeds the existing reply byte bound",
             ));

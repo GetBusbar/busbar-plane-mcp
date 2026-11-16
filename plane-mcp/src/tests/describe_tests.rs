@@ -78,14 +78,14 @@ fn the_admin_routes_are_the_trust_verbs_and_operator_only() {
 }
 
 #[test]
-fn the_methods_cover_the_door_and_the_admin_and_probe_verbs() {
+fn the_methods_cover_the_door_render_and_demux() {
     for m in [
         plane::M_REQUEST,
         plane::M_UPSTREAM,
         plane::M_PIECE,
         plane::M_END,
-        plane::M_ADMIN,
-        plane::M_PROBE,
+        plane::M_RENDER,
+        plane::M_DEMUX,
     ] {
         assert_eq!(METHODS & m, m);
     }

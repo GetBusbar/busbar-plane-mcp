@@ -1,10 +1,27 @@
-//! The MCP plane: the plugin contract's plane kind for the Model Context Protocol, served
-//! through its door ([`door`]) and declared metadata ([`DECLARES`]).
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE MCP PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_abi`,
+//! IF section 8.6): the Model Context Protocol's JSON-RPC dialect, revisions 2024-11-05 through 2026-07-28.
+//!
+//! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
+//! holds a credential, owns a socket or keeps state across replicas: core does. So this crate holds no door,
+//! no session table, no task store and no program supervisor: it parses MCP (`session`), answers what the
+//! catalogue answers (`answer`), asks core whether the caller holds a grant (`ENTITLE`), whether the trust book
+//! serves a tool (`TRUST`) and whether a destination an argument names is one to reach (`JUDGE`, the argument
+//! guard `argguard`), keeps busbar's own ask state as random-id records (`STORE`/`LOOKUP`/`COMMIT`), names the
+//! member a call is for (`FORWARD` + `W_UPSTREAM`), encodes the one upstream request per attempt, relays the
+//! answer and reads a member's channel (`demux`). A member's url, pin, program and credential are core config
+//! (`upstreams:`), handed over once by [`migrate`] as `CORE_CFG(UPSTREAM)`.
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
+#![allow(
+    dead_code,
+    reason = "protocol logic held for the session, task, listen and stdio-ladder flows that follow this port step"
+)]
 
-/// The session revisions raised into, and lowered out of, the one dispatch.
 mod adapt;
 // busbar:request-path
 #[cfg_attr(
@@ -129,68 +146,9 @@ mod client;
     )
 )]
 mod codec;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 mod connections;
-/// What the plane declares at describe: routes, methods, error numbers (IF §8.6). Read by its tests until
-/// the SDK door that calls `describe` replaces `plane_door` in the follow-up step.
-#[allow(
-    dead_code,
-    reason = "the SDK door that calls `describe` replaces `plane_door` in the follow-up step; until then the tables are read by their tests"
-)]
+/// What the plane declares at describe: routes, methods, error numbers (IF 8.6).
 mod describe;
-/// The plane's diagnostic catalog: the codes it raises, which `docs/diagnostics.json` states
-/// (the tests hold the two equal, and the codes equal to the ones the door raises).
-#[cfg(test)]
-mod diagnostics;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod endpoint;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod framing;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -208,7 +166,8 @@ mod framing;
     )
 )]
 mod identity;
-/// The line carrier's meanings: one JSON-RPC message per line, each its own unit.
+/// `open` is the plane's migration: older settings converted, core config handed over.
+mod migrate;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -225,7 +184,26 @@ mod identity;
         clippy::allow_attributes_without_reason
     )
 )]
-mod line;
+mod revision;
+// busbar:request-path
+mod reads;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+mod sanitize;
+/// The `Plane` impl: one MCP request is one `Call`.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -242,28 +220,7 @@ mod line;
         clippy::allow_attributes_without_reason
     )
 )]
-mod local_output;
-mod local_renderer;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod plane_door;
-/// The plane's own count probes: each single-path derivation counted where it is computed.
-mod probe;
-mod program_trust;
+mod session;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -331,26 +288,7 @@ mod tool_claims;
         clippy::allow_attributes_without_reason
     )
 )]
-mod tool_meta;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 mod tool_ops;
-/// The `transport: stdio` servers: one long-lived child per server, its messages correlated by id.
-mod tool_program;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -368,162 +306,106 @@ mod tool_program;
     )
 )]
 mod tool_scope;
-/// SEP-2663, the tasks extension: a task's state, shapes, sweep and durable rows.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod tool_tasks;
 mod tools_config;
-
-/// The plugin's memory-ABI door.
-pub use plane_door::{door, MACRO_DOOR};
-
-/// The plane's declared metadata (`declares.json`), linked by the distribution and signed
-/// into a dropped-in plane's manifest.
-pub const DECLARES: &str = include_str!("../declares.json");
-
-mod reads;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod record;
-/// The dated revisions of the one MCP dialect, and their negotiation.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod revision;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod sanitize;
-/// The sealed `requestState`: busbar's own ask state, signed by the host.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod seal;
-/// `subscriptions/listen`, as a state machine any carrier drives.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod subscribe;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod tool_records;
-/// Bounded, owner-bound session state for the session revisions.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod tool_sessions;
-/// The trust surface: approvals, sightings, the derived state and the admin views.
+/// What a registered server was last seen to offer, judged against what was approved, and the admin views.
 mod trust;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+mod wire;
 
-/// THE REGISTRY KEY MCP IS KNOWN BY: the name the door's Statement states.
-const PLANE_KEY: &str = "mcp";
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::host::Host;
+use busbar_plugin_abi::need::ChainBytes;
+use busbar_plugin_abi::plugin::{Endpoints, Open};
+use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 #[cfg(test)]
 mod tests;
+
+pub use describe::ERRORS;
+
+/// The MCP plane: the registrations it serves (protocol policy; urls, pins, programs and credentials are
+/// core's), the catalogue they publish and the resource facts of its discovery document.
+#[derive(Debug)]
+pub struct Mcp {
+    pub(crate) section: tools_config::ToolsCfg,
+    pub(crate) catalogue: catalogue::Catalogue,
+    pub(crate) resource: migrate::Resource,
+    /// Core's public base URL, written at `D_PUBLIC_URL_PATH`.
+    pub(crate) public_url: Option<String>,
+    /// What an older bag converted to, written back by `settled` (None = the bag was canonical).
+    converted: Option<Converted>,
+}
+
+#[derive(Debug)]
+struct Converted {
+    config: Vec<u8>,
+    upstreams: Vec<(String, Vec<u8>)>,
+}
+
+/// The catalogue generation of one settings bag: the first eight bytes of its SHA-256, so an ask state
+/// minted under one catalogue is refused under another and survives a reload that changed nothing.
+fn generation_of(bag: &[u8]) -> u64 {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bag);
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&digest.as_ref()[..8]);
+    u64::from_be_bytes(word)
+}
+
+impl Open for Mcp {
+    /// The bag is judged and, if older, converted on every load path (boot, reload, admin install).
+    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        let (settled, generation) =
+            config.with(|bag| migrate::settle(bag).map(|s| (s, generation_of(bag))))?;
+        let catalogue = catalogue::Catalogue::build(generation, &settled.section);
+        let converted = settled.config.map(|config| Converted {
+            config,
+            upstreams: settled.upstreams,
+        });
+        Ok(Mcp {
+            section: settled.section,
+            catalogue,
+            resource: settled.resource,
+            public_url: settled.public_url,
+            converted,
+        })
+    }
+
+    /// Core's canonical settings and the core config an older bag held (round 31).
+    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+        let Some(c) = &self.converted else {
+            return Ok(());
+        };
+        settled::config(w, &c.config)?;
+        for (name, def) in &c.upstreams {
+            settled::core_cfg(w, core_cfg::UPSTREAM, name, def)?;
+        }
+        Ok(())
+    }
+
+    /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (a server's url is
+    /// core's `upstreams:` entry and core's connector dials it).
+    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        migrate::settle(config).map(|_| ())
+    }
+
+    fn describe(d: &mut busbar_plugin_abi::plugin::Describe<'_>) {
+        describe::describe(d);
+    }
+}
+
+busbar_plugin_abi::plugin!(Plane, Mcp, former_names: "mcp");
