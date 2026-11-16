@@ -6,7 +6,7 @@
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
     self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EmitRec, EntitleRec, Forward, JudgeRec,
-    LookupRec, Respond, StoreRec, TrustRec, WakeAt,
+    LookupRec, Respond, SightRec, StoreRec, TrustRec, WakeAt,
 };
 use busbar_plugin_abi::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
@@ -303,6 +303,21 @@ pub(crate) fn detach(out: &mut Out<'_>, ttl_s: u64, key: &str) -> Result<(), Fai
     Ok(())
 }
 
+/// TRUST(TRUST_STATE) for one party: the trust book's verdict and per-tool state, for the admin views.
+pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<(), Fail> {
+    let mut tail = Reply::new();
+    tail.put_text(tag::TR_PARTY, party)?;
+    out.put_pod_tail(
+        tag::TRUST,
+        &TrustRec {
+            check,
+            op: plane::TRUST_STATE,
+        },
+        tail.as_bytes(),
+    )?;
+    Ok(())
+}
+
 /// FINISH: this session is done.
 pub(crate) fn finish(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(tag::FINISH, &[])?;
@@ -338,5 +353,23 @@ pub(crate) fn respond_stream(out: &mut Out<'_>) -> Result<(), Fail> {
 /// One chunk of a response body (a stream's frame), no END.
 pub(crate) fn body(out: &mut impl Writer, bytes: &[u8]) -> Result<(), Fail> {
     out.put(tag::BODY, bytes)?;
+    Ok(())
+}
+
+/// SIGHT: this plane observed `party` offering `items` (name, SHA-256 digest of the definition it sent), the
+/// whole listing hashing to `catalogue`. The trust book records it; a drift from the approval quarantines.
+pub(crate) fn sight(
+    out: &mut Out<'_>,
+    party: &str,
+    catalogue: &[u8; 32],
+    items: &[(String, [u8; 32])],
+) -> Result<(), Fail> {
+    let mut tail = Reply::new();
+    tail.put_text(tag::TR_PARTY, party)?;
+    tail.put(tag::TR_CATALOG, catalogue)?;
+    for (name, digest) in items {
+        tail.put_pair(tag::TR_ITEM, name, digest)?;
+    }
+    out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
     Ok(())
 }

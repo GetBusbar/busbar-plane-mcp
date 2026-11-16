@@ -26,9 +26,18 @@ pub const ERRORS: &[u16] = &[7108];
 pub(crate) const INSTANCE_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The methods this plane implements beside the four every plane has: `render` (a core refusal in MCP's error
-/// shape), `demux` (which attachment of a member's channel an inbound message belongs to) and `admin` (the line
+/// shape), `rewrite` (a hook's edit of the projected call), `demux` (which attachment of a member's channel an
+/// inbound message belongs to), `probe` (the health check of one member: its tool listing) and `admin` (the line
 /// carriers' tick, and the end of a carrier).
-pub(crate) const METHODS: u64 = plane::REQUIRED | plane::M_RENDER | plane::M_DEMUX | plane::M_ADMIN;
+pub(crate) const METHODS: u64 = plane::REQUIRED
+    | plane::M_REWRITE
+    | plane::M_RENDER
+    | plane::M_DEMUX
+    | plane::M_PROBE
+    | plane::M_ADMIN;
+
+/// The fact bits: core may call `probe` per member.
+pub(crate) const FACTS: u64 = plane::FB_PROBES;
 
 /// How often core calls `admin(ADMIN_TICK)`, in seconds: what the line carriers' asks, subscriptions and
 /// keepalives are stepped on.
@@ -131,7 +140,10 @@ fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
 /// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
 /// (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
-    d.schema(INSTANCE_SCHEMA).methods(METHODS).errors(ERRORS);
+    d.schema(INSTANCE_SCHEMA)
+        .methods(METHODS)
+        .facts(FACTS)
+        .errors(ERRORS);
     // Where core writes its public base URL and the caller-mode members into the bag, and where an older bag
     // holds a secret reference (a client identity, a token-exchange subject, a stdio child's environment).
     d.public_url_path("/public_url")
