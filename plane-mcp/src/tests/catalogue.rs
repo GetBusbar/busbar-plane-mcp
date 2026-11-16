@@ -237,6 +237,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
       "fs": {
         "url": "https://mcp.example/fs",
         "pin": {"mechanism": "unpinned"},
+        "apps": {"enabled": true},
         "tools_allow": {
           "dash": {"schema_hash": "sha256:aa", "meta": {"ui": {"resourceUri": "ui://dash/index.html", "visibility": ["app"]}}},
           "read": {"schema_hash": "sha256:bb"}
