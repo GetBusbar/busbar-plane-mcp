@@ -129,7 +129,7 @@ fn delete_names_a_session_or_is_405() {
 }
 
 #[test]
-fn a_sessionless_get_is_the_legacy_stream_or_405() {
+fn a_get_is_the_legacy_stream_a_sessions_held_stream_or_405() {
     assert_eq!(
         arrive("GET", "", Some(ACCEPT_STREAM), None, None, None),
         Arrival::OpenStream
@@ -150,12 +150,29 @@ fn a_sessionless_get_is_the_legacy_stream_or_405() {
         arrive("GET", "", Some(ACCEPT_JSON), None, None, None),
         Arrival::NotAllowed
     );
-    // A held GET stream of a 2025 session is not served: 405.
+    // A held GET stream of a 2025 session is the session's own stream: its record is read first.
     assert_eq!(
         arrive(
             "GET",
             "",
             Some(ACCEPT_STREAM),
+            Some(ID),
+            Some("2025-06-18"),
+            None
+        ),
+        Arrival::Session {
+            id: ID.to_owned(),
+            carriage: Carriage::Endpoint,
+            header: Some("2025-06-18".to_owned()),
+            then: Then::Stream,
+        }
+    );
+    // Without the event-stream accept it is not a stream request: 405.
+    assert_eq!(
+        arrive(
+            "GET",
+            "",
+            Some(ACCEPT_JSON),
             Some(ID),
             Some("2025-06-18"),
             None

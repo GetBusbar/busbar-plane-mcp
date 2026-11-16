@@ -131,6 +131,8 @@ pub(crate) enum Then {
     Message,
     /// The session's end.
     Delete,
+    /// A held `GET` stream on the endpoint.
+    Stream,
 }
 
 /// What one arrival on the endpoint is, before any record is read.
@@ -194,10 +196,13 @@ pub(crate) fn arrive(
     match verb {
         "GET" => {
             let streams = accept.is_some_and(|a| a.contains("text/event-stream"));
-            if streams && session.is_none() && revision::sessionless_get_streams(version) {
-                Arrival::OpenStream
-            } else {
-                Arrival::NotAllowed
+            match session {
+                None if streams && revision::sessionless_get_streams(version) => {
+                    Arrival::OpenStream
+                }
+                // A session's own held stream (`2025-06-18`, `2025-11-25`).
+                Some(id) if streams => known(id, Carriage::Endpoint, Then::Stream),
+                _ => Arrival::NotAllowed,
             }
         }
         "DELETE" => match session {

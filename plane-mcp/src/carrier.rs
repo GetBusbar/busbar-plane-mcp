@@ -202,9 +202,14 @@ impl Carriers {
     }
 
     /// THE TICK: what each carrier is owed at `now_ns`, `(carrier, lines)`. A lapsed ask hands its caller the
-    /// `input_required` result; a subscription takes its next step over `catalogue`; the lines are `\n`
-    /// separated, in the order they are due.
-    pub fn tick(&self, now_ns: u64, catalogue: &Catalogue) -> Vec<(u64, Vec<u8>)> {
+    /// `input_required` result; a subscription takes its next step over `catalogue`, hiding the tools `hidden`
+    /// names (the trust book's) from its change detection; the lines are `\n` separated, in the order they are due.
+    pub fn tick(
+        &self,
+        now_ns: u64,
+        catalogue: &Catalogue,
+        hidden: &impl Fn(&crate::catalogue::ToolEntry) -> bool,
+    ) -> Vec<(u64, Vec<u8>)> {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let mut owed = Vec::new();
         for (id, carrier) in table.iter_mut() {
@@ -232,7 +237,7 @@ impl Carriers {
                 match sub.listen.step_visible(
                     catalogue,
                     &admit,
-                    &|_| false,
+                    hidden,
                     &Standing::Live,
                     &[],
                     now_ns,

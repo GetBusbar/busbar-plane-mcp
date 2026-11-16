@@ -85,8 +85,17 @@ pub(crate) struct StateRead {
 }
 
 impl StateRead {
-    /// The last contact, as far as the trust book remembers it: nothing sighted is `Never`. A failed contact
-    /// is not remembered by the trust book (the plane holds no state): `connect` states its own failure.
+    /// The last contact: a failure the plane recorded (`failure`, from `contact_key`) is the latest word, since a
+    /// successful contact deletes it; otherwise what the trust book remembers.
+    pub(crate) fn sighting_after(&self, failure: Option<String>) -> Sighting {
+        match failure {
+            Some(reason) => Sighting::Failed(reason),
+            None => self.sighting(),
+        }
+    }
+
+    /// The last contact, as far as the trust book remembers it: nothing sighted is `Never`. The trust book does
+    /// not remember a failed contact: that is [`Self::sighting_after`]'s record.
     pub(crate) fn sighting(&self) -> Sighting {
         if self.sighted.is_empty() {
             Sighting::Never
@@ -96,6 +105,57 @@ impl StateRead {
             })
         }
     }
+}
+
+/// How long a failed contact is remembered: the plane holds no state, so a failure is a shared record, and a
+/// later successful contact deletes it.
+pub(crate) const CONTACT_TTL_S: u64 = 7 * 24 * 3600;
+
+/// The most of a failure's reason the record keeps.
+const CONTACT_REASON_MAX: usize = 2_048;
+
+/// The record that holds the last failed contact with server `name`.
+pub(crate) fn contact_key(name: &str) -> String {
+    format!("contact/{name}")
+}
+
+/// The record's value for a failure: its reason, bounded.
+pub(crate) fn contact_value(reason: &str) -> Vec<u8> {
+    let mut end = reason.len().min(CONTACT_REASON_MAX);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason.as_bytes()[..end].to_vec()
+}
+
+/// The reason a record's value holds, `None` for an empty or unreadable one.
+pub(crate) fn contact_failure(value: &[u8]) -> Option<String> {
+    std::str::from_utf8(value)
+        .ok()
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned)
+}
+
+/// The failed contact among the records core answered a LOOKUP with: the hit at `key`.
+pub(crate) fn read_contact(bytes: &[u8], key: &str) -> Option<String> {
+    for rec in Records::new(bytes).flatten() {
+        if rec.tag != tag::LOOKUP_HIT {
+            continue;
+        }
+        let Ok((head, tail)) = rec.pod_tail::<plane::LookupHit>() else {
+            continue;
+        };
+        let Some((name, value)) = usize::try_from(head.key_len)
+            .ok()
+            .and_then(|n| tail.split_at_checked(n))
+        else {
+            continue;
+        };
+        if name == key.as_bytes() {
+            return contact_failure(value);
+        }
+    }
+    None
 }
 
 /// The `TRUST_ANS` for `check` among the records core answered with, read as a [`StateRead`].

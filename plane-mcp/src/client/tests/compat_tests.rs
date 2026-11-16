@@ -55,6 +55,27 @@ fn header<'a>(r: &'a OutboundRequest, name: &str) -> Option<&'a str> {
 }
 
 #[test]
+fn a_refusal_moves_the_ladder_and_an_outage_does_not() {
+    assert_eq!(probe_outcome(400, b""), StepOutcome::Refused4xx);
+    assert_eq!(probe_outcome(404, b"{}"), StepOutcome::Refused4xx);
+    assert_eq!(probe_outcome(502, b""), StepOutcome::Unreachable);
+    for code in [-32601, -32600, -32602] {
+        let body = json!({"jsonrpc":"2.0","id":1,"error":{"code":code,"message":"m"}}).to_string();
+        assert_eq!(
+            probe_outcome(200, body.as_bytes()),
+            StepOutcome::Refused4xx,
+            "{code}"
+        );
+    }
+    let other = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"m"}}).to_string();
+    assert_eq!(probe_outcome(200, other.as_bytes()), StepOutcome::Answered);
+    assert_eq!(
+        probe_outcome(200, br#"{"jsonrpc":"2.0","id":1,"result":{}}"#),
+        StepOutcome::Answered
+    );
+}
+
+#[test]
 fn only_unrecognized_transport_refusals_move_the_stateless_ladder() {
     for status in [400u16, 404, 405] {
         assert_eq!(stateless_outcome(status, b""), StepOutcome::Refused4xx);
@@ -67,6 +88,7 @@ fn only_unrecognized_transport_refusals_move_the_stateless_ladder() {
     }
     for status in [401u16, 403, 407, 409, 422, 429] {
         assert_eq!(stateless_outcome(status, b""), StepOutcome::Answered);
+        assert_eq!(probe_outcome(status, b""), StepOutcome::Answered);
     }
     assert_eq!(stateless_outcome(503, b""), StepOutcome::Unreachable);
 }
@@ -86,11 +108,17 @@ fn recognized_modern_errors_never_select_a_session_revision() {
                 StepOutcome::Answered,
                 "{status}/{code}"
             );
+            assert_eq!(
+                probe_outcome(status, &body),
+                StepOutcome::Answered,
+                "{status}/{code}"
+            );
         }
     }
     let missing = crate::codec::json(&json!({"jsonrpc":"2.0","id":1,
         "error":{"code":-32601,"message":"Method not found"}}));
     assert_eq!(stateless_outcome(404, &missing), StepOutcome::Answered);
+    assert_eq!(probe_outcome(404, &missing), StepOutcome::Answered);
     // The same generic JSON-RPC code is not enough to identify a stdio discovery refusal's era.
     assert_eq!(modern_error(&missing), None);
 }
@@ -196,6 +224,136 @@ fn only_a_revision_this_plane_carries_is_accepted_from_initialize() {
         json!({"jsonrpc":"2.0","id":INITIALIZE_ID,"result":{"protocolVersion":"2025-06-18"},"error":{"code":-1,"message":"no"}}),
     ] {
         assert_eq!(offered_revision(&crate::codec::json(&invalid)), None);
+    }
+}
+
+/// the message address a `2024-11-05` stream names can never move busbar's POSTs (and
+/// the credential on them) to another origin.
+#[test]
+fn red_a_message_address_on_another_origin_is_refused() {
+    let base = "https://up.example:8443/events";
+    assert_eq!(
+        message_address(base, "/messages?sessionId=1").as_deref(),
+        Ok("https://up.example:8443/messages?sessionId=1")
+    );
+    assert_eq!(
+        message_address(base, "https://UP.example:8443/m").as_deref(),
+        Ok("https://up.example:8443/m")
+    );
+    for hostile in [
+        "https://evil.example/m",
+        "https://up.example/m",
+        "//evil.example/m",
+    ] {
+        assert!(message_address(base, hostile).is_err(), "{hostile}");
+    }
+    assert_eq!(
+        message_address(base, "https://evil.example/m"),
+        Err(AddressRefused::CrossOrigin)
+    );
+    assert_eq!(
+        message_address(base, "messages").as_deref(),
+        Ok("https://up.example:8443/messages")
+    );
+    assert_eq!(
+        message_address(base, "/a b"),
+        Err(AddressRefused::Malformed)
+    );
+}
+
+#[test]
+fn the_event_reader_joins_split_chunks_and_is_bounded() {
+    let mut r = EventReader::new(64);
+    assert!(r.feed(b"event: endpoint\r\ndata: /m?s").is_empty());
+    let got = r.feed(b"=1\r\n\r\n: keepalive\n\nid: 0-1\ndata: {\"a\":\ndata: 1}\n\n");
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].event.as_deref(), Some("endpoint"));
+    assert_eq!(got[0].data, "/m?s=1");
+    assert_eq!(got[1].data, "{\"a\":\n1}");
+    assert!(r.feed(&[b'x'; 100]).is_empty());
+    assert!(
+        r.overflowed(),
+        "an event that never ends is dropped, not buffered forever"
+    );
+}
+
+/// B5: THE EVENT-STREAM LINE RULE. CRLF, a lone LF and a lone CR each end a line, so a
+/// stream framed with bare CRs reads as the same events as one framed with LFs: a CR is
+/// never dropped into the line beside it.
+#[test]
+fn the_event_reader_ends_a_line_on_a_lone_cr() {
+    let mut r = EventReader::new(1024);
+    let got = r.feed(b"event: endpoint\rdata: /m?s=1\r\rdata: a\rdata: b\r\r");
+    assert_eq!(
+        got,
+        vec![
+            StreamEvent {
+                event: Some("endpoint".to_string()),
+                data: "/m?s=1".to_string(),
+            },
+            StreamEvent {
+                event: None,
+                data: "a\nb".to_string(),
+            },
+        ],
+        "a bare-CR stream is two events, each line its own"
+    );
+    let mut r = EventReader::new(1024);
+    assert!(r.feed(b"data: x\r").is_empty());
+    let got = r.feed(b"\ndata: y\r\n\r\n");
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].data, "x\ny",
+        "a CRLF split across chunks is one line end"
+    );
+}
+
+/// An unfinished line cannot grow beyond the retained-byte budget.
+#[test]
+fn the_event_reader_bound_counts_the_unfinished_line() {
+    let mut r = EventReader::new(64);
+    let mut held = b"data: ".to_vec();
+    held.extend(b"x".repeat(80));
+    let _ = r.feed(&held);
+    assert!(r.overflowed(), "a tail of 86 bytes held past a bound of 64");
+}
+
+#[path = "reported_events.rs"]
+mod reported;
+
+#[test]
+fn audit_sse_dispatch_and_retained_budget() {
+    let mut reader = EventReader::new(64);
+    assert!(reader.feed(b"event: endpoint\n\n").is_empty());
+    for _ in 0..1000 {
+        assert!(reader
+            .feed(b": keepalive\nretry: 1\nid: ignored\n")
+            .is_empty());
+    }
+    assert!(!reader.overflowed());
+    assert_eq!(
+        reader.feed(b"event:\ndata: x\n\n"),
+        vec![StreamEvent {
+            event: None,
+            data: "x".into()
+        }]
+    );
+    let mut reader = EventReader::new(64);
+    reader.feed(b"data: x\n".repeat(100).as_slice());
+    assert!(reader.overflowed());
+}
+
+#[test]
+fn audit_endpoint_relative_references_and_default_ports() {
+    for (reference, expected) in [
+        ("messages?s=1", "https://host.test/a/messages?s=1"),
+        ("?s=1", "https://host.test/a/events?s=1"),
+        ("https://host.test:443/m", "https://host.test/m"),
+    ] {
+        assert_eq!(
+            message_address("https://host.test/a/events", reference).as_deref(),
+            Ok(expected)
+        );
     }
 }
 
