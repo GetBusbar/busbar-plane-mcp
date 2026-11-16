@@ -5,11 +5,11 @@
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
-    self, tag, AttemptRec, AuditRec, CommitRec, EntitleRec, Forward, JudgeRec, LookupRec, Respond,
-    StoreRec, TrustRec,
+    self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EmitRec, EntitleRec, Forward, JudgeRec,
+    LookupRec, Respond, StoreRec, TrustRec, WakeAt,
 };
 use busbar_plugin_abi::records::{
-    commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, Writer,
+    commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
 
 fn len32(n: usize) -> Result<u32, Fail> {
@@ -206,5 +206,137 @@ pub(crate) fn commit_redeem(out: &mut Out<'_>, check: u32, key: &str) -> Result<
         key.as_bytes(),
     )?;
     out.put_pod_tail(tag::COMMIT, &CommitRec { check, _r: 0 }, tail.as_bytes())?;
+    Ok(())
+}
+
+/// LOOKUP of every record under `prefix` in the caller's scope, at most `limit` of them.
+pub(crate) fn lookup_prefix_caller(
+    out: &mut Out<'_>,
+    prefix: &str,
+    limit: u32,
+) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::LOOKUP,
+        &LookupRec {
+            flags: plane::LK_CALLER | plane::LK_PREFIX,
+            limit,
+        },
+        prefix.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// COMMIT: the task operations, every key in the caller's scope; predicates first, then the writes.
+pub(crate) fn commit_ops(
+    out: &mut Out<'_>,
+    check: u32,
+    ops: &[crate::tool_tasks::Op],
+) -> Result<(), Fail> {
+    use crate::tool_tasks::{Op, Pred};
+    let mut tail = Reply::new();
+    for op in ops {
+        match op {
+            Op::Pred(key, pred) => {
+                let (flags, expected): (u32, &[u8]) = match pred {
+                    Pred::Absent => (commit::PRED_ABSENT, &[]),
+                    Pred::Equals(bytes) => (commit::PRED_EQUALS, bytes),
+                };
+                let mut body = Vec::with_capacity(key.len() + expected.len());
+                body.extend_from_slice(key.as_bytes());
+                body.extend_from_slice(expected);
+                tail.put_pod_tail(
+                    generic::REC_PRED,
+                    &RecPredRec {
+                        flags: flags | commit::REC_CALLER,
+                        key_len: len32(key.len())?,
+                    },
+                    &body,
+                )?;
+            }
+            Op::Put(key, value, ttl_s) => {
+                let mut body = Vec::with_capacity(key.len() + value.len());
+                body.extend_from_slice(key.as_bytes());
+                body.extend_from_slice(value);
+                tail.put_pod_tail(
+                    generic::REC_PUT,
+                    &RecPutRec {
+                        flags: commit::REC_CALLER,
+                        key_len: len32(key.len())?,
+                        ttl_s: *ttl_s,
+                    },
+                    &body,
+                )?;
+            }
+            Op::Del(key) => {
+                tail.put_pod_tail(
+                    generic::REC_DEL,
+                    &RecDelRec {
+                        flags: commit::REC_CALLER,
+                        _r: 0,
+                    },
+                    key.as_bytes(),
+                )?;
+            }
+        }
+    }
+    out.put_pod_tail(tag::COMMIT, &CommitRec { check, _r: 0 }, tail.as_bytes())?;
+    Ok(())
+}
+
+/// WAKE_AT: call this session back (a `P_TIMER` piece) when the host's monotonic clock reaches `mono_ns`.
+pub(crate) fn wake_at(out: &mut Out<'_>, mono_ns: u64) -> Result<(), Fail> {
+    out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns })?;
+    Ok(())
+}
+
+/// DETACH: the session outlives its client response for `ttl_s`, registered under signal `key`.
+pub(crate) fn detach(out: &mut Out<'_>, ttl_s: u64, key: &str) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::DETACH,
+        &DetachRec {
+            ttl_s,
+            flags: 0,
+            _r: 0,
+        },
+        key.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// FINISH: this session is done.
+pub(crate) fn finish(out: &mut Out<'_>) -> Result<(), Fail> {
+    out.put(tag::FINISH, &[])?;
+    Ok(())
+}
+
+/// UP_CUT: stop spending upstream.
+pub(crate) fn up_cut(out: &mut Out<'_>) -> Result<(), Fail> {
+    out.put(tag::UP_CUT, &[])?;
+    Ok(())
+}
+
+/// EMIT: write `bytes` as one line on line carrier `carrier`, outside any response.
+pub(crate) fn emit(out: &mut impl Writer, carrier: u64, bytes: &[u8]) -> Result<(), Fail> {
+    out.put_pod_tail(tag::EMIT, &EmitRec { carrier }, bytes)?;
+    Ok(())
+}
+
+/// A text frame of a response stream: `data` as one server-sent event.
+pub(crate) fn respond_stream(out: &mut Out<'_>) -> Result<(), Fail> {
+    out.put_pod(
+        tag::RESPOND,
+        &Respond {
+            status: 200,
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", b"text/event-stream")?;
+    out.put_pair(generic::PAIR, "cache-control", b"no-cache")?;
+    Ok(())
+}
+
+/// One chunk of a response body (a stream's frame), no END.
+pub(crate) fn body(out: &mut impl Writer, bytes: &[u8]) -> Result<(), Fail> {
+    out.put(tag::BODY, bytes)?;
     Ok(())
 }

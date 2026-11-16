@@ -395,6 +395,7 @@ impl Open for Mcp {
             catalogue,
             resource: settled.resource,
             public_url: settled.public_url,
+            carriers: carrier::Carriers::default(),
             converted,
         })
     }

@@ -42,7 +42,9 @@ use crate::catalogue::ToolEntry;
 use crate::describe::id as route;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 use crate::tool_arrival::{decide, Disposition, Refusal};
-use crate::tool_ops::OP_TOOL_CALL;
+use crate::tool_ops::{
+    OP_SUBSCRIPTIONS_LISTEN, OP_TASK_CANCEL, OP_TASK_GET, OP_TASK_UPDATE, OP_TOOL_CALL,
+};
 use crate::tools_config::{McpServerDefCfg, ServerTransport};
 use crate::wire;
 use crate::Mcp;
@@ -61,16 +63,16 @@ fn ask_key(id: &str) -> String {
 }
 
 /// What a call is waiting on, one bit per kind of core answer.
-mod wait {
-    pub(super) const ENTITLE: u8 = 1;
-    pub(super) const TRUST: u8 = 2;
-    pub(super) const LOOKUP: u8 = 4;
-    pub(super) const COMMIT: u8 = 8;
-    pub(super) const JUDGE: u8 = 16;
+pub(crate) mod wait {
+    pub(crate) const ENTITLE: u8 = 1;
+    pub(crate) const TRUST: u8 = 2;
+    pub(crate) const LOOKUP: u8 = 4;
+    pub(crate) const COMMIT: u8 = 8;
+    pub(crate) const JUDGE: u8 = 16;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
+pub(crate) enum Stage {
     /// The client has its answer.
     Answered,
     /// Waiting on the first round of core answers (grants, trust, a presented state).
@@ -81,11 +83,15 @@ enum Stage {
     Judging,
     /// FORWARD answered; core drives upstream attempts.
     Forwarded,
+    /// A task verb waits on its read of the task.
+    TaskRead,
+    /// A task start, verb or settle waits on its commit.
+    TaskCommit,
 }
 
 /// Where an exchange with a stdio member's channel stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Channel {
+pub(crate) enum Channel {
     None,
     Attaching,
     Greeting,
@@ -95,41 +101,55 @@ enum Channel {
 /// One MCP request in flight (the session type of IF 6.5).
 #[derive(Debug)]
 pub struct Call {
-    stage: Stage,
-    line: bool,
-    principal: String,
+    pub(crate) stage: Stage,
+    pub(crate) line: bool,
+    pub(crate) principal: String,
     /// Head fields, lower-case names.
-    fields: Vec<(String, String)>,
-    disposition: Option<Disposition>,
-    params: Option<Value>,
-    waiting: u8,
+    pub(crate) fields: Vec<(String, String)>,
+    pub(crate) disposition: Option<Disposition>,
+    pub(crate) params: Option<Value>,
+    pub(crate) waiting: u8,
     /// `ENTITLE` check number -> grant text.
-    grants: Vec<String>,
-    entitled: BTreeMap<String, bool>,
+    pub(crate) grants: Vec<String>,
+    pub(crate) entitled: BTreeMap<String, bool>,
     /// `TRUST` check number -> (server, tool).
-    trusts: Vec<(String, String)>,
-    trusted: BTreeMap<(String, String), u64>,
+    pub(crate) trusts: Vec<(String, String)>,
+    pub(crate) trusted: BTreeMap<(String, String), u64>,
     /// The ask state a presented `requestState` names, once looked up.
-    loaded: Option<(String, AskState)>,
+    pub(crate) loaded: Option<(String, AskState)>,
     /// What the seal minted or redeemed deciding this call.
-    minted: Vec<(String, Vec<u8>, u64)>,
-    redeemed: Option<String>,
+    pub(crate) minted: Vec<(String, Vec<u8>, u64)>,
+    pub(crate) redeemed: Option<String>,
     /// The admission that waits on the redeem or the verdicts.
-    admission: Option<Admission>,
-    dests: Vec<String>,
-    judged: BTreeMap<String, u64>,
-    admitted: Option<AdmittedCall>,
-    round: u32,
+    pub(crate) admission: Option<Admission>,
+    pub(crate) dests: Vec<String>,
+    pub(crate) judged: BTreeMap<String, u64>,
+    pub(crate) admitted: Option<AdmittedCall>,
+    pub(crate) round: u32,
     // The upstream answer.
-    status: u32,
-    sse: bool,
-    raw: Vec<u8>,
-    failed: bool,
-    responded: bool,
-    channel: Channel,
-    slot: u64,
-    sent_bytes: u64,
-    now: u64,
+    pub(crate) status: u32,
+    pub(crate) sse: bool,
+    pub(crate) raw: Vec<u8>,
+    pub(crate) failed: bool,
+    pub(crate) responded: bool,
+    pub(crate) channel: Channel,
+    pub(crate) slot: u64,
+    pub(crate) sent_bytes: u64,
+    pub(crate) now: u64,
+    /// What the task this session is, or acts on, keeps.
+    pub(crate) task: Option<crate::task_flow::TaskCall>,
+    /// The line carrier this request is a line of (0 = not a line).
+    pub(crate) carrier: u64,
+    /// The host's monotonic clock when the line arrived.
+    pub(crate) now_ns: u64,
+    /// The request as the line carried it (after being raised), which a livened ask retries.
+    pub(crate) original: Option<Value>,
+    /// The live ask round this request is the retry of.
+    pub(crate) live_round: u32,
+    /// The session revision the carrier negotiated, which this request's answer is lowered into.
+    pub(crate) revision: Option<crate::revision::Revision>,
+    /// The subscription this session is, on HTTP.
+    pub(crate) listen: Option<crate::listen_flow::ListenCall>,
 }
 
 impl Call {
@@ -163,6 +183,13 @@ impl Call {
             slot: 0,
             sent_bytes: 0,
             now: 0,
+            task: None,
+            carrier: 0,
+            now_ns: 0,
+            original: None,
+            live_round: 0,
+            revision: None,
+            listen: None,
         }
     }
 
@@ -174,18 +201,56 @@ impl Call {
     }
 
     /// Write `body` to the client as this request's one answer.
-    fn answer(&mut self, out: &mut Out<'_>, status: u32, body: &[u8]) -> Result<(), Fail> {
+    pub(crate) fn answer(
+        &mut self,
+        out: &mut Out<'_>,
+        status: u32,
+        body: &[u8],
+    ) -> Result<(), Fail> {
         self.stage = Stage::Answered;
         self.responded = true;
         if self.line {
-            wire::respond_line(out, body)
+            let body = crate::line_flow::one_line(body);
+            let body = match self.revision {
+                Some(revision) if !body.is_empty() => {
+                    let id = match &self.disposition {
+                        Some(Disposition::Request { id, .. }) => id.clone(),
+                        _ => Value::Null,
+                    };
+                    std::borrow::Cow::Owned(crate::line_flow::lowered(&body, revision, &id))
+                }
+                _ => body,
+            };
+            wire::respond_line(out, &body)
         } else {
             wire::respond(out, status, "application/json", body)
         }
     }
 
-    fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
+    /// Refuse the request. A task this session runs is not refused to its caller, who has its answer already
+    /// or is owed the task: it ends `failed`, in the refusal's words.
+    pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
+        if self.task.as_ref().is_some_and(|t| t.runner) {
+            let end = crate::tool_tasks::End::Failed(refusal.message.clone());
+            return crate::task_flow::end_task(self, out, end);
+        }
         self.answer(out, refusal.status, &refusal.body())
+    }
+
+    /// Forget what the admission of one call gathered, so a continued call is admitted afresh.
+    pub(crate) fn reset_for_admission(&mut self) {
+        self.waiting = 0;
+        self.grants.clear();
+        self.entitled.clear();
+        self.trusts.clear();
+        self.trusted.clear();
+        self.loaded = None;
+        self.minted.clear();
+        self.redeemed = None;
+        self.admission = None;
+        self.dests.clear();
+        self.judged.clear();
+        self.admitted = None;
     }
 
     /// The grants this call has asked core about, so a repeat is not asked twice.
@@ -296,14 +361,22 @@ impl Plane for Mcp {
             }
             route::MCP | route::LINE => {}
             route::TASK_RUN => {
+                // A task's continuation runs in the session of the `tasks/update` that resumed it, on the node
+                // that received it (IF 8.6): nothing is delivered to this route.
                 return self.unserved(
                     call,
                     out,
-                    "the task continuation is not served by this build",
+                    404,
+                    "a task continues on the node that received its tasks/update; nothing is delivered here",
                 );
             }
             _ => {
-                return self.unserved(call, out, "this admin verb is not served by this build");
+                return self.unserved(
+                    call,
+                    out,
+                    501,
+                    "this admin verb is not served by this build",
+                );
             }
         }
         for pair in req.headers.get() {
@@ -359,6 +432,12 @@ impl Plane for Mcp {
         } else {
             crate::codec::wire_json::parse(body).ok()
         };
+        if line {
+            call.carrier = req.carrier;
+            if self.line_arrival(h, &mut call, &mut value, out)? {
+                return Ok(call);
+            }
+        }
         // The headers a message's own fields imply are decided under, ahead of the caller's.
         let mirrored = value
             .as_ref()
@@ -534,6 +613,32 @@ impl Plane for Mcp {
         wire::respond(out, status, "application/json", &refusal.body())
     }
 
+    /// The cold calls: the tick that steps what the line carriers hold, and the end of a carrier.
+    async fn admin(
+        &self,
+        h: &'static Host,
+        op: u32,
+        arg: busbar_plugin_abi::need::ChainBytes,
+    ) -> Result<busbar_plugin_abi::records::Reply, Fail> {
+        let mut answer = busbar_plugin_abi::records::Reply::new();
+        match op {
+            plane::ADMIN_TICK => self.emit_owed(h, &mut answer)?,
+            plane::ADMIN_CARRIER_END => {
+                let carrier = arg.with(|bytes| {
+                    bytes
+                        .get(..8)
+                        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                        .map(u64::from_le_bytes)
+                });
+                if let Some(carrier) = carrier {
+                    self.carriers.end(carrier);
+                }
+            }
+            _ => return Err(Fail::unsupported()),
+        }
+        Ok(answer)
+    }
+
     fn demux(
         &self,
         _h: &Host,
@@ -571,9 +676,12 @@ impl Plane for Mcp {
                     &fallback,
                 )?;
             }
+            // A resource of a member changed: every subscription watching that uri of that member (each is
+            // registered under its `<server>\n<uri>`) hears it.
             (Some("notifications/resources/updated"), None) => {
-                let key = key.get();
-                if (1..=128).contains(&key.len()) {
+                let uri = value.pointer("/params/uri").and_then(Value::as_str);
+                let key = uri.map(|uri| crate::listen_flow::signal_key(key.get(), uri));
+                if let Some(key) = key.filter(|k| (1..=128).contains(&k.len())) {
                     out.put_pod_tail(
                         tag::DEMUX,
                         &DemuxRec {
@@ -640,13 +748,19 @@ fn refusal_of(bytes: &[u8]) -> (u32, String) {
 
 impl Mcp {
     /// An admin or continuation route this build does not serve: a JSON answer in its own words.
-    fn unserved(&self, mut call: Call, out: &mut Out<'_>, text: &str) -> Result<Call, Fail> {
+    fn unserved(
+        &self,
+        mut call: Call,
+        out: &mut Out<'_>,
+        status: u32,
+        text: &str,
+    ) -> Result<Call, Fail> {
         let body = serde_json::to_vec(&serde_json::json!({
-            "error": "not_served",
+            "error": if status == 404 { "not_found" } else { "not_served" },
             "error_description": text,
         }))
         .unwrap_or_default();
-        call.answer(out, 501, &body)?;
+        call.answer(out, status, &body)?;
         Ok(call)
     }
 
@@ -669,10 +783,13 @@ impl Mcp {
     }
 
     /// State what core must answer before the request can be: grants, trust, a presented ask state.
-    fn gather(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(Disposition::Request { row, .. }) = call.disposition.clone() else {
+    pub(crate) fn gather(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(Disposition::Request { row, id }) = call.disposition.clone() else {
             return Ok(());
         };
+        if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
+            return self.task_gather(call, out, row.op, &id);
+        }
         call.stage = Stage::Gathering;
         if row.op == OP_TOOL_CALL {
             let params = call.params.clone();
@@ -781,6 +898,9 @@ impl Mcp {
                 }
                 tag::LOOKUP_HIT => {
                     if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
+                        if crate::task_flow::hit(s, &head, tail) {
+                            continue;
+                        }
                         let value = usize::try_from(head.key_len)
                             .ok()
                             .and_then(|n| tail.get(n..));
@@ -814,21 +934,39 @@ impl Mcp {
             // The state is unknown, spent or expired: no hit leaves the placeholder, which opens to nothing.
             s.loaded = s.loaded.take().map(|(id, _)| (id, placeholder_state()));
         }
+        if s.listen.is_some() {
+            return self.listen_piece(h, s, flags, bytes, out);
+        }
+        // A task this session runs, its call out: the runner's clock, its read of the task, its settle.
+        if s.task.as_ref().is_some_and(|t| t.live) {
+            if flags & plane::P_TIMER != 0 {
+                return self.task_tick(h, s, out);
+            }
+            if flags & plane::P_LOOKUP != 0 {
+                return self.task_tick_read(h, s, out);
+            }
+            if flags & plane::P_COMMITTED != 0 {
+                return self.task_settled(s, out);
+            }
+            return Ok(());
+        }
         if s.waiting != 0 {
             return Ok(());
         }
         match s.stage {
+            Stage::TaskRead => self.task_read_done(h, s, out),
+            Stage::TaskCommit => self.task_committed(h, s, committed, out),
             Stage::Gathering => self.evaluate(h, s, out),
             Stage::Redeeming => {
                 if committed == Some(true) {
-                    self.judge_phase(s, out)
+                    self.judge_phase(h, s, out)
                 } else {
                     // CONFLICT: spent by another call (or another replica) first.
                     let refusal = ask_refusal_for(s, Rejected::AlreadySpent);
                     s.refuse(out, &refusal)
                 }
             }
-            Stage::Judging => self.after_judge(s, out),
+            Stage::Judging => self.after_judge(h, s, out),
             _ => Ok(()),
         }
     }
@@ -848,6 +986,9 @@ impl Mcp {
         let Disposition::Request { row, id } = &disposition else {
             return Ok(());
         };
+        if row.op == OP_SUBSCRIPTIONS_LISTEN {
+            return self.listen_open(h, s, out);
+        }
         if row.op != OP_TOOL_CALL {
             return match answer(
                 &disposition,
@@ -892,17 +1033,33 @@ impl Mcp {
         let loaded = s.loaded.clone();
         let principal = s.principal.clone();
         let now = s.now;
+        let resume = s.task.as_ref().and_then(|t| t.resume.clone());
+        let task_mode = s.task.is_some();
         let mut seal_state = (Vec::new(), None);
         let admission = {
             let mut ask = |entry: &ToolEntry, digest: &str| {
+                // A task continued after its own rounds were answered asks nothing of its caller again; one
+                // continued after its upstream's ask presents the state bound to the call as first sent.
+                let digest = match &resume {
+                    Some(crate::task_flow::Resume::Own) => return AskDecision::Proceed,
+                    Some(crate::task_flow::Resume::Relay(sent)) => sent.as_str(),
+                    None => digest,
+                };
                 let mut seal = RecordSeal {
                     h,
                     loaded: loaded.as_ref(),
                     minted: Vec::new(),
                     redeemed: None,
                 };
-                let decision =
-                    self.decide_ask(entry, params.as_ref(), digest, &principal, now, &mut seal);
+                let decision = self.decide_ask(
+                    entry,
+                    params.as_ref(),
+                    digest,
+                    &principal,
+                    now,
+                    task_mode,
+                    &mut seal,
+                );
                 seal_state = (seal.minted, seal.redeemed);
                 decision
             };
@@ -928,7 +1085,7 @@ impl Mcp {
             Admission::Asked(body, line) => {
                 self.write_minted(s, out)?;
                 self.record_line(out, &line)?;
-                s.answer(out, 200, &body)
+                self.answer_input_required(s, out, &body)
             }
             Admission::Unreached(body, line) => {
                 self.record_line(out, &line)?;
@@ -942,15 +1099,20 @@ impl Mcp {
                     s.stage = Stage::Redeeming;
                     return Ok(());
                 }
-                self.judge_phase(s, out)
+                self.judge_phase(h, s, out)
             }
         }
     }
 
     /// STORE the ask states the seal minted, in the asking caller's scope.
-    fn write_minted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(crate) fn write_minted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         for (id, value, ttl) in std::mem::take(&mut s.minted) {
-            wire::store_caller(out, &ask_key(&id), &value, ttl.min(ASK_TTL_S).max(1))?;
+            let ceiling = if s.task.is_some() {
+                crate::tool_tasks::TASK_RELAY_TTL_SECS
+            } else {
+                ASK_TTL_S
+            };
+            wire::store_caller(out, &ask_key(&id), &value, ttl.min(ceiling).max(1))?;
         }
         Ok(())
     }
@@ -963,6 +1125,7 @@ impl Mcp {
         args_digest: &str,
         principal: &str,
         now: u64,
+        task_mode: bool,
         seal: &mut RecordSeal<'_>,
     ) -> AskDecision {
         let cap = self
@@ -993,7 +1156,12 @@ impl Mcp {
             principal,
             method: crate::codec::METHOD_TOOLS_CALL,
             capability: &entry.namespaced,
-            generation: self.catalogue.generation(),
+            // A task parked on a human outlives a configuration move: its state is not bound to the generation.
+            generation: if task_mode {
+                0
+            } else {
+                self.catalogue.generation()
+            },
             now,
             roots_epoch: 0,
         };
@@ -1009,7 +1177,7 @@ impl Mcp {
     }
 
     /// The argument guard, first pass: collect every destination the arguments name.
-    fn judge_phase(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn judge_phase(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(admission) = s.admission.clone() else {
             return Ok(());
         };
@@ -1021,7 +1189,7 @@ impl Mcp {
             Some(u64::from(plane::DEST_ALLOWED))
         });
         if found.is_empty() {
-            return self.after_judge(s, out);
+            return self.after_judge(h, s, out);
         }
         // The default egress class; private reach is refused unless the member allows it (never, in the
         // argument guard: a tool argument is content a caller or an upstream wrote, not operator config).
@@ -1039,13 +1207,13 @@ impl Mcp {
         s.stage = Stage::Judging;
         if s.dests.iter().all(|d| s.judged.contains_key(d)) {
             s.waiting &= !wait::JUDGE;
-            return self.after_judge(s, out);
+            return self.after_judge(h, s, out);
         }
         Ok(())
     }
 
     /// The argument guard, second pass: the verdicts decide. A destination with no verdict is refused.
-    fn after_judge(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn after_judge(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(admission) = s.admission.take() else {
             return Ok(());
         };
@@ -1059,6 +1227,17 @@ impl Mcp {
                 s.refuse(out, &refusal)
             }
             Admission::Go(admitted) => {
+                let creates = s.task.is_none()
+                    && admitted
+                        .entry
+                        .task_support
+                        .creates_task(crate::call::client_declares_tasks(&admitted.capabilities));
+                if creates {
+                    return self.task_create(h, s, admitted, out);
+                }
+                if s.task.as_ref().is_some_and(|t| t.runner) {
+                    return self.task_gate(h, s, admitted, out);
+                }
                 self.write_minted(s, out)?;
                 wire::forward(out, &admitted.entry.server, false)?;
                 wire::audit(
@@ -1080,7 +1259,7 @@ impl Mcp {
     }
 
     /// One call-log line, appended to the host chain `call` (read back with LK_CHAIN).
-    fn record_line(&self, out: &mut Out<'_>, line: &CallLine) -> Result<(), Fail> {
+    pub(crate) fn record_line(&self, out: &mut Out<'_>, line: &CallLine) -> Result<(), Fail> {
         let text = format!(
             "{} {} {} {}",
             line.server,
@@ -1119,7 +1298,7 @@ impl Mcp {
     /// The channel attached (`P_CHANNEL`): greet it, or send the call.
     fn channel_attached(
         &self,
-        _h: &Host,
+        h: &Host,
         s: &mut Call,
         bytes: &[u8],
         out: &mut Out<'_>,
@@ -1154,10 +1333,15 @@ impl Mcp {
             });
             return self.channel_send(out, &init, plane::MSG_TEXT | plane::MSG_ASK);
         }
-        self.channel_call(s, out)
+        self.channel_call(h, s, out)
     }
 
-    fn channel_send(&self, out: &mut Out<'_>, message: &Value, flags: u32) -> Result<(), Fail> {
+    pub(crate) fn channel_send(
+        &self,
+        out: &mut Out<'_>,
+        message: &Value,
+        flags: u32,
+    ) -> Result<(), Fail> {
         out.put_pod_tail(
             tag::EX_MSG,
             &ExMsg {
@@ -1171,7 +1355,7 @@ impl Mcp {
     }
 
     /// Send the admitted call on the attached channel, its id `<slot>.<round>`.
-    fn channel_call(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn channel_call(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
@@ -1203,7 +1387,8 @@ impl Mcp {
             },
             &call.body,
         )?;
-        Ok(())
+        // A task's caller has its answer once the member has the call.
+        self.task_respond(h, s, out)
     }
 
     /// The member's answer, piece by piece (IF 8.6 attempt rule).
@@ -1272,7 +1457,13 @@ impl Mcp {
                     &format!("the member answered {status}"),
                 );
             }
-            return Ok(());
+            // A task's caller has its answer once the member has taken the call.
+            return self.task_respond(h, s, out);
+        }
+        if flags & plane::P_ERROR != 0 && s.task.as_ref().is_some_and(|t| t.runner) && s.responded {
+            let end =
+                crate::tool_tasks::End::Failed("the exchange with the member failed".to_owned());
+            return crate::task_flow::end_task(s, out, end);
         }
         if flags & plane::P_ERROR != 0 && !s.responded {
             s.failed = true;
@@ -1316,6 +1507,10 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if flags & plane::P_ERROR != 0 && s.task.as_ref().is_some_and(|t| t.runner) && s.responded {
+            let end = crate::tool_tasks::End::Failed("the member's channel failed".to_owned());
+            return crate::task_flow::end_task(s, out, end);
+        }
         if flags & plane::P_ERROR != 0 && !s.responded {
             s.failed = true;
             return wire::attempt(
@@ -1338,7 +1533,7 @@ impl Mcp {
                 });
                 self.channel_send(out, &ready, plane::MSG_TEXT)?;
                 out.put(tag::CH_READY, bytes)?;
-                self.channel_call(s, out)
+                self.channel_call(h, s, out)
             }
             Channel::Calling => self.settle(h, s, 200, bytes, false, out),
             _ => Ok(()),
@@ -1364,8 +1559,17 @@ impl Mcp {
         } else {
             Value::from(format!("{}.{}", s.slot, s.round))
         };
+        let task_leg = s
+            .task
+            .as_ref()
+            .is_some_and(|t| t.runner)
+            .then(|| sent_id.clone());
         let settled = settle_call_as(&admitted, def, status, raw, sse, s.round, sent_id);
         let bytes_in = raw.len() as u64;
+        if let Some(sent_id) = task_leg {
+            let leg = crate::call::leg_of(&settled, raw, sse, sent_id);
+            return self.task_settle(h, s, &admitted, (settled, leg), bytes_in, out);
+        }
         match settled {
             Settled::Answer { status, body, line } => {
                 self.record_line(out, &line)?;
@@ -1382,7 +1586,7 @@ impl Mcp {
                     Ok(state) => {
                         self.write_minted(s, out)?;
                         let body = crate::ask::relayed_result(&admitted.id, &result, &state);
-                        s.answer(out, 200, &body)
+                        self.answer_input_required(s, out, &body)
                     }
                     Err(refusal) => {
                         if let Settled::Answer { status, body, line } =
@@ -1400,7 +1604,7 @@ impl Mcp {
     }
 
     /// Keep a member's ask: mint its state (a random id) and queue the record in the caller's scope.
-    fn relay_state(
+    pub(crate) fn relay_state(
         &self,
         h: &Host,
         s: &mut Call,
@@ -1416,6 +1620,7 @@ impl Mcp {
                 reason: "a stdio member's own request cannot be relayed by this build".to_owned(),
             });
         }
+        let task_mode = s.task.is_some();
         let leg = crate::ask::UpstreamLeg {
             member: server.clone(),
             state: result.get("requestState").cloned(),
@@ -1433,12 +1638,21 @@ impl Mcp {
             principal: &s.principal,
             method: crate::codec::METHOD_TOOLS_CALL,
             capability: &admitted.entry.namespaced,
-            generation: self.catalogue.generation(),
+            // A task parked on a human outlives a configuration move.
+            generation: if task_mode {
+                0
+            } else {
+                self.catalogue.generation()
+            },
             now: s.now,
             roots_epoch: 0,
         };
-        let state =
-            crate::ask::relay_state_for(bind, &admitted.sent_digest, leg, ASK_TTL_S, &mut seal);
+        let ttl = if task_mode {
+            crate::tool_tasks::TASK_RELAY_TTL_SECS
+        } else {
+            ASK_TTL_S
+        };
+        let state = crate::ask::relay_state_for(bind, &admitted.sent_digest, leg, ttl, &mut seal);
         s.minted.extend(seal.minted);
         state.ok_or(crate::call::AskRefusal::Malformed {
             server,
@@ -1447,7 +1661,7 @@ impl Mcp {
     }
 
     /// The call's billable facts: one call, its bytes and the per-request fee.
-    fn usage(&self, out: &mut Out<'_>, bytes: u64) -> Result<(), Fail> {
+    pub(crate) fn usage(&self, out: &mut Out<'_>, bytes: u64) -> Result<(), Fail> {
         for (class, amount) in [("tool_calls", 1u64), ("bytes", bytes), ("per_request", 1)] {
             out.put_pod_tail(
                 tag::USAGE,
