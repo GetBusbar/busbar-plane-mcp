@@ -21,7 +21,7 @@ use busbar_plugin_abi::records::{Out, Records};
 use serde_json::Value;
 
 use super::{wait, Call, Stage};
-use crate::held::Held;
+use crate::held::{self, Held};
 use crate::sessions::{self, SessionRec};
 use crate::wire;
 use crate::Mcp;
@@ -41,6 +41,8 @@ pub(super) struct HeldCall {
     subs: Vec<String>,
     /// Rounds of grants and session record begun: nothing is said before one has been answered.
     rounds: u32,
+    /// A reconnection's replay is out: the events after this one, read back from their records.
+    replay: Option<u64>,
 }
 
 impl HeldCall {
@@ -52,6 +54,7 @@ impl HeldCall {
             legacy,
             subs,
             rounds: 0,
+            replay: None,
         }
     }
 }
@@ -135,21 +138,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// Remember which tools the trust book holds hidden, as a full listing last saw them: the line carriers'
-    /// subscriptions, stepped by a tick that cannot ask core, hide these from their change detection.
-    pub(crate) fn note_distrust(&self, s: &Call) {
-        if s.trusts.is_empty() {
-            return;
-        }
-        let hidden = s
-            .trusted
-            .iter()
-            .filter(|(_, verdict)| crate::admin::hides(**verdict))
-            .map(|(pair, _)| pair.clone())
-            .collect();
-        *self.distrusted.lock().unwrap_or_else(|e| e.into_inner()) = hidden;
-    }
-
     /// The session's record was found and admitted on a `GET`: open its held stream, or refuse it past the
     /// owner's quota. The record's idle clock is renewed (a stream is the session being used).
     pub(super) fn stream_open(
@@ -161,7 +149,7 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let Some(slot) = self.streams.hold(&s.principal) else {
-            let refusal = crate::stream_quota::refusal(None);
+            let refusal = self.streams.refusal_for(&s.principal, None);
             return s.direct(out, refusal.status, &refusal.body());
         };
         wire::store_caller(
@@ -175,12 +163,30 @@ impl Mcp {
         s.responded = true;
         wire::detach(out, sessions::SESSION_TTL_S, &id)?;
         wire::wake_at(out, h.mono_ns().saturating_add(TICK_NS))?;
-        s.hold = Some(HeldCall::new(
-            Held::new(slot, h.mono_ns()),
-            id,
+        // A client reconnecting with the id of the last event it saw is replayed what followed it on that
+        // stream (from the records each event was kept in), and the stream goes on numbering after it.
+        let resumed = s.field("last-event-id").and_then(held::parse_event_id);
+        let (nonce, next) = match &resumed {
+            Some((nonce, last)) => (nonce.clone(), last.saturating_add(1)),
+            None => (
+                h.random::<8>()
+                    .map(|b| sessions::hex(&b))
+                    .map_err(|_| Fail::unsupported())?,
+                1,
+            ),
+        };
+        let mut hc = HeldCall::new(
+            Held::new(slot, h.mono_ns()).numbered(nonce.clone(), next),
+            id.clone(),
             false,
             rec.subs.clone(),
-        ));
+        );
+        if let Some((_, last)) = resumed {
+            let limit = u32::try_from(held::REPLAY_MAX).unwrap_or(u32::MAX);
+            wire::lookup_prefix_caller(out, &held::replay_prefix(&id, &nonce), limit)?;
+            hc.replay = Some(last);
+        }
+        s.hold = Some(hc);
         Ok(())
     }
 
@@ -226,6 +232,32 @@ impl Mcp {
             });
             if let (Some(uri), Some(hc)) = (uri, s.hold.as_mut()) {
                 hc.held.hear(&uri);
+            }
+        }
+        // A reconnection's replay: what followed the last event its client saw, in order, before anything new.
+        if flags & plane::P_LOOKUP != 0 {
+            if let Some((after, nonce)) = s.hold.as_mut().and_then(|hc| {
+                hc.replay
+                    .take()
+                    .map(|after| (after, hc.held.nonce().to_owned()))
+            }) {
+                let prefix = held::replay_prefix(&id, &nonce);
+                let hits: Vec<(Vec<u8>, Vec<u8>)> = Records::new(bytes)
+                    .flatten()
+                    .filter(|hit| hit.tag == tag::LOOKUP_HIT)
+                    .filter_map(|hit| {
+                        let (head, tail) = hit.pod_tail::<LookupHit>().ok()?;
+                        let (key, value) = usize::try_from(head.key_len)
+                            .ok()
+                            .and_then(|n| tail.split_at_checked(n))?;
+                        Some((key.to_vec(), value.to_vec()))
+                    })
+                    .collect();
+                let hits = hits.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
+                for event in held::replayed(hits, &prefix, after) {
+                    wire::body(out, &event)?;
+                }
+                return Ok(());
             }
         }
         if flags & plane::P_LOOKUP != 0 {
@@ -295,7 +327,24 @@ impl Mcp {
                 wire::detach(out, sessions::SESSION_TTL_S, key)?;
             }
             for frame in &tick.frames {
-                wire::body(out, &crate::listen_flow::sse(frame))?;
+                if legacy {
+                    wire::body(out, &crate::listen_flow::sse(frame))?;
+                    continue;
+                }
+                // Each event carries its id and is kept for a reconnection to replay; the oldest gives way.
+                let (n, gone) = hc.held.stamp();
+                let nonce = hc.held.nonce();
+                let event = held::event_bytes(frame, nonce, n);
+                wire::body(out, &event)?;
+                wire::store_caller(
+                    out,
+                    &held::event_key(&id, nonce, n),
+                    &event,
+                    held::REPLAY_TTL_S,
+                )?;
+                if let Some(gone) = gone {
+                    wire::delete_caller(out, &held::event_key(&id, nonce, gone))?;
+                }
             }
             if tick.keepalive {
                 wire::body(out, b": keepalive\n\n")?;

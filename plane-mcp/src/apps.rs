@@ -205,6 +205,18 @@ pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Val
     *visibility = json!(normalized);
     Ok(Some(ui))
 }
+/// Whether a tool's UI metadata makes it visible to the app that renders it (`visibility` names `app`); a tool
+/// with no UI metadata, or malformed metadata, is not an app's.
+pub(crate) fn app_visible(meta: Option<&Value>) -> bool {
+    tool_meta(meta, true).is_ok_and(|ui| {
+        ui.is_some_and(|ui| {
+            ui["visibility"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|v| v == "app"))
+        })
+    })
+}
+
 pub(crate) fn model_visible(meta: Option<&Value>, legacy: bool) -> bool {
     tool_meta(meta, legacy).is_ok_and(|ui| {
         ui.is_none_or(|ui| {

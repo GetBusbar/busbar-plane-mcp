@@ -26,11 +26,29 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let (status, sse) = (s.status, s.sse);
+        // The call went out in the session kept from the caller's last call: its answer, or (the member no
+        // longer knows the session) a fresh climb, the stale record dropped.
+        if exchange == 0 && s.ladder.as_ref().is_some_and(Ladder::resumed) {
+            let member = s
+                .admitted
+                .as_ref()
+                .map(|a| a.entry.server.clone())
+                .unwrap_or_default();
+            let Some(climb) = s.ladder.as_mut() else {
+                return Ok(());
+            };
+            let next = climb.called(Answer { status, raw, sse });
+            if climb.rung() == Rung::Initializing {
+                crate::wire::delete_caller(out, &ladder::kept_key(&member))?;
+            }
+            return self.after(h, s, next, out);
+        }
         if exchange == 0 && s.ladder.is_none() && ladder::begins(status, &raw) {
             if let Some(template) = s.template.clone() {
                 let first = Answer { status, raw, sse };
                 let (climb, initialize) = Ladder::start(template, first);
-                s.ladder = Some(climb);
+                // The session it opens is kept for the caller's next call to this member.
+                s.ladder = Some(climb.keeping());
                 return Self::send_rung(s, &initialize, out);
             }
         }
@@ -134,11 +152,29 @@ impl Mcp {
                 Self::send_rung(s, &exchange, out)
             }
             Next::Settle(answer) => {
+                Self::keep_session(s, out)?;
                 s.status = answer.status;
                 s.sse = answer.sse;
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
             }
         }
+    }
+
+    /// The call rode a session the ladder keeps: its record (in the caller's scope) is written, or its idle
+    /// clock renewed, for the caller's next call to the member.
+    fn keep_session(s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let (Some(climb), Some(admitted)) = (s.ladder.as_ref(), s.admitted.as_ref()) else {
+            return Ok(());
+        };
+        if let Some((revision, session)) = climb.kept() {
+            crate::wire::store_caller(
+                out,
+                &ladder::kept_key(&admitted.entry.server),
+                &ladder::kept_value(revision, session),
+                ladder::KEPT_TTL_S,
+            )?;
+        }
+        Ok(())
     }
 
     /// Ask core to carry one exchange on the call's member: its head, the scope its token is asked for

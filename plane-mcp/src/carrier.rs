@@ -13,15 +13,16 @@
 //!   the retry, whose answer line is the caller's own request's. An ask nobody answers lapses on the tick, and
 //!   the caller is handed the `input_required` result itself.
 //! - **Subscriptions** (`subscriptions/listen`): acknowledged on the line, then stepped by the tick, which
-//!   emits what changed, a `ping` at its keepalive and its last frame. The grants a subscription watches under
-//!   are the ones its opening was entitled to; its bound ([`crate::subscribe::MAX_LIFETIME_NS`]) is what
-//!   limits how long they stand.
+//!   emits what changed, a `ping` at its keepalive and its last frame. The tick cannot ask core, so each
+//!   subscription has a watcher: the line's own session, DETACHed, which re-asks its caller's grants and the
+//!   trust book's verdicts every round and hands them over ([`Carriers::regrant`]); the tick steps on the last
+//!   round's answers, and a caller whose permission lapsed is ended on the next tick, saying so.
 //!
 //! The table is bounded: a carrier holds at most [`MAX_LIVE_ASKS`] asks and [`MAX_SUBSCRIPTIONS`]
 //! subscriptions, and the instance at most [`MAX_CARRIERS`] carriers; a request past a bound is handed back as
 //! it is, never evicting another's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -43,9 +44,15 @@ pub const MAX_CARRIERS: usize = 1_024;
 /// One subscription a carrier holds.
 #[derive(Debug)]
 struct Subscription {
+    /// Its number on the carrier, which its watcher names it by.
+    id: u64,
     listen: Box<Listen>,
-    /// The grants it was opened under, `kind:name` -> granted.
+    /// The grants it watches under, `kind:name` -> granted: its opening's, then each round its watcher read.
     grants: BTreeMap<String, bool>,
+    /// The tools the trust book held quarantined or changed when its watcher last asked.
+    hidden: BTreeSet<(String, String)>,
+    /// Whether its caller's permission still stood when its watcher last asked.
+    standing: Standing,
 }
 
 /// What one carrier keeps.
@@ -191,11 +198,55 @@ impl Carriers {
     /// Hold a subscription on carrier `id`, entitled under `grants`. Whether it was held.
     #[must_use]
     pub fn subscribe(&self, id: u64, listen: Box<Listen>, grants: BTreeMap<String, bool>) -> bool {
+        self.subscribe_watched(id, listen, grants, BTreeSet::new())
+            .is_some()
+    }
+
+    /// Hold a subscription on carrier `id`, entitled under `grants` and hiding `hidden` (the trust book's
+    /// verdicts its opening read): its number, which its watcher re-grants it by, or `None` past a bound.
+    #[must_use]
+    pub fn subscribe_watched(
+        &self,
+        id: u64,
+        listen: Box<Listen>,
+        grants: BTreeMap<String, bool>,
+        hidden: BTreeSet<(String, String)>,
+    ) -> Option<u64> {
         self.make(id, |c| {
             if c.subs.len() >= MAX_SUBSCRIPTIONS {
-                return false;
+                return None;
             }
-            c.subs.push(Subscription { listen, grants });
+            let n = c.number();
+            c.subs.push(Subscription {
+                id: n,
+                listen,
+                grants,
+                hidden,
+                standing: Standing::Live,
+            });
+            Some(n)
+        })
+        .flatten()
+    }
+
+    /// THE WATCHER'S ROUND (the line subscription's own session asks core what the tick cannot): subscription
+    /// `sub` of carrier `id` steps from now on under `grants`, hiding `hidden`, with its caller's `standing`.
+    /// Whether the subscription is still held (`false` = it ended, or its carrier did: the watcher stops).
+    pub fn regrant(
+        &self,
+        id: u64,
+        sub: u64,
+        grants: BTreeMap<String, bool>,
+        hidden: BTreeSet<(String, String)>,
+        standing: Standing,
+    ) -> bool {
+        self.peek(id, |c| {
+            let Some(held) = c.subs.iter_mut().find(|s| s.id == sub) else {
+                return false;
+            };
+            held.grants = grants;
+            held.hidden = hidden;
+            held.standing = standing;
             true
         })
         .unwrap_or(false)
@@ -234,14 +285,16 @@ impl Carriers {
                         .copied()
                         .unwrap_or(false)
                 };
-                match sub.listen.step_visible(
-                    catalogue,
-                    &admit,
-                    hidden,
-                    &Standing::Live,
-                    &[],
-                    now_ns,
-                ) {
+                let held_hidden = sub.hidden.clone();
+                let hides = |entry: &crate::catalogue::ToolEntry| {
+                    hidden(entry)
+                        || held_hidden.contains(&(entry.server.clone(), entry.tool.clone()))
+                };
+                let standing = sub.standing.clone();
+                match sub
+                    .listen
+                    .step_visible(catalogue, &admit, &hides, &standing, &[], now_ns)
+                {
                     Step::Frames(frames) => {
                         lines.extend(frames.iter().map(crate::codec::json));
                         true

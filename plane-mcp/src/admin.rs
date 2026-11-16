@@ -294,3 +294,84 @@ pub(crate) fn hides(verdict: u64) -> bool {
     verdict == u64::from(plane::DISTRUST_QUARANTINED)
         || verdict == u64::from(plane::DISTRUST_CHANGED)
 }
+
+/// The most pages one listing reads before it gives up: a member that keeps naming a `nextCursor` past
+/// this is not sighted at all, never as a partial catalogue.
+pub(crate) const MAX_LISTING_PAGES: u32 = 16;
+
+/// The most tools one listing gathers across its pages.
+pub(crate) const MAX_LISTED_TOOLS: usize = 4_096;
+
+/// What one page of a listing comes to.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Page {
+    /// The member named a next page: ask for it with this cursor.
+    More(String),
+    /// The listing is whole (every page read), or it failed: the sighting.
+    Done(Sighting),
+}
+
+/// A listing read page by page: the tools every page so far named, and how many pages that was.
+#[derive(Debug, Default)]
+pub(crate) struct Pages {
+    tools: Vec<Value>,
+    pages: u32,
+}
+
+impl Pages {
+    /// How many pages have been read.
+    pub(crate) fn read(&self) -> u32 {
+        self.pages
+    }
+
+    /// The JSON-RPC id the next page is asked under (the first page is [`LISTING_ID`]).
+    pub(crate) fn next_id(&self) -> u64 {
+        LISTING_ID + u64::from(self.pages)
+    }
+
+    /// THE NEXT PAGE's answer (`sent_id` the id it was asked under): its tools are gathered and either the next
+    /// page is asked for or the whole listing is the sighting. Anything but a tool list (an error, a redirect, a
+    /// malformed or uncorrelated answer, an ask) fails the listing in [`listing_sighting`]'s words.
+    pub(crate) fn take(&mut self, status: u32, raw: &[u8], sse: bool, sent_id: &Value) -> Page {
+        if (300..400).contains(&status) {
+            return Page::Done(listing_sighting(status, raw, sse, sent_id));
+        }
+        let body = crate::call::answer_body(raw, sse, sent_id);
+        let RpcOutcome::Result(value) = parse_response_id(&body, sent_id) else {
+            return Page::Done(listing_sighting(status, raw, sse, sent_id));
+        };
+        self.pages = self.pages.saturating_add(1);
+        match value.get("tools").and_then(Value::as_array) {
+            Some(tools) => self.tools.extend(tools.iter().cloned()),
+            // Not a tool list: judged as one page is, and refused in its words.
+            None => {
+                return Page::Done(
+                    trust::observe(&value).map_or_else(Sighting::Failed, Sighting::Seen),
+                )
+            }
+        }
+        if self.tools.len() > MAX_LISTED_TOOLS {
+            return Page::Done(Sighting::Failed(format!(
+                "the tool list names more than {MAX_LISTED_TOOLS} tools across its pages; busbar does not sight a catalogue that large"
+            )));
+        }
+        match value.get("nextCursor") {
+            Some(Value::String(cursor)) if !cursor.is_empty() => {
+                if self.pages >= MAX_LISTING_PAGES {
+                    Page::Done(Sighting::Failed(format!(
+                        "the tool list is paginated past {MAX_LISTING_PAGES} pages; busbar reads at most that many, and a part of a catalogue is not the catalogue"
+                    )))
+                } else {
+                    Page::More(cursor.clone())
+                }
+            }
+            None | Some(Value::Null) => {
+                let whole = serde_json::json!({ "tools": std::mem::take(&mut self.tools) });
+                Page::Done(trust::observe(&whole).map_or_else(Sighting::Failed, Sighting::Seen))
+            }
+            Some(_) => Page::Done(Sighting::Failed(
+                "the tool list names a nextCursor that is not a non-empty string".to_owned(),
+            )),
+        }
+    }
+}

@@ -80,9 +80,9 @@ pub const OP_NOTIFICATION: OpClassId = OpClassId::new("notification");
 
 /// Authorize a caller-owned upstream connection.
 pub(crate) const OP_CONNECTION_AUTHORIZE: OpClassId = OpClassId::new("connection_authorize");
-/// Consume its one-use OAuth callback.
+/// Confirm the caller is back from consent (core consumed the one-use OAuth callback at its own URL).
 pub(crate) const OP_CONNECTION_CALLBACK: OpClassId = OpClassId::new("connection_callback");
-/// Rotate a caller-owned upstream credential.
+/// Ask after a caller-owned upstream credential (core rotates it on use).
 pub(crate) const OP_CONNECTION_REFRESH: OpClassId = OpClassId::new("connection_refresh");
 /// Withdraw upstream consent and custody.
 pub(crate) const OP_CONNECTION_REVOKE: OpClassId = OpClassId::new("connection_revoke");

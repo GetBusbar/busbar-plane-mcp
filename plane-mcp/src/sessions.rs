@@ -72,6 +72,31 @@ pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A message of a session, raised for the one dispatch, decided under the capabilities its client declared in
+/// `initialize`: `caps` stands as the message's `_meta` client capabilities unless the message declares its own
+/// (a request's own declaration wins, as it does on the stateless revision).
+pub(crate) fn with_session_caps(message: &mut Value, caps: &Value) {
+    let Some(object) = message.as_object_mut() else {
+        return;
+    };
+    if !object.contains_key("method") {
+        return;
+    }
+    let params = object
+        .entry("params")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(params) = params.as_object_mut() else {
+        return;
+    };
+    let meta = params
+        .entry("_meta")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(meta) = meta.as_object_mut() {
+        meta.entry(crate::codec::META_CLIENT_CAPABILITIES)
+            .or_insert_with(|| caps.clone());
+    }
+}
+
 /// What a session is: its revision, how it is carried, and the two things its own verbs keep.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionRec {
@@ -86,6 +111,10 @@ pub(crate) struct SessionRec {
     /// The resources `resources/subscribe` named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subs: Vec<String>,
+    /// The capabilities the client declared in its `initialize`: what every message of the session is decided
+    /// under when it declares none of its own (an ask the client can answer, the tasks extension, MCP Apps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<Value>,
 }
 
 impl SessionRec {
@@ -96,6 +125,7 @@ impl SessionRec {
             legacy,
             log: None,
             subs: Vec::new(),
+            caps: None,
         }
     }
 

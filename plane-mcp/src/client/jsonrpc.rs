@@ -165,6 +165,23 @@ pub fn tools_list_id(
     envelope(url, "tools/list", None, body, authorization)
 }
 
+/// The next page of a `tools/list`: the same request, asked from the member's own `cursor`.
+pub fn tools_list_page(url: &str, request_id: &serde_json::Value, cursor: &str) -> OutboundRequest {
+    let params = serde_json::json!({
+        "cursor": cursor,
+        "_meta": {
+            META_PROTOCOL_VERSION: PROTOCOL_VERSION,
+            META_CLIENT_CAPABILITIES: {},
+        },
+    });
+    let body = busbar_contract::jsonrpc::request_bytes(
+        &json(request_id),
+        "tools/list",
+        Some(&json(&params)),
+    );
+    envelope(url, "tools/list", None, body, None)
+}
+
 /// The shared envelope: the mirrored headers this revision REQUIRES, written from the same values
 /// that went into the body so they cannot disagree. `super::verb` builds through it too.
 pub fn envelope(

@@ -28,6 +28,8 @@ struct Opening {
     revision: Revision,
     /// A new session is opened for it (the endpoint), rather than the legacy session it arrived in.
     mint: bool,
+    /// The capabilities the client declared, kept on the session it opens.
+    caps: Option<Value>,
 }
 
 /// A legacy stream held open: whether its poll timer is set.
@@ -222,6 +224,11 @@ impl Mcp {
                     id,
                     revision: revision::negotiate(requested.as_deref()),
                     mint: true,
+                    caps: value
+                        .as_ref()
+                        .and_then(|v| v.pointer("/params/capabilities"))
+                        .filter(|c| c.is_object())
+                        .cloned(),
                 });
                 call.ses = Some(ses);
                 self.gather_open(h, call, out)?;
@@ -290,7 +297,8 @@ impl Mcp {
             return Self::unavailable(s, out, Some(opening.id));
         };
         let id = sessions::hex(&raw);
-        let rec = SessionRec::new(opening.revision, false);
+        let mut rec = SessionRec::new(opening.revision, false);
+        rec.caps = opening.caps;
         wire::store_caller(
             out,
             &sessions::session_key(&id),
@@ -349,7 +357,7 @@ impl Mcp {
             );
         }
         let Some(slot) = self.streams.hold(&call.principal) else {
-            let refusal = crate::stream_quota::refusal(None);
+            let refusal = self.streams.refusal_for(&call.principal, None);
             return call.direct(out, refusal.status, &refusal.body());
         };
         let id = sessions::hex(&raw);
@@ -505,6 +513,7 @@ impl Mcp {
                         id,
                         revision,
                         mint: false,
+                        caps: None,
                     });
                 }
                 self.gather_open(h, s, out)
@@ -531,7 +540,11 @@ impl Mcp {
             }
             Step::Dispatch(value) => {
                 s.serve(legacy);
-                self.dispatch_in_session(h, s, *value, out)
+                let mut value = *value;
+                if let Some(caps) = rec.caps.as_ref() {
+                    sessions::with_session_caps(&mut value, caps);
+                }
+                self.dispatch_in_session(h, s, value, out)
             }
         }
     }

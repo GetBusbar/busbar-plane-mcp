@@ -10,18 +10,18 @@
 //!   `notifications/resources/updated` under), and stepped on its own timer. A broadcast is delivered to it as a
 //!   `P_SIGNAL | P_TEXT` piece; the client going away ends it. It counts toward its owner's stream quota.
 //! - **On a line carrier** the acknowledgement is the request's answer line, and the subscription is kept in the
-//!   per-carrier table ([`crate::carrier`]), stepped by the tick, which writes what changed with EMIT.
+//!   per-carrier table ([`crate::carrier`]), stepped by the tick, which writes what changed with EMIT. The
+//!   line's own session stays as the subscription's watcher: DETACHed and on its own timer, it asks core what
+//!   the tick cannot and hands each round over ([`crate::carrier::Carriers::regrant`]).
 //!
-//! THE PERMISSION IS RE-ASKED ON EVERY FRAME: an HTTP subscription re-asks its caller's grants (the live
-//! resolution of its principal) and the trust book's verdict on every tool each tick, before the next, and steps
-//! on the last round's answers: a principal that held grants and holds none ends the stream, the grants it holds
-//! now decide what it can see, and a tool the trust book holds quarantined or changed is hidden from its
-//! change detection as it is from `tools/list`. A line carrier's subscription is stepped by the tick, which
-//! cannot ask core: it watches under the grants its opening was entitled to (its bound,
-//! [`crate::subscribe::MAX_LIFETIME_NS`], is what limits how long they stand) and hides what the last listing
-//! this instance served hid.
+//! THE PERMISSION IS RE-ASKED ON EVERY FRAME, on both carriers: each round re-asks the caller's grants (the live
+//! resolution of its principal) and the trust book's verdict on every tool, and the next step runs on the last
+//! round's answers: a principal that held grants and holds none ends the subscription, saying so, the grants it
+//! holds now decide what it can see, and a tool the trust book holds quarantined or changed is hidden from its
+//! change detection as it is from `tools/list`. The ABI's ENTITLE answers a grant, not whether a principal is
+//! still live, so "lapsed" is read as a principal that held grants and now holds none.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
@@ -58,6 +58,18 @@ pub(crate) struct ListenCall {
     updates: Vec<(String, String)>,
 }
 
+/// What a line's session that watches a carrier subscription keeps: which subscription, and what it has
+/// learned of its caller.
+#[derive(Debug)]
+pub(crate) struct LineWatch {
+    carrier: u64,
+    sub: u64,
+    /// The principal held at least one grant when the subscription opened or since.
+    had_grants: bool,
+    /// The subscription watches the tool list, so each round asks the trust book too.
+    watches_tools: bool,
+}
+
 /// One frame of the stream: a `message` event.
 pub(crate) fn sse(frame: &Value) -> Vec<u8> {
     let mut out = b"event: message\ndata: ".to_vec();
@@ -71,6 +83,15 @@ fn hides(trusted: &BTreeMap<(String, String), u64>, entry: &ToolEntry) -> bool {
     trusted
         .get(&(entry.server.clone(), entry.tool.clone()))
         .is_some_and(|verdict| crate::admin::hides(*verdict))
+}
+
+/// The tools the trust book's verdicts, as `trusted` holds them, hide from a listing.
+fn hidden_set(trusted: &BTreeMap<(String, String), u64>) -> BTreeSet<(String, String)> {
+    trusted
+        .iter()
+        .filter(|(_, verdict)| crate::admin::hides(**verdict))
+        .map(|(pair, _)| pair.clone())
+        .collect()
 }
 
 impl Mcp {
@@ -91,7 +112,6 @@ impl Mcp {
                 .copied()
                 .unwrap_or(false)
         };
-        self.note_distrust(s);
         let trusted = s.trusted.clone();
         let hidden = |entry: &ToolEntry| hides(&trusted, entry);
         let now = h.mono_ns();
@@ -108,7 +128,12 @@ impl Mcp {
         };
         let acknowledgement = frames.first().cloned().unwrap_or(Value::Null);
         if s.line {
-            if !self.carriers.subscribe(s.carrier, listen, grants) {
+            let watches_tools = listen.watches_tools();
+            let had_grants = grants.values().any(|granted| *granted);
+            let Some(sub) =
+                self.carriers
+                    .subscribe_watched(s.carrier, listen, grants, hidden_set(&s.trusted))
+            else {
                 let refusal = Refusal {
                     status: 429,
                     id: Some(id),
@@ -117,12 +142,23 @@ impl Mcp {
                     data: None,
                 };
                 return s.refuse(out, &refusal);
-            }
-            return s.answer(out, 200, &crate::codec::json(&acknowledgement));
+            };
+            s.answer(out, 200, &crate::codec::json(&acknowledgement))?;
+            // The line's session stays as the subscription's watcher, for as long as the subscription can live.
+            wire::detach(out, MAX_LIFETIME_NS / 1_000_000_000 + 5, "")?;
+            wire::wake_at(out, now.saturating_add(POLL_NS))?;
+            s.watch = Some(LineWatch {
+                carrier: s.carrier,
+                sub,
+                had_grants,
+                watches_tools,
+            });
+            return Ok(());
         }
         // A held stream like any other: past its owner's quota it is refused, and no other is ended for it.
         let Some(slot) = self.streams.hold(&s.principal) else {
-            return s.refuse(out, &crate::stream_quota::refusal(Some(id)));
+            let refusal = self.streams.refusal_for(&s.principal, Some(id));
+            return s.refuse(out, &refusal);
         };
         // On HTTP the session is the subscription: its response is the stream, its keys the uris it watches.
         wire::respond_stream(out)?;
@@ -239,16 +275,54 @@ impl Mcp {
         wire::wake_at(out, now.saturating_add(POLL_NS))
     }
 
-    /// The tick of the line carriers: what each is owed, written with EMIT.
+    /// One piece of a line subscription's watcher: on its timer, the last round's answers are handed to the
+    /// subscription (the tick steps on them) and the next round is asked; a subscription that is gone (ended by
+    /// the tick, or its carrier ended) ends its watcher.
+    pub(crate) fn watch_piece(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        flags: u32,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if flags & plane::P_CLIENT_GONE != 0 {
+            return wire::finish(out);
+        }
+        if flags & plane::P_TIMER == 0 {
+            return Ok(());
+        }
+        let now = h.mono_ns();
+        // The last round is still out: nothing new to hand over yet.
+        if s.waiting & (wait::ENTITLE | wait::TRUST) != 0 {
+            return wire::wake_at(out, now.saturating_add(POLL_NS));
+        }
+        let grants = s.entitled.clone();
+        let hidden = hidden_set(&s.trusted);
+        let principal = s.principal.clone();
+        let Some(w) = s.watch.as_mut() else {
+            return Ok(());
+        };
+        w.had_grants |= grants.values().any(|granted| *granted);
+        let standing = crate::held::standing(w.had_grants, &principal, &grants);
+        let lapsed = standing != Standing::Live;
+        let (carrier, sub, watches_tools) = (w.carrier, w.sub, w.watches_tools);
+        if !self
+            .carriers
+            .regrant(carrier, sub, grants, hidden, standing)
+            || lapsed
+        {
+            // Gone, or ended on the next tick in its own words: nothing is left to watch.
+            s.watch = None;
+            return wire::finish(out);
+        }
+        self.reask(s, out, watches_tools)?;
+        wire::wake_at(out, now.saturating_add(POLL_NS))
+    }
+
+    /// The tick of the line carriers: what each is owed, written with EMIT. Each subscription steps on what its
+    /// watcher last read of the trust book; nothing instance-wide stands in for it.
     pub(crate) fn emit_owed(&self, h: &Host, out: &mut impl Writer) -> Result<(), Fail> {
-        let distrusted = self
-            .distrusted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let hidden =
-            |entry: &ToolEntry| distrusted.contains(&(entry.server.clone(), entry.tool.clone()));
-        for (carrier, lines) in self.carriers.tick(h.mono_ns(), &self.catalogue, &hidden) {
+        for (carrier, lines) in self.carriers.tick(h.mono_ns(), &self.catalogue, &|_| false) {
             wire::emit(out, carrier, &lines)?;
         }
         Ok(())

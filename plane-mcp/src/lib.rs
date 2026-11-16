@@ -385,9 +385,6 @@ pub struct Mcp {
     carriers: carrier::Carriers,
     /// The held streams of each owner (a session's GET, the legacy stream, an HTTP listen).
     streams: std::sync::Arc<stream_quota::Streams>,
-    /// The tools the trust book last held quarantined or changed, as a listing last saw them: what a line
-    /// carrier's subscription (stepped by the tick, which cannot ask core) hides from its change detection.
-    distrusted: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 #[derive(Debug)]
@@ -432,7 +429,6 @@ impl Open for Mcp {
             converted,
             ungoverned_stream_noted: std::sync::atomic::AtomicBool::new(false),
             streams: std::sync::Arc::default(),
-            distrusted: std::sync::Mutex::default(),
         })
     }
 

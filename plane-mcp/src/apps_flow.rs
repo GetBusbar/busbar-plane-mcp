@@ -267,8 +267,22 @@ pub(crate) fn finish_read(
     published: &str,
     cfg: &AppsCfg,
 ) -> Result<Vec<u8>, String> {
-    let body = crate::call::answer_body(raw, sse, id);
-    let RpcOutcome::Result(mut result) = parse_response_id(&body, id) else {
+    finish_read_as(raw, sse, id, id, mapping, published, cfg)
+}
+
+/// [`finish_read`] for a read sent under its own id (`sent`, a stdio member's `<slot>.<n>`), answered to the
+/// caller under the caller's (`id`).
+pub(crate) fn finish_read_as(
+    raw: &[u8],
+    sse: bool,
+    sent: &Value,
+    id: &Value,
+    mapping: &Mapping,
+    published: &str,
+    cfg: &AppsCfg,
+) -> Result<Vec<u8>, String> {
+    let body = crate::call::answer_body(raw, sse, sent);
+    let RpcOutcome::Result(mut result) = parse_response_id(&body, sent) else {
         return Err("UI resource returned an invalid result.".into());
     };
     apps::resource_result(&mut result, &mapping.original, published, cfg)?;

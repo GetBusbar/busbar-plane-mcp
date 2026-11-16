@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE CALLER-CONNECTION VERBS, PURE: what `connections/authorize`, `connections/discover` and
-//! `connections/revoke` require of a caller, the `CONNECT` intent they become, and what each answers from
-//! core's reply. The grant itself (consent state, PKCE, the token exchange, refresh, revocation) is core's
-//! custody (IF 12.12); the plane names only the configured upstream, never a client id or a user. The callback
-//! and the refresh are core's too (`UpstreamAuth.connect_callback`, the caller-mode outbound), so
-//! `connections/callback` and `connections/refresh` are not served here. The `Plane` impl (`session`) drives
-//! these between its intents.
+//! THE CALLER-CONNECTION VERBS, PURE: what the five `connections/*` verbs require of a caller, the `CONNECT`
+//! intent each becomes, and what each answers from core's reply. The grant itself (consent state, PKCE, the
+//! token exchange, refresh, revocation) is core's custody (IF 12.12); the plane names only the configured
+//! upstream, never a client id, a user or a credential.
+//!
+//! `connections/callback` and `connections/refresh` are the two verbs whose work moved to core: the browser
+//! returns to core's own callback (`UpstreamAuth.connect_callback`), which consumes the code and the PKCE
+//! verifier, and the caller-mode outbound refreshes the access credential on use. Both verbs are therefore
+//! `CONNECT_STATUS` read back in their old answers: a callback is confirmed when core holds the connection (and
+//! told to finish consent when core is still waiting for it), a refresh answers the live connection core keeps
+//! fresh (or the old "authorize again"). A `code` or `state` a caller sends is never read and never forwarded.
+//! The `Plane` impl (`session`) drives these between its intents.
 
 use busbar_contract::ids::OpClassId;
 use busbar_plugin_abi::fail::Fail;
@@ -15,10 +20,13 @@ use busbar_plugin_abi::plane::{self, tag, ConnectAns};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 use serde_json::{json, Value};
 
-use crate::tool_ops::{OP_CONNECTION_AUTHORIZE, OP_CONNECTION_DISCOVER, OP_CONNECTION_REVOKE};
+use crate::tool_ops::{
+    OP_CONNECTION_AUTHORIZE, OP_CONNECTION_CALLBACK, OP_CONNECTION_DISCOVER, OP_CONNECTION_REFRESH,
+    OP_CONNECTION_REVOKE,
+};
 use crate::tools_config::McpOAuthCfg;
 
-/// The three verbs, as the `CONNECT` operations they are.
+/// The five verbs, as the `CONNECT` operations they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verb {
     /// `connections/authorize`: begin consent; the answer is the redirect.
@@ -27,6 +35,12 @@ pub(crate) enum Verb {
     Status,
     /// `connections/revoke`: delete it.
     Revoke,
+    /// `connections/callback`: the caller is back from consent; core consumed the callback at its own URL, so
+    /// this confirms core now holds the connection.
+    Callback,
+    /// `connections/refresh`: core's caller-mode outbound keeps the credential fresh; this answers the live
+    /// connection, or that there is none to refresh.
+    Refresh,
 }
 
 impl Verb {
@@ -34,7 +48,7 @@ impl Verb {
     pub(crate) fn op(self) -> u32 {
         match self {
             Verb::Begin => plane::CONNECT_BEGIN,
-            Verb::Status => plane::CONNECT_STATUS,
+            Verb::Status | Verb::Callback | Verb::Refresh => plane::CONNECT_STATUS,
             Verb::Revoke => plane::CONNECT_REVOKE,
         }
     }
@@ -48,6 +62,10 @@ pub(crate) fn verb_of(op: OpClassId) -> Option<Verb> {
         Some(Verb::Status)
     } else if op == OP_CONNECTION_REVOKE {
         Some(Verb::Revoke)
+    } else if op == OP_CONNECTION_CALLBACK {
+        Some(Verb::Callback)
+    } else if op == OP_CONNECTION_REFRESH {
+        Some(Verb::Refresh)
     } else {
         None
     }
@@ -67,6 +85,12 @@ pub(crate) enum Denied {
     Absent,
     /// Core refused, or answered a redirect with no URL.
     HostRefused,
+    /// A callback with no consent behind it (none begun, it lapsed, or core refused it).
+    CallbackUnknown,
+    /// A callback while core still waits for the authorization server's redirect.
+    CallbackPending,
+    /// A refresh with no connection held.
+    NoRefresh,
 }
 
 impl Denied {
@@ -81,6 +105,9 @@ impl Denied {
             Denied::Connected => "Revoke the existing connection before authorizing again.",
             Denied::Absent => "The upstream connection is absent, expired, or revoked.",
             Denied::HostRefused => "The host refused the connection request.",
+            Denied::CallbackUnknown => "Invalid, expired, or consumed authorization callback.",
+            Denied::CallbackPending => "The authorization callback has not reached the host yet; finish consent at the authorization server, then call again.",
+            Denied::NoRefresh => "No refresh credential is retained; authorize again.",
         }
     }
 }
@@ -195,5 +222,31 @@ pub(crate) fn outcome(
             }
             Ok(json!({ "revoked": true }))
         }
+        Verb::Callback => match answered.state {
+            plane::CONN_READY => Ok(active(oauth)),
+            plane::CONN_PENDING => Err(Denied::CallbackPending),
+            _ => Err(Denied::CallbackUnknown),
+        },
+        Verb::Refresh => {
+            if answered.state == plane::CONN_READY {
+                Ok(active(oauth))
+            } else {
+                Err(Denied::NoRefresh)
+            }
+        }
+    }
+}
+
+/// The public view of a connection core holds live: its status and, when the member registered one, the
+/// consent it was granted under. No credential, expiry or revision: those are core's.
+fn active(oauth: Option<&McpOAuthCfg>) -> Value {
+    match oauth {
+        Some(o) => json!({
+            "status": "active",
+            "issuer": o.issuer,
+            "resource": o.resource,
+            "scopes": o.scopes,
+        }),
+        None => json!({ "status": "active" }),
     }
 }

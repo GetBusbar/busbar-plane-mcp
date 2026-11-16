@@ -28,6 +28,76 @@ pub(crate) fn signal_key(server: &str, uri: &str) -> String {
     format!("{server}\n{uri}")
 }
 
+/// How many of a held stream's events are kept to be replayed to a client that reconnects with
+/// `Last-Event-ID` (the oldest give way).
+pub(crate) const REPLAY_MAX: u64 = 64;
+
+/// How long a held stream's event is kept for a replay.
+pub(crate) const REPLAY_TTL_S: u64 = 300;
+
+/// The longest stream nonce an event id may carry.
+const NONCE_MAX: usize = 32;
+
+/// The `id:` of event `n` of the stream `nonce`: `<nonce>-<n>`.
+pub(crate) fn event_id(nonce: &str, n: u64) -> String {
+    format!("{nonce}-{n}")
+}
+
+/// A `Last-Event-ID` this plane wrote, read back: the stream's nonce and the last event the client saw.
+/// Anything else (another server's id, a tampered one) names no stream, and nothing is replayed for it.
+pub(crate) fn parse_event_id(text: &str) -> Option<(String, u64)> {
+    let (nonce, n) = text.trim().rsplit_once('-')?;
+    if nonce.is_empty()
+        || nonce.len() > NONCE_MAX
+        || !nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || n.is_empty()
+        || !n.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((nonce.to_owned(), n.parse().ok()?))
+}
+
+/// The key prefix of the events of stream `nonce` of session `session` (in the caller's scope).
+pub(crate) fn replay_prefix(session: &str, nonce: &str) -> String {
+    format!("sev/{session}/{nonce}/")
+}
+
+/// The record key of event `n` of that stream: ordered by `n`.
+pub(crate) fn event_key(session: &str, nonce: &str, n: u64) -> String {
+    format!("{}{n:020}", replay_prefix(session, nonce))
+}
+
+/// One event of a held stream, as it is written and as it is kept for a replay: its `id:`, then the frame.
+pub(crate) fn event_bytes(frame: &Value, nonce: &str, n: u64) -> Vec<u8> {
+    let mut out = format!("id: {}\nevent: message\ndata: ", event_id(nonce, n)).into_bytes();
+    out.extend_from_slice(&crate::codec::json(frame));
+    out.extend_from_slice(b"\n\n");
+    out
+}
+
+/// The events to replay from `hits` (key, value), the records found under `prefix`: every one after event
+/// `after`, in order. A key under another prefix, or one whose number does not read, is not replayed.
+pub(crate) fn replayed<'a>(
+    hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    prefix: &str,
+    after: u64,
+) -> Vec<Vec<u8>> {
+    let mut found: Vec<(u64, Vec<u8>)> = hits
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let n = key.strip_prefix(prefix.as_bytes())?;
+            let n: u64 = std::str::from_utf8(n).ok()?.parse().ok()?;
+            (n > after).then(|| (n, value.to_vec()))
+        })
+        .collect();
+    found.sort_by_key(|(n, _)| *n);
+    found.dedup_by_key(|(n, _)| *n);
+    found.into_iter().map(|(_, value)| value).collect()
+}
+
 /// Whether a caller's permission still stands: a principal that held grants (`had_grants`) and now holds none
 /// has stopped resolving live. The ABI has no standing question of its own; the grants the caller was asked
 /// about each tick are the live resolution of its principal.
@@ -67,6 +137,10 @@ pub(crate) struct Held {
     updates: Vec<String>,
     /// The principal held at least one grant when the stream opened.
     had_grants: bool,
+    /// The stream's nonce, which its event ids carry (empty = its events carry none).
+    nonce: String,
+    /// The number of its next event.
+    next_event: u64,
 }
 
 impl Held {
@@ -78,7 +152,29 @@ impl Held {
             registered: BTreeSet::new(),
             updates: Vec::new(),
             had_grants: false,
+            nonce: String::new(),
+            next_event: 1,
         }
+    }
+
+    /// The stream numbers its events under `nonce`, from `next` on: a fresh stream from 1, a resumed one from the
+    /// event after the last its client saw, so a later reconnection resumes it again.
+    pub(crate) fn numbered(mut self, nonce: String, next: u64) -> Self {
+        self.nonce = nonce;
+        self.next_event = next.max(1);
+        self
+    }
+
+    /// The stream's nonce (empty = its events carry no id).
+    pub(crate) fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    /// The number of the next event, taken: `(n, the event n - REPLAY_MAX that now gives way)`.
+    pub(crate) fn stamp(&mut self) -> (u64, Option<u64>) {
+        let n = self.next_event;
+        self.next_event = n.saturating_add(1);
+        (n, n.checked_sub(REPLAY_MAX).filter(|old| *old > 0))
     }
 
     /// An announcement of `uri` was heard.

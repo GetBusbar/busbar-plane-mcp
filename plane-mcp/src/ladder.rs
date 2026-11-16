@@ -2,11 +2,14 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE UPSTREAM SESSION LADDER: a member that refuses the stateless revision (an unrecognised 400, 404
-//! or 405, or a "not initialized" answer) is reached by opening a session with it, in one conversation
-//! per call: `initialize`, `notifications/initialized`, the call lowered into the negotiated revision,
-//! and the session's DELETE. Each rung is one upstream exchange the plane asks core to carry (`UP_NEW`);
-//! the credential, the pin and the dial are core's on every one. Pure: it reads what each exchange
-//! answered and says what is sent next, or which answer is the call's.
+//! or 405, or a "not initialized" answer) is reached by opening a session with it: `initialize`,
+//! `notifications/initialized`, the call lowered into the negotiated revision. The `Plane` impl keeps that
+//! session for the caller's next call to the member (a record in the caller's scope, [`kept_key`]): the next
+//! call goes out in it at once ([`Ladder::resume`]), and a member that no longer knows it is climbed to
+//! afresh. A ladder that does not keep its session closes it with a DELETE after the call.
+//! Each rung is one upstream exchange the plane asks core to carry (`UP_NEW`); the credential, the pin
+//! and the dial are core's on every one. Pure: it reads what each exchange answered and says what is sent
+//! next, or which answer is the call's.
 
 use crate::call::{last_sse_data, OutboundCall};
 use crate::client::compat;
@@ -30,6 +33,34 @@ pub(crate) mod exchange {
     pub(crate) const CALL: u32 = 3;
     /// The session's DELETE.
     pub(crate) const CLOSE: u32 = 4;
+}
+
+/// How long a session the ladder opened is kept for the caller's next call to the same member.
+pub(crate) const KEPT_TTL_S: u64 = 600;
+
+/// The longest session id a kept record holds.
+const KEPT_SESSION_MAX: usize = 256;
+
+/// The record (in the caller's scope) that keeps the session the ladder opened with `member`.
+pub(crate) fn kept_key(member: &str) -> String {
+    format!("ups/{member}")
+}
+
+/// A kept session's record value: the revision it speaks and its id.
+pub(crate) fn kept_value(revision: Revision, session: &str) -> Vec<u8> {
+    format!("{} {session}", revision.wire()).into_bytes()
+}
+
+/// A kept session read back: `None` for anything this plane did not write (a revision it does not speak, one
+/// without sessions, an id that is empty, too long or not visible ASCII).
+pub(crate) fn kept_of(value: &[u8]) -> Option<(Revision, String)> {
+    let text = std::str::from_utf8(value).ok()?;
+    let (wire, session) = text.split_once(' ')?;
+    let revision = Revision::parse(wire).filter(|r| r.has_sessions())?;
+    let fits = !session.is_empty()
+        && session.len() <= KEPT_SESSION_MAX
+        && session.bytes().all(|b| b.is_ascii_graphic());
+    fits.then(|| (revision, session.to_owned()))
 }
 
 /// One far-end answer, whole.
@@ -88,6 +119,10 @@ pub(crate) struct Ladder {
     first: Answer,
     /// The call's answer, held until the session is closed.
     held: Option<Answer>,
+    /// The session is kept open for the caller's next call (and its record written), not closed.
+    keep: bool,
+    /// This climb began on a kept session: the call was sent in it as the first exchange.
+    resumed: bool,
 }
 
 /// Whether the stateless attempt's answer says the member needs a session.
@@ -133,8 +168,60 @@ impl Ladder {
             session: None,
             first,
             held: None,
+            keep: false,
+            resumed: false,
         };
         (ladder, send)
+    }
+
+    /// The climb keeps the session it opens for the caller's next call instead of closing it after this one.
+    pub(crate) fn keeping(mut self) -> Self {
+        self.keep = true;
+        self
+    }
+
+    /// A climb that begins on a session kept from an earlier call (`revision`, `session`): the call, lowered into
+    /// it, is the first exchange. A member that no longer knows the session (`404`) is climbed to afresh.
+    pub(crate) fn resume(
+        template: OutboundCall,
+        revision: Revision,
+        session: String,
+    ) -> (Self, OutboundCall) {
+        let lowered = compat::lower_request(
+            &request_of(&template),
+            &template.target,
+            revision,
+            Some(session.as_str()),
+            None,
+        );
+        let ladder = Ladder {
+            rung: Rung::Calling,
+            template,
+            revision: Some(revision),
+            session: Some(session),
+            first: Answer {
+                status: 0,
+                raw: Vec::new(),
+                sse: false,
+            },
+            held: None,
+            keep: true,
+            resumed: true,
+        };
+        (ladder, call_of("POST", lowered))
+    }
+
+    /// Whether the call went out in a kept session and its answer is still to come.
+    pub(crate) fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// The session to keep for the caller's next call, once the call rode it: its revision and id.
+    pub(crate) fn kept(&self) -> Option<(Revision, &str)> {
+        if !self.keep || self.rung == Rung::Initializing {
+            return None;
+        }
+        Some((self.revision?, self.session.as_deref()?))
     }
 
     /// The exchange the ladder waits on.
@@ -194,9 +281,35 @@ impl Ladder {
 
     /// The lowered call was answered: the session is closed, then the answer is the call's.
     pub(crate) fn called(&mut self, answer: Answer) -> Next {
+        if self.resumed {
+            self.resumed = false;
+            if answer.status != 404 {
+                return Next::Settle(answer);
+            }
+            // The member no longer knows the kept session: climb afresh, and if the climb fails this answer
+            // is the call's.
+            let request = compat::initialize_request(
+                &request_of(&self.template),
+                &self.template.target,
+                ASKED,
+                CLIENT_VERSION,
+            );
+            self.revision = None;
+            self.session = None;
+            self.first = answer;
+            self.rung = Rung::Initializing;
+            return Next::Send(Exchange {
+                exchange: exchange::INITIALIZE,
+                call: call_of("POST", request),
+            });
+        }
         let (Some(revision), Some(session)) = (self.revision, self.session.as_deref()) else {
             return Next::Settle(answer);
         };
+        if self.keep {
+            // Kept for the caller's next call: nothing is closed, the answer is the call's now.
+            return Next::Settle(answer);
+        }
         let mut request = compat::lower_request(
             &request_of(&self.template),
             &self.template.target,
