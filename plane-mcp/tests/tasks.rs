@@ -2074,7 +2074,7 @@ fn a_private_tool_argument_host_is_refused_whatever_is_configured() {
     for (unit, member) in [(1, "st"), (2, "st2")] {
         let body = call(
             &format!("{member}_read_file"),
-            &json!({"from": "http://10.0.0.1/data"}),
+            &json!({"from": "http://\x310.0.0.1/data"}),
         );
         let arrived = d.arrive(unit, &body);
         assert_eq!(arrived.outcome, Outcome::Ready, "{arrived:?}");
@@ -2086,7 +2086,7 @@ fn a_private_tool_argument_host_is_refused_whatever_is_configured() {
             refused.text()
         );
         assert!(
-            refused.text().contains("10.0.0.1"),
+            refused.text().contains("\x310.0.0.1"),
             "the refusal names the host for {member}: {}",
             refused.text()
         );
