@@ -9,7 +9,9 @@ fn request_digests_use_the_swappable_crypto_facade() {
         ("lib", include_str!("../src/lib.rs")),
     ] {
         assert!(
-            !source.contains("ring::"),
+            !source
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                .any(|token| token.starts_with("ring::")),
             "{name} bypasses the crypto facade"
         );
     }
