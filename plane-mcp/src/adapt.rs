@@ -34,8 +34,6 @@ pub const METHOD_INITIALIZED: &str = "notifications/initialized";
 pub const METHOD_PING: &str = "ping";
 /// The response header that names a session, and the request header that carries it back.
 pub const H_SESSION_ID: &str = "mcp-session-id";
-/// The request header a resuming GET names its cursor in.
-pub const H_LAST_EVENT_ID: &str = "last-event-id";
 /// The query member the `2024-11-05` message address carries the session in.
 pub(crate) const QUERY_SESSION_ID: &str = "sessionId";
 

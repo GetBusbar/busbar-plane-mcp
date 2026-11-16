@@ -1,6 +1,6 @@
-# busbar-plane-mcp: the MCP plane. Its door (`busbar_plane_mcp::door`, in `plane_door`) over the
-# Model Context Protocol's JSON-RPC dialect, which lives here; the cdylib twin
-# `busbar-plane-mcp-plugin` exports the same door.
+# busbar-plane-mcp: the MCP plane on the MIN-3 plugin interface. The plane (`busbar_plane_mcp::Mcp`, `Open` +
+# `Plane`, registered by `plugin!`) maps MCP's JSON-RPC dialect to facts, wants and intents; the cdylib twin
+# `busbar-plane-mcp-plugin` exports it.
 [package]
 name = "busbar-plane-mcp"
 version = "1.6.0"
@@ -9,10 +9,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "The MCP plane for busbar: the plugin contract's plane kind over the Model Context Protocol's JSON-RPC dialect, revisions 2024-11-05 through 2026-07-28."
-# THE ROOT CELLS' ADDRESS: `build.rs` states `cells=<this crate>/tests/root/mod.rs` under this
-# `links` name, and the composition root's `build.rs` reads it as `DEP_BUSBAR_DOOR_CELLS_<CRATE>_CELLS`
-# (the same for a path dependency and a pinned one), so the root compiles this plane's own root cells
-# without naming this crate or resolving its checkout. Links no native library.
+# THE BLACK-BOX CASES' ADDRESS: `build.rs` states `blackbox=<this crate>/tests/blackbox` under this `links`
+# name, and the composition root's `build.rs` reads it as `DEP_BUSBAR_DOOR_CELLS_<CRATE>_BLACKBOX`.
+# Links no native library.
 links = "busbar-door-cells-busbar-plane-mcp"
 
 [lints]
@@ -23,31 +22,33 @@ name = "busbar_plane_mcp"
 path = "src/lib.rs"
 
 # NO FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way
-# to tell which one it registered. The contract crate holds itself to the same rule and asserts it.
+# to tell which one it registered.
 
 [dependencies]
-# THE CONTRACT. The one busbar crate a plugin manifest may name without argument.
+# THE MIN-3 SDK (IF §15 rule 1): the one busbar crate a plugin names for its interface.
+busbar-plugin-abi = { workspace = true }
+# The pure helpers the protocol modules still read (the JSON-RPC envelope reader, the URL and host parsers,
+# the redaction digest, the section grammar, the duration reader). Not the old plugin ABI: nothing under
+# `busbar_contract::abi` is named here.
 busbar-contract = { workspace = true }
-# The `Mcp-Name` header's `=?base64?…?=` sentinel for a name a header value cannot carry
-# (owner PLUGIN LIBRARIES ruling, 2026-09-28).
+# The `Mcp-Name` header's `=?base64?…?=` sentinel for a name a header value cannot carry, and the base64url
+# of a random ask-state id.
 base64 = { workspace = true }
 indexmap = { workspace = true }
 # The shared fast hasher behind every hash map on the request path.
 foldhash = { workspace = true }
 # The fleet's ECMA-262 property-pattern matcher; no schema/format validation of tool arguments.
 jsonschema = { workspace = true }
-# SHA-256 of a call's arguments on the request path: ring uses the CPU's SHA instructions (the
-# contract's `sha256_hex` is sha2's portable code here). Already in the graph through the contract.
+# SHA-256 of a call's arguments on the request path and of the settings bag (the catalogue generation).
 ring = { workspace = true }
 serde = { workspace = true }
-# The fleet's request-path hasher (bad-pattern rules: no SipHash std maps on the request path).
-# The object notation the codec speaks. The adapter hands values across the seam and never invents
-# a second parser.
 serde_json = { workspace = true }
 tracing = { workspace = true }
-# The WHATWG host parser (`url::Host::parse`) the argument guard reads a host with: percent-decode,
-# UTS #46 mapping (`ｌｏｃａｌｈｏｓｔ` is `localhost`) and the IPv4 number reading (`0x` is `0.0.0.0`),
-# the reading a fetching upstream dials. Pure parsing; busbar's own row, already in its lock.
+# The WHATWG host parser (`url::Host::parse`) the argument guard reads a host with.
 url = { workspace = true }
 # The argument guard's fragment escapes (RFC 3986 percent codec); the strict-escape check stays ours.
 percent-encoding = { workspace = true }
+
+[dev-dependencies]
+# The safe test host and the conformance suites (IF §14, rule 1b): no unsafe, no loader.
+busbar-plugin-test = { workspace = true }

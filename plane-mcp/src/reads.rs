@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use serde::ser::{SerializeSeq, Serializer};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::answer::complete_typed;
 use crate::call::error;
@@ -226,13 +226,15 @@ pub fn prompt_named<'c>(
             crate::checks::STATUS,
             id,
             CODE_INVALID_PARAMS,
-            "`params.name` is required and must be a string.".to_string(),
+            crate::cold::text("`params.name` is required and must be a string."),
             None,
         ));
     };
     check_selector(id, name)?;
     catalogue.prompt_for(admit, name).ok_or_else(|| {
-        let message = format!("`{name}` is not a prompt this server exposes.");
+        let message = crate::cold::fmt(format_args!(
+            "`{name}` is not a prompt this server exposes."
+        ));
         error(STATUS_NOT_FOUND, id, CODE_INVALID_PARAMS, message, None)
     })
 }
@@ -358,12 +360,23 @@ fn templated_content<'a>(
 }
 
 fn ambiguous(id: &Value, uri: &str, candidates: &[String]) -> Refusal {
-    let message = format!(
-        "`{uri}` is answered by more than one approval you are granted ({}). \
-         Narrow the grant so exactly one of them applies.",
-        candidates.join(", ")
+    let mut listed = String::new();
+    for candidate in candidates {
+        if !listed.is_empty() {
+            listed.push_str(", ");
+        }
+        listed.push_str(candidate);
+    }
+    let message = crate::cold::fmt(format_args!(
+        "`{uri}` is answered by more than one approval you are granted ({listed}). \
+         Narrow the grant so exactly one of them applies."
+    ));
+    let data = crate::cold::object2(
+        "reason",
+        crate::cold::string("resource_ambiguous"),
+        "candidates",
+        crate::cold::value_of(candidates),
     );
-    let data = json!({ "reason": "resource_ambiguous", "candidates": candidates });
     error(409, id, CODE_REFUSED, message, Some(data))
 }
 
@@ -397,7 +410,7 @@ pub fn resources_read(
             crate::checks::STATUS,
             id,
             CODE_INVALID_PARAMS,
-            "`params.uri` is required and must be a string.".to_string(),
+            crate::cold::text("`params.uri` is required and must be a string."),
             None,
         ));
     };
@@ -411,8 +424,10 @@ pub fn resources_read(
             }
             Lookup::Ambiguous(candidates) => return Err(ambiguous(id, uri, &candidates)),
             Lookup::NotFound => {
-                let message = format!("`{uri}` is not a resource this server exposes.");
-                let data = json!({"uri": uri});
+                let message = crate::cold::fmt(format_args!(
+                    "`{uri}` is not a resource this server exposes."
+                ));
+                let data = crate::cold::object1("uri", crate::cold::string(uri));
                 return Err(error(
                     STATUS_NOT_FOUND,
                     id,

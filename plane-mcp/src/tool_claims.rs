@@ -3,12 +3,6 @@
 
 //! The carriers and paths this plane serves.
 
-/// The request transport this plane's document routes are served on.
-pub const CARRIER_HTTP: &str = "http";
-
-/// The framing a streamed answer arrives on: the same request's own event framing.
-pub const CARRIER_SSE: &str = "sse";
-
 /// The transport a locally launched server speaks over.
 pub const CARRIER_STDIO: &str = "stdio";
 
@@ -25,3 +19,7 @@ pub const TASK_RUN_MOUNT: &str = "/mcp/tasks/run";
 #[cfg(test)]
 #[path = "tests/claims.rs"]
 mod tests;
+
+/// The host chain the per-call log is appended to (`STORE` with `LK_CHAIN`, read back with `LOOKUP` of the
+/// chain): one entry per call, in append order.
+pub const CALL_CHAIN: &str = "call";

@@ -117,7 +117,7 @@ fn capabilities() -> Value {
 fn server_info() -> Value {
     json!({
         "name": "busbar",
-        "version": crate::plane_door::VERSION,
+        "version": env!("CARGO_PKG_VERSION"),
     })
 }
 
@@ -337,13 +337,12 @@ impl LiveAsk {
             let _ = std::io::Write::write_fmt(&mut cursor, format_args!("\"{ASK_ID_PREFIX}{n}\""));
             cursor.len()
         };
-        let mut line = busbar_contract::jsonrpc::request_bytes(
+        // No terminator: EMIT writes the tail and one `\n`.
+        Some(busbar_contract::jsonrpc::request_bytes(
             &id[..id.len() - free],
             &method,
             params.as_deref(),
-        );
-        line.push(b'\n');
-        Some(line)
+        ))
     }
 
     /// The caller's answer to the ask in flight.

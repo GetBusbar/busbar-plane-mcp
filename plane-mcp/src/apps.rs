@@ -5,7 +5,9 @@
 //! the authenticated downstream host. Nothing in this module treats visibility as identity.
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,7 +56,7 @@ pub struct ResourcePolicy {
     pub ui: Value,
 }
 fn empty_object() -> Value {
-    json!({})
+    crate::cold::empty_object()
 }
 impl AppsCfg {
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -110,53 +112,25 @@ impl Profile {
         Ok(Self(result))
     }
     pub(crate) fn effective(&self, cfg: &AppsCfg) -> Self {
-        Self(if cfg.enabled {
-            self.0
-                .iter()
-                .filter(|m| cfg.mime_types.contains(m))
-                .cloned()
-                .collect()
-        } else {
-            BTreeSet::new()
-        })
+        let mut kept = BTreeSet::new();
+        if cfg.enabled {
+            for mime in &self.0 {
+                if cfg.mime_types.contains(mime) {
+                    kept.insert(mime.clone());
+                }
+            }
+        }
+        Self(kept)
     }
     pub(crate) fn enabled(&self) -> bool {
         self.0.contains(MIME)
     }
     pub(crate) fn capabilities(&self) -> Value {
         if self.0.is_empty() {
-            json!({})
+            crate::cold::empty_object()
         } else {
-            json!({"extensions": {EXTENSION: {"mimeTypes": self.0}}})
+            crate::cold::apps_capabilities(&self.0)
         }
-    }
-    /// `request` with this profile's client capabilities stated, re-serialised; the document its
-    /// body now holds (`parse(&request.body).ok()`: the reading of what was just serialised), so
-    /// the negotiation that carries it need not read it again.
-    pub(crate) fn apply(
-        &self,
-        request: &mut crate::client::jsonrpc::OutboundRequest,
-    ) -> Option<Value> {
-        let Ok(mut body) = crate::codec::wire_json::parse(&request.body) else {
-            return None;
-        };
-        {
-            let caps = &mut body["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES];
-            if caps.is_null() {
-                *caps = json!({});
-            }
-            if self.enabled() {
-                caps["extensions"][EXTENSION] =
-                    self.capabilities()["extensions"][EXTENSION].clone();
-            } else if let Some(extensions) =
-                caps.get_mut("extensions").and_then(Value::as_object_mut)
-            {
-                extensions.remove(EXTENSION);
-            }
-            request.body = crate::codec::json(&body);
-        }
-        // A serialisation that failed left an empty body, which reads as nothing.
-        (!request.body.is_empty()).then_some(body)
     }
 }
 
@@ -215,7 +189,7 @@ pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Val
     }
     let visibility = obj
         .entry("visibility")
-        .or_insert_with(|| json!(["model", "app"]));
+        .or_insert_with(crate::cold::default_visibility);
     let values = visibility
         .as_array()
         .ok_or("UI visibility must be an array")?;
@@ -230,9 +204,21 @@ pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Val
             return Err("Duplicate UI visibility".into());
         }
     }
-    *visibility = json!(normalized);
+    *visibility = crate::cold::value_of(&normalized);
     Ok(Some(ui))
 }
+/// Whether a tool's UI metadata makes it visible to the app that renders it (`visibility` names `app`); a tool
+/// with no UI metadata, or malformed metadata, is not an app's.
+pub(crate) fn app_visible(meta: Option<&Value>) -> bool {
+    tool_meta(meta, true).is_ok_and(|ui| {
+        ui.is_some_and(|ui| {
+            ui["visibility"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|v| v == "app"))
+        })
+    })
+}
+
 pub(crate) fn model_visible(meta: Option<&Value>, legacy: bool) -> bool {
     tool_meta(meta, legacy).is_ok_and(|ui| {
         ui.is_none_or(|ui| {
@@ -260,11 +246,11 @@ pub(crate) fn digest(
         .expect("validated metadata")
         .remove("ui/resourceUri");
     normalized["ui"] = ui.clone();
-    let body = json!({"version":"busbar-mcp-apps-v1", "name":name,"description":description,"inputSchema":schema,"ui":ui,"meta":normalized});
-    Ok(format!(
+    let body = crate::cold::apps_digest_body(name, description, schema, &ui, &normalized);
+    Ok(crate::cold::fmt(format_args!(
         "sha256:{}",
         busbar_contract::redacted::sha256_hex(crate::trust::canonical_json(&body).as_bytes())
-    ))
+    )))
 }
 
 pub(crate) fn security_metadata(ui: &Value) -> Result<(), String> {
@@ -407,7 +393,7 @@ pub(crate) fn resource_result(
         return Err("UI resource metadata must be an object".into());
     }
     if content.get("_meta").is_none() {
-        content["_meta"] = json!({});
+        content["_meta"] = crate::cold::empty_object();
     }
     content["_meta"]["io.busbar/mutable"] = policy.digest.is_none().into();
     Ok(())
@@ -416,7 +402,8 @@ pub(crate) fn resource_result(
 /// Whether `expected` is `sha256:` then the lower-case hex SHA-256 of `bytes`, compared in place.
 fn digest_is(expected: &str, bytes: &[u8]) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = busbar_contract::abi::sdk::digest::sha256(bytes);
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let digest = digest.as_ref();
     expected.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 2 * digest.len()
             && hex.as_bytes().chunks_exact(2).zip(digest).all(|(pair, b)| {

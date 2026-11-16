@@ -8,11 +8,9 @@
 //! published-name invariant (`validate_published_names`, read off the built `Catalogue`)
 //! and the Statement facts the root side reads the plane's words from.
 
-use busbar_contract::abi::mechanism::call::AbiStr;
-use busbar_contract::abi::mechanism::door::{SECTION_DECLARING, SECTION_SELECTS};
 use serde_json::{json, Value};
 
-use super::{namespaced, validate_published_names, ToolsCfg, SECTION, SUBJECT_NOUN};
+use super::{namespaced, validate_published_names, ToolsCfg};
 use crate::client::jsonrpc::ServerAsk;
 
 /// The section read by the grammar alone, as the door reads its settings (no rule spanning
@@ -559,49 +557,6 @@ fn every_ask_list_is_validated_and_the_three_legal_methods_still_parse() {
     );
 }
 
-/// Whether `stated` is the tail string built from `word` (the tail's strings are constants
-/// of this crate, so a word is found by address and length, as `tests/statement.rs` reads
-/// them).
-fn spells(stated: AbiStr, word: &str) -> bool {
-    stated.ptr() == word.as_ptr() && stated.len() == word.len()
-}
-
-/// THE WORDS THE ROOT BATTERY READS OFF THE STATEMENT ARE THE GRAMMAR'S: the declaring
-/// section is `SECTION`, the owned one the endpoint block (which selects the plane), the
-/// subject noun `SUBJECT_NOUN`; and the endpoint's fixed mount and its RFC 9728 document
-/// are spelled from the endpoint block's name (so the root may build them from the section
-/// the Statement owns).
-#[test]
-fn the_statement_names_the_grammars_section_noun_and_endpoint() {
-    let sections = crate::statement::SECTIONS;
-    assert_eq!(sections.len(), 2);
-    assert!(spells(sections[0].name, SECTION), "the declaring section");
-    assert_ne!(sections[0].flags & SECTION_DECLARING, 0);
-    assert!(
-        spells(sections[1].name, crate::statement::ENDPOINT_SECTION),
-        "the owned endpoint block"
-    );
-    assert_eq!(sections[1].flags & SECTION_DECLARING, 0);
-    assert_ne!(
-        sections[1].flags & SECTION_SELECTS,
-        0,
-        "the endpoint block selects the plane (Law 7)"
-    );
-    assert!(spells(crate::statement::TAIL.subject_noun, SUBJECT_NOUN));
-    assert_eq!(
-        crate::tool_claims::DEFAULT_MOUNT,
-        format!("/{}", crate::statement::ENDPOINT_SECTION)
-    );
-    assert_eq!(
-        crate::tool_claims::DEFAULT_METADATA,
-        format!(
-            "/.well-known/oauth-protected-resource/{}",
-            crate::statement::ENDPOINT_SECTION
-        )
-    );
-    assert_eq!(crate::statement::TAIL.dialects_len(), 1, "one wire dialect");
-}
-
 #[test]
 fn a_servers_timeout_bounds_the_doors_own_fetches_and_the_kernel_owns_its_judgement() {
     let server = |extra: Value| {
@@ -939,9 +894,7 @@ fn a_refused_url_without_userinfo_is_echoed_verbatim() {
 /// and `Debug` is what a log line or a panic message renders.
 #[test]
 fn a_child_env_literal_is_not_printed_by_debug() {
-    let plain = super::ChildEnvValue::Plain(
-        busbar_contract::abi::sdk::cred::Cred::take(&mut json!(CANARY)).expect("a string"),
-    );
+    let plain = super::ChildEnvValue::Plain(CANARY.to_owned());
     let shown = format!("{plain:?}");
     assert!(!shown.contains(CANARY), "{shown}");
     assert_eq!(shown, "Plain(<redacted>)");
@@ -1013,12 +966,6 @@ fn a_section_passthrough_default_refuses_a_token_exchange_registration() {
     let err = grammar(json!({ "upstream_credentials": "passthrough", "fs": registration(false) }))
         .expect_err("a section passthrough default is refused");
     assert_explained(&err, "fs");
-
-    let tail = crate::statement::TAIL.caller_credential_refusal;
-    assert!(
-        !tail.ptr().is_null() && !tail.is_empty(),
-        "the tail states the sentence the kernel refuses a section passthrough default in"
-    );
 
     grammar(json!({ "upstream_credentials": "own", "fs": registration(true) }))
         .expect("an exchange under the `own` default is accepted");

@@ -32,45 +32,55 @@ pub fn caller_downscope(
     wildcard: bool,
     granted: &impl Fn(&str) -> bool,
 ) -> String {
-    let scopes: std::collections::BTreeSet<&str> = if wildcard {
-        std::collections::BTreeSet::from([called])
+    let mut scopes: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    if wildcard {
+        scopes.insert(called);
     } else {
-        catalogue
-            .tools_for(&|kind: &str, name: &str| {
-                if kind == crate::statement::SCOPE {
-                    name == server
-                } else {
-                    granted(name)
-                }
-            })
-            .into_iter()
-            .map(|t| t.namespaced.as_str())
-            .collect()
-    };
-    scopes.into_iter().collect::<Vec<_>>().join(" ")
+        for tool in catalogue.tools_for(&|kind: &str, name: &str| {
+            if kind == crate::statement::SCOPE {
+                name == server
+            } else {
+                granted(name)
+            }
+        }) {
+            scopes.insert(tool.namespaced.as_str());
+        }
+    }
+    space_joined(scopes.iter().copied())
+}
+
+/// The scope names, one space between each.
+fn space_joined<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let mut joined = String::new();
+    for name in names {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(name);
+    }
+    joined
 }
 
 /// The scope of the door's own fetch from the registration `server` (`def`): every tool it approves
 /// at a digest, under its `publish_as` name or its canonical `{server}_{tool}` default.
 #[must_use]
 pub fn registration_scope(server: &str, def: &McpServerDefCfg) -> String {
-    let scopes: std::collections::BTreeSet<String> = def
-        .tools_allow
-        .iter()
-        .filter(|(_, allow)| {
-            allow
-                .schema_hash
-                .as_deref()
-                .is_some_and(|h| !h.trim().is_empty())
-        })
-        .map(|(tool, allow)| {
-            allow
-                .publish_as
-                .clone()
-                .unwrap_or_else(|| crate::tools_config::namespaced(server, tool))
-        })
-        .collect();
-    scopes.into_iter().collect::<Vec<_>>().join(" ")
+    let mut scopes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (tool, allow) in &def.tools_allow {
+        if allow
+            .schema_hash
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
+        {
+            scopes.insert(
+                allow
+                    .publish_as
+                    .clone()
+                    .unwrap_or_else(|| crate::tools_config::namespaced(server, tool)),
+            );
+        }
+    }
+    space_joined(scopes.iter().map(String::as_str))
 }
 
 /// Whether the registration `def` is bound to the token exchange: it states a `token_exchange:`
@@ -81,7 +91,7 @@ pub fn exchanges(
     def: &McpServerDefCfg,
     upstream: Option<busbar_contract::config::UpstreamCreds>,
 ) -> bool {
-    def.token_exchange.is_some()
+    (def.token_exchange.is_some() || def.exchanges_token)
         && upstream != Some(busbar_contract::config::UpstreamCreds::Passthrough)
 }
 

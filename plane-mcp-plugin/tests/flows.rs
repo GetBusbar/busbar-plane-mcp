@@ -1,0 +1,1372 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The flows of ABI-MIN3-INTERFACE section 14's plane cases for this plane (C-MCP-ASK, C-MCP-ARGGUARD,
+//! C-LINE-CARRIER, C-MCP-CONNECT, C-MCP-TASKS and the prompt ask), driven through the SDK's safe test host: the
+//! plane image is admitted and opened by `busbar_plugin_test::suites::harness::Harness` and driven through its
+//! `PlanePort` exactly as the kernel's session task drives it (request, FROM_CORE answers, `upstream`,
+//! FROM_UPSTREAM pieces, timers, `end`). No `unsafe`.
+//!
+//! The generic `suites::plane` driver serves LOOKUP, STORE, DELETE, ENTITLE and JUDGE in the instance scope
+//! only (it refuses LK_CALLER, TRUST, COMMIT and CONNECT, which it leaves to dedicated cases), and runs each case
+//! in one go. These flows need all of those and more than one node over one store, so this file plays the
+//! rest of core itself: the records of every node in one table scoped per verified subject (LK_CALLER,
+//! REC_CALLER), predicated COMMITs, the trust book's verdicts, the caller-connection states, and the
+//! destinations the egress guard refuses. `tests/suites.rs` keeps the SDK's own plane and migrate suites.
+//!
+//! What only core's ledger can show (DETACH/SIGNAL fan-out across replicas, the channel's slot table, a
+//! decode FAULT) is core's side of the same cases (`busbar-plugin-test/tests/c_mcp_*.rs`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::records::{
+    commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Records, Reply, Writer,
+};
+use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_loader::encode::plane::{
+    encode_chan_attach, encode_committed, encode_connect_answers, encode_entitle_answers,
+    encode_judged, encode_lookup_hits, encode_trust_answers, encode_upstream_head,
+};
+use busbar_plugin_loader::ports::plane::{
+    PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer,
+};
+use busbar_plugin_loader::ports::{FactRef, PortError};
+use busbar_plugin_test::fake_needs::FakeNeeds;
+use busbar_plugin_test::suites::harness::Harness;
+use serde_json::{json, Value};
+
+/// `describe::id` (the ids `PlaneReq.route` carries): the endpoint and the process's line carrier.
+const ROUTE_MCP: u32 = 2;
+const ROUTE_LINE: u32 = 4;
+
+/// The members: `fs` over http (core's upstream) with a tool that asks its caller, a tool that may run as a
+/// task and a prompt that asks its caller; `gh`, bound to each caller's own connection.
+const CONFIG: &[u8] = br#"{"format": 2, "caller_upstreams": ["gh"], "servers": {
+  "fs": {"core_upstream": true, "pin": {"mechanism": "unpinned"},
+    "tools_allow": {
+      "read_file": {"schema_hash": "sha256:aa", "input_schema": {"type": "object", "properties": {"url": {"type": "string", "format": "uri"}}}},
+      "confirm": {"schema_hash": "sha256:cc", "ask_caller": [{"ok": {"method": "elicitation/create", "params": {"message": "sure?"}}}]},
+      "slow": {"schema_hash": "sha256:dd", "task_support": "optional"}},
+    "prompts_allow": {
+      "greet": {"template": "Hello"},
+      "careful": {"template": "Careful now", "ask_caller": [{"ok": {"method": "elicitation/create", "params": {"message": "sure?"}}}]}}},
+  "gh": {"core_upstream": true, "pin": {"mechanism": "unpinned"},
+    "tools_allow": {"issues": {"schema_hash": "sha256:ee"}}},
+  "kid": {"core_upstream": true, "transport": "stdio", "pin": {"mechanism": "unpinned"}, "grants": {"sampling": true},
+    "tools_allow": {"work": {"schema_hash": "sha256:ff"}}}}}"#;
+
+/// The tasks extension a caller declares to be answered with a task.
+const TASKS: &str = "io.modelcontextprotocol/tasks";
+
+// ---- the core this file plays ----
+
+/// One COMMIT operation, owned.
+enum Op {
+    Pred {
+        flags: u32,
+        key: Vec<u8>,
+        expected: Vec<u8>,
+    },
+    Put {
+        flags: u32,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Del {
+        flags: u32,
+        key: Vec<u8>,
+    },
+}
+
+fn ops_of(ops: Records<'_>) -> Vec<Op> {
+    let mut owned = Vec::new();
+    for rec in ops.flatten() {
+        match rec.tag {
+            generic::REC_PRED => {
+                let (head, tail) = rec.pod_tail::<RecPredRec>().expect("a predicate");
+                let (key, expected) = tail.split_at(head.key_len as usize);
+                owned.push(Op::Pred {
+                    flags: head.flags,
+                    key: key.to_vec(),
+                    expected: expected.to_vec(),
+                });
+            }
+            generic::REC_PUT => {
+                let (head, tail) = rec.pod_tail::<RecPutRec>().expect("a put");
+                let (key, value) = tail.split_at(head.key_len as usize);
+                owned.push(Op::Put {
+                    flags: head.flags,
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                });
+            }
+            generic::REC_DEL => {
+                let (head, tail) = rec.pod_tail::<RecDelRec>().expect("a delete");
+                owned.push(Op::Del {
+                    flags: head.flags,
+                    key: tail.to_vec(),
+                });
+            }
+            other => panic!("flows: a COMMIT carried record {other:#x}"),
+        }
+    }
+    owned
+}
+
+/// What one answer (a request, an upstream, a piece or an end) told core to do, owned.
+#[derive(Default)]
+struct Told {
+    status: Option<u16>,
+    body: Vec<u8>,
+    ended: bool,
+    forward: bool,
+    member: Option<String>,
+    lookups: Vec<(u32, Vec<u8>)>,
+    stores: Vec<(u32, Vec<u8>, Vec<u8>)>,
+    deletes: Vec<(u32, Vec<u8>)>,
+    entitles: Vec<(u32, String)>,
+    judges: Vec<(u32, String)>,
+    /// Every JUDGE the plane stated, answered or not.
+    judged: usize,
+    trusts: Vec<(u32, String, Option<String>)>,
+    commits: Vec<(u32, Vec<Op>)>,
+    connects: Vec<(u32, u32, String)>,
+    exchanges: Vec<u32>,
+    detached: bool,
+    woken: bool,
+    finished: bool,
+    cut: bool,
+    /// The exchange a CHANNEL asked to attach, and the messages written to the channel (flags, bytes).
+    channel: Option<u32>,
+    sent: Vec<(u32, Vec<u8>)>,
+    audits: Vec<(u32, String, String)>,
+    emitted: Vec<(u64, Vec<u8>)>,
+    unserved: Vec<&'static str>,
+}
+
+impl Told {
+    fn take(&mut self, out: PlaneOut<'_>) {
+        match out {
+            PlaneOut::Respond { status } => self.status = Some(status),
+            PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
+            PlaneOut::End => self.ended = true,
+            PlaneOut::Forward { .. } => self.forward = true,
+            PlaneOut::Want(code, FactRef::Text(member))
+            | PlaneOut::Fact(code, FactRef::Text(member))
+                if code == p::W_UPSTREAM =>
+            {
+                self.member = Some(member.to_owned());
+            }
+            PlaneOut::Lookup { flags, key, .. } => self.lookups.push((flags, key.to_vec())),
+            PlaneOut::Store {
+                flags, key, value, ..
+            } => self.stores.push((flags, key.to_vec(), value.to_vec())),
+            PlaneOut::Delete { flags, key } => self.deletes.push((flags, key.to_vec())),
+            PlaneOut::Entitle { check, grant } => self.entitles.push((check, grant.to_owned())),
+            PlaneOut::Judge { check, dest, .. } => {
+                self.judged += 1;
+                self.judges.push((check, dest.to_owned()));
+            }
+            PlaneOut::Trust {
+                check, party, item, ..
+            } => self.trusts.push((
+                check,
+                party.to_owned(),
+                item.map(|(name, _)| name.to_owned()),
+            )),
+            PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
+            PlaneOut::Connect {
+                check,
+                op,
+                upstream,
+                ..
+            } => self.connects.push((check, op, upstream.to_owned())),
+            PlaneOut::UpNew { exchange, .. } => self.exchanges.push(exchange),
+            PlaneOut::Detach { .. } => self.detached = true,
+            PlaneOut::WakeAt(_) => self.woken = true,
+            PlaneOut::Finish => self.finished = true,
+            PlaneOut::UpCut => self.cut = true,
+            PlaneOut::Audit {
+                verdict,
+                action,
+                resource,
+            } => self
+                .audits
+                .push((verdict, action.to_owned(), resource.to_owned())),
+            PlaneOut::Emit { carrier, bytes } => self.emitted.push((carrier, bytes.to_vec())),
+            PlaneOut::Mint { .. } => self.unserved.push("MINT"),
+            PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
+            PlaneOut::Channel { exchange, .. } => self.channel = Some(exchange),
+            PlaneOut::ExMsg { flags, bytes, .. } => self.sent.push((flags, bytes.to_vec())),
+            PlaneOut::Work { .. } => self.unserved.push("WORK"),
+            _ => {}
+        }
+    }
+
+    fn absorb(&mut self, next: Told) {
+        self.status = next.status.or(self.status);
+        self.body.extend(next.body);
+        self.ended |= next.ended;
+        self.forward |= next.forward;
+        self.member = next.member.or(self.member.take());
+        self.lookups.extend(next.lookups);
+        self.stores.extend(next.stores);
+        self.deletes.extend(next.deletes);
+        self.entitles.extend(next.entitles);
+        self.judges.extend(next.judges);
+        self.judged += next.judged;
+        self.trusts.extend(next.trusts);
+        self.commits.extend(next.commits);
+        self.connects.extend(next.connects);
+        self.exchanges.extend(next.exchanges);
+        self.detached |= next.detached;
+        self.woken |= next.woken;
+        self.finished |= next.finished;
+        self.cut |= next.cut;
+        self.channel = next.channel.or(self.channel);
+        self.sent.extend(next.sent);
+        self.audits.extend(next.audits);
+        self.emitted.extend(next.emitted);
+        self.unserved.extend(next.unserved);
+    }
+
+    fn wants_core(&self) -> bool {
+        !(self.lookups.is_empty()
+            && self.entitles.is_empty()
+            && self.judges.is_empty()
+            && self.trusts.is_empty()
+            && self.commits.is_empty()
+            && self.connects.is_empty())
+    }
+
+    /// The client's answer as JSON (the last line of an event stream, or the body).
+    fn json(&self) -> Value {
+        let text = String::from_utf8_lossy(&self.body);
+        let data = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .last()
+            .map(str::to_owned)
+            .unwrap_or_else(|| text.into_owned());
+        serde_json::from_str(&data).unwrap_or(Value::Null)
+    }
+}
+
+/// The first string under `key` anywhere in `value`.
+fn find_str(value: &Value, key: &str) -> Option<String> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| map.values().find_map(|v| find_str(v, key))),
+        Value::Array(items) => items.iter().find_map(|v| find_str(v, key)),
+        _ => None,
+    }
+}
+
+/// The scope a record lives in: the verified subject's for LK_CALLER / REC_CALLER, the instance's otherwise.
+fn scope(caller: bool, subject: &str) -> String {
+    if caller {
+        subject.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// The rest of core: one store under every node, the grants, the trust book, the connections, the guard.
+struct Core {
+    harness: Harness,
+    records: BTreeMap<(String, Vec<u8>), Vec<u8>>,
+    grants: BTreeSet<(String, String)>,
+    distrust: BTreeMap<(String, String), u32>,
+    refused: BTreeSet<String>,
+    connections: BTreeMap<(String, String), (u32, Option<String>)>,
+}
+
+impl Core {
+    fn new() -> Core {
+        let harness = Harness::admit(&busbar_plane_mcp::PLUGIN, FakeNeeds::new())
+            .unwrap_or_else(|refusal| panic!("flows: the image was refused: {refusal:?}"));
+        Core {
+            harness,
+            records: BTreeMap::new(),
+            grants: BTreeSet::new(),
+            distrust: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            connections: BTreeMap::new(),
+        }
+    }
+
+    /// One plane instance (a node); two opened from one core are two replicas over one store.
+    fn node(&self, name: &str) -> Arc<dyn PlanePort> {
+        self.harness
+            .open_plane(name, CONFIG)
+            .unwrap_or_else(|error| panic!("flows: open {name}: {error:?}"))
+    }
+
+    fn grant(&mut self, subject: &str, grants: &[&str]) {
+        for grant in grants {
+            self.grants
+                .insert((subject.to_owned(), (*grant).to_owned()));
+        }
+    }
+
+    fn apply_writes(&mut self, subject: &str, told: &mut Told) {
+        for (flags, key, value) in told.stores.drain(..) {
+            self.records
+                .insert((scope(flags & p::LK_CALLER != 0, subject), key), value);
+        }
+        for (flags, key) in told.deletes.drain(..) {
+            let at = scope(flags & p::LK_CALLER != 0, subject);
+            if flags & p::LK_PREFIX != 0 {
+                self.records
+                    .retain(|(s, k), _| !(*s == at && k.starts_with(&key)));
+            } else {
+                self.records.remove(&(at, key));
+            }
+        }
+    }
+
+    fn commit(&mut self, subject: &str, ops: &[Op]) -> u32 {
+        let at = |flags: u32| scope(flags & commit::REC_CALLER != 0, subject);
+        for op in ops {
+            if let Op::Pred {
+                flags,
+                key,
+                expected,
+            } = op
+            {
+                let held = self.records.get(&(at(*flags), key.clone()));
+                let holds = match flags & commit::PRED_MASK {
+                    commit::PRED_ABSENT => held.is_none(),
+                    commit::PRED_PRESENT => held.is_some(),
+                    commit::PRED_EQUALS => held.is_some_and(|v| v == expected),
+                    other => panic!("flows: predicate {other}"),
+                };
+                if !holds {
+                    return commit::CONFLICT;
+                }
+            }
+        }
+        for op in ops {
+            match op {
+                Op::Put { flags, key, value } => {
+                    self.records
+                        .insert((at(*flags), key.clone()), value.clone());
+                }
+                Op::Del { flags, key } => {
+                    self.records.remove(&(at(*flags), key.clone()));
+                }
+                Op::Pred { .. } => {}
+            }
+        }
+        commit::APPLIED
+    }
+
+    /// Answer every intent `told` holds with one FROM_CORE piece, after applying its writes.
+    fn answer(
+        &mut self,
+        port: &dyn PlanePort,
+        session: &mut PlaneSession,
+        subject: &str,
+        told: &mut Told,
+    ) -> Told {
+        self.apply_writes(subject, told);
+        let mut flags = 0u32;
+        let mut reply = Reply::new();
+        if !told.lookups.is_empty() {
+            flags |= p::P_LOOKUP;
+            let mut hits: Vec<(u32, Vec<u8>, Vec<u8>)> = Vec::new();
+            for (index, (lookup_flags, key)) in told.lookups.iter().enumerate() {
+                let at = scope(lookup_flags & p::LK_CALLER != 0, subject);
+                let index = index as u32;
+                for ((s, k), v) in &self.records {
+                    let hit = *s == at
+                        && if lookup_flags & p::LK_PREFIX != 0 {
+                            k.starts_with(key)
+                        } else {
+                            k == key
+                        };
+                    if hit {
+                        hits.push((index, k.clone(), v.clone()));
+                    }
+                }
+            }
+            let borrowed: Vec<(u32, &[u8], &[u8])> = hits
+                .iter()
+                .map(|(i, k, v)| (*i, k.as_slice(), v.as_slice()))
+                .collect();
+            encode_lookup_hits(&mut reply, &borrowed).expect("hits fit");
+        }
+        if !told.entitles.is_empty() {
+            flags |= p::P_ENTITLE;
+            let answers: Vec<(u32, bool)> = told
+                .entitles
+                .iter()
+                .map(|(check, grant)| {
+                    (
+                        *check,
+                        self.grants.contains(&(subject.to_owned(), grant.clone())),
+                    )
+                })
+                .collect();
+            encode_entitle_answers(&mut reply, &answers).expect("answers fit");
+        }
+        if !told.judges.is_empty() {
+            flags |= p::P_JUDGED;
+            let answers: Vec<(u32, u32)> = told
+                .judges
+                .iter()
+                .map(|(check, dest)| {
+                    let verdict = if self.refused.contains(dest) {
+                        p::DEST_INTERNAL
+                    } else {
+                        p::DEST_ALLOWED
+                    };
+                    (*check, verdict)
+                })
+                .collect();
+            encode_judged(&mut reply, &answers).expect("verdicts fit");
+        }
+        if !told.trusts.is_empty() {
+            flags |= p::P_TRUST;
+            let answers: Vec<TrustAnswer<'_>> = told
+                .trusts
+                .iter()
+                .map(|(check, party, item)| TrustAnswer {
+                    check: *check,
+                    verdict: item
+                        .as_ref()
+                        .and_then(|item| self.distrust.get(&(party.clone(), item.clone())))
+                        .copied()
+                        .unwrap_or(p::DISTRUST_NONE),
+                    items: &[],
+                    named: "",
+                })
+                .collect();
+            encode_trust_answers(&mut reply, &answers).expect("verdicts fit");
+        }
+        if !told.commits.is_empty() {
+            flags |= p::P_COMMITTED;
+            let commits = std::mem::take(&mut told.commits);
+            let answers: Vec<(u32, u32, u32, u32)> = commits
+                .iter()
+                .map(|(check, ops)| (*check, self.commit(subject, ops), 0, 0))
+                .collect();
+            encode_committed(&mut reply, &answers).expect("answers fit");
+        }
+        if !told.connects.is_empty() {
+            flags |= p::P_CONNECT;
+            let answers: Vec<(u32, u32, Option<String>)> = told
+                .connects
+                .iter()
+                .map(|(check, op, upstream)| {
+                    let key = (subject.to_owned(), upstream.clone());
+                    let (state, url) = self
+                        .connections
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or((p::CONN_NONE, None));
+                    if *op == p::CONNECT_REVOKE {
+                        self.connections.remove(&key);
+                        (*check, p::CONN_NONE, None)
+                    } else {
+                        (*check, state, url)
+                    }
+                })
+                .collect();
+            let borrowed: Vec<(u32, u32, Option<&str>)> = answers
+                .iter()
+                .map(|(c, s, u)| (*c, *s, u.as_deref()))
+                .collect();
+            encode_connect_answers(&mut reply, &borrowed).expect("answers fit");
+        }
+        told.lookups.clear();
+        told.entitles.clear();
+        told.judges.clear();
+        told.trusts.clear();
+        told.connects.clear();
+        let mut next = Told::default();
+        port.piece(
+            session,
+            p::FROM_CORE,
+            0,
+            flags,
+            reply.as_bytes(),
+            &mut |out| next.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(FROM_CORE): {}", why(&error)));
+        next
+    }
+
+    /// Serve core's intents until the plane asks for nothing more.
+    fn settle(
+        &mut self,
+        port: &dyn PlanePort,
+        session: &mut PlaneSession,
+        subject: &str,
+        told: &mut Told,
+    ) {
+        for _ in 0..64 {
+            if !told.wants_core() {
+                self.apply_writes(subject, told);
+                return;
+            }
+            let next = self.answer(port, session, subject, told);
+            told.absorb(next);
+        }
+        panic!("flows: the plane kept asking core after 64 rounds");
+    }
+}
+
+fn why(error: &PortError) -> String {
+    match error {
+        PortError::Refused { code, text, .. } => format!("REFUSED {code}: {text}"),
+        PortError::Failed { code, text, .. } => format!("FAILED {code}: {text}"),
+        PortError::Call(error) => format!("call error: {error:?}"),
+    }
+}
+
+// ---- requests ----
+
+fn identity(subject: &str) -> Vec<u8> {
+    let mut who = Reply::new();
+    who.put_text(generic::ID_SUBJECT, subject)
+        .expect("the identity fits");
+    who.as_bytes().to_vec()
+}
+
+fn headers() -> [Pair<'static>; 2] {
+    [
+        Pair {
+            name: Str::new("content-type"),
+            value: Bytes::new(b"application/json"),
+        },
+        Pair {
+            name: Str::new("mcp-protocol-version"),
+            value: Bytes::new(b"2026-07-28"),
+        },
+    ]
+}
+
+fn meta(capabilities: Value) -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": capabilities,
+    })
+}
+
+/// One JSON-RPC request with `params` (its `_meta` added).
+fn message(method: &str, mut params: Value, capabilities: Value) -> Vec<u8> {
+    params["_meta"] = meta(capabilities);
+    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        .expect("a document")
+}
+
+fn tools_call(name: &str, arguments: Value, extra: Value, capabilities: Value) -> Vec<u8> {
+    let mut params = json!({"name": name, "arguments": arguments});
+    if let (Some(into), Some(from)) = (params.as_object_mut(), extra.as_object()) {
+        for (key, value) in from {
+            into.insert(key.clone(), value.clone());
+        }
+    }
+    message("tools/call", params, capabilities)
+}
+
+/// One session in flight on one node.
+struct Flight {
+    port: Arc<dyn PlanePort>,
+    session: Option<PlaneSession>,
+    subject: String,
+    told: Told,
+}
+
+impl Flight {
+    /// One POST to the endpoint (or one line of carrier `carrier` on the line route), as `subject`.
+    fn open(
+        core: &mut Core,
+        port: &Arc<dyn PlanePort>,
+        subject: &str,
+        route: u32,
+        carrier: u64,
+        body: &[u8],
+    ) -> Flight {
+        let who = identity(subject);
+        let heads = headers();
+        let req = PlaneIn {
+            route,
+            flags: 0,
+            auth: AUTH_PRINCIPAL,
+            method: "POST",
+            path: "/mcp",
+            query: "",
+            headers: &heads,
+            identity: &who,
+            request_id: 1,
+            carrier,
+            work: "",
+            ticket_record: &[],
+        };
+        let mut told = Told::default();
+        let opened = port.request(&req, body, &mut |out| told.take(out));
+        let mut session = match opened {
+            Ok(session) => session,
+            Err(error) => panic!("flows: request refused with no session: {}", why(&error)),
+        };
+        core.settle(&**port, &mut session, subject, &mut told);
+        Flight {
+            port: Arc::clone(port),
+            session: Some(session),
+            subject: subject.to_owned(),
+            told,
+        }
+    }
+
+    fn session(&mut self) -> &mut PlaneSession {
+        self.session.as_mut().expect("the session is open")
+    }
+
+    /// Core's walk reached the member the plane named: `upstream` for attempt 0.
+    fn upstream(&mut self, core: &mut Core) {
+        let member = self.told.member.clone().expect("FORWARD named a member");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "",
+            model: "",
+            base_path: "",
+            upstream: &member,
+            provider: "",
+            params: &[],
+        };
+        let port = Arc::clone(&self.port);
+        let mut told = Told::default();
+        port.upstream(self.session(), &target, &mut |out| told.take(out))
+            .unwrap_or_else(|error| panic!("flows: upstream: {}", why(&error)));
+        let subject = self.subject.clone();
+        core.settle(&*port, self.session(), &subject, &mut told);
+        self.told.absorb(told);
+    }
+
+    /// The member's answer on `exchange`: a head with `status`, then `pieces` as body, then (with `end`) its end.
+    fn feed(&mut self, core: &mut Core, exchange: u32, status: u16, pieces: &[&[u8]], end: bool) {
+        let mut head = Reply::new();
+        encode_upstream_head(&mut head, status, &[], None, None).expect("a head fits");
+        let mut steps: Vec<(u32, Vec<u8>)> = vec![(p::P_HEAD, head.as_bytes().to_vec())];
+        steps.extend(pieces.iter().map(|piece| (p::P_BODY, piece.to_vec())));
+        if end {
+            steps.push((p::P_END, Vec::new()));
+        }
+        let port = Arc::clone(&self.port);
+        let subject = self.subject.clone();
+        for (flags, bytes) in steps {
+            let mut told = Told::default();
+            port.piece(
+                self.session(),
+                p::FROM_UPSTREAM,
+                exchange,
+                flags,
+                &bytes,
+                &mut |out| told.take(out),
+            )
+            .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
+            core.settle(&*port, self.session(), &subject, &mut told);
+            self.told.absorb(told);
+        }
+    }
+
+    /// Core attached the CHANNEL the plane asked for: the member's child (its generation 1) at `slot`, a fresh
+    /// child the plane must greet.
+    fn attach(&mut self, core: &mut Core, slot: u64) {
+        let exchange = self.told.channel.expect("the plane asked for a channel");
+        let mut attach = Reply::new();
+        encode_chan_attach(&mut attach, 1, slot, true, &[]).expect("an attachment fits");
+        let port = Arc::clone(&self.port);
+        let subject = self.subject.clone();
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_CORE,
+            exchange,
+            p::P_CHANNEL,
+            attach.as_bytes(),
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(P_CHANNEL): {}", why(&error)));
+        core.settle(&*port, self.session(), &subject, &mut told);
+        self.told.absorb(told);
+    }
+
+    /// One message from the member's child on the attached exchange (core's demux gave it to this session).
+    fn child(&mut self, core: &mut Core, message: &[u8]) {
+        let exchange = self.told.channel.expect("a channel is attached");
+        let port = Arc::clone(&self.port);
+        let subject = self.subject.clone();
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_UPSTREAM,
+            exchange,
+            p::P_TEXT | p::P_FIN,
+            message,
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM text): {}", why(&error)));
+        core.settle(&*port, self.session(), &subject, &mut told);
+        self.told.absorb(told);
+    }
+
+    /// The session's WAKE_AT time passed.
+    fn timer(&mut self, core: &mut Core) {
+        let port = Arc::clone(&self.port);
+        let subject = self.subject.clone();
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_CORE,
+            0,
+            p::P_TIMER,
+            &[],
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(P_TIMER): {}", why(&error)));
+        core.settle(&*port, self.session(), &subject, &mut told);
+        self.told.absorb(told);
+    }
+
+    /// The request is over: `end`, and what the plane asked for in it.
+    fn end(mut self, core: &mut Core) -> Told {
+        let session = self.session.take().expect("the session is open");
+        let mut last = Told::default();
+        self.port
+            .end(session, &mut |out| last.take(out))
+            .unwrap_or_else(|error| panic!("flows: end: {}", why(&error)));
+        core.apply_writes(&self.subject, &mut last);
+        self.told.absorb(last);
+        assert!(
+            self.told.unserved.is_empty(),
+            "flows: the plane asked core for {:?}",
+            self.told.unserved
+        );
+        self.told
+    }
+}
+
+/// One whole stateless request: its member (if FORWARDed) answers exchange 0 with `answer`.
+fn one(
+    core: &mut Core,
+    port: &Arc<dyn PlanePort>,
+    subject: &str,
+    body: &[u8],
+    answer: Option<&[u8]>,
+) -> Told {
+    let mut flight = Flight::open(core, port, subject, ROUTE_MCP, 0, body);
+    if flight.told.forward && flight.told.status.is_none() {
+        flight.upstream(core);
+        if let Some(answer) = answer {
+            flight.feed(core, 0, 200, &[answer], true);
+        }
+    }
+    flight.end(core)
+}
+
+fn everyone(core: &mut Core, subject: &str) {
+    core.grant(
+        subject,
+        &[
+            "mcp_server:fs",
+            "mcp_server:gh",
+            "mcp_tool:fs_read_file",
+            "mcp_tool:fs_confirm",
+            "mcp_tool:fs_slow",
+            "mcp_tool:fs_greet",
+            "mcp_tool:fs_careful",
+            "mcp_tool:gh_issues",
+            "mcp_server:kid",
+            "mcp_tool:kid_work",
+        ],
+    );
+}
+
+// ---- C-MCP-ASK (IF section 14, round 15) ----
+
+/// (a) an elicitation ask answers `InputRequiredResult` with a requestState, kept as a record in the asking
+/// caller's scope; (b) the retry redeems it once (COMMIT with PRED_PRESENT) and the call goes out; (d) the same
+/// state presented again is spent; (c) another subject presenting it misses (LK_CALLER).
+#[test]
+fn c_mcp_ask_a_b_c_d_an_ask_is_a_record_redeemed_once_by_its_own_caller() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    everyone(&mut core, "mallory");
+    let node = core.node("node-a");
+    let asked = one(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call(
+            "fs_confirm",
+            json!({}),
+            json!({}),
+            json!({"elicitation": {}}),
+        ),
+        None,
+    );
+    assert_eq!(asked.status, Some(200));
+    let answer = asked.json();
+    assert_eq!(answer["result"]["resultType"], "input_required", "{answer}");
+    let state = find_str(&answer, "requestState").expect("a requestState");
+    assert!(
+        core.records
+            .keys()
+            .any(|(s, k)| s == "alice" && k == format!("ask/{state}").as_bytes()),
+        "the state is a record in alice's scope"
+    );
+
+    let retry = tools_call(
+        "fs_confirm",
+        json!({}),
+        json!({"requestState": state, "inputResponses": {"ok": {"action": "accept"}}}),
+        json!({"elicitation": {}}),
+    );
+    let stolen = one(&mut core, &node, "mallory", &retry, None);
+    assert_eq!(stolen.status, Some(400), "another subject's retry misses");
+    let resumed = one(
+        &mut core,
+        &node,
+        "alice",
+        &retry,
+        Some(br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#),
+    );
+    assert!(resumed.forward, "the redeemed call goes out");
+    assert_eq!(resumed.status, Some(200));
+    let spent = one(&mut core, &node, "alice", &retry, None);
+    assert_eq!(spent.status, Some(400), "a state is redeemed once");
+}
+
+/// (f) a tampered or unknown requestState is refused the same way, without a store write.
+#[test]
+fn c_mcp_ask_f_an_unknown_state_is_refused_without_a_write() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    for state in ["spent", "expired", "dGFtcGVyZWQ"] {
+        let body = tools_call(
+            "fs_confirm",
+            json!({}),
+            json!({"requestState": state, "inputResponses": {"ok": {"action": "accept"}}}),
+            json!({"elicitation": {}}),
+        );
+        let told = one(&mut core, &node, "alice", &body, None);
+        assert_eq!(told.status, Some(400));
+        assert!(!told.forward);
+    }
+    assert!(core.records.is_empty(), "nothing was written");
+}
+
+// ---- busbar's own ask before a prompt renders ----
+
+/// A prompt whose operator asks its caller first answers `input_required` (no longer 501), and the retry that
+/// answers the ask redeems the state once and is answered the rendered prompt.
+#[test]
+fn a_prompt_that_asks_its_caller_asks_then_renders() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let asked = one(
+        &mut core,
+        &node,
+        "alice",
+        &message(
+            "prompts/get",
+            json!({"name": "fs_careful"}),
+            json!({"elicitation": {}}),
+        ),
+        None,
+    );
+    assert_eq!(asked.status, Some(200));
+    let answer = asked.json();
+    assert_eq!(answer["result"]["resultType"], "input_required", "{answer}");
+    assert!(asked
+        .audits
+        .iter()
+        .any(|(_, action, resource)| action == "mcp.caller_ask"
+            && resource == "mcp_prompt:fs_careful"));
+    let state = find_str(&answer, "requestState").expect("a requestState");
+
+    let retry = message(
+        "prompts/get",
+        json!({"name": "fs_careful", "requestState": state, "inputResponses": {"ok": {"action": "accept"}}}),
+        json!({"elicitation": {}}),
+    );
+    let rendered = one(&mut core, &node, "alice", &retry, None);
+    assert_eq!(rendered.status, Some(200));
+    let answer = rendered.json();
+    assert!(answer["result"]["messages"].is_array(), "{answer}");
+    assert!(
+        !core.records.keys().any(|(_, k)| k.starts_with(b"ask/")),
+        "the state was redeemed"
+    );
+    let again = one(&mut core, &node, "alice", &retry, None);
+    assert_eq!(again.status, Some(400), "and is spent");
+
+    // A prompt that asks nothing renders at once.
+    let plain = one(
+        &mut core,
+        &node,
+        "alice",
+        &message("prompts/get", json!({"name": "fs_greet"}), json!({})),
+        None,
+    );
+    assert_eq!(plain.status, Some(200));
+}
+
+// ---- C-MCP-ARGGUARD (IF section 14, round 16) ----
+
+/// A call whose arguments name a refused destination never reaches the member: one JUDGE per destination,
+/// and a refusing verdict answers the call itself (the member's scripted answer stays unread).
+#[test]
+fn c_mcp_argguard_a_refused_destination_never_reaches_the_member() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    for url in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.5:8080/x",
+    ] {
+        core.refused.insert(url.to_owned());
+        let body = tools_call("fs_read_file", json!({"url": url}), json!({}), json!({}));
+        let told = one(&mut core, &node, "alice", &body, None);
+        assert!(told.judged >= 1, "{url} is judged");
+        assert!(!told.forward, "{url} never reaches the member");
+        assert!(told.status.is_some());
+    }
+}
+
+/// A public destination passes: the call reaches the member and its answer is the client's.
+#[test]
+fn c_mcp_argguard_b_a_public_destination_reaches_the_member() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call(
+        "fs_read_file",
+        json!({"url": "https://example.com/readme"}),
+        json!({}),
+        json!({}),
+    );
+    let told = one(
+        &mut core,
+        &node,
+        "alice",
+        &body,
+        Some(br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#),
+    );
+    assert!(told.forward);
+    assert_eq!(told.member.as_deref(), Some("fs"));
+    assert_eq!(told.status, Some(200));
+}
+
+/// A tool the trust book holds quarantined is refused before anything is judged or sent.
+#[test]
+fn a_quarantined_tool_is_refused_fail_closed() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    core.distrust.insert(
+        ("fs".to_owned(), "read_file".to_owned()),
+        p::DISTRUST_QUARANTINED,
+    );
+    let node = core.node("node-a");
+    let body = tools_call(
+        "fs_read_file",
+        json!({"url": "https://example.com/readme"}),
+        json!({}),
+        json!({}),
+    );
+    let told = one(&mut core, &node, "alice", &body, None);
+    assert!(!told.forward);
+    assert_eq!(
+        told.judged, 0,
+        "nothing is judged for a tool the trust book refuses"
+    );
+}
+
+// ---- C-MCP-CHANNEL (IF section 14, round 18) ----
+
+/// The stdio call up to the member's child: FORWARD to `kid`, the channel attached, the greeting answered,
+/// and the call written to the child under `<slot>.1`.
+fn stdio_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
+    let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling": {}}));
+    let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
+    assert_eq!(flight.told.member.as_deref(), Some("kid"));
+    flight.upstream(core);
+    assert!(
+        flight.told.channel.is_some(),
+        "a stdio member is reached on its channel"
+    );
+    flight.attach(core, 3);
+    let greeting = String::from_utf8_lossy(&flight.told.sent[0].1).into_owned();
+    assert!(
+        greeting.contains("\"initialize\"") && greeting.contains("\"3.0\""),
+        "{greeting}"
+    );
+    flight.child(
+        core,
+        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+    );
+    let call = String::from_utf8_lossy(&flight.told.sent.last().expect("the call").1).into_owned();
+    assert!(
+        call.contains("\"tools/call\"") && call.contains("\"3.1\""),
+        "{call}"
+    );
+    flight
+}
+
+/// (b) a stdio member's `sampling/createMessage` while the call is outstanding reaches that call and does not
+/// complete it: the caller is answered `input_required` with the child's request and a requestState, and the
+/// session stays (DETACHed) for the caller's retry.
+#[test]
+fn c_mcp_channel_b_a_childs_sampling_ask_is_relayed_to_the_caller() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut flight = stdio_call(&mut core, &node);
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":9}}"#,
+    );
+    assert_eq!(flight.told.status, Some(200));
+    let answer = flight.told.json();
+    assert_eq!(answer["result"]["resultType"], "input_required", "{answer}");
+    assert!(find_str(&answer, "requestState").is_some());
+    assert!(
+        flight.told.detached,
+        "the call waits for the caller's retry"
+    );
+    flight.end(&mut core);
+}
+
+/// (c) an ask the operator never granted (`roots/list`; `kid` is granted sampling only) is refused on the
+/// child's input, written straight back without queueing, and the call goes on to the member's answer.
+#[test]
+fn c_mcp_channel_c_an_ungranted_ask_is_refused_on_the_childs_input() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut flight = stdio_call(&mut core, &node);
+    let before = flight.told.sent.len();
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":8,"method":"roots/list"}"#,
+    );
+    let (flags, refusal) = flight.told.sent.get(before).expect("the child is answered");
+    assert_eq!(
+        flags & p::MSG_ASK,
+        0,
+        "an answer to the child never waits its turn"
+    );
+    let refusal: Value = serde_json::from_slice(refusal).expect("a JSON-RPC answer");
+    assert_eq!(refusal["id"], 8);
+    assert!(refusal.get("error").is_some(), "{refusal}");
+    assert_eq!(flight.told.status, None, "the call is not answered by it");
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"3.1","result":{"content":[]}}"#,
+    );
+    assert_eq!(flight.told.status, Some(200));
+    assert_eq!(flight.told.json()["result"]["content"], json!([]));
+    flight.end(&mut core);
+}
+
+// (a) DX_BROADCAST fan-out over listening sessions and (d) the decode FAULT arms are core's demux
+// (`busbar-plugin-test/tests/c_mcp_channel.rs`).
+
+// ---- C-LINE-CARRIER (section 12.23) ----
+
+/// A `tools/call` line on the carrier is answered as one line.
+#[test]
+fn c_line_carrier_a_a_tools_call_line_is_one_answer_line() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call(
+        "fs_read_file",
+        json!({"url": "https://example.com/a"}),
+        json!({}),
+        json!({}),
+    );
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_LINE, 7, &body);
+    flight.upstream(&mut core);
+    flight.feed(
+        &mut core,
+        0,
+        200,
+        &[br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#],
+        true,
+    );
+    let told = flight.end(&mut core);
+    assert_eq!(told.json()["result"]["content"], json!([]));
+    assert!(
+        !told.body.contains(&b'\n'),
+        "one line, its terminator core's"
+    );
+}
+
+/// A line subscription stays watched: its session DETACHes and on each timer re-asks the caller's grants and
+/// the trust book before the tick steps it; once the caller holds no grant the watcher ends.
+#[test]
+fn c_line_carrier_a_line_subscription_is_re_asked_on_every_round() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = message(
+        "subscriptions/listen",
+        json!({"notifications": {"toolsListChanged": true}}),
+        json!({}),
+    );
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_LINE, 9, &body);
+    assert!(
+        flight.told.detached,
+        "the line's session watches its subscription"
+    );
+    assert!(flight.told.woken);
+    assert!(!flight.told.finished);
+    flight.timer(&mut core);
+    assert!(
+        !flight.told.finished,
+        "a caller who still stands is watched on"
+    );
+    // The caller loses every grant: the next round finds the permission lapsed and the watcher ends.
+    core.grants.clear();
+    flight.timer(&mut core);
+    flight.timer(&mut core);
+    assert!(flight.told.finished);
+    let told = flight.end(&mut core);
+    assert!(told.unserved.is_empty());
+}
+
+// ---- C-MCP-CONNECT (IF section 14, section 12.12) ----
+
+/// The five caller-connection verbs over core's CONNECT: authorize begins consent and answers core's redirect;
+/// callback and refresh read core's custody back (no longer 501); revoke deletes it; a member not bound to
+/// callers' connections is refused before anything is asked of core.
+#[test]
+fn c_mcp_connect_the_five_verbs_are_core_custody() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let verb = |method: &str, extra: Value| {
+        let mut params = json!({"server": "gh"});
+        if let (Some(into), Some(from)) = (params.as_object_mut(), extra.as_object()) {
+            for (key, value) in from {
+                into.insert(key.clone(), value.clone());
+            }
+        }
+        message(method, params, json!({}))
+    };
+    core.connections.insert(
+        ("alice".to_owned(), "gh".to_owned()),
+        (
+            p::CONN_PENDING,
+            Some("https://auth.example/authorize?state=s".to_owned()),
+        ),
+    );
+    let begun = one(
+        &mut core,
+        &node,
+        "alice",
+        &verb("connections/authorize", json!({"consent": true})),
+        None,
+    );
+    assert_eq!(begun.status, Some(200));
+    assert_eq!(
+        begun.json()["result"]["authorization_url"],
+        "https://auth.example/authorize?state=s"
+    );
+
+    // Back from consent before core saw the redirect: told to finish consent; a code the caller sends is not read.
+    let early = one(
+        &mut core,
+        &node,
+        "alice",
+        &verb(
+            "connections/callback",
+            json!({"code": "c0de", "state": "s"}),
+        ),
+        None,
+    );
+    assert_eq!(early.status, Some(403));
+    assert!(!String::from_utf8_lossy(&early.body).contains("c0de"));
+
+    core.connections
+        .insert(("alice".to_owned(), "gh".to_owned()), (p::CONN_READY, None));
+    let back = one(
+        &mut core,
+        &node,
+        "alice",
+        &verb(
+            "connections/callback",
+            json!({"code": "c0de", "state": "s"}),
+        ),
+        None,
+    );
+    assert_eq!(back.status, Some(200), "{}", back.json());
+    assert_eq!(back.json()["result"]["status"], "active");
+    let fresh = one(
+        &mut core,
+        &node,
+        "alice",
+        &verb("connections/refresh", json!({})),
+        None,
+    );
+    assert_eq!(fresh.status, Some(200));
+    assert_eq!(fresh.json()["result"]["status"], "active");
+    let found = one(
+        &mut core,
+        &node,
+        "alice",
+        &verb("connections/discover", json!({})),
+        None,
+    );
+    assert_eq!(found.json()["result"]["discovered"], true);
+
+    let gone = one(
+        &mut core,
+        &node,
+        "alice",
+        &verb("connections/revoke", json!({})),
+        None,
+    );
+    assert_eq!(gone.json()["result"]["revoked"], true);
+    let stale = one(
+        &mut core,
+        &node,
+        "alice",
+        &verb("connections/refresh", json!({})),
+        None,
+    );
+    assert_eq!(stale.status, Some(403), "nothing left to refresh");
+
+    // `fs` is not bound to callers' connections.
+    let not = one(
+        &mut core,
+        &node,
+        "alice",
+        &message("connections/callback", json!({"server": "fs"}), json!({})),
+        None,
+    );
+    assert_eq!(not.status, Some(403));
+    // An ungranted caller is refused after the grant check.
+    let bob = one(
+        &mut core,
+        &node,
+        "bob",
+        &verb("connections/refresh", json!({})),
+        None,
+    );
+    assert_eq!(bob.status, Some(403));
+}
+
+// ---- C-MCP-TASKS (IF section 14, round 20): the task record is the only cross-replica truth ----
+
+/// (a) A task started on node A runs there; `tasks/cancel` on node B commits CANCELLED on the record; A's
+/// runner, on its next tick, reads the record moved, stops spending (UP_CUT) and finishes; `tasks/get` on
+/// either node then answers the cancelled task.
+#[test]
+fn c_mcp_tasks_a_cancel_on_another_node_stops_the_runner() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let a = core.node("node-a");
+    let b = core.node("node-b");
+    let tasks = json!({"extensions": {TASKS: {}}});
+
+    let mut runner = Flight::open(
+        &mut core,
+        &a,
+        "alice",
+        ROUTE_MCP,
+        0,
+        &tools_call("fs_slow", json!({}), json!({}), tasks.clone()),
+    );
+    assert!(
+        runner.told.forward,
+        "the task's call goes out from the node that started it"
+    );
+    runner.upstream(&mut core);
+    // The member took the call: the caller is answered the task and the session runs on, DETACHed.
+    runner.feed(&mut core, 0, 200, &[], false);
+    assert_eq!(runner.told.status, Some(200));
+    assert!(runner.told.detached && runner.told.woken);
+    let task = find_str(&runner.told.json(), "taskId").expect("a CreateTaskResult");
+    assert!(
+        core.records
+            .keys()
+            .any(|(s, k)| s == "alice" && k.starts_with(format!("task/{task}").as_bytes())),
+        "the task is a record in its caller's scope"
+    );
+
+    // Its own tick, the record unmoved: it runs on.
+    runner.timer(&mut core);
+    assert!(!runner.told.finished && !runner.told.cut);
+
+    let cancelled = one(
+        &mut core,
+        &b,
+        "alice",
+        &message("tasks/cancel", json!({"taskId": task}), tasks.clone()),
+        None,
+    );
+    assert_eq!(cancelled.status, Some(200), "{}", cancelled.json());
+
+    runner.timer(&mut core);
+    assert!(runner.told.cut, "the runner stops spending");
+    assert!(runner.told.finished);
+    runner.end(&mut core);
+
+    let read = one(
+        &mut core,
+        &a,
+        "alice",
+        &message("tasks/get", json!({"taskId": task}), tasks),
+        None,
+    );
+    assert_eq!(read.status, Some(200));
+    assert_eq!(
+        find_str(&read.json(), "status").as_deref(),
+        Some("cancelled")
+    );
+}
+
+/// A task is its caller's: another subject's `tasks/cancel` finds nothing to cancel and the runner runs on.
+#[test]
+fn c_mcp_tasks_another_callers_cancel_finds_nothing() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    everyone(&mut core, "mallory");
+    let a = core.node("node-a");
+    let b = core.node("node-b");
+    let tasks = json!({"extensions": {TASKS: {}}});
+    let mut runner = Flight::open(
+        &mut core,
+        &a,
+        "alice",
+        ROUTE_MCP,
+        0,
+        &tools_call("fs_slow", json!({}), json!({}), tasks.clone()),
+    );
+    runner.upstream(&mut core);
+    runner.feed(&mut core, 0, 200, &[], false);
+    let task = find_str(&runner.told.json(), "taskId").expect("a CreateTaskResult");
+    let foreign = one(
+        &mut core,
+        &b,
+        "mallory",
+        &message("tasks/cancel", json!({"taskId": task}), tasks),
+        None,
+    );
+    assert_ne!(foreign.status, Some(200));
+    runner.timer(&mut core);
+    assert!(!runner.told.cut && !runner.told.finished);
+}

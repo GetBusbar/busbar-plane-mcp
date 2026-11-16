@@ -10,9 +10,7 @@
 //! reached the field, and one test pins the visited counts exactly.
 
 use super::{guard, ArgRefusal, ArgWhy};
-use busbar_contract::abi::host::service::{
-    DEST_ALLOWED, DEST_INTERNAL, DEST_METADATA, DEST_OBFUSCATED,
-};
+use super::{DEST_ALLOWED, DEST_INTERNAL, DEST_METADATA, DEST_OBFUSCATED};
 use busbar_contract::net::{
     dns_name_is_internal, host_ip, host_is_cloud_metadata, ip_is_internal,
     is_alternate_ipv4_encoding,

@@ -24,8 +24,8 @@ pub(crate) fn map_keys_sorted() -> bool {
     static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SORTED.get_or_init(|| {
         let mut probe = serde_json::Map::new();
-        probe.insert("b".to_string(), serde_json::Value::Null);
-        probe.insert("a".to_string(), serde_json::Value::Null);
+        probe.insert(crate::cold::text("b"), serde_json::Value::Null);
+        probe.insert(crate::cold::text("a"), serde_json::Value::Null);
         probe.keys().next().map(String::as_str) == Some("a")
     })
 }
@@ -34,7 +34,7 @@ pub(crate) fn map_keys_sorted() -> bool {
 pub const RESULT_TYPE_INPUT_REQUIRED: &str = "input_required";
 
 /// THE DISCOVERY PATH FOR A GIVEN MOUNT (RFC 9728: the well-known segment, then the mount).
-#[must_use]
+#[cfg(test)]
 pub fn protected_resource_metadata_path(mount_path: &str) -> String {
     let path: String = format!("/.well-known/oauth-protected-resource{mount_path}");
     path
@@ -53,6 +53,9 @@ pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion
 /// THE `_meta` KEY CARRYING THE CLIENT'S CAPABILITIES FOR ONE REQUEST: required, and absent is a
 /// refusal rather than the empty capability set.
 pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+
+/// The `_meta` member a request names a log level in (the frames only a stream carries).
+pub const META_LOGGING_LEVEL: &str = "io.busbar/loggingLevel";
 
 /// The header mirroring the body's `method`. REQUIRED on every request.
 pub const H_MCP_METHOD: &str = "mcp-method";
@@ -81,9 +84,6 @@ pub const CODE_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 /// A policy said no. The first code in JSON-RPC's implementation-defined server-error range,
 /// because every reserved code is wrong for a specific reason.
 pub const CODE_REFUSED: i64 = -32000;
-/// The server this call would have reached could not be reached — the call NEVER HAPPENED, which
-/// is why it is an extension rather than `-32603` (busbar broke) or `-32602` (the caller erred).
-pub const CODE_UPSTREAM_UNAVAILABLE: i64 = -32030;
 
 /// THE METHODS THIS DIALECT DISPATCHES. A method absent from here takes the `-32601` / `404` arm.
 pub const IMPLEMENTED_METHODS: &[&str] = &[
@@ -123,21 +123,19 @@ pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let meta = value.get("params").and_then(|p| p.get("_meta"));
     let wants_stream = meta.is_some_and(|m| {
-        m.get(crate::framing::META_LOGGING_LEVEL).is_some()
-            || m.get("progressToken").is_some_and(|t| !t.is_null())
+        m.get(META_LOGGING_LEVEL).is_some() || m.get("progressToken").is_some_and(|t| !t.is_null())
     });
     out.push((
-        "accept".to_string(),
-        if wants_stream {
+        crate::cold::text("accept"),
+        crate::cold::text(if wants_stream {
             "text/event-stream, application/json"
         } else {
             "application/json, text/event-stream"
-        }
-        .to_string(),
+        }),
     ));
     if let Some(method) = value.get("method").and_then(serde_json::Value::as_str) {
         out.push((
-            H_MCP_METHOD.to_string(),
+            crate::cold::text(H_MCP_METHOD),
             crate::client::jsonrpc::encode_sentinel(method),
         ));
         if let Some(name) = name_source_of(method)
@@ -145,7 +143,7 @@ pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
             .and_then(serde_json::Value::as_str)
         {
             out.push((
-                H_MCP_NAME.to_string(),
+                crate::cold::text(H_MCP_NAME),
                 crate::client::jsonrpc::encode_sentinel(name),
             ));
         }
@@ -155,7 +153,10 @@ pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
         .and_then(serde_json::Value::as_str)
         .filter(|v| !v.is_empty())
     {
-        out.push((H_PROTOCOL_VERSION.to_string(), version.to_string()));
+        out.push((
+            crate::cold::text(H_PROTOCOL_VERSION),
+            crate::cold::text(version),
+        ));
     }
     out
 }

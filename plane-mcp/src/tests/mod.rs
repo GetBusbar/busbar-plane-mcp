@@ -8,23 +8,21 @@ pub(crate) fn everyone(_: &str, _: &str) -> bool {
     true
 }
 
-/// The plane's vocabulary against the conformance battery (the plugin crate's `tests/both_ways.rs`).
-mod battery_vocabulary_tests;
-/// The plane's own declarations agree with each other (`tests/declarations_agree.rs`).
-mod digest_pin_tests;
-/// A failed host clock prevents minting and opening sealed request state.
-mod door_clock_tests;
-/// The door's declared facts agree with the door-driven integration fixtures.
-pub(crate) mod door_facts_tests;
+/// The operator trust verbs, the sighting and the hiding of quarantined tools.
+mod admin_tests;
+/// MCP Apps: published ui:// URIs, the relayed read, the rewritten replies.
+mod apps_flow_tests;
+/// A stdio member's own requests while a call is outstanding (C-MCP-CHANNEL).
+mod child_tests;
+/// The caller-connection verbs over core's CONNECT (C-MCP-CONNECT).
+mod connect_tests;
+/// The declared describe tables and the diagnostics catalog file.
+mod describe_tests;
 /// The stdio client leg against busbar's method inventory (`tests/method_inventory.rs`).
 mod method_inventory_tests;
-/// The door's own exchanges with a stdio child (`ProgramExchange` over a child that is a value).
-mod program_tests;
+/// The hook projection of a tools/call.
+mod projection_tests;
+/// The roots epoch record.
+mod roots_tests;
 /// The sanitiser's complexity guards (`tests/sanitize_complexity.rs`).
 mod sanitize_complexity_tests;
-
-/// Configured host-launch authentication for stdio registrations.
-mod local_program_trust_tests;
-
-/// Launch receipts must precede every actual stdio exchange write.
-mod program_receipt_exchange_tests;

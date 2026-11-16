@@ -5,13 +5,18 @@
 //! against the pinned input schema, asking the host's one destination judge (`dest.judge`)
 //! about every host they carry.
 
-use busbar_contract::abi::host::service::{
-    DEST_ALLOWED, DEST_INTERNAL, DEST_METADATA, DEST_NO_HOST, DEST_OBFUSCATED,
-};
 use busbar_contract::net::{extract_normalized_host, url_host_to_ascii};
+use busbar_plugin_abi::plane;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+
+/// The `DEST_*` verdicts core's JUDGE answers with, in the walk's width.
+const DEST_ALLOWED: u64 = plane::DEST_ALLOWED as u64;
+const DEST_INTERNAL: u64 = plane::DEST_INTERNAL as u64;
+const DEST_METADATA: u64 = plane::DEST_METADATA as u64;
+const DEST_NO_HOST: u64 = plane::DEST_NO_HOST as u64;
+const DEST_OBFUSCATED: u64 = plane::DEST_OBFUSCATED as u64;
 
 /// THE HOST'S JUDGE, as the walk asks it: one host an argument names (an IPv6 literal bracketed,
 /// as `dest.judge` reads a `host[:port]`), answered with the host's `DEST_*` verdict, or `None`

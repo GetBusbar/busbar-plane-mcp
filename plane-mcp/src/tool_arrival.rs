@@ -81,7 +81,7 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
         status: STATUS,
         id: (!invalid.id.is_null()).then_some(invalid.id),
         code: invalid.code,
-        message: invalid.message.to_string(),
+        message: crate::cold::fmt(format_args!("{}", invalid.message)),
         data: None,
     })?;
     if let Envelope::Request { id, method } = &envelope {
@@ -89,7 +89,7 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
             status: STATUS,
             id: Some(id.clone()),
             code: crate::codec::CODE_INVALID_PARAMS,
-            message: message.to_string(),
+            message: crate::cold::text(message),
             data: None,
         };
         if value
@@ -107,16 +107,18 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
                             _ => member.is_object(),
                         };
                         if !valid {
-                            return Err(invalid(&format!("`params.{name}` has an invalid type.")));
+                            return Err(invalid(&crate::cold::fmt(format_args!(
+                                "`params.{name}` has an invalid type."
+                            ))));
                         }
                     }
                 }
                 if let Some(info) = params.get("clientInfo") {
                     for name in ["name", "version"] {
                         if info.get(name).is_some_and(|member| !member.is_string()) {
-                            return Err(invalid(&format!(
+                            return Err(invalid(&crate::cold::fmt(format_args!(
                                 "`params.clientInfo.{name}` must be a string when present."
-                            )));
+                            ))));
                         }
                     }
                 }
@@ -134,7 +136,7 @@ pub fn decide<'a>(value: Option<&Value>, field: impl Fn(&str) -> Option<&'a str>
             status: STATUS,
             id: None,
             code: busbar_contract::jsonrpc::PARSE_ERROR,
-            message: NOT_JSON.to_string(),
+            message: crate::cold::text(NOT_JSON),
             data: None,
         });
     };
@@ -153,12 +155,14 @@ pub fn decide<'a>(value: Option<&Value>, field: impl Fn(&str) -> Option<&'a str>
             status: STATUS,
             id: Some(id),
             code: refused.code,
-            message: refused.message.to_string(),
+            message: crate::cold::fmt(format_args!("{}", refused.message)),
             data: refused.data,
         });
     }
     let Some(row) = ops::method_row_for(&method).filter(|row| row.sender == Sender::Client) else {
-        let message = format!("Method `{method}` is not implemented by this server.");
+        let message = crate::cold::fmt(format_args!(
+            "Method `{method}` is not implemented by this server."
+        ));
         return Disposition::Refused(Refusal {
             status: STATUS_NOT_FOUND,
             id: Some(id),

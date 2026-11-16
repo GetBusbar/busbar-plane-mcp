@@ -382,15 +382,6 @@ impl Catalogue {
         self.tools.get(published)
     }
 
-    /// The entry of the tool the upstream spells `bare` on `server` (a pool member's own twin of a
-    /// tool called on another member), whatever it is published as.
-    #[must_use]
-    pub fn tool_on(&self, server: &str, bare: &str) -> Option<&ToolEntry> {
-        self.tools
-            .values()
-            .find(|t| t.server == server && t.tool == bare)
-    }
-
     /// Every tool registration `server` publishes, whoever asks, in published-name order: the items
     /// a live re-fetch of that server sights on the kernel's trust book.
     pub fn tools_of<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a ToolEntry> + 'a {
@@ -471,10 +462,25 @@ impl Catalogue {
         admit: &impl Fn(&str, &str) -> bool,
         hidden: impl Fn(&ToolEntry) -> bool,
     ) -> Vec<u8> {
-        let tools = self
-            .tools_for(admit)
-            .into_iter()
-            .filter(|t| !hidden(t) && crate::apps::model_visible(t.meta.as_ref(), true));
+        self.tools_list_seen(id, admit, hidden, |_| false)
+    }
+
+    /// `tools/list` for a caller whose host renders MCP Apps: a tool whose UI metadata makes it visible to the
+    /// app only (`visibility: ["app"]`) is listed when `app_sees` it (its member's Apps are on and the caller
+    /// declared the extension), since the host, not the model, calls it and the host keeps it from the model;
+    /// to any other caller it stays unlisted. The trust book's `hidden` hides whatever it hides either way.
+    pub fn tools_list_seen(
+        &self,
+        id: &Value,
+        admit: &impl Fn(&str, &str) -> bool,
+        hidden: impl Fn(&ToolEntry) -> bool,
+        app_sees: impl Fn(&ToolEntry) -> bool,
+    ) -> Vec<u8> {
+        let tools = self.tools_for(admit).into_iter().filter(|t| {
+            !hidden(t)
+                && (crate::apps::model_visible(t.meta.as_ref(), true)
+                    || (app_sees(t) && crate::apps::app_visible(t.meta.as_ref())))
+        });
         listing(id, "tools", tools.map(ToolEntry::render))
     }
 

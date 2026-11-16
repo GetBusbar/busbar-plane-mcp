@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The plane's declared tables, read as data (IF §8.6 describe, §12.23 line carrier, §12.14 admin
+//! routes, PLUGIN-ERROR-CODES r4): what core would refuse at `add` is caught here first.
+
+use crate::describe::{id, Route, ERRORS, METHODS, ROUTES};
+use busbar_plugin_abi::plane;
+use std::collections::BTreeSet;
+
+/// The repo's catalog, as written.
+const CATALOG: &str = include_str!("../../../docs/diagnostics.json");
+
+fn catalog() -> Vec<serde_json::Value> {
+    serde_json::from_str(CATALOG).expect("docs/diagnostics.json is a JSON array")
+}
+
+#[test]
+fn route_ids_are_unique_and_every_path_is_absolute() {
+    let ids: BTreeSet<u32> = ROUTES.iter().map(|r| r.id).collect();
+    assert_eq!(ids.len(), ROUTES.len(), "a route id is declared twice");
+    assert!(ROUTES.iter().all(|r| r.path.starts_with('/')));
+}
+
+#[test]
+fn the_data_routes_serve_the_mount_and_the_task_run_path() {
+    let by_id = |i: u32| -> &Route { ROUTES.iter().find(|r| r.id == i).expect("declared route") };
+    assert_eq!(by_id(id::MCP).path, crate::tool_claims::DEFAULT_MOUNT);
+    assert_eq!(by_id(id::MCP).auth, plane::AUTH_PRINCIPAL);
+    assert_eq!(by_id(id::TASK_RUN).path, crate::tool_claims::TASK_RUN_MOUNT);
+    assert_eq!(
+        by_id(id::METADATA).path,
+        crate::tool_claims::DEFAULT_METADATA
+    );
+    assert_eq!(
+        by_id(id::METADATA).auth,
+        plane::AUTH_PUBLIC,
+        "the discovery document is open"
+    );
+}
+
+#[test]
+fn the_line_route_is_post_only_and_combines_with_no_other_flag() {
+    let line: Vec<&Route> = ROUTES
+        .iter()
+        .filter(|r| r.flags & plane::ROUTE_LINE != 0)
+        .collect();
+    assert_eq!(line.len(), 1, "exactly one stdio line route");
+    assert_eq!(line[0].flags, plane::ROUTE_LINE);
+    assert_eq!(line[0].methods, 4, "ROUTE_LINE methods are exactly POST");
+    assert_eq!(line[0].path, crate::tool_claims::DEFAULT_MOUNT);
+}
+
+#[test]
+fn the_admin_routes_are_the_trust_verbs_and_operator_only() {
+    let admin: Vec<&Route> = ROUTES
+        .iter()
+        .filter(|r| r.flags & plane::ROUTE_ADMIN != 0)
+        .collect();
+    assert_eq!(admin.len(), crate::statement::ADMIN_VERBS.len());
+    for r in &admin {
+        assert_eq!(r.flags, plane::ROUTE_ADMIN);
+        assert_eq!(r.auth, plane::AUTH_OPERATOR, "{}", r.path);
+    }
+    let paths: BTreeSet<&str> = admin.iter().map(|r| r.path).collect();
+    let verbs: BTreeSet<&str> = crate::statement::ADMIN_VERBS.iter().map(|v| v.1).collect();
+    assert_eq!(paths, verbs);
+    // D_ADMIN_OPENAPI covers exactly those paths (plus `components`).
+    let doc: serde_json::Value = serde_json::from_str(crate::statement::ADMIN_OPENAPI).unwrap();
+    let keys: BTreeSet<&str> = doc
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "components")
+        .collect();
+    assert_eq!(keys, paths);
+}
+
+#[test]
+fn the_methods_cover_the_door_render_and_demux() {
+    for m in [
+        plane::M_REQUEST,
+        plane::M_UPSTREAM,
+        plane::M_PIECE,
+        plane::M_END,
+        plane::M_RENDER,
+        plane::M_DEMUX,
+        plane::M_PROBE,
+        plane::M_REWRITE,
+    ] {
+        assert_eq!(METHODS & m, m);
+    }
+    assert_eq!(
+        crate::describe::FACTS & plane::FB_PROBES,
+        plane::FB_PROBES,
+        "a plane that implements probe states that core may call it"
+    );
+}
+
+#[test]
+fn the_declared_errors_are_the_catalog_live_numbers_and_ascending() {
+    let live: Vec<u16> = catalog()
+        .iter()
+        .filter(|r| r["retired"] == false)
+        .map(|r| u16::try_from(r["number"].as_u64().unwrap()).unwrap())
+        .collect();
+    assert_eq!(ERRORS, live.as_slice());
+    assert!(ERRORS.windows(2).all(|w| w[0] < w[1]));
+    assert!(ERRORS.contains(&7108));
+}
+
+#[test]
+fn every_catalog_row_is_stamped_with_this_plugin_and_is_documented() {
+    for row in catalog() {
+        let n = row["number"].as_u64().unwrap();
+        assert_eq!(row["plugin"], "busbar-plane-mcp");
+        assert_eq!(row["code"], format!("BUSBAR-busbar-plane-mcp-{n:04}"));
+        assert!(row["slug"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(row["title"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(row["summary"].as_str().is_some_and(|s| s.len() > 20));
+        assert!(row["action"].as_str().is_some_and(|s| s.len() > 3));
+        assert!(row["since"].as_str().is_some());
+        assert!(row["retired"].is_boolean());
+    }
+}
+
+/// `declares.json` keeps the breaker fact and the needs; the diagnostics moved to `docs/diagnostics.json`.
+#[test]
+fn the_declares_file_holds_no_diagnostics() {
+    let declared: serde_json::Value =
+        serde_json::from_str(crate::DECLARES).expect("declares.json is JSON");
+    assert_eq!(
+        declared,
+        serde_json::json!({
+            "breaker": { "bench_below_trip_threshold": false },
+            "needs": ["http", "stdio"],
+        })
+    );
+}
+
+/// The line carriers' tick and carrier end are `admin` calls: the plane declares the method and its period.
+#[test]
+fn the_plane_declares_admin_and_its_tick() {
+    assert_eq!(METHODS & plane::M_ADMIN, plane::M_ADMIN);
+    assert_eq!(crate::describe::TICK_S, 1);
+}

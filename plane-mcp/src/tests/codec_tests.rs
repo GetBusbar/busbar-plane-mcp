@@ -26,7 +26,7 @@ fn the_mirrored_fields_are_what_the_body_states_and_nothing_else() {
 
     let logged = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/list",
-        "params": { "_meta": { crate::framing::META_LOGGING_LEVEL: "debug" } }
+        "params": { "_meta": { "io.busbar/loggingLevel": "debug" } }
     });
     assert!(mirrored(&logged)
         .iter()

@@ -3,6 +3,20 @@
   "title": "mcp plane lifecycle settings",
   "anyOf": [
     {
+      "type": "object",
+      "required": ["format"],
+      "properties": {
+        "format": { "type": "integer" },
+        "public_url": { "type": ["string", "null"] },
+        "caller_upstreams": { "type": "array", "items": { "type": "string" } },
+        "hooks": { "type": "array", "items": { "type": "string" } },
+        "upstream_credentials": { "type": "string" },
+        "resource": { "type": "object" },
+        "servers": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    {
       "$ref": "#/$defs/section"
     },
     {

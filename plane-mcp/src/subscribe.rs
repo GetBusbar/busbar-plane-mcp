@@ -189,6 +189,11 @@ fn invalid(id: Value, message: &str) -> Value {
 }
 
 impl Listen {
+    /// Whether this subscription watches the tool list (so the trust book's verdicts bear on what it sees).
+    pub(crate) fn watches_tools(&self) -> bool {
+        self.watches_lists && self.accepted.lists[0]
+    }
+
     /// Whether this subscription accepted this resource URI.
     pub(crate) fn watches_resource(&self, uri: &str) -> bool {
         self.accepted

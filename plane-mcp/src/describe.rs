@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! WHAT THE PLANE DECLARES (IF §8.6 describe, MIN-3): the routes it serves (the discovery document, the
+//! endpoint's verbs, the task-run continuation, the stdio line carrier of §12.23 and the three trust
+//! verbs as `ROUTE_ADMIN` routes with their OpenAPI fragment), the methods it implements and the error
+//! numbers its failures may carry. Every row is data in core's vocabulary: no auth plugin, no carrier
+//! plugin and no listener is named here (core mounts what describe states).
+//!
+//! The tables are plain data so a test reads them without a host; [`describe`] writes them through the
+//! SDK's `Describe`, the one writer.
+
+use busbar_plugin_abi::plane::{self, tag, RouteRec};
+use busbar_plugin_abi::plugin::Describe;
+use busbar_plugin_abi::records::Pod;
+
+use crate::statement::ADMIN_OPENAPI;
+use crate::tool_claims::{DEFAULT_METADATA, DEFAULT_MOUNT, TASK_RUN_MOUNT};
+
+/// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
+/// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
+/// `BUSBAR-busbar-plane-mcp-NNNN`; the texts live in the docs file, never in the binary.
+pub const ERRORS: &[u16] = &[7108];
+
+/// The JSON Schema of this instance's own settings (core validates the bag against it before `open`).
+pub(crate) const INSTANCE_SCHEMA: &str = include_str!("settings.schema.json");
+
+/// The methods this plane implements beside the four every plane has: `render` (a core refusal in MCP's error
+/// shape), `rewrite` (a hook's edit of the projected call), `demux` (which attachment of a member's channel an
+/// inbound message belongs to), `probe` (the health check of one member: its tool listing) and `admin` (the line
+/// carriers' tick, and the end of a carrier).
+pub(crate) const METHODS: u64 = plane::REQUIRED
+    | plane::M_REWRITE
+    | plane::M_RENDER
+    | plane::M_DEMUX
+    | plane::M_PROBE
+    | plane::M_ADMIN;
+
+/// The fact bits: core may call `probe` per member.
+pub(crate) const FACTS: u64 = plane::FB_PROBES;
+
+/// How often core calls `admin(ADMIN_TICK)`, in seconds: what the line carriers' asks, subscriptions and
+/// keepalives are stepped on.
+pub(crate) const TICK_S: u64 = 1;
+
+/// `RouteRec.methods` bits (the transport method encoding, IF §8.6 / §12.26).
+const GET: u32 = 1;
+const POST: u32 = 4;
+const DELETE: u32 = 32;
+
+/// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, the auth
+/// classes it may run under and the path pattern.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Route {
+    pub id: u32,
+    pub methods: u32,
+    pub flags: u32,
+    pub auth: u32,
+    pub path: &'static str,
+}
+
+/// The route ids, one per surface (what `request` and `admin` switch on).
+pub(crate) mod id {
+    /// The OAuth protected-resource discovery document (open).
+    pub const METADATA: u32 = 1;
+    /// The MCP endpoint: POST (a message), GET (the event stream), DELETE (end the session).
+    pub const MCP: u32 = 2;
+    /// Where a task's continuation arrives.
+    pub const TASK_RUN: u32 = 3;
+    /// The process's own stdin/stdout line carrier (ROUTE_LINE, §12.23).
+    pub const LINE: u32 = 4;
+    /// Admin: fetch one server's live tool list and record the sighting.
+    pub const ADMIN_CONNECT: u32 = 5;
+    /// Admin: the changes queue of one server.
+    pub const ADMIN_CHANGES: u32 = 6;
+    /// Admin: one server's health.
+    pub const ADMIN_HEALTH: u32 = 7;
+}
+
+/// The routes, in id order.
+pub(crate) const ROUTES: &[Route] = &[
+    Route {
+        id: id::METADATA,
+        methods: GET,
+        flags: 0,
+        auth: plane::AUTH_PUBLIC,
+        path: DEFAULT_METADATA,
+    },
+    Route {
+        id: id::MCP,
+        methods: GET | POST | DELETE,
+        flags: 0,
+        auth: plane::AUTH_PRINCIPAL,
+        path: DEFAULT_MOUNT,
+    },
+    Route {
+        id: id::TASK_RUN,
+        methods: POST,
+        flags: 0,
+        auth: plane::AUTH_PRINCIPAL,
+        path: TASK_RUN_MOUNT,
+    },
+    Route {
+        id: id::LINE,
+        methods: POST,
+        flags: plane::ROUTE_LINE,
+        auth: plane::AUTH_PRINCIPAL,
+        path: DEFAULT_MOUNT,
+    },
+    Route {
+        id: id::ADMIN_CONNECT,
+        methods: POST,
+        flags: plane::ROUTE_ADMIN,
+        auth: plane::AUTH_OPERATOR,
+        path: "/tools/{name}/connect",
+    },
+    Route {
+        id: id::ADMIN_CHANGES,
+        methods: GET,
+        flags: plane::ROUTE_ADMIN,
+        auth: plane::AUTH_OPERATOR,
+        path: "/tools/{name}/changes",
+    },
+    Route {
+        id: id::ADMIN_HEALTH,
+        methods: GET,
+        flags: plane::ROUTE_ADMIN,
+        auth: plane::AUTH_OPERATOR,
+        path: "/tools/{name}/health",
+    },
+];
+
+/// One describe item body: the fixed record, then its tail (text or nested records).
+fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
+    let mut body = rec.as_bytes().to_vec();
+    body.extend_from_slice(tail);
+    body
+}
+
+/// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
+/// (the SDK's rule), never a short one.
+pub(crate) fn describe(d: &mut Describe<'_>) {
+    d.schema(INSTANCE_SCHEMA)
+        .methods(METHODS)
+        .facts(FACTS)
+        .errors(ERRORS);
+    // Where core writes its public base URL and the caller-mode members into the bag, and where an older bag
+    // holds a secret reference (a client identity, a token-exchange subject, a stdio child's environment).
+    d.public_url_path("/public_url")
+        .caller_upstreams_path("/caller_upstreams");
+    for pointer in [
+        "/*/client_identity/cert",
+        "/*/client_identity/key",
+        "/*/token_exchange/subject_token",
+        "/*/env/*",
+        "/tools/*/client_identity/cert",
+        "/tools/*/client_identity/key",
+        "/tools/*/token_exchange/subject_token",
+        "/tools/*/env/*",
+    ] {
+        d.secret_path(pointer);
+    }
+    for (unit, class) in [
+        (plane::UNIT_COUNT, "tool_calls"),
+        (plane::UNIT_BYTES, "bytes"),
+        (plane::UNIT_COUNT, "per_request"),
+    ] {
+        let mut body = Vec::with_capacity(16 + class.len());
+        body.extend_from_slice(&unit.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&f64::NAN.to_le_bytes());
+        body.extend_from_slice(class.as_bytes());
+        d.item(tag::D_USAGE_CLASS, &body);
+    }
+    for route in ROUTES {
+        let rec = RouteRec {
+            route: route.id,
+            methods: route.methods,
+            flags: route.flags,
+            auth: route.auth,
+        };
+        d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
+    }
+    d.item(tag::D_TICK_S, &TICK_S.to_le_bytes());
+    d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
+}
