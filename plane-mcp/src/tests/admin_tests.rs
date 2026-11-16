@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The operator trust verbs (`connect`, `changes`, `health`), the sighting a listing becomes, the kernel's
+//! trust state read back, and the hiding of quarantined tools: the old door's wanted behaviour, stated over
+//! the pure functions the `Plane` impl drives.
+
+use busbar_plugin_abi::plane::{self, tag, TrustAns, TrustItemState};
+use busbar_plugin_abi::records::{Reply, Writer};
+use serde_json::{json, Value};
+
+use crate::admin::{
+    digest_bytes, hides, listing_sighting, read_state, sight_payload, subject, verb_of, view, Verb,
+};
+use crate::describe::id;
+use crate::trust::{observe, Sighting};
+
+fn def() -> crate::tools_config::McpServerDefCfg {
+    serde_json::from_value(json!({
+        "url": "https://fs.example/rpc",
+        "pin": { "mechanism": "cert_spki", "key": "sha256/47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" },
+        "tools_allow": { "read": {}, "write": {} }
+    }))
+    .expect("a registration")
+}
+
+type StateItem<'a> = (&'a str, u32, Option<[u8; 32]>, Option<[u8; 32]>);
+
+/// One TRUST_ANS record for TRUST_STATE: its items as core writes them.
+fn state_answer(verdict: u32, items: &[StateItem<'_>]) -> Vec<u8> {
+    let mut nested = Reply::new();
+    for (name, item_verdict, approved, sighted) in items {
+        let mut flags = 0;
+        let mut tail = name.as_bytes().to_vec();
+        if let Some(d) = approved {
+            flags |= plane::TS_APPROVED;
+            tail.extend_from_slice(d);
+        }
+        if let Some(d) = sighted {
+            flags |= plane::TS_SIGHTED;
+            tail.extend_from_slice(d);
+        }
+        nested
+            .put_pod_tail(
+                tag::TR_ITEM_STATE,
+                &TrustItemState {
+                    verdict: *item_verdict,
+                    flags,
+                    name_len: name.len() as u32,
+                    _r: 0,
+                },
+                &tail,
+            )
+            .unwrap();
+    }
+    let mut out = Reply::new();
+    out.put_pod_tail(
+        tag::TRUST_ANS,
+        &TrustAns { check: 0, verdict },
+        nested.as_bytes(),
+    )
+    .unwrap();
+    out.as_bytes().to_vec()
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn the_three_admin_routes_are_the_three_verbs() {
+    assert_eq!(verb_of(id::ADMIN_CONNECT), Some(Verb::Connect));
+    assert_eq!(verb_of(id::ADMIN_CHANGES), Some(Verb::Changes));
+    assert_eq!(verb_of(id::ADMIN_HEALTH), Some(Verb::Health));
+    assert_eq!(verb_of(id::MCP), None);
+}
+
+#[test]
+fn the_verb_names_its_server_in_the_path_before_it() {
+    assert_eq!(subject("/v1/mcp/tools/files/connect"), Some("files"));
+    assert_eq!(subject("/tools/files/health"), Some("files"));
+    assert_eq!(subject("/tools//health"), None);
+    assert_eq!(subject("/health"), None);
+}
+
+#[test]
+fn a_digest_is_its_sha256_hex_and_nothing_else() {
+    let hex = "ab".repeat(32);
+    assert_eq!(digest_bytes(&format!("sha256:{hex}")), Some([0xab; 32]));
+    assert_eq!(
+        digest_bytes(&hex),
+        None,
+        "the prefix is part of the spelling"
+    );
+    assert_eq!(digest_bytes("sha256:abcd"), None);
+    assert_eq!(digest_bytes(&format!("sha256:{}", "zz".repeat(32))), None);
+}
+
+#[test]
+fn the_kernels_state_reads_back_as_items_and_the_last_sighting() {
+    let approved = [1u8; 32];
+    let seen = [2u8; 32];
+    let bytes = state_answer(
+        plane::DISTRUST_NONE,
+        &[
+            ("read", plane::DISTRUST_NONE, Some(approved), Some(approved)),
+            ("write", plane::DISTRUST_CHANGED, Some(approved), Some(seen)),
+            ("extra", plane::DISTRUST_NOT_APPROVED, None, Some(seen)),
+            ("idle", plane::DISTRUST_UNSIGHTED, None, None),
+        ],
+    );
+    let state = read_state(&bytes, 0).expect("an answer to check 0");
+    let words: Vec<(&str, &str, Option<String>)> = state
+        .items
+        .iter()
+        .map(|i| (i.item.as_str(), i.word.as_str(), i.approved.clone()))
+        .collect();
+    let first = format!("sha256:{}", "01".repeat(32));
+    assert_eq!(
+        words,
+        vec![
+            ("read", "approved", Some(first.clone())),
+            ("write", "drifted", Some(first)),
+            ("extra", "new", None),
+            ("idle", "new", None),
+        ]
+    );
+    let Sighting::Seen(obs) = state.sighting() else {
+        panic!("three items carry a sighted digest");
+    };
+    assert_eq!(obs.capabilities.len(), 3);
+    assert_eq!(
+        obs.capabilities["extra"],
+        format!("sha256:{}", "02".repeat(32))
+    );
+    assert!(
+        read_state(&bytes, 1).is_none(),
+        "another check's answer is not ours"
+    );
+}
+
+#[test]
+fn a_quarantined_counterparty_demotes_every_approved_item() {
+    let d = [3u8; 32];
+    let bytes = state_answer(
+        plane::DISTRUST_QUARANTINED,
+        &[("read", plane::DISTRUST_NONE, Some(d), Some(d))],
+    );
+    let state = read_state(&bytes, 0).unwrap();
+    assert_eq!(state.items[0].word, "quarantined");
+}
+
+#[test]
+fn nothing_sighted_is_never_contacted() {
+    let bytes = state_answer(
+        plane::DISTRUST_UNSIGHTED,
+        &[("read", plane::DISTRUST_UNSIGHTED, Some([4u8; 32]), None)],
+    );
+    let state = read_state(&bytes, 0).unwrap();
+    assert_eq!(state.sighting(), Sighting::Never);
+}
+
+#[test]
+fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
+    let body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": { "tools": [ { "name": "read", "description": "reads" } ] }
+    }))
+    .unwrap();
+    let Sighting::Seen(obs) = listing_sighting(200, &body, false, &json!(1)) else {
+        panic!("a tool list");
+    };
+    assert_eq!(obs.capabilities.keys().collect::<Vec<_>>(), vec!["read"]);
+
+    let sse = format!(
+        "event: message\ndata: {}\n\n",
+        String::from_utf8(body.clone()).unwrap()
+    );
+    assert!(matches!(
+        listing_sighting(200, sse.as_bytes(), true, &json!(1)),
+        Sighting::Seen(_)
+    ));
+
+    let failed = |status: u32, raw: &[u8]| match listing_sighting(status, raw, false, &json!(1)) {
+        Sighting::Failed(reason) => reason,
+        other => panic!("not a failure: {other:?}"),
+    };
+    assert!(failed(200, b"not json").contains("not a JSON-RPC response"));
+    let err = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such method"}}"#;
+    assert!(failed(200, err).contains("-32601"));
+    assert!(failed(302, b"").contains("redirect"));
+    let duplicate = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a"},{"name":"a"}]}}"#;
+    assert!(failed(200, duplicate).contains("repeats"));
+}
+
+#[test]
+fn a_sighting_reaches_the_trust_book_as_32_byte_digests_and_a_catalogue_hash() {
+    let obs = observe(&json!({ "tools": [ { "name": "read" }, { "name": "write" } ] })).unwrap();
+    let (catalogue, items) = sight_payload(&obs).expect("every digest is sha256:<64 hex>");
+    let names: Vec<&str> = items.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["read", "write"]);
+    assert_eq!(
+        format!("sha256:{}", hex_of(&items[0].1)),
+        obs.capabilities["read"]
+    );
+    assert_eq!(
+        format!("sha256:{}", hex_of(&catalogue)),
+        crate::trust::catalogue_hash(&obs)
+    );
+}
+
+#[test]
+fn the_views_are_the_served_engines() {
+    let digest = format!("sha256:{}", "05".repeat(32));
+    let bytes = state_answer(
+        plane::DISTRUST_NONE,
+        &[(
+            "read",
+            plane::DISTRUST_NONE,
+            Some([5u8; 32]),
+            Some([5u8; 32]),
+        )],
+    );
+    let state = read_state(&bytes, 0).unwrap();
+    let sighting = state.sighting();
+    let trust: Value =
+        serde_json::from_str(&view(Verb::Changes, "fs", &def(), &sighting, &state.items)).unwrap();
+    assert_eq!(trust["state"], "approved");
+    assert_eq!(trust["observed_tools"], 1);
+    assert_eq!(trust["capabilities"][0]["approved_digest"], json!(digest));
+    let health: Value =
+        serde_json::from_str(&view(Verb::Health, "fs", &def(), &Sighting::Never, &[])).unwrap();
+    assert_eq!(health["contacted"], false);
+    assert_eq!(health["serving"], false);
+    assert!(
+        health.get("capabilities").is_none(),
+        "health is the smaller view"
+    );
+}
+
+#[test]
+fn only_a_quarantined_or_changed_verdict_hides_a_tool() {
+    for hidden in [plane::DISTRUST_QUARANTINED, plane::DISTRUST_CHANGED] {
+        assert!(hides(u64::from(hidden)));
+    }
+    for shown in [
+        plane::DISTRUST_NONE,
+        plane::DISTRUST_UNKNOWN,
+        plane::DISTRUST_UNSIGHTED,
+        plane::DISTRUST_NOT_APPROVED,
+        plane::DISTRUST_UNKNOWN_ITEM,
+    ] {
+        assert!(
+            !hides(u64::from(shown)),
+            "{shown} is refused at the call, not hidden"
+        );
+    }
+}
