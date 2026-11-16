@@ -140,7 +140,6 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 webpki-roots = "1"
 zeroize = "1"
 "busbar-kernel" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "c2533b0df330e761dfb752d743282644b994e379" }
-"busbar-store-memory" = { "git" = "https://github.com/GetBusbar/busbar-store-memory", "rev" = "528cf1ed00eea4787b01c033b2f631aa7d1b66b1" }
 "metrics-exporter-prometheus" = { "default-features" = false, "version" = "0.18.3" }
 "serde_yaml" = { "package" = "serde_yaml_ng", "version" = "0.10" }
 "tikv-jemalloc-ctl" = "0.6"
