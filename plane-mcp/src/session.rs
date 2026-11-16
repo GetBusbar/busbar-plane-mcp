@@ -880,7 +880,7 @@ impl Plane for Mcp {
                 trusted
                     .get(&(entry.server.clone(), entry.tool.clone()))
                     .copied()
-                    .unwrap_or(u64::from(plane::DISTRUST_UNKNOWN)),
+                    .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN)),
             )
         };
         let mut proceed = |_: &ToolEntry, _: &str| AskDecision::Proceed;
@@ -1245,7 +1245,7 @@ impl Mcp {
         out.put_text(generic::H_METHOD, "POST")?;
         out.put_text(generic::H_PATH, &crate::call::into_path(list.url))?;
         s.pages = admin::Pages::default();
-        s.listing_url = def.url.clone();
+        s.listing_url.clone_from(&def.url);
         s.listing_scope = None;
         if crate::tool_scope::exchanges(&def, self.section.effective_upstream_credentials(member)) {
             let scope = crate::tool_scope::registration_scope(member, &def);
@@ -2030,14 +2030,14 @@ impl Mcp {
         s: &mut Call,
         out: &mut Out<'_>,
         status: u32,
-        body: Vec<u8>,
+        body: &[u8],
     ) -> Result<(), Fail> {
         if status != 200 || !self.apps_on() {
-            return s.answer(out, status, &body);
+            return s.answer(out, status, body);
         }
         let profile = crate::apps_flow::profile_of(s.params.as_ref());
         let projected = crate::apps_flow::project_list(
-            &body,
+            body,
             &profile,
             &s.principal,
             self.catalogue.generation(),
@@ -2235,7 +2235,7 @@ impl Mcp {
                         .is_some_and(|d| d.apps.enabled && profile.effective(&d.apps).enabled())
                 };
                 let body = self.catalogue.tools_list_seen(id, &admit, hidden, app_sees);
-                return self.apps_listing(s, out, 200, body);
+                return self.apps_listing(s, out, 200, &body);
             }
             let answered = answer(
                 &disposition,
@@ -2247,7 +2247,7 @@ impl Mcp {
             return match answered {
                 Answer::Here { status, body } => {
                     if row.op == OP_TOOLS_LIST {
-                        self.apps_listing(s, out, status, body)
+                        self.apps_listing(s, out, status, &body)
                     } else {
                         s.answer(out, status, &body)
                     }
@@ -2281,7 +2281,7 @@ impl Mcp {
                 trusted
                     .get(&(entry.server.clone(), entry.tool.clone()))
                     .copied()
-                    .unwrap_or(u64::from(plane::DISTRUST_UNKNOWN)),
+                    .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN)),
             )
         };
         let params = s.params.clone();
@@ -2892,8 +2892,7 @@ impl Mcp {
         };
         let id = crate::cold::owned!("{}.{}", s.slot, s.round);
         let continuation = admitted.relay.as_ref().map(|r| r.continuation.clone());
-        let Some(call) =
-            outbound_program(&admitted, &member, &def, continuation.as_ref(), id.clone())
+        let Some(call) = outbound_program(&admitted, &member, &def, continuation.as_ref(), id)
         else {
             return wire::attempt(
                 out,
@@ -3142,15 +3141,13 @@ impl Mcp {
                 crate::client::peer::refused(
                     &ask.id,
                     why.audit_reason(),
-                    crate::cold::owned!("{}", why),
+                    &crate::cold::owned!("{}", why),
                 )
             } else {
                 crate::client::peer::refused(
                     &ask.id,
                     crate::child::UNATTRIBUTED,
-                    crate::cold::text(
-                        "the child has more asks waiting for its caller than are held",
-                    ),
+                    "the child has more asks waiting for its caller than are held",
                 )
             };
             return self.channel_write(out, &crate::codec::json(&refusal), plane::MSG_TEXT);
@@ -3163,7 +3160,7 @@ impl Mcp {
                 Ok(())
             };
         }
-        self.relay_child(h, s, admitted, vec![ask], out)
+        self.relay_child(h, s, admitted, &[ask], out)
     }
 
     /// The asks that waited for the caller, relayed now that it is back.
@@ -3173,7 +3170,7 @@ impl Mcp {
         };
         let asks = std::mem::take(&mut parked.pending);
         parked.waiter = false;
-        self.relay_child(h, s, &admitted, asks, out)
+        self.relay_child(h, s, &admitted, &asks, out)
     }
 
     /// Relay `asks` to busbar's caller: their requests verbatim under the child's own ids, the child's side kept
@@ -3185,10 +3182,10 @@ impl Mcp {
         h: &Host,
         s: &mut Call,
         admitted: &AdmittedCall,
-        asks: Vec<ChildAsk>,
+        asks: &[ChildAsk],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let (result, keys) = relayed_asks(&asks);
+        let (result, keys) = relayed_asks(asks);
         let exchange = match s.parked.as_ref() {
             Some(parked) => parked.exchange.clone(),
             None => URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?),
@@ -3401,7 +3398,7 @@ impl Mcp {
         };
         let state = crate::ask::relay_state_for(bind, &admitted.sent_digest, leg, ttl, &mut seal);
         s.minted.extend(seal.minted);
-        state.ok_or(crate::call::AskRefusal::Malformed {
+        state.ok_or_else(|| crate::call::AskRefusal::Malformed {
             server,
             reason: crate::cold::text("the ask state could not be minted"),
         })

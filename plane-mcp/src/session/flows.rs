@@ -246,7 +246,7 @@ impl Mcp {
                 ses.carriage = carriage;
                 ses.header = header;
                 ses.then = then;
-                ses.message = value.clone();
+                ses.message.clone_from(value);
                 wire::lookup_caller(out, &sessions::session_key(&ses.id))?;
                 call.ses = Some(ses);
                 call.stage = Stage::Session;
@@ -467,7 +467,7 @@ impl Mcp {
                 Ok(())
             }
             Then::Message => self.session_message(h, s, rec, revision, out),
-            Then::Stream => self.stream_open(h, s, id, &rec, out),
+            Then::Stream => self.stream_open(h, s, &id, &rec, out),
         }
     }
 
