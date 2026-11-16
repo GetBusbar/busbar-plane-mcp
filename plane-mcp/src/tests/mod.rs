@@ -14,5 +14,7 @@ mod admin_tests;
 mod describe_tests;
 /// The stdio client leg against busbar's method inventory (`tests/method_inventory.rs`).
 mod method_inventory_tests;
+/// The roots epoch record.
+mod roots_tests;
 /// The sanitiser's complexity guards (`tests/sanitize_complexity.rs`).
 mod sanitize_complexity_tests;
