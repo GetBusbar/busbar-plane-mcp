@@ -191,3 +191,24 @@ fn the_declared_error_numbers_are_the_diagnostics_file() {
     .expect("docs/diagnostics.json is well formed");
     assert_eq!(file, busbar_plane_mcp::ERRORS);
 }
+
+#[test]
+fn the_image_declares_only_its_own_registration_maps() {
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_mcp::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let paths: Vec<&str> = described
+        .items
+        .iter()
+        .filter_map(|(tag, bytes)| {
+            (*tag == 0x004D).then(|| std::str::from_utf8(bytes).expect("pointer text"))
+        })
+        .collect();
+    assert_eq!(paths, ["/servers/*"]);
+}
