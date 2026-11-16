@@ -25,7 +25,13 @@ mod client;
 mod codec;
 #[path = "../../plane-mcp/src/connections.rs"]
 mod connections;
-/// The plane's diagnostic catalog: the codes it raises, which its `declares.json` states (the
+#[allow(
+    dead_code,
+    reason = "read by the included diagnostics tests until the SDK door replaces the loader-based tests"
+)]
+#[path = "../../plane-mcp/src/describe.rs"]
+mod describe;
+/// The plane's diagnostic catalog: the codes it raises, which `docs/diagnostics.json` states (the
 /// tests hold the two equal, and the codes equal to the ones the door raises).
 #[cfg(test)]
 #[path = "../../plane-mcp/src/diagnostics.rs"]

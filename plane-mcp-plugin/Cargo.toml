@@ -61,3 +61,8 @@ busbar-kernel = { workspace = true }
 [[bench]]
 name = "relay"
 harness = false
+
+# The declared describe tables the included private cases read (until the loader-based cases are ported
+# to the SDK safe test host).
+[dev-dependencies.busbar-plugin-abi]
+workspace = true

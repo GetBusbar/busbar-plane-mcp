@@ -146,7 +146,14 @@ mod codec;
     )
 )]
 mod connections;
-/// The plane's diagnostic catalog: the codes it raises, which its `declares.json` states
+/// What the plane declares at describe: routes, methods, error numbers (IF §8.6). Read by its tests until
+/// the SDK door that calls `describe` replaces `plane_door` in the follow-up step.
+#[allow(
+    dead_code,
+    reason = "the SDK door that calls `describe` replaces `plane_door` in the follow-up step; until then the tables are read by their tests"
+)]
+mod describe;
+/// The plane's diagnostic catalog: the codes it raises, which `docs/diagnostics.json` states
 /// (the tests hold the two equal, and the codes equal to the ones the door raises).
 #[cfg(test)]
 mod diagnostics;

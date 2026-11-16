@@ -51,3 +51,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 # The argument guard's fragment escapes (RFC 3986 percent codec); the strict-escape check stays ours.
 percent-encoding = { workspace = true }
+# The MIN-3 SDK (IF §15 rule 1): the one busbar crate a plugin names, beside the contract the old door still uses.
+busbar-plugin-abi = { workspace = true }
+# The safe test host and the conformance suites (rule 1b).
+busbar-plugin-test = { workspace = true }

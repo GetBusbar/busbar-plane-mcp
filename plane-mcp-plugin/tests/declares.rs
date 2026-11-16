@@ -70,7 +70,7 @@ fn the_signed_declaration_is_the_one_the_door_states() {
 }
 
 #[test]
-fn the_local_declaration_states_the_breaker_and_the_diagnostics_and_no_contract_abi_range() {
+fn the_local_declaration_states_the_breaker_and_no_diagnostics_and_no_contract_abi_range() {
     let signed = include_bytes!("../../plane-mcp/declares.json");
     let doc: serde_json::Value = serde_json::from_slice(signed).expect("the declaration is JSON");
     assert!(
@@ -79,8 +79,8 @@ fn the_local_declaration_states_the_breaker_and_the_diagnostics_and_no_contract_
          version, never a range"
     );
     assert!(
-        doc.get("breaker").is_some() && doc.get("diagnostics").is_some(),
-        "the signed declaration does not state the plane's breaker posture and its diagnostics"
+        doc.get("breaker").is_some() && doc.get("diagnostics").is_none(),
+        "the signed declaration does not state the plane's breaker posture alone (diagnostics live in docs/diagnostics.json)"
     );
 }
 

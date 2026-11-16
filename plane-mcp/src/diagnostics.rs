@@ -3,10 +3,10 @@
 
 //! MCP plane diagnostics: the catalog entries for the codes this plane RAISES, and no other.
 //!
-//! The catalog reaches the host through the plane's `declares.json` (its `diagnostics`), which the
-//! door's Statement carries under `EXT_DECLARES` and the release signs into a dropped-in plane's
-//! manifest; the composition root installs each declared code into the runtime catalog. This
-//! module is the same catalog as Rust values, for the tests: they hold `declares.json` equal to
+//! The catalog is the repo's hand-written `docs/diagnostics.json` (signed with the release); the plane declares
+//! only the live numbers (`describe::ERRORS`, D_ERRORS). The old door's Statement still carries a declared
+//! catalog under `EXT_DECLARES` until the follow-up step replaces it. This
+//! module is the same catalog as Rust values, for the tests: they hold `docs/diagnostics.json` equal to
 //! [`DIAGNOSTICS`] field for field, and the codes the door raises (its Statement's diagnostic ids,
 //! each spelled `BUSBAR-NNNN` so the host's log resolves its catalog entry) equal to the codes
 //! [`DIAGNOSTICS`] holds. A code is REGISTERED, never renumbered; a code nothing raises is not

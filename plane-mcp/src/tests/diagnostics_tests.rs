@@ -113,46 +113,41 @@ fn every_live_entry_documents_meaning_and_action() {
     }
 }
 
-/// THE PLANE'S `declares.json` IS ITS CATALOG: the static declared metadata the root reads for this
-/// linked plugin (its `declares` section: every code this plane raises) states exactly the entries
-/// [`DIAGNOSTICS`] holds, field for field, so the two cannot drift — and the plane's breaker fact.
+/// THE REPO'S `docs/diagnostics.json` IS ITS CATALOG: it states exactly the entries [`DIAGNOSTICS`] holds,
+/// field for field (number, slug, title, summary, action, since, retired), so the two cannot drift.
 #[test]
-fn the_declares_file_states_the_catalog() {
-    let declared: serde_json::Value =
-        serde_json::from_str(crate::DECLARES).expect("declares.json is JSON");
+fn the_docs_file_states_the_catalog() {
+    let declared: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../docs/diagnostics.json"))
+            .expect("docs/diagnostics.json is a JSON array");
     let want: Vec<serde_json::Value> = DIAGNOSTICS
         .iter()
         .map(|d| {
             serde_json::json!({
-                "code": d.code,
+                "code": format!("BUSBAR-busbar-plane-mcp-{:04}", d.code),
+                "number": d.code,
+                "plugin": "busbar-plane-mcp",
                 "slug": d.slug,
                 "title": d.title,
-                "severity": d.severity.as_str(),
                 "summary": d.summary,
                 "action": d.action,
                 "since": d.since,
+                "retired": d.retired,
             })
         })
         .collect();
-
-    let whole = serde_json::json!({
-        "breaker": { "bench_below_trip_threshold": false },
-        "diagnostics": want,
-        "needs": ["http", "stdio"],
-    });
     assert_eq!(
         declared,
-        whole,
-        "declares.json drifted from the catalog; expected:\n{}",
-        serde_json::to_string_pretty(&whole).unwrap()
+        want,
+        "docs/diagnostics.json drifted from the catalog; expected:\n{}",
+        serde_json::to_string_pretty(&want).unwrap()
     );
 }
 
 /// THE DECLARED CODES ARE THE RAISED CODES: every diagnostic the door can raise is one of its
-/// Statement's diagnostic ids (`out.diag` indexes them), each spelled `BUSBAR-NNNN` so the host's
-/// log resolves its catalog entry, and the set of those codes equals the set `declares.json`
-/// states. A declared code nothing raises, or a raised one nothing declares, fails here; so does a
-/// retired entry.
+/// Statement's diagnostic ids (`out.diag` indexes them), each spelled `BUSBAR-NNNN` until the SDK door
+/// replaces the Statement, and the set of those numbers equals `describe::ERRORS`. A declared code
+/// nothing raises, or a raised one nothing declares, fails here; so does a retired entry.
 #[test]
 fn the_declared_codes_are_exactly_the_raised_codes() {
     let names = crate::plane_door::exchange_observations::DIAG_NAMES;
@@ -169,20 +164,11 @@ fn the_declared_codes_are_exactly_the_raised_codes() {
                 .unwrap_or_else(|| panic!("the raised diagnostic `{name}` names no catalog code"))
         })
         .collect();
-    let declared: serde_json::Value =
-        serde_json::from_str(crate::DECLARES).expect("declares.json is JSON");
-    let declared: std::collections::BTreeSet<u16> = declared["diagnostics"]
-        .as_array()
-        .expect("declares.json states its diagnostics")
-        .iter()
-        .map(|d| {
-            u16::try_from(d["code"].as_u64().expect("a declared code is a number"))
-                .expect("a declared code fits a u16")
-        })
-        .collect();
+    let declared: std::collections::BTreeSet<u16> =
+        crate::describe::ERRORS.iter().copied().collect();
     assert_eq!(
         raised, declared,
-        "declares.json states other codes than the door raises"
+        "describe::ERRORS states other codes than the door raises"
     );
     assert!(
         DIAGNOSTICS.iter().all(|d| !d.retired),
