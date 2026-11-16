@@ -10,6 +10,8 @@ pub(crate) fn everyone(_: &str, _: &str) -> bool {
 
 /// The plane's vocabulary against the conformance battery (the plugin crate's `tests/both_ways.rs`).
 mod battery_vocabulary_tests;
+/// The declared describe tables and the diagnostics catalog file.
+mod describe_tests;
 /// The plane's own declarations agree with each other (`tests/declarations_agree.rs`).
 mod digest_pin_tests;
 /// A failed host clock prevents minting and opening sealed request state.
