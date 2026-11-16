@@ -151,7 +151,7 @@ fn red_initialize_declares_no_stateless_only_capability() {
     assert_eq!(r["serverInfo"]["name"], "busbar");
     let caps = r["capabilities"].as_object().unwrap();
     let mut keys: Vec<&str> = caps.keys().map(String::as_str).collect();
-    keys.sort();
+    keys.sort_unstable();
     assert_eq!(
         keys,
         ["completions", "logging", "prompts", "resources", "tools"]

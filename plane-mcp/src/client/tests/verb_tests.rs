@@ -28,7 +28,7 @@ fn every_variant_appears_in_all_exactly_once() {
     );
     let mut names: Vec<&str> = all.iter().map(UpstreamVerb::method).collect();
     let before = names.len();
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     assert_eq!(
         before,

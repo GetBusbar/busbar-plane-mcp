@@ -27,7 +27,8 @@ fn another_owner_is_unaffected_by_a_full_one() {
     let _full: Vec<Slot> = (0..MAX_STREAMS_PER_OWNER)
         .map(|_| streams.hold("alice").expect("within the quota"))
         .collect();
-    assert!(streams.hold("bob").is_some());
+    let bob = streams.hold("bob");
+    assert!(bob.is_some());
     assert_eq!(streams.held_by("bob"), 1);
 }
 

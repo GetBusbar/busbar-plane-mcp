@@ -143,7 +143,7 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        id: String,
+        id: &str,
         rec: &SessionRec,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
@@ -153,14 +153,14 @@ impl Mcp {
         };
         wire::store_caller(
             out,
-            &sessions::session_key(&id),
+            &sessions::session_key(id),
             &rec.encode(),
             sessions::SESSION_TTL_S,
         )?;
         wire::respond_stream(out)?;
         s.stage = Stage::Answered;
         s.responded = true;
-        wire::detach(out, sessions::SESSION_TTL_S, &id)?;
+        wire::detach(out, sessions::SESSION_TTL_S, id)?;
         wire::wake_at(out, h.mono_ns().saturating_add(TICK_NS))?;
         // A client reconnecting with the id of the last event it saw is replayed what followed it on that
         // stream (from the records each event was kept in), and the stream goes on numbering after it.
@@ -176,13 +176,13 @@ impl Mcp {
         };
         let mut hc = HeldCall::new(
             Held::new(slot, h.mono_ns()).numbered(nonce.clone(), next),
-            id.clone(),
+            crate::cold::text(id),
             false,
             rec.subs.clone(),
         );
         if let Some((_, last)) = resumed {
             let limit = u32::try_from(held::REPLAY_MAX).unwrap_or(u32::MAX);
-            wire::lookup_prefix_caller(out, &held::replay_prefix(&id, &nonce), limit)?;
+            wire::lookup_prefix_caller(out, &held::replay_prefix(id, &nonce), limit)?;
             hc.replay = Some(last);
         }
         s.hold = Some(hc);

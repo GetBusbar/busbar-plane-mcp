@@ -201,14 +201,14 @@ pub fn answer(
          `tools.{server}.grants.{kind}: true` if the operator intends this server to put \
          that ask to its callers."
     ));
-    Some(refused(id, "ask_ungranted", message))
+    Some(refused(id, "ask_ungranted", &message))
 }
 
 /// A REFUSAL of an ask of the child's own: `-32001`, `message`, and the audit reason word in `data`.
-pub fn refused(id: &serde_json::Value, reason: &str, message: String) -> serde_json::Value {
+pub fn refused(id: &serde_json::Value, reason: &str, message: &str) -> serde_json::Value {
     let data = crate::cold::object1("reason", crate::cold::string(reason));
     let id = id.clone();
-    error_body(id, ASK_REFUSED, &message, Some(data))
+    error_body(id, ASK_REFUSED, message, Some(data))
 }
 
 /// The `-32601` a child gets for a request busbar does not implement: answered, never dropped (a
