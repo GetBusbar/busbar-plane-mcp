@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The hook projection of a `tools/call`: one `user` turn whose text is the arguments as JSON, the size facts
+//! beside it, and a hook's REWRITE of that conversation read back as the call's arguments.
+
+use serde_json::{json, Value};
+
+use crate::projection::project;
+
+fn call(arguments: Value) -> Value {
+    json!({ "name": "files_read", "arguments": arguments })
+}
+
+#[test]
+fn a_tool_call_is_one_user_turn_of_its_arguments() {
+    let arguments = json!({ "path": "/tmp/a" });
+    let projection = project(&call(arguments.clone())).expect("a tools/call");
+    let conversation: Value = serde_json::from_slice(&projection.conversation).unwrap();
+    assert_eq!(
+        conversation,
+        json!({ "messages": [ { "role": "user", "content": arguments.to_string() } ] })
+    );
+    assert_eq!(projection.messages, 1);
+    assert_eq!(projection.tools, 1);
+    assert_eq!(projection.system_chars, 0);
+    assert_eq!(
+        projection.total_chars,
+        arguments.to_string().chars().count() as u64
+    );
+}
+
+#[test]
+fn a_call_with_no_arguments_projects_the_empty_object() {
+    let projection = project(&json!({ "name": "files_read" })).expect("a tools/call");
+    let conversation: Value = serde_json::from_slice(&projection.conversation).unwrap();
+    assert_eq!(conversation["messages"][0]["content"], "{}");
+}
+
+#[test]
+fn anything_that_is_not_a_named_call_has_no_projection() {
+    assert!(project(&json!({ "arguments": {} })).is_none());
+    assert!(project(&json!({ "name": 3 })).is_none());
+    assert!(project(&json!(null)).is_none());
+}
+
+#[test]
+fn the_projection_is_what_a_rewrite_is_read_back_from() {
+    let arguments = json!({ "path": "/tmp/a", "n": [1, 2] });
+    let projection = project(&call(arguments.clone())).unwrap();
+    let mut request = json!({ "method": "tools/call", "params": call(json!({})) });
+    crate::call::rewritten(&mut request, &projection.conversation)
+        .expect("the projection reads back");
+    assert_eq!(request["params"]["arguments"], arguments);
+}

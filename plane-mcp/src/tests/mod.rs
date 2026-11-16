@@ -10,6 +10,8 @@ pub(crate) fn everyone(_: &str, _: &str) -> bool {
 
 /// The operator trust verbs, the sighting and the hiding of quarantined tools.
 mod admin_tests;
+/// The hook projection of a tools/call.
+mod projection_tests;
 /// The declared describe tables and the diagnostics catalog file.
 mod describe_tests;
 /// The stdio client leg against busbar's method inventory (`tests/method_inventory.rs`).
