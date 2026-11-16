@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, LookupHit};
-use busbar_plugin_abi::records::{Out, Records};
+use busbar_plugin_abi::records::{Out, Records, Writer};
 use serde_json::Value;
 
 use super::{wait, Call, Stage};
