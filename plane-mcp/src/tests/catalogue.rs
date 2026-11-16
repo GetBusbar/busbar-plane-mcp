@@ -237,14 +237,26 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
       "fs": {
         "url": "https://mcp.example/fs",
         "pin": {"mechanism": "unpinned"},
-        "apps": {"enabled": true},
+        "upstream_credentials": "connection",
+        "oauth": {"issuer":"https://issuer.test", "resource":"https://mcp.example/fs", "client_id":"public", "redirect_uri":"https://client.test/cb", "authorization_endpoint":"https://issuer.test/authorize", "token_endpoint":"https://issuer.test/token"},
+        "apps": {"enabled": true, "resources": {"ui://dash/index.html": {"ui": {}}}},
         "tools_allow": {
           "dash": {"schema_hash": "sha256:aa", "meta": {"ui": {"resourceUri": "ui://dash/index.html", "visibility": ["app"]}}},
           "read": {"schema_hash": "sha256:bb"}
         }
       }
     }"#;
-    let c = catalogue(1, APPS);
+    let mut apps: Value = serde_json::from_slice(APPS).unwrap();
+    let hash = crate::apps::digest(
+        "dash",
+        "",
+        &json!({}),
+        Some(&apps["fs"]["tools_allow"]["dash"]["meta"]),
+        false,
+    )
+    .unwrap();
+    apps["fs"]["tools_allow"]["dash"]["schema_hash"] = hash.into();
+    let c = catalogue(1, &serde_json::to_vec(&apps).unwrap());
     let listed = |app_sees: bool, hide_dash: bool| {
         names(
             &read(c.tools_list_seen(
