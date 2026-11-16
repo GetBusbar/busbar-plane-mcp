@@ -34,7 +34,7 @@ pub(crate) fn map_keys_sorted() -> bool {
 pub const RESULT_TYPE_INPUT_REQUIRED: &str = "input_required";
 
 /// THE DISCOVERY PATH FOR A GIVEN MOUNT (RFC 9728: the well-known segment, then the mount).
-#[must_use]
+#[cfg(test)]
 pub fn protected_resource_metadata_path(mount_path: &str) -> String {
     let path: String = format!("/.well-known/oauth-protected-resource{mount_path}");
     path
@@ -84,9 +84,6 @@ pub const CODE_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 /// A policy said no. The first code in JSON-RPC's implementation-defined server-error range,
 /// because every reserved code is wrong for a specific reason.
 pub const CODE_REFUSED: i64 = -32000;
-/// The server this call would have reached could not be reached — the call NEVER HAPPENED, which
-/// is why it is an extension rather than `-32603` (busbar broke) or `-32602` (the caller erred).
-pub const CODE_UPSTREAM_UNAVAILABLE: i64 = -32030;
 
 /// THE METHODS THIS DIALECT DISPATCHES. A method absent from here takes the `-32601` / `404` arm.
 pub const IMPLEMENTED_METHODS: &[&str] = &[

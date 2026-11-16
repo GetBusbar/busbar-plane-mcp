@@ -17,10 +17,6 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod adapt;
 mod admin;
 // busbar:request-path
@@ -38,10 +34,6 @@ mod admin;
         clippy::allow_attributes,
         clippy::allow_attributes_without_reason
     )
-)]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod answer;
 // busbar:request-path
@@ -65,10 +57,6 @@ mod apps;
 mod apps_flow;
 /// The argument half of the dispatch SSRF guard: a schema-aware walk judging every URL and
 /// host a call's arguments carry.
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod argguard;
 // busbar:request-path
 #[cfg_attr(
@@ -85,10 +73,6 @@ mod argguard;
         clippy::allow_attributes,
         clippy::allow_attributes_without_reason
     )
-)]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod ask;
 // busbar:request-path
@@ -107,17 +91,9 @@ mod ask;
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod call;
 /// What the plane keeps per line carrier: its revision, its live asks, its subscriptions.
 mod carrier;
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod catalogue;
 // busbar:request-path
 #[cfg_attr(
@@ -134,10 +110,6 @@ mod catalogue;
         clippy::allow_attributes,
         clippy::allow_attributes_without_reason
     )
-)]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod checks;
 /// A stdio member's own requests while a call is outstanding, and what a relayed exchange hands over.
@@ -158,10 +130,6 @@ mod child;
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod client;
 // busbar:request-path
 #[cfg_attr(
@@ -178,10 +146,6 @@ mod client;
         clippy::allow_attributes,
         clippy::allow_attributes_without_reason
     )
-)]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod codec;
 /// The caller-connection verbs over core's `CONNECT`.
@@ -207,10 +171,6 @@ mod roots;
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod identity;
 /// The upstream session ladder: a member that refuses the stateless revision is reached by opening a session.
 mod ladder;
@@ -234,16 +194,8 @@ mod migrate;
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod revision;
 // busbar:request-path
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod reads;
 #[cfg_attr(
     not(test),
@@ -259,10 +211,6 @@ mod reads;
         clippy::allow_attributes,
         clippy::allow_attributes_without_reason
     )
-)]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod sanitize;
 /// The `Plane` impl: one MCP request is one `Call`.
@@ -305,10 +253,6 @@ mod listen_flow;
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod statement;
 /// `subscriptions/listen`'s state machine.
 mod subscribe;
@@ -330,10 +274,6 @@ mod task_flow;
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod tool_arrival;
 // busbar:request-path
 #[cfg_attr(
@@ -350,10 +290,6 @@ mod tool_arrival;
         clippy::allow_attributes,
         clippy::allow_attributes_without_reason
     )
-)]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod tool_claims;
 // busbar:request-path
@@ -372,10 +308,6 @@ mod tool_claims;
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod tool_ops;
 // busbar:request-path
 #[cfg_attr(
@@ -393,17 +325,9 @@ mod tool_ops;
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod tool_scope;
 /// SEP-2663 tasks on core's records: the task's state, shapes and transitions, pure.
 mod tool_tasks;
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod tools_config;
 /// What a registered server was last seen to offer, judged against what was approved, and the admin views.
 mod trust;

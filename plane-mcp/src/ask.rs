@@ -826,26 +826,6 @@ pub fn relay_state_for(
     })
 }
 
-/// A RELAYED ASK'S STATE, presented on the task path's retry (the continuation `tasks/update` nests):
-/// opened, matched to the principal, the call and the generation it was sealed under, and spent
-/// once.
-pub fn open_relayed(
-    blob: &str,
-    bind: Bind<'_>,
-    args_digest: &str,
-    seal: &mut dyn Seal,
-) -> Result<UpstreamLeg, Rejected> {
-    let opened = seal.open(blob)?;
-    let Some(leg) = opened.upstream.clone() else {
-        return Err(Rejected::WrongRequest);
-    };
-    opened.matches(bind, args_digest)?;
-    if !seal.redeem(&opened.nonce, opened.expires_at(), bind.now) {
-        return Err(Rejected::AlreadySpent);
-    }
-    Ok(leg)
-}
-
 /// THE UPSTREAM'S `InputRequiredResult`, RELAYED: its result as it came (`inputRequests` verbatim),
 /// its own `requestState` replaced by busbar's sealed `state`.
 #[must_use]

@@ -90,7 +90,8 @@ pub(crate) const OP_CONNECTION_REVOKE: OpClassId = OpClassId::new("connection_re
 pub(crate) const OP_CONNECTION_DISCOVER: OpClassId = OpClassId::new("connection_discover");
 
 /// Every operation class this plane's units can be, in declaration order.
-pub const OP_CLASSES: &[OpClassId] = &[
+#[cfg(test)]
+pub(crate) const OP_CLASSES: &[OpClassId] = &[
     OP_DISCOVER,
     OP_TOOLS_LIST,
     OP_TOOL_CALL,

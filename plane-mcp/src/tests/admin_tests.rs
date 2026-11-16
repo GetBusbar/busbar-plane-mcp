@@ -191,6 +191,12 @@ fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
     assert!(failed(302, b"").contains("redirect"));
     let duplicate = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a"},{"name":"a"}]}}"#;
     assert!(failed(200, duplicate).contains("repeats"));
+    let paged =
+        br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a"}],"nextCursor":"page-2"}}"#;
+    assert!(
+        failed(200, paged).contains("paginated"),
+        "a first page is never taken for the whole catalogue"
+    );
 }
 
 #[test]

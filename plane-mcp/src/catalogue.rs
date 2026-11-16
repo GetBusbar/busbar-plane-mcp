@@ -382,15 +382,6 @@ impl Catalogue {
         self.tools.get(published)
     }
 
-    /// The entry of the tool the upstream spells `bare` on `server` (a pool member's own twin of a
-    /// tool called on another member), whatever it is published as.
-    #[must_use]
-    pub fn tool_on(&self, server: &str, bare: &str) -> Option<&ToolEntry> {
-        self.tools
-            .values()
-            .find(|t| t.server == server && t.tool == bare)
-    }
-
     /// Every tool registration `server` publishes, whoever asks, in published-name order: the items
     /// a live re-fetch of that server sights on the kernel's trust book.
     pub fn tools_of<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a ToolEntry> + 'a {

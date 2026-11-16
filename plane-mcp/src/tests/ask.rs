@@ -518,66 +518,6 @@ fn a_childs_relayed_ask_is_answered_whole_by_the_caller_and_spent_once() {
     );
 }
 
-/// THE TASK PATH'S RETRY: the state `tasks/update` carries back is opened, bound to
-/// its principal and call, and spent once; a forged state, a spent one, another caller's, and a
-/// state of busbar's own ask (no upstream leg) are refused.
-#[test]
-fn a_tasks_relayed_state_opens_once_for_its_caller_and_call() {
-    let mut seal = Plain::default();
-    let leg = UpstreamLeg {
-        member: "fs".to_owned(),
-        state: Some(json!("theirs")),
-        round: 1,
-        child: None,
-        answers: None,
-    };
-    let state = relay_state_for(bind("k"), "d", leg.clone(), 86_400, &mut seal).expect("sealed");
-
-    let later = Bind {
-        now: 100 + 86_000,
-        ..bind("k")
-    };
-    assert_eq!(open_relayed(&state, later, "d", &mut seal), Ok(leg));
-    assert_eq!(
-        open_relayed(&state, bind("k"), "d", &mut seal),
-        Err(Rejected::AlreadySpent)
-    );
-    let mut fresh = Plain::default();
-    assert_eq!(
-        open_relayed(&state, bind("other"), "d", &mut fresh),
-        Err(Rejected::WrongPrincipal)
-    );
-    assert_eq!(
-        open_relayed(&state, bind("k"), "e", &mut fresh),
-        Err(Rejected::WrongRequest)
-    );
-    assert_eq!(
-        open_relayed("forged", bind("k"), "d", &mut fresh),
-        Err(Rejected::BadSignature)
-    );
-    let own = seal
-        .mint(&AskState {
-            principal: "k".into(),
-            method: "tools/call".into(),
-            capability: "fs_confirm".into(),
-            args_digest: "d".to_owned(),
-            generation: 1,
-            round: 0,
-            nonce: "own".to_owned(),
-            issued_at: 100,
-            ttl_secs: 300,
-            roots_epoch: None,
-            upstream: None,
-            answers: None,
-        })
-        .expect("sealed");
-    assert_eq!(
-        open_relayed(&own, bind("k"), "d", &mut fresh),
-        Err(Rejected::WrongRequest),
-        "busbar's own ask is not a relayed one"
-    );
-}
-
 /// THE LAST ROUND'S ANSWER (BUSBAR-1.6.0 spec lines 379-390, the ask's gate; ask.rs's promise that a
 /// caller cannot strip the operator's confirmation gate): the state minted for the final round,
 /// re-sent with no `inputResponses` (or an empty map), is refused as unanswered and does not
