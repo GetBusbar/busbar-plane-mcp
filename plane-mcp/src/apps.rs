@@ -402,8 +402,8 @@ pub(crate) fn resource_result(
 /// Whether `expected` is `sha256:` then the lower-case hex SHA-256 of `bytes`, compared in place.
 fn digest_is(expected: &str, bytes: &[u8]) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let digest = digest.as_ref();
+    let digest = busbar_contract::crypto::sha256(bytes);
+    let digest = digest.as_slice();
     expected.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 2 * digest.len()
             && hex.as_bytes().chunks_exact(2).zip(digest).all(|(pair, b)| {

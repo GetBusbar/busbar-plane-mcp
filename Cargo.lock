@@ -304,7 +304,6 @@ dependencies = [
  "indexmap",
  "jsonschema",
  "percent-encoding",
- "ring",
  "serde",
  "serde_json",
  "tracing",

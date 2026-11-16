@@ -400,9 +400,9 @@ struct Converted {
 /// The catalogue generation of one settings bag: the first eight bytes of its SHA-256, so an ask state
 /// minted under one catalogue is refused under another and survives a reload that changed nothing.
 fn generation_of(bag: &[u8]) -> u64 {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bag);
+    let digest = busbar_contract::crypto::sha256(bag);
     let mut word = [0u8; 8];
-    word.copy_from_slice(&digest.as_ref()[..8]);
+    word.copy_from_slice(&digest[..8]);
     u64::from_be_bytes(word)
 }
 
