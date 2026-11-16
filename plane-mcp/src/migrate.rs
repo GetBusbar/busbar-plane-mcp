@@ -368,3 +368,33 @@ fn upstream_of(def: &Map<String, Value>) -> Value {
     }
     Value::Object(up)
 }
+
+#[cfg(test)]
+mod declared_tests {
+    use super::*;
+
+    #[test]
+    fn conversion_keeps_core_fields_in_the_registration_without_fragments() {
+        let settled = settle(
+            br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}"#,
+        )
+        .expect("legacy");
+        let config: Value = serde_json::from_slice(&settled.config.expect("CONFIG")).expect("JSON");
+        assert_eq!(config["servers"]["files"]["url"], "https://mcp.example/mcp");
+        assert!(settled.upstreams.is_empty());
+        assert!(settled.section.servers["files"].url.is_empty());
+    }
+
+    #[test]
+    fn canonical_open_always_returns_normalized_config() {
+        let settled = settle(br#"{"format":2,"servers":{"files":{"core_upstream":true,"pin":{"mechanism":"unpinned"}}}}"#).expect("visible bag");
+        assert!(settled.config.is_some());
+    }
+
+    #[test]
+    fn split_client_identity_refuses_with_bundle_guidance() {
+        let error = settle(br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"},"client_identity":{"cert":{"module":"file","settings":{"path":"/cert"}},"key":{"module":"file","settings":{"path":"/key"}}}}}"#).expect_err("split identity");
+        assert!(error.text().contains("files"));
+        assert!(error.text().contains("one secret reference"));
+    }
+}
