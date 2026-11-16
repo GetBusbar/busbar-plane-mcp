@@ -224,6 +224,11 @@ fn current(mut top: Map<String, Value>, format: Option<u64>) -> Result<Settled, 
 }
 
 fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
+    // Host-injected values are not registrations in an unstamped bag.
+    let public_url = top
+        .remove("public_url")
+        .and_then(|value| value.as_str().map(str::to_owned));
+    top.remove("caller_upstreams");
     // The 1.5.x bag is the section itself; a host that wrapped it as `{tools: <section>, mcp: <block>}` is read
     // the same way. A server named `tools` is told apart by its `pin`.
     let wrapped = !top.is_empty()
@@ -352,7 +357,7 @@ fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
         config,
         upstreams,
         section,
-        public_url: None,
+        public_url,
         caller_upstreams,
         resource,
     })
@@ -494,5 +499,18 @@ mod registration_policy_tests {
         );
         assert!(config["servers"]["files"].get("program").is_none());
         assert!(s.section.servers["files"].command.is_none());
+    }
+}
+
+#[cfg(test)]
+mod injected_conversion_tests {
+    #[test]
+    fn host_values_are_not_legacy_registrations() {
+        let settled = super::settle(br#"{"public_url":"https://gateway.example","caller_upstreams":[],"tools":{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}}"#).expect("wrapped legacy with host values");
+        assert_eq!(
+            settled.public_url.as_deref(),
+            Some("https://gateway.example")
+        );
+        assert!(settled.section.servers.contains_key("files"));
     }
 }
