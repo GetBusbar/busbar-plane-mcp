@@ -221,6 +221,8 @@ mod sanitize;
     )
 )]
 mod session;
+/// The session revisions on records: arrival rules, the session record, lowering and the legacy stream's words.
+mod sessions;
 // busbar:request-path
 #[cfg_attr(
     not(test),

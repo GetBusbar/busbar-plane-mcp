@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE SESSION REVISIONS (2024-11-05, 2025-06-18, 2025-11-25) ON RECORDS: how a request is read as
+//! a session's, what a session is, and the words of the legacy event stream.
+//!
+//! The plane keeps no session table: a session is one record in the caller's scope (`ses/<id>`,
+//! `LK_CALLER`), so a session another caller presents is simply not found, a replica that did not
+//! open it reads it back, and its idle expiry is the record's TTL, renewed by every message. The
+//! `2024-11-05` event stream is a detached response whose answers arrive as mailbox records
+//! (`lg/<id>/<order>`) that the stream session collects on its signal and on its poll tick. Pure:
+//! the flows that write the records are `session.rs`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::adapt::{self, PostKind, SessionMethod};
+use crate::revision::{self, Revision};
+use crate::tool_arrival::Refusal;
+
+/// How long a session lives without a message, in seconds (the record's TTL, renewed per message).
+pub(crate) const SESSION_TTL_S: u64 = 30 * 60;
+/// How long an answer waits in a legacy stream's mailbox for the stream to collect it.
+pub(crate) const MAILBOX_TTL_S: u64 = 300;
+/// How often a legacy stream looks at its mailbox when no signal came (another replica's answer).
+pub(crate) const POLL_NS: u64 = 1_000_000_000;
+/// The most mailbox answers one poll collects (a full poll polls again at once).
+pub(crate) const POLL_LIMIT: u32 = 16;
+/// The most resources one session subscribes to.
+pub(crate) const MAX_SUBSCRIPTIONS: usize = 256;
+/// The ceiling on one subscribed uri, in bytes.
+pub(crate) const MAX_URI_BYTES: usize = 2048;
+
+/// The status of a session that is not the caller's (unknown, ended, expired, or another owner's).
+pub(crate) const STATUS_NOT_FOUND: u32 = 404;
+/// The status of a session request whose version header disagrees with its session.
+pub(crate) const STATUS_BAD_REQUEST: u32 = 400;
+/// The status of a verb a session's endpoint does not serve as it came.
+pub(crate) const STATUS_METHOD_NOT_ALLOWED: u32 = crate::statement::STATUS_METHOD_NOT_ALLOWED;
+
+/// The key suffix of the mailbox entry that tells a legacy stream its session ended.
+const END_SUFFIX: &str = "~end";
+
+/// The record key of one session.
+pub(crate) fn session_key(id: &str) -> String {
+    format!("ses/{id}")
+}
+
+/// The key prefix of one legacy stream's mailbox.
+pub(crate) fn mailbox_prefix(id: &str) -> String {
+    format!("lg/{id}/")
+}
+
+/// The key of one mailbox answer: ordered by the clock, then by a per-call salt and sequence.
+pub(crate) fn mailbox_key(id: &str, now_ns: u64, salt: &str, seq: u32) -> String {
+    format!("lg/{id}/{now_ns:020}-{salt}-{seq:04}")
+}
+
+/// The key of the mailbox entry that ends a legacy stream.
+pub(crate) fn mailbox_end_key(id: &str) -> String {
+    format!("lg/{id}/{END_SUFFIX}")
+}
+
+/// Whether a mailbox key is the end entry.
+pub(crate) fn is_end_key(key: &str) -> bool {
+    key.ends_with(END_SUFFIX)
+}
+
+/// 128 bits as 32 lower-case hex digits: a session id.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    todo!()
+}
+
+/// Whether `id` is the shape [`hex`] of 16 bytes writes (anything else is no session, and never a key).
+pub(crate) fn valid_id(id: &str) -> bool {
+    todo!()
+}
+
+/// What a session is: its revision, how it is carried, and the two things its own verbs keep.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SessionRec {
+    /// The revision's wire string.
+    pub v: String,
+    /// Carried on the `2024-11-05` event stream (its messages arrive at the message address).
+    #[serde(default)]
+    pub legacy: bool,
+    /// The log level `logging/setLevel` set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
+    /// The resources `resources/subscribe` named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subs: Vec<String>,
+}
+
+impl SessionRec {
+    /// A new session at `revision`.
+    pub(crate) fn new(revision: Revision, legacy: bool) -> Self {
+        SessionRec {
+            v: revision.wire().to_owned(),
+            legacy,
+            log: None,
+            subs: Vec::new(),
+        }
+    }
+
+    /// The revision, `None` for a record naming one this plane does not implement.
+    pub(crate) fn revision(&self) -> Option<Revision> {
+        Revision::parse(&self.v)
+    }
+
+    /// The record's value.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    /// Reads a record's value back.
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
+    }
+}
+
+/// How a session's message reached the plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Carriage {
+    /// The endpoint, the session named in `Mcp-Session-Id`.
+    Endpoint,
+    /// The `2024-11-05` message address, the session named in its query.
+    Address,
+}
+
+/// What a request on a session is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// A message POSTed into the session.
+    Message,
+    /// The session's end.
+    Delete,
+}
+
+/// What one arrival on the endpoint is, before any record is read.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Arrival {
+    /// Not a session's: the stateless revision, carried as before.
+    Stateless,
+    /// `initialize`: opens a session.
+    Open {
+        /// The request id.
+        id: Value,
+        /// The revision the client asked for.
+        requested: Option<String>,
+    },
+    /// A malformed opening message.
+    Rejected(Refusal),
+    /// An opening notification: accepted, no session.
+    Notice,
+    /// A request in a session: read the record first.
+    Session {
+        /// The session id (a well-formed one).
+        id: String,
+        /// How it arrived.
+        carriage: Carriage,
+        /// The `MCP-Protocol-Version` the request carried.
+        header: Option<String>,
+        /// What it asks.
+        then: Then,
+    },
+    /// A session id no record could hold: unknown.
+    Unknown,
+    /// The `2024-11-05` client's GET: open its event stream.
+    OpenStream,
+    /// A verb the endpoint does not serve as it came.
+    NotAllowed,
+}
+
+/// READ ONE ARRIVAL on the endpoint. `session` is the `Mcp-Session-Id` header, `version` the
+/// `MCP-Protocol-Version` header, `accept` the `Accept` header, `query` the request's query string.
+pub(crate) fn arrive(
+    verb: &str,
+    query: &str,
+    accept: Option<&str>,
+    session: Option<&str>,
+    version: Option<&str>,
+    body: Option<&Value>,
+) -> Arrival {
+    todo!()
+}
+
+/// Whether the session record may be served on this carriage and header: the address carries exactly
+/// the legacy sessions, the endpoint carries the rest, and a version header that names another
+/// revision than the session's is a `400` (an absent one never is).
+pub(crate) fn admits(
+    rec: &SessionRec,
+    carriage: Carriage,
+    header: Option<&str>,
+) -> Result<Revision, u32> {
+    todo!()
+}
+
+/// What a message in a session is.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Step {
+    /// A notification or a client's response: accepted (`202`), never answered.
+    Accepted,
+    /// `ping`: an empty result.
+    Ping(Value),
+    /// A request the one dispatch answers, already raised into the stateless shape.
+    Dispatch(Box<Value>),
+    /// `initialize` on the address: the legacy handshake, answered from the discovery document.
+    Initialize {
+        /// The request id.
+        id: Value,
+    },
+    /// A verb of the session's own state.
+    State {
+        /// The request id.
+        id: Value,
+        /// The method.
+        method: String,
+        /// The request's `params`.
+        params: Option<Value>,
+    },
+    /// Refused: the session revisions do not define it, or it is malformed.
+    Refuse(Refusal),
+}
+
+/// Reads one message of a session. `legacy` = it arrived at the message address.
+pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
+    todo!()
+}
+
+/// What a session's own verb did to its record, and the answer it gives.
+pub(crate) fn state_verb(
+    rec: &mut SessionRec,
+    id: &Value,
+    method: &str,
+    params: Option<&Value>,
+) -> Result<Vec<u8>, Refusal> {
+    todo!()
+}
+
+/// A JSON-RPC answer whose result is the empty object.
+pub(crate) fn empty_result(id: &Value) -> Vec<u8> {
+    busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), b"{}")
+}
+
+/// The `initialize` answer for `id`, at `revision`, from the discovery answer's bytes: `None` when
+/// that answer is not a result.
+pub(crate) fn initialize_answer(
+    id: &Value,
+    discovery: &[u8],
+    revision: Revision,
+) -> Option<Vec<u8>> {
+    todo!()
+}
+
+/// The status and body a session's client receives for one dispatch answer: the result in the session
+/// revision's shape (one it cannot carry becomes an error), every JSON-RPC answer at `200` but a
+/// malformed message, which keeps its refusal status.
+pub(crate) fn lowered(status: u32, body: &[u8]) -> (u32, Vec<u8>) {
+    todo!()
+}
+
+/// One answer as the event the legacy stream carries it in.
+pub(crate) fn message_event(body: &[u8]) -> String {
+    adapt::frame(
+        None,
+        Some(adapt::EVENT_MESSAGE),
+        &String::from_utf8_lossy(body),
+    )
+}
+
+/// The legacy stream's opening bytes: the event that names the message address.
+pub(crate) fn opening_event(mount_path: &str, session: &str) -> String {
+    adapt::endpoint_event(mount_path, session)
+}
+
+#[cfg(test)]
+#[path = "tests/sessions.rs"]
+mod tests;
