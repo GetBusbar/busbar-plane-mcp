@@ -35,7 +35,6 @@
 //! a child's argument vector, which is config-only.
 
 use super::jsonrpc::{envelope, OutboundRequest};
-use crate::codec::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
 /// ONE METHOD BUSBAR SENDS TO AN UPSTREAM, with its parameters.
 ///
@@ -76,13 +75,14 @@ impl UpstreamVerb {
     /// Split that way so no variant can forget the revision's required `_meta`.
     fn params(&self) -> serde_json::Value {
         match self {
-            UpstreamVerb::Discover => serde_json::json!({}),
-            UpstreamVerb::Initialize { client_version } => serde_json::json!({
-                "protocolVersion": crate::revision::SESSION_REVISIONS[0].wire(),
-                "capabilities": {},
-                "clientInfo": { "name": "busbar", "version": client_version },
-            }),
-            UpstreamVerb::NotificationsInitialized => serde_json::json!({}),
+            UpstreamVerb::Discover | UpstreamVerb::NotificationsInitialized => {
+                crate::cold::empty_object()
+            }
+            UpstreamVerb::Initialize { client_version } => crate::cold::initialize_params(
+                crate::revision::SESSION_REVISIONS[0].wire(),
+                crate::cold::empty_object(),
+                client_version,
+            ),
         }
     }
 
@@ -98,11 +98,8 @@ impl UpstreamVerb {
         let mut params = self.params();
         if let Some(obj) = params.as_object_mut() {
             obj.insert(
-                "_meta".to_string(),
-                serde_json::json!({
-                    META_PROTOCOL_VERSION: PROTOCOL_VERSION,
-                    META_CLIENT_CAPABILITIES: {},
-                }),
+                crate::cold::text("_meta"),
+                crate::cold::request_meta(crate::cold::empty_object()),
             );
         }
         let method = self.method();

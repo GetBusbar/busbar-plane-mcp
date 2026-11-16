@@ -24,8 +24,8 @@ pub(crate) fn map_keys_sorted() -> bool {
     static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SORTED.get_or_init(|| {
         let mut probe = serde_json::Map::new();
-        probe.insert("b".to_string(), serde_json::Value::Null);
-        probe.insert("a".to_string(), serde_json::Value::Null);
+        probe.insert(crate::cold::text("b"), serde_json::Value::Null);
+        probe.insert(crate::cold::text("a"), serde_json::Value::Null);
         probe.keys().next().map(String::as_str) == Some("a")
     })
 }
@@ -126,17 +126,16 @@ pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
         m.get(META_LOGGING_LEVEL).is_some() || m.get("progressToken").is_some_and(|t| !t.is_null())
     });
     out.push((
-        "accept".to_string(),
-        if wants_stream {
+        crate::cold::text("accept"),
+        crate::cold::text(if wants_stream {
             "text/event-stream, application/json"
         } else {
             "application/json, text/event-stream"
-        }
-        .to_string(),
+        }),
     ));
     if let Some(method) = value.get("method").and_then(serde_json::Value::as_str) {
         out.push((
-            H_MCP_METHOD.to_string(),
+            crate::cold::text(H_MCP_METHOD),
             crate::client::jsonrpc::encode_sentinel(method),
         ));
         if let Some(name) = name_source_of(method)
@@ -144,7 +143,7 @@ pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
             .and_then(serde_json::Value::as_str)
         {
             out.push((
-                H_MCP_NAME.to_string(),
+                crate::cold::text(H_MCP_NAME),
                 crate::client::jsonrpc::encode_sentinel(name),
             ));
         }
@@ -154,7 +153,10 @@ pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
         .and_then(serde_json::Value::as_str)
         .filter(|v| !v.is_empty())
     {
-        out.push((H_PROTOCOL_VERSION.to_string(), version.to_string()));
+        out.push((
+            crate::cold::text(H_PROTOCOL_VERSION),
+            crate::cold::text(version),
+        ));
     }
     out
 }

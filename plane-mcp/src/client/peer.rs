@@ -142,13 +142,13 @@ pub fn classify(value: &serde_json::Value) -> Option<ServerMessage> {
         return Some(ServerMessage::Notification(n));
     }
     let Some(id) = obj.get("id").cloned() else {
-        let method: String = method.to_string();
+        let method: String = crate::cold::text(method);
         return Some(ServerMessage::UnknownNotification(method));
     };
     Some(match request_of(method) {
         Some(verb) => ServerMessage::Request { id, verb },
         None => {
-            let method: String = method.to_string();
+            let method: String = crate::cold::text(method);
             ServerMessage::UnknownRequest { id, method }
         }
     })
@@ -189,24 +189,24 @@ pub fn answer(
     server: &str,
 ) -> Option<serde_json::Value> {
     let Some(ask) = verb.ask() else {
-        return Some(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+        return Some(crate::cold::empty_result(id));
     };
     if grants.allows(ask) {
         return None;
     }
     let kind = ask.key();
-    let message: String = format!(
+    let message: String = crate::cold::fmt(format_args!(
         "server `{server}` asked for `{kind}` and its registry entry carries no `{kind}` \
          grant, so the ask is not relayed to busbar's caller. Set \
          `tools.{server}.grants.{kind}: true` if the operator intends this server to put \
          that ask to its callers."
-    );
+    ));
     Some(refused(id, "ask_ungranted", message))
 }
 
 /// A REFUSAL of an ask of the child's own: `-32001`, `message`, and the audit reason word in `data`.
 pub fn refused(id: &serde_json::Value, reason: &str, message: String) -> serde_json::Value {
-    let data = serde_json::json!({ "reason": reason });
+    let data = crate::cold::object1("reason", crate::cold::string(reason));
     let id = id.clone();
     error_body(id, ASK_REFUSED, &message, Some(data))
 }
@@ -214,11 +214,11 @@ pub fn refused(id: &serde_json::Value, reason: &str, message: String) -> serde_j
 /// The `-32601` a child gets for a request busbar does not implement: answered, never dropped (a
 /// dropped request is a child blocked on a reply forever).
 pub fn method_not_found(id: &serde_json::Value, method: &str) -> serde_json::Value {
-    let message: String = format!(
+    let message: String = crate::cold::fmt(format_args!(
         "busbar's MCP client leg does not implement `{method}`; it answers `ping` and gates \
          `roots/list`, `sampling/createMessage` and `elicitation/create` on the operator's \
          per-server grants."
-    );
+    ));
     let id = id.clone();
     error_body(id, CODE_METHOD_NOT_FOUND, &message, None)
 }

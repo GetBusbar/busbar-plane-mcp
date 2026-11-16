@@ -7,7 +7,7 @@
       "required": ["format"],
       "properties": {
         "format": { "type": "integer" },
-        "public_url": { "type": "string" },
+        "public_url": { "type": ["string", "null"] },
         "caller_upstreams": { "type": "array", "items": { "type": "string" } },
         "hooks": { "type": "array", "items": { "type": "string" } },
         "upstream_credentials": { "type": "string" },

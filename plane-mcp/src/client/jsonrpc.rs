@@ -10,10 +10,7 @@
 //! own). An upstream's `InputRequiredResult` is relayed to the caller only under the operator's
 //! per-server grant ([`ServerRequestGrants`], deny by default), re-read every round.
 
-use crate::codec::{
-    json, H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, META_CLIENT_CAPABILITIES,
-    META_PROTOCOL_VERSION, PROTOCOL_VERSION,
-};
+use crate::codec::{json, H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::identity::ToolKey;
 
 /// A request busbar is about to send: everything, serialized, in one value.
@@ -67,20 +64,17 @@ pub fn tools_call_id(
         (advertise.elicitation, "elicitation"),
     ] {
         if on {
-            capabilities.insert(cap.to_string(), serde_json::json!({}));
+            capabilities.insert(crate::cold::text(cap), crate::cold::empty_object());
         }
     }
-    let mut meta = serde_json::json!({
-        META_PROTOCOL_VERSION: PROTOCOL_VERSION,
-        META_CLIENT_CAPABILITIES: capabilities,
-    });
+    let mut meta = crate::cold::request_meta(serde_json::Value::Object(capabilities));
     if let (Some(meta), Some(token)) = (meta.as_object_mut(), progress_token) {
-        meta.insert("progressToken".to_string(), token.into());
+        meta.insert(crate::cold::text("progressToken"), token.into());
     }
     // `params` is the object `json!({"name", "arguments", "_meta"})` with the continuation's
     // members inserted after them, written as serde_json writes that `Map` (in its member order)
     // without first copying the caller's arguments into a second value tree.
-    let name_value = serde_json::Value::String(name.to_string());
+    let name_value = crate::cold::string(name);
     let mut members: [(&str, Option<&serde_json::Value>); 5] = [
         ("name", Some(&name_value)),
         ("arguments", Some(arguments)),
@@ -133,8 +127,8 @@ fn object_bytes(members: &[(&str, Option<&serde_json::Value>)]) -> Vec<u8> {
 /// The progress token corresponding to the exact typed id sent to a child.
 pub fn progress_token(id: &serde_json::Value) -> String {
     match id {
-        serde_json::Value::String(id) => format!("busbar-{}", id.as_str()),
-        id => format!("busbar-{id}"),
+        serde_json::Value::String(id) => crate::cold::fmt(format_args!("busbar-{}", id.as_str())),
+        id => crate::cold::fmt(format_args!("busbar-{id}")),
     }
 }
 
@@ -151,12 +145,7 @@ pub fn tools_list_id(
     request_id: &serde_json::Value,
     authorization: Option<&str>,
 ) -> OutboundRequest {
-    let params = serde_json::json!({
-        "_meta": {
-            META_PROTOCOL_VERSION: PROTOCOL_VERSION,
-            META_CLIENT_CAPABILITIES: {},
-        },
-    });
+    let params = crate::cold::list_params(None);
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(request_id),
         "tools/list",
@@ -167,13 +156,7 @@ pub fn tools_list_id(
 
 /// The next page of a `tools/list`: the same request, asked from the member's own `cursor`.
 pub fn tools_list_page(url: &str, request_id: &serde_json::Value, cursor: &str) -> OutboundRequest {
-    let params = serde_json::json!({
-        "cursor": cursor,
-        "_meta": {
-            META_PROTOCOL_VERSION: PROTOCOL_VERSION,
-            META_CLIENT_CAPABILITIES: {},
-        },
-    });
+    let params = crate::cold::list_params(Some(cursor));
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(request_id),
         "tools/list",
@@ -192,23 +175,32 @@ pub fn envelope(
     authorization: Option<&str>,
 ) -> OutboundRequest {
     let mut headers = vec![
-        ("content-type".to_string(), "application/json".to_string()),
+        (
+            crate::cold::text("content-type"),
+            crate::cold::text("application/json"),
+        ),
         // An event stream is a permitted content type for the RESPONSE to a POST.
         (
-            "accept".to_string(),
-            "application/json, text/event-stream".to_string(),
+            crate::cold::text("accept"),
+            crate::cold::text("application/json, text/event-stream"),
         ),
-        (H_PROTOCOL_VERSION.to_string(), PROTOCOL_VERSION.to_string()),
-        (H_MCP_METHOD.to_string(), method.to_string()),
+        (
+            crate::cold::text(H_PROTOCOL_VERSION),
+            crate::cold::text(PROTOCOL_VERSION),
+        ),
+        (crate::cold::text(H_MCP_METHOD), crate::cold::text(method)),
     ];
     if let Some(name) = name {
-        headers.push((H_MCP_NAME.to_string(), encode_sentinel(name)));
+        headers.push((crate::cold::text(H_MCP_NAME), encode_sentinel(name)));
     }
     if let Some(auth) = authorization {
-        headers.push(("authorization".to_string(), format!("Bearer {auth}")));
+        headers.push((
+            crate::cold::text("authorization"),
+            crate::cold::fmt(format_args!("Bearer {auth}")),
+        ));
     }
     OutboundRequest {
-        url: url.to_string(),
+        url: crate::cold::text(url),
         headers,
         body,
     }
@@ -222,12 +214,12 @@ pub fn encode_sentinel(name: &str) -> String {
         .bytes()
         .all(|b| b.is_ascii_graphic() && b != b'=' && b != b'?')
     {
-        return name.to_string();
+        return crate::cold::text(name);
     }
-    format!(
+    crate::cold::fmt(format_args!(
         "=?base64?{}?=",
         base64::engine::general_purpose::STANDARD.encode(name)
-    )
+    ))
 }
 
 /// The parsed shape of a JSON-RPC response, reduced to the outcomes dispatch cares about.
@@ -310,7 +302,7 @@ pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome
     use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply};
 
     let Ok(mut value) = crate::codec::wire_json::parse(body) else {
-        return RpcOutcome::Malformed("upstream response is not valid JSON".to_string());
+        return RpcOutcome::Malformed(crate::cold::text("upstream response is not valid JSON"));
     };
     // The contract's reader answers a result by cloning it; it judges only that a `result` member
     // is THERE (and the `jsonrpc`, `id` and `error` members), never what it holds. The result is
@@ -333,8 +325,9 @@ pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome
             Some(code) => RpcOutcome::Error { code, message },
 
             None => {
-                let reason: String =
-                    format!("upstream error object has no integer `code` (message: {message})");
+                let reason: String = crate::cold::fmt(format_args!(
+                    "upstream error object has no integer `code` (message: {message})"
+                ));
                 RpcOutcome::Malformed(reason)
             }
         },

@@ -13,9 +13,10 @@
 //!
 //! The `Plane` impl (`session::held`) drives it: each tick it re-asks the grants and reads the session record.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write as _;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::stream_quota::Slot;
 use crate::subscribe::{Standing, KEEPALIVE_NS};
@@ -25,7 +26,7 @@ pub(crate) const MAX_PENDING_UPDATES: usize = 64;
 
 /// The key an announcement of `uri` from `server` is broadcast under, and a stream registers under.
 pub(crate) fn signal_key(server: &str, uri: &str) -> String {
-    format!("{server}\n{uri}")
+    crate::cold::fmt(format_args!("{server}\n{uri}"))
 }
 
 /// How many of a held stream's events are kept to be replayed to a client that reconnects with
@@ -40,7 +41,7 @@ const NONCE_MAX: usize = 32;
 
 /// The `id:` of event `n` of the stream `nonce`: `<nonce>-<n>`.
 pub(crate) fn event_id(nonce: &str, n: u64) -> String {
-    format!("{nonce}-{n}")
+    crate::cold::fmt(format_args!("{nonce}-{n}"))
 }
 
 /// A `Last-Event-ID` this plane wrote, read back: the stream's nonce and the last event the client saw.
@@ -57,22 +58,23 @@ pub(crate) fn parse_event_id(text: &str) -> Option<(String, u64)> {
     {
         return None;
     }
-    Some((nonce.to_owned(), n.parse().ok()?))
+    Some((crate::cold::text(nonce), n.parse().ok()?))
 }
 
 /// The key prefix of the events of stream `nonce` of session `session` (in the caller's scope).
 pub(crate) fn replay_prefix(session: &str, nonce: &str) -> String {
-    format!("sev/{session}/{nonce}/")
+    crate::cold::fmt(format_args!("sev/{session}/{nonce}/"))
 }
 
 /// The record key of event `n` of that stream: ordered by `n`.
 pub(crate) fn event_key(session: &str, nonce: &str, n: u64) -> String {
-    format!("{}{n:020}", replay_prefix(session, nonce))
+    crate::cold::fmt(format_args!("sev/{session}/{nonce}/{n:020}"))
 }
 
 /// One event of a held stream, as it is written and as it is kept for a replay: its `id:`, then the frame.
 pub(crate) fn event_bytes(frame: &Value, nonce: &str, n: u64) -> Vec<u8> {
-    let mut out = format!("id: {}\nevent: message\ndata: ", event_id(nonce, n)).into_bytes();
+    let mut out = Vec::new();
+    write!(out, "id: {nonce}-{n}\nevent: message\ndata: ").ok();
     out.extend_from_slice(&crate::codec::json(frame));
     out.extend_from_slice(b"\n\n");
     out
@@ -85,17 +87,26 @@ pub(crate) fn replayed<'a>(
     prefix: &str,
     after: u64,
 ) -> Vec<Vec<u8>> {
-    let mut found: Vec<(u64, Vec<u8>)> = hits
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let n = key.strip_prefix(prefix.as_bytes())?;
-            let n: u64 = std::str::from_utf8(n).ok()?.parse().ok()?;
-            (n > after).then(|| (n, value.to_vec()))
-        })
-        .collect();
-    found.sort_by_key(|(n, _)| *n);
-    found.dedup_by_key(|(n, _)| *n);
-    found.into_iter().map(|(_, value)| value).collect()
+    let mut found: BTreeMap<u64, &[u8]> = BTreeMap::new();
+    for (key, value) in hits {
+        let Some(n) = key.strip_prefix(prefix.as_bytes()) else {
+            continue;
+        };
+        let Some(n) = std::str::from_utf8(n)
+            .ok()
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if n > after {
+            found.entry(n).or_insert(value);
+        }
+    }
+    let mut events = Vec::with_capacity(found.len());
+    for value in found.into_values() {
+        events.push(Vec::from(value));
+    }
+    events
 }
 
 /// Whether a caller's permission still stands: a principal that held grants (`had_grants`) and now holds none
@@ -104,10 +115,10 @@ pub(crate) fn replayed<'a>(
 pub(crate) fn standing(had_grants: bool, who: &str, entitled: &BTreeMap<String, bool>) -> Standing {
     if had_grants && !entitled.values().any(|granted| *granted) {
         Standing::Lapsed {
-            message: format!(
+            message: crate::cold::fmt(format_args!(
                 "`{who}` is no longer live, so the standing decision it was admitted under no longer applies"
-            ),
-            reason: busbar_contract::vocab::REASON_IDENTITY_NOT_LIVE.to_owned(),
+            )),
+            reason: crate::cold::text(busbar_contract::vocab::REASON_IDENTITY_NOT_LIVE),
         }
     } else {
         Standing::Live
@@ -134,7 +145,7 @@ pub(crate) struct Held {
     _slot: Slot,
     last_write_ns: u64,
     registered: BTreeSet<String>,
-    updates: Vec<String>,
+    updates: VecDeque<String>,
     /// The principal held at least one grant when the stream opened.
     had_grants: bool,
     /// The stream's nonce, which its event ids carry (empty = its events carry none).
@@ -150,7 +161,7 @@ impl Held {
             _slot: slot,
             last_write_ns: now_ns,
             registered: BTreeSet::new(),
-            updates: Vec::new(),
+            updates: VecDeque::new(),
             had_grants: false,
             nonce: String::new(),
             next_event: 1,
@@ -180,10 +191,10 @@ impl Held {
     /// An announcement of `uri` was heard.
     pub(crate) fn hear(&mut self, uri: &str) {
         if self.updates.len() >= MAX_PENDING_UPDATES {
-            self.updates.remove(0);
+            self.updates.pop_front();
         }
         if !self.updates.iter().any(|u| u == uri) {
-            self.updates.push(uri.to_owned());
+            self.updates.push_back(crate::cold::text(uri));
         }
     }
 
@@ -228,11 +239,7 @@ impl Held {
         for uri in std::mem::take(&mut self.updates) {
             let wanted = subs.iter().any(|s| *s == uri);
             if wanted && matches!(watchable.get(&uri), Some(Some(_))) {
-                tick.frames.push(json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/resources/updated",
-                    "params": { "uri": uri },
-                }));
+                tick.frames.push(crate::cold::resource_updated(&uri));
             }
         }
         if !tick.frames.is_empty() {

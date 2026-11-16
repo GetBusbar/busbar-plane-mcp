@@ -6,7 +6,7 @@
 //! busbar mints.
 
 use busbar_contract::jsonrpc::result_bytes;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::codec::json;
 
@@ -32,9 +32,9 @@ mod authored {
         #[must_use]
         pub fn from_config(key: &str, cfg: &AskEntryCfg) -> Self {
             CallerAsk {
-                key: key.to_string(),
+                key: crate::cold::text(key),
                 method: cfg.method.clone(),
-                params: cfg.params.clone().unwrap_or_else(|| serde_json::json!({})),
+                params: cfg.params.clone().unwrap_or_else(crate::cold::empty_object),
             }
         }
 
@@ -245,10 +245,10 @@ impl AskState {
     /// A fresh state for `bind`'s request over `args_digest`, round `round`, standing `ttl_secs`.
     fn minted(bind: Bind<'_>, args_digest: &str, round: u32, nonce: String, ttl_secs: u64) -> Self {
         AskState {
-            principal: bind.principal.to_string(),
-            method: bind.method.to_string(),
-            capability: bind.capability.to_string(),
-            args_digest: args_digest.to_string(),
+            principal: crate::cold::text(bind.principal),
+            method: crate::cold::text(bind.method),
+            capability: crate::cold::text(bind.capability),
+            args_digest: crate::cold::text(args_digest),
             generation: bind.generation,
             round,
             nonce,
@@ -395,24 +395,29 @@ impl AskRefusal {
     /// naming the capabilities for an undeclared one, `403` `-32000` otherwise.
     #[must_use]
     pub fn refusal(&self, id: &Value) -> crate::tool_arrival::Refusal {
-        let reason = json!({ "reason": self.audit_reason() });
+        let reason = crate::cold::object1("reason", crate::cold::string(self.audit_reason()));
         let (status, code, data) = match self {
             AskRefusal::StateRejected(_) => (400, crate::codec::CODE_INVALID_PARAMS, reason),
             AskRefusal::NoDeclaredCapability { required, .. } => {
-                let caps: Map<String, Value> = required
-                    .iter()
-                    .map(|k| ((*k).to_string(), json!({})))
-                    .collect();
+                let mut caps = Map::new();
+                for k in required {
+                    caps.insert(crate::cold::text(k), crate::cold::empty_object());
+                }
                 (
                     400,
                     crate::codec::CODE_MISSING_CLIENT_CAPABILITY,
-                    json!({ "reason": self.audit_reason(), "requiredCapabilities": caps }),
+                    crate::cold::object2(
+                        "reason",
+                        crate::cold::string(self.audit_reason()),
+                        "requiredCapabilities",
+                        Value::Object(caps),
+                    ),
                 )
             }
             _ => (403, crate::codec::CODE_REFUSED, reason),
         };
         let id = Some(id.clone());
-        let message: String = self.to_string();
+        let message: String = crate::cold::fmt(format_args!("{self}"));
         crate::tool_arrival::Refusal {
             status,
             id,
@@ -574,14 +579,17 @@ fn lower_hex(bytes: &[u8]) -> String {
 /// did not declare is not made.
 #[must_use]
 pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Value) -> Vec<CallerAsk> {
-    round
-        .iter()
-        .map(|(key, cfg)| CallerAsk::from_config(key, cfg))
-        .filter(|ask| {
-            ask.capability_key()
-                .is_some_and(|k| capabilities.get(k).is_some_and(|v| !v.is_null()))
-        })
-        .collect()
+    let mut asks = Vec::with_capacity(round.len());
+    for (key, cfg) in round {
+        let ask = CallerAsk::from_config(key, cfg);
+        if ask
+            .capability_key()
+            .is_some_and(|k| capabilities.get(k).is_some_and(|v| !v.is_null()))
+        {
+            asks.push(ask);
+        }
+    }
+    asks
 }
 
 /// The decision, in order: no rounds; the presented state opened and matched; the
@@ -622,7 +630,7 @@ pub fn decide_digesting<'d>(
     let digest = std::cell::OnceCell::new();
     let digest = &digest;
     let args_digest = || -> &str { digest.get_or_init(args_digest) };
-    let capability = || bind.capability.to_string();
+    let capability = || crate::cold::text(bind.capability);
     let mut seal = seal;
 
     let mut opened_state = None;
@@ -704,11 +712,13 @@ pub fn decide_digesting<'d>(
             .and_then(Value::as_object)
             .is_some_and(|m| shown_previous.iter().all(|ask| m.contains_key(ask.key())));
         if !answered {
-            let previous = previous_round
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
+            let mut previous = String::new();
+            for key in previous_round.keys() {
+                if !previous.is_empty() {
+                    previous.push_str(", ");
+                }
+                previous.push_str(key);
+            }
             return AskDecision::Refuse(AskRefusal::Unanswered {
                 capability: capability(),
                 missing: previous,
@@ -776,18 +786,17 @@ pub fn decide_digesting<'d>(
 /// operator keyed them, and the sealed state.
 #[must_use]
 pub fn input_required_result(id: &Value, asks: &[CallerAsk], request_state: &str) -> Vec<u8> {
-    let requests: Map<String, Value> = asks
-        .iter()
-        .map(|ask| {
-            let request = json!({ "method": ask.method(), "params": ask.params() });
-            (ask.key().to_string(), request)
-        })
-        .collect();
-    let result = json!({
-        "resultType": crate::codec::RESULT_TYPE_INPUT_REQUIRED,
-        "inputRequests": requests,
-        "requestState": request_state,
-    });
+    let mut requests = Map::new();
+    for ask in asks {
+        let request = crate::cold::object2(
+            "method",
+            crate::cold::string(ask.method()),
+            "params",
+            ask.params().clone(),
+        );
+        requests.insert(crate::cold::text(ask.key()), request);
+    }
+    let result = crate::cold::input_required_doc(requests, request_state);
     result_bytes(&json(id), &json(&result))
 }
 
@@ -800,7 +809,7 @@ fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
         .map(|(key, _)| key.as_str())
         .filter(|key| !answered.is_some_and(|m| m.contains_key(*key)));
     let first = missing.next()?;
-    let mut joined: String = first.to_owned();
+    let mut joined: String = crate::cold::text(first);
     for key in missing {
         joined.push_str(", ");
         joined.push_str(key);

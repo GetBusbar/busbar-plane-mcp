@@ -5,7 +5,9 @@
 //! the authenticated downstream host. Nothing in this module treats visibility as identity.
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,7 +56,7 @@ pub struct ResourcePolicy {
     pub ui: Value,
 }
 fn empty_object() -> Value {
-    json!({})
+    crate::cold::empty_object()
 }
 impl AppsCfg {
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -110,24 +112,24 @@ impl Profile {
         Ok(Self(result))
     }
     pub(crate) fn effective(&self, cfg: &AppsCfg) -> Self {
-        Self(if cfg.enabled {
-            self.0
-                .iter()
-                .filter(|m| cfg.mime_types.contains(m))
-                .cloned()
-                .collect()
-        } else {
-            BTreeSet::new()
-        })
+        let mut kept = BTreeSet::new();
+        if cfg.enabled {
+            for mime in &self.0 {
+                if cfg.mime_types.contains(mime) {
+                    kept.insert(mime.clone());
+                }
+            }
+        }
+        Self(kept)
     }
     pub(crate) fn enabled(&self) -> bool {
         self.0.contains(MIME)
     }
     pub(crate) fn capabilities(&self) -> Value {
         if self.0.is_empty() {
-            json!({})
+            crate::cold::empty_object()
         } else {
-            json!({"extensions": {EXTENSION: {"mimeTypes": self.0}}})
+            crate::cold::apps_capabilities(&self.0)
         }
     }
 }
@@ -187,7 +189,7 @@ pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Val
     }
     let visibility = obj
         .entry("visibility")
-        .or_insert_with(|| json!(["model", "app"]));
+        .or_insert_with(crate::cold::default_visibility);
     let values = visibility
         .as_array()
         .ok_or("UI visibility must be an array")?;
@@ -202,7 +204,7 @@ pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Val
             return Err("Duplicate UI visibility".into());
         }
     }
-    *visibility = json!(normalized);
+    *visibility = crate::cold::value_of(&normalized);
     Ok(Some(ui))
 }
 /// Whether a tool's UI metadata makes it visible to the app that renders it (`visibility` names `app`); a tool
@@ -244,11 +246,11 @@ pub(crate) fn digest(
         .expect("validated metadata")
         .remove("ui/resourceUri");
     normalized["ui"] = ui.clone();
-    let body = json!({"version":"busbar-mcp-apps-v1", "name":name,"description":description,"inputSchema":schema,"ui":ui,"meta":normalized});
-    Ok(format!(
+    let body = crate::cold::apps_digest_body(name, description, schema, &ui, &normalized);
+    Ok(crate::cold::fmt(format_args!(
         "sha256:{}",
         busbar_contract::redacted::sha256_hex(crate::trust::canonical_json(&body).as_bytes())
-    ))
+    )))
 }
 
 pub(crate) fn security_metadata(ui: &Value) -> Result<(), String> {
@@ -391,7 +393,7 @@ pub(crate) fn resource_result(
         return Err("UI resource metadata must be an object".into());
     }
     if content.get("_meta").is_none() {
-        content["_meta"] = json!({});
+        content["_meta"] = crate::cold::empty_object();
     }
     content["_meta"]["io.busbar/mutable"] = policy.digest.is_none().into();
     Ok(())

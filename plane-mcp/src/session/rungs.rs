@@ -14,6 +14,9 @@ use crate::ladder::{self, Answer, Exchange, Ladder, Next, Rung};
 use crate::link::{self, LinkStep};
 use crate::Mcp;
 
+/// A content type that starts an event stream, compared without regard to case.
+const EVENT_STREAM: &[u8] = b"text/event-stream";
+
 impl Mcp {
     /// A whole answer on exchange `exchange` of the call's own conversation: the stateless attempt's, which
     /// may start the ladder, the lowered call's, which closes the session first, or any other, which settles.
@@ -84,10 +87,12 @@ impl Mcp {
                         if let Ok((name, value)) = rec.pair() {
                             let value = String::from_utf8_lossy(value);
                             if name.eq_ignore_ascii_case(crate::adapt::H_SESSION_ID) {
-                                s.rung_session = Some(value.into_owned());
+                                s.rung_session = Some(crate::cold::text(&value));
                             } else if name.eq_ignore_ascii_case("content-type") {
-                                s.rung_sse =
-                                    value.to_ascii_lowercase().starts_with("text/event-stream");
+                                s.rung_sse = value
+                                    .as_bytes()
+                                    .get(..EVENT_STREAM.len())
+                                    .is_some_and(|head| head.eq_ignore_ascii_case(EVENT_STREAM));
                             }
                         }
                     }

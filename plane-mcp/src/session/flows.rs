@@ -161,8 +161,9 @@ fn session_refusal(status: u32, id: Option<Value>) -> Refusal {
             status,
             id,
             code: crate::codec::CODE_HEADER_MISMATCH,
-            message: "The `MCP-Protocol-Version` header does not name this session's revision."
-                .to_owned(),
+            message: crate::cold::text(
+                "The `MCP-Protocol-Version` header does not name this session's revision.",
+            ),
             data: None,
         }
     } else {
@@ -170,7 +171,7 @@ fn session_refusal(status: u32, id: Option<Value>) -> Refusal {
             status: sessions::STATUS_NOT_FOUND,
             id,
             code: crate::codec::CODE_INVALID_REQUEST,
-            message: "No such session: it is unknown, ended or expired.".to_owned(),
+            message: crate::cold::text("No such session: it is unknown, ended or expired."),
             data: None,
         }
     }
@@ -280,10 +281,9 @@ impl Mcp {
         };
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| {
-            entitled
-                .get(&format!("{kind}:{name}"))
-                .copied()
-                .unwrap_or(false)
+            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
+                entitled.get(key).copied().unwrap_or(false)
+            })
         };
         let discovery = crate::answer::discover(&self.catalogue, &Value::Null, &admit);
         let Some(body) = sessions::initialize_answer(&opening.id, &discovery, opening.revision)
@@ -327,7 +327,7 @@ impl Mcp {
             status: 503,
             id,
             code: crate::codec::CODE_INTERNAL,
-            message: "A session could not be opened.".to_owned(),
+            message: crate::cold::text("A session could not be opened."),
             data: None,
         };
         s.refuse(out, &refusal)
@@ -568,7 +568,7 @@ impl Mcp {
             for (name, text) in
                 crate::adapt::param_mirror(schema.as_ref(), value.pointer("/params/arguments"))
             {
-                s.fields.push((name.to_ascii_lowercase(), text));
+                s.fields.push((crate::cold::lower(&name), text));
             }
         }
         self.proceed(h, s, Some(value), out)

@@ -22,7 +22,7 @@
 
 use std::borrow::Cow;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::answer::TASKS_EXTENSION_ID;
 use crate::catalogue::{complete, granted, Catalogue, ToolEntry};
@@ -74,7 +74,7 @@ fn bounded_name(name: &str) -> String {
     while !name.is_char_boundary(end) {
         end -= 1;
     }
-    let rendered: String = format!("{}…[{} bytes]", &name[..end], name.len());
+    let rendered: String = crate::cold::owned!("{}…[{} bytes]", &name[..end], name.len());
     rendered
 }
 
@@ -180,7 +180,7 @@ impl AuditRow {
     pub fn tool(name: &str, applied: bool) -> Self {
         AuditRow {
             action: "mcp_tool.call",
-            resource: format!("mcp_tool:{name}"),
+            resource: crate::cold::owned!("mcp_tool:{name}"),
             applied,
         }
     }
@@ -190,7 +190,7 @@ impl AuditRow {
     pub fn task_cancel(task_id: &str) -> Self {
         AuditRow {
             action: "mcp_task.cancel",
-            resource: format!("mcp_task:{task_id}"),
+            resource: crate::cold::owned!("mcp_task:{task_id}"),
             applied: true,
         }
     }
@@ -199,7 +199,7 @@ impl AuditRow {
 impl CallLine {
     /// A refusal before the name resolved: audited as a rejected call of the name asked for.
     fn asked(name: &str, reason: &'static str) -> Self {
-        let tool: String = name.to_string();
+        let tool: String = crate::cold::owned!("{}", name);
         CallLine {
             server: String::new(),
             tool,
@@ -322,14 +322,14 @@ fn catalogue_refusal(status: u32, id: &Value, message: String, reason: &str) -> 
         id,
         CODE_REFUSED,
         message,
-        Some(json!({ "reason": reason })),
+        Some(crate::cold::object1("reason", crate::cold::string(reason))),
     )
 }
 
 /// The words of a tool the caller cannot reach: one sentence whether it does not exist or the
 /// caller may not see it, so the catalogue does not leak what it hides.
 fn not_exposed(name: &str) -> String {
-    let sentence: String = format!("`{name}` is not a tool this server exposes");
+    let sentence: String = crate::cold::owned!("`{name}` is not a tool this server exposes");
     sentence
 }
 
@@ -343,7 +343,10 @@ pub fn not_granted(id: &Value, name: &str) -> Refusal {
         id,
         CODE_INVALID_PARAMS,
         not_exposed(name),
-        Some(json!({"reason": vocab::REASON_NOT_GRANTED})),
+        Some(crate::cold::object1(
+            "reason",
+            crate::cold::string(vocab::REASON_NOT_GRANTED),
+        )),
     )
 }
 
@@ -370,7 +373,7 @@ pub fn client_declares_tasks(capabilities: &Value) -> bool {
 /// `400`, which `MissingRequiredClientCapabilityError` fixes, naming what to add.
 #[must_use]
 pub fn missing_tasks_capability(id: &Value) -> Refusal {
-    let message: String = format!(
+    let message: String = crate::cold::owned!(
         "This request needs the `{TASKS_EXTENSION_ID}` extension, and it was not declared in \
          `params._meta.io.modelcontextprotocol/clientCapabilities.extensions`. Declare it — \
          per session or on this one request — and retry."
@@ -380,10 +383,7 @@ pub fn missing_tasks_capability(id: &Value) -> Refusal {
         id,
         CODE_MISSING_CLIENT_CAPABILITY,
         message,
-        Some(json!({
-            "reason": "tasks_extension_not_declared",
-            "requiredCapabilities": { "extensions": { TASKS_EXTENSION_ID: {} } },
-        })),
+        Some(crate::cold::tasks_not_declared(TASKS_EXTENSION_ID)),
     )
 }
 
@@ -399,7 +399,7 @@ pub fn task_verb(id: &Value, params: Option<&Value>) -> Refusal {
         None => "`params.taskId` is required and must be a string.",
         Some(_) => "No task with that `taskId` exists for this caller.",
     };
-    let message: String = message.to_string();
+    let message: String = crate::cold::owned!("{}", message);
     error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None)
 }
 
@@ -417,23 +417,23 @@ pub fn custom_param_mismatch(
     let annotated = crate::adapt::annotated_params(entry.input_schema.as_ref());
     for (at, (path, suffix)) in annotated.iter().enumerate() {
         if !crate::adapt::param_suffix_valid(suffix) {
-            let refusal: String =
-                "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token."
-                    .to_string();
+            let refusal: String = crate::cold::text(
+                "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token.",
+            );
             return Some(refusal);
         }
         if annotated[..at]
             .iter()
             .any(|(_, seen)| seen.eq_ignore_ascii_case(suffix))
         {
-            let refusal: String =
-                "The tool's `x-mcp-header` annotations repeat a header name after case folding."
-                    .to_string();
+            let refusal: String = crate::cold::text(
+                "The tool's `x-mcp-header` annotations repeat a header name after case folding.",
+            );
             return Some(refusal);
         }
-        let property = || path.join(".");
+        let property = || dotted(path);
 
-        let mut header_name = format!("mcp-param-{suffix}");
+        let mut header_name = crate::cold::owned!("mcp-param-{suffix}");
         header_name.make_ascii_lowercase();
         let value = header(&header_name);
         let header_value = value.as_deref().map(str::trim);
@@ -441,7 +441,7 @@ pub fn custom_param_mismatch(
         match (header_value, body.as_deref()) {
             (None, None) => continue,
             (None, Some(_)) => {
-                let refusal: String = format!(
+                let refusal: String = crate::cold::owned!(
                     "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
                      sets it must also carry the `Mcp-Param-{suffix}` header. Without it an \
                      intermediary routes on a parameter it cannot see.",
@@ -450,7 +450,7 @@ pub fn custom_param_mismatch(
                 return Some(refusal);
             }
             (Some(_), None) => {
-                let refusal: String = format!(
+                let refusal: String = crate::cold::owned!(
                     "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
                      is absent or is not a string, an integer or a boolean, so there is nothing \
                      for it to mirror.",
@@ -460,7 +460,7 @@ pub fn custom_param_mismatch(
             }
             (Some(header_value), Some(body)) => {
                 let Some(decoded) = decode_sentinel(header_value) else {
-                    let refusal: String = format!(
+                    let refusal: String = crate::cold::owned!(
                         "The `Mcp-Param-{suffix}` header carries a `=?base64?…?=` sentinel whose \
                          contents are not valid Base64. It is refused rather than decoded \
                          leniently: two intermediaries that disagree about the same bytes are two \
@@ -469,7 +469,7 @@ pub fn custom_param_mismatch(
                     return Some(refusal);
                 };
                 if decoded != body {
-                    let refusal: String = format!(
+                    let refusal: String = crate::cold::owned!(
                         "The `Mcp-Param-{suffix}` header does not match the body's \
                          `arguments.{property}`.",
                         property = property()
@@ -514,7 +514,7 @@ fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Opti
         Trust::Verdict(code) => code,
         Trust::Unreached(reason) => {
             let why: String =
-                format!("busbar could not reach it to verify its tool list: {reason}");
+                crate::cold::owned!("busbar could not reach it to verify its tool list: {reason}");
             return Some(Admission::Unreached(
                 complete(id, upstream_failure_result(server, &why)),
                 CallLine::resolved(entry, vocab::OUTCOME_REFUSED, vocab::REASON_UPSTREAM_FAILED),
@@ -532,8 +532,9 @@ fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Opti
             )),
         ),
         DISTRUST_NOT_APPROVED => {
-            let message: String =
-                format!("`{name}` is registered but has not been approved, so it does not serve");
+            let message: String = crate::cold::owned!(
+                "`{name}` is registered but has not been approved, so it does not serve"
+            );
             Admission::Refused(
                 catalogue_refusal(STATUS_FORBIDDEN, id, message, "not_approved"),
                 Some(CallLine::resolved(
@@ -545,19 +546,20 @@ fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Opti
         }
 
         DISTRUST_CHANGED | DISTRUST_QUARANTINED => {
-            let message: String = format!(
+            let message: String = crate::cold::owned!(
                 "MCP server `{server}` is quarantined, so it serves nothing; review its changes \
                  and approve it again"
             );
             refused(message, "quarantined")
         }
         DISTRUST_UNSIGHTED => {
-            let message: String =
-                format!("MCP server `{server}` has not been verified yet, so it serves nothing");
+            let message: String = crate::cold::owned!(
+                "MCP server `{server}` has not been verified yet, so it serves nothing"
+            );
             refused(message, "pending")
         }
         _ => {
-            let message: String = format!(
+            let message: String = crate::cold::owned!(
                 "MCP server `{server}` is not one this door may trust, so it serves nothing"
             );
             refused(message, vocab::REASON_NOT_SERVING)
@@ -578,14 +580,14 @@ pub fn admit_trusted(
     ask: &mut dyn FnMut(&ToolEntry, &str) -> crate::ask::AskDecision,
 ) -> Admission {
     let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
-        let message: String = "`params.name` is required and must be a string.".to_string();
+        let message: String = crate::cold::text("`params.name` is required and must be a string.");
         return Admission::Refused(
             error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
             Some(CallLine::asked("", vocab::REASON_MALFORMED).unaudited()),
         );
     };
     if name.len() > MAX_TOOL_NAME_BYTES {
-        let message: String = format!(
+        let message: String = crate::cold::owned!(
             "`params.name` is {} bytes, longer than the {MAX_TOOL_NAME_BYTES} this \
              deployment retains for a tool name. Refused; the per-call log and the audit \
              record a bounded rendering of it, never the name itself.",
@@ -602,7 +604,7 @@ pub fn admit_trusted(
     let mut arguments = params
         .and_then(|p| p.get("arguments"))
         .cloned()
-        .unwrap_or_else(|| json!({}));
+        .unwrap_or_else(crate::cold::empty_object);
     let sent_digest = crate::ask::digest_arguments(&arguments);
 
     let Some(entry) = catalogue.tool(name) else {
@@ -625,7 +627,8 @@ pub fn admit_trusted(
     let line =
         |reason: &'static str| Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason));
     if !arguments.is_object() {
-        let message: String = "`params.arguments` must be an object when present.".to_string();
+        let message: String =
+            crate::cold::text("`params.arguments` must be an object when present.");
         return Admission::Refused(
             error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
             line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
@@ -661,10 +664,10 @@ pub fn admit_trusted(
             }
             let mut continuation = Map::new();
             if let Some(responses) = params.and_then(|p| p.get("inputResponses")) {
-                continuation.insert("inputResponses".to_string(), responses.clone());
+                continuation.insert(crate::cold::text("inputResponses"), responses.clone());
             }
             if let Some(state) = leg.state {
-                continuation.insert("requestState".to_string(), state);
+                continuation.insert(crate::cold::text("requestState"), state);
             }
             relay = Some(Box::new(RelayedRetry {
                 member: leg.member,
@@ -704,7 +707,7 @@ pub fn admit_trusted(
                 .any(|round| round.contains_key(k.as_str()))
                 || sealed.is_some_and(|o| o.contains_key(k.as_str()))
         }) {
-            let message: String = format!(
+            let message: String = crate::cold::owned!(
                 "the answer named `{offending}`, which is not one of the inputs `{}` \
                  requested — an answer may only supply what was asked for, and may never \
                  rewrite an argument the confirmation was shown for.",
@@ -733,7 +736,8 @@ pub fn admit_trusted(
     {
         match params.and_then(|p| p.get("inputResponses")) {
             Some(value) if !value.is_object() => {
-                let message: String = "`params.inputResponses` must be an object.".to_string();
+                let message: String =
+                    crate::cold::text("`params.inputResponses` must be an object.");
                 return Admission::Refused(
                     error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
                     line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
@@ -764,13 +768,14 @@ pub fn admit_trusted(
 #[must_use]
 pub fn own_answers(admitted: &AdmittedCall) -> Option<Map<String, Value>> {
     let arguments = admitted.arguments.as_object()?;
-    let own: Map<String, Value> = admitted
-        .entry
-        .ask_caller
-        .iter()
-        .flat_map(|round| round.keys())
-        .filter_map(|key| Some((key.clone(), arguments.get(key)?.clone())))
-        .collect();
+    let mut own: Map<String, Value> = Map::new();
+    for round in &admitted.entry.ask_caller {
+        for key in round.keys() {
+            if let Some(answer) = arguments.get(key) {
+                own.insert(key.clone(), answer.clone());
+            }
+        }
+    }
     (!own.is_empty()).then_some(own)
 }
 
@@ -807,7 +812,7 @@ pub fn judge_arguments(
     match checked {
         Ok(_) => Admission::Go(admitted),
         Err(refused) => {
-            let message: String = refused.to_string();
+            let message: String = crate::cold::owned!("{}", refused);
             Admission::Refused(
                 catalogue_refusal(
                     STATUS_FORBIDDEN,
@@ -866,7 +871,7 @@ pub fn rewritten(request: &mut Value, rewrite: &[u8]) -> Option<()> {
         return None;
     }
     let params = request.get_mut("params")?.as_object_mut()?;
-    params.insert("arguments".to_string(), arguments);
+    params.insert(crate::cold::text("arguments"), arguments);
     Some(())
 }
 
@@ -890,9 +895,9 @@ pub fn path_of(url: &str) -> String {
     let url = url.split('#').next().unwrap_or(url);
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     match rest.find(['/', '?']) {
-        Some(at) if rest[at..].starts_with('/') => rest[at..].to_string(),
-        Some(at) => format!("/{}", &rest[at..]),
-        None => "/".to_string(),
+        Some(at) if rest[at..].starts_with('/') => crate::cold::text(&rest[at..]),
+        Some(at) => crate::cold::owned!("/{}", &rest[at..]),
+        None => crate::cold::text("/"),
     }
 }
 
@@ -973,7 +978,7 @@ pub fn outbound_program(
     }
     Some(OutboundCall {
         verb: "POST",
-        target: "/".to_string(),
+        target: crate::cold::text("/"),
         fields: Vec::new(),
         body: call_request(admitted, member, def, "", id, continuation)?.body,
     })
@@ -992,7 +997,7 @@ fn call_request(
     let initial = admitted
         .initial_input_responses
         .as_ref()
-        .map(|responses| serde_json::json!({ "inputResponses": responses }));
+        .map(|responses| crate::cold::object1("inputResponses", crate::cold::value_of(responses)));
     Some(wire::tools_call_id(
         url,
         &key,
@@ -1067,7 +1072,13 @@ fn event_stream_events(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
             };
             current = Some(match current.take() {
                 None => Cow::Borrowed(data),
-                Some(Cow::Borrowed(first)) => Cow::Owned([first, data].join("\n")),
+                Some(Cow::Borrowed(first)) => {
+                    let mut joined = String::with_capacity(first.len() + 1 + data.len());
+                    joined.push_str(first);
+                    joined.push('\n');
+                    joined.push_str(data);
+                    Cow::Owned(joined)
+                }
                 Some(Cow::Owned(mut joined)) => {
                     joined.push('\n');
                     joined.push_str(data);
@@ -1113,16 +1124,22 @@ pub fn progress_frames(raw: &[u8]) -> Vec<Value> {
 
 pub(crate) fn progress_frames_bounded(raw: &[u8], limit: usize) -> Vec<Value> {
     use crate::client::peer::{NotificationEffect, ServerMessage};
-    event_stream_events(&String::from_utf8_lossy(raw))
-        .filter_map(|d| crate::codec::wire_json::parse_str(d.trim()).ok())
-        .filter(|frame| {
-            matches!(
-                crate::client::peer::classify(frame),
-                Some(ServerMessage::Notification(n)) if n.effect() == NotificationEffect::RelayProgress
-            )
-        })
-        .take(limit)
-        .collect()
+    let mut frames = Vec::new();
+    for data in event_stream_events(&String::from_utf8_lossy(raw)) {
+        if frames.len() >= limit {
+            break;
+        }
+        let Ok(frame) = crate::codec::wire_json::parse_str(data.trim()) else {
+            continue;
+        };
+        if matches!(
+            crate::client::peer::classify(&frame),
+            Some(ServerMessage::Notification(n)) if n.effect() == NotificationEffect::RelayProgress
+        ) {
+            frames.push(frame);
+        }
+    }
+    frames
 }
 
 /// Which MRTR ask field, if any, a supposedly complete result still carries: the discriminator, or
@@ -1140,20 +1157,25 @@ pub fn upstream_ask_field(value: &Value) -> Option<&'static str> {
         .find(|field| obj.contains_key(*field))
 }
 
+/// A property path written as `a.b.c`.
+fn dotted(path: &[String]) -> String {
+    let mut joined = String::new();
+    for (at, part) in path.iter().enumerate() {
+        if at > 0 {
+            joined.push('.');
+        }
+        joined.push_str(part);
+    }
+    joined
+}
+
 /// The tool-execution-error RESULT for an upstream leg that failed: `isError: true` with the
 /// failure, busbar-attributed and naming the server, in one text block.
 #[must_use]
 pub(crate) fn upstream_failure_result(server: &str, reason: &str) -> Value {
     let text: String =
-        format!("The MCP server `{server}` did not complete this tool call: {reason}");
-    json!({
-        "resultType": RESULT_TYPE_COMPLETE,
-        "isError": true,
-        "content": [{
-            "type": "text",
-            "text": text,
-        }],
-    })
+        crate::cold::owned!("The MCP server `{server}` did not complete this tool call: {reason}");
+    crate::cold::tool_failure_result(RESULT_TYPE_COMPLETE, &text)
 }
 
 const INPUT_RESPONSE_BOUND_KEY: &str = "max_input_response_bytes";
@@ -1331,7 +1353,7 @@ pub fn settle_call_as(
     sent_id: impl Into<Value>,
 ) -> Settled {
     if (300..400).contains(&status) {
-        let reason: String = format!(
+        let reason: String = crate::cold::owned!(
             "MCP upstream answered HTTP {status}, a redirect; busbar never follows one, and \
              nothing it carried is read"
         );
@@ -1356,7 +1378,7 @@ pub fn settle_call_as(
             let payload = crate::codec::wire_json::parse(&body)
                 .ok()
                 .and_then(|mut v| v.get_mut("result").map(Value::take))
-                .unwrap_or_else(|| json!({}));
+                .unwrap_or_else(crate::cold::empty_object);
             match judge_ask(admitted, def, round, kind, payload) {
                 Ok(settled) => settled,
                 Err(refusal) => ask_refused(admitted, &refusal),
@@ -1370,19 +1392,22 @@ pub fn settle_call_as(
 pub(crate) fn answer_body(raw: &[u8], sse: bool, sent_id: &Value) -> Vec<u8> {
     if sse {
         let text = String::from_utf8_lossy(raw);
-        let events: Vec<Cow<'_, str>> = event_stream_events(&text).collect();
-        events
-            .iter()
-            .rev()
-            .find(|event| {
-                matches!(
-                    wire::parse_response_id(event.as_bytes(), sent_id),
-                    RpcOutcome::Result(_)
-                        | RpcOutcome::InputRequired { .. }
-                        | RpcOutcome::Error { .. }
-                )
-            })
-            .or_else(|| events.last())
+        // The latest event that answers the id, else the last event of the stream.
+        let mut answering: Option<Cow<'_, str>> = None;
+        let mut last: Option<Cow<'_, str>> = None;
+        for event in event_stream_events(&text) {
+            if matches!(
+                wire::parse_response_id(event.as_bytes(), sent_id),
+                RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. } | RpcOutcome::Error { .. }
+            ) {
+                answering = Some(event);
+                last = None;
+            } else {
+                last = Some(event);
+            }
+        }
+        answering
+            .or(last)
             .map_or_else(Vec::new, |event| event.as_bytes().to_vec())
     } else {
         raw.to_vec()
@@ -1393,14 +1418,14 @@ pub(crate) fn answer_body(raw: &[u8], sse: bool, sent_id: &Value) -> Vec<u8> {
 /// it), in the engine's words; `None` for a result or an ask.
 fn failure_reason(status: u32, outcome: &RpcOutcome) -> Option<String> {
     let reason: Option<String> = match outcome {
-        RpcOutcome::Error { code, message } => Some(format!(
+        RpcOutcome::Error { code, message } => Some(crate::cold::owned!(
             "MCP upstream answered JSON-RPC error {code}: {message}"
         )),
-        RpcOutcome::Malformed(reason) => Some(format!(
+        RpcOutcome::Malformed(reason) => Some(crate::cold::owned!(
             "MCP upstream returned HTTP {status} and a body that is not a JSON-RPC response: \
              {reason}"
         )),
-        RpcOutcome::Uncorrelated(reason) => Some(format!(
+        RpcOutcome::Uncorrelated(reason) => Some(crate::cold::owned!(
             "MCP upstream returned HTTP {status} and a JSON-RPC response busbar cannot correlate \
              to this call: {reason}"
         )),
@@ -1444,7 +1469,7 @@ pub fn leg_of(settled: &Settled, raw: &[u8], sse: bool, sent_id: impl Into<Value
         .or_else(|| answer.pointer("/result/content/0/text"))
         .and_then(Value::as_str)
         .unwrap_or(&line.reason);
-    let failed: String = words.to_string();
+    let failed: String = crate::cold::owned!("{}", words);
     Leg::Failed(failed)
 }
 
@@ -1485,7 +1510,7 @@ fn judge_ask(
         .and_then(Value::as_object)
         .ok_or_else(|| AskRefusal::Malformed {
             server: server(),
-            reason: "inputRequests is not an object".to_string(),
+            reason: crate::cold::text("inputRequests is not an object"),
         })?;
     for request in requests.values() {
         if !matches!(
@@ -1498,7 +1523,7 @@ fn judge_ask(
         ) {
             let refusal = AskRefusal::Malformed {
                 server: server(),
-                reason: "inputRequests contains an unrecognized method".to_string(),
+                reason: crate::cold::text("inputRequests contains an unrecognized method"),
             };
             return Err(refusal);
         }
@@ -1511,7 +1536,7 @@ fn judge_ask(
     {
         let refusal = AskRefusal::Ungranted {
             server: server(),
-            kind: denied.key().to_string(),
+            kind: crate::cold::owned!("{}", denied.key()),
         };
         return Err(refusal);
     }
@@ -1536,10 +1561,10 @@ pub fn judge_input_response(
 ) -> Result<(), AskRefusal> {
     if forwarded as u64 > u64::from(bounds.max_input_response_bytes) {
         let refusal = AskRefusal::SamplingBound {
-            server: server.to_string(),
+            server: crate::cold::owned!("{}", server),
             key: INPUT_RESPONSE_BOUND_KEY,
-            limit: bounds.max_input_response_bytes.to_string(),
-            got: format!("{forwarded} bytes"),
+            limit: crate::cold::owned!("{}", bounds.max_input_response_bytes),
+            got: crate::cold::owned!("{forwarded} bytes"),
         };
         return Err(refusal);
     }
@@ -1556,14 +1581,14 @@ pub fn judge_sampling_bounds<'a>(
     requests: impl IntoIterator<Item = &'a Value>,
 ) -> Result<(), AskRefusal> {
     let refuse = |key: &'static str, limit: String, got: String| AskRefusal::SamplingBound {
-        server: server.to_string(),
+        server: crate::cold::owned!("{}", server),
         key,
         limit,
         got,
     };
     let malformed = |reason: &str| AskRefusal::Malformed {
-        server: server.to_string(),
-        reason: reason.to_string(),
+        server: crate::cold::owned!("{}", server),
+        reason: crate::cold::owned!("{}", reason),
     };
     for request in requests {
         if request.get("method").and_then(Value::as_str) != Some(crate::tools_config::ASK_SAMPLING)
@@ -1583,8 +1608,8 @@ pub fn judge_sampling_bounds<'a>(
         if count as u64 > u64::from(bounds.max_messages) {
             let refusal = refuse(
                 "max_messages",
-                bounds.max_messages.to_string(),
-                format!("{count} messages"),
+                crate::cold::owned!("{}", bounds.max_messages),
+                crate::cold::owned!("{count} messages"),
             );
             return Err(refusal);
         }
@@ -1617,8 +1642,8 @@ pub fn judge_sampling_bounds<'a>(
         if prompt_bytes as u64 > u64::from(bounds.max_prompt_bytes) {
             let refusal = refuse(
                 "max_prompt_bytes",
-                bounds.max_prompt_bytes.to_string(),
-                format!("{prompt_bytes} prompt bytes"),
+                crate::cold::owned!("{}", bounds.max_prompt_bytes),
+                crate::cold::owned!("{prompt_bytes} prompt bytes"),
             );
             return Err(refusal);
         }
@@ -1632,8 +1657,8 @@ pub fn judge_sampling_bounds<'a>(
             if stops.len() as u64 > u64::from(bounds.max_stop_sequences) {
                 let refusal = refuse(
                     "max_stop_sequences",
-                    bounds.max_stop_sequences.to_string(),
-                    format!("{} stop sequences", stops.len()),
+                    crate::cold::owned!("{}", bounds.max_stop_sequences),
+                    crate::cold::owned!("{} stop sequences", stops.len()),
                 );
                 return Err(refusal);
             }
@@ -1646,8 +1671,8 @@ pub fn judge_sampling_bounds<'a>(
             {
                 let refusal = refuse(
                     "max_stop_sequence_bytes",
-                    bounds.max_stop_sequence_bytes.to_string(),
-                    format!("a {longest}-byte stop sequence"),
+                    crate::cold::owned!("{}", bounds.max_stop_sequence_bytes),
+                    crate::cold::owned!("a {longest}-byte stop sequence"),
                 );
                 return Err(refusal);
             }
@@ -1667,8 +1692,8 @@ pub fn judge_sampling_bounds<'a>(
                 };
                 let refusal = refuse(
                     key,
-                    format!("{limit} thousandths ({min}..={max})"),
-                    format!("temperature {t}"),
+                    crate::cold::owned!("{limit} thousandths ({min}..={max})"),
+                    crate::cold::owned!("temperature {t}"),
                 );
                 return Err(refusal);
             }
@@ -1680,7 +1705,7 @@ pub fn judge_sampling_bounds<'a>(
 /// An upstream ask busbar declined: `403`, `-32000`, the refusal's words and reason.
 #[must_use]
 pub fn ask_refused(admitted: &AdmittedCall, refusal: &AskRefusal) -> Settled {
-    let message: String = refusal.to_string();
+    let message: String = crate::cold::owned!("{}", refusal);
     forbidden(admitted, message, refusal.audit_reason())
 }
 
@@ -1697,7 +1722,7 @@ fn forbidden(admitted: &AdmittedCall, message: String, reason: &'static str) -> 
 /// (Law 11).
 fn completed(admitted: &AdmittedCall, value: &Value, body: &[u8]) -> Settled {
     if let Some(field) = upstream_ask_field(value) {
-        let message: String = format!(
+        let message: String = crate::cold::owned!(
             "MCP server `{}` answered with a complete result that still carries an ask's \
              `{field}`. An upstream's ask is relayed to you only as an input-required \
              result, under the operator's grant; this answer is neither a complete result \

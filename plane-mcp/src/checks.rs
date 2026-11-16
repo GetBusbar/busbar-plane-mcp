@@ -143,10 +143,12 @@ pub fn check_request<'a>(
     }
 
     if !SUPPORTED_PROTOCOL_VERSIONS.contains(&body_version) {
-        let data = serde_json::json!({
-            "requested": body_version,
-            "supported": SUPPORTED_PROTOCOL_VERSIONS,
-        });
+        let data = crate::cold::object2(
+            "requested",
+            crate::cold::string(body_version),
+            "supported",
+            crate::cold::value_of(&SUPPORTED_PROTOCOL_VERSIONS),
+        );
         return Err(Refused {
             code: CODE_UNSUPPORTED_PROTOCOL_VERSION,
             message: "This server does not implement the requested MCP protocol version.",

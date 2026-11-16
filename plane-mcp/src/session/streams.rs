@@ -96,10 +96,9 @@ impl Mcp {
         entitled: &BTreeMap<String, bool>,
     ) -> BTreeMap<String, Option<String>> {
         let admit = |kind: &str, name: &str| {
-            entitled
-                .get(&format!("{kind}:{name}"))
-                .copied()
-                .unwrap_or(false)
+            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
+                entitled.get(key).copied().unwrap_or(false)
+            })
         };
         let mut servers: BTreeMap<String, Option<String>> = BTreeMap::new();
         for entry in self.catalogue.resources_for(&admit) {
@@ -225,13 +224,13 @@ impl Mcp {
         }
         let id = s.hold.as_ref().map(|hc| hc.id.clone()).unwrap_or_default();
         if flags & plane::P_SIGNAL != 0 && flags & plane::P_TEXT != 0 {
-            let uri = crate::codec::wire_json::parse(bytes).ok().and_then(|m| {
-                m.pointer("/params/uri")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
+            let heard = crate::codec::wire_json::parse(bytes).ok();
+            let uri = heard
+                .as_ref()
+                .and_then(|m| m.pointer("/params/uri"))
+                .and_then(Value::as_str);
             if let (Some(uri), Some(hc)) = (uri, s.hold.as_mut()) {
-                hc.held.hear(&uri);
+                hc.held.hear(uri);
             }
         }
         // A reconnection's replay: what followed the last event its client saw, in order, before anything new.
@@ -239,21 +238,18 @@ impl Mcp {
             if let Some((after, nonce)) = s.hold.as_mut().and_then(|hc| {
                 hc.replay
                     .take()
-                    .map(|after| (after, hc.held.nonce().to_owned()))
+                    .map(|after| (after, crate::cold::text(hc.held.nonce())))
             }) {
                 let prefix = held::replay_prefix(&id, &nonce);
-                let hits: Vec<(Vec<u8>, Vec<u8>)> = Records::new(bytes)
+                let hits = Records::new(bytes)
                     .flatten()
                     .filter(|hit| hit.tag == tag::LOOKUP_HIT)
                     .filter_map(|hit| {
                         let (head, tail) = hit.pod_tail::<LookupHit>().ok()?;
-                        let (key, value) = usize::try_from(head.key_len)
+                        usize::try_from(head.key_len)
                             .ok()
-                            .and_then(|n| tail.split_at_checked(n))?;
-                        Some((key.to_vec(), value.to_vec()))
-                    })
-                    .collect();
-                let hits = hits.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
+                            .and_then(|n| tail.split_at_checked(n))
+                    });
                 for event in held::replayed(hits, &prefix, after) {
                     wire::body(out, &event)?;
                 }

@@ -155,11 +155,7 @@ pub fn initialize_request(
                 .cloned()
         });
     let apps = crate::apps::Profile::parse(capabilities.as_ref()).unwrap_or_default();
-    let params = serde_json::json!({
-        "protocolVersion": asked.wire(),
-        "capabilities": apps.capabilities(),
-        "clientInfo": { "name": "busbar", "version": client_version },
-    });
+    let params = crate::cold::initialize_params(asked.wire(), apps.capabilities(), client_version);
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(&INITIALIZE_ID),
         crate::adapt::METHOD_INITIALIZE,
@@ -209,7 +205,7 @@ pub fn lower_request(
 ) -> OutboundRequest {
     let mut body: Value = crate::codec::wire_json::parse(&req.body).unwrap_or(Value::Null);
     if let (Some(id), Some(obj)) = (id, body.as_object_mut()) {
-        obj.insert("id".to_string(), Value::from(id));
+        obj.insert(crate::cold::text("id"), Value::from(id));
 
         if let Some(token) = obj
             .get_mut("params")
@@ -246,26 +242,29 @@ fn session_envelope(
     revision: Option<Revision>,
     session: Option<&str>,
 ) -> OutboundRequest {
-    let mut headers: Vec<(String, String)> = template
-        .headers
-        .iter()
-        .filter(|(k, _)| {
-            k != H_PROTOCOL_VERSION
-                && k != H_MCP_METHOD
-                && k != H_MCP_NAME
-                && k != H_SESSION_ID
-                && !k.starts_with("mcp-param-")
-        })
-        .cloned()
-        .collect();
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(template.headers.len() + 2);
+    for header in &template.headers {
+        let k = &header.0;
+        if k != H_PROTOCOL_VERSION
+            && k != H_MCP_METHOD
+            && k != H_MCP_NAME
+            && k != H_SESSION_ID
+            && !k.starts_with("mcp-param-")
+        {
+            headers.push(header.clone());
+        }
+    }
     if let Some(r) = revision.filter(|r| r.requires_version_header()) {
-        headers.push((H_PROTOCOL_VERSION.to_string(), r.wire().to_string()));
+        headers.push((
+            crate::cold::text(H_PROTOCOL_VERSION),
+            crate::cold::text(r.wire()),
+        ));
     }
     if let Some(s) = session {
-        headers.push((H_SESSION_ID.to_string(), s.to_string()));
+        headers.push((crate::cold::text(H_SESSION_ID), crate::cold::text(s)));
     }
     OutboundRequest {
-        url: url.to_string(),
+        url: crate::cold::text(url),
         headers,
         body,
     }
@@ -432,7 +431,7 @@ impl EventReader {
             let (field, value) = line.split_once(':').unwrap_or((&line, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
-                "event" => self.event = (!value.is_empty()).then(|| value.to_string()),
+                "event" => self.event = (!value.is_empty()).then(|| crate::cold::text(value)),
                 "data" => {
                     self.data.push_str(value);
                     self.data.push('\n');
