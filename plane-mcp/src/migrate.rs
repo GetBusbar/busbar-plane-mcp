@@ -206,6 +206,15 @@ fn current(mut top: Map<String, Value>, format: Option<u64>) -> Result<Settled, 
 }
 
 fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
+    // IF §12.7 writes these core values before open, including a legacy bag.
+    let public_url = top
+        .remove("public_url")
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let caller_upstreams = top.remove("caller_upstreams");
+    let caller_upstreams = caller_upstreams
+        .as_ref()
+        .map(|value| string_list(Some(value), "caller_upstreams"))
+        .transpose()?;
     // The 1.5.x bag is the section itself; a host that wrapped it as `{tools: <section>, mcp: <block>}` is read
     // the same way. A server named `tools` is told apart by its `pin`.
     let wrapped = !top.is_empty()
@@ -285,22 +294,24 @@ fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
     let mut served = canonical;
     served.extend(servers);
     let section = parse_section(served)?;
-    let caller_upstreams = section
-        .servers
-        .keys()
-        .filter(|name| {
-            matches!(
-                section.effective_upstream_credentials(name),
-                Some(busbar_contract::config::UpstreamCreds::Connection)
-            )
-        })
-        .cloned()
-        .collect();
+    let caller_upstreams = caller_upstreams.unwrap_or_else(|| {
+        section
+            .servers
+            .keys()
+            .filter(|name| {
+                matches!(
+                    section.effective_upstream_credentials(name),
+                    Some(busbar_contract::config::UpstreamCreds::Connection)
+                )
+            })
+            .cloned()
+            .collect()
+    });
     Ok(Settled {
         config,
         upstreams,
         section,
-        public_url: None,
+        public_url,
         caller_upstreams,
         resource,
     })

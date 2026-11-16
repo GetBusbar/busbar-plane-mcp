@@ -190,12 +190,13 @@ impl Held {
 
     /// An announcement of `uri` was heard.
     pub(crate) fn hear(&mut self, uri: &str) {
+        if self.updates.iter().any(|u| u == uri) {
+            return;
+        }
         if self.updates.len() >= MAX_PENDING_UPDATES {
             self.updates.pop_front();
         }
-        if !self.updates.iter().any(|u| u == uri) {
-            self.updates.push_back(crate::cold::text(uri));
-        }
+        self.updates.push_back(crate::cold::text(uri));
     }
 
     /// Whether the caller stands on any grant yet: the first answer that grants one records it.

@@ -43,7 +43,7 @@ const ROUTE_LINE: u32 = 4;
 
 /// The members: `fs` over http (core's upstream) with a tool that asks its caller, a tool that may run as a
 /// task and a prompt that asks its caller; `gh`, bound to each caller's own connection.
-const CONFIG: &[u8] = br#"{"format": 2, "caller_upstreams": ["gh"], "servers": {
+const CONFIG: &[u8] = br#"{"format": 2, "servers": {
   "fs": {"core_upstream": true, "pin": {"mechanism": "unpinned"},
     "tools_allow": {
       "read_file": {"schema_hash": "sha256:aa", "input_schema": {"type": "object", "properties": {"url": {"type": "string", "format": "uri"}}}},
@@ -302,8 +302,12 @@ impl Core {
 
     /// One plane instance (a node); two opened from one core are two replicas over one store.
     fn node(&self, name: &str) -> Arc<dyn PlanePort> {
+        // IF §12.7: caller bindings are core inputs, never operator settings.
+        let caller_upstreams = [Box::<str>::from("gh")];
+        let mut spec = self.harness.spec(name, CONFIG);
+        spec.caller_upstreams = &caller_upstreams;
         self.harness
-            .open_plane(name, CONFIG)
+            .block_on(self.harness.registry().open_plane(&spec))
             .unwrap_or_else(|error| panic!("flows: open {name}: {error:?}"))
     }
 
