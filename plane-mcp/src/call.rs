@@ -93,9 +93,6 @@ pub(crate) const REASON_CUSTOM_PARAM_MISMATCH: &str = "custom_param_mismatch";
 pub const REASON_TASKS_UNDECLARED: &str = "tasks_capability_undeclared";
 /// The call-log reason of an answer naming an input busbar did not ask for.
 pub const REASON_ANSWER_UNDECLARED: &str = "caller_ask_answer_undeclared";
-/// The call-log reason of a call that NEVER LEFT ITS QUEUE: it waited its turn on a stdio member's
-/// child (another call held it) and its deadline passed first.
-pub const REASON_QUEUE_DEADLINE: &str = "queue_deadline";
 
 /// ONE LINE OF THE PER-CALL LOG, as the call ended: what it named, what it resolved to, and how it
 /// ended. `server` and `tool_digest` stay empty on a refusal that never reached a registration.
@@ -184,16 +181,6 @@ impl AuditRow {
         AuditRow {
             action: "mcp_tool.call",
             resource: format!("mcp_tool:{name}"),
-            applied,
-        }
-    }
-
-    /// Busbar's ask of its caller for the prompt `namespaced`.
-    #[must_use]
-    pub fn prompt_ask(namespaced: &str, applied: bool) -> Self {
-        AuditRow {
-            action: ACTION_CALLER_ASK,
-            resource: format!("mcp_prompt:{namespaced}"),
             applied,
         }
     }
@@ -576,38 +563,6 @@ fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Opti
             refused(message, vocab::REASON_NOT_SERVING)
         }
     })
-}
-
-/// THE GRANT AND THE KERNEL'S VERDICT of an entry already resolved, as [`admit_trusted`] asks
-/// them and in its words: what a task's continuation asks again of the entry it actually sends (a
-/// pool's twin included) at the moment it sends it.
-pub(crate) fn admits_entry(
-    entry: &ToolEntry,
-    admit: &impl Fn(&str, &str) -> bool,
-    trust: Trust,
-) -> Result<(), String> {
-    if !granted(admit, &entry.server, &entry.namespaced) {
-        return Err(not_exposed(&entry.namespaced));
-    }
-    if let Trust::Unreached(reason) = &trust {
-        let refusal: String = format!(
-            "The MCP server `{}` did not complete this tool call: busbar could not reach it to \
-             verify its tool list: {reason}",
-            entry.server
-        );
-        return Err(refusal);
-    }
-    match trust_answer(&Value::Null, &entry.namespaced, entry, trust) {
-        None => Ok(()),
-        Some(Admission::Refused(refusal, _)) => Err(refusal.message),
-        Some(_) => {
-            let refusal: String = format!(
-                "MCP server `{}` is not one this door may trust, so it serves nothing",
-                entry.server
-            );
-            Err(refusal)
-        }
-    }
 }
 
 /// [`admit`], with THE KERNEL'S TRUST VERDICT: `trust` answers, for the named tool, what the
@@ -1049,18 +1004,6 @@ fn call_request(
     ))
 }
 
-/// A relayed call that was NEVER SENT: it waited its turn on its member and its deadline passed first
-/// (`reason`, the sentence the caller reads).
-#[must_use]
-pub fn never_sent(admitted: &AdmittedCall, reason: &str) -> Settled {
-    failure_answer(
-        admitted,
-        reason,
-        vocab::OUTCOME_REFUSED,
-        REASON_QUEUE_DEADLINE,
-    )
-}
-
 /// A relayed call whose upstream leg failed before an answer (`reason`, in the previous release's
 /// words): the caller is answered the upstream-failure result, the call log names it dispatched and
 /// failed.
@@ -1143,7 +1086,7 @@ fn event_stream_data(text: &str) -> Vec<Cow<'_, str>> {
 }
 
 /// THE LINES OF A COMPLETE EVENT-STREAM BODY, ended as the event-stream grammar ends them: CRLF, a
-/// lone LF or a lone CR (the rule `client::compat::EventReader` reads a live stream by).
+/// lone LF or a lone CR.
 fn event_stream_lines(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
@@ -1732,20 +1675,6 @@ pub fn judge_sampling_bounds<'a>(
         }
     }
     Ok(())
-}
-
-/// The call-log line of a call whose upstream's ask was relayed to its caller: it went out and was
-/// answered (`dispatched`, `ask_relayed`), audited as busbar's ask of its caller, applied.
-#[must_use]
-pub fn relayed_line(entry: &ToolEntry) -> CallLine {
-    CallLine::resolved(entry, vocab::OUTCOME_DISPATCHED, "ask_relayed").asking(true)
-}
-
-/// The call-log line of a relayed ask's retry refused under `reason` (its state, or the work handle
-/// it is correlated under): audited as busbar's ask of its caller, rejected.
-#[must_use]
-pub fn retry_refused_line(entry: &ToolEntry, reason: &'static str) -> CallLine {
-    CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason).asking(false)
 }
 
 /// An upstream ask busbar declined: `403`, `-32000`, the refusal's words and reason.

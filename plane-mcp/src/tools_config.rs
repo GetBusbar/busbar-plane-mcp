@@ -448,11 +448,6 @@ pub const DEFAULT_MAX_CALLER_ASK_ROUNDS: u32 = 3;
 /// The registration key holding its tool approvals (`tools_allow:`), declared to the kernel as its
 /// item-approvals trust key.
 pub const TOOL_APPROVALS_KEY: &str = "tools_allow";
-/// The field of each `tools_allow` entry holding the digest the operator approved the tool at.
-pub const TOOL_APPROVAL_FIELD: &str = "schema_hash";
-
-/// The longest an observation is reused before verify-on-call re-fetches, when no `verify_ttl:` is set.
-pub const DEFAULT_MCP_VERIFY_TTL: &str = "5s";
 
 /// THE DEFAULT BUDGET of a fetch this door makes of a server that writes no `timeout:` (30 s,
 /// `docs/mcp.md`'s `timeout` row).
@@ -495,7 +490,7 @@ pub struct McpServerDefCfg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<McpTlsCfg>,
     /// `<n><s|m|h|d>`: the longest an observation is reused before verify-on-call re-fetches. Absent =
-    /// [`DEFAULT_MCP_VERIFY_TTL`]; `0` = every call. Judged by the kernel.
+    /// the kernel's default (5s); `0` = every call. Judged by the kernel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_ttl: Option<String>,
     /// `<n><s|m|h|d>`: the budget of one outbound leg to this server. Kernel-owned; this door reads it

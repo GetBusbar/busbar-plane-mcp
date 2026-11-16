@@ -1544,7 +1544,7 @@ fn the_relayed_request_mirrors_its_annotated_arguments() {
     );
 }
 
-/// M1-11: THE EVENT-STREAM LINE RULE, as `client::compat::EventReader` reads it (B5): CRLF, a lone
+/// M1-11: THE EVENT-STREAM LINE RULE, CRLF, a lone
 /// LF and a lone CR each end a line, so a body framed with bare CRs reads as the same events.
 #[test]
 fn an_answer_framed_with_bare_crs_reads_as_its_events() {

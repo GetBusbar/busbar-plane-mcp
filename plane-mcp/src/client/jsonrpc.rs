@@ -10,9 +10,6 @@
 //! own). An upstream's `InputRequiredResult` is relayed to the caller only under the operator's
 //! per-server grant ([`ServerRequestGrants`], deny by default), re-read every round.
 
-/// The most a paginated tool list may total, in bytes (the former reply bound).
-const REPLY_MAX: usize = 16 * 1024 * 1024;
-
 use crate::codec::{
     json, H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, META_CLIENT_CAPABILITIES,
     META_PROTOCOL_VERSION, PROTOCOL_VERSION,
@@ -154,146 +151,18 @@ pub fn tools_list_id(
     request_id: &serde_json::Value,
     authorization: Option<&str>,
 ) -> OutboundRequest {
-    tools_list_page_id(url, request_id, authorization, None)
-}
-
-/// Build one page of a tool-list request under its exact typed correlation id.
-pub fn tools_list_page_id(
-    url: &str,
-    request_id: &serde_json::Value,
-    authorization: Option<&str>,
-    cursor: Option<&str>,
-) -> OutboundRequest {
-    let mut params = serde_json::json!({
+    let params = serde_json::json!({
         "_meta": {
             META_PROTOCOL_VERSION: PROTOCOL_VERSION,
             META_CLIENT_CAPABILITIES: {},
         },
     });
-    if let Some(cursor) = cursor {
-        params["cursor"] = serde_json::Value::String(cursor.to_string());
-    }
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(request_id),
         "tools/list",
         Some(&json(&params)),
     );
     envelope(url, "tools/list", None, body, authorization)
-}
-
-/// A completed tool-list page, or the cursor needed before the list is complete.
-#[derive(Debug)]
-pub enum Paged {
-    /// Fetch this cursor; no partial catalogue may be published yet.
-    Next(String),
-    /// Every page has been collected and validated.
-    Done(serde_json::Value),
-}
-
-/// A logical `tools/list` reply collected across pages within the existing reply-byte bound.
-#[derive(Debug, Default)]
-pub struct ToolPages {
-    first: Option<serde_json::Value>,
-    cursors: foldhash::HashSet<String>,
-    names: foldhash::HashSet<String>,
-    bytes: usize,
-    pages: u32,
-}
-
-impl ToolPages {
-    /// The pages already accepted, used to distinguish sequential requests on a stdio stream.
-    pub fn pages(&self) -> u32 {
-        self.pages
-    }
-
-    /// Validate and retain one page, refusing loops, duplicate tools and malformed lists.
-    pub fn take(&mut self, mut result: serde_json::Value) -> Result<Paged, String> {
-        let refused = |why: &str| why.to_string();
-        crate::trust::validate_tools(&result)?;
-        let next = match result.get("nextCursor") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(cursor)) => Some(cursor.clone()),
-            Some(_) => {
-                return Err(refused(
-                    "the tool list has a nextCursor that is not a string",
-                ));
-            }
-        };
-        let bytes = json(&result).len();
-        self.bytes = self
-            .bytes
-            .checked_add(bytes)
-            .ok_or_else(|| refused("the paginated tool list exceeds the reply byte range"))?;
-        if self.bytes > REPLY_MAX {
-            return Err(refused(
-                "the paginated tool list exceeds the existing reply byte bound",
-            ));
-        }
-        self.pages = self
-            .pages
-            .checked_add(1)
-            .ok_or_else(|| refused("the tool-list page identity is exhausted"))?;
-        let tools = result
-            .get("tools")
-            .and_then(serde_json::Value::as_array)
-            .expect("observe checked tools");
-        for tool in tools {
-            let name = tool
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .expect("observe checked names");
-            if !self.names.insert(name.to_string()) {
-                let refusal: String = format!("the tool list names `{name}` more than once");
-                return Err(refusal);
-            }
-        }
-        if self.first.is_none() && next.is_none() {
-            return Ok(Paged::Done(result));
-        }
-        let tools = result
-            .get_mut("tools")
-            .and_then(serde_json::Value::as_array_mut)
-            .map(std::mem::take)
-            .expect("observe checked tools");
-        if let Some(object) = result.as_object_mut() {
-            object.remove("nextCursor");
-        }
-        self.first
-            .get_or_insert(result)
-            .get_mut("tools")
-            .and_then(serde_json::Value::as_array_mut)
-            .expect("a validated first page")
-            .extend(tools);
-        match next {
-            Some(cursor) if self.cursors.insert(cursor.clone()) => Ok(Paged::Next(cursor)),
-            Some(_) => Err(refused(
-                "the tool list repeated a cursor, so no complete catalogue can be read",
-            )),
-            None => Ok(Paged::Done(
-                self.first.take().expect("a retained first page"),
-            )),
-        }
-    }
-}
-
-/// Copy an existing list request with its next cursor, preserving routing and credential headers.
-pub fn next_list_request(
-    template: &OutboundRequest,
-    cursor: &str,
-) -> Result<OutboundRequest, String> {
-    let refused = |why: &str| why.to_string();
-    let mut body: serde_json::Value = crate::codec::wire_json::parse(&template.body)
-        .map_err(|_| refused("the outgoing tools/list is not JSON"))?;
-    let params = body
-        .get_mut("params")
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| refused("the outgoing tools/list has no params object"))?;
-    params.insert("cursor".to_string(), cursor.into());
-    Ok(OutboundRequest {
-        url: template.url.clone(),
-        headers: template.headers.clone(),
-        body: json(&body),
-    })
 }
 
 /// The shared envelope: the mirrored headers this revision REQUIRES, written from the same values
@@ -414,6 +283,7 @@ const _: () = assert!(HANDSHAKE_REQUEST_ID > dispatch_request_id(u32::MAX));
 /// Parse an upstream response body AS THE ANSWER TO THE REQUEST `sent_id` NAMES. The envelope rules
 /// (the `jsonrpc` member, the `id` cases, exactly one of `result`/`error`) are
 /// [`busbar_contract::jsonrpc::read_response`]'s.
+#[cfg(test)]
 pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome {
     parse_response_id(body, &serde_json::Value::from(sent_id))
 }
