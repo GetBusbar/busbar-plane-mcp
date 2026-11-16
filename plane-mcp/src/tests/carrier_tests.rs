@@ -333,3 +333,100 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
         "notifications/tools/list_changed"
     );
 }
+
+/// THE WATCHER (the line subscription's own session, which can ask core what the tick cannot): what it read
+/// in its last round is what the tick steps on. A tool the trust book now quarantines is hidden from change
+/// detection (a change, written), grants it re-read stand in for the opening's, and once the subscription is
+/// gone the watcher is told to stop.
+#[test]
+fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
+    let cat = catalogue(1, SECTION_MORE);
+    let everything: std::collections::BTreeMap<String, bool> = cat
+        .grants()
+        .into_iter()
+        .map(|(kind, name)| (format!("{kind}:{name}"), true))
+        .collect();
+    let admit = |kind: &str, name: &str| {
+        everything
+            .get(&format!("{kind}:{name}"))
+            .copied()
+            .unwrap_or(false)
+    };
+    let params = json!({ "notifications": { "toolsListChanged": true } });
+    let mut listen =
+        Box::new(Listen::open(Some(&params), json!("sub"), 0, |_| false).expect("opens"));
+    listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
+    let carriers = Carriers::default();
+    let sub = carriers
+        .subscribe_watched(1, listen, everything.clone(), Default::default())
+        .expect("held");
+    assert!(
+        carriers.tick(1, &cat, &|_| false).is_empty(),
+        "nothing moved"
+    );
+
+    // The watcher's round: the trust book now quarantines `stat`.
+    let hidden = std::collections::BTreeSet::from([("fs".to_owned(), "stat".to_owned())]);
+    assert!(carriers.regrant(1, sub, everything.clone(), hidden, Standing::Live));
+    let owed = carriers.tick(2, &cat, &|_| false);
+    assert_eq!(owed.len(), 1, "hiding a listed tool is a change");
+    assert_eq!(
+        line_of(&owed[0].1)["method"],
+        "notifications/tools/list_changed"
+    );
+
+    // Another carrier's number, or a subscription that is not held, is not re-granted.
+    assert!(!carriers.regrant(
+        2,
+        sub,
+        everything.clone(),
+        Default::default(),
+        Standing::Live
+    ));
+    assert!(!carriers.regrant(
+        1,
+        sub + 100,
+        everything.clone(),
+        Default::default(),
+        Standing::Live
+    ));
+    carriers.end(1);
+    assert!(
+        !carriers.regrant(1, sub, everything, Default::default(), Standing::Live),
+        "the carrier ended: the watcher stops"
+    );
+}
+
+/// A caller whose permission lapsed (its watcher found it holds no grant any more) is ended on the next
+/// tick, with the request's own last frame, and the watcher's next round finds the subscription gone.
+#[test]
+fn a_lapsed_caller_is_ended_on_the_next_tick() {
+    let cat = catalogue(1, SECTION);
+    let everything: std::collections::BTreeMap<String, bool> = cat
+        .grants()
+        .into_iter()
+        .map(|(kind, name)| (format!("{kind}:{name}"), true))
+        .collect();
+    let admit = |kind: &str, name: &str| {
+        everything
+            .get(&format!("{kind}:{name}"))
+            .copied()
+            .unwrap_or(false)
+    };
+    let params = json!({ "notifications": { "toolsListChanged": true } });
+    let mut listen =
+        Box::new(Listen::open(Some(&params), json!("sub"), 0, |_| false).expect("opens"));
+    listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
+    let carriers = Carriers::default();
+    let sub = carriers
+        .subscribe_watched(1, listen, everything.clone(), Default::default())
+        .expect("held");
+    let lapsed = crate::held::standing(true, "alice", &std::collections::BTreeMap::new());
+    assert_ne!(lapsed, Standing::Live);
+    assert!(carriers.regrant(1, sub, Default::default(), Default::default(), lapsed));
+    let owed = carriers.tick(1, &cat, &|_| false);
+    assert_eq!(owed.len(), 1, "it says why it ends");
+    assert_eq!(line_of(&owed[0].1)["id"], "sub");
+    assert!(carriers.tick(2, &cat, &|_| false).is_empty(), "ended once");
+    assert!(!carriers.regrant(1, sub, everything, Default::default(), Standing::Live));
+}

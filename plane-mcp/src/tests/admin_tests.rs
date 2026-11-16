@@ -342,3 +342,120 @@ fn a_failure_record_is_bounded_on_a_character_boundary() {
     assert!(record.len() <= 2_048);
     assert!(std::str::from_utf8(&record).is_ok());
 }
+
+/// A PAGINATED LISTING IS READ WHOLE: each page's tools are gathered and the next page is asked for with the
+/// member's own cursor, under the next id; the sighting is the whole list, never its first page. A page that is
+/// not a tool list fails the listing in the single page's words, and a member that keeps paging past the bound
+/// is not sighted at all.
+#[test]
+fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
+    use crate::admin::{Page, Pages, LISTING_ID, MAX_LISTING_PAGES};
+    let page = |id: u64, tools: Value, next: Option<&str>| {
+        let mut result = json!({ "tools": tools });
+        if let Some(next) = next {
+            result["nextCursor"] = json!(next);
+        }
+        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap()
+    };
+    let mut pages = Pages::default();
+    assert_eq!(pages.next_id(), LISTING_ID);
+    assert_eq!(
+        pages.take(
+            200,
+            &page(1, json!([{"name": "a"}]), Some("p2")),
+            false,
+            &json!(1)
+        ),
+        Page::More("p2".to_owned())
+    );
+    assert_eq!((pages.read(), pages.next_id()), (1, 2));
+    assert_eq!(
+        pages.take(
+            200,
+            &page(2, json!([{"name": "b"}]), Some("p3")),
+            false,
+            &json!(2)
+        ),
+        Page::More("p3".to_owned())
+    );
+    let Page::Done(Sighting::Seen(obs)) = pages.take(
+        200,
+        &page(3, json!([{"name": "c"}]), None),
+        false,
+        &json!(3),
+    ) else {
+        panic!("the last page makes the listing whole");
+    };
+    assert_eq!(
+        obs.capabilities.keys().collect::<Vec<_>>(),
+        vec!["a", "b", "c"]
+    );
+
+    // A tool named on two pages is the same repeat a single page refuses.
+    let mut pages = Pages::default();
+    pages.take(
+        200,
+        &page(1, json!([{"name": "a"}]), Some("p2")),
+        false,
+        &json!(1),
+    );
+    let Page::Done(Sighting::Failed(reason)) = pages.take(
+        200,
+        &page(2, json!([{"name": "a"}]), None),
+        false,
+        &json!(2),
+    ) else {
+        panic!("a repeat across pages fails");
+    };
+    assert!(reason.contains("repeats"));
+
+    // A later page that errs, or answers under another id, fails the whole listing.
+    let mut pages = Pages::default();
+    pages.take(
+        200,
+        &page(1, json!([{"name": "a"}]), Some("p2")),
+        false,
+        &json!(1),
+    );
+    let err = br#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"bad cursor"}}"#;
+    assert!(matches!(
+        pages.take(200, err, false, &json!(2)),
+        Page::Done(Sighting::Failed(reason)) if reason.contains("-32602")
+    ));
+    let mut pages = Pages::default();
+    pages.take(
+        200,
+        &page(1, json!([{"name": "a"}]), Some("p2")),
+        false,
+        &json!(1),
+    );
+    assert!(matches!(
+        pages.take(200, &page(9, json!([]), None), false, &json!(2)),
+        Page::Done(Sighting::Failed(_))
+    ));
+
+    // Past the bound: not sighted, never a part of the catalogue taken for all of it.
+    let mut pages = Pages::default();
+    let mut last = Page::More(String::new());
+    for n in 1..=u64::from(MAX_LISTING_PAGES) {
+        let name = format!("t{n}");
+        last = pages.take(
+            200,
+            &page(n, json!([{"name": name}]), Some("again")),
+            false,
+            &json!(n),
+        );
+    }
+    assert!(matches!(last, Page::Done(Sighting::Failed(reason)) if reason.contains("paginated")));
+    // An empty cursor is no cursor a member may page with.
+    let mut pages = Pages::default();
+    assert!(matches!(
+        pages.take(
+            200,
+            &page(1, json!([{"name": "a"}]), Some("")),
+            false,
+            &json!(1)
+        ),
+        Page::Done(Sighting::Failed(_))
+    ));
+}

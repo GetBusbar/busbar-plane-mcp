@@ -227,3 +227,45 @@ fn uri_template_matches_overlapping_literal_suffixes() {
     assert_eq!(bound.get("x").map(String::as_str), Some("a"));
     assert_eq!(bound.get("y").map(String::as_str), Some("b"));
 }
+
+/// A tool visible to its app only is not listed to a caller whose host does not render the member's Apps, and
+/// is listed to one that does (the host keeps it from the model); a model-visible tool is listed to both, and
+/// the trust book's hiding wins over either.
+#[test]
+fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
+    const APPS: &[u8] = br#"{
+      "fs": {
+        "url": "https://mcp.example/fs",
+        "pin": {"mechanism": "unpinned"},
+        "tools_allow": {
+          "dash": {"schema_hash": "sha256:aa", "meta": {"ui": {"resourceUri": "ui://dash/index.html", "visibility": ["app"]}}},
+          "read": {"schema_hash": "sha256:bb"}
+        }
+      }
+    }"#;
+    let c = catalogue(1, APPS);
+    let listed = |app_sees: bool, hide_dash: bool| {
+        names(
+            &read(c.tools_list_seen(
+                &json!(1),
+                &everyone,
+                |t: &ToolEntry| hide_dash && t.tool == "dash",
+                |_: &ToolEntry| app_sees,
+            )),
+            "tools",
+            "name",
+        )
+    };
+    assert_eq!(listed(false, false), vec!["fs_read"]);
+    assert_eq!(listed(true, false), vec!["fs_dash", "fs_read"]);
+    assert_eq!(listed(true, true), vec!["fs_read"]);
+    assert_eq!(
+        names(
+            &read(c.tools_list(&json!(1), &everyone, |_| false)),
+            "tools",
+            "name"
+        ),
+        vec!["fs_read"],
+        "the plain listing is the one no host renders"
+    );
+}

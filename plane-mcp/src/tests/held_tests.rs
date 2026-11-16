@@ -125,3 +125,79 @@ fn held_announcements_are_bounded_and_deduplicated() {
     }
     assert_eq!(stream.updates.len(), MAX_PENDING_UPDATES);
 }
+
+/// A held stream's events carry ids (`<nonce>-<n>`, numbered from 1, or from the event after the last a
+/// reconnecting client saw), and the 65th event makes the first give way from the replay records.
+#[test]
+fn a_held_streams_events_are_numbered_and_the_oldest_gives_way() {
+    let mut stream = held().numbered("ab12".to_owned(), 1);
+    assert_eq!(stream.nonce(), "ab12");
+    assert_eq!(stream.stamp(), (1, None));
+    for n in 2..=REPLAY_MAX {
+        assert_eq!(stream.stamp(), (n, None));
+    }
+    assert_eq!(stream.stamp(), (REPLAY_MAX + 1, Some(1)));
+    let mut resumed = held().numbered("ab12".to_owned(), 8);
+    assert_eq!(
+        resumed.stamp().0,
+        8,
+        "a resumed stream numbers on after the last event seen"
+    );
+    assert_eq!(held().nonce(), "", "a stream not numbered carries no ids");
+}
+
+/// An event is written with its id ahead of its data, and kept under a key ordered by its number.
+#[test]
+fn an_event_carries_its_id_and_is_kept_under_an_ordered_key() {
+    let frame = json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "file:///a"}});
+    let event = String::from_utf8(event_bytes(&frame, "ab12", 7)).unwrap();
+    assert!(event.starts_with("id: ab12-7\nevent: message\ndata: {"));
+    assert!(event.ends_with("\n\n"));
+    assert_eq!(
+        event_key("s1", "ab12", 7),
+        "sev/s1/ab12/00000000000000000007"
+    );
+    assert!(event_key("s1", "ab12", 7) < event_key("s1", "ab12", 10));
+    assert!(event_key("s1", "ab12", 7).starts_with(&replay_prefix("s1", "ab12")));
+}
+
+/// Only an id this plane wrote names a stream: anything else replays nothing.
+#[test]
+fn a_last_event_id_names_a_stream_only_when_this_plane_wrote_it() {
+    assert_eq!(parse_event_id("ab12-7"), Some(("ab12".to_owned(), 7)));
+    assert_eq!(parse_event_id(" ab12-7 "), Some(("ab12".to_owned(), 7)));
+    for foreign in [
+        "",
+        "7",
+        "ab12-",
+        "-7",
+        "AB12-7",
+        "ab12-x",
+        "../x-1",
+        "ab12-7-",
+        &format!("{}-1", "a".repeat(33)),
+    ] {
+        assert_eq!(parse_event_id(foreign), None, "{foreign:?}");
+    }
+}
+
+/// A reconnection is replayed every kept event after the last it saw, in order, and nothing of another
+/// stream or session.
+#[test]
+fn a_reconnection_is_replayed_what_followed_its_last_event_in_order() {
+    let prefix = replay_prefix("s1", "ab12");
+    let k = |n: u64| event_key("s1", "ab12", n).into_bytes();
+    let other = event_key("s1", "ffff", 9).into_bytes();
+    let elsewhere = event_key("s2", "ab12", 9).into_bytes();
+    let (k5, k6, k9, k7) = (k(5), k(6), k(9), k(7));
+    let hits: Vec<(&[u8], &[u8])> = vec![
+        (&k9, b"nine"),
+        (&k5, b"five"),
+        (&other, b"other"),
+        (&k7, b"seven"),
+        (&elsewhere, b"elsewhere"),
+        (&k6, b"six"),
+    ];
+    let replay = replayed(hits, &prefix, 6);
+    assert_eq!(replay, vec![b"seven".to_vec(), b"nine".to_vec()]);
+}

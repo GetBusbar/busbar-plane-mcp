@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 
 use crate::apps::{AppsCfg, Profile, ResourcePolicy, EXTENSION, MIME};
 use crate::apps_flow::{
-    finish_read, profile_of, project_list, published, read_request, record_key, rewrite_reply,
-    Listed, Mapping, RECORD_PREFIX,
+    finish_read, finish_read_as, profile_of, project_list, published, read_request, record_key,
+    rewrite_reply, Listed, Mapping, RECORD_PREFIX,
 };
 
 const ORIGINAL: &str = "ui://dashboard/index.html";
@@ -262,5 +262,38 @@ fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
     assert_eq!(
         finish_read(&error, false, &json!(9), &mapping, &uri, &cfg).unwrap_err(),
         "UI resource returned an invalid result."
+    );
+}
+
+/// A STDIO MEMBER'S UI RESOURCE is read on its channel under the attachment's own id (`<slot>.1`, the id
+/// `demux` reads the slot from) and answered to the caller under the caller's id; an answer under any other id
+/// is not the read's.
+#[test]
+fn a_stdio_members_ui_resource_is_read_under_the_channels_id_and_answered_under_the_callers() {
+    let cfg = enabled_cfg();
+    let mapping = Mapping {
+        server: "files".into(),
+        tool: "dash".into(),
+        original: ORIGINAL.into(),
+        generation: 7,
+    };
+    let uri = published("bob", 7, "files", ORIGINAL);
+    let request = read_request("", &json!("4.1"), &mapping, &offered());
+    let sent: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(sent["id"], "4.1");
+    assert_eq!(sent["method"], "resources/read");
+    let line = serde_json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": "4.1", "result": {"contents": [
+        {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}),
+    )
+    .unwrap();
+    let done = finish_read_as(&line, false, &json!("4.1"), &json!(9), &mapping, &uri, &cfg)
+        .expect("an answer");
+    let doc: Value = serde_json::from_slice(&done).unwrap();
+    assert_eq!(doc["id"], 9, "the caller's id");
+    assert_eq!(doc["result"]["contents"][0]["uri"], uri);
+    assert!(
+        finish_read_as(&line, false, &json!("5.1"), &json!(9), &mapping, &uri, &cfg).is_err(),
+        "another attachment's answer is not this read's"
     );
 }

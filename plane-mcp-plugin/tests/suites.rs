@@ -2,13 +2,17 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The kind's conformance (IF section 14, through `busbar-plugin-test` only, no unsafe): the plane suite over the
-//! plugin's own static; the migrate suite (round 31: `open` is the migration, keyed on the plane's own `format`
-//! marker); and C-ERRORS' plane arm.
+//! plugin's own static, with the cases its generic driver serves (the open discovery document, a listing the
+//! caller's grants decide, a notification, a message that is not JSON); the migrate suite (round 31: `open` is
+//! the migration, keyed on the plane's own `format` marker); and C-ERRORS' plane arm. The flows that need
+//! caller-scoped records, the trust book, COMMIT or CONNECT are `tests/flows.rs`.
 
 use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::plane::{AUTH_PRINCIPAL, AUTH_PUBLIC};
+use busbar_plugin_abi::types::{Bytes, Str};
 use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
-use busbar_plugin_test::suites::{self, MigrateExpect};
+use busbar_plugin_test::suites::{self, MigrateExpect, Pair, PlaneCase, PlaneIn};
 
 /// The canonical bag: one registration, in the current shape. Core writes `public_url` at D_PUBLIC_URL_PATH.
 const CANONICAL: &[u8] = br#"{"format": 2, "public_url": null, "servers": {"files": {"pin": {"mechanism": "cert_spki"}, "core_upstream": true}}}"#;
@@ -17,9 +21,97 @@ const CANONICAL: &[u8] = br#"{"format": 2, "public_url": null, "servers": {"file
 const OLDER: &[u8] = br#"{"files": {"url": "https://mcp.example.com/mcp",
     "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}"#;
 
+/// `describe::id`: the open discovery document and the endpoint.
+const ROUTE_METADATA: u32 = 1;
+const ROUTE_MCP: u32 = 2;
+
+fn headers() -> [Pair<'static>; 2] {
+    [
+        Pair {
+            name: Str::new("content-type"),
+            value: Bytes::new(b"application/json"),
+        },
+        Pair {
+            name: Str::new("mcp-protocol-version"),
+            value: Bytes::new(b"2026-07-28"),
+        },
+    ]
+}
+
+fn arrival<'a>(
+    route: u32,
+    method: &'a str,
+    path: &'a str,
+    auth: u32,
+    headers: &'a [Pair<'a>],
+) -> PlaneIn<'a> {
+    PlaneIn {
+        route,
+        flags: 0,
+        auth,
+        method,
+        path,
+        query: "",
+        headers,
+        identity: &[],
+        request_id: 1,
+        carrier: 0,
+        work: "",
+        ticket_record: &[],
+    }
+}
+
+const PROMPTS_LIST: &[u8] = br#"{"jsonrpc": "2.0", "id": 1, "method": "prompts/list", "params": {"_meta": {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}}"#;
+
+const NOTICE: &[u8] = br#"{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9, "_meta": {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28"}}}"#;
+
 #[test]
 fn the_plane_suite() {
-    suites::plane(&busbar_plane_mcp::PLUGIN, CANONICAL, FakeNeeds::new(), &[]);
+    let heads = headers();
+    let cases = [
+        PlaneCase {
+            req: arrival(
+                ROUTE_METADATA,
+                "GET",
+                "/.well-known/oauth-protected-resource/mcp",
+                AUTH_PUBLIC,
+                &heads,
+            ),
+            body: b"",
+            upstream: &[],
+            lookups: &[],
+            expect_status: 200,
+        },
+        PlaneCase {
+            req: arrival(ROUTE_MCP, "POST", "/mcp", AUTH_PRINCIPAL, &heads),
+            body: PROMPTS_LIST,
+            upstream: &[],
+            lookups: &[],
+            expect_status: 200,
+        },
+        PlaneCase {
+            req: arrival(ROUTE_MCP, "POST", "/mcp", AUTH_PRINCIPAL, &heads),
+            body: NOTICE,
+            upstream: &[],
+            lookups: &[],
+            expect_status: 202,
+        },
+        PlaneCase {
+            req: arrival(ROUTE_MCP, "POST", "/mcp", AUTH_PRINCIPAL, &heads),
+            body: b"{ this is not json",
+            upstream: &[],
+            lookups: &[],
+            expect_status: 400,
+        },
+    ];
+    suites::plane(
+        &busbar_plane_mcp::PLUGIN,
+        CANONICAL,
+        FakeNeeds::new(),
+        &cases,
+    );
 }
 
 #[test]
@@ -49,6 +141,32 @@ fn an_older_bag_converts_and_hands_its_url_to_core() {
                 busbar_plugin_abi::records::core_cfg::UPSTREAM,
                 "files",
                 br#"{"url": "https://mcp.example.com/mcp", "tls": {"pin_spki": ["sha256:AAAA"]}}"#,
+            )],
+        },
+    );
+}
+
+/// A 1.5.x registration bound to the token exchange (busbar's own subject token, a secret reference, and `aud`
+/// as the resource): core is handed the exchange as the member's `auth`, the reference written back as the
+/// operator wrote it, and the plane keeps only that the member exchanges its token.
+#[test]
+fn an_older_token_exchange_registration_hands_its_exchange_to_core() {
+    suites::migrate(
+        &busbar_plane_mcp::PLUGIN,
+        br#"{"fs": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"},
+            "aud": "https://mcp.example.com",
+            "token_exchange": {"token_url": "https://as.example.com/token", "subject_token": "env:BUSBAR_TOKEN"}}}"#,
+        FakeNeeds::new(),
+        MigrateExpect::Settled {
+            config: Some(
+                br#"{"format": 2, "servers": {"fs": {"core_upstream": true, "exchanges_token": true, "pin": {"mechanism": "unpinned"}}}}"#,
+            ),
+            core_cfg: &[(
+                busbar_plugin_abi::records::core_cfg::UPSTREAM,
+                "fs",
+                br#"{"url": "https://mcp.example.com/mcp", "auth": {"token_exchange": {
+                    "token_url": "https://as.example.com/token", "subject_token": "env:BUSBAR_TOKEN",
+                    "resource": "https://mcp.example.com"}}}"#,
             )],
         },
     );

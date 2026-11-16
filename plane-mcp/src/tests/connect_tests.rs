@@ -13,7 +13,8 @@ use crate::connect::{
     after_grant, outcome, precheck, read_answer, request_tail, verb_of, Denied, Verb,
 };
 use crate::tool_ops::{
-    OP_CONNECTION_AUTHORIZE, OP_CONNECTION_DISCOVER, OP_CONNECTION_REVOKE, OP_TOOL_CALL,
+    OP_CONNECTION_AUTHORIZE, OP_CONNECTION_CALLBACK, OP_CONNECTION_DISCOVER, OP_CONNECTION_REFRESH,
+    OP_CONNECTION_REVOKE, OP_TOOL_CALL,
 };
 
 fn oauth() -> crate::tools_config::McpOAuthCfg {
@@ -182,5 +183,75 @@ fn discover_and_revoke_answer_in_the_old_words() {
     assert_eq!(
         outcome(Verb::Revoke, &read(plane::CONN_REFUSED, ""), None),
         Err(Denied::HostRefused)
+    );
+}
+
+/// `connections/callback` and `connections/refresh` are no longer 501: core consumed the callback at its own
+/// URL and keeps the credential fresh, so both are `CONNECT_STATUS`, read back in the old door's answers.
+#[test]
+fn the_callback_and_the_refresh_are_core_custody_read_back_as_status() {
+    assert_eq!(verb_of(OP_CONNECTION_CALLBACK), Some(Verb::Callback));
+    assert_eq!(verb_of(OP_CONNECTION_REFRESH), Some(Verb::Refresh));
+    assert_eq!(Verb::Callback.op(), plane::CONNECT_STATUS);
+    assert_eq!(Verb::Refresh.op(), plane::CONNECT_STATUS);
+    // Neither needs consent again; both need the member's grant.
+    let silent = json!({"server": "fs", "state": "s", "code": "c"});
+    assert_eq!(after_grant(Verb::Callback, Some(&silent), true), Ok(()));
+    assert_eq!(after_grant(Verb::Refresh, Some(&silent), true), Ok(()));
+    assert_eq!(
+        after_grant(Verb::Callback, Some(&silent), false),
+        Err(Denied::NotGranted)
+    );
+    // The caller's code and state never reach core: the tail is the server name alone, whatever was sent.
+    let tail = request_tail("fs").unwrap();
+    let recs: Vec<_> = Records::new(&tail).flatten().collect();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].text().unwrap(), "fs");
+}
+
+#[test]
+fn a_callback_is_confirmed_when_core_holds_the_connection_and_told_to_wait_while_it_does_not() {
+    let cfg = oauth();
+    let confirmed =
+        outcome(Verb::Callback, &read(plane::CONN_READY, ""), Some(&cfg)).expect("held");
+    assert_eq!(confirmed["status"], "active");
+    assert_eq!(confirmed["issuer"], "https://auth.example");
+    assert_eq!(confirmed["scopes"], json!(["read"]));
+    assert!(confirmed.get("access_token").is_none() && confirmed.get("code").is_none());
+    assert_eq!(
+        outcome(Verb::Callback, &read(plane::CONN_READY, ""), None),
+        Ok(json!({"status": "active"}))
+    );
+    assert_eq!(
+        outcome(Verb::Callback, &read(plane::CONN_PENDING, ""), Some(&cfg)),
+        Err(Denied::CallbackPending)
+    );
+    for state in [plane::CONN_NONE, plane::CONN_REFUSED] {
+        assert_eq!(
+            outcome(Verb::Callback, &read(state, ""), Some(&cfg)),
+            Err(Denied::CallbackUnknown)
+        );
+    }
+    assert_eq!(
+        Denied::CallbackUnknown.message(),
+        "Invalid, expired, or consumed authorization callback."
+    );
+}
+
+#[test]
+fn a_refresh_answers_the_live_connection_or_authorize_again() {
+    assert_eq!(
+        outcome(Verb::Refresh, &read(plane::CONN_READY, ""), None),
+        Ok(json!({"status": "active"}))
+    );
+    for state in [plane::CONN_NONE, plane::CONN_PENDING, plane::CONN_REFUSED] {
+        assert_eq!(
+            outcome(Verb::Refresh, &read(state, ""), None),
+            Err(Denied::NoRefresh)
+        );
+    }
+    assert_eq!(
+        Denied::NoRefresh.message(),
+        "No refresh credential is retained; authorize again."
     );
 }

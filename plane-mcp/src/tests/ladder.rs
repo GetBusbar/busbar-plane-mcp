@@ -221,3 +221,95 @@ fn an_initialize_the_member_refuses_as_not_found_tries_its_older_event_stream() 
         assert_eq!(ladder.link().first(), refused());
     }
 }
+
+fn answered() -> Answer {
+    Answer {
+        status: 200,
+        raw: br#"{"jsonrpc":"2.0","id":0,"result":{"content":[]}}"#.to_vec(),
+        sse: false,
+    }
+}
+
+/// A KEPT SESSION: the climb that keeps its session does not close it; the answer is the call's at once and
+/// the session (its revision and id) is what the caller's next call to the member goes out in.
+#[test]
+fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
+    let (ladder, _) = Ladder::start(template(), refused());
+    let mut ladder = ladder.keeping();
+    assert_eq!(
+        ladder.kept(),
+        None,
+        "nothing is kept before the member offered a session"
+    );
+    ladder.initialized(&offer("2025-11-25"), Some(SESSION));
+    ladder.notified().expect("the call");
+    assert_eq!(ladder.called(answered()), Next::Settle(answered()));
+    assert_eq!(ladder.kept(), Some((Revision::R2025_11_25, SESSION)));
+
+    let value = kept_value(Revision::R2025_11_25, SESSION);
+    assert_eq!(
+        kept_of(&value),
+        Some((Revision::R2025_11_25, SESSION.to_owned()))
+    );
+    assert_eq!(kept_key("fs"), "ups/fs");
+    // A member that issued no session has nothing to keep.
+    let (ladder, _) = Ladder::start(template(), refused());
+    let mut ladder = ladder.keeping();
+    ladder.initialized(&offer("2025-11-25"), None);
+    ladder.notified().expect("the call");
+    ladder.called(answered());
+    assert_eq!(ladder.kept(), None);
+}
+
+/// Only a record this plane wrote is a session to ride.
+#[test]
+fn a_kept_record_reads_back_only_as_written() {
+    for foreign in [
+        &b""[..],
+        b"2025-11-25",
+        b"2025-11-25 ",
+        b"2026-07-28 s1",
+        b"1999-01-01 s1",
+        b"2025-11-25 two words",
+        b"\xff\xfe",
+    ] {
+        assert_eq!(kept_of(foreign), None, "{foreign:?}");
+    }
+    let long = format!("2025-06-18 {}", "s".repeat(257));
+    assert_eq!(kept_of(long.as_bytes()), None);
+}
+
+/// The next call goes out in the kept session at once (lowered, carrying its id); its answer is the call's
+/// and the session stays kept. A member that no longer knows it (404) is climbed to afresh, and if the climb
+/// cannot be made the 404 is the call's answer.
+#[test]
+fn a_resumed_call_rides_the_kept_session_or_climbs_afresh_when_it_is_gone() {
+    let (mut ladder, call) = Ladder::resume(template(), Revision::R2025_06_18, SESSION.to_owned());
+    assert!(ladder.resumed());
+    assert_eq!(ladder.rung(), Rung::Calling);
+    assert_eq!(field(&call, "mcp-session-id"), Some(SESSION));
+    assert_eq!(field(&call, "mcp-protocol-version"), Some("2025-06-18"));
+    assert_eq!(body(&call)["method"], json!("tools/call"));
+    assert_eq!(ladder.called(answered()), Next::Settle(answered()));
+    assert!(!ladder.resumed());
+    assert_eq!(ladder.kept(), Some((Revision::R2025_06_18, SESSION)));
+
+    let gone = Answer {
+        status: 404,
+        raw: b"no such session".to_vec(),
+        sse: false,
+    };
+    let (mut ladder, _) = Ladder::resume(template(), Revision::R2025_06_18, SESSION.to_owned());
+    let Next::Send(init) = ladder.called(gone.clone()) else {
+        panic!("a gone session is climbed to afresh");
+    };
+    assert_eq!(init.exchange, exchange::INITIALIZE);
+    assert_eq!(body(&init.call)["method"], json!("initialize"));
+    assert_eq!(ladder.rung(), Rung::Initializing);
+    assert_eq!(ladder.kept(), None, "the stale session is not kept");
+    // The member now counters with no revision this plane speaks: the 404 is the call's answer.
+    assert_eq!(
+        ladder.initialized(&offer("1999-01-01"), None),
+        Next::Settle(gone)
+    );
+}

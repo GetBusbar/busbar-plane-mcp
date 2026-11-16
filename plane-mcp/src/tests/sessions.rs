@@ -229,6 +229,7 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
         legacy: false,
         log: None,
         subs: Vec::new(),
+        caps: None,
     };
     assert_eq!(odd.revision(), None);
     assert_eq!(
@@ -426,4 +427,46 @@ fn mailbox_keys_order_by_the_clock_then_the_sequence() {
     let second = mailbox_key(ID, 10, "aa", 1);
     assert!(early < later && later < second);
     assert!(early.starts_with(&mailbox_prefix(ID)));
+}
+
+/// THE CAPABILITY PROFILE OF A SESSION is its `initialize`'s: every message raised in the session is decided
+/// under the capabilities its client declared there (an ask it can answer, the tasks extension, MCP Apps),
+/// unless the message declares its own. The record keeps them; a record without them reads as before.
+#[test]
+fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declared() {
+    let caps =
+        serde_json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
+    let mut rec = SessionRec::new(Revision::R2025_11_25, false);
+    rec.caps = Some(caps.clone());
+    assert_eq!(SessionRec::decode(&rec.encode()), Some(rec.clone()));
+    let older = br#"{"v":"2025-11-25"}"#;
+    assert_eq!(SessionRec::decode(older).and_then(|r| r.caps), None);
+
+    let mut call = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
+    with_session_caps(&mut call, &caps);
+    assert_eq!(
+        call["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+        caps
+    );
+    let mut bare = serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
+    with_session_caps(&mut bare, &caps);
+    assert_eq!(
+        bare["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+        caps
+    );
+
+    // A message's own declaration wins.
+    let own = serde_json::json!({"sampling": {}});
+    let mut declared = serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "fs_read", "_meta": {}}});
+    declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES] = own.clone();
+    with_session_caps(&mut declared, &caps);
+    assert_eq!(
+        declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+        own
+    );
+    // A response from the client carries no method and is left as it is.
+    let mut reply = serde_json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
+    with_session_caps(&mut reply, &caps);
+    assert!(reply.get("params").is_none());
 }

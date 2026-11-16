@@ -48,3 +48,39 @@ fn the_refusal_is_a_429_that_names_the_quota() {
     assert_eq!(refusal.status, 429);
     assert_eq!(refusal.data.as_ref().unwrap()["reason"], "stream_quota");
 }
+
+/// The instance-wide cap: once the instance holds its most, every owner's next stream is refused (503, the
+/// instance's words, not the owner quota's), nothing is ended for it, and a place frees when any stream ends.
+#[test]
+fn the_instance_holds_at_most_its_cap_across_owners() {
+    assert_eq!(MAX_STREAMS_PER_INSTANCE, 4_096);
+    let streams = Arc::new(Streams::with_cap(3));
+    let a = streams.hold("alice").expect("one");
+    let _b = streams.hold("bob").expect("two");
+    let _c = streams.hold("carol").expect("three");
+    assert_eq!(streams.held(), 3);
+    assert!(streams.hold("dave").is_none(), "the instance is full");
+    assert!(
+        streams.hold("alice").is_none(),
+        "for an owner under its own quota too"
+    );
+    let refused = streams.refusal_for("dave", Some(serde_json::json!(1)));
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.data.as_ref().unwrap()["reason"], "stream_cap");
+    assert_eq!(streams.held(), 3, "none was ended for it");
+    drop(a);
+    assert_eq!(streams.held(), 2);
+    assert!(streams.hold("dave").is_some(), "a place is free again");
+}
+
+/// An owner at its own quota is refused in the quota's words even when the instance has room.
+#[test]
+fn an_owner_at_its_quota_is_refused_in_the_quotas_words() {
+    let streams = Arc::new(Streams::default());
+    let _held: Vec<Slot> = (0..MAX_STREAMS_PER_OWNER)
+        .map(|_| streams.hold("alice").expect("within the quota"))
+        .collect();
+    let refused = streams.refusal_for("alice", None);
+    assert_eq!(refused.status, 429);
+    assert_eq!(refused.data.as_ref().unwrap()["reason"], "stream_quota");
+}
