@@ -60,11 +60,9 @@ mod answer;
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(
-    dead_code,
-    reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
-)]
 mod apps;
+/// MCP Apps through the plane: published URIs, the mapping record, the relayed read.
+mod apps_flow;
 /// The argument half of the dispatch SSRF guard: a schema-aware walk judging every URL and
 /// host a call's arguments carry.
 #[allow(
