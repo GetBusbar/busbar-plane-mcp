@@ -6,10 +6,10 @@
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
     self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EmitRec, EntitleRec, Forward, JudgeRec,
-    LookupRec, Respond, SightRec, StoreRec, TrustRec, WakeAt,
+    LookupRec, Respond, SightRec, SignalRec, StoreRec, TrustRec, WakeAt,
 };
 use busbar_plugin_abi::records::{
-    commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
+    commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, U32Rec, Writer,
 };
 
 fn len32(n: usize) -> Result<u32, Fail> {
@@ -289,7 +289,8 @@ pub(crate) fn wake_at(out: &mut Out<'_>, mono_ns: u64) -> Result<(), Fail> {
     Ok(())
 }
 
-/// DETACH: the session outlives its client response for `ttl_s`, registered under signal `key`.
+/// DETACH: the session outlives its client response for `ttl_s`, registered under `key` so a SIGNAL naming it
+/// reaches this session (in this process only).
 pub(crate) fn detach(out: &mut Out<'_>, ttl_s: u64, key: &str) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::DETACH,
@@ -318,7 +319,33 @@ pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<
     Ok(())
 }
 
-/// FINISH: this session is done.
+/// SIGNAL `key` to the sessions of this instance registered under it, within the caller's verified subject.
+pub(crate) fn signal_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::SIGNAL,
+        &SignalRec {
+            flags: plane::LK_CALLER,
+            _r: 0,
+        },
+        key.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// DELETE of one record key in the caller's scope.
+pub(crate) fn delete_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::DELETE,
+        &U32Rec {
+            value: plane::LK_CALLER,
+            _r: 0,
+        },
+        key.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// FINISH: this session is over.
 pub(crate) fn finish(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(tag::FINISH, &[])?;
     Ok(())

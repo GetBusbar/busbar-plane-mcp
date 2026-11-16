@@ -14,6 +14,14 @@
 //!    `piece(FROM_UPSTREAM)` classifies the answer (`ATTEMPT`), settles it and relays it, reports `USAGE`.
 //! 4. `demux` says which attachment of a member's channel an inbound message belongs to; `render` states a core
 //!    refusal as a JSON-RPC error.
+//! 5. A stdio member's own request while a call is outstanding (sampling, elicitation, roots: `child.rs`) reaches
+//!    that call as `FROM_UPSTREAM`. A granted one is relayed to the caller: the call answers its client
+//!    `input_required` (the state is a record, as for any ask), stays DETACHed under the exchange's key and keeps
+//!    reading the child. The caller's retry is a new call: it redeems the state, attaches to the same child,
+//!    writes the answers to it under the child's own ids (`EX_MSG` without `MSG_ASK`, so they never queue behind
+//!    the call waiting for them), registers under its own key, SIGNALs the call that asked and waits. What the
+//!    call that asked settles (the member's answer, or the child's next ask) is one record under the state the
+//!    retry redeemed, plus a SIGNAL: the retry answers its client with it.
 //!
 //! busbar's own ask is never signed: its `requestState` is an opaque random id and the state is a record in
 //! the asking caller's scope (`ask/<id>`, 300 s), redeemed once by a predicated `COMMIT`.
@@ -40,6 +48,10 @@ use crate::call::{
     AdmittedCall, CallLine, Settled, Trust,
 };
 use crate::catalogue::ToolEntry;
+use crate::child::{
+    child_replies, judge_replies, out_key, out_pack, out_unpack, react, relayed_asks, unowned,
+    waiter_key, ChildAsk, Reaction,
+};
 use crate::describe::id as route;
 use crate::projection;
 use crate::statement::{SCOPE, SCOPE_TOOL};
@@ -143,6 +155,36 @@ pub(crate) enum Channel {
     Attaching,
     Greeting,
     Calling,
+    /// The call that continues a relayed exchange: its answers are written to the child, and it waits for what
+    /// the call that asked settles.
+    Replying,
+}
+
+/// The most asks a child may have waiting for a caller who has not come back.
+const PENDING_ASKS_MAX: usize = 16;
+
+/// The call whose stdio child asked busbar's caller: it answered its client with `input_required` and stays
+/// DETACHed (under `exchange`) so the member's answer still has a session to reach. The call that continues
+/// (the caller's retry) writes the answers to the child and waits; this call hands it what the member settles.
+#[derive(Debug)]
+struct Parked {
+    /// The key this call is registered under: the exchange's, minted when the first ask was relayed.
+    exchange: String,
+    /// The state the latest relayed ask was minted under: what the continuing call redeems and reads under.
+    state: String,
+    /// The continuing call has written its answers and waits.
+    waiter: bool,
+    /// Asks the child sent after this call answered its client, for the continuing call.
+    pending: Vec<ChildAsk>,
+    /// The asks this call has relayed so far: rounds of the exchange beyond the one it began on.
+    rounds: u32,
+}
+
+/// The call that continues a relayed exchange, waiting for the call that asked.
+#[derive(Debug)]
+struct Awaiting {
+    exchange: String,
+    state: String,
 }
 
 /// An operator trust verb in flight: which, for whom, and the contact `connect` made.
@@ -173,7 +215,7 @@ pub struct Call {
     admin: Option<AdminJob>,
     probe: Option<ProbeJob>,
     /// The caller's roots epoch, read with the first round of answers (0 = never moved).
-    principal: String,
+    roots_epoch: u64,
     /// Head fields, lower-case names.
     pub(crate) fields: Vec<(String, String)>,
     pub(crate) disposition: Option<Disposition>,
@@ -232,6 +274,12 @@ pub struct Call {
     pub(crate) revision: Option<crate::revision::Revision>,
     /// The subscription this session is, on HTTP.
     pub(crate) listen: Option<crate::listen_flow::ListenCall>,
+    /// The child generation this call's attachment is on.
+    generation: u64,
+    /// Set once this call relayed its stdio child's ask and answered its client.
+    parked: Option<Parked>,
+    /// Set once this call continues a relayed exchange.
+    awaiting: Option<Awaiting>,
 }
 
 impl Call {
@@ -267,6 +315,9 @@ impl Call {
             responded: false,
             channel: Channel::None,
             slot: 0,
+            generation: 0,
+            parked: None,
+            awaiting: None,
             sent_bytes: 0,
             now: 0,
             ses: None,
@@ -835,18 +886,10 @@ impl Plane for Mcp {
         match (method, id) {
             // A server's request (sampling, elicitation, roots): its id is the server's, so it carries no
             // slot. It belongs to the call now asking; the fallback is the protocol's own refusal.
-            (Some(method), Some(id)) => {
-                let fallback = busbar_contract::jsonrpc::error_bytes(
-                    &crate::codec::json(id),
-                    crate::codec::CODE_METHOD_NOT_FOUND,
-                    &format!("Method `{method}` is not available to this client."),
-                    None,
-                );
-                let fallback = if fallback.len() <= 4_096 {
-                    fallback
-                } else {
-                    Vec::new()
-                };
+            (Some(_), Some(_)) => {
+                // With no call outstanding core writes this to the child: the refusal the call would have
+                // written, or none (core drops it and counts) when it is too large to be one.
+                let fallback = unowned(&value, key.get(), self.section.servers.get(key.get()));
                 out.put_pod_tail(
                     tag::DEMUX,
                     &DemuxRec {
@@ -1368,6 +1411,26 @@ impl Mcp {
         if flags & plane::P_CHANNEL != 0 {
             return self.channel_attached(h, s, bytes, out);
         }
+        if flags & plane::P_CLIENT_GONE != 0 {
+            // The caller that continues a relayed exchange went away: nobody is left to answer.
+            return if s.awaiting.is_some() {
+                s.awaiting = None;
+                wire::finish(out)
+            } else {
+                Ok(())
+            };
+        }
+        if flags & plane::P_SIGNAL != 0 {
+            // With P_TEXT it is a member's broadcast, for listening sessions (none here); otherwise the key.
+            return if flags & plane::P_TEXT == 0 {
+                self.signalled(h, s, bytes, out)
+            } else {
+                Ok(())
+            };
+        }
+        if s.awaiting.is_some() && flags & plane::P_LOOKUP != 0 {
+            return self.awaited(s, bytes, out);
+        }
         if flags & plane::P_ENTITLE != 0 {
             s.waiting &= !wait::ENTITLE;
         }
@@ -1776,6 +1839,10 @@ impl Mcp {
                     "mcp_tool.call",
                     &format!("mcp_tool:{}", admitted.entry.namespaced),
                 )?;
+                // A retry of a relayed ask is the next round of its exchange.
+                if let Some(relay) = &admitted.relay {
+                    s.round = relay.round;
+                }
                 s.admitted = Some(admitted);
                 s.stage = Stage::Forwarded;
                 Ok(())
@@ -1849,6 +1916,16 @@ impl Mcp {
             );
         };
         s.slot = attach.slot;
+        s.generation = attach.generation;
+        // The caller's retry of a relayed child ask: its answers go to the child that asked, not a call.
+        let continuing = s
+            .admitted
+            .as_ref()
+            .and_then(|a| a.relay.as_ref())
+            .and_then(|r| r.child.clone());
+        if let Some(child) = continuing {
+            return self.channel_continue(h, s, &child, out);
+        }
         if attach.greet == 1 {
             s.channel = Channel::Greeting;
             let init = serde_json::json!({
@@ -1872,6 +1949,11 @@ impl Mcp {
         message: &Value,
         flags: u32,
     ) -> Result<(), Fail> {
+        self.channel_write(out, &crate::codec::json(message), flags)
+    }
+
+    /// One message to the child, as it is. Without `MSG_ASK` it is written at once and never waits its turn.
+    fn channel_write(&self, out: &mut Out<'_>, message: &[u8], flags: u32) -> Result<(), Fail> {
         out.put_pod_tail(
             tag::EX_MSG,
             &ExMsg {
@@ -1879,8 +1961,113 @@ impl Mcp {
                 flags,
                 stream: 0,
             },
-            &crate::codec::json(message),
+            message,
         )?;
+        Ok(())
+    }
+
+    /// The caller's retry of a relayed child ask, attached: the answers are written to the child, under its own
+    /// ids and without `MSG_ASK`, and this call waits for what the call that asked settles. An answer is never
+    /// written to another generation's child.
+    fn channel_continue(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        child: &crate::ask::ChildLeg,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(admitted) = s.admitted.clone() else {
+            return Ok(());
+        };
+        let member = admitted.entry.server.clone();
+        let def = self.section.servers.get(&member);
+        let exchange = child
+            .work
+            .clone()
+            .filter(|_| child.generation == s.generation);
+        let Some(exchange) = exchange else {
+            let settled = crate::call::upstream_failed(
+                &admitted,
+                "the member's program restarted while its ask was open, so the ask cannot be answered",
+            );
+            return self.conclude(h, s, &admitted, settled, 0, out);
+        };
+        let responses = admitted
+            .relay
+            .as_ref()
+            .and_then(|r| r.continuation.get("inputResponses"))
+            .cloned();
+        let replies = child_replies(child, responses.as_ref());
+        if let Err(refusal) = judge_replies(&member, def, &replies) {
+            let settled = crate::call::ask_refused(&admitted, &refusal);
+            return self.conclude(h, s, &admitted, settled, 0, out);
+        }
+        let state = s.redeemed.clone().unwrap_or_default();
+        s.channel = Channel::Replying;
+        // Registered before anything is written: what the call that asked settles can then only find us.
+        wire::detach(out, ASK_TTL_S, &waiter_key(&exchange))?;
+        for reply in &replies {
+            self.channel_write(out, reply, plane::MSG_TEXT)?;
+        }
+        wire::signal_caller(out, &exchange)?;
+        // The call that asked may have settled already.
+        wire::lookup_caller(out, &out_key(&exchange, &state))?;
+        s.awaiting = Some(Awaiting { exchange, state });
+        Ok(())
+    }
+
+    /// A SIGNAL reached this session (its key).
+    fn signalled(&self, h: &Host, s: &mut Call, key: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        if let Some(parked) = s.parked.as_mut() {
+            if key == parked.exchange.as_bytes() {
+                // The caller came back and has answered: what the child asks next goes to it.
+                parked.waiter = true;
+                if !parked.pending.is_empty() {
+                    return self.relay_pending(h, s, out);
+                }
+            }
+            return Ok(());
+        }
+        if let Some(awaiting) = &s.awaiting {
+            if key == waiter_key(&awaiting.exchange).as_bytes() {
+                // What the call that asked settled is a record under the state we redeemed.
+                return wire::lookup_caller(out, &out_key(&awaiting.exchange, &awaiting.state));
+            }
+        }
+        Ok(())
+    }
+
+    /// The hand-over record, looked up: the call that asked settled, so this call answers its client with it.
+    fn awaited(&self, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(awaiting) = &s.awaiting else {
+            return Ok(());
+        };
+        let key = out_key(&awaiting.exchange, &awaiting.state);
+        for rec in Records::new(bytes).flatten() {
+            if rec.tag != tag::LOOKUP_HIT {
+                continue;
+            }
+            let Ok((head, tail)) = rec.pod_tail::<LookupHit>() else {
+                continue;
+            };
+            let Some(n) = usize::try_from(head.key_len)
+                .ok()
+                .filter(|n| *n <= tail.len())
+            else {
+                continue;
+            };
+            let (hit, value) = tail.split_at(n);
+            if hit != key.as_bytes() {
+                continue;
+            }
+            let Some((status, body)) = out_unpack(value) else {
+                continue;
+            };
+            s.awaiting = None;
+            wire::delete_caller(out, &key)?;
+            s.answer(out, status, body)?;
+            return wire::finish(out);
+        }
         Ok(())
     }
 
@@ -2037,6 +2224,15 @@ impl Mcp {
                 out,
             );
         }
+        if flags & plane::P_ERROR != 0 && (s.parked.is_some() || s.awaiting.is_some()) {
+            // The child died with a relayed exchange open: its call is lost, and its caller is told so.
+            let Some(admitted) = s.admitted.clone() else {
+                return Ok(());
+            };
+            let settled =
+                crate::call::upstream_failed(&admitted, "the member's channel failed mid-call");
+            return self.conclude(h, s, &admitted, settled, 0, out);
+        }
         if flags & plane::P_ERROR != 0 && !s.responded {
             s.failed = true;
             return wire::attempt(
@@ -2066,8 +2262,182 @@ impl Mcp {
                     admin::listing_sighting(200, bytes, false, &listing_channel_id(s.slot));
                 self.listing_done(s, sighting, out)
             }
-            Channel::Calling => self.settle(h, s, 200, bytes, false, out),
+            Channel::Calling => self.channel_message(h, s, bytes, out),
             _ => Ok(()),
+        }
+    }
+
+    /// One message from the member's child while this call's own is outstanding: its answer settles the call;
+    /// a request of its own is answered here or relayed to the caller (`child.rs`).
+    fn channel_message(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let message = crate::codec::wire_json::parse(bytes).ok();
+        let Some(message) = message.filter(|m| crate::client::peer::classify(m).is_some()) else {
+            return self.settle(h, s, 200, bytes, false, out);
+        };
+        let Some(admitted) = s.admitted.clone() else {
+            return Ok(());
+        };
+        let member = admitted.entry.server.clone();
+        match react(&message, &member, self.section.servers.get(&member)) {
+            Reaction::Pass => Ok(()),
+            Reaction::Reply(reply) => self.channel_write(out, &reply, plane::MSG_TEXT),
+            Reaction::Relay(ask) => self.child_asked(h, s, &admitted, ask, out),
+        }
+    }
+
+    /// A granted ask of the child's own, for busbar's caller. The first answers the caller (`input_required`) and
+    /// parks this call; one that comes later waits for the caller to come back and is handed to it.
+    fn child_asked(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        admitted: &AdmittedCall,
+        ask: ChildAsk,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let cap = self
+            .section
+            .servers
+            .get(&admitted.entry.server)
+            .and_then(|d| d.max_input_required_rounds)
+            .unwrap_or(crate::tools_config::DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);
+        // The rounds this exchange has used: the retries that led here, and the asks this call already relayed.
+        let used = s
+            .round
+            .saturating_add(s.parked.as_ref().map_or(0, |p| p.rounds));
+        let over_cap = used >= cap;
+        let waiting = s.parked.as_ref().map(|p| p.pending.len());
+        if over_cap || waiting.is_some_and(|n| n >= PENDING_ASKS_MAX) {
+            // Refused on the child's input, which goes on to its answer: the ask has nowhere to go.
+            let refusal = if over_cap {
+                let why = crate::call::AskRefusal::RoundCapExceeded {
+                    server: admitted.entry.server.clone(),
+                    cap,
+                };
+                crate::client::peer::refused(&ask.id, why.audit_reason(), why.to_string())
+            } else {
+                crate::client::peer::refused(
+                    &ask.id,
+                    crate::child::UNATTRIBUTED,
+                    "the child has more asks waiting for its caller than are held".to_owned(),
+                )
+            };
+            return self.channel_write(out, &crate::codec::json(&refusal), plane::MSG_TEXT);
+        }
+        if let Some(parked) = s.parked.as_mut() {
+            parked.pending.push(ask);
+            return if parked.waiter {
+                self.relay_pending(h, s, out)
+            } else {
+                Ok(())
+            };
+        }
+        self.relay_child(h, s, admitted, vec![ask], out)
+    }
+
+    /// The asks that waited for the caller, relayed now that it is back.
+    fn relay_pending(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let (Some(admitted), Some(parked)) = (s.admitted.clone(), s.parked.as_mut()) else {
+            return Ok(());
+        };
+        let asks = std::mem::take(&mut parked.pending);
+        parked.waiter = false;
+        self.relay_child(h, s, &admitted, asks, out)
+    }
+
+    /// Relay `asks` to busbar's caller: their requests verbatim under the child's own ids, the child's side kept
+    /// in the ask state. The first answers the client and parks this call (DETACHed under the exchange's key,
+    /// so the child's answer and the caller's retry still find a session); a later one is handed to the call
+    /// that continues.
+    fn relay_child(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        admitted: &AdmittedCall,
+        asks: Vec<ChildAsk>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let (result, keys) = relayed_asks(&asks);
+        let exchange = match s.parked.as_ref() {
+            Some(parked) => parked.exchange.clone(),
+            None => URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?),
+        };
+        let leg = crate::ask::ChildLeg {
+            launch: None,
+            generation: s.generation,
+            wait: Value::from(format!("{}.{}", s.slot, s.round)),
+            asks: keys,
+            work: Some(exchange.clone()),
+        };
+        let round = s
+            .round
+            .saturating_add(s.parked.as_ref().map_or(0, |p| p.rounds));
+        let state = match self.relay_state(h, s, admitted, &result, round, Some(leg)) {
+            Ok(state) => state,
+            Err(refusal) => {
+                let settled = crate::call::ask_refused(admitted, &refusal);
+                return self.conclude(h, s, admitted, settled, 0, out);
+            }
+        };
+        self.write_minted(s, out)?;
+        let body = crate::ask::relayed_result(&admitted.id, &result, &state);
+        if s.parked.is_some() {
+            self.hand_over(s, out, 200, &body)?;
+            if let Some(parked) = s.parked.as_mut() {
+                parked.state = state;
+                parked.rounds = parked.rounds.saturating_add(1);
+            }
+            return Ok(());
+        }
+        s.answer(out, 200, &body)?;
+        wire::detach(out, ASK_TTL_S, &exchange)?;
+        s.parked = Some(Parked {
+            exchange,
+            state,
+            waiter: false,
+            pending: Vec::new(),
+            rounds: 1,
+        });
+        Ok(())
+    }
+
+    /// What this call settled, left for the call that continues: one record under the state it redeemed, and a
+    /// SIGNAL to wake it. The record is there even if the caller has not come back yet.
+    fn hand_over(
+        &self,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        status: u32,
+        body: &[u8],
+    ) -> Result<(), Fail> {
+        let Some(parked) = s.parked.as_mut() else {
+            return Ok(());
+        };
+        parked.waiter = false;
+        let key = out_key(&parked.exchange, &parked.state);
+        wire::store_caller(out, &key, &out_pack(status, body), ASK_TTL_S)?;
+        wire::signal_caller(out, &waiter_key(&parked.exchange))
+    }
+
+    /// The client's answer for this call: written to the client, or, for a call that already answered its
+    /// client with a relayed ask, handed to the call that continues.
+    fn deliver(
+        &self,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        status: u32,
+        body: &[u8],
+    ) -> Result<(), Fail> {
+        if s.parked.is_some() {
+            self.hand_over(s, out, status, body)
+        } else {
+            s.answer(out, status, body)
         }
     }
 
@@ -2101,11 +2471,35 @@ impl Mcp {
             let leg = crate::call::leg_of(&settled, raw, sse, sent_id);
             return self.task_settle(h, s, &admitted, (settled, leg), bytes_in, out);
         }
+        self.conclude(h, s, &admitted, settled, bytes_in, out)
+    }
+
+    /// What the call settled to, said to whoever holds its client: the client itself, or, for a call that
+    /// already answered its client with a relayed child ask, the call that continues (`deliver`). A parked
+    /// call is over once it has delivered a final answer.
+    fn conclude(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        admitted: &AdmittedCall,
+        settled: Settled,
+        bytes_in: u64,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
         match settled {
             Settled::Answer { status, body, line } => {
                 self.record_line(out, &line)?;
-                s.answer(out, status, &body)?;
-                self.usage(out, s.sent_bytes.saturating_add(bytes_in))
+                if s.awaiting.take().is_some() {
+                    // The caller's retry could not be carried to the child: its answer is this refusal.
+                    s.answer(out, status, &body)?;
+                    return wire::finish(out);
+                }
+                self.deliver(s, out, status, &body)?;
+                self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
+                if s.parked.is_some() {
+                    return wire::finish(out);
+                }
+                Ok(())
             }
             Settled::Relay {
                 result,
@@ -2113,21 +2507,23 @@ impl Mcp {
                 child,
             } => {
                 // The member asks busbar's caller: its state is a record in the caller's scope.
-                match self.relay_state(h, s, &admitted, &result, round, child) {
+                match self.relay_state(h, s, admitted, &result, round, child) {
                     Ok(state) => {
                         self.write_minted(s, out)?;
                         let body = crate::ask::relayed_result(&admitted.id, &result, &state);
-                        self.answer_input_required(s, out, &body)
+                        if s.parked.is_some() {
+                            self.deliver(s, out, 200, &body)?;
+                            if let Some(parked) = s.parked.as_mut() {
+                                parked.state = state;
+                            }
+                            Ok(())
+                        } else {
+                            self.answer_input_required(s, out, &body)
+                        }
                     }
                     Err(refusal) => {
-                        if let Settled::Answer { status, body, line } =
-                            crate::call::ask_refused(&admitted, &refusal)
-                        {
-                            self.record_line(out, &line)?;
-                            s.answer(out, status, &body)
-                        } else {
-                            Ok(())
-                        }
+                        let refused = crate::call::ask_refused(admitted, &refusal);
+                        self.conclude(h, s, admitted, refused, bytes_in, out)
                     }
                 }
             }
@@ -2145,18 +2541,12 @@ impl Mcp {
         child: Option<crate::ask::ChildLeg>,
     ) -> Result<String, crate::call::AskRefusal> {
         let server = admitted.entry.server.clone();
-        if child.is_some() {
-            return Err(crate::call::AskRefusal::Malformed {
-                server,
-                reason: "a stdio member's own request cannot be relayed by this build".to_owned(),
-            });
-        }
         let task_mode = s.task.is_some();
         let leg = crate::ask::UpstreamLeg {
             member: server.clone(),
             state: result.get("requestState").cloned(),
             round: round.saturating_add(1),
-            child: None,
+            child,
             answers: crate::call::own_answers(admitted),
         };
         let mut seal = RecordSeal {

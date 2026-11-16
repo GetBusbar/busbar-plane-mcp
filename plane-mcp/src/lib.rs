@@ -142,6 +142,8 @@ mod catalogue;
     reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod checks;
+/// A stdio member's own requests while a call is outstanding, and what a relayed exchange hands over.
+mod child;
 // busbar:request-path
 #[cfg_attr(
     not(test),
