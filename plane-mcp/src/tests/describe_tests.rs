@@ -87,6 +87,7 @@ fn the_methods_cover_the_door_render_and_demux() {
         plane::M_RENDER,
         plane::M_DEMUX,
         plane::M_PROBE,
+        plane::M_REWRITE,
     ] {
         assert_eq!(METHODS & m, m);
     }

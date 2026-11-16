@@ -189,6 +189,8 @@ mod codec;
 mod connections;
 /// What the plane declares at describe: routes, methods, error numbers (IF 8.6).
 mod describe;
+mod projection;
+mod roots;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -239,7 +241,6 @@ mod revision;
     reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod reads;
-mod roots;
 #[cfg_attr(
     not(test),
     deny(

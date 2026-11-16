@@ -26,9 +26,10 @@ pub const ERRORS: &[u16] = &[7108];
 pub(crate) const INSTANCE_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The methods this plane implements beside the four every plane has: `render` (a core refusal in MCP's error
-/// shape), `demux` (which attachment of a member's channel an inbound message belongs to) and `probe` (the
+/// shape), `rewrite` (a hook's edit of the projected call), `demux` (which attachment of a member's channel an inbound message belongs to) and `probe` (the
 /// health check of one member: its tool listing).
-pub(crate) const METHODS: u64 = plane::REQUIRED | plane::M_RENDER | plane::M_DEMUX | plane::M_PROBE;
+pub(crate) const METHODS: u64 =
+    plane::REQUIRED | plane::M_REWRITE | plane::M_RENDER | plane::M_DEMUX | plane::M_PROBE;
 
 /// The fact bits: core may call `probe` per member.
 pub(crate) const FACTS: u64 = plane::FB_PROBES;

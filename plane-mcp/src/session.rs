@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, ChanAttach, ChanRec, CommittedRec, DemuxRec, EntitleAns, ExMsg, JudgeAns, LookupHit,
@@ -41,6 +41,7 @@ use crate::call::{
 };
 use crate::catalogue::ToolEntry;
 use crate::describe::id as route;
+use crate::projection;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 use crate::tool_arrival::{decide, Disposition, Refusal};
 use crate::tool_ops::{OP_DISCOVER, OP_TOOLS_LIST, OP_TOOL_CALL};
@@ -513,6 +514,9 @@ impl Plane for Mcp {
             .as_mut()
             .and_then(|v| v.get_mut("params").map(Value::take));
         call.disposition = Some(disposition);
+        if req.flags & plane::RQ_PROJECT != 0 {
+            self.project(&call, out)?;
+        }
         self.gather(h, &mut call, out)?;
         Ok(call)
     }
@@ -623,6 +627,82 @@ impl Plane for Mcp {
                 wire::sight(out, &probe.name, &catalogue, &items)?;
             }
         }
+        Ok(())
+    }
+
+    /// A hook's rewrite of the projected conversation, read back as the call's arguments. The call was
+    /// admitted and its destinations judged before core ran the hooks, so the rewrite is admitted afresh
+    /// under the same grants and trust, and every destination it names must be one already judged: a hook
+    /// narrows or edits a call, it does not widen what the guard let through. A call in an ask exchange is
+    /// bound to its arguments' digest and is not rewritten.
+    fn rewrite(
+        &self,
+        _h: &Host,
+        s: &mut Call,
+        conversation: Bytes<'_>,
+        _out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let refuse = |why: &'static str| Fail::refused_because(refused::R_INVALID, why);
+        let (Some(admitted), Some(params), Some(Disposition::Request { id, .. })) =
+            (&s.admitted, &s.params, &s.disposition)
+        else {
+            return Err(refuse("this request holds no call to rewrite"));
+        };
+        if admitted.relay.is_some() || !admitted.entry.ask_caller.is_empty() {
+            return Err(refuse("a call in an ask exchange is not rewritten"));
+        }
+        let mut request = serde_json::json!({
+            "method": crate::codec::METHOD_TOOLS_CALL,
+            "params": params.clone(),
+        });
+        if crate::call::rewritten(&mut request, conversation.get()).is_none() {
+            return Err(refuse("the rewrite does not fit a tool call"));
+        }
+        let rewritten = request.get_mut("params").map(Value::take);
+        let entitled = s.entitled.clone();
+        let admit = move |kind: &str, name: &str| {
+            entitled
+                .get(&format!("{kind}:{name}"))
+                .copied()
+                .unwrap_or(false)
+        };
+        let fields = s.fields.clone();
+        let header = move |name: &str| {
+            fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        let trusted = s.trusted.clone();
+        let mut trust = |entry: &ToolEntry| {
+            Trust::Verdict(
+                trusted
+                    .get(&(entry.server.clone(), entry.tool.clone()))
+                    .copied()
+                    .unwrap_or(u64::from(plane::DISTRUST_UNKNOWN)),
+            )
+        };
+        let mut proceed = |_: &ToolEntry, _: &str| AskDecision::Proceed;
+        let admission = admit_trusted(
+            &self.catalogue,
+            id,
+            rewritten.as_ref(),
+            &header,
+            &admit,
+            &mut trust,
+            &mut proceed,
+        );
+        let judged = s.judged.clone();
+        let Admission::Go(go) =
+            judge_arguments(admission, &mut |_, dest| judged.get(dest).copied())
+        else {
+            return Err(refuse("the rewritten call is not admitted"));
+        };
+        if go.entry.namespaced != admitted.entry.namespaced {
+            return Err(refuse("a rewrite does not change the tool a call names"));
+        }
+        s.params = rewritten;
+        s.admitted = Some(go);
         Ok(())
     }
 
@@ -1017,6 +1097,28 @@ impl Mcp {
             "bearer_methods_supported": ["header"],
         }))
         .unwrap_or_default()
+    }
+
+    /// The projection a hook screens a `tools/call` on: size facts and the conversation (`RQ_PROJECT`).
+    fn project(&self, call: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(Disposition::Request { row, .. }) = &call.disposition else {
+            return Ok(());
+        };
+        if row.op != OP_TOOL_CALL {
+            return Ok(());
+        }
+        let Some(p) = call.params.as_ref().and_then(projection::project) else {
+            return Ok(());
+        };
+        out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
+        out.put_fact(fact::PJ_MESSAGE_COUNT, p.messages)?;
+        out.put_fact(fact::PJ_TOOL_COUNT, p.tools)?;
+        out.put_fact(fact::PJ_SYSTEM_CHARS, p.system_chars)?;
+        out.put_fact(fact::PJ_STREAM, 0)?;
+        // The arguments as JSON text read back whole by `call::rewritten`: the conversation is lossless.
+        out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
+        out.put(generic::CONVERSATION, &p.conversation)?;
+        Ok(())
     }
 
     /// State what core must answer before the request can be: grants, trust, a presented ask state.
