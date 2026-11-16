@@ -307,6 +307,7 @@ dependencies = [
  "busbar-plane-mcp",
  "busbar-plane-mcp-plugin",
  "busbar-plugin-abi",
+ "busbar-plugin-loader",
  "busbar-plugin-test",
  "serde_json",
 ]

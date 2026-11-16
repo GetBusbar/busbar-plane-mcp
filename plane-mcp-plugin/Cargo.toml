@@ -27,6 +27,7 @@ busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
 busbar-plane-mcp-plugin = { path = ".", features = ["dropped-in"] }
+busbar-plugin-loader = { workspace = true }
 busbar-plugin-test = { workspace = true }
 serde_json = { workspace = true }
 
