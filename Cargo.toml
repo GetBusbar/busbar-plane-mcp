@@ -57,11 +57,11 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "3b7ba13d96767682f5c1ec696dc04e03ae1c799b" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "3b7ba13d96767682f5c1ec696dc04e03ae1c799b" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "3b7ba13d96767682f5c1ec696dc04e03ae1c799b" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "3b7ba13d96767682f5c1ec696dc04e03ae1c799b" }
-"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "b1700f808e2546c6b0a2acaf7d5e581899028761" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "6b3deafa69d2916a9b46bcb8271cf4646bfbd1aa" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "6b3deafa69d2916a9b46bcb8271cf4646bfbd1aa" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "6b3deafa69d2916a9b46bcb8271cf4646bfbd1aa" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "6b3deafa69d2916a9b46bcb8271cf4646bfbd1aa" }
+"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "6775f8fc91b96eee7bf01c416e34caa1c1a6f304" }
 "busbar-transport-http" = { "git" = "https://github.com/GetBusbar/busbar-transport-http", "rev" = "21c84b7e3228930f7b5994a97df485cbba1c25e6" }
 "busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "d6fec0a84363c1508e40484ef545b265ce9a940a" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
@@ -142,7 +142,7 @@ url = "2"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1"
 zeroize = "1"
-"busbar-kernel" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "b1700f808e2546c6b0a2acaf7d5e581899028761" }
+"busbar-kernel" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "6775f8fc91b96eee7bf01c416e34caa1c1a6f304" }
 "busbar-store-memory" = { "git" = "https://github.com/GetBusbar/busbar-store-memory", "rev" = "528cf1ed00eea4787b01c033b2f631aa7d1b66b1" }
 "metrics-exporter-prometheus" = { "default-features" = false, "version" = "0.18.3" }
 "serde_yaml" = { "package" = "serde_yaml_ng", "version" = "0.10" }
