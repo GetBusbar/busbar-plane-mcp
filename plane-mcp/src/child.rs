@@ -75,7 +75,7 @@ pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>
                     return Reaction::Reply(encode(&peer::refused(
                         &id,
                         refusal.audit_reason(),
-                        refusal.to_string(),
+                        &refusal.to_string(),
                     )));
                 }
                 let mut request = match message {
@@ -113,7 +113,7 @@ pub(crate) fn unowned(message: &Value, member: &str, def: Option<&McpServerDefCf
                      request over stdio names no call it serves, so the ask has no caller to go to; it \
                      is refused rather than put to another caller."
                 );
-                Some(peer::refused(&id, UNATTRIBUTED, text))
+                Some(peer::refused(&id, UNATTRIBUTED, &text))
             }
             _ => peer::answer(&id, verb, &grants, member),
         },
