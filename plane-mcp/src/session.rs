@@ -32,6 +32,7 @@ use busbar_plugin_abi::types::{Bytes, Str};
 use busbar_plugin_abi::Plane;
 use serde_json::Value;
 
+use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
 use crate::ask::{AskDecision, AskState, Bind, Rejected, Retry, Seal};
 use crate::call::{
@@ -42,8 +43,9 @@ use crate::catalogue::ToolEntry;
 use crate::describe::id as route;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 use crate::tool_arrival::{decide, Disposition, Refusal};
-use crate::tool_ops::OP_TOOL_CALL;
+use crate::tool_ops::{OP_DISCOVER, OP_TOOLS_LIST, OP_TOOL_CALL};
 use crate::tools_config::{McpServerDefCfg, ServerTransport};
+use crate::trust::Sighting;
 use crate::wire;
 use crate::Mcp;
 
@@ -55,6 +57,41 @@ const ANSWER_MAX: usize = 16 * 1024 * 1024;
 const BODY_MAX: usize = 4 * 1024 * 1024;
 /// A destination longer than this is refused unjudged (core's JUDGE bound is 2,048 bytes).
 const DEST_MAX: usize = 2_048;
+/// The word an operator `connect` is audited under: it reaches the estate and can quarantine a server (the
+/// two reads are not audited).
+const CONNECT_ACTION: &str = "connect";
+
+/// The id of the listing sent on a stdio member's channel: `<slot>.1`, the slot `demux` reads the reply's owner from.
+fn listing_channel_id(slot: u64) -> Value {
+    Value::from(format!("{slot}.1"))
+}
+
+/// A member's HTTP head: its status, its content type (lower-case) and its `Retry-After` seconds.
+fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
+    let mut status = None;
+    let mut content_type = String::new();
+    let mut retry_after = 0u64;
+    for rec in Records::new(bytes).flatten() {
+        match rec.tag {
+            generic::H_STATUS => {
+                status = rec.pod::<U32Rec>().ok().map(|r| r.value);
+            }
+            generic::PAIR => {
+                if let Ok((name, value)) = rec.pair() {
+                    let value = String::from_utf8_lossy(value);
+                    if name.eq_ignore_ascii_case("content-type") {
+                        content_type = value.to_ascii_lowercase();
+                    } else if name.eq_ignore_ascii_case("retry-after") {
+                        retry_after = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (status, content_type, retry_after)
+}
+
 /// The record key of one ask state.
 fn ask_key(id: &str) -> String {
     format!("ask/{id}")
@@ -79,6 +116,8 @@ enum Stage {
     Redeeming,
     /// Waiting on the destination verdicts.
     Judging,
+    /// An admin verb waits on the trust book's state, to render its view.
+    Viewing,
     /// FORWARD answered; core drives upstream attempts.
     Forwarded,
 }
@@ -92,9 +131,28 @@ enum Channel {
     Calling,
 }
 
+/// An operator trust verb in flight: which, for whom, and the contact `connect` made.
+#[derive(Debug)]
+struct AdminJob {
+    verb: Verb,
+    name: String,
+    sighting: Sighting,
+}
+
+/// A health probe in flight: the member it asks and what its listing answered.
+#[derive(Debug)]
+struct ProbeJob {
+    name: String,
+    /// Core asked for a sighting (`TGT_SIGHT`): `end` tells the trust book what the listing offered.
+    sight: bool,
+    outcome: Option<Sighting>,
+}
+
 /// One MCP request in flight (the session type of IF 6.5).
 #[derive(Debug)]
 pub struct Call {
+    admin: Option<AdminJob>,
+    probe: Option<ProbeJob>,
     stage: Stage,
     line: bool,
     principal: String,
@@ -135,6 +193,8 @@ pub struct Call {
 impl Call {
     fn new(line: bool, principal: String) -> Self {
         Call {
+            admin: None,
+            probe: None,
             stage: Stage::Answered,
             line,
             principal,
@@ -184,6 +244,29 @@ impl Call {
         }
     }
 
+    /// Write `text` as this admin request's one answer, in the admin taxonomy's plain words.
+    fn answer_plain(&mut self, out: &mut Out<'_>, status: u32, text: &str) -> Result<(), Fail> {
+        self.stage = Stage::Answered;
+        self.responded = true;
+        wire::respond(out, status, "text/plain", text.as_bytes())
+    }
+
+    /// The member whose `tools/list` this session fetches: an operator `connect`, or a probe.
+    fn listing_member(&self) -> Option<String> {
+        match (&self.admin, &self.probe) {
+            (
+                Some(AdminJob {
+                    verb: Verb::Connect,
+                    name,
+                    ..
+                }),
+                _,
+            ) => Some(name.clone()),
+            (_, Some(probe)) => Some(probe.name.clone()),
+            _ => None,
+        }
+    }
+
     fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
         self.answer(out, refusal.status, &refusal.body())
     }
@@ -200,6 +283,22 @@ impl Call {
         self.waiting |= wait::ENTITLE;
         Ok(())
     }
+}
+
+/// Attach the session's exchange 1 to `member`'s stdio channel (one child per member).
+fn attach_channel(s: &mut Call, member: &str, out: &mut Out<'_>) -> Result<(), Fail> {
+    s.channel = Channel::Attaching;
+    out.put_pod_tail(
+        tag::CHANNEL,
+        &ChanRec {
+            exchange: 1,
+            carrier: plane::CARRIER_STDIO,
+            flags: plane::CH_SERIAL,
+            framing: plane::CH_FRAME_NDJSON,
+        },
+        member.as_bytes(),
+    )?;
+    Ok(())
 }
 
 /// The principal a request is for: the auth answer's subject, or the ungoverned chain's.
@@ -295,6 +394,9 @@ impl Plane for Mcp {
                 return Ok(call);
             }
             route::MCP | route::LINE => {}
+            route::ADMIN_CONNECT | route::ADMIN_CHANGES | route::ADMIN_HEALTH => {
+                return self.admin_request(req, call, out);
+            }
             route::TASK_RUN => {
                 return self.unserved(
                     call,
@@ -303,7 +405,7 @@ impl Plane for Mcp {
                 );
             }
             _ => {
-                return self.unserved(call, out, "this admin verb is not served by this build");
+                return self.unserved(call, out, "this route is not served by this build");
             }
         }
         for pair in req.headers.get() {
@@ -416,6 +518,9 @@ impl Plane for Mcp {
         s.failed = false;
         s.raw.clear();
         s.status = 0;
+        if let Some(member) = s.listing_member() {
+            return self.listing_upstream(s, &member, target, out);
+        }
         let Some(admitted) = s.admitted.clone() else {
             return wire::attempt(
                 out,
@@ -441,18 +546,7 @@ impl Plane for Mcp {
         };
         let continuation = admitted.relay.as_ref().map(|r| r.continuation.clone());
         if def.transport == Some(ServerTransport::Stdio) {
-            s.channel = Channel::Attaching;
-            out.put_pod_tail(
-                tag::CHANNEL,
-                &ChanRec {
-                    exchange: 1,
-                    carrier: plane::CARRIER_STDIO,
-                    flags: plane::CH_SERIAL,
-                    framing: plane::CH_FRAME_NDJSON,
-                },
-                member.as_bytes(),
-            )?;
-            return Ok(());
+            return attach_channel(s, member, out);
         }
         let Some(call) = outbound(&admitted, member, &def, s.round, continuation.as_ref()) else {
             return wire::attempt(
@@ -507,9 +601,33 @@ impl Plane for Mcp {
         }
     }
 
-    fn end(&self, _h: &Host, _s: Call, _out: &mut Out<'_>) -> Result<(), Fail> {
-        // The call log, the audit row and the usage were written as the call settled.
+    fn end(&self, _h: &Host, s: Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        // The call log, the audit row and the usage were written as the call settled. A probe's answer is
+        // its listing: it served when the listing is a tool list, and a sighting tells the trust book.
+        let Some(probe) = s.probe else {
+            return Ok(());
+        };
+        let outcome = probe.outcome.unwrap_or_default();
+        out.put_fact(plane::F_PROBE_OK, u64::from(outcome.seen().is_some()))?;
+        if let (true, Some(observation)) = (probe.sight, outcome.seen()) {
+            if let Some((catalogue, items)) = admin::sight_payload(observation) {
+                wire::sight(out, &probe.name, &catalogue, &items)?;
+            }
+        }
         Ok(())
+    }
+
+    fn probe(&self, h: &Host, target: &Target<'_>, out: &mut Out<'_>) -> Result<Call, Fail> {
+        let member = target.upstream.get();
+        let mut call = Call::new(false, crate::ask::UNGOVERNED.to_owned());
+        call.now = h.now_s();
+        call.probe = Some(ProbeJob {
+            name: member.to_owned(),
+            sight: target.flags & plane::TGT_SIGHT != 0,
+            outcome: None,
+        });
+        self.listing_upstream(&mut call, member, target, out)?;
+        Ok(call)
     }
 
     fn render(
@@ -639,6 +757,230 @@ fn refusal_of(bytes: &[u8]) -> (u32, String) {
 }
 
 impl Mcp {
+    /// An operator trust verb. An unregistered name is `404` before anything else; a `passthrough`
+    /// registration refuses `connect` with `400` before any contact (its credential belongs to a caller and an
+    /// operator's refresh has none); `connect` forwards to the member to fetch its live list, `changes` and
+    /// `health` read the trust book's state and contact nothing.
+    fn admin_request(
+        &self,
+        req: &PlaneReq<'_>,
+        mut call: Call,
+        out: &mut Out<'_>,
+    ) -> Result<Call, Fail> {
+        let found = admin::verb_of(req.route)
+            .zip(admin::subject(req.path.get()))
+            .and_then(|(verb, name)| {
+                self.section
+                    .servers
+                    .contains_key(name)
+                    .then(|| (verb, name.to_owned()))
+            });
+        let Some((verb, name)) = found else {
+            call.answer_plain(out, crate::tool_arrival::STATUS_NOT_FOUND, "")?;
+            return Ok(call);
+        };
+        if verb == Verb::Connect
+            && self.section.effective_upstream_credentials(&name)
+                == Some(busbar_contract::config::UpstreamCreds::Passthrough)
+        {
+            let text = format!(
+                "server `{name}` is configured `upstream_credentials: passthrough`, so its \
+                 credential belongs to a caller; an operator-driven refresh has no caller and \
+                 busbar will not substitute its own"
+            );
+            call.answer_plain(out, 400, &text)?;
+            wire::audit(out, plane::AUDIT_REJECTED, CONNECT_ACTION, &name)?;
+            return Ok(call);
+        }
+        if verb == Verb::Connect {
+            wire::forward(out, &name, false)?;
+            call.stage = Stage::Forwarded;
+        } else {
+            wire::trust_state(out, 0, &name)?;
+            call.waiting |= wait::TRUST;
+            call.stage = Stage::Viewing;
+        }
+        call.admin = Some(AdminJob {
+            verb,
+            name,
+            sighting: Sighting::Never,
+        });
+        Ok(call)
+    }
+
+    /// The trust book's state arrived: render the verb's view (a `connect` renders the contact it just made).
+    fn render_view(&self, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(job) = s.admin.take() else {
+            return Ok(());
+        };
+        let connect = job.verb == Verb::Connect;
+        let audit = |out: &mut Out<'_>, verdict| {
+            if connect {
+                wire::audit(out, verdict, CONNECT_ACTION, &job.name)
+            } else {
+                Ok(())
+            }
+        };
+        let (Some(def), Some(state)) = (
+            self.section.servers.get(&job.name),
+            admin::read_state(bytes, 0),
+        ) else {
+            let text = "the kernel could not read this server's trust state";
+            s.answer_plain(out, 503, text)?;
+            return audit(out, plane::AUDIT_REJECTED);
+        };
+        let sighting = if connect {
+            job.sighting.clone()
+        } else {
+            state.sighting()
+        };
+        let body = admin::view(job.verb, &job.name, def, &sighting, &state.items);
+        s.answer(out, 200, body.as_bytes())?;
+        audit(out, plane::AUDIT_APPLIED)
+    }
+
+    /// Exchange 0 of a `tools/list` fetch (an operator `connect`, or a probe) for `member`: the member's
+    /// listing over HTTP, or its stdio channel attached first.
+    fn listing_upstream(
+        &self,
+        s: &mut Call,
+        member: &str,
+        target: &Target<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if target.upstream.get() != member {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "not the member this request names",
+            );
+        }
+        let Some(def) = member_def(self, member, target.base_path.get()) else {
+            return wire::attempt(out, plane::ATT_DECLINE, plane::FC_NONE, 0, "no such member");
+        };
+        if def.transport == Some(ServerTransport::Stdio) {
+            return attach_channel(s, member, out);
+        }
+        let list = crate::client::jsonrpc::tools_list(&def.url, admin::LISTING_ID, None);
+        out.put_text(generic::H_METHOD, "POST")?;
+        out.put_text(generic::H_PATH, &crate::call::into_path(list.url))?;
+        if crate::tool_scope::exchanges(&def, self.section.effective_upstream_credentials(member)) {
+            out.put_text(
+                tag::UP_SCOPE,
+                &crate::tool_scope::registration_scope(member, &def),
+            )?;
+        }
+        for (name, value) in &list.headers {
+            out.put_pair(generic::PAIR, name, value.as_bytes())?;
+        }
+        out.put(tag::UP_BODY, &list.body)?;
+        Ok(())
+    }
+
+    /// The member's channel is attached: send the listing, its id `<slot>.1` (the id `demux` reads the slot from).
+    fn channel_listing(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let list = crate::client::jsonrpc::tools_list_id("", &listing_channel_id(s.slot), None);
+        s.channel = Channel::Calling;
+        out.put_pod_tail(
+            tag::EX_MSG,
+            &ExMsg {
+                exchange: 1,
+                flags: plane::MSG_TEXT | plane::MSG_ASK,
+                stream: 0,
+            },
+            &list.body,
+        )?;
+        Ok(())
+    }
+
+    /// The member's HTTP answer to the listing, piece by piece: no attempt verdict is given (a failed contact is
+    /// the view's `error`, never a retry or a refusal), the fetch ends with its body.
+    fn listing_piece(
+        &self,
+        s: &mut Call,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if flags & plane::P_HEAD != 0 {
+            let (status, content_type, _) = read_head(bytes);
+            let Some(status) = status else {
+                s.failed = true;
+                return self.listing_done(
+                    s,
+                    Sighting::Failed("the upstream head carried no status".to_owned()),
+                    out,
+                );
+            };
+            s.status = status;
+            s.sse = content_type.starts_with("text/event-stream");
+            return Ok(());
+        }
+        if s.failed {
+            return Ok(());
+        }
+        if flags & plane::P_ERROR != 0 {
+            s.failed = true;
+            return self.listing_done(
+                s,
+                Sighting::Failed("the exchange with the member failed".to_owned()),
+                out,
+            );
+        }
+        if flags & plane::P_BODY != 0 {
+            if s.raw.len().saturating_add(bytes.len()) > ANSWER_MAX {
+                s.failed = true;
+                return self.listing_done(
+                    s,
+                    Sighting::Failed(
+                        "the member's answer is larger than this deployment reads".to_owned(),
+                    ),
+                    out,
+                );
+            }
+            s.raw.extend_from_slice(bytes);
+        }
+        if flags & plane::P_END != 0 {
+            let raw = std::mem::take(&mut s.raw);
+            let sighting =
+                admin::listing_sighting(s.status, &raw, s.sse, &Value::from(admin::LISTING_ID));
+            return self.listing_done(s, sighting, out);
+        }
+        Ok(())
+    }
+
+    /// A listing has its outcome. A probe keeps it for `end`. A `connect` tells the trust book what the member
+    /// offered, then asks the trust book's state to render the view over it.
+    fn listing_done(
+        &self,
+        s: &mut Call,
+        sighting: Sighting,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if let Some(probe) = s.probe.as_mut() {
+            probe.outcome = Some(sighting);
+            return Ok(());
+        }
+        let Some(job) = s.admin.as_mut() else {
+            return Ok(());
+        };
+        let sighting = match sighting.seen().map(admin::sight_payload) {
+            Some(Some((catalogue, items))) => {
+                wire::sight(out, &job.name, &catalogue, &items)?;
+                sighting
+            }
+            Some(None) => Sighting::Failed("a tool digest is not a sha256 digest".to_owned()),
+            None => sighting,
+        };
+        job.sighting = sighting;
+        wire::trust_state(out, 0, &job.name)?;
+        s.waiting |= wait::TRUST;
+        s.stage = Stage::Viewing;
+        Ok(())
+    }
+
     /// An admin or continuation route this build does not serve: a JSON answer in its own words.
     fn unserved(&self, mut call: Call, out: &mut Out<'_>, text: &str) -> Result<Call, Fail> {
         let body = serde_json::to_vec(&serde_json::json!({
@@ -709,6 +1051,16 @@ impl Mcp {
         } else {
             for (kind, name) in self.catalogue.grants() {
                 call.ask_grant(out, kind, name)?;
+            }
+            // A listing hides the tools the trust book holds quarantined or changed: ask it about each.
+            if row.op == OP_TOOLS_LIST || row.op == OP_DISCOVER {
+                for entry in self.catalogue.tools_for(&|_: &str, _: &str| true) {
+                    let check =
+                        u32::try_from(call.trusts.len()).map_err(|_| Fail::unsupported())?;
+                    wire::trust_serves(out, check, &entry.server, &entry.tool)?;
+                    call.trusts.push((entry.server.clone(), entry.tool.clone()));
+                    call.waiting |= wait::TRUST;
+                }
             }
         }
         if call.waiting == 0 {
@@ -829,6 +1181,7 @@ impl Mcp {
                 }
             }
             Stage::Judging => self.after_judge(s, out),
+            Stage::Viewing => self.render_view(s, bytes, out),
             _ => Ok(()),
         }
     }
@@ -849,13 +1202,20 @@ impl Mcp {
             return Ok(());
         };
         if row.op != OP_TOOL_CALL {
-            return match answer(
+            // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
+            let hidden = |entry: &ToolEntry| {
+                s.trusted
+                    .get(&(entry.server.clone(), entry.tool.clone()))
+                    .is_some_and(|verdict| admin::hides(*verdict))
+            };
+            let answered = answer(
                 &disposition,
                 s.params.as_ref(),
                 &self.catalogue,
                 &admit,
-                |_| false,
-            ) {
+                hidden,
+            );
+            return match answered {
                 Answer::Here { status, body } => s.answer(out, status, &body),
                 Answer::Far => {
                     let refusal = Refusal {
@@ -1172,6 +1532,9 @@ impl Mcp {
 
     /// Send the admitted call on the attached channel, its id `<slot>.<round>`.
     fn channel_call(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        if s.listing_member().is_some() {
+            return self.channel_listing(s, out);
+        }
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
@@ -1219,28 +1582,11 @@ impl Mcp {
         if s.channel != Channel::None {
             return self.from_channel(h, s, flags, bytes, out);
         }
+        if s.listing_member().is_some() {
+            return self.listing_piece(s, flags, bytes, out);
+        }
         if flags & plane::P_HEAD != 0 {
-            let mut status = None;
-            let mut content_type = String::new();
-            let mut retry_after = 0u64;
-            for rec in Records::new(bytes).flatten() {
-                match rec.tag {
-                    generic::H_STATUS => {
-                        status = rec.pod::<U32Rec>().ok().map(|r| r.value);
-                    }
-                    generic::PAIR => {
-                        if let Ok((name, value)) = rec.pair() {
-                            let value = String::from_utf8_lossy(value);
-                            if name.eq_ignore_ascii_case("content-type") {
-                                content_type = value.to_ascii_lowercase();
-                            } else if name.eq_ignore_ascii_case("retry-after") {
-                                retry_after = value.trim().parse().unwrap_or(0);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let (status, content_type, retry_after) = read_head(bytes);
             let Some(status) = status else {
                 s.failed = true;
                 return wire::attempt(
@@ -1316,6 +1662,13 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.listing_member().is_some() && flags & plane::P_ERROR != 0 {
+            return self.listing_done(
+                s,
+                Sighting::Failed("the member's channel failed".to_owned()),
+                out,
+            );
+        }
         if flags & plane::P_ERROR != 0 && !s.responded {
             s.failed = true;
             return wire::attempt(
@@ -1339,6 +1692,11 @@ impl Mcp {
                 self.channel_send(out, &ready, plane::MSG_TEXT)?;
                 out.put(tag::CH_READY, bytes)?;
                 self.channel_call(s, out)
+            }
+            Channel::Calling if s.listing_member().is_some() => {
+                let sighting =
+                    admin::listing_sighting(200, bytes, false, &listing_channel_id(s.slot));
+                self.listing_done(s, sighting, out)
             }
             Channel::Calling => self.settle(h, s, 200, bytes, false, out),
             _ => Ok(()),

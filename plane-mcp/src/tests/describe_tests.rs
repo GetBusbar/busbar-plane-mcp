@@ -86,9 +86,15 @@ fn the_methods_cover_the_door_render_and_demux() {
         plane::M_END,
         plane::M_RENDER,
         plane::M_DEMUX,
+        plane::M_PROBE,
     ] {
         assert_eq!(METHODS & m, m);
     }
+    assert_eq!(
+        crate::describe::FACTS & plane::FB_PROBES,
+        plane::FB_PROBES,
+        "a plane that implements probe states that core may call it"
+    );
 }
 
 #[test]

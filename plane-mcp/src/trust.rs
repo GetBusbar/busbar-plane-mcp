@@ -197,15 +197,6 @@ impl<O> Sighting<O> {
             _ => None,
         }
     }
-
-    /// Why the last contact failed, if it did.
-    #[must_use]
-    pub fn failure(&self) -> Option<&str> {
-        match self {
-            Self::Failed(reason) => Some(reason),
-            _ => None,
-        }
-    }
 }
 
 /// The view's state word. `Approved`: something is approved and the trust book holds no drift on

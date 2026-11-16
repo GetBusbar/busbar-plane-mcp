@@ -943,7 +943,7 @@ pub fn path_of(url: &str) -> String {
 
 /// [`path_of`] on a URL already owned: its own buffer cut down to the path and query in place,
 /// no copy made.
-fn into_path(mut url: String) -> String {
+pub(crate) fn into_path(mut url: String) -> String {
     if let Some(fragment) = url.find('#') {
         url.truncate(fragment);
     }

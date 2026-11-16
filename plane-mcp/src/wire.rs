@@ -6,7 +6,7 @@
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
     self, tag, AttemptRec, AuditRec, CommitRec, EntitleRec, Forward, JudgeRec, LookupRec, Respond,
-    StoreRec, TrustRec,
+    SightRec, StoreRec, TrustRec,
 };
 use busbar_plugin_abi::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, Writer,
@@ -206,5 +206,38 @@ pub(crate) fn commit_redeem(out: &mut Out<'_>, check: u32, key: &str) -> Result<
         key.as_bytes(),
     )?;
     out.put_pod_tail(tag::COMMIT, &CommitRec { check, _r: 0 }, tail.as_bytes())?;
+    Ok(())
+}
+
+/// TRUST(TRUST_STATE) for one party: the trust book's verdict and per-tool state, for the admin views.
+pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<(), Fail> {
+    let mut tail = Reply::new();
+    tail.put_text(tag::TR_PARTY, party)?;
+    out.put_pod_tail(
+        tag::TRUST,
+        &TrustRec {
+            check,
+            op: plane::TRUST_STATE,
+        },
+        tail.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// SIGHT: this plane observed `party` offering `items` (name, SHA-256 digest of the definition it sent), the
+/// whole listing hashing to `catalogue`. The trust book records it; a drift from the approval quarantines.
+pub(crate) fn sight(
+    out: &mut Out<'_>,
+    party: &str,
+    catalogue: &[u8; 32],
+    items: &[(String, [u8; 32])],
+) -> Result<(), Fail> {
+    let mut tail = Reply::new();
+    tail.put_text(tag::TR_PARTY, party)?;
+    tail.put(tag::TR_CATALOG, catalogue)?;
+    for (name, digest) in items {
+        tail.put_pair(tag::TR_ITEM, name, digest)?;
+    }
+    out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
     Ok(())
 }
