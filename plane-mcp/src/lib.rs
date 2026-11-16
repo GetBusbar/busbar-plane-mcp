@@ -196,6 +196,8 @@ mod describe;
 mod projection;
 mod roots;
 // busbar:request-path
+/// A session's held stream, pure: the resource updates it says, its keepalive, its bound.
+mod held;
 #[cfg_attr(
     not(test),
     deny(
@@ -216,13 +218,12 @@ mod roots;
     reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod identity;
-mod held;
-mod link;
-mod stream_quota;
 /// The upstream session ladder: a member that refuses the stateless revision is reached by opening a session.
 mod ladder;
 /// The line carrier's own meanings: the stdio-era verbs, the answers to busbar's asks, the live ask.
 mod line;
+/// The upstream `2024-11-05` link: a member that is an HTTP+SSE server, reached through its event stream.
+mod link;
 /// `open` is the plane's migration: older settings converted, core config handed over.
 mod migrate;
 // busbar:request-path
@@ -317,6 +318,8 @@ mod listen_flow;
     reason = "protocol logic held for the flows still to land: sessions, tasks, listen, the stdio ladder, connect, apps, roots, projection"
 )]
 mod statement;
+/// How many held streams one owner keeps open.
+mod stream_quota;
 /// `subscriptions/listen`'s state machine.
 mod subscribe;
 /// The tasks extension's flow: create, run, park, `tasks/get`, `tasks/update`, `tasks/cancel`.
@@ -456,6 +459,13 @@ pub struct Mcp {
     converted: Option<Converted>,
     /// The ungoverned-stream diagnostic was raised (once per instance).
     ungoverned_stream_noted: std::sync::atomic::AtomicBool,
+    /// What each line carrier holds: its revision, live asks and subscriptions.
+    carriers: carrier::Carriers,
+    /// The held streams of each owner (a session's GET, the legacy stream, an HTTP listen).
+    streams: std::sync::Arc<stream_quota::Streams>,
+    /// The tools the trust book last held quarantined or changed, as a listing last saw them: what a line
+    /// carrier's subscription (stepped by the tick, which cannot ask core) hides from its change detection.
+    distrusted: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 #[derive(Debug)]
@@ -491,6 +501,8 @@ impl Open for Mcp {
             carriers: carrier::Carriers::default(),
             converted,
             ungoverned_stream_noted: std::sync::atomic::AtomicBool::new(false),
+            streams: std::sync::Arc::default(),
+            distrusted: std::sync::Mutex::default(),
         })
     }
 

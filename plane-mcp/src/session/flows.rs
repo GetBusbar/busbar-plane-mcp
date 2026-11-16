@@ -87,11 +87,6 @@ impl Ses {
         self.opening.is_some()
     }
 
-    /// Whether this call is a legacy stream held open.
-    pub(super) fn streams(&self) -> bool {
-        self.stream.is_some()
-    }
-
     /// One answer to the client: lowered into the session revision's shape, and either this request's
     /// response or, for a message posted to the legacy address, an entry in the stream's mailbox (the
     /// stream collects it; the POST is accepted).
@@ -127,7 +122,12 @@ impl Ses {
 
 impl Call {
     /// Answer this request itself, whatever its session says (a refusal of the session, a notice).
-    fn direct(&mut self, out: &mut Out<'_>, status: u32, body: &[u8]) -> Result<(), Fail> {
+    pub(super) fn direct(
+        &mut self,
+        out: &mut Out<'_>,
+        status: u32,
+        body: &[u8],
+    ) -> Result<(), Fail> {
         self.stage = Stage::Answered;
         self.responded = true;
         wire::respond(out, status, "application/json", body)
@@ -348,6 +348,10 @@ impl Mcp {
                 "an MCP 2024-11-05 event stream opened on the ungoverned chain: every caller is one owner, so a session id isolates nothing between callers",
             );
         }
+        let Some(slot) = self.streams.hold(&call.principal) else {
+            let refusal = crate::stream_quota::refusal(None);
+            return call.direct(out, refusal.status, &refusal.body());
+        };
         let id = sessions::hex(&raw);
         let rec = SessionRec::new(Revision::R2024_11_05, true);
         wire::store_caller(
@@ -382,6 +386,7 @@ impl Mcp {
                 mono_ns: h.mono_ns().saturating_add(sessions::POLL_NS),
             },
         )?;
+        self.stream_adopt(call, slot, id.clone(), h.mono_ns());
         let mut ses = Ses::new(h);
         ses.id = id;
         ses.stream = Some(Stream { armed: true });
@@ -454,6 +459,7 @@ impl Mcp {
                 Ok(())
             }
             Then::Message => self.session_message(h, s, rec, revision, out),
+            Then::Stream => self.stream_open(h, s, id, &rec, out),
         }
     }
 
@@ -601,6 +607,9 @@ impl Mcp {
                 else {
                     continue;
                 };
+                if !key.starts_with(sessions::mailbox_prefix(&id).as_bytes()) {
+                    continue;
+                }
                 taken += 1;
                 out.put(tag::BODY, frame)?;
                 out.put_pod_tail(

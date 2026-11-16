@@ -9,8 +9,9 @@ use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::plane::{self, tag, UpNew};
 use busbar_plugin_abi::records::{tag as generic, Out, Records, U32Rec, Writer};
 
-use super::{Call, ANSWER_MAX};
+use super::{read_head, Call, ANSWER_MAX};
 use crate::ladder::{self, Answer, Exchange, Ladder, Next, Rung};
+use crate::link::{self, LinkStep};
 use crate::Mcp;
 
 impl Mcp {
@@ -128,6 +129,10 @@ impl Mcp {
     fn after(&self, h: &Host, s: &mut Call, next: Next, out: &mut Out<'_>) -> Result<(), Fail> {
         match next {
             Next::Send(exchange) => Self::send_rung(s, &exchange, out),
+            Next::Link(exchange) => {
+                s.link = s.ladder.as_ref().map(Ladder::link);
+                Self::send_rung(s, &exchange, out)
+            }
             Next::Settle(answer) => {
                 s.status = answer.status;
                 s.sse = answer.sse;
@@ -160,5 +165,79 @@ impl Mcp {
         s.sent_bytes = s.sent_bytes.saturating_add(exchange.call.body.len() as u64);
         s.raw.clear();
         Ok(())
+    }
+}
+
+impl Mcp {
+    /// Core's pieces on the `2024-11-05` link: the stream's head and events (the address, then each answer),
+    /// and the POSTs' own endings, whose answers say nothing but whether they were taken.
+    pub(super) fn from_link(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        exchange: u32,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(link) = s.link.as_mut().filter(|link| !link.over()) else {
+            return Ok(());
+        };
+        let step = if flags & plane::P_HEAD != 0 {
+            let (status, content_type, _) = read_head(bytes);
+            let status = status.unwrap_or(0);
+            if exchange == link::LINK {
+                link.opened(status, content_type.starts_with("text/event-stream"))
+            } else {
+                s.rung_status = status;
+                LinkStep::Wait
+            }
+        } else if flags & plane::P_ERROR != 0 {
+            link.broken()
+        } else if flags & plane::P_BODY != 0 {
+            if exchange == link::LINK {
+                link.feed(bytes)
+            } else {
+                LinkStep::Wait
+            }
+        } else if flags & plane::P_END != 0 {
+            if exchange == link::LINK {
+                link.broken()
+            } else {
+                link.posted(exchange, s.rung_status)
+            }
+        } else {
+            LinkStep::Wait
+        };
+        self.link_step(h, s, step, out)
+    }
+
+    /// What a piece of the link came to: the next POST, the call's answer, or the stateless answer that stands.
+    fn link_step(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        step: LinkStep,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        match step {
+            LinkStep::Wait => Ok(()),
+            LinkStep::Send(exchange) => Self::send_rung(s, &exchange, out),
+            LinkStep::Settle(answer) => {
+                crate::wire::up_cut(out)?;
+                s.status = answer.status;
+                s.sse = answer.sse;
+                self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
+            }
+            LinkStep::Abandon => {
+                crate::wire::up_cut(out)?;
+                let Some(first) = s.link.as_ref().map(link::Link::first) else {
+                    return Ok(());
+                };
+                s.status = first.status;
+                s.sse = first.sse;
+                self.settle(h, s, first.status, &first.raw, first.sse, out)
+            }
+        }
     }
 }

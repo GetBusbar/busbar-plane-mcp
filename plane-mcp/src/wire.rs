@@ -345,6 +345,44 @@ pub(crate) fn delete_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
     Ok(())
 }
 
+/// LOOKUP of one record key shared by the whole instance (not scoped to the caller).
+pub(crate) fn lookup_shared(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::LOOKUP,
+        &LookupRec { flags: 0, limit: 1 },
+        key.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// STORE of one record shared by the whole instance, expiring after `ttl_s`.
+pub(crate) fn store_shared(
+    out: &mut Out<'_>,
+    key: &str,
+    value: &[u8],
+    ttl_s: u64,
+) -> Result<(), Fail> {
+    let mut tail = Vec::with_capacity(key.len() + value.len());
+    tail.extend_from_slice(key.as_bytes());
+    tail.extend_from_slice(value);
+    out.put_pod_tail(
+        tag::STORE,
+        &StoreRec {
+            flags: 0,
+            key_len: len32(key.len())?,
+            ttl_s,
+        },
+        &tail,
+    )?;
+    Ok(())
+}
+
+/// DELETE of one record key shared by the whole instance.
+pub(crate) fn delete_shared(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
+    out.put_pod_tail(tag::DELETE, &U32Rec { value: 0, _r: 0 }, key.as_bytes())?;
+    Ok(())
+}
+
 /// FINISH: this session is over.
 pub(crate) fn finish(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(tag::FINISH, &[])?;

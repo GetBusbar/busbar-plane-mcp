@@ -32,8 +32,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
-    self, tag, ChanAttach, ChanRec, CommittedRec, DemuxRec, EntitleAns, ExMsg, JudgeAns, LookupHit,
-    PlaneReq, RefusalRec, Target, TrustAns, UsageRec,
+    self, tag, ChanAttach, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq,
+    RefusalRec, Target, UsageRec,
 };
 use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
 use busbar_plugin_abi::types::{Bytes, Str};
@@ -67,6 +67,7 @@ use crate::Mcp;
 
 mod flows;
 mod rungs;
+mod streams;
 
 /// How long busbar's own ask state lives (`ask/<id>`).
 const ASK_TTL_S: u64 = crate::ask::DEFAULT_TTL_SECS;
@@ -193,6 +194,10 @@ struct AdminJob {
     verb: Verb,
     name: String,
     sighting: Sighting,
+    /// The trust book's state, once core answered.
+    state: Option<admin::StateRead>,
+    /// The failed contact the plane recorded for the server, when it recorded one.
+    failure: Option<String>,
 }
 
 /// A health probe in flight: the member it asks and what its listing answered.
@@ -247,6 +252,8 @@ pub struct Call {
     up_scope: Option<String>,
     /// The climb to a member that needs a session.
     ladder: Option<crate::ladder::Ladder>,
+    /// The member's `2024-11-05` event stream, once its `initialize` was refused as one that may speak it.
+    link: Option<crate::link::Link>,
     /// What the ladder's current exchange answered in its head.
     rung_status: u32,
     rung_session: Option<String>,
@@ -274,6 +281,8 @@ pub struct Call {
     pub(crate) revision: Option<crate::revision::Revision>,
     /// The subscription this session is, on HTTP.
     pub(crate) listen: Option<crate::listen_flow::ListenCall>,
+    /// The held session stream this session is (a `GET` of a session, or the `2024-11-05` event stream).
+    hold: Option<streams::HeldCall>,
     /// The child generation this call's attachment is on.
     generation: u64,
     /// Set once this call relayed its stdio child's ask and answered its client.
@@ -324,6 +333,7 @@ impl Call {
             template: None,
             up_scope: None,
             ladder: None,
+            link: None,
             rung_status: 0,
             rung_session: None,
             rung_sse: false,
@@ -334,6 +344,7 @@ impl Call {
             live_round: 0,
             revision: None,
             listen: None,
+            hold: None,
         }
     }
 
@@ -423,7 +434,12 @@ impl Call {
     }
 
     /// The grants this call has asked core about, so a repeat is not asked twice.
-    fn ask_grant(&mut self, out: &mut Out<'_>, kind: &str, name: &str) -> Result<(), Fail> {
+    pub(crate) fn ask_grant(
+        &mut self,
+        out: &mut Out<'_>,
+        kind: &str,
+        name: &str,
+    ) -> Result<(), Fail> {
         let grant = format!("{kind}:{name}");
         if self.grants.contains(&grant) {
             return Ok(());
@@ -630,6 +646,7 @@ impl Plane for Mcp {
         s.raw.clear();
         s.status = 0;
         s.ladder = None;
+        s.link = None;
         s.template = None;
         s.up_scope = None;
         if let Some(member) = s.listing_member() {
@@ -725,6 +742,16 @@ impl Plane for Mcp {
             return Ok(());
         };
         let outcome = probe.outcome.unwrap_or_default();
+        match &outcome {
+            Sighting::Failed(reason) => wire::store_shared(
+                out,
+                &admin::contact_key(&probe.name),
+                &admin::contact_value(reason),
+                admin::CONTACT_TTL_S,
+            )?,
+            Sighting::Seen(_) => wire::delete_shared(out, &admin::contact_key(&probe.name))?,
+            Sighting::Never => {}
+        }
         out.put_fact(plane::F_PROBE_OK, u64::from(outcome.seen().is_some()))?;
         if let (true, Some(observation)) = (probe.sight, outcome.seen()) {
             if let Some((catalogue, items)) = admin::sight_payload(observation) {
@@ -904,7 +931,7 @@ impl Plane for Mcp {
             // registered under its `<server>\n<uri>`) hears it.
             (Some("notifications/resources/updated"), None) => {
                 let uri = value.pointer("/params/uri").and_then(Value::as_str);
-                let key = uri.map(|uri| crate::listen_flow::signal_key(key.get(), uri));
+                let key = uri.map(|uri| crate::held::signal_key(key.get(), uri));
                 if let Some(key) = key.filter(|k| (1..=128).contains(&k.len())) {
                     out.put_pod_tail(
                         tag::DEMUX,
@@ -1076,19 +1103,23 @@ impl Mcp {
             call.stage = Stage::Forwarded;
         } else {
             wire::trust_state(out, 0, &name)?;
-            call.waiting |= wait::TRUST;
+            // The trust book keeps no failed contact: the plane's own record of it is read beside the state.
+            wire::lookup_shared(out, &admin::contact_key(&name))?;
+            call.waiting |= wait::TRUST | wait::LOOKUP;
             call.stage = Stage::Viewing;
         }
         call.admin = Some(AdminJob {
             verb,
             name,
             sighting: Sighting::Never,
+            state: None,
+            failure: None,
         });
         Ok(call)
     }
 
     /// The trust book's state arrived: render the verb's view (a `connect` renders the contact it just made).
-    fn render_view(&self, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    fn render_view(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(job) = s.admin.take() else {
             return Ok(());
         };
@@ -1100,10 +1131,8 @@ impl Mcp {
                 Ok(())
             }
         };
-        let (Some(def), Some(state)) = (
-            self.section.servers.get(&job.name),
-            admin::read_state(bytes, 0),
-        ) else {
+        let (Some(def), Some(state)) = (self.section.servers.get(&job.name), job.state.as_ref())
+        else {
             let text = "the kernel could not read this server's trust state";
             s.answer_plain(out, 503, text)?;
             return audit(out, plane::AUDIT_REJECTED);
@@ -1111,7 +1140,7 @@ impl Mcp {
         let sighting = if connect {
             job.sighting.clone()
         } else {
-            state.sighting()
+            state.sighting_after(job.failure.clone())
         };
         let body = admin::view(job.verb, &job.name, def, &sighting, &state.items);
         s.answer(out, 200, body.as_bytes())?;
@@ -1253,6 +1282,17 @@ impl Mcp {
             Some(None) => Sighting::Failed("a tool digest is not a sha256 digest".to_owned()),
             None => sighting,
         };
+        // The trust book keeps a sighting, not a failure: the failed contact is the plane's own record, which
+        // `changes` and `health` read, and a contact that succeeded deletes.
+        match &sighting {
+            Sighting::Failed(reason) => wire::store_shared(
+                out,
+                &admin::contact_key(&job.name),
+                &admin::contact_value(reason),
+                admin::CONTACT_TTL_S,
+            )?,
+            _ => wire::delete_shared(out, &admin::contact_key(&job.name))?,
+        }
         job.sighting = sighting;
         wire::trust_state(out, 0, &job.name)?;
         s.waiting |= wait::TRUST;
@@ -1366,14 +1406,9 @@ impl Mcp {
                 call.ask_grant(out, kind, name)?;
             }
             // A listing hides the tools the trust book holds quarantined or changed: ask it about each.
-            if row.op == OP_TOOLS_LIST || row.op == OP_DISCOVER {
-                for entry in self.catalogue.tools_for(&|_: &str, _: &str| true) {
-                    let check =
-                        u32::try_from(call.trusts.len()).map_err(|_| Fail::unsupported())?;
-                    wire::trust_serves(out, check, &entry.server, &entry.tool)?;
-                    call.trusts.push((entry.server.clone(), entry.tool.clone()));
-                    call.waiting |= wait::TRUST;
-                }
+            if row.op == OP_TOOLS_LIST || row.op == OP_DISCOVER || row.op == OP_SUBSCRIPTIONS_LISTEN
+            {
+                self.ask_all_trust(call, out)?;
             }
         }
         if call.waiting == 0 {
@@ -1391,8 +1426,20 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        if s.ses.as_ref().is_some_and(flows::Ses::streams) {
-            return self.stream_core(h, s, flags, bytes, out);
+        // A held stream or an HTTP subscription: its own timer, announcements and re-asked grants.
+        if s.hold.is_some() || s.listen.is_some() {
+            streams::absorb(s, bytes);
+            if flags & plane::P_ENTITLE != 0 {
+                s.waiting &= !wait::ENTITLE;
+            }
+            if flags & plane::P_TRUST != 0 {
+                s.waiting &= !wait::TRUST;
+            }
+            return if s.listen.is_some() {
+                self.listen_piece(h, s, flags, bytes, out)
+            } else {
+                self.stream_piece(h, s, flags, bytes, out)
+            };
         }
         if s.stage == Stage::Session {
             return self.session_core(h, s, flags, bytes, out);
@@ -1446,30 +1493,11 @@ impl Mcp {
         if flags & plane::P_JUDGED != 0 {
             s.waiting &= !wait::JUDGE;
         }
+        streams::absorb(s, bytes);
         let mut miss_lookup = flags & plane::P_LOOKUP != 0;
         let mut committed: Option<bool> = None;
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
-                tag::ENTITLE_ANS => {
-                    if let Ok(ans) = rec.pod::<EntitleAns>() {
-                        if let Some(grant) = usize::try_from(ans.check)
-                            .ok()
-                            .and_then(|i| s.grants.get(i))
-                        {
-                            s.entitled.insert(grant.clone(), ans.granted == 1);
-                        }
-                    }
-                }
-                tag::TRUST_ANS => {
-                    if let Ok(ans) = rec.pod::<TrustAns>() {
-                        if let Some(pair) = usize::try_from(ans.check)
-                            .ok()
-                            .and_then(|i| s.trusts.get(i))
-                        {
-                            s.trusted.insert(pair.clone(), u64::from(ans.verdict));
-                        }
-                    }
-                }
                 tag::LOOKUP_HIT => {
                     if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
                         if crate::task_flow::hit(s, &head, tail) {
@@ -1509,12 +1537,17 @@ impl Mcp {
                 _ => {}
             }
         }
+        if let Some(job) = s.admin.as_mut() {
+            if let Some(state) = admin::read_state(bytes, 0) {
+                job.state = Some(state);
+            }
+            if let Some(failure) = admin::read_contact(bytes, &admin::contact_key(&job.name)) {
+                job.failure = Some(failure);
+            }
+        }
         if miss_lookup {
             // The state is unknown, spent or expired: no hit leaves the placeholder, which opens to nothing.
             s.loaded = s.loaded.take().map(|(id, _)| (id, placeholder_state()));
-        }
-        if s.listen.is_some() {
-            return self.listen_piece(h, s, flags, bytes, out);
         }
         // A task this session runs, its call out: the runner's clock, its read of the task, its settle.
         if s.task.as_ref().is_some_and(|t| t.live) {
@@ -1546,7 +1579,7 @@ impl Mcp {
                 }
             }
             Stage::Judging => self.after_judge(h, s, out),
-            Stage::Viewing => self.render_view(s, bytes, out),
+            Stage::Viewing => self.render_view(s, out),
             _ => Ok(()),
         }
     }
@@ -1573,6 +1606,7 @@ impl Mcp {
             return self.listen_open(h, s, out);
         }
         if row.op != OP_TOOL_CALL {
+            self.note_distrust(s);
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
             let hidden = |entry: &ToolEntry| {
                 s.trusted
@@ -2126,6 +2160,9 @@ impl Mcp {
         }
         if s.listing_member().is_some() {
             return self.listing_piece(s, flags, bytes, out);
+        }
+        if s.link.is_some() {
+            return self.from_link(h, s, exchange, flags, bytes, out);
         }
         if s.ladder.is_some() && exchange != 0 && exchange != crate::ladder::exchange::CALL {
             return self.from_rung(h, s, flags, bytes, out);

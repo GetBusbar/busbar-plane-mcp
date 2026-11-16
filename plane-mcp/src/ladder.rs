@@ -57,6 +57,8 @@ pub(crate) struct Exchange {
 pub(crate) enum Next {
     /// Carry this exchange.
     Send(Exchange),
+    /// The member refused `initialize` as one that may speak `2024-11-05`: open its event stream.
+    Link(Exchange),
     /// This answer is the call's.
     Settle(Answer),
 }
@@ -153,6 +155,9 @@ impl Ladder {
             .then(|| compat::offered_revision(&body))
             .flatten();
         let Some(revision) = offered else {
+            if crate::link::tries(answer.status, &body) {
+                return Next::Link(crate::link::open_request(&self.template));
+            }
             return Next::Settle(self.first.clone());
         };
         self.revision = Some(revision);
@@ -213,6 +218,11 @@ impl Ladder {
     /// held answer is the call's.
     pub(crate) fn closed(&mut self) -> Option<Answer> {
         self.held.take()
+    }
+
+    /// The link a refused `initialize` leads to, for this call.
+    pub(crate) fn link(&self) -> crate::link::Link {
+        crate::link::Link::new(self.template.clone(), self.first.clone())
     }
 
     /// The ladder's stateless answer, for a rung that failed before the call was sent.
