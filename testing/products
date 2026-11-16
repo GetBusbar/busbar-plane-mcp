@@ -1,3 +1,1 @@
-# Sibling plugins these tests load; CI builds each at the pinned commit. Re-pin with the fleet.
-busbar-store-sqlite ae4822d4e31526dfcbc84ae863b9e97fbba207e5 busbar-store-sqlite-plugin
-busbar-hook-webrequest 06e67d3069c9896c5398aafae6024a283ce5c9ff busbar-hook-webrequest-plugin
+# Tests use the SDK safe test host and load no sibling plugin artifacts.
