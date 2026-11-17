@@ -509,7 +509,7 @@ impl Call {
 }
 
 /// Attach the session's exchange 1 to `member`'s stdio channel (one child per member).
-fn attach_channel(s: &mut Call, member: &str, out: &mut Out<'_>) -> Result<(), Fail> {
+fn attach_channel(s: &mut Call, member: &str, out: &mut impl Writer) -> Result<(), Fail> {
     s.channel = Channel::Attaching;
     out.put_pod_tail(
         tag::CHANNEL,
@@ -522,6 +522,37 @@ fn attach_channel(s: &mut Call, member: &str, out: &mut Out<'_>) -> Result<(), F
         member.as_bytes(),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod channel_record_tests {
+    use super::*;
+    use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn attach_encodes_the_native_nested_channel_key() {
+        let mut call = Call::new(false, String::new());
+        let mut answer = Reply::new();
+        attach_channel(&mut call, "stdio-member", &mut answer).unwrap();
+        assert!(matches!(call.channel, Channel::Attaching));
+        let mut records = Records::new(answer.as_bytes());
+        let record = records.next().unwrap().unwrap();
+        assert_eq!(record.tag, tag::CHANNEL);
+        let (channel, tail) = record.pod_tail::<ChanRec>().unwrap();
+        assert_eq!(channel.exchange, 1);
+        assert_eq!(channel.carrier, plane::CARRIER_STDIO);
+        assert_eq!(channel.flags, plane::CH_SERIAL);
+        assert_eq!(channel.framing, plane::CH_FRAME_NDJSON);
+        let mut nested = Records::new(tail);
+        let key = nested
+            .next()
+            .unwrap()
+            .expect("native CHANNEL tail is nested records");
+        assert_eq!(key.tag, generic::TEXT);
+        assert_eq!(key.text().unwrap(), "stdio-member");
+        assert!(nested.next().is_none());
+        assert!(records.next().is_none());
+    }
 }
 
 /// The principal a request is for: the auth answer's subject, or the ungoverned chain's.
