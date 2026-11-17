@@ -1469,6 +1469,14 @@
     "secret": {
       "oneOf": [
         {
+          "type": "object",
+          "required": ["$secret"],
+          "properties": {
+            "$secret": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          },
+          "additionalProperties": false
+        },
+        {
           "const": "none"
         },
         {
