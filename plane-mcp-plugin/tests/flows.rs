@@ -280,6 +280,8 @@ fn scope(caller: bool, subject: &str) -> String {
 struct Core {
     harness: Harness,
     records: BTreeMap<(String, Vec<u8>), Vec<u8>>,
+    /// LK_CHAIN appends belong to the audit chain, not the key/value record table.
+    chain: Vec<(String, Vec<u8>, Vec<u8>)>,
     grants: BTreeSet<(String, String)>,
     distrust: BTreeMap<(String, String), u32>,
     refused: BTreeSet<String>,
@@ -293,6 +295,7 @@ impl Core {
         Core {
             harness,
             records: BTreeMap::new(),
+            chain: Vec::new(),
             grants: BTreeSet::new(),
             distrust: BTreeMap::new(),
             refused: BTreeSet::new(),
@@ -320,6 +323,11 @@ impl Core {
 
     fn apply_writes(&mut self, subject: &str, told: &mut Told) {
         for (flags, key, value) in told.stores.drain(..) {
+            if flags & p::LK_CHAIN != 0 {
+                self.chain
+                    .push((scope(flags & p::LK_CALLER != 0, subject), key, value));
+                continue;
+            }
             self.records
                 .insert((scope(flags & p::LK_CALLER != 0, subject), key), value);
         }
@@ -868,6 +876,11 @@ fn c_mcp_ask_f_an_unknown_state_is_refused_without_a_write() {
         assert!(!told.forward);
     }
     assert!(core.records.is_empty(), "nothing was written");
+    assert_eq!(
+        core.chain.len(),
+        3,
+        "each refusal was appended to the call chain"
+    );
 }
 
 // ---- busbar's own ask before a prompt renders ----
@@ -936,11 +949,12 @@ fn c_mcp_argguard_a_refused_destination_never_reaches_the_member() {
     let mut core = Core::new();
     everyone(&mut core, "alice");
     let node = core.node("node-a");
-    for url in [
-        "http://169.254.169.254/latest/meta-data",
-        "http://10.0.0.5:8080/x",
+    for (url, host) in [
+        ("http://169.254.169.254/latest/meta-data", "169.254.169.254"),
+        ("http://10.0.0.5:8080/x", "10.0.0.5"),
     ] {
-        core.refused.insert(url.to_owned());
+        // JUDGE takes host[:port], while the tool argument remains the full URL.
+        core.refused.insert(host.to_owned());
         let body = tools_call("fs_read_file", json!({"url": url}), json!({}), json!({}));
         let told = one(&mut core, &node, "alice", &body, None);
         assert!(told.judged >= 1, "{url} is judged");
