@@ -27,7 +27,7 @@ use busbar_plugin_abi::records::{
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_loader::encode::plane::{
     encode_chan_attach, encode_committed, encode_connect_answers, encode_entitle_answers,
-    encode_judged, encode_lookup_hits, encode_trust_answers, encode_upstream_head,
+    encode_judged, encode_lookup_hits, encode_refusal, encode_trust_answers, encode_upstream_head,
 };
 use busbar_plugin_loader::ports::plane::{
     PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer,
@@ -1387,4 +1387,101 @@ fn c_mcp_tasks_another_callers_cancel_finds_nothing() {
     assert_ne!(foreign.status, Some(200));
     runner.timer(&mut core);
     assert!(!runner.told.cut && !runner.told.finished);
+}
+
+// ---- #389 breaker refusal rendering (DES-breaker-refusal-rendering r3 §4, G1 and G3) ----
+
+/// The text core writes for an exhausted walk (`refused_row(R_NO_ROUTE)` in core's `refusal.rs`).
+const NO_ROUTE_TEXT: &str = "no upstream is available for this request";
+
+impl Flight {
+    /// Core's walk found no member left: one REFUSAL (`status`, R_NO_ROUTE, core's text) under P_EXHAUSTED.
+    fn exhausted(&mut self, core: &mut Core, status: u16) {
+        let mut refusal = Reply::new();
+        encode_refusal(
+            &mut refusal,
+            status,
+            busbar_plugin_abi::fail::refused::R_NO_ROUTE,
+            NO_ROUTE_TEXT,
+        )
+        .expect("a refusal fits");
+        let port = Arc::clone(&self.port);
+        let subject = self.subject.clone();
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_CORE,
+            0,
+            p::P_EXHAUSTED,
+            refusal.as_bytes(),
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(P_EXHAUSTED): {}", why(&error)));
+        core.settle(&*port, self.session(), &subject, &mut told);
+        self.told.absorb(told);
+    }
+}
+
+/// The answer the client got for an exhausted walk: core's status, one JSON-RPC error `-32000` carrying core's
+/// text, no `data` and no `result` (an error, never a tool result with `isError: true`).
+fn assert_core_refusal(told: &Told, status: u16) {
+    assert_eq!(told.status, Some(status), "core's status is the client's");
+    let answer: Value =
+        serde_json::from_slice(&told.body).expect("the refusal is one JSON-RPC object");
+    let error = answer.get("error").expect("the answer has an error member");
+    assert!(answer.get("result").is_none(), "no result member: {answer}");
+    assert_eq!(error.get("code"), Some(&json!(-32000)), "{answer}");
+    assert_eq!(
+        error.get("message"),
+        Some(&json!(NO_ROUTE_TEXT)),
+        "{answer}"
+    );
+    assert!(error.get("data").is_none(), "no data member: {answer}");
+}
+
+/// G1: a tripped server with no member left. The plane FORWARDs, core's walk refuses before any socket (no
+/// `upstream`), and the client is answered with core's `503`. Core stamps `Retry-After` onto that head
+/// (core: `an_exhausted_walk_s_wait_rides_on_the_refusal_the_client_gets`).
+#[test]
+fn g1_a_tripped_server_is_answered_with_core_s_status_and_a_minus_32000_error_without_data() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call(
+        "fs_read_file",
+        json!({"url": "https://example.com/readme"}),
+        json!({}),
+        json!({}),
+    );
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    assert!(flight.told.forward, "the call is forwarded to core's walk");
+    assert!(
+        flight.told.status.is_none(),
+        "nothing is answered before the walk"
+    );
+    flight.exhausted(&mut core, 503);
+    let told = flight.end(&mut core);
+    assert_core_refusal(&told, 503);
+}
+
+/// G3: a dispatched call the walk cut at its `timeout:` (the member reached by `upstream`, no answer read). The
+/// plane renders core's refusal exactly as for a trip: the status core chose, `-32000`, no `data`, no `result`.
+#[test]
+fn g3_a_dispatched_call_cut_by_its_timeout_is_answered_with_the_same_minus_32000_error() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call(
+        "fs_read_file",
+        json!({"url": "https://example.com/readme"}),
+        json!({}),
+        json!({}),
+    );
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    assert!(flight.told.forward, "the call is forwarded to core's walk");
+    flight.upstream(&mut core);
+    assert!(flight.told.status.is_none(), "the member has not answered");
+    flight.exhausted(&mut core, 503);
+    let told = flight.end(&mut core);
+    assert_core_refusal(&told, 503);
 }
