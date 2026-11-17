@@ -511,6 +511,8 @@ impl Call {
 /// Attach the session's exchange 1 to `member`'s stdio channel (one child per member).
 fn attach_channel(s: &mut Call, member: &str, out: &mut impl Writer) -> Result<(), Fail> {
     s.channel = Channel::Attaching;
+    let mut tail = busbar_plugin_abi::records::Reply::new();
+    tail.put_text(generic::TEXT, member)?;
     out.put_pod_tail(
         tag::CHANNEL,
         &ChanRec {
@@ -519,7 +521,7 @@ fn attach_channel(s: &mut Call, member: &str, out: &mut impl Writer) -> Result<(
             flags: plane::CH_SERIAL,
             framing: plane::CH_FRAME_NDJSON,
         },
-        member.as_bytes(),
+        tail.as_bytes(),
     )?;
     Ok(())
 }
