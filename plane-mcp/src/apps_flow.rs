@@ -259,6 +259,7 @@ pub(crate) fn read_request(
 }
 
 /// The member's answer to the read, judged against the approved policy and answered under the published URI.
+#[cfg(test)]
 pub(crate) fn finish_read(
     raw: &[u8],
     sse: bool,
@@ -270,7 +271,7 @@ pub(crate) fn finish_read(
     finish_read_as(raw, sse, id, id, mapping, published, cfg)
 }
 
-/// [`finish_read`] for a read sent under its own id (`sent`, a stdio member's `<slot>.<n>`), answered to the
+/// Finish a read sent under its own id (`sent`, a stdio member's `<slot>.<n>`), answered to the
 /// caller under the caller's (`id`).
 pub(crate) fn finish_read_as(
     raw: &[u8],

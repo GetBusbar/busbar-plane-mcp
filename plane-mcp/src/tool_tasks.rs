@@ -57,7 +57,7 @@ pub const TASK_PROTOCOL_ERROR_CODE: i64 = -32603;
 
 /// How long a continuation's one-time run claim stands: past any live task's abandonment and its retention
 /// after, so a task cannot be run twice while it can still be found.
-pub const RUN_CLAIM_TTL_MS: u64 = ACTIVE_TASK_ABANDON_MS + TASK_TTL_MS;
+const RUN_CLAIM_TTL_MS: u64 = ACTIVE_TASK_ABANDON_MS + TASK_TTL_MS;
 
 /// How long the state a task's relayed ask is answered under stands, in seconds: as long as the task may
 /// stay parked on its caller, a human's answer included.
@@ -116,7 +116,7 @@ impl Status {
 
     /// The status a token names.
     #[must_use]
-    pub fn of_token(token: &str) -> Option<Self> {
+    fn of_token(token: &str) -> Option<Self> {
         [
             Status::Working,
             Status::InputRequired,
@@ -255,7 +255,7 @@ pub fn prefix(id: &str) -> String {
 
 /// The key of task `id`'s meta.
 #[must_use]
-pub fn meta_key(id: &str) -> String {
+fn meta_key(id: &str) -> String {
     format!("task/{id}/meta")
 }
 
@@ -279,14 +279,14 @@ pub fn chunk_key(id: &str, n: u32) -> String {
 
 /// The key of chunk `n` of the park document of generation `gen`.
 #[must_use]
-pub fn park_key(id: &str, gen: u64, n: u32) -> String {
+fn park_key(id: &str, gen: u64, n: u32) -> String {
     format!("task/{id}/q/{gen}/{n:04}")
 }
 
 /// The key one answer to `key` is kept under: `relay` answers belong to the task's upstream's ask, the others
 /// to its own.
 #[must_use]
-pub fn answer_key(id: &str, relay: bool, key: &str) -> String {
+fn answer_key(id: &str, relay: bool, key: &str) -> String {
     let digest = busbar_contract::redacted::sha256_hex(key.as_bytes());
     format!(
         "task/{id}/{}/{}",

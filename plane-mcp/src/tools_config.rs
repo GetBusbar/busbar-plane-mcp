@@ -25,7 +25,7 @@ pub fn namespaced(server: &str, capability: &str) -> String {
 pub const SECTION: &str = "tools";
 
 /// The singular noun for one registration in the section, as refusals name it.
-pub const SUBJECT_NOUN: &str = "MCP server";
+const SUBJECT_NOUN: &str = "MCP server";
 
 /// `elicitation/create`: an ask for the caller's input.
 pub const ASK_ELICITATION: &str = "elicitation/create";
@@ -447,7 +447,7 @@ pub const DEFAULT_MAX_CALLER_ASK_ROUNDS: u32 = 3;
 
 /// The registration key holding its tool approvals (`tools_allow:`), declared to the kernel as its
 /// item-approvals trust key.
-pub const TOOL_APPROVALS_KEY: &str = "tools_allow";
+const TOOL_APPROVALS_KEY: &str = "tools_allow";
 
 /// THE DEFAULT BUDGET of a fetch this door makes of a server that writes no `timeout:` (30 s,
 /// `docs/mcp.md`'s `timeout` row).
@@ -702,7 +702,7 @@ pub(crate) fn url_for_display(url: &str) -> std::borrow::Cow<'_, str> {
 /// hands, which is the token-passthrough pattern the MCP authorization spec forbids. The word stays
 /// reserved (the vocabulary is the same on every plane); the value is refused, never accepted and
 /// quietly turned into something else.
-pub const REFUSE_PASSTHROUGH_SECTION: &str =
+const REFUSE_PASSTHROUGH_SECTION: &str =
     "`tools.upstream_credentials: passthrough` is refused: it would present each caller's own \
      busbar credential (the virtual key or busbar-audience token they authenticated to busbar \
      with) to every MCP server that does not spell its own mode, and a caller's busbar credential \

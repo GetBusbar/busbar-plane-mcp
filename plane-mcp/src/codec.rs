@@ -55,7 +55,7 @@ pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion
 pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 
 /// The `_meta` member a request names a log level in (the frames only a stream carries).
-pub const META_LOGGING_LEVEL: &str = "io.busbar/loggingLevel";
+const META_LOGGING_LEVEL: &str = "io.busbar/loggingLevel";
 
 /// The header mirroring the body's `method`. REQUIRED on every request.
 pub const H_MCP_METHOD: &str = "mcp-method";
