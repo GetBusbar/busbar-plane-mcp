@@ -285,7 +285,7 @@ pub const fn dispatch_request_id(round: u32) -> u64 {
 }
 
 /// THE JSON-RPC ID BUSBAR PUTS ON ITS CHILD-PROCESS HANDSHAKE, disjoint from every dispatch id.
-pub const HANDSHAKE_REQUEST_ID: u64 = u32::MAX as u64 + 1;
+const HANDSHAKE_REQUEST_ID: u64 = u32::MAX as u64 + 1;
 
 const _: () = assert!(HANDSHAKE_REQUEST_ID > dispatch_request_id(u32::MAX));
 

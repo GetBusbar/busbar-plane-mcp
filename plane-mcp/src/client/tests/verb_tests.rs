@@ -26,10 +26,8 @@ fn every_variant_appears_in_all_exactly_once() {
             "notifications/initialized"
         ])
     );
-    let mut names: Vec<&str> = all.iter().map(UpstreamVerb::method).collect();
-    let before = names.len();
-    names.sort();
-    names.dedup();
+    let before = all.len();
+    let names: std::collections::BTreeSet<&str> = all.iter().map(UpstreamVerb::method).collect();
     assert_eq!(
         before,
         names.len(),

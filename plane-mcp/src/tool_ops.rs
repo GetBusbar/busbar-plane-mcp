@@ -76,7 +76,7 @@ pub(crate) const OP_ROOTS_LIST: OpClassId = OpClassId::new("roots_list");
 pub(crate) const OP_ELICITATION: OpClassId = OpClassId::new("elicitation");
 
 /// A message that obliges no answer.
-pub const OP_NOTIFICATION: OpClassId = OpClassId::new("notification");
+const OP_NOTIFICATION: OpClassId = OpClassId::new("notification");
 
 /// Authorize a caller-owned upstream connection.
 pub(crate) const OP_CONNECTION_AUTHORIZE: OpClassId = OpClassId::new("connection_authorize");
