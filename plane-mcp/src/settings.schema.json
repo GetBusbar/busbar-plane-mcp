@@ -333,6 +333,10 @@
       ]
     },
     "server": {
+      "$ref": "#/$defs/server_fields",
+      "unevaluatedProperties": false
+    },
+    "server_fields": {
       "type": "object",
       "properties": {
         "url": {
@@ -711,7 +715,6 @@
           "$ref": "#/$defs/apps"
         }
       },
-      "additionalProperties": false,
       "required": [
         "pin"
       ],
@@ -1548,7 +1551,7 @@
         "pools": false
       },
       "additionalProperties": {
-        "$ref": "#/$defs/server"
+        "$ref": "#/$defs/authored_server"
       },
       "propertyNames": {
         "anyOf": [
@@ -1825,6 +1828,29 @@
           }
         }
       }
+    },
+    "registration_resource": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "description": "Optional core-owned selected-rate resource label. The canonical host enforces at most 128 UTF-8 bytes; maxLength here counts Unicode characters. Absence and null mean unbound. Core strips this field before plane lifecycle validation."
+    },
+    "authored_server": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/server_fields"
+        }
+      ],
+      "properties": {
+        "resource": {
+          "$ref": "#/$defs/registration_resource"
+        }
+      },
+      "unevaluatedProperties": false
     }
   },
   "description": "Lifecycle tools settings and the dealt validate envelope. Cross-entry published-name uniqueness, URI/base64 validity, schema annotations, matching local-program keys, duration values and cross-field numerical comparisons remain lifecycle judgments.",
@@ -1839,7 +1865,7 @@
       "mcp"
     ],
     "member_schema_refs": {
-      "tools": "#/$defs/server"
+      "tools": "#/$defs/authored_server"
     },
     "settings_representation": "raw SecretRef user input; distinct from material resolved for a lifecycle call",
     "host_context": {
