@@ -20,7 +20,17 @@ and the caller's grants; the server's tool list is re-verified before a call (ve
 
 ## Config
 
-Off by default: a document that writes neither section below never uses the plane.
+Canonical format 2 places registrations under `servers`. This image declares `/servers/*` to core.
+The authored registration carries core's `url` or `command: {argv, env?, cwd?, pin?}`, `tls`, `auth`,
+`upstream_credentials`, and optional boolean `allow_private` (default false). Core consumes these fields
+before validating or opening the plane. The remaining fields describe MCP protocol policy.
+There is no top-level core `upstreams:` section. `allow_private` is inapplicable to stdio;
+network permission applies only to that registration and never admits metadata or arbitrary tool URLs.
+A client identity is one secret reference containing the certificate chain and private key PEM;
+legacy separate certificate/key references refuse migration with bundle guidance.
+
+The following describes the older input shape accepted for boot migration:
+
 
 - `tools:` (the section the plane declares): one entry per registered MCP server, keyed by its id,
   and two reserved keys.
@@ -43,9 +53,7 @@ Off by default: a document that writes neither section below never uses the plan
   - `<id>.verify_ttl`, `timeout`, `aud`, `grants`, `token_exchange`,
     `max_input_required_rounds`, `max_caller_ask_rounds`, `sampling_bounds`,
     `upstream_credentials`, `hooks`: the per-server rules.
-  - Private destinations: one core setting, `advanced.allow_destinations`, governs every outbound
-    connection. The per-server `allow_private` is retired (core refuses it, BUSBAR-3135;
-    `busbar --migrate-config` moves it). A host a tool argument names is always judged strictly:
+  - Private destinations: per-registration `allow_private` is a core-owned boolean, absent = false. A host a tool argument names is always judged strictly:
     it is never admitted to a private, loopback or cloud-metadata address. `token_exchange.token_url`
     is `https://`, or `http://` to a loopback host only.
   - `tools.hooks`: hooks attached to every server; `tools.upstream_credentials: own`: the default
@@ -181,3 +189,5 @@ cargo test --workspace --locked
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+Canonical TLS identity example: `tls: {client_identity: {module: file, settings: {path: /run/secrets/client.pem}}}`. The referenced file contains both certificate chain and private key PEM. Split-identity migration refusal leaves the authored source unchanged; combine the PEM material under operator custody and update the reference before retrying.

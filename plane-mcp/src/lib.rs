@@ -12,7 +12,7 @@
 //! guard `argguard`), keeps busbar's own ask state as random-id records (`STORE`/`LOOKUP`/`COMMIT`), names the
 //! member a call is for (`FORWARD` + `W_UPSTREAM`), encodes the one upstream request per attempt, relays the
 //! answer and reads a member's channel (`demux`). A member's url, pin, program and credential are core config
-//! (`upstreams:`), handed over once by [`migrate`] as `CORE_CFG(UPSTREAM)`.
+//! inside declared registrations, consumed by core before plane check/open.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -363,7 +363,7 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
+use busbar_plugin_abi::records::{settled, Full, Out};
 
 #[cfg(test)]
 mod tests;
@@ -381,7 +381,7 @@ pub struct Mcp {
     pub(crate) public_url: Option<String>,
     /// The members core binds to the caller's own connection, written at `D_CALLER_UPSTREAMS_PATH`.
     caller_upstreams: Vec<String>,
-    /// What an older bag converted to, written back by `settled` (None = the bag was canonical).
+    /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
     /// The ungoverned-stream diagnostic was raised (once per instance).
     ungoverned_stream_noted: std::sync::atomic::AtomicBool,
@@ -394,7 +394,6 @@ pub struct Mcp {
 #[derive(Debug)]
 struct Converted {
     config: Vec<u8>,
-    upstreams: Vec<(String, Vec<u8>)>,
 }
 
 /// The catalogue generation of one settings bag: the first eight bytes of its SHA-256, so an ask state
@@ -419,10 +418,8 @@ impl Open for Mcp {
         let (settled, generation) =
             config.with(|bag| migrate::settle(bag).map(|s| (s, generation_of(bag))))?;
         let catalogue = catalogue::Catalogue::build(generation, &settled.section);
-        let converted = settled.config.map(|config| Converted {
-            config,
-            upstreams: settled.upstreams,
-        });
+        debug_assert!(settled.upstreams.is_empty());
+        let converted = settled.config.map(|config| Converted { config });
         Ok(Mcp {
             section: settled.section,
             catalogue,
@@ -442,14 +439,11 @@ impl Open for Mcp {
             return Ok(());
         };
         settled::config(w, &c.config)?;
-        for (name, def) in &c.upstreams {
-            settled::core_cfg(w, core_cfg::UPSTREAM, name, def)?;
-        }
         Ok(())
     }
 
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (a server's url is
-    /// core's `upstreams:` entry and core's connector dials it).
+    /// core-owned registration field and core's connector dials it).
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         migrate::settle(config).map(|_| ())
     }

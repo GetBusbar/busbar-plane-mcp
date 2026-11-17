@@ -135,13 +135,9 @@ fn an_older_bag_converts_and_hands_its_url_to_core() {
         FakeNeeds::new(),
         MigrateExpect::Settled {
             config: Some(
-                br#"{"format": 2, "servers": {"files": {"core_upstream": true, "pin": {"mechanism": "cert_spki"}}}}"#,
+                br#"{"format": 2, "servers": {"files": {"core_upstream": true, "pin": {"mechanism": "cert_spki"}, "url": "https://mcp.example.com/mcp", "tls": {"pin_spki": ["sha256:AAAA"]}}}}"#,
             ),
-            core_cfg: &[(
-                busbar_plugin_abi::records::core_cfg::UPSTREAM,
-                "files",
-                br#"{"url": "https://mcp.example.com/mcp", "tls": {"pin_spki": ["sha256:AAAA"]}}"#,
-            )],
+            core_cfg: &[],
         },
     );
 }
@@ -159,15 +155,9 @@ fn an_older_token_exchange_registration_hands_its_exchange_to_core() {
         FakeNeeds::new(),
         MigrateExpect::Settled {
             config: Some(
-                br#"{"format": 2, "servers": {"fs": {"core_upstream": true, "exchanges_token": true, "pin": {"mechanism": "unpinned"}}}}"#,
+                br#"{"format": 2, "servers": {"fs": {"core_upstream": true, "exchanges_token": true, "pin": {"mechanism": "unpinned"}, "url": "https://mcp.example.com/mcp", "auth": {"token_exchange": {"token_url": "https://as.example.com/token", "subject_token": "env:BUSBAR_TOKEN", "resource": "https://mcp.example.com"}}}}}"#,
             ),
-            core_cfg: &[(
-                busbar_plugin_abi::records::core_cfg::UPSTREAM,
-                "fs",
-                br#"{"url": "https://mcp.example.com/mcp", "auth": {"token_exchange": {
-                    "token_url": "https://as.example.com/token", "subject_token": "env:BUSBAR_TOKEN",
-                    "resource": "https://mcp.example.com"}}}"#,
-            )],
+            core_cfg: &[],
         },
     );
 }
@@ -190,4 +180,25 @@ fn the_declared_error_numbers_are_the_diagnostics_file() {
     )
     .expect("docs/diagnostics.json is well formed");
     assert_eq!(file, busbar_plane_mcp::ERRORS);
+}
+
+#[test]
+fn the_image_declares_only_its_own_registration_maps() {
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_mcp::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let paths: Vec<&str> = described
+        .items
+        .iter()
+        .filter_map(|(tag, bytes)| {
+            (*tag == 0x004D).then(|| std::str::from_utf8(bytes).expect("pointer text"))
+        })
+        .collect();
+    assert_eq!(paths, ["/servers/*"]);
 }
