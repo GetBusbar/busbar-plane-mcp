@@ -150,8 +150,12 @@ fn red_initialize_declares_no_stateless_only_capability() {
     assert_eq!(r["protocolVersion"], "2025-11-25");
     assert_eq!(r["serverInfo"]["name"], "busbar");
     let caps = r["capabilities"].as_object().unwrap();
-    let mut keys: Vec<&str> = caps.keys().map(String::as_str).collect();
-    keys.sort();
+    let keys: Vec<&str> = caps
+        .keys()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     assert_eq!(
         keys,
         ["completions", "logging", "prompts", "resources", "tools"]
