@@ -33,11 +33,12 @@ pub(crate) const METHODS: u64 = plane::REQUIRED
     | plane::M_REWRITE
     | plane::M_RENDER
     | plane::M_DEMUX
+    | plane::M_CHANNEL
     | plane::M_PROBE
     | plane::M_ADMIN;
 
 /// The fact bits: core may call `probe` per member.
-pub(crate) const FACTS: u64 = plane::FB_PROBES;
+pub(crate) const FACTS: u64 = plane::FB_PROBES | plane::FB_CHANNEL_OPEN;
 
 /// How often core calls `admin(ADMIN_TICK)`, in seconds: what the line carriers' asks, subscriptions and
 /// keepalives are stepped on.

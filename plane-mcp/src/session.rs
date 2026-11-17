@@ -509,8 +509,10 @@ impl Call {
 }
 
 /// Attach the session's exchange 1 to `member`'s stdio channel (one child per member).
-fn attach_channel(s: &mut Call, member: &str, out: &mut Out<'_>) -> Result<(), Fail> {
+fn attach_channel(s: &mut Call, member: &str, out: &mut impl Writer) -> Result<(), Fail> {
     s.channel = Channel::Attaching;
+    let mut tail = busbar_plugin_abi::records::Reply::new();
+    tail.put_text(generic::TEXT, member)?;
     out.put_pod_tail(
         tag::CHANNEL,
         &ChanRec {
@@ -519,9 +521,129 @@ fn attach_channel(s: &mut Call, member: &str, out: &mut Out<'_>) -> Result<(), F
             flags: plane::CH_SERIAL,
             framing: plane::CH_FRAME_NDJSON,
         },
-        member.as_bytes(),
+        tail.as_bytes(),
     )?;
     Ok(())
+}
+
+/// Protocol preparation only. Core retains the live admitted command definition and decides whether
+/// this callback may run; neither the target name nor this record grants spawn authority.
+fn selected_channel(
+    section: &crate::tools_config::ToolsCfg,
+    s: &mut Call,
+    target: &Target<'_>,
+    out: &mut impl Writer,
+) -> Result<(), Fail> {
+    let member = target.upstream.get();
+    let expected = s
+        .listing_member()
+        .or_else(|| {
+            s.apps
+                .as_ref()
+                .and_then(|a| a.mapping.as_ref())
+                .map(|mapping| mapping.server.clone())
+        })
+        .or_else(|| {
+            s.admitted
+                .as_ref()
+                .map(|admitted| admitted.entry.server.clone())
+        });
+    if expected.as_deref() != Some(member)
+        || !section
+            .servers
+            .get(member)
+            .is_some_and(|def| def.transport == Some(ServerTransport::Stdio))
+    {
+        return Err(Fail::refused_because(
+            refused::R_INVALID,
+            "selected command does not match this MCP request",
+        ));
+    }
+    s.failed = false;
+    s.raw.clear();
+    s.status = 0;
+    s.ladder = None;
+    s.link = None;
+    s.template = None;
+    s.up_scope = None;
+    attach_channel(s, member, out)
+}
+
+#[cfg(test)]
+mod channel_record_tests {
+    use super::*;
+    use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn selected_callback_matches_the_retained_request_before_emitting() {
+        let mut section = crate::tools_config::ToolsCfg::default();
+        let def: McpServerDefCfg = serde_json::from_str(
+            r#"{
+            "transport":"stdio", "command":"/opt/mcp/server",
+            "pin":{"mechanism":"local_program","key":"/opt/mcp/server"}
+        }"#,
+        )
+        .unwrap();
+        section.servers.insert("selected".into(), def.clone());
+        section.servers.insert("other".into(), def);
+        let mut call = Call::new(false, String::new());
+        call.probe = Some(ProbeJob {
+            name: "selected".into(),
+            sight: true,
+            outcome: None,
+        });
+        let mut target = Target {
+            attempt: 0,
+            flags: 0,
+            dialect: Str::EMPTY,
+            model: Str::EMPTY,
+            base_path: Str::EMPTY,
+            upstream: Str::new("other"),
+            provider: Str::EMPTY,
+            params: busbar_plugin_abi::types::Slice::EMPTY,
+            admission: Bytes::EMPTY,
+        };
+        let mut answer = Reply::new();
+        assert!(selected_channel(&section, &mut call, &target, &mut answer).is_err());
+        assert!(answer.as_bytes().is_empty());
+        assert!(matches!(call.channel, Channel::None));
+        target.upstream = Str::new("selected");
+        selected_channel(&section, &mut call, &target, &mut answer).unwrap();
+        assert_eq!(Records::new(answer.as_bytes()).count(), 1);
+        assert_eq!(
+            Records::new(answer.as_bytes()).next().unwrap().unwrap().tag,
+            tag::CHANNEL
+        );
+        section.servers.get_mut("selected").unwrap().transport = None;
+        let mut refused = Reply::new();
+        assert!(selected_channel(&section, &mut call, &target, &mut refused).is_err());
+        assert!(refused.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn attach_encodes_the_native_nested_channel_key() {
+        let mut call = Call::new(false, String::new());
+        let mut answer = Reply::new();
+        attach_channel(&mut call, "stdio-member", &mut answer).unwrap();
+        assert!(matches!(call.channel, Channel::Attaching));
+        let mut records = Records::new(answer.as_bytes());
+        let record = records.next().unwrap().unwrap();
+        assert_eq!(record.tag, tag::CHANNEL);
+        let (channel, tail) = record.pod_tail::<ChanRec>().unwrap();
+        assert_eq!(channel.exchange, 1);
+        assert_eq!(channel.carrier, plane::CARRIER_STDIO);
+        assert_eq!(channel.flags, plane::CH_SERIAL);
+        assert_eq!(channel.framing, plane::CH_FRAME_NDJSON);
+        let mut nested = Records::new(tail);
+        let key = nested
+            .next()
+            .unwrap()
+            .expect("native CHANNEL tail is nested records");
+        assert_eq!(key.tag, generic::TEXT);
+        assert_eq!(key.text().unwrap(), "stdio-member");
+        assert!(nested.next().is_none());
+        assert!(records.next().is_none());
+    }
 }
 
 /// The principal a request is for: the auth answer's subject, or the ungoverned chain's.
@@ -736,7 +858,7 @@ impl Plane for Mcp {
         };
         let continuation = admitted.relay.as_ref().map(|r| r.continuation.clone());
         if def.transport == Some(ServerTransport::Stdio) {
-            return attach_channel(s, member, out);
+            return Err(Fail::unsupported());
         }
         let Some(template) = outbound(&admitted, member, &def, s.round, continuation.as_ref())
         else {
@@ -916,8 +1038,28 @@ impl Plane for Mcp {
             sight: target.flags & plane::TGT_SIGHT != 0,
             outcome: None,
         });
-        self.listing_upstream(&mut call, member, target, out)?;
+        if self
+            .section
+            .servers
+            .get(member)
+            .is_some_and(|def| def.transport == Some(ServerTransport::Stdio))
+        {
+            // This opener has its own explicit probe admission in core.
+            attach_channel(&mut call, member, out)?;
+        } else {
+            self.listing_upstream(&mut call, member, target, out)?;
+        }
         Ok(call)
+    }
+
+    fn channel(
+        &self,
+        _h: &Host,
+        s: &mut Call,
+        target: &Target<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        selected_channel(&self.section, s, target, out)
     }
 
     fn render(
@@ -1239,7 +1381,7 @@ impl Mcp {
             return wire::attempt(out, plane::ATT_DECLINE, plane::FC_NONE, 0, "no such member");
         };
         if def.transport == Some(ServerTransport::Stdio) {
-            return attach_channel(s, member, out);
+            return Err(Fail::unsupported());
         }
         let list = crate::client::jsonrpc::tools_list(&def.url, admin::LISTING_ID, None);
         out.put_text(generic::H_METHOD, "POST")?;
@@ -1905,7 +2047,7 @@ impl Mcp {
         };
         // A stdio member's UI resource is read on its channel, once attached (`channel_apps_read`).
         if def.transport == Some(ServerTransport::Stdio) {
-            return attach_channel(s, member, out);
+            return Err(Fail::unsupported());
         }
         let id = match &s.disposition {
             Some(Disposition::Request { id, .. }) => id.clone(),
