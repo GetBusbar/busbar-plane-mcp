@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{json, Map, Value};
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
 use busbar_plugin_abi::fail::Fail;
 use serde::Serialize;
 
@@ -98,6 +98,20 @@ impl Ops for Recorder {
         self.0.push(Op::Put(
             key.to_string(),
             value.to_string().into_bytes(),
+            ttl_s,
+        ));
+        Ok(())
+    }
+
+    fn put_json<T: Serialize + ?Sized>(
+        &mut self,
+        key: std::fmt::Arguments<'_>,
+        value: &T,
+        ttl_s: u64,
+    ) -> Result<(), Fail> {
+        self.0.push(Op::Put(
+            key.to_string(),
+            busbar_contract::json::to_vec(value).expect("JSON"),
             ttl_s,
         ));
         Ok(())

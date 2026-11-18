@@ -172,6 +172,27 @@ impl Ops for CommitWriter<'_> {
         Ok(())
     }
 
+    fn put_json<T: serde::Serialize + ?Sized>(
+        &mut self,
+        key: fmt::Arguments<'_>,
+        value: &T,
+        ttl_s: u64,
+    ) -> Result<(), Fail> {
+        let key_len = key_into(self.body, key)?;
+        busbar_contract::json::to_writer(&mut *self.body, value)
+            .map_err(|_| Fail::unsupported())?;
+        self.tail.put_pod_tail(
+            generic::REC_PUT,
+            &RecPutRec {
+                flags: commit::REC_CALLER,
+                key_len,
+                ttl_s,
+            },
+            self.body,
+        )?;
+        Ok(())
+    }
+
     fn del(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail> {
         key_into(self.body, key)?;
         self.tail.put_pod_tail(

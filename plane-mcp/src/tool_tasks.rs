@@ -32,7 +32,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_contract::json;
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::records::Out;
@@ -351,6 +351,7 @@ fn answer_key(id: &str, relay: bool, key: &str) -> String {
 }
 
 /// The record one answer is kept in: `[key, value]`, written by the facade.
+#[cfg(test)]
 #[must_use]
 fn answer_record(key: &str, value: &impl serde::Serialize) -> Vec<u8> {
     json::to_vec(&(key, value)).unwrap_or_default()
@@ -773,8 +774,9 @@ impl Rows {
                             rows.park.insert(tail.to_owned(), value.to_vec());
                         }
                         "a" | "x" => {
-                            if let Some((k, v)) = json::parse_value(value).ok().and_then(|d| {
-                                Some((d.get(0)?.as_str()?.to_owned(), Raw::of(d.get(1)?)))
+                            if let Some((k, v)) = elements(value).and_then(|mut pair| {
+                                let key = text_of(pair.next()?)?.into_owned();
+                                Some((key, json::parse::<Raw>(pair.next()?).ok()?))
                             }) {
                                 let held = if kind == "x" {
                                     &mut rows.relayed
@@ -1172,6 +1174,13 @@ pub(crate) trait Ops {
         value: fmt::Arguments<'_>,
         ttl_s: u64,
     ) -> Result<(), Fail>;
+    /// Write the JSON of `value` under the key, expiring after `ttl_s` seconds.
+    fn put_json<T: Serialize + ?Sized>(
+        &mut self,
+        key: fmt::Arguments<'_>,
+        value: &T,
+        ttl_s: u64,
+    ) -> Result<(), Fail>;
     /// Delete the key.
     fn del(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail>;
 }
@@ -1233,6 +1242,48 @@ pub(crate) fn transition_ops(
     o.pred_equals(format_args!("task/{id}"), seen)?;
     put_state(o, id, &next)?;
     o.del(format_args!("task/{id}/lease"))
+}
+
+/// `value` (written bytes) as a borrowed value that serializes as itself.
+fn lazy(value: &[u8]) -> Option<json::LazyValue<'_>> {
+    json::parse(value).ok()
+}
+
+/// The length of the JSON of `value`, counted as it is written.
+fn json_len(value: &impl Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    if json::to_writer(&mut count, value).is_err() {
+        return usize::MAX;
+    }
+    count.0
+}
+
+/// The answers `accepted` (`(key, value bytes)`), each written as its `[key, value]` record.
+fn put_answers<'a>(
+    o: &mut impl Ops,
+    id: &str,
+    relay: bool,
+    accepted: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<(), Fail> {
+    for (key, value) in accepted {
+        o.put_json(
+            format_args!("{}", AnswerKey { id, relay, key }),
+            &(key, lazy(value)),
+            ACTIVE_TASK_ABANDON_MS / 1000,
+        )?;
+    }
+    Ok(())
 }
 
 /// What a `tasks/update` came to.
@@ -1309,7 +1360,7 @@ pub(crate) fn plan_update(
         )));
     }
     for (key, value) in accepted() {
-        let size = answer_record(key, &Raw::from_written(value)).len();
+        let size = json_len(&(key, lazy(value)));
         if size > RESULT_CHUNK_BYTES {
             return Ok(Update::Refused(crate::cold::owned!(
                 "the answer to `{key}` is {size} bytes, more than the {RESULT_CHUNK_BYTES} bytes one answer keeps"
@@ -1326,18 +1377,11 @@ pub(crate) fn plan_update(
         .filter(|(k, _)| !held.contains_key(k.as_str()))
         .all(|(k, _)| given.iter().any(|m| m.key == *k));
     o.pred_equals(format_args!("task/{id}"), &task.raw)?;
-    let puts = |o: &mut dyn FnMut(fmt::Arguments<'_>, &[u8]) -> Result<(), Fail>| {
-        for (key, value) in accepted() {
-            let record = answer_record(key, &Raw::from_written(value));
-            o(format_args!("{}", AnswerKey { id, relay, key }), &record)?;
-        }
-        Ok::<(), Fail>(())
-    };
     if complete {
         let gen = task.state.gen + 1;
         let state = State::working(gen, now_ms);
         o.pred_absent(format_args!("task/{id}/run/{gen}"))?;
-        puts(&mut |key, record| o.put(key, record, ACTIVE_TASK_ABANDON_MS / 1000))?;
+        put_answers(o, id, relay, accepted())?;
         put_state(o, id, &state)?;
         o.put(
             format_args!("task/{id}/run/{gen}"),
@@ -1353,7 +1397,7 @@ pub(crate) fn plan_update(
             },
         })
     } else {
-        puts(&mut |key, record| o.put(key, record, ACTIVE_TASK_ABANDON_MS / 1000))?;
+        put_answers(o, id, relay, accepted())?;
         put_state(o, id, &task.state.moved(Status::InputRequired, now_ms))?;
         Ok(Update::Commit { next: Next::Parked })
     }
@@ -1365,10 +1409,10 @@ pub(crate) fn plan_update(
 /// mutation.
 #[must_use]
 pub fn merge_answers(arguments: &Raw, answers: &Raw) -> Raw {
-    let Some(answered) = busbar_contract::spans::members(answers.as_bytes(), 0) else {
+    let Some(extra) = busbar_contract::spans::members(answers.as_bytes(), 0) else {
         return arguments.clone();
     };
-    if answered.members.is_empty() {
+    if extra.members.is_empty() {
         return arguments.clone();
     }
     let empty = Raw::from_written(b"{}");
@@ -1377,25 +1421,59 @@ pub fn merge_answers(arguments: &Raw, answers: &Raw) -> Raw {
     } else {
         &empty
     };
-    let held = busbar_contract::spans::members(base.as_bytes(), 0);
-    let edits: Vec<busbar_contract::spans::Edit<'_>> = answered
-        .members
-        .iter()
-        .filter(|m| {
-            !held
-                .iter()
-                .any(|h| h.members.iter().any(|x| x.key == m.key))
-        })
-        .filter_map(|m| {
-            Some(busbar_contract::spans::Edit::Set(
-                &m.key,
-                std::borrow::Cow::Borrowed(answers.as_bytes().get(m.value_start..m.value_end)?),
-            ))
-        })
-        .collect();
-    busbar_contract::spans::apply_top(base.as_bytes(), &edits)
-        .and_then(|edited| json::parse::<Raw>(&edited).ok())
-        .unwrap_or_else(|| base.clone())
+    let Some(held) = busbar_contract::spans::members(base.as_bytes(), 0) else {
+        return arguments.clone();
+    };
+    Raw::of(&Overlay {
+        base: base.as_bytes(),
+        held: &held.members,
+        extra: answers.as_bytes(),
+        added: &extra.members,
+    })
+}
+
+/// The members of a written object `base`, then those of `extra` it does not already hold, as one object in
+/// key order (both are in it already).
+struct Overlay<'a> {
+    base: &'a [u8],
+    held: &'a [busbar_contract::spans::Member],
+    extra: &'a [u8],
+    added: &'a [busbar_contract::spans::Member],
+}
+
+impl Serialize for Overlay<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        fn value<'b, E: serde::ser::Error>(
+            bytes: &'b [u8],
+            m: &busbar_contract::spans::Member,
+        ) -> Result<&'b [u8], E> {
+            bytes
+                .get(m.value_start..m.value_end)
+                .ok_or_else(|| E::custom("a member outside its object"))
+        }
+        let mut map = serializer.serialize_map(None)?;
+        let mut held = self.held.iter().peekable();
+        let mut added = self
+            .added
+            .iter()
+            .filter(|m| !self.held.iter().any(|h| h.key == m.key))
+            .peekable();
+        loop {
+            let (bytes, member) = match (held.peek(), added.peek()) {
+                (Some(h), Some(a)) if a.key < h.key => (self.extra, added.next()),
+                (Some(_), _) => (self.base, held.next()),
+                (None, Some(_)) => (self.extra, added.next()),
+                (None, None) => break,
+            };
+            if let Some(m) = member {
+                let raw: json::LazyValue<'_> =
+                    json::parse(value::<S::Error>(bytes, m)?).map_err(S::Error::custom)?;
+                map.serialize_entry(&m.key, &raw)?;
+            }
+        }
+        map.end()
+    }
 }
 
 /// The task-scoped ask rounds for a tool, filtered to what this caller declared it can answer. A round left
