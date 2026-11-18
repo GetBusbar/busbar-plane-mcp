@@ -83,11 +83,12 @@ fn proceed(_: &ToolEntry, _: &str) -> crate::ask::AskDecision {
 
 /// Busbar's own exchange completed with `p`'s `inputResponses` as every round's answers.
 fn answering(p: &Value) -> impl FnMut(&ToolEntry, &str) -> crate::ask::AskDecision {
-    let answers = p
-        .get("inputResponses")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let answers = crate::raw::Raw::of(
+        &p.get("inputResponses")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+    );
     move |_: &ToolEntry, _: &str| crate::ask::AskDecision::Answered(answers.clone())
 }
 
@@ -1215,8 +1216,9 @@ const TWO_ROUNDS: &str = r#"{"fs": {"url": "https://mcp.example/fs", "pin": {"me
 /// `p` admitted with busbar's own ask decided over `seal`, as the door decides it.
 fn admit_asking(cat: &Catalogue, seal: &mut Plain, p: &Value) -> Admission {
     let mut ask = |entry: &ToolEntry, sent_digest: &str| {
+        let responses = p.get("inputResponses").map(crate::raw::Raw::of);
         let retry = crate::ask::Retry {
-            responses: p.get("inputResponses"),
+            responses: responses.as_ref(),
             state: p.get("requestState").and_then(Value::as_str),
         };
         let bind = crate::ask::Bind {
@@ -1230,7 +1232,7 @@ fn admit_asking(cat: &Catalogue, seal: &mut Plain, p: &Value) -> Admission {
         crate::ask::decide(
             &entry.ask_caller,
             3,
-            &json!({ "elicitation": {} }),
+            &crate::raw::Raw::of(&json!({ "elicitation": {} })),
             retry,
             bind,
             sent_digest,

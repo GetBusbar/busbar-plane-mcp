@@ -699,7 +699,7 @@ pub fn admit_trusted(
     match ask(entry, &sent_digest) {
         crate::ask::AskDecision::Proceed => {}
 
-        crate::ask::AskDecision::Answered(answers) => answered = Some(Raw::of(&answers)),
+        crate::ask::AskDecision::Answered(answers) => answered = Some(answers),
 
         crate::ask::AskDecision::Relayed(leg) => {
             if let Some(own) = &leg.answers {

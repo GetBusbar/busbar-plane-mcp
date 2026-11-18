@@ -595,10 +595,8 @@ impl Mcp {
         let id = URL_SAFE_NO_PAD.encode(random);
         let now = wall_ms(s);
         let run = run_params(&admitted, s.params.as_ref());
-        let rounds = tasks::task_ask_rounds(
-            &admitted.entry.task_ask_caller,
-            &admitted.capabilities.to_value(),
-        );
+        let rounds =
+            tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
         let first = tasks::next_round(&rounds, 0, &Map::new());
         let meta = Meta {
             created_ms: now,
@@ -733,10 +731,8 @@ impl Mcp {
                 .as_ref()
                 .map(|t| t.answers.clone())
                 .unwrap_or_default();
-            let rounds = tasks::task_ask_rounds(
-                &admitted.entry.task_ask_caller,
-                &admitted.capabilities.to_value(),
-            );
+            let rounds =
+                tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
             if let Some((round, asks)) = tasks::next_round(&rounds, 0, &answers) {
                 let park = Park::asks(round, asks, run_params(&admitted, s.params.as_ref()));
                 s.admitted = Some(admitted);

@@ -101,20 +101,6 @@ pub(crate) fn apps_digest_body(
     Value::from(map)
 }
 
-/// An `input_required` result document: the asks keyed as the operator keyed them and the sealed state.
-#[cold]
-#[inline(never)]
-pub(crate) fn input_required_doc(requests: Map, request_state: &str) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "resultType",
-        string(crate::codec::RESULT_TYPE_INPUT_REQUIRED),
-    );
-    map.insert("inputRequests", Value::from(requests));
-    map.insert("requestState", string(request_state));
-    Value::from(map)
-}
-
 /// The `notifications/resources/updated` frame for `uri`.
 #[cold]
 #[inline(never)]

@@ -506,8 +506,8 @@ fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration
         },
     );
     let rounds = vec![round];
-    assert!(task_ask_rounds(&rounds, &json!({})).is_empty());
-    let declared = task_ask_rounds(&rounds, &json!({ "elicitation": {} }));
+    assert!(task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({}))).is_empty());
+    let declared = task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({ "elicitation": {} })));
     assert_eq!(declared.len(), 1);
     assert_eq!(declared[0][0].key(), "confirm");
 

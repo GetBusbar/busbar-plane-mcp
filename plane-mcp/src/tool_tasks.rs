@@ -970,7 +970,7 @@ pub fn merge_answers(arguments: &Value, answers: &Map) -> Value {
 #[must_use]
 pub fn task_ask_rounds(
     rounds: &[crate::tools_config::AskRoundCfg],
-    capabilities: &Value,
+    capabilities: &crate::raw::Raw,
 ) -> Vec<Vec<CallerAsk>> {
     rounds
         .iter()
