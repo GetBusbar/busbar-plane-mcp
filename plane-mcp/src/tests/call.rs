@@ -498,7 +498,7 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
     let section = section();
     let def = section.servers.get("fs").expect("registered");
     let o = outbound(&admitted(), "fs", def, 0, None).expect("reachable");
-    assert_eq!((o.verb, o.target.as_str()), ("POST", "/fs"));
+    assert_eq!((o.verb, &*o.target), ("POST", "/fs"));
     let body: Value = busbar_contract::json::parse(&o.body).expect("json");
     assert_eq!(
         body["params"]["name"],

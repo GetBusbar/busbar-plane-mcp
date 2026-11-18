@@ -1016,7 +1016,7 @@ pub struct OutboundCall {
     /// The verb.
     pub verb: &'static str,
     /// The target: the path (and query) of the member's registered URL.
-    pub target: String,
+    pub target: Cow<'static, str>,
     /// The head fields, lower-case names, in the order they are written.
     pub fields: Vec<(String, String)>,
     /// The body.
@@ -1072,7 +1072,7 @@ pub fn outbound(
     );
     Some(OutboundCall {
         verb: "POST",
-        target: into_path(request.url),
+        target: Cow::Owned(into_path(request.url)),
         fields: request.headers.into_rows(),
         body: request.body,
     })
@@ -1097,7 +1097,7 @@ pub fn outbound_program(
     }
     Some(OutboundCall {
         verb: "POST",
-        target: crate::cold::text("/"),
+        target: Cow::Borrowed("/"),
         fields: Vec::new(),
         body: call_request(admitted, member, def, "", id, continuation)?.body,
     })
