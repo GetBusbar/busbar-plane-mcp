@@ -484,7 +484,7 @@ impl Call {
     /// or is owed the task: it ends `failed`, in the refusal's words.
     pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
         if self.task.as_ref().is_some_and(|t| t.runner) {
-            let end = crate::tool_tasks::End::Failed(refusal.message.clone());
+            let end = crate::tool_tasks::End::Failed(refusal.message.clone().into_owned());
             return crate::task_flow::end_task(self, out, end);
         }
         self.answer(out, refusal.status, &refusal.body())
@@ -732,7 +732,7 @@ impl Plane for Mcp {
                 out,
                 crate::statement::STATUS_FORBIDDEN_ORIGIN,
                 "application/json",
-                &crate::statement::forbidden_origin_body(),
+                crate::statement::forbidden_origin_body(),
             )?;
             return Ok(call);
         }
@@ -742,7 +742,7 @@ impl Plane for Mcp {
                 status: 413,
                 id: None,
                 code: crate::codec::CODE_INVALID_REQUEST,
-                message: crate::cold::text("the request body is larger than this deployment reads"),
+                message: "the request body is larger than this deployment reads".into(),
                 data: None,
             };
             call.refuse(out, &refusal)?;
@@ -1029,7 +1029,7 @@ impl Plane for Mcp {
             status,
             id: None,
             code: crate::codec::CODE_REFUSED,
-            message: text,
+            message: text.into(),
             data: None,
         };
         wire::respond(out, status, "application/json", &refusal.body())
@@ -1709,7 +1709,7 @@ impl Mcp {
                 status,
                 id: None,
                 code: crate::codec::CODE_REFUSED,
-                message: text,
+                message: text.into(),
                 data: None,
             };
             return s.refuse(out, &refusal);
@@ -2362,7 +2362,8 @@ impl Mcp {
                         message: crate::cold::owned!(
                             "Method `{}` is not served by this build of the MCP plane.",
                             row.method
-                        ),
+                        )
+                        .into(),
                         data: None,
                     };
                     s.refuse(out, &refusal)
@@ -3499,7 +3500,7 @@ impl Mcp {
         s.minted.extend(seal.minted);
         state.ok_or_else(|| crate::call::AskRefusal::Malformed {
             server,
-            reason: crate::cold::text("the ask state could not be minted"),
+            reason: "the ask state could not be minted".into(),
         })
     }
 

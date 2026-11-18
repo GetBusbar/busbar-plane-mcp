@@ -42,7 +42,7 @@ fn render_refusal(id: &impl Serialize) -> Refusal {
         crate::checks::STATUS,
         id,
         CODE_INVALID_PARAMS,
-        "The requested content exceeds the rendering byte limit.".into(),
+        "The requested content exceeds the rendering byte limit.",
         None,
     )
 }
@@ -52,7 +52,7 @@ pub(crate) fn check_selector(id: &impl Serialize, selector: &str) -> Result<(), 
             crate::checks::STATUS,
             id,
             CODE_INVALID_PARAMS,
-            "The requested name or URI exceeds the byte limit.".into(),
+            "The requested name or URI exceeds the byte limit.",
             None,
         ))
     } else {

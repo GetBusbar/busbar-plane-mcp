@@ -14,39 +14,42 @@ pub const SCOPE_TOOL: &str = "mcp_tool";
 /// that names no session.
 pub const STATUS_METHOD_NOT_ALLOWED: u32 = 405;
 
-/// An OAuth-style error object (`{"error", "error_description"}`), serialized from borrowed words.
+/// An OAuth-style error object (`{"error", "error_description"}`), serialized from borrowed words:
+/// what the two body constants below are the written bytes of (a test holds them to it).
+#[cfg(test)]
 #[derive(serde::Serialize)]
-struct OAuthError {
-    error: &'static str,
-    error_description: &'static str,
+pub(crate) struct OAuthError<'a> {
+    pub(crate) error: &'a str,
+    pub(crate) error_description: &'a str,
 }
+
+/// The body of a GET or DELETE the endpoint does not serve, as written.
+const METHOD_NOT_ALLOWED_BODY: &[u8] = concat!(
+    r#"{"error":"method_not_allowed","error_description":""#,
+    "A GET or DELETE here must name an MCP session (Mcp-Session-Id). MCP 2026-07-28 is \
+     POST only; 2025-11-25 and 2025-06-18 open a session with a POSTed `initialize`; a \
+     2024-11-05 client opens its event stream with a GET that accepts text/event-stream \
+     and names no MCP-Protocol-Version.",
+    r#""}"#
+)
+.as_bytes();
 
 /// The body of a GET or DELETE the endpoint does not serve.
 #[must_use]
-pub fn method_not_allowed_body() -> Vec<u8> {
-    busbar_contract::json::to_vec(&OAuthError {
-        error: "method_not_allowed",
-        error_description:
-            "A GET or DELETE here must name an MCP session (Mcp-Session-Id). MCP 2026-07-28 is \
-             POST only; 2025-11-25 and 2025-06-18 open a session with a POSTed `initialize`; a \
-             2024-11-05 client opens its event stream with a GET that accepts text/event-stream \
-             and names no MCP-Protocol-Version.",
-    })
-    .unwrap_or_default()
+pub fn method_not_allowed_body() -> &'static [u8] {
+    METHOD_NOT_ALLOWED_BODY
 }
 
 /// The status an arrival from a browser origin the deployment does not admit is refused with.
 pub const STATUS_FORBIDDEN_ORIGIN: u32 = 403;
 
+/// The DNS-rebinding refusal's body as written.
+const FORBIDDEN_ORIGIN_BODY: &[u8] = br#"{"error":"invalid_origin","error_description":"This Origin is not allowed. Browser origins must be listed in mcp.allowed_origins."}"#;
+
 /// THE DNS-REBINDING REFUSAL's body: an OAuth-style error object, not a JSON-RPC one.
 #[must_use]
-pub fn forbidden_origin_body() -> Vec<u8> {
-    busbar_contract::json::to_vec(&OAuthError {
-        error: "invalid_origin",
-        error_description:
-            "This Origin is not allowed. Browser origins must be listed in mcp.allowed_origins.",
-    })
-    .unwrap_or_default()
+pub fn forbidden_origin_body() -> &'static [u8] {
+    FORBIDDEN_ORIGIN_BODY
 }
 
 /// THE TRUST VERBS' OpenAPI FRAGMENT, each path relative to the admin mount (the kernel keys it

@@ -182,7 +182,7 @@ fn invalid(id: &Value, message: String) -> Refusal {
         status: 400,
         id: Some(crate::raw::Raw::of(&id)),
         code: crate::codec::CODE_INVALID_PARAMS,
-        message,
+        message: message.into(),
         data: None,
     }
 }
@@ -193,7 +193,7 @@ fn busy(id: &Value) -> Refusal {
         status: 503,
         id: Some(crate::raw::Raw::of(&id)),
         code: tasks::TASK_PROTOCOL_ERROR_CODE,
-        message: "this task is being moved by another request; retry".to_owned(),
+        message: "this task is being moved by another request; retry".into(),
         data: None,
     }
 }
@@ -471,7 +471,7 @@ impl Mcp {
                             status: 503,
                             id: Some(crate::raw::Raw::of(&rpc_id)),
                             code: crate::codec::CODE_REFUSED,
-                            message: "this task could not be started".to_owned(),
+                            message: "this task could not be started".into(),
                             data: Some(crate::raw::Raw::of(
                                 &json!({ "reason": "task_unavailable" }),
                             )),
@@ -585,7 +585,7 @@ impl Mcp {
                 status: 503,
                 id: Some(admitted.id.clone()),
                 code: crate::codec::CODE_REFUSED,
-                message: "this task could not be started".to_owned(),
+                message: "this task could not be started".into(),
                 data: Some(crate::raw::Raw::of(
                     &json!({ "reason": "task_unavailable" }),
                 )),
@@ -619,7 +619,7 @@ impl Mcp {
                         status: 503,
                         id: Some(admitted.id.clone()),
                         code: crate::codec::CODE_REFUSED,
-                        message: tasks::not_kept("ask", bytes),
+                        message: tasks::not_kept("ask", bytes).into(),
                         data: Some(crate::raw::Raw::of(
                             &json!({ "reason": "task_unavailable" }),
                         )),

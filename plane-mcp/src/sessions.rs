@@ -327,7 +327,7 @@ pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
             status: STATUS_BAD_REQUEST,
             id: None,
             code: busbar_contract::jsonrpc::PARSE_ERROR,
-            message: "The body is not JSON.".to_owned(),
+            message: "The body is not JSON.".into(),
             data: None,
         });
     };
@@ -352,7 +352,7 @@ pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
                     status: STATUS_BAD_REQUEST,
                     id: Some(crate::raw::Raw::of(&id)),
                     code: crate::codec::CODE_INVALID_PARAMS,
-                    message: "`params` must be an object when present.".to_owned(),
+                    message: "`params` must be an object when present.".into(),
                     data: None,
                 });
             }
@@ -366,7 +366,7 @@ pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
             status: 200,
             id: Some(crate::raw::Raw::of(&id)),
             code: crate::codec::CODE_METHOD_NOT_FOUND,
-            message: format!("Method `{method}` is not implemented by this server."),
+            message: format!("Method `{method}` is not implemented by this server.").into(),
             data: None,
         }),
     }
@@ -383,7 +383,7 @@ pub(crate) fn state_verb(
         status: 200,
         id: Some(crate::raw::Raw::of(&id)),
         code: crate::codec::CODE_INVALID_PARAMS,
-        message: message.to_owned(),
+        message: message.to_owned().into(),
         data: None,
     };
     match method {

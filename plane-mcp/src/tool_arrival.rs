@@ -13,6 +13,8 @@
 //! 3. The stateless revision's envelope checks ([`crate::checks`]).
 //! 4. A method this dispatch does not carry is `404` + `-32601`. A method only an upstream may send
 //!    is one a caller may not, so it reads the same.
+use std::borrow::Cow;
+
 use crate::checks::{check_request, member, text_member, STATUS};
 use crate::codec::CODE_METHOD_NOT_FOUND;
 use crate::raw::Raw;
@@ -34,7 +36,7 @@ pub struct Refusal {
     /// The JSON-RPC error code.
     pub code: i64,
     /// The sentence.
-    pub message: String,
+    pub message: Cow<'static, str>,
     /// The `data` member, as written, where it carries one.
     pub data: Option<Raw>,
 }
@@ -91,12 +93,12 @@ pub enum Envelope {
 
 /// The refusal of a message that is not an envelope this reader honours, echoing `id` when one could
 /// be established.
-fn invalid(message: &str, id: Option<Raw>) -> Refusal {
+fn invalid(message: &'static str, id: Option<Raw>) -> Refusal {
     Refusal {
         status: STATUS,
         id,
         code: busbar_contract::jsonrpc::INVALID_REQUEST,
-        message: crate::cold::text(message),
+        message: Cow::Borrowed(message),
         data: None,
     }
 }
@@ -153,16 +155,18 @@ pub fn request(body: &Raw) -> Result<Envelope, Refusal> {
     let Envelope::Request { id, method } = &envelope else {
         return Ok(envelope);
     };
-    let invalid_params = |message: &str| Refusal {
+    let invalid_params = |message: Cow<'static, str>| Refusal {
         status: STATUS,
         id: Some(id.clone()),
         code: crate::codec::CODE_INVALID_PARAMS,
-        message: crate::cold::text(message),
+        message,
         data: None,
     };
     let params = member(body, "params");
     if params.is_some_and(|params| params.first() != Some(&b'{')) {
-        return Err(invalid_params("`params` must be an object when present."));
+        return Err(invalid_params(Cow::Borrowed(
+            "`params` must be an object when present.",
+        )));
     }
     if method == crate::adapt::METHOD_INITIALIZE {
         if let Some(params) = params {
@@ -173,18 +177,18 @@ pub fn request(body: &Raw) -> Result<Envelope, Refusal> {
                         _ => member.first() == Some(&b'{'),
                     };
                     if !valid {
-                        return Err(invalid_params(&crate::cold::fmt(format_args!(
+                        return Err(invalid_params(Cow::Owned(crate::cold::fmt(format_args!(
                             "`params.{name}` has an invalid type."
-                        ))));
+                        )))));
                     }
                 }
             }
             if let Some(info) = member(params, "clientInfo") {
                 for name in ["name", "version"] {
                     if member(info, name).is_some_and(|member| member.first() != Some(&b'"')) {
-                        return Err(invalid_params(&crate::cold::fmt(format_args!(
+                        return Err(invalid_params(Cow::Owned(crate::cold::fmt(format_args!(
                             "`params.clientInfo.{name}` must be a string when present."
-                        ))));
+                        )))));
                     }
                 }
             }
@@ -201,7 +205,7 @@ pub fn decide<'a>(body: Option<&Raw>, field: impl Fn(&str) -> Option<&'a str>) -
             status: STATUS,
             id: None,
             code: busbar_contract::jsonrpc::PARSE_ERROR,
-            message: crate::cold::text(NOT_JSON),
+            message: Cow::Borrowed(NOT_JSON),
             data: None,
         });
     };
@@ -220,14 +224,14 @@ pub fn decide<'a>(body: Option<&Raw>, field: impl Fn(&str) -> Option<&'a str>) -
             status: STATUS,
             id: Some(id),
             code: refused.code,
-            message: crate::cold::fmt(format_args!("{}", refused.message)),
+            message: Cow::Borrowed(refused.message),
             data: refused.data,
         });
     }
     let Some(row) = ops::method_row_for(&method).filter(|row| row.sender == Sender::Client) else {
-        let message = crate::cold::fmt(format_args!(
+        let message = Cow::Owned(crate::cold::fmt(format_args!(
             "Method `{method}` is not implemented by this server."
-        ));
+        )));
         return Disposition::Refused(Refusal {
             status: STATUS_NOT_FOUND,
             id: Some(id),

@@ -125,7 +125,8 @@ pub(crate) fn refusal(id: Option<Value>) -> Refusal {
         message: format!(
             "this caller holds {MAX_STREAMS_PER_OWNER} open streams, the most one caller may hold; \
              close one and open again"
-        ),
+        )
+        .into(),
         data: Some(crate::raw::Raw::of(&json!({ "reason": "stream_quota" }))),
     }
 }
@@ -137,7 +138,7 @@ pub(crate) fn instance_refusal(id: Option<Value>) -> Refusal {
         status: 503,
         id: id.as_ref().map(crate::raw::Raw::of),
         code: crate::codec::CODE_REFUSED,
-        message: "this deployment holds the most open streams it keeps; try again later".to_owned(),
+        message: "this deployment holds the most open streams it keeps; try again later".into(),
         data: Some(crate::raw::Raw::of(&json!({ "reason": "stream_cap" }))),
     }
 }

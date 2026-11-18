@@ -410,7 +410,7 @@ impl AskRefusal {
             status,
             id: Some(crate::raw::Raw::of(id)),
             code,
-            message,
+            message: message.into(),
             data: Some(crate::raw::Raw::of(&data)),
         }
     }

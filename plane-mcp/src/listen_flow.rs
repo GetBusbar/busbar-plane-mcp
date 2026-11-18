@@ -139,7 +139,7 @@ impl Mcp {
                     status: 429,
                     id: Some(crate::raw::Raw::of(&id)),
                     code: crate::codec::CODE_REFUSED,
-                    message: "this carrier holds the most subscriptions it may".to_owned(),
+                    message: "this carrier holds the most subscriptions it may".into(),
                     data: None,
                 };
                 return s.refuse(out, &refusal);

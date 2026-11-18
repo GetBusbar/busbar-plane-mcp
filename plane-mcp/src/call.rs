@@ -302,14 +302,14 @@ pub(crate) fn error(
     status: u32,
     id: &impl Serialize,
     code: i64,
-    message: String,
+    message: impl Into<Cow<'static, str>>,
     data: Option<crate::raw::Raw>,
 ) -> Refusal {
     Refusal {
         status,
         id: Some(crate::raw::Raw::of(id)),
         code,
-        message,
+        message: message.into(),
         data,
     }
 }
@@ -321,7 +321,12 @@ struct ReasonData<'a> {
 }
 
 /// A catalogue refusal: `-32000` with the audit reason in `data`.
-fn catalogue_refusal(status: u32, id: &impl Serialize, message: String, reason: &str) -> Refusal {
+fn catalogue_refusal(
+    status: u32,
+    id: &impl Serialize,
+    message: impl Into<Cow<'static, str>>,
+    reason: &str,
+) -> Refusal {
     error(
         status,
         id,
@@ -440,7 +445,6 @@ pub fn task_verb(id: &impl Serialize, params: Option<&Raw>) -> Refusal {
         None => "`params.taskId` is required and must be a string.",
         Some(_) => "No task with that `taskId` exists for this caller.",
     };
-    let message: String = crate::cold::owned!("{}", message);
     error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None)
 }
 
@@ -451,28 +455,26 @@ pub fn custom_param_mismatch(
     entry: &ToolEntry,
     arguments: &Raw,
     header: &impl Fn(&str) -> Option<String>,
-) -> Option<String> {
+) -> Option<Cow<'static, str>> {
     if let Err(error) = crate::adapt::validate_param_annotations(entry.input_schema.as_ref()) {
-        return Some(error);
+        return Some(Cow::Owned(error));
     }
     let annotated = crate::adapt::annotated_params(entry.input_schema.as_ref());
     for (at, (path, suffix)) in annotated.iter().enumerate() {
         if !crate::adapt::param_suffix_valid(suffix) {
-            let refusal: String = crate::cold::text(
+            return Some(Cow::Borrowed(
                 "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token.",
-            );
-            return Some(refusal);
+            ));
         }
         if annotated[..at]
             .iter()
             .any(|(_, seen)| seen.eq_ignore_ascii_case(suffix))
         {
-            let refusal: String = crate::cold::text(
+            return Some(Cow::Borrowed(
                 "The tool's `x-mcp-header` annotations repeat a header name after case folding.",
-            );
-            return Some(refusal);
+            ));
         }
-        let property = || dotted(path);
+        let property = || Dotted(path);
 
         let mut header_name = crate::cold::owned!("mcp-param-{suffix}");
         header_name.make_ascii_lowercase();
@@ -488,7 +490,7 @@ pub fn custom_param_mismatch(
                      intermediary routes on a parameter it cannot see.",
                     property = property()
                 );
-                return Some(refusal);
+                return Some(Cow::Owned(refusal));
             }
             (Some(_), None) => {
                 let refusal: String = crate::cold::owned!(
@@ -497,7 +499,7 @@ pub fn custom_param_mismatch(
                      for it to mirror.",
                     property = property()
                 );
-                return Some(refusal);
+                return Some(Cow::Owned(refusal));
             }
             (Some(header_value), Some(body)) => {
                 let Some(decoded) = decode_sentinel(header_value) else {
@@ -507,7 +509,7 @@ pub fn custom_param_mismatch(
                          leniently: two intermediaries that disagree about the same bytes are two \
                          different requests."
                     );
-                    return Some(refusal);
+                    return Some(Cow::Owned(refusal));
                 };
                 if decoded != body {
                     let refusal: String = crate::cold::owned!(
@@ -515,7 +517,7 @@ pub fn custom_param_mismatch(
                          `arguments.{property}`.",
                         property = property()
                     );
-                    return Some(refusal);
+                    return Some(Cow::Owned(refusal));
                 }
             }
         }
@@ -613,9 +615,14 @@ pub fn admit_trusted(
 ) -> Admission {
     let params = params.map(Raw::as_bytes);
     let Some(name) = params.and_then(|p| text_member(p, "name")) else {
-        let message: String = crate::cold::text("`params.name` is required and must be a string.");
         return Admission::Refused(
-            error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
+            error(
+                STATUS_BAD_REQUEST,
+                id,
+                CODE_INVALID_PARAMS,
+                "`params.name` is required and must be a string.",
+                None,
+            ),
             Some(CallLine::asked("", vocab::REASON_MALFORMED).unaudited()),
         );
     };
@@ -660,15 +667,20 @@ pub fn admit_trusted(
     let line =
         |reason: &'static str| Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason));
     if arguments.as_bytes().first() != Some(&b'{') {
-        let message: String =
-            crate::cold::text("`params.arguments` must be an object when present.");
         return Admission::Refused(
-            error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
+            error(
+                STATUS_BAD_REQUEST,
+                id,
+                CODE_INVALID_PARAMS,
+                "`params.arguments` must be an object when present.",
+                None,
+            ),
             line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
         );
     }
-    let header_mismatch =
-        |message: String| error(STATUS_BAD_REQUEST, id, CODE_HEADER_MISMATCH, message, None);
+    let header_mismatch = |message: Cow<'static, str>| {
+        error(STATUS_BAD_REQUEST, id, CODE_HEADER_MISMATCH, message, None)
+    };
     if let Some(message) = custom_param_mismatch(entry, &arguments, header) {
         return Admission::Refused(
             header_mismatch(message),
@@ -772,10 +784,14 @@ pub fn admit_trusted(
     {
         match params.and_then(|p| member(p, "inputResponses")) {
             Some(value) if value.first() != Some(&b'{') => {
-                let message: String =
-                    crate::cold::text("`params.inputResponses` must be an object.");
                 return Admission::Refused(
-                    error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
+                    error(
+                        STATUS_BAD_REQUEST,
+                        id,
+                        CODE_INVALID_PARAMS,
+                        "`params.inputResponses` must be an object.",
+                        None,
+                    ),
                     line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
                 );
             }
@@ -811,21 +827,48 @@ struct Continuation<'a> {
 
 /// The object `base` with every member of the object `extra` set in it (an `extra` member replaces
 /// a `base` member of the same name), written once through the facade: both are objects the facade
-/// wrote, the result is one too. `None` when `extra` holds nothing to set.
+/// wrote, the result is one too. `None` when `extra` is not an object.
 fn merged(base: &[u8], extra: &[u8]) -> Option<Raw> {
+    let base_members = busbar_contract::spans::members(base, 0)?;
     let extra_members = busbar_contract::spans::members(extra, 0)?;
-    let edits: Vec<busbar_contract::spans::Edit<'_>> = extra_members
-        .members
-        .iter()
-        .filter_map(|m| {
-            Some(busbar_contract::spans::Edit::Set(
-                &m.key,
-                Cow::Borrowed(extra.get(m.value_start..m.value_end)?),
-            ))
-        })
-        .collect();
-    let edited = busbar_contract::spans::apply_top(base, &edits)?;
-    busbar_contract::json::parse::<Raw>(&edited).ok()
+    Some(Raw::of(&Merged {
+        base,
+        base_members: &base_members,
+        extra,
+        extra_members: &extra_members,
+    }))
+}
+
+/// The members of two objects as one map, the second's winning; the facade writes it in key order.
+struct Merged<'a> {
+    base: &'a [u8],
+    base_members: &'a busbar_contract::spans::Object,
+    extra: &'a [u8],
+    extra_members: &'a busbar_contract::spans::Object,
+}
+
+impl Serialize for Merged<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap as _};
+        let mut map = serializer.serialize_map(None)?;
+        for (bytes, members, other) in [
+            (self.base, self.base_members, Some(self.extra_members)),
+            (self.extra, self.extra_members, None),
+        ] {
+            for member in &members.members {
+                if other.is_some_and(|other| other.last(&member.key).is_some()) {
+                    continue;
+                }
+                let value = bytes
+                    .get(member.value_start..member.value_end)
+                    .ok_or_else(|| S::Error::custom("a member outside its object"))?;
+                let value: busbar_contract::json::LazyValue<'_> =
+                    busbar_contract::json::parse(value).map_err(S::Error::custom)?;
+                map.serialize_entry(&member.key, &value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 /// BUSBAR'S OWN ANSWERS `admitted` goes out with: its arguments under the keys its tool's
@@ -833,29 +876,45 @@ fn merged(base: &[u8], extra: &[u8]) -> Option<Raw> {
 #[must_use]
 pub fn own_answers(admitted: &AdmittedCall) -> Option<Raw> {
     let arguments = busbar_contract::spans::members(admitted.arguments.as_bytes(), 0)?;
-    let mut own: Vec<u8> = vec![b'{'];
-    for round in &admitted.entry.ask_caller {
-        for key in round.keys() {
-            if let Some(answer) = arguments.last(key) {
-                if own.len() > 1 {
-                    own.push(b',');
-                }
-                own.extend_from_slice(&crate::codec::json(key));
-                own.push(b':');
-                own.extend_from_slice(
-                    admitted
-                        .arguments
-                        .as_bytes()
-                        .get(answer.value_start..answer.value_end)?,
-                );
+    let own = OwnAnswers {
+        rounds: &admitted.entry.ask_caller,
+        bytes: admitted.arguments.as_bytes(),
+        arguments: &arguments,
+    };
+    own.rounds
+        .iter()
+        .flat_map(|round| round.keys())
+        .any(|key| arguments.last(key).is_some())
+        .then(|| Raw::of(&own))
+}
+
+/// The arguments under the keys the rounds declare, as one map (a key two rounds declare once).
+struct OwnAnswers<'a> {
+    rounds: &'a [crate::tools_config::AskRoundCfg],
+    bytes: &'a [u8],
+    arguments: &'a busbar_contract::spans::Object,
+}
+
+impl Serialize for OwnAnswers<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap as _};
+        let mut map = serializer.serialize_map(None)?;
+        for (at, round) in self.rounds.iter().enumerate() {
+            for key in round.keys() {
+                let declared_before = self.rounds[..at].iter().any(|r| r.contains_key(key));
+                let Some(answer) = self.arguments.last(key).filter(|_| !declared_before) else {
+                    continue;
+                };
+                let value = self
+                    .bytes
+                    .get(answer.value_start..answer.value_end)
+                    .ok_or_else(|| S::Error::custom("a member outside its object"))?;
+                let value: busbar_contract::json::LazyValue<'_> =
+                    busbar_contract::json::parse(value).map_err(S::Error::custom)?;
+                map.serialize_entry(key, &value)?;
             }
         }
-    }
-    own.push(b'}');
-    if own.len() > 2 {
-        busbar_contract::json::parse::<Raw>(&own).ok()
-    } else {
-        None
+        map.end()
     }
 }
 
@@ -1243,15 +1302,18 @@ pub fn upstream_ask_field(result: &[u8]) -> Option<&'static str> {
 }
 
 /// A property path written as `a.b.c`.
-fn dotted(path: &[String]) -> String {
-    let mut joined = String::new();
-    for (at, part) in path.iter().enumerate() {
-        if at > 0 {
-            joined.push('.');
+struct Dotted<'a>(&'a [String]);
+
+impl std::fmt::Display for Dotted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, part) in self.0.iter().enumerate() {
+            if at > 0 {
+                f.write_str(".")?;
+            }
+            f.write_str(part)?;
         }
-        joined.push_str(part);
+        Ok(())
     }
-    joined
 }
 
 /// The tool-execution-error RESULT for an upstream leg that failed: `isError: true` with the
@@ -1300,7 +1362,7 @@ pub enum AskRefusal {
         /// The server.
         server: String,
         /// The invalid field and its required shape.
-        reason: String,
+        reason: Cow<'static, str>,
     },
     /// The operator granted this server nothing for this kind of ask.
     Ungranted {
@@ -1583,7 +1645,7 @@ fn judge_ask(
         .and_then(|requests| busbar_contract::spans::members(requests, 0).map(|o| (requests, o)))
         .ok_or_else(|| AskRefusal::Malformed {
             server: server(),
-            reason: crate::cold::text("inputRequests is not an object"),
+            reason: Cow::Borrowed("inputRequests is not an object"),
         })?;
     let (bytes, requests) = &requests;
     let method_of = |at: &busbar_contract::spans::Member| {
@@ -1602,7 +1664,7 @@ fn judge_ask(
         ) {
             let refusal = AskRefusal::Malformed {
                 server: server(),
-                reason: crate::cold::text("inputRequests contains an unrecognized method"),
+                reason: Cow::Borrowed("inputRequests contains an unrecognized method"),
             };
             return Err(refusal);
         }
@@ -1671,7 +1733,7 @@ pub fn judge_sampling_bounds<'a>(
     };
     let malformed = |reason: &str| AskRefusal::Malformed {
         server: crate::cold::owned!("{}", server),
-        reason: crate::cold::owned!("{}", reason),
+        reason: Cow::Owned(crate::cold::owned!("{}", reason)),
     };
     for request in requests {
         if text_member(request, "method").as_deref() != Some(crate::tools_config::ASK_SAMPLING) {
