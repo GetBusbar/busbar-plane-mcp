@@ -196,91 +196,29 @@ enum Phase {
     Ended,
 }
 
-thread_local! {
-    /// The frame lists a step builds, kept between calls on this thread: taken while a [`Frames`]
-    /// holds one, handed back when it drops.
-    static FRAME_LISTS: std::cell::RefCell<Vec<Vec<Raw>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// The frames one step writes, each as the bytes it is written as, in order. The list itself is
-/// one of this thread's, and goes back to them when this is dropped.
-#[derive(Debug)]
-pub struct Frames(Vec<Raw>);
-
-impl Frames {
-    /// The frames of `items`, for the tests.
-    #[cfg(test)]
-    pub(crate) fn of(items: impl IntoIterator<Item = Raw>) -> Self {
-        let mut frames = Frames::take();
-        for item in items {
-            frames.push(item);
-        }
-        frames
-    }
-
-    fn take() -> Self {
-        let mut list = FRAME_LISTS.with_borrow_mut(Vec::pop).unwrap_or_default();
-        list.clear();
-        Frames(list)
-    }
-
-    fn push(&mut self, frame: Raw) {
-        self.0.push(frame);
-    }
-}
-
-impl Drop for Frames {
-    fn drop(&mut self) {
-        let list = std::mem::take(&mut self.0);
-        FRAME_LISTS.with_borrow_mut(|pool| pool.push(list));
-    }
-}
-
-impl std::ops::Deref for Frames {
-    type Target = [Raw];
-
-    fn deref(&self) -> &[Raw] {
-        &self.0
-    }
-}
-
-impl<'a> IntoIterator for &'a Frames {
-    type Item = &'a Raw;
-    type IntoIter = std::slice::Iter<'a, Raw>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl Clone for Frames {
-    fn clone(&self) -> Self {
-        let mut frames = Frames::take();
-        for frame in &self.0 {
-            frames.push(frame.clone());
-        }
-        frames
-    }
-}
-
-impl PartialEq for Frames {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-/// What one step came to.
+/// What one step came to; the frames of `Frames` and `End` are the subscription's ([`Listen::frames`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     /// Frames to write, in order; the stream goes on.
-    Frames(Frames),
+    Frames,
     /// Nothing happened for a keepalive's while: say it is alive.
     Keepalive,
     /// Nothing to say yet.
     Quiet,
     /// The last frames to write; the stream ends after them.
-    End(Frames),
+    End,
     /// The stream is over.
+    Closed,
+}
+
+/// What one step came to, with its frames, for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stepped {
+    Frames(Vec<Raw>),
+    Keepalive,
+    Quiet,
+    End(Vec<Raw>),
     Closed,
 }
 
@@ -289,6 +227,9 @@ pub enum Step {
 pub struct Listen {
     /// The listen request's own id, as written: the subscription's only durable name.
     pub id: Raw,
+    /// The frames the last step wrote, in order: this subscription's own list, cleared by each step
+    /// and released with it.
+    frames: Vec<Raw>,
     accepted: Filter,
     /// Whether any list-changed category was accepted (read once, at open).
     watches_lists: bool,
@@ -422,6 +363,7 @@ impl Listen {
         }
         Ok(Listen {
             id: id.clone(),
+            frames: Vec::new(),
             accepted,
             watches_lists,
             phase: Phase::Acknowledge,
@@ -465,16 +407,16 @@ impl Listen {
     }
 
     /// An end with a code, its sentence and its machine reason.
-    fn failure(&self, code: i64, message: &str, reason: &str) -> Step {
+    fn failure(&mut self, code: i64, message: &str, reason: &str) -> Step {
         let data = crate::codec::json(&Reason { reason });
-        let mut frames = Frames::take();
-        frames.push(Raw::from_written(&error_bytes(
-            self.id.as_bytes(),
-            code,
-            message,
-            Some(&data),
-        )));
-        Step::End(frames)
+        let frame = Raw::from_written(&error_bytes(self.id.as_bytes(), code, message, Some(&data)));
+        self.frames.push(frame);
+        Step::End
+    }
+
+    /// The frames the last step wrote.
+    pub fn frames(&self) -> &[Raw] {
+        &self.frames
     }
 
     /// THE NEXT STEP at `now_ns`, over the live `catalogue` under the caller's grants `admit`,
@@ -488,8 +430,28 @@ impl Listen {
         standing: &Standing,
         updates: &[(String, String)],
         now_ns: u64,
-    ) -> Step {
-        self.step_visible(catalogue, admit, &|_| false, standing, updates, now_ns)
+    ) -> Stepped {
+        self.stepped(catalogue, admit, &|_| false, standing, updates, now_ns)
+    }
+
+    /// [`Listen::step_visible`] with its frames in hand, for the tests.
+    #[cfg(test)]
+    pub fn stepped(
+        &mut self,
+        catalogue: &Catalogue,
+        admit: &impl Fn(&str, &str) -> bool,
+        hidden: &impl Fn(&crate::catalogue::ToolEntry) -> bool,
+        standing: &Standing,
+        updates: &[(String, String)],
+        now_ns: u64,
+    ) -> Stepped {
+        match self.step_visible(catalogue, admit, hidden, standing, updates, now_ns) {
+            Step::Frames => Stepped::Frames(self.frames.clone()),
+            Step::End => Stepped::End(self.frames.clone()),
+            Step::Keepalive => Stepped::Keepalive,
+            Step::Quiet => Stepped::Quiet,
+            Step::Closed => Stepped::Closed,
+        }
     }
 
     /// The next step with the same trust filter used by this caller's `tools/list`.
@@ -502,6 +464,7 @@ impl Listen {
         updates: &[(String, String)],
         now_ns: u64,
     ) -> Step {
+        self.frames.clear();
         if self.phase == Phase::Ended {
             return Step::Closed;
         }
@@ -519,9 +482,9 @@ impl Listen {
         }
         if now_ns.saturating_sub(self.opened_ns) >= MAX_LIFETIME_NS {
             self.phase = Phase::Ended;
-            let mut frames = Frames::take();
-            frames.push(self.complete());
-            return Step::End(frames);
+            let frame = self.complete();
+            self.frames.push(frame);
+            return Step::End;
         }
         let generation = catalogue.generation();
         match &mut self.phase {
@@ -529,9 +492,9 @@ impl Listen {
                 let seen = change_keys_visible(catalogue, admit, hidden);
                 self.phase = Phase::Watch { generation, seen };
                 self.last_write_ns = now_ns;
-                let mut frames = Frames::take();
-                frames.push(self.notification(ACKNOWLEDGED, Some(self.accepted.render()), None));
-                Step::Frames(frames)
+                let ack = self.notification(ACKNOWLEDGED, Some(self.accepted.render()), None);
+                self.frames.push(ack);
+                Step::Frames
             }
             Phase::Watch {
                 generation: at,
@@ -550,10 +513,10 @@ impl Listen {
                     }
                     *seen = fresh;
                 }
-                let mut out = Frames::take();
                 for (on, (_, method)) in changed.into_iter().zip(KINDS) {
                     if on {
-                        out.push(self.notification(method, None, None));
+                        let frame = self.notification(method, None, None);
+                        self.frames.push(frame);
                     }
                 }
 
@@ -574,17 +537,18 @@ impl Listen {
                         let entitled =
                             visible.get(uri.as_str()).copied().flatten() == Some(server.as_str());
                         if entitled {
-                            out.push(self.notification(
+                            let frame = self.notification(
                                 "notifications/resources/updated",
                                 None,
                                 Some(uri),
-                            ));
+                            );
+                            self.frames.push(frame);
                         }
                     }
                 }
-                if !out.is_empty() {
+                if !self.frames.is_empty() {
                     self.last_write_ns = now_ns;
-                    return Step::Frames(out);
+                    return Step::Frames;
                 }
                 if now_ns.saturating_sub(self.last_write_ns) >= KEEPALIVE_NS {
                     self.last_write_ns = now_ns;

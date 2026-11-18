@@ -285,16 +285,16 @@ impl Carriers {
                     .listen
                     .step_visible(catalogue, &admit, &hides, &standing, &[], now_ns)
                 {
-                    Step::Frames(frames) => {
-                        lines.extend(frames.iter().map(crate::codec::json));
+                    Step::Frames => {
+                        lines.extend(sub.listen.frames().iter().map(crate::codec::json));
                         true
                     }
                     Step::Keepalive => {
                         pings += 1;
                         true
                     }
-                    Step::End(frames) => {
-                        lines.extend(frames.iter().map(crate::codec::json));
+                    Step::End => {
+                        lines.extend(sub.listen.frames().iter().map(crate::codec::json));
                         false
                     }
                     Step::Quiet => true,

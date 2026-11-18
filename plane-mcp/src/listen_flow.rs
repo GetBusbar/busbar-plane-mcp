@@ -119,12 +119,12 @@ impl Mcp {
             Ok(listen) => Box::new(listen),
             Err(refusal) => return s.answer(out, 400, refusal.as_bytes()),
         };
-        let Step::Frames(frames) =
+        let Step::Frames =
             listen.step_visible(&self.catalogue, &admit, &hidden, &Standing::Live, &[], now)
         else {
             return Ok(());
         };
-        let acknowledgement = frames.first().cloned().unwrap_or_default();
+        let acknowledgement = listen.frames().first().cloned().unwrap_or_default();
         if s.line {
             let watches_tools = listen.watches_tools();
             let had_grants = grants.values().any(|granted| *granted);
@@ -256,15 +256,15 @@ impl Mcp {
                 .step_visible(&self.catalogue, &admit, &hidden, &standing, &updates, now);
         let watches_tools = l.listen.watches_tools();
         match step {
-            Step::Frames(frames) => {
-                for frame in &frames {
+            Step::Frames => {
+                for frame in l.listen.frames() {
                     wire::body(out, &sse(frame))?;
                 }
             }
             Step::Keepalive => wire::body(out, b": keepalive\n\n")?,
             Step::Quiet => {}
-            Step::End(frames) => {
-                for frame in &frames {
+            Step::End => {
+                for frame in l.listen.frames() {
                     wire::body(out, &sse(frame))?;
                 }
                 return end_stream(out);
