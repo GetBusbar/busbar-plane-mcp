@@ -189,33 +189,6 @@ macro_rules! owned {
 }
 pub(crate) use owned;
 
-/// The refusal data for a task verb whose caller did not declare the tasks extension.
-#[cold]
-#[inline(never)]
-pub(crate) fn tasks_not_declared(extension_id: &str) -> Value {
-    let required = object1("extensions", object1(extension_id, empty_object()));
-    object2(
-        "reason",
-        string("tasks_extension_not_declared"),
-        "requiredCapabilities",
-        required,
-    )
-}
-
-/// A tool-execution-error result: `isError: true` and one text block.
-#[cold]
-#[inline(never)]
-pub(crate) fn tool_failure_result(result_type: &str, text: &str) -> Value {
-    let mut block = Map::new();
-    block.insert("type", string("text"));
-    block.insert("text", string(text));
-    let mut map = Map::new();
-    map.insert("resultType", string(result_type));
-    map.insert("isError", Value::from(true));
-    map.insert("content", Value::from(vec![Value::from(block)]));
-    Value::from(map)
-}
-
 /// An ASCII-lower-cased owned copy (a stored header name or content type).
 #[cold]
 #[inline(never)]

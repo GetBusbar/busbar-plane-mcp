@@ -383,7 +383,7 @@ impl AskRefusal {
     /// The refusal as the caller is answered: `400` `-32602` for refused state, `400` `-32021`
     /// naming the capabilities for an undeclared one, `403` `-32000` otherwise.
     #[must_use]
-    pub fn refusal(&self, id: &Value) -> crate::tool_arrival::Refusal {
+    pub fn refusal(&self, id: &impl serde::Serialize) -> crate::tool_arrival::Refusal {
         let reason = crate::cold::object1("reason", crate::cold::string(self.audit_reason()));
         let (status, code, data) = match self {
             AskRefusal::StateRejected(_) => (400, crate::codec::CODE_INVALID_PARAMS, reason),
@@ -405,11 +405,10 @@ impl AskRefusal {
             }
             _ => (403, crate::codec::CODE_REFUSED, reason),
         };
-        let id = Some(id.clone());
         let message: String = crate::cold::fmt(format_args!("{self}"));
         crate::tool_arrival::Refusal {
             status,
-            id: id.as_ref().map(crate::raw::Raw::of),
+            id: Some(crate::raw::Raw::of(id)),
             code,
             message,
             data: Some(crate::raw::Raw::of(&data)),
@@ -505,6 +504,13 @@ pub fn digest_arguments(arguments: &Value) -> String {
         Err(_) => busbar_contract::crypto::sha256(b""),
     };
     lower_hex(digest.as_ref())
+}
+
+/// [`digest_arguments`] of arguments held as the bytes they are written as: the same digest, the hash
+/// taken straight over those bytes.
+#[must_use]
+pub fn digest_written(arguments: &crate::raw::Raw) -> String {
+    lower_hex(busbar_contract::crypto::sha256(arguments.as_bytes()).as_ref())
 }
 
 /// The bytes [`Hashing`] gathers before it hands them to the hash.
@@ -770,7 +776,11 @@ pub fn decide_digesting<'d>(
 /// The `input_required` result busbar composes from its own asks: `200`, the asks keyed as the
 /// operator keyed them, and the sealed state.
 #[must_use]
-pub fn input_required_result(id: &Value, asks: &[CallerAsk], request_state: &str) -> Vec<u8> {
+pub fn input_required_result(
+    id: &impl serde::Serialize,
+    asks: &[CallerAsk],
+    request_state: &str,
+) -> Vec<u8> {
     let mut requests = Map::new();
     for ask in asks {
         let request = crate::cold::object2(

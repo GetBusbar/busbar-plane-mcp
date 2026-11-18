@@ -37,8 +37,10 @@ fn no_fields(_: &str) -> Option<&'static str> {
 }
 
 /// The body as the door parses it once (`None` = not JSON).
-fn parsed(b: &[u8]) -> Option<busbar_contract::json::Value> {
-    busbar_contract::json::parse(b).ok()
+fn parsed(b: &[u8]) -> Option<Raw> {
+    busbar_contract::json::parse::<busbar_contract::json::Value>(b)
+        .ok()
+        .map(|v| Raw::of(&v))
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 //! `prompts/get` and `resources/read` answer from the section as the served engine does.
 
-use busbar_contract::json::{json, Value};
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::tests::everyone;
@@ -39,6 +39,38 @@ fn catalogue() -> Catalogue {
 
 fn only_fs(kind: &str, name: &str) -> bool {
     (kind == "mcp_server" && name == "fs") || (kind == "mcp_tool" && name.starts_with("fs_"))
+}
+
+/// The three reads and the substitution take `params` as the bytes it is written as; these hand
+/// them a document built with `json!`, written once.
+fn prompt_named<'c>(
+    c: &'c Catalogue,
+    id: &Value,
+    params: Option<&Value>,
+    admit: &impl Fn(&str, &str) -> bool,
+) -> Result<&'c PromptEntry, Refusal> {
+    super::prompt_named(c, id, params.map(Raw::of).as_ref(), admit)
+}
+
+fn prompts_get(
+    prompt: &PromptEntry,
+    id: &Value,
+    params: Option<&Value>,
+) -> Result<Vec<u8>, Refusal> {
+    super::prompts_get(prompt, id, params.map(Raw::of).as_ref())
+}
+
+fn resources_read(
+    c: &Catalogue,
+    id: &Value,
+    params: Option<&Value>,
+    admit: &impl Fn(&str, &str) -> bool,
+) -> Result<Vec<u8>, Refusal> {
+    super::resources_read(c, id, params.map(Raw::of).as_ref(), admit)
+}
+
+fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result<Cow<'t, str>, ()> {
+    super::substitute_arguments(template, params.map(Raw::of).as_ref())
 }
 
 fn read(bytes: Vec<u8>) -> Value {

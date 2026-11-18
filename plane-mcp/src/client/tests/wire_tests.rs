@@ -23,7 +23,7 @@ fn tools_call(
         &busbar_contract::json::Value::from(request_id),
         authorization,
         advertise,
-        continuation,
+        continuation.map(crate::raw::Raw::of).as_ref(),
     )
 }
 
@@ -271,7 +271,7 @@ fn audit_continuation_state_without_responses_is_preserved() {
         &busbar_contract::json::json!(1),
         None,
         super::AdvertisedCaps::default(),
-        Some(&state),
+        Some(&crate::raw::Raw::of(&state)),
     );
     let body: busbar_contract::json::Value = busbar_contract::json::parse(&request.body).unwrap();
     assert_eq!(body["params"]["requestState"], "opaque");
@@ -368,7 +368,7 @@ fn the_written_params_are_the_json_trees_bytes() {
                         &id,
                         None,
                         advertise,
-                        continuation.as_ref(),
+                        continuation.as_ref().map(crate::raw::Raw::of).as_ref(),
                     );
                     assert_eq!(
                         String::from_utf8_lossy(&ours.body),

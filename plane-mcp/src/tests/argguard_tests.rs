@@ -2028,12 +2028,12 @@ fn guard_answers_identical_with_plan() {
         for _ in 0..3 {
             for args in &arguments {
                 assert_eq!(
-                    super::guard_planned(&plan, &schema, args, public()),
+                    super::guard_planned(&plan, &schema, &crate::raw::Raw::of(args), public()),
                     guard(&schema, args, public()),
                     "{schema} / {args}"
                 );
                 assert_eq!(
-                    super::guard_planned(&plan, &schema, args, private_ok()),
+                    super::guard_planned(&plan, &schema, &crate::raw::Raw::of(args), private_ok()),
                     guard(&schema, args, private_ok()),
                     "{schema} / {args}"
                 );

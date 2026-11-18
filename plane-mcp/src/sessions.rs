@@ -246,16 +246,18 @@ pub(crate) fn arrive(
                 None => PostKind::Stateless,
             };
             match (kind, body) {
-                (PostKind::Initialize, Some(value)) => match crate::tool_arrival::request(value) {
-                    Ok(busbar_contract::jsonrpc::Envelope::Request { id, .. }) => Arrival::Open {
-                        id,
-                        requested: json::pointer(value, "/params/protocolVersion")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    },
-                    Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => Arrival::Notice,
-                    Err(refusal) => Arrival::Rejected(refusal),
-                },
+                (PostKind::Initialize, Some(value)) => {
+                    match crate::tool_arrival::request(&crate::raw::Raw::of(value)) {
+                        Ok(crate::tool_arrival::Envelope::Request { id, .. }) => Arrival::Open {
+                            id: id.to_value(),
+                            requested: json::pointer(value, "/params/protocolVersion")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        },
+                        Ok(crate::tool_arrival::Envelope::Notification { .. }) => Arrival::Notice,
+                        Err(refusal) => Arrival::Rejected(refusal),
+                    }
+                }
                 (PostKind::InSession, _) => known(
                     session.unwrap_or_default(),
                     Carriage::Endpoint,
@@ -333,9 +335,9 @@ pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
         // A client's response to a request of the server's.
         return Step::Accepted;
     }
-    let (id, method) = match crate::tool_arrival::request(&value) {
-        Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => return Step::Accepted,
-        Ok(busbar_contract::jsonrpc::Envelope::Request { id, method }) => (id, method),
+    let (id, method) = match crate::tool_arrival::request(&crate::raw::Raw::of(&value)) {
+        Ok(crate::tool_arrival::Envelope::Notification { .. }) => return Step::Accepted,
+        Ok(crate::tool_arrival::Envelope::Request { id, method }) => (id.to_value(), method),
         Err(refusal) => return Step::Refuse(refusal),
     };
     if legacy && method == adapt::METHOD_INITIALIZE {

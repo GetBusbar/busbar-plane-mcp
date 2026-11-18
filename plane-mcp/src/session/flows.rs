@@ -566,7 +566,9 @@ impl Mcp {
                 .and_then(|entry| entry.input_schema.clone());
             for (name, text) in crate::adapt::param_mirror(
                 schema.as_ref(),
-                json::pointer(&value, "/params/arguments"),
+                json::pointer(&value, "/params/arguments")
+                    .map(crate::raw::Raw::of)
+                    .as_ref(),
             ) {
                 s.fields.push((crate::cold::lower(&name), text));
             }

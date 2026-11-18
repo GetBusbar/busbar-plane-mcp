@@ -52,14 +52,15 @@ pub fn tools_call_id(
     url: &str,
     key: &ToolKey<'_>,
     arguments: &crate::raw::Raw,
-    request_id: &Value,
+    request_id: &impl serde::Serialize,
     authorization: Option<&str>,
     advertise: AdvertisedCaps,
-    continuation: Option<&Value>,
+    continuation: Option<&crate::raw::Raw>,
 ) -> OutboundRequest {
     let name = key.tool();
+    let request_id = json(request_id);
 
-    let progress_token: Option<String> = advertise.progress.then(|| progress_token(request_id));
+    let progress_token: Option<String> = advertise.progress.then(|| progress_token_of(&request_id));
     let mut capabilities = Map::new();
     for (on, cap) in [
         (advertise.roots, "roots"),
@@ -86,8 +87,9 @@ pub fn tools_call_id(
         ("requestState", None),
     ];
     if let Some(continuation) = continuation {
-        members[3].1 = continuation.get("inputResponses").map(Member::Tree);
-        members[4].1 = continuation.get("requestState").map(Member::Tree);
+        let continuation = continuation.as_bytes();
+        members[3].1 = crate::checks::member(continuation, "inputResponses").map(Member::Written);
+        members[4].1 = crate::checks::member(continuation, "requestState").map(Member::Written);
     }
     // The five keys in byte order (`_meta`, `arguments`, `inputResponses`, `name`,
     // `requestState`), as the facade writes an object: a fixed permutation, so nothing is sorted
@@ -95,7 +97,7 @@ pub fn tools_call_id(
     members.swap(0, 2);
     members.swap(2, 3);
     let body = busbar_contract::jsonrpc::request_bytes(
-        &json(request_id),
+        &request_id,
         "tools/call",
         Some(&object_bytes(&members)),
     );
@@ -141,9 +143,14 @@ fn object_bytes(members: &[(&str, Option<Member<'_>>)]) -> Vec<u8> {
 
 /// The progress token corresponding to the exact typed id sent to a child.
 pub fn progress_token(id: &Value) -> String {
-    match id.as_str() {
+    progress_token_of(&json(id))
+}
+
+/// [`progress_token`] of an id given as the bytes it is written as.
+fn progress_token_of(id: &[u8]) -> String {
+    match crate::checks::text_of(id) {
         Some(text) => crate::cold::fmt(format_args!("busbar-{text}")),
-        None => crate::cold::fmt(format_args!("busbar-{id}")),
+        None => crate::cold::fmt(format_args!("busbar-{}", String::from_utf8_lossy(id))),
     }
 }
 
@@ -313,17 +320,18 @@ pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome {
 }
 
 /// Parse the response under the exact JSON-RPC id sent, including its string/number type.
-pub fn parse_response_id(body: &[u8], sent_id: &Value) -> RpcOutcome {
+pub fn parse_response_id(body: &[u8], sent_id: &impl serde::Serialize) -> RpcOutcome {
     use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply};
 
     let Ok(mut value) = crate::codec::wire_json::parse(body) else {
         return RpcOutcome::Malformed(crate::cold::text("upstream response is not valid JSON"));
     };
+    let sent_id = crate::codec::wire_json::parse(&json(sent_id)).unwrap_or_default();
     // The contract's reader answers a result by cloning it; it judges only that a `result` member
     // is THERE (and the `jsonrpc`, `id` and `error` members), never what it holds. The result is
     // moved out first (`null` left in its place) and is the one answered, not a deep copy.
     let held_result = value.get_mut("result").map(std::mem::take);
-    let reply = match read_response(&value, sent_id) {
+    let reply = match read_response(&value, &sent_id) {
         Ok(reply) => reply,
         Err(e) => {
             return match e.kind {

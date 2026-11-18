@@ -20,6 +20,8 @@
 //! The `2024-11-05` event-stream framing lives here as values ([`frame`], [`endpoint_event`]);
 //! writing them to a connection is the caller's.
 
+use std::borrow::Cow;
+
 use busbar_contract::json::{
     self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
 };
@@ -272,26 +274,34 @@ fn annotations(schema: &Value, path: &mut Vec<String>, found: &mut Vec<(Vec<Stri
     }
 }
 
-/// The argument at `path` (an [`annotated_params`] path) in `arguments`.
-#[must_use]
-pub fn argument_at<'a>(arguments: &'a Value, path: &[String]) -> Option<&'a Value> {
-    path.iter().try_fold(arguments, |v, key| v.get(key))
+/// THE TEXT AN `Mcp-Param-*` HEADER CARRIES for one argument value (its bytes as written): a string
+/// as it is, an integer in decimal, a boolean as `true` or `false`; `None` for any other value (no
+/// header mirrors it). Borrowed from the bytes where the value is written as the text it carries.
+fn param_text(value: &[u8]) -> Option<Cow<'_, str>> {
+    match value.first()? {
+        b'"' => crate::checks::text_of(value),
+        b't' | b'f' => match value {
+            b"true" => Some(Cow::Borrowed("true")),
+            b"false" => Some(Cow::Borrowed("false")),
+            _ => None,
+        },
+        b'-' | b'0'..=b'9' => {
+            let text = std::str::from_utf8(value).ok()?;
+            (text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok())
+                .then_some(Cow::Borrowed(text))
+        }
+        _ => None,
+    }
 }
 
-/// THE TEXT AN `Mcp-Param-*` HEADER CARRIES for one argument value: a string as it is, an integer
-/// in decimal, a boolean as `true` or `false`; `None` for any other value (no header mirrors it).
+/// The text the `Mcp-Param-*` header of the argument at `path` (an [`annotated_params`] path) in
+/// `arguments` (the bytes they are written as) carries ([`param_text`]), read in place.
 #[must_use]
-pub fn param_text(value: &Value) -> Option<String> {
-    if let Some(s) = value.as_str() {
-        return Some(s.to_owned());
-    }
-    if let Some(b) = value.as_bool() {
-        return Some(b.to_string());
-    }
-    if value.is_i64() || value.is_u64() {
-        return json::number_text(value);
-    }
-    None
+pub fn argument_text_at(arguments: &[u8], path: &[String]) -> Option<String> {
+    let leaf = path
+        .iter()
+        .try_fold(arguments, |at, key| crate::checks::member(at, key))?;
+    param_text(leaf).map(Cow::into_owned)
 }
 
 /// THE CUSTOM PARAMETER MIRROR a raised or relayed `tools/call` must carry (a session client's
@@ -301,23 +311,18 @@ pub fn param_text(value: &Value) -> Option<String> {
 #[must_use]
 pub fn param_mirror(
     input_schema: Option<&Value>,
-    arguments: Option<&Value>,
+    arguments: Option<&crate::raw::Raw>,
 ) -> Vec<(String, String)> {
     let mut mirror = Vec::new();
     if let (Some(schema), Some(arguments)) = (input_schema, arguments) {
-        mirror_into(schema, arguments, 0, &mut mirror);
+        mirror_into(schema, arguments.as_bytes(), 0, &mut mirror);
     }
     mirror
 }
 
 /// The mirror's walk: the schema's `properties` and the arguments side by side, so an annotation
 /// is read where its argument is and no path to it is built ([`annotations`]'s order and depth).
-fn mirror_into(
-    schema: &Value,
-    arguments: &Value,
-    depth: usize,
-    mirror: &mut Vec<(String, String)>,
-) {
+fn mirror_into(schema: &Value, arguments: &[u8], depth: usize, mirror: &mut Vec<(String, String)>) {
     if depth >= MAX_PARAM_DEPTH {
         return;
     }
@@ -325,7 +330,7 @@ fn mirror_into(
         return;
     };
     for (property, definition) in props {
-        let Some(argument) = arguments.get(property) else {
+        let Some(argument) = crate::checks::member(arguments, property) else {
             continue;
         };
         match definition.get("x-mcp-header").and_then(Value::as_str) {
@@ -333,15 +338,14 @@ fn mirror_into(
                 if !param_suffix_valid(suffix) {
                     continue;
                 }
-                let mut digits = [0u8; 40];
-                let Some(text) = param_str(argument, &mut digits) else {
+                let Some(text) = param_text(argument) else {
                     continue;
                 };
                 let mut name = String::with_capacity(PARAM_HEADER_PREFIX.len() + suffix.len());
                 name.push_str(PARAM_HEADER_PREFIX);
                 name.push_str(suffix);
                 name.make_ascii_lowercase();
-                mirror.push((name, crate::client::jsonrpc::encode_sentinel(text)));
+                mirror.push((name, crate::client::jsonrpc::encode_sentinel(&text)));
             }
             None => mirror_into(definition, argument, depth + 1, mirror),
         }
@@ -350,28 +354,6 @@ fn mirror_into(
 
 /// The field-name prefix of a custom parameter header.
 const PARAM_HEADER_PREFIX: &str = "mcp-param-";
-
-/// [`param_text`], borrowed: a string as it is, a boolean as `true` or `false`, an integer in
-/// decimal written into `digits`.
-fn param_str<'a>(value: &'a Value, digits: &'a mut [u8; 40]) -> Option<&'a str> {
-    if let Some(s) = value.as_str() {
-        return Some(s);
-    }
-    if let Some(b) = value.as_bool() {
-        return Some(if b { "true" } else { "false" });
-    }
-    if value.is_i64() || value.is_u64() {
-        // A number value writes as its lexeme.
-        let free = {
-            let mut cursor = &mut digits[..];
-            std::io::Write::write_fmt(&mut cursor, format_args!("{value}")).ok()?;
-            cursor.len()
-        };
-        let written: &'a [u8] = &digits[..digits.len() - free];
-        return std::str::from_utf8(written).ok();
-    }
-    None
-}
 
 /// The stateless revision's result members no session revision defines.
 const STATELESS_ONLY_MEMBERS: &[&str] = &["resultType", "cacheScope", "ttlMs"];

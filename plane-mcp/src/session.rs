@@ -810,12 +810,11 @@ impl Plane for Mcp {
         let Some(def) = member_def(self, member, target.base_path.get()) else {
             return wire::attempt(out, plane::ATT_DECLINE, plane::FC_NONE, 0, "no such member");
         };
-        let continuation = admitted.relay.as_ref().map(|r| r.continuation.to_value());
+        let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
-        let Some(template) = outbound(&admitted, member, &def, s.round, continuation.as_ref())
-        else {
+        let Some(template) = outbound(&admitted, member, &def, s.round, continuation) else {
             return wire::attempt(
                 out,
                 plane::ATT_DECLINE,
@@ -929,16 +928,11 @@ impl Plane for Mcp {
         if admitted.relay.is_some() || !admitted.entry.ask_caller.is_empty() {
             return Err(refuse("a call in an ask exchange is not rewritten"));
         }
-        let mut request = crate::cold::object2(
-            "method",
-            crate::cold::string(crate::codec::METHOD_TOOLS_CALL),
-            "params",
-            params.clone(),
-        );
-        if crate::call::rewritten(&mut request, conversation.get()).is_none() {
+        let Some(rewritten) =
+            crate::call::rewritten(&crate::raw::Raw::of(params), conversation.get())
+        else {
             return Err(refuse("the rewrite does not fit a tool call"));
-        }
-        let rewritten = request.get_mut("params").map(Value::take);
+        };
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| {
             crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
@@ -965,7 +959,7 @@ impl Plane for Mcp {
         let admission = admit_trusted(
             &self.catalogue,
             id,
-            rewritten.as_ref(),
+            Some(&rewritten),
             &header,
             &admit,
             &mut trust,
@@ -980,7 +974,7 @@ impl Plane for Mcp {
         if go.entry.namespaced != admitted.entry.namespaced {
             return Err(refuse("a rewrite does not change the tool a call names"));
         }
-        s.params = rewritten;
+        s.params = Some(rewritten.to_value());
         s.admitted = Some(go);
         Ok(())
     }
@@ -1189,7 +1183,8 @@ impl Mcp {
                     .map(|(_, v)| v.as_str())
             })
         };
-        let disposition = decide(value.as_ref(), field);
+        let body = value.as_ref().map(crate::raw::Raw::of);
+        let disposition = decide(body.as_ref(), field);
         match &disposition {
             Disposition::Refused(refusal) => {
                 // A notification is never answered on the line, refused or not.
@@ -2345,7 +2340,7 @@ impl Mcp {
             }
             let answered = answer(
                 &disposition,
-                s.params.as_ref(),
+                s.params.as_ref().map(crate::raw::Raw::of).as_ref(),
                 &self.catalogue,
                 &admit,
                 hidden,
@@ -2427,7 +2422,7 @@ impl Mcp {
             admit_trusted(
                 &self.catalogue,
                 id,
-                params.as_ref(),
+                params.as_ref().map(crate::raw::Raw::of).as_ref(),
                 &header,
                 &admit,
                 &mut trust,
@@ -2568,11 +2563,15 @@ impl Mcp {
                 entitled.get(key).copied().unwrap_or(false)
             })
         };
-        let prompt =
-            match crate::reads::prompt_named(&self.catalogue, &id, s.params.as_ref(), &admit) {
-                Ok(prompt) => prompt,
-                Err(refusal) => return s.refuse(out, &refusal),
-            };
+        let prompt = match crate::reads::prompt_named(
+            &self.catalogue,
+            &id,
+            s.params.as_ref().map(crate::raw::Raw::of).as_ref(),
+            &admit,
+        ) {
+            Ok(prompt) => prompt,
+            Err(refusal) => return s.refuse(out, &refusal),
+        };
         let arguments = s
             .params
             .as_ref()
@@ -2661,8 +2660,9 @@ impl Mcp {
                 entitled.get(key).copied().unwrap_or(false)
             })
         };
-        let rendered = crate::reads::prompt_named(&self.catalogue, &id, s.params.as_ref(), &admit)
-            .and_then(|prompt| crate::reads::prompts_get(prompt, &id, s.params.as_ref()));
+        let written = s.params.as_ref().map(crate::raw::Raw::of);
+        let rendered = crate::reads::prompt_named(&self.catalogue, &id, written.as_ref(), &admit)
+            .and_then(|prompt| crate::reads::prompts_get(prompt, &id, written.as_ref()));
         match rendered {
             Ok(body) => s.answer(out, 200, &body),
             Err(refusal) => s.refuse(out, &refusal),
@@ -2721,9 +2721,10 @@ impl Mcp {
             }
             Admission::Go(admitted) => {
                 let creates = s.task.is_none()
-                    && admitted.entry.task_support.creates_task(
-                        crate::call::client_declares_tasks(&admitted.capabilities.to_value()),
-                    );
+                    && admitted
+                        .entry
+                        .task_support
+                        .creates_task(crate::call::client_declares_tasks(&admitted.capabilities));
                 if creates {
                     return self.task_create(h, s, admitted, out);
                 }
@@ -2980,9 +2981,8 @@ impl Mcp {
             return Ok(());
         };
         let id = Value::from(crate::cold::owned!("{}.{}", s.slot, s.round).as_str());
-        let continuation = admitted.relay.as_ref().map(|r| r.continuation.to_value());
-        let Some(call) = outbound_program(&admitted, &member, &def, continuation.as_ref(), id)
-        else {
+        let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
+        let Some(call) = outbound_program(&admitted, &member, &def, continuation, &id) else {
             return wire::attempt(
                 out,
                 plane::ATT_DECLINE,
@@ -3384,10 +3384,10 @@ impl Mcp {
             .as_ref()
             .is_some_and(|t| t.runner)
             .then(|| sent_id.clone());
-        let settled = settle_call_as(&admitted, def, status, raw, sse, s.round, sent_id);
+        let settled = settle_call_as(&admitted, def, status, raw, sse, s.round, &sent_id);
         let bytes_in = raw.len() as u64;
         if let Some(sent_id) = task_leg {
-            let leg = crate::call::leg_of(&settled, raw, sse, sent_id);
+            let leg = crate::call::leg_of(&settled, raw, sse, &sent_id);
             return self.task_settle(h, s, &admitted, (settled, leg), bytes_in, out);
         }
         self.conclude(h, s, &admitted, settled, bytes_in, out)
@@ -3427,6 +3427,7 @@ impl Mcp {
                 child,
             } => {
                 // The member asks busbar's caller: its state is a record in the caller's scope.
+                let result = result.to_value();
                 match self.relay_state(h, s, admitted, &result, round, child) {
                     Ok(state) => {
                         self.write_minted(s, out)?;

@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use busbar_contract::json::{json, JsonValueMutTrait as _, Map, Value};
+use serde::Serialize;
 
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::statement::{SCOPE, SCOPE_TOOL};
@@ -235,7 +236,7 @@ fn visible<'a, T>(
 }
 
 /// A cacheable `*/list` answer: `{key: entries}` with its hints.
-fn listing(id: &Value, key: &str, entries: impl Iterator<Item = Value>) -> Vec<u8> {
+fn listing(id: &impl Serialize, key: &str, entries: impl Iterator<Item = Value>) -> Vec<u8> {
     let entries: Vec<Value> = entries.collect();
     complete(id, cache_hints(json!({ key: entries })))
 }
@@ -251,7 +252,7 @@ pub(crate) fn cache_hints(mut value: Value) -> Value {
 
 /// A successful answer: the result stamped `complete`, the id echoed.
 #[must_use]
-pub fn complete(id: &Value, mut value: Value) -> Vec<u8> {
+pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
     if let Some(obj) = value.as_object_mut() {
         obj.insert("resultType", RESULT_TYPE_COMPLETE);
     }
@@ -458,7 +459,7 @@ impl Catalogue {
     /// `tools/list`: the caller's tools, minus any the kernel's trust verdict hides (`hidden`).
     pub fn tools_list(
         &self,
-        id: &Value,
+        id: &impl Serialize,
         admit: &impl Fn(&str, &str) -> bool,
         hidden: impl Fn(&ToolEntry) -> bool,
     ) -> Vec<u8> {
@@ -471,7 +472,7 @@ impl Catalogue {
     /// to any other caller it stays unlisted. The trust book's `hidden` hides whatever it hides either way.
     pub fn tools_list_seen(
         &self,
-        id: &Value,
+        id: &impl Serialize,
         admit: &impl Fn(&str, &str) -> bool,
         hidden: impl Fn(&ToolEntry) -> bool,
         app_sees: impl Fn(&ToolEntry) -> bool,
@@ -485,13 +486,21 @@ impl Catalogue {
     }
 
     /// `prompts/list`.
-    pub fn prompts_list(&self, id: &Value, admit: &impl Fn(&str, &str) -> bool) -> Vec<u8> {
+    pub fn prompts_list(
+        &self,
+        id: &impl Serialize,
+        admit: &impl Fn(&str, &str) -> bool,
+    ) -> Vec<u8> {
         let prompts = self.prompts_for(admit).into_iter();
         listing(id, "prompts", prompts.map(PromptEntry::render))
     }
 
     /// `resources/list`.
-    pub fn resources_list(&self, id: &Value, admit: &impl Fn(&str, &str) -> bool) -> Vec<u8> {
+    pub fn resources_list(
+        &self,
+        id: &impl Serialize,
+        admit: &impl Fn(&str, &str) -> bool,
+    ) -> Vec<u8> {
         let resources = self.resources_for(admit).into_iter();
         listing(id, "resources", resources.map(ResourceEntry::render))
     }
@@ -499,7 +508,7 @@ impl Catalogue {
     /// `resources/templates/list`: the empty list for a caller who reaches none.
     pub fn resource_templates_list(
         &self,
-        id: &Value,
+        id: &impl Serialize,
         admit: &impl Fn(&str, &str) -> bool,
     ) -> Vec<u8> {
         let templates = self.resource_templates_for(admit).into_iter();

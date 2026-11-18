@@ -3,13 +3,16 @@
 
 //! THE STATELESS REVISION'S ENVELOPE CHECKS: `params._meta` and its required members, the mirrored
 //! request fields, and the revision the request names.
-use busbar_contract::json::{JsonValueTrait as _, Value};
+use std::borrow::Cow;
+
+use serde::Serialize;
 
 use crate::codec::{
     name_source_of, CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_UNSUPPORTED_PROTOCOL_VERSION,
     H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
 };
+use crate::raw::Raw;
 
 /// The revisions the STATELESS dispatch serves, as `data.supported` names them: the revision a
 /// request's own `_meta` may name.
@@ -26,7 +29,88 @@ pub struct Refused {
     /// The sentence.
     pub message: &'static str,
     /// The `data` member, where the refusal carries one.
-    pub data: Option<Value>,
+    pub data: Option<Raw>,
+}
+
+/// The member `key` of the JSON object `object` (the bytes a body is written as), as the bytes of
+/// its value: read in place by the span scanner, never a tree. `None` where `object` is not an
+/// object or names no such member.
+#[must_use]
+pub(crate) fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    let mut found = None;
+    busbar_contract::spans::scan(object, 0, |m| {
+        if m.is(key) {
+            found = Some(m.value());
+        }
+    })?;
+    let span = found?;
+    object.get(span.start..span.end)
+}
+
+/// The text of a JSON string value `value` (its bytes as written): borrowed when it holds no escape.
+#[must_use]
+pub(crate) fn text_of(value: &[u8]) -> Option<Cow<'_, str>> {
+    let inner = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    if inner.contains(&b'\\') {
+        busbar_contract::json::parse::<String>(value)
+            .ok()
+            .map(Cow::Owned)
+    } else {
+        std::str::from_utf8(inner).ok().map(Cow::Borrowed)
+    }
+}
+
+/// The string member `key` of `object`.
+#[must_use]
+pub(crate) fn text_member<'a>(object: &'a [u8], key: &str) -> Option<Cow<'a, str>> {
+    text_of(member(object, key)?)
+}
+
+/// The elements of a JSON array, each as the bytes of its value: read in place, never a tree.
+#[derive(Clone)]
+pub(crate) struct Elements<'a> {
+    array: &'a [u8],
+    at: usize,
+}
+
+/// The elements of the JSON array `array` (its bytes as written); `None` where it is not an array.
+#[must_use]
+pub(crate) fn elements(array: &[u8]) -> Option<Elements<'_>> {
+    (array.first() == Some(&b'[')).then_some(Elements { array, at: 1 })
+}
+
+impl<'a> Iterator for Elements<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let blank = |at: usize| {
+            self.array[at.min(self.array.len())..]
+                .iter()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                .count()
+        };
+        let start = self.at + blank(self.at);
+        if *self.array.get(start)? == b']' {
+            self.at = self.array.len();
+            return None;
+        }
+        let end = busbar_contract::spans::value_end(self.array, start)?;
+        let item = self.array.get(start..end)?;
+        let after = end + blank(end);
+        match self.array.get(after) {
+            Some(b',') => self.at = after + 1,
+            Some(b']') => self.at = after,
+            _ => self.at = self.array.len(),
+        }
+        Some(item)
+    }
+}
+
+/// The `data` of a refusal for a protocol version this server does not serve. Members in byte order.
+#[derive(Serialize)]
+struct UnsupportedVersion<'a> {
+    requested: &'a str,
+    supported: &'static [&'static str],
 }
 
 impl Refused {
@@ -70,27 +154,26 @@ pub fn decode_sentinel(value: &str) -> Option<std::borrow::Cow<'_, str>> {
 ///
 /// The first refusal the request earns.
 pub fn check_request<'a>(
-    value: &Value,
+    body: &Raw,
     method: &str,
     field: impl Fn(&str) -> Option<&'a str>,
 ) -> Result<(), Refused> {
-    let Some(meta) = value.get("params").and_then(|p| p.get("_meta")) else {
+    let body = body.as_bytes();
+    let params = member(body, "params");
+    let Some(meta) = params.and_then(|p| member(p, "_meta")) else {
         return Err(Refused::invalid_params(
             "`params._meta` is required on every request. This revision has no handshake, so each \
              request states its own protocol version and client capabilities there.",
         ));
     };
-    let Some(body_version) = meta
-        .get(META_PROTOCOL_VERSION)
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
+    let Some(body_version) = text_member(meta, META_PROTOCOL_VERSION).filter(|v| !v.is_empty())
     else {
         return Err(Refused::invalid_params(
             "`params._meta` must carry `io.modelcontextprotocol/protocolVersion`; this revision \
              negotiates per request, so the version cannot be inferred.",
         ));
     };
-    if meta.get(META_CLIENT_CAPABILITIES).is_none() {
+    if member(meta, META_CLIENT_CAPABILITIES).is_none() {
         return Err(Refused::invalid_params(
             "`params._meta` must carry `io.modelcontextprotocol/clientCapabilities`. With no \
              handshake there is no earlier message it could have been declared in, and this server \
@@ -121,10 +204,7 @@ pub fn check_request<'a>(
         ));
     }
     if let Some(source) = name_source_of(method) {
-        let body_name = value
-            .get("params")
-            .and_then(|p| p.get(source))
-            .and_then(Value::as_str);
+        let body_name = params.and_then(|p| text_member(p, source));
         let Some(header_name) = field(H_MCP_NAME) else {
             return Err(Refused::header_mismatch(
                 "The `Mcp-Name` header is required on this method.",
@@ -135,20 +215,18 @@ pub fn check_request<'a>(
                 "The `Mcp-Name` header carries a `=?base64?…?=` sentinel that is not valid Base64.",
             ));
         };
-        if body_name != Some(&*decoded) {
+        if body_name.as_deref() != Some(&*decoded) {
             return Err(Refused::header_mismatch(
                 "The `Mcp-Name` header does not match the body's target name.",
             ));
         }
     }
 
-    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&body_version) {
-        let data = crate::cold::object2(
-            "requested",
-            crate::cold::string(body_version),
-            "supported",
-            crate::cold::value_of(&SUPPORTED_PROTOCOL_VERSIONS),
-        );
+    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&&*body_version) {
+        let data = Raw::of(&UnsupportedVersion {
+            requested: &body_version,
+            supported: SUPPORTED_PROTOCOL_VERSIONS,
+        });
         return Err(Refused {
             code: CODE_UNSUPPORTED_PROTOCOL_VERSION,
             message: "This server does not implement the requested MCP protocol version.",
