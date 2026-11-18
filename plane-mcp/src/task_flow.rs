@@ -294,7 +294,8 @@ impl Mcp {
         op: busbar_contract::ids::OpClassId,
         id: &Value,
     ) -> Result<(), Fail> {
-        let params = call.params.clone();
+        // seam (lane C): the session holds params as written; lane C reads them without a tree.
+        let params = call.params.as_ref().map(crate::raw::Raw::to_value);
         let written = params.as_ref().map(crate::raw::Raw::of);
         if !call::client_declares_tasks(&call::client_capabilities(written.as_ref())) {
             return call.refuse(out, &call::missing_tasks_capability(id));
@@ -337,7 +338,8 @@ impl Mcp {
 
     /// The task is read: decide the verb.
     pub(crate) fn task_read_done(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let params = s.params.clone();
+        // seam (lane C): the session holds params as written; lane C reads them without a tree.
+        let params = s.params.as_ref().map(crate::raw::Raw::to_value);
         let now = wall_ms(s);
         let Some(t) = s.task.as_mut() else {
             return Ok(());
@@ -562,7 +564,7 @@ impl Mcp {
             return Ok(());
         };
         // The continued call goes through the whole admission again.
-        s.params = Some(params);
+        s.params = Some(crate::raw::Raw::of(&params));
         s.disposition = Some(Disposition::Request {
             row,
             id: crate::raw::Raw::of(&rpc_id),
@@ -891,7 +893,10 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
 /// The call a continuation runs: the published name, the arguments as admitted (the answers to busbar's own
 /// asks merged in), and the caller's `_meta` (its capabilities), its progress token cut (nobody is listening
 /// for the continuation's progress).
-pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Value>) -> Value {
+pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&crate::raw::Raw>) -> Value {
+    // seam (lane C): params as written; lane C reads `_meta` without a tree.
+    let params = params.map(crate::raw::Raw::to_value);
+    let params = params.as_ref();
     let mut out = Map::new();
     out.insert("name", admitted.entry.namespaced.as_str());
     out.insert("arguments", admitted.arguments.to_value());

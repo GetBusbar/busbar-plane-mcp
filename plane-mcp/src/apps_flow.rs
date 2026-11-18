@@ -54,8 +54,11 @@ pub(crate) fn record_key(uri: &str) -> Option<String> {
 }
 
 /// What the caller declared in this request's `_meta`; absent or malformed is the empty profile (off).
-pub(crate) fn profile_of(params: Option<&Value>) -> Profile {
+pub(crate) fn profile_of(params: Option<&crate::raw::Raw>) -> Profile {
+    // seam (lane C): params as written; Profile::parse still reads a tree.
+    let params = params.map(crate::raw::Raw::to_value);
     let capabilities = params
+        .as_ref()
         .and_then(|p| p.get("_meta"))
         .and_then(|m| m.get(crate::codec::META_CLIENT_CAPABILITIES));
     Profile::parse(capabilities).unwrap_or_default()

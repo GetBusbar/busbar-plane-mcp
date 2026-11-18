@@ -546,7 +546,7 @@ impl Mcp {
                 if let Some(caps) = rec.caps.as_ref() {
                     sessions::with_session_caps(&mut value, caps);
                 }
-                self.dispatch_in_session(h, s, value, out)
+                self.dispatch_in_session(h, s, &Raw::of(&value), out)
             }
         }
     }
@@ -557,25 +557,23 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        value: Value,
+        message: &Raw,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         s.fields.truncate(s.mirrored_at);
-        if value.get("method").and_then(Value::as_str) == Some(crate::codec::METHOD_TOOLS_CALL) {
-            let schema = json::pointer(&value, "/params/name")
-                .and_then(Value::as_str)
-                .and_then(|name| self.catalogue.tool(name))
+        if message.text_at("/method").as_deref() == Some(crate::codec::METHOD_TOOLS_CALL) {
+            let schema = message
+                .text_at("/params/name")
+                .and_then(|name| self.catalogue.tool(&name))
                 .and_then(|entry| entry.input_schema.clone());
             for (name, text) in crate::adapt::param_mirror(
                 schema.as_ref(),
-                json::pointer(&value, "/params/arguments")
-                    .map(crate::raw::Raw::of)
-                    .as_ref(),
+                message.at("/params/arguments").as_ref(),
             ) {
                 s.fields.push((crate::cold::lower(&name), text));
             }
         }
-        self.proceed(h, s, Some(value), out)
+        self.proceed(h, s, Some(message), out)
     }
 
     /// Core's pieces for a held legacy stream: a signal or the timer reads the mailbox, the mailbox's

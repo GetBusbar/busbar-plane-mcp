@@ -8,7 +8,7 @@
 
 use busbar_contract::ir::facts::IrFacts;
 use busbar_contract::ir::invoke::InvokeReq;
-use busbar_contract::json::{self, json, JsonValueTrait as _, Value};
+use busbar_contract::json::{self, json, Value};
 use busbar_contract::secret_json::SecretJson;
 
 /// What a `request` answer carries for a hook: the facts and the conversation.
@@ -27,17 +27,18 @@ pub(crate) struct Projection {
 }
 
 /// The projection of a `tools/call`'s `params`; `None` when they name no tool.
-pub(crate) fn project(params: &Value) -> Option<Projection> {
+pub(crate) fn project(params: &crate::raw::Raw) -> Option<Projection> {
+    // The arguments enter custody as the bytes the request's params hold them as (`{}` when absent),
+    // the bytes `from_public` wrote from the tree: the guarantee starts at `InvokeReq`
+    // (DES-SONIC-WIPE r3 B-C1; plane-mcp#25 moves the copy in the params under custody too).
+    let written = params.as_bytes();
+    let arguments: &[u8] =
+        crate::codec::wire_json::at(written, "/arguments").map_or(b"{}", |span| span.of(written));
+    let mut custody = busbar_contract::secure::SecureVec::default();
+    std::io::Write::write_all(&mut custody, arguments).ok()?;
     let invocation = InvokeReq {
-        tool: params.get("name")?.as_str()?.to_owned(),
-        // The arguments enter custody from this plane's own plain tree (`{}` when absent): the
-        // guarantee starts at `InvokeReq` (DES-SONIC-WIPE r3 B-C1; plane-mcp#25 moves it to
-        // `from_secure`).
-        arguments: match params.get("arguments") {
-            Some(arguments) => SecretJson::from_public(arguments),
-            None => SecretJson::from_public(&Value::new_object()),
-        }
-        .ok()?,
+        tool: params.text_at("/name")?.into_owned(),
+        arguments: SecretJson::from_secure(custody).ok()?,
         extra: Default::default(),
     };
     let shape = invocation.shape();

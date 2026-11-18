@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_contract::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
+use busbar_contract::json::{self, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
@@ -134,6 +134,9 @@ struct Standing<'a> {
     task_mode: bool,
     roots_epoch: u64,
 }
+
+/// Where a request's `params` carry the client's declared capabilities (RFC 6901: the key's `/` is `~1`).
+const CLIENT_CAPABILITIES_POINTER: &str = "/_meta/io.modelcontextprotocol~1clientCapabilities";
 
 /// The record key of one ask state.
 fn ask_key(id: &str) -> String {
@@ -277,7 +280,8 @@ pub struct Call {
     /// Where the `mcp-` head fields (the stateless revision's mirrors) start in [`Self::fields`].
     pub(crate) mirrored_at: usize,
     pub(crate) disposition: Option<Disposition>,
-    pub(crate) params: Option<Value>,
+    /// The request's `params`, as written.
+    pub(crate) params: Option<Raw>,
     pub(crate) waiting: u8,
     /// `ENTITLE` check number -> grant text.
     pub(crate) grants: Vec<String>,
@@ -642,11 +646,10 @@ impl Seal for RecordSeal<'_> {
 }
 
 /// The request whose message the `tools/call` carries: its tool entry, if the name is published.
-fn called_entry<'a>(mcp: &'a Mcp, params: Option<&Value>) -> Option<&'a ToolEntry> {
+fn called_entry<'a>(mcp: &'a Mcp, params: Option<&Raw>) -> Option<&'a ToolEntry> {
     params
-        .and_then(|p| p.get("name"))
-        .and_then(Value::as_str)
-        .and_then(|name| mcp.catalogue.tool(name))
+        .and_then(|p| p.text_at("/name"))
+        .and_then(|name| mcp.catalogue.tool(&name))
 }
 
 /// The registration `member`, with the synthetic address its path rides on: the url is core's, so the plane
@@ -764,7 +767,7 @@ impl Plane for Mcp {
         } else if self.session_arrival(h, req, &mut call, &value, out)? {
             return Ok(call);
         }
-        self.proceed(h, &mut call, value, out)?;
+        self.proceed(h, &mut call, value.as_ref().map(Raw::of).as_ref(), out)?;
         Ok(call)
     }
 
@@ -974,7 +977,7 @@ impl Plane for Mcp {
         if go.entry.namespaced != admitted.entry.namespaced {
             return Err(refuse("a rewrite does not change the tool a call names"));
         }
-        s.params = Some(rewritten.to_value());
+        s.params = Some(rewritten);
         s.admitted = Some(go);
         Ok(())
     }
@@ -1141,8 +1144,8 @@ impl Plane for Mcp {
     }
 }
 
-fn is_notification(value: &Value) -> bool {
-    value.get("method").is_some() && value.get("id").is_none()
+fn is_notification(message: &Raw) -> bool {
+    message.has("/method") && !message.has("/id")
 }
 
 /// A REFUSAL record's status and text (a core decision, IF 8.6); 503 when the bytes are not one.
@@ -1166,14 +1169,14 @@ impl Mcp {
         &self,
         h: &Host,
         call: &mut Call,
-        mut value: Option<Value>,
+        message: Option<&Raw>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let line = call.line;
         // The headers a message's own fields imply are decided under, ahead of the caller's.
         let mut mirrored = crate::client::jsonrpc::Headers::default();
-        if let Some(value) = value.as_ref() {
-            crate::codec::mirrored(&crate::codec::json(value), &mut mirrored);
+        if let Some(message) = message {
+            crate::codec::mirrored(message.as_bytes(), &mut mirrored);
         }
         let field = |name: &str| {
             call.field(name).or_else(|| {
@@ -1183,12 +1186,11 @@ impl Mcp {
                     .map(|(_, v)| v.as_str())
             })
         };
-        let body = value.as_ref().map(crate::raw::Raw::of);
-        let disposition = decide(body.as_ref(), field);
+        let disposition = decide(message, field);
         match &disposition {
             Disposition::Refused(refusal) => {
                 // A notification is never answered on the line, refused or not.
-                if line && value.as_ref().is_some_and(is_notification) {
+                if line && message.is_some_and(is_notification) {
                     call.stage = Stage::Answered;
                     call.responded = true;
                     wire::respond_line(out, &[])?;
@@ -1216,9 +1218,7 @@ impl Mcp {
             }
             Disposition::Request { .. } => {}
         }
-        call.params = value
-            .as_mut()
-            .and_then(|v| v.get_mut("params").map(Value::take));
+        call.params = message.and_then(|m| m.at("/params"));
         call.disposition = Some(disposition);
         if call.project {
             self.project(call, out)?;
@@ -1597,9 +1597,8 @@ impl Mcp {
             let uri = call
                 .params
                 .as_ref()
-                .and_then(|p| p.get("uri"))
-                .and_then(Value::as_str)
-                .map(crate::cold::text);
+                .and_then(|p| p.text_at("/uri"))
+                .map(|uri| crate::cold::text(&uri));
             if let Some((uri, key)) =
                 uri.and_then(|u| crate::apps_flow::record_key(&u).map(|k| (u, k)))
             {
@@ -1636,13 +1635,9 @@ impl Mcp {
             // The epoch an ask state is sealed under, and a presented one is judged against.
             wire::lookup_caller(out, crate::roots::KEY)?;
             call.waiting |= wait::LOOKUP;
-            if let Some(state) = params
-                .as_ref()
-                .and_then(|p| p.get("requestState"))
-                .and_then(Value::as_str)
-            {
-                wire::lookup_caller(out, &ask_key(state))?;
-                call.loaded = Some((crate::cold::text(state), placeholder_state()));
+            if let Some(state) = params.as_ref().and_then(|p| p.text_at("/requestState")) {
+                wire::lookup_caller(out, &ask_key(&state))?;
+                call.loaded = Some((crate::cold::text(&state), placeholder_state()));
                 call.waiting |= wait::LOOKUP;
             }
         } else {
@@ -1657,9 +1652,8 @@ impl Mcp {
                 if let Some(state) = call
                     .params
                     .as_ref()
-                    .and_then(|p| p.get("requestState"))
-                    .and_then(Value::as_str)
-                    .map(crate::cold::text)
+                    .and_then(|p| p.text_at("/requestState"))
+                    .map(|state| crate::cold::text(&state))
                 {
                     wire::lookup_caller(out, &ask_key(&state))?;
                     call.loaded = Some((state, placeholder_state()));
@@ -2241,12 +2235,11 @@ impl Mcp {
             params.as_ref(),
             params
                 .as_ref()
-                .and_then(|p| p.get("server"))
-                .and_then(Value::as_str)
-                .is_some_and(|server| self.connectable(server)),
+                .and_then(|p| p.text_at("/server"))
+                .is_some_and(|server| self.connectable(&server)),
             &call.principal,
         ) {
-            Ok(server) => crate::cold::text(server),
+            Ok(server) => crate::cold::text(&server),
             Err(why) => return Self::connect_refused(call, out, id, why),
         };
         call.stage = Stage::Gathering;
@@ -2481,7 +2474,7 @@ impl Mcp {
     fn decide_ask(
         &self,
         entry: &ToolEntry,
-        params: Option<&Value>,
+        params: Option<&Raw>,
         args_digest: &str,
         standing: &Standing<'_>,
         seal: &mut RecordSeal<'_>,
@@ -2499,7 +2492,7 @@ impl Mcp {
     fn decide_ask_for(
         &self,
         asked: &Asked<'_>,
-        params: Option<&Value>,
+        params: Option<&Raw>,
         args_digest: &str,
         standing: &Standing<'_>,
         seal: &mut RecordSeal<'_>,
@@ -2516,28 +2509,21 @@ impl Mcp {
             .get(asked.server)
             .and_then(|d| d.max_caller_ask_rounds)
             .unwrap_or(crate::tools_config::DEFAULT_MAX_CALLER_ASK_ROUNDS);
-        let null = Value::new();
         let capabilities = params
-            .and_then(|p| p.get("_meta"))
-            .and_then(|m| m.get(crate::codec::META_CLIENT_CAPABILITIES))
-            .unwrap_or(&null);
-        // seam (lane C): the ask decision reads written bytes; lane B hands them from the body.
-        let capabilities = crate::raw::Raw::of(capabilities);
+            .and_then(|p| p.at(CLIENT_CAPABILITIES_POINTER))
+            .unwrap_or_else(Raw::null);
         // With no local ask and no presented state, inputResponses is ordinary upstream data.
         let initial_upstream =
-            asked.rounds.is_empty() && params.and_then(|p| p.get("requestState")).is_none();
+            asked.rounds.is_empty() && !params.is_some_and(|p| p.has("/requestState"));
         let responses = if initial_upstream {
             None
         } else {
-            params
-                .and_then(|p| p.get("inputResponses"))
-                .map(crate::raw::Raw::of)
+            params.and_then(|p| p.at("/inputResponses"))
         };
+        let state = params.and_then(|p| p.text_at("/requestState"));
         let retry = Retry {
             responses: responses.as_ref(),
-            state: params
-                .and_then(|p| p.get("requestState"))
-                .and_then(Value::as_str),
+            state: state.as_deref(),
         };
         let bind = Bind {
             principal,
@@ -2587,9 +2573,8 @@ impl Mcp {
         let arguments = s
             .params
             .as_ref()
-            .and_then(|p| p.get("arguments"))
-            .cloned()
-            .unwrap_or_else(Value::new_object);
+            .and_then(|p| p.at("/arguments"))
+            .unwrap_or_else(Raw::empty_object);
         let digest = crate::ask::digest_arguments(&arguments);
         let asked = Asked {
             server: &prompt.server,

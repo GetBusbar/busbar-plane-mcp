@@ -15,7 +15,7 @@ fn call(arguments: Value) -> Value {
 #[test]
 fn a_tool_call_is_one_user_turn_of_its_arguments() {
     let arguments = json!({ "path": "/tmp/a" });
-    let projection = project(&call(arguments.clone())).expect("a tools/call");
+    let projection = project(&crate::raw::Raw::of(&call(arguments.clone()))).expect("a tools/call");
     let conversation: Value = busbar_contract::json::parse(&projection.conversation).unwrap();
     assert_eq!(
         conversation,
@@ -32,22 +32,23 @@ fn a_tool_call_is_one_user_turn_of_its_arguments() {
 
 #[test]
 fn a_call_with_no_arguments_projects_the_empty_object() {
-    let projection = project(&json!({ "name": "files_read" })).expect("a tools/call");
+    let projection =
+        project(&crate::raw::Raw::of(&json!({ "name": "files_read" }))).expect("a tools/call");
     let conversation: Value = busbar_contract::json::parse(&projection.conversation).unwrap();
     assert_eq!(conversation["messages"][0]["content"], "{}");
 }
 
 #[test]
 fn anything_that_is_not_a_named_call_has_no_projection() {
-    assert!(project(&json!({ "arguments": {} })).is_none());
-    assert!(project(&json!({ "name": 3 })).is_none());
-    assert!(project(&json!(null)).is_none());
+    assert!(project(&crate::raw::Raw::of(&json!({ "arguments": {} }))).is_none());
+    assert!(project(&crate::raw::Raw::of(&json!({ "name": 3 }))).is_none());
+    assert!(project(&crate::raw::Raw::of(&json!(null))).is_none());
 }
 
 #[test]
 fn the_projection_is_what_a_rewrite_is_read_back_from() {
     let arguments = json!({ "path": "/tmp/a", "n": [1, 2] });
-    let projection = project(&call(arguments.clone())).unwrap();
+    let projection = project(&crate::raw::Raw::of(&call(arguments.clone()))).unwrap();
     let params = crate::raw::Raw::of(&call(json!({})));
     let rewritten = crate::call::rewritten(&params, &projection.conversation)
         .expect("the projection reads back");

@@ -81,13 +81,13 @@ fn only_a_published_uri_names_a_mapping_record() {
 fn the_capability_is_read_from_the_request_meta_and_absent_is_off() {
     let params = json!({"_meta": {crate::codec::META_CLIENT_CAPABILITIES:
         {"extensions": {EXTENSION: {"mimeTypes": [MIME]}}}}});
-    assert!(profile_of(Some(&params)).enabled());
-    assert!(!profile_of(Some(&json!({}))).enabled());
+    assert!(profile_of(Some(&crate::raw::Raw::of(&params))).enabled());
+    assert!(!profile_of(Some(&crate::raw::Raw::of(&json!({})))).enabled());
     assert!(!profile_of(None).enabled());
     let bad = json!({"_meta": {crate::codec::META_CLIENT_CAPABILITIES:
         {"extensions": {EXTENSION: {"mimeTypes": 5}}}}});
     assert!(
-        !profile_of(Some(&bad)).enabled(),
+        !profile_of(Some(&crate::raw::Raw::of(&bad))).enabled(),
         "a malformed capability is none"
     );
 }

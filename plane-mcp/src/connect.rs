@@ -15,7 +15,7 @@
 //! The `Plane` impl (`session`) drives these between its intents.
 
 use busbar_contract::ids::OpClassId;
-use busbar_contract::json::{json, JsonValueTrait as _, Value};
+use busbar_contract::json::{json, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, ConnectAns};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
@@ -115,13 +115,12 @@ impl Denied {
 /// The server a verb names, when it is one the plane holds as caller-mode (`connectable`) and the caller is
 /// authenticated. Checked before anything is asked of core.
 pub(crate) fn precheck<'a>(
-    params: Option<&'a Value>,
+    params: Option<&'a crate::raw::Raw>,
     connectable: bool,
     principal: &str,
-) -> Result<&'a str, Denied> {
+) -> Result<std::borrow::Cow<'a, str>, Denied> {
     let server = params
-        .and_then(|p| p.get("server"))
-        .and_then(Value::as_str)
+        .and_then(|p| p.text_at("/server"))
         .ok_or(Denied::NoServer)?;
     if !connectable {
         return Err(Denied::NotConnectable);
@@ -134,13 +133,15 @@ pub(crate) fn precheck<'a>(
 
 /// What the grant check and the request leave: the member must be granted to the caller, and authorizing needs
 /// the caller's explicit consent.
-pub(crate) fn after_grant(verb: Verb, params: Option<&Value>, granted: bool) -> Result<(), Denied> {
+pub(crate) fn after_grant(
+    verb: Verb,
+    params: Option<&crate::raw::Raw>,
+    granted: bool,
+) -> Result<(), Denied> {
     if !granted {
         return Err(Denied::NotGranted);
     }
-    let consent = params
-        .and_then(|p| p.get("consent"))
-        .and_then(Value::as_bool);
+    let consent = params.and_then(|p| p.bool_at("/consent"));
     if verb == Verb::Begin && consent != Some(true) {
         return Err(Denied::NoConsent);
     }

@@ -209,11 +209,14 @@ impl Listen {
     ///
     /// Too many uris, or nothing deliverable for this caller.
     pub fn open(
-        params: Option<&Value>,
+        params: Option<&crate::raw::Raw>,
         id: Value,
         now_ns: u64,
         entitled: impl Fn(&str) -> bool,
     ) -> Result<Self, Value> {
+        // seam (lane C): params as written; lane C reads `notifications` without a tree.
+        let params = params.map(crate::raw::Raw::to_value);
+        let params = params.as_ref();
         if let Some(notifications) = params.and_then(|p| p.get("notifications")) {
             let valid = notifications.as_object().is_some_and(|fields| {
                 KINDS

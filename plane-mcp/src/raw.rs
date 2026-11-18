@@ -45,6 +45,12 @@ impl Raw {
         Self(Vec::from(bytes))
     }
 
+    /// The empty object, `{}`.
+    #[must_use]
+    pub fn empty_object() -> Self {
+        Self::of(&std::collections::BTreeMap::<&str, ()>::new())
+    }
+
     /// JSON `null`.
     #[must_use]
     pub fn null() -> Self {
@@ -67,6 +73,39 @@ impl Raw {
     #[must_use]
     pub fn as_text(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap_or("null")
+    }
+
+    /// The member at `pointer` (RFC 6901: `/params/uri`), as written; `None` when there is none. Read
+    /// in place (the bytes are a document the facade wrote), the member copied out.
+    #[must_use]
+    pub fn at(&self, pointer: &str) -> Option<Self> {
+        let span = crate::codec::wire_json::at(&self.0, pointer)?;
+        crate::codec::wire_json::raw_at(&self.0, span)
+    }
+
+    /// Whether there is a member at `pointer`.
+    #[must_use]
+    pub fn has(&self, pointer: &str) -> bool {
+        crate::codec::wire_json::at(&self.0, pointer).is_some()
+    }
+
+    /// The string at `pointer`, its escapes decoded (borrowed when it has none); `None` when there is
+    /// no member there or it is not a string.
+    #[must_use]
+    pub fn text_at(&self, pointer: &str) -> Option<std::borrow::Cow<'_, str>> {
+        let span = crate::codec::wire_json::at(&self.0, pointer)?;
+        crate::codec::wire_json::text(&self.0, span)
+    }
+
+    /// The boolean at `pointer`; `None` when there is no member there or it is not `true`/`false`.
+    #[must_use]
+    pub fn bool_at(&self, pointer: &str) -> Option<bool> {
+        let span = crate::codec::wire_json::at(&self.0, pointer)?;
+        match span.of(&self.0) {
+            b"true" => Some(true),
+            b"false" => Some(false),
+            _ => None,
+        }
     }
 
     /// TRANSITIONAL (the swap's lanes remove every caller): the tree of these bytes, for code not

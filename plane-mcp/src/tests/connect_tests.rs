@@ -56,17 +56,27 @@ fn the_three_connection_verbs_are_the_three_connect_operations() {
 #[test]
 fn a_verb_needs_a_server_a_per_user_member_and_an_authenticated_caller() {
     let params = json!({"server": "fs"});
-    assert_eq!(precheck(Some(&params), true, "bob"), Ok("fs"));
+    assert_eq!(
+        precheck(Some(&crate::raw::Raw::of(&params)), true, "bob"),
+        Ok("fs".into())
+    );
     assert_eq!(precheck(None, true, "bob"), Err(Denied::NoServer));
     assert_eq!(
-        precheck(Some(&json!({"server": 7})), true, "bob"),
+        precheck(
+            Some(&crate::raw::Raw::of(&json!({"server": 7}))),
+            true,
+            "bob"
+        ),
         Err(Denied::NoServer)
     );
     assert_eq!(
-        precheck(Some(&params), false, "bob"),
+        precheck(Some(&crate::raw::Raw::of(&params)), false, "bob"),
         Err(Denied::NotConnectable)
     );
-    assert_eq!(precheck(Some(&params), true, ""), Err(Denied::NoCaller));
+    assert_eq!(
+        precheck(Some(&crate::raw::Raw::of(&params)), true, ""),
+        Err(Denied::NoCaller)
+    );
     assert_eq!(
         Denied::NotConnectable.message(),
         "This member does not use per-user connections."
@@ -83,22 +93,31 @@ fn authorizing_needs_the_grant_and_explicit_consent_the_other_verbs_only_the_gra
     let silent = json!({"server": "fs"});
     let no = json!({"server": "fs", "consent": false});
     assert_eq!(
-        after_grant(Verb::Begin, Some(&consented), false),
+        after_grant(Verb::Begin, Some(&crate::raw::Raw::of(&consented)), false),
         Err(Denied::NotGranted)
     );
-    assert_eq!(after_grant(Verb::Begin, Some(&consented), true), Ok(()));
     assert_eq!(
-        after_grant(Verb::Begin, Some(&silent), true),
+        after_grant(Verb::Begin, Some(&crate::raw::Raw::of(&consented)), true),
+        Ok(())
+    );
+    assert_eq!(
+        after_grant(Verb::Begin, Some(&crate::raw::Raw::of(&silent)), true),
         Err(Denied::NoConsent)
     );
     assert_eq!(
-        after_grant(Verb::Begin, Some(&no), true),
+        after_grant(Verb::Begin, Some(&crate::raw::Raw::of(&no)), true),
         Err(Denied::NoConsent)
     );
-    assert_eq!(after_grant(Verb::Revoke, Some(&silent), true), Ok(()));
-    assert_eq!(after_grant(Verb::Status, Some(&silent), true), Ok(()));
     assert_eq!(
-        after_grant(Verb::Status, Some(&silent), false),
+        after_grant(Verb::Revoke, Some(&crate::raw::Raw::of(&silent)), true),
+        Ok(())
+    );
+    assert_eq!(
+        after_grant(Verb::Status, Some(&crate::raw::Raw::of(&silent)), true),
+        Ok(())
+    );
+    assert_eq!(
+        after_grant(Verb::Status, Some(&crate::raw::Raw::of(&silent)), false),
         Err(Denied::NotGranted)
     );
 }
@@ -197,10 +216,16 @@ fn the_callback_and_the_refresh_are_core_custody_read_back_as_status() {
     assert_eq!(Verb::Refresh.op(), plane::CONNECT_STATUS);
     // Neither needs consent again; both need the member's grant.
     let silent = json!({"server": "fs", "state": "s", "code": "c"});
-    assert_eq!(after_grant(Verb::Callback, Some(&silent), true), Ok(()));
-    assert_eq!(after_grant(Verb::Refresh, Some(&silent), true), Ok(()));
     assert_eq!(
-        after_grant(Verb::Callback, Some(&silent), false),
+        after_grant(Verb::Callback, Some(&crate::raw::Raw::of(&silent)), true),
+        Ok(())
+    );
+    assert_eq!(
+        after_grant(Verb::Refresh, Some(&crate::raw::Raw::of(&silent)), true),
+        Ok(())
+    );
+    assert_eq!(
+        after_grant(Verb::Callback, Some(&crate::raw::Raw::of(&silent)), false),
         Err(Denied::NotGranted)
     );
     // The caller's code and state never reach core: the tail is the server name alone, whatever was sent.
