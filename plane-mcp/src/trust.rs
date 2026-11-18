@@ -31,6 +31,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fmt::Write as _;
 
 use serde::{Serialize, Serializer};
