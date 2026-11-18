@@ -160,7 +160,7 @@ fn a_terminal_value_is_chunked_in_these_bytes_and_read_back() {
 #[test]
 fn a_failure_terminal_is_these_bytes() {
     assert_eq!(
-        crate::codec::json(&End::Failed("boom".to_owned()).terminal()),
+        crate::codec::json(&End::Failed("boom".into()).terminal()),
         br#"{"error":{"code":-32603,"message":"boom"}}"#
     );
 }

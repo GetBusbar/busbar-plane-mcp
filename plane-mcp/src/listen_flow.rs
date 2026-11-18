@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
+use busbar_contract::json::Value;
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane;
@@ -107,10 +107,9 @@ impl Mcp {
         };
         let grants = s.entitled.clone();
         let admit = |kind: &str, name: &str| {
-            grants
-                .get(&format!("{kind}:{name}"))
-                .copied()
-                .unwrap_or(false)
+            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
+                grants.get(key).copied().unwrap_or(false)
+            })
         };
         let trusted = s.trusted.clone();
         let hidden = |entry: &ToolEntry| hides(&trusted, entry);
@@ -213,18 +212,21 @@ impl Mcp {
             return wire::finish(out);
         }
         if flags & plane::P_SIGNAL != 0 && flags & plane::P_TEXT != 0 {
-            let uri = crate::codec::wire_json::parse(bytes).ok().and_then(|m| {
-                json::pointer(&m, "/params/uri")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-            if let Some((uri, server)) =
-                uri.and_then(|u| l.servers.get(&u).cloned().map(|server| (u, server)))
-            {
+            let uri = busbar_contract::abi::sdk::body::read_raw(bytes, "/params/uri")
+                .and_then(crate::checks::text_of);
+            if let Some((uri, server)) = uri.and_then(|u| {
+                let server = l.servers.get(&*u)?;
+                Some((u, server))
+            }) {
+                let heard = (crate::cold::text(server), crate::cold::text(&uri));
                 if l.updates.len() >= MAX_HELD_UPDATES {
-                    l.updates.remove(0);
+                    l.updates.rotate_left(1);
+                    if let Some(oldest) = l.updates.last_mut() {
+                        *oldest = heard;
+                    }
+                } else {
+                    l.updates.push(heard);
                 }
-                l.updates.push((server, uri));
             }
         }
         if flags & plane::P_TIMER == 0 {
@@ -238,10 +240,9 @@ impl Mcp {
         let grants = s.entitled.clone();
         let trusted = s.trusted.clone();
         let admit = |kind: &str, name: &str| {
-            grants
-                .get(&format!("{kind}:{name}"))
-                .copied()
-                .unwrap_or(false)
+            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
+                grants.get(key).copied().unwrap_or(false)
+            })
         };
         let hidden = |entry: &ToolEntry| hides(&trusted, entry);
         let principal = s.principal.clone();
