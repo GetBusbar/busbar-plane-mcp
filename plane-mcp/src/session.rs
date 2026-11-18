@@ -1177,10 +1177,10 @@ impl Mcp {
     ) -> Result<(), Fail> {
         let line = call.line;
         // The headers a message's own fields imply are decided under, ahead of the caller's.
-        let mirrored = value
-            .as_ref()
-            .map(|v| crate::codec::mirrored(&crate::codec::json(v)))
-            .unwrap_or_default();
+        let mut mirrored = crate::client::jsonrpc::Headers::default();
+        if let Some(value) = value.as_ref() {
+            crate::codec::mirrored(&crate::codec::json(value), &mut mirrored);
+        }
         let field = |name: &str| {
             call.field(name).or_else(|| {
                 mirrored
@@ -1340,7 +1340,8 @@ impl Mcp {
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
-        let list = crate::client::jsonrpc::tools_list(&def.url, admin::LISTING_ID, None);
+        let mut list = crate::client::jsonrpc::OutboundRequest::default();
+        crate::client::jsonrpc::tools_list(&mut list, &def.url, admin::LISTING_ID, None);
         out.put_text(generic::H_METHOD, "POST")?;
         out.put_text(generic::H_PATH, &crate::call::into_path(list.url))?;
         s.pages = admin::Pages::default();
@@ -1363,11 +1364,13 @@ impl Mcp {
     fn listing_next(&self, s: &mut Call, cursor: &str, out: &mut Out<'_>) -> Result<(), Fail> {
         if s.channel != Channel::None {
             let id = Value::from(crate::cold::owned!("{}.{}", s.slot, s.pages.next_id()).as_str());
-            let page = crate::client::jsonrpc::tools_list_page("", &id, cursor);
+            let mut page = crate::client::jsonrpc::OutboundRequest::default();
+            crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor);
             return self.channel_write(out, &page.body, plane::MSG_TEXT | plane::MSG_ASK);
         }
         let id = Value::from(s.pages.next_id());
-        let page = crate::client::jsonrpc::tools_list_page(&s.listing_url, &id, cursor);
+        let mut page = crate::client::jsonrpc::OutboundRequest::default();
+        crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
@@ -1419,7 +1422,8 @@ impl Mcp {
 
     /// The member's channel is attached: send the listing, its id `<slot>.1` (the id `demux` reads the slot from).
     fn channel_listing(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let list = crate::client::jsonrpc::tools_list_id("", &listing_channel_id(s.slot), None);
+        let mut list = crate::client::jsonrpc::OutboundRequest::default();
+        crate::client::jsonrpc::tools_list_id(&mut list, "", &listing_channel_id(s.slot), None);
         s.channel = Channel::Calling;
         out.put_pod_tail(
             tag::EX_MSG,

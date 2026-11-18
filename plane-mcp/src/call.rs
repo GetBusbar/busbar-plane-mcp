@@ -935,12 +935,12 @@ pub fn outbound(
     ) {
         let mut name = name;
         name.make_ascii_lowercase();
-        request.headers.push((name, value));
+        request.headers.push(&name, &value);
     }
     Some(OutboundCall {
         verb: "POST",
         target: into_path(request.url),
-        fields: request.headers,
+        fields: request.headers.into_rows(),
         body: request.body,
     })
 }
@@ -986,15 +986,20 @@ fn call_request(
         .map(|responses| crate::cold::object1("inputResponses", responses.to_value()));
     let continuation = continuation.or(initial.as_ref()).map(crate::raw::Raw::of);
     let id: Value = id.into();
-    Some(wire::tools_call_id(
-        url,
-        &key,
-        &admitted.arguments,
-        &crate::raw::Raw::of(&id),
-        None,
-        advertised(admitted, def),
-        continuation.as_ref(),
-    ))
+    let mut request = wire::OutboundRequest::default();
+    wire::tools_call_id(
+        &mut request,
+        &wire::ToolsCall {
+            url,
+            key: &key,
+            arguments: &admitted.arguments,
+            request_id: &crate::raw::Raw::of(&id),
+            authorization: None,
+            advertise: advertised(admitted, def),
+            continuation: continuation.as_ref(),
+        },
+    );
+    Some(request)
 }
 
 /// A relayed call whose upstream leg failed before an answer (`reason`, in the previous release's

@@ -253,7 +253,16 @@ pub(crate) fn read_request(
         "resources/read",
         Some(&crate::codec::json(&params)),
     );
-    crate::client::jsonrpc::envelope(url, "resources/read", Some(&mapping.original), body, None)
+    let mut request = OutboundRequest::default();
+    crate::client::jsonrpc::envelope(
+        &mut request,
+        url,
+        "resources/read",
+        Some(&mapping.original),
+        body,
+        None,
+    );
+    request
 }
 
 /// The member's answer to the read, judged against the approved policy and answered under the published URI.

@@ -341,7 +341,9 @@ fn mirror_into(
                 name.push_str(PARAM_HEADER_PREFIX);
                 name.push_str(suffix);
                 name.make_ascii_lowercase();
-                mirror.push((name, crate::client::jsonrpc::encode_sentinel(text)));
+                let mut value = String::new();
+                crate::client::jsonrpc::write_sentinel(&mut value, text);
+                mirror.push((name, value));
             }
             None => mirror_into(definition, argument, depth + 1, mirror),
         }
