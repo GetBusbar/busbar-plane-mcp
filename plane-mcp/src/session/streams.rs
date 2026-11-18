@@ -154,6 +154,7 @@ impl Mcp {
         };
         wire::store_caller(
             out,
+            &mut s.scratch,
             &sessions::session_key(id),
             &rec.encode(),
             sessions::SESSION_TTL_S,
@@ -330,6 +331,7 @@ impl Mcp {
                 wire::body(out, &event)?;
                 wire::store_caller(
                     out,
+                    &mut s.scratch,
                     &held::event_key(&id, nonce, n),
                     &event,
                     held::REPLAY_TTL_S,

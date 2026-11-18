@@ -248,12 +248,13 @@ fn busy(id: &impl serde::Serialize) -> Refusal {
     }
 }
 
-/// A COMMIT of the operations `ops` writes, on this thread's reused buffer.
+/// A COMMIT of the operations `ops` writes, in the call's reused buffer `buf`.
 fn commit(
     out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
     ops: impl FnOnce(&mut crate::commit_writer::CommitWriter<'_>) -> Result<(), Fail>,
 ) -> Result<(), Fail> {
-    crate::commit_writer::with_writer(|w| {
+    crate::commit_writer::with_writer(buf, |w| {
         ops(w)?;
         w.finish(out, 1)
     })
@@ -273,7 +274,7 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
     t.settling = true;
     let end = end.kept();
     let bytes = tasks::document(&end.terminal()).unwrap_or_default();
-    let chunks = tasks::store_result(out, &t.id, &bytes)?;
+    let chunks = tasks::store_result(out, &mut s.scratch, &t.id, &bytes)?;
     let Some(local) = t.local.as_ref() else {
         return Ok(());
     };
@@ -281,7 +282,9 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
         chunks,
         ..local.state.moved(end.status(), at)
     };
-    commit(out, |w| tasks::transition_ops(w, &t.id, &t.own, next))?;
+    commit(out, &mut s.scratch, |w| {
+        tasks::transition_ops(w, &t.id, &t.own, next)
+    })?;
     t.local = Some(local.moved(next, Some(end.terminal())));
     answered_by_stage(s);
     respond_ack(s, out)
@@ -305,9 +308,11 @@ pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<
         }
     };
     t.settling = true;
-    tasks::store_park(out, &t.id, local.state.gen, &bytes)?;
+    tasks::store_park(out, &mut s.scratch, &t.id, local.state.gen, &bytes)?;
     let next = local.state.moved(Status::InputRequired, at);
-    commit(out, |w| tasks::transition_ops(w, &t.id, &t.own, next))?;
+    commit(out, &mut s.scratch, |w| {
+        tasks::transition_ops(w, &t.id, &t.own, next)
+    })?;
     t.local = Some(local.moved(next, None));
     answered_by_stage(s);
     respond_ack(s, out)
@@ -408,14 +413,16 @@ impl Mcp {
                 // A working task whose lease is gone: its runner's process is gone.
                 let end = End::Failed("the process running this task is gone".into()).kept();
                 let bytes = tasks::document(&end.terminal()).unwrap_or_default();
-                let chunks = tasks::store_result(out, &id, &bytes)?;
+                let chunks = tasks::store_result(out, &mut s.scratch, &id, &bytes)?;
                 let next = State {
                     chunks,
                     ..task.state.moved(Status::Failed, now)
                 };
                 let after = task.moved(next, Some(end.terminal()));
                 let body = crate::answer::complete_typed(&rpc_id, &after.detailed().complete());
-                commit(out, |w| tasks::transition_ops(w, &id, &task.raw, next))?;
+                commit(out, &mut s.scratch, |w| {
+                    tasks::transition_ops(w, &id, &task.raw, next)
+                })?;
                 self.task_commit(s, Then::Answer(body), Some(task));
                 Ok(())
             }
@@ -423,7 +430,9 @@ impl Mcp {
                 if task.status().is_terminal() {
                     return self.task_ack(s, out, true);
                 }
-                commit(out, |w| tasks::cancel_ops(w, &id, &task, now))?;
+                commit(out, &mut s.scratch, |w| {
+                    tasks::cancel_ops(w, &id, &task, now)
+                })?;
                 self.task_commit(s, Then::Cancelled, Some(task));
                 Ok(())
             }
@@ -435,7 +444,7 @@ impl Mcp {
                     .and_then(|p| crate::checks::member(p.as_bytes(), "inputResponses"))
                     .filter(|r| r.first() == Some(&b'{'))
                     .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
-                let update = crate::commit_writer::with_writer(|w| {
+                let update = crate::commit_writer::with_writer(&mut s.scratch, |w| {
                     let update = tasks::plan_update(w, &task, &responses, now)?;
                     if matches!(update, Update::Commit { .. }) {
                         w.finish(out, 1)?;
@@ -489,7 +498,13 @@ impl Mcp {
         let (id, rpc_id) = (t.id.clone(), t.rpc_id.clone());
         if cancelled {
             let row = call::AuditRow::task_cancel(&id);
-            wire::audit(out, plane::AUDIT_APPLIED, row.action, &row.resource)?;
+            wire::audit(
+                out,
+                &mut s.scratch,
+                plane::AUDIT_APPLIED,
+                row.action,
+                &row.resource,
+            )?;
         }
         s.answer(out, 200, &done(&rpc_id))
     }
@@ -666,7 +681,7 @@ impl Mcp {
         if let Some((round, asks)) = first {
             let park = Park::asks(round, asks, run);
             match park.kept() {
-                Ok(bytes) => tasks::store_park(out, &id, 1, &bytes)?,
+                Ok(bytes) => tasks::store_park(out, &mut s.scratch, &id, 1, &bytes)?,
                 Err(bytes) => {
                     let refusal = Refusal {
                         status: 503,
@@ -679,7 +694,9 @@ impl Mcp {
                 }
             }
         }
-        commit(out, |w| tasks::start_ops(w, &id, &state, &meta, !parked))?;
+        commit(out, &mut s.scratch, |w| {
+            tasks::start_ops(w, &id, &state, &meta, !parked)
+        })?;
         let mut t = TaskCall::new(id.clone(), None, admitted.id.clone(), Ack::Created);
         t.runner = !parked;
         t.own = state.bytes();
@@ -705,6 +722,7 @@ impl Mcp {
         };
         self.record_line(
             out,
+            &mut s.scratch,
             &call::task_line(&admitted.entry, busbar_contract::vocab::REASON_TASK_CREATED),
         )?;
         if parked {
@@ -725,7 +743,15 @@ impl Mcp {
         wire::forward(out, &admitted.entry.server, false)?;
         crate::keybuf::with(
             format_args!("mcp_tool:{}", admitted.entry.namespaced),
-            |resource| wire::audit(out, plane::AUDIT_APPLIED, "mcp_tool.call", resource),
+            |resource| {
+                wire::audit(
+                    out,
+                    &mut s.scratch,
+                    plane::AUDIT_APPLIED,
+                    "mcp_tool.call",
+                    resource,
+                )
+            },
         )?;
         s.admitted = Some(admitted.clone());
         s.stage = Stage::Forwarded;
@@ -806,7 +832,7 @@ impl Mcp {
     ) -> Result<(), Fail> {
         match settled {
             call::Settled::Answer { line, .. } => {
-                self.record_line(out, &line)?;
+                self.record_line(out, &mut s.scratch, &line)?;
                 let end = match leg {
                     call::Leg::Done(result) => {
                         self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
@@ -853,7 +879,7 @@ impl Mcp {
         tasks::with_prefix(&t.id, |prefix| wire::lookup_caller(out, prefix))?;
         let now = h.mono_ns();
         if now >= t.lease_due_ns {
-            tasks::store_lease(out, &t.id)?;
+            tasks::store_lease(out, &mut s.scratch, &t.id)?;
             t.lease_due_ns = now.saturating_add(tasks::RUN_LEASE_MS * 1_000_000 / 3);
         }
         Ok(())

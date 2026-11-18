@@ -167,13 +167,14 @@ impl Mcp {
 
     /// The call rode a session the ladder keeps: its record (in the caller's scope) is written, or its idle
     /// clock renewed, for the caller's next call to the member.
-    fn keep_session(s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn keep_session(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let (Some(climb), Some(admitted)) = (s.ladder.as_ref(), s.admitted.as_ref()) else {
             return Ok(());
         };
         if let Some((revision, session)) = climb.kept() {
             crate::wire::store_caller(
                 out,
+                &mut s.scratch,
                 &ladder::kept_key(&admitted.entry.server),
                 &ladder::kept_value(revision, session),
                 ladder::KEPT_TTL_S,

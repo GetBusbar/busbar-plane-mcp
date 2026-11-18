@@ -367,16 +367,14 @@ pub(crate) fn with_prefix<R>(id: &str, f: impl FnOnce(&str) -> R) -> R {
 /// # Errors
 ///
 /// A record the host's buffer cannot take.
-pub(crate) fn store_lease(out: &mut Out<'_>, id: &str) -> Result<(), Fail> {
-    crate::commit_writer::with_buf(|buf| {
-        crate::commit_writer::store_caller_key(
-            out,
-            buf,
-            format_args!("task/{id}/lease"),
-            &[],
-            RUN_LEASE_MS / 1000,
-        )
-    })
+pub(crate) fn store_lease(out: &mut Out<'_>, buf: &mut Vec<u8>, id: &str) -> Result<(), Fail> {
+    crate::commit_writer::store_caller_key(
+        out,
+        buf,
+        format_args!("task/{id}/lease"),
+        &[],
+        RUN_LEASE_MS / 1000,
+    )
 }
 
 /// One record: key and value.
@@ -402,8 +400,13 @@ pub fn document(value: &impl Serialize) -> Result<Vec<u8>, usize> {
 /// # Errors
 ///
 /// A record the host's buffer cannot take.
-pub(crate) fn store_result(out: &mut Out<'_>, id: &str, bytes: &[u8]) -> Result<u32, Fail> {
-    store_chunks(out, bytes, |n| ChunkKey(id, n), TASK_TTL_MS / 1000)
+pub(crate) fn store_result(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    id: &str,
+    bytes: &[u8],
+) -> Result<u32, Fail> {
+    store_chunks(out, buf, bytes, |n| ChunkKey(id, n), TASK_TTL_MS / 1000)
 }
 
 /// STORE the park document `bytes` of generation `gen` of task `id` in chunks, in the caller's scope.
@@ -411,9 +414,16 @@ pub(crate) fn store_result(out: &mut Out<'_>, id: &str, bytes: &[u8]) -> Result<
 /// # Errors
 ///
 /// A record the host's buffer cannot take.
-pub(crate) fn store_park(out: &mut Out<'_>, id: &str, gen: u64, bytes: &[u8]) -> Result<(), Fail> {
+pub(crate) fn store_park(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    id: &str,
+    gen: u64,
+    bytes: &[u8],
+) -> Result<(), Fail> {
     store_chunks(
         out,
+        buf,
         bytes,
         |n| ParkKey(id, gen, n),
         ACTIVE_TASK_ABANDON_MS / 1000,
@@ -424,19 +434,18 @@ pub(crate) fn store_park(out: &mut Out<'_>, id: &str, gen: u64, bytes: &[u8]) ->
 /// `bytes` stored in records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`: how many.
 fn store_chunks<K: fmt::Display>(
     out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
     bytes: &[u8],
     key: impl Fn(u32) -> K,
     ttl_s: u64,
 ) -> Result<u32, Fail> {
-    crate::commit_writer::with_buf(|buf| {
-        let mut count = 0u32;
-        for chunk in bytes.chunks(RESULT_CHUNK_BYTES) {
-            let key = key(count);
-            crate::commit_writer::store_caller_key(out, buf, format_args!("{key}"), chunk, ttl_s)?;
-            count += 1;
-        }
-        Ok(count)
-    })
+    let mut count = 0u32;
+    for chunk in bytes.chunks(RESULT_CHUNK_BYTES) {
+        let key = key(count);
+        crate::commit_writer::store_caller_key(out, buf, format_args!("{key}"), chunk, ttl_s)?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// `value`'s bytes cut into records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`.

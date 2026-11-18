@@ -2,11 +2,10 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE COMMIT WRITER: a COMMIT (or one STORE) written operation by operation, each key formatted
-//! straight into the record body, in a buffer the thread reuses. It writes the bytes
+//! straight into the record body, in the call's reused buffer (`Call::scratch`). It writes the bytes
 //! `wire::commit_ops` (deleted, its last caller gone) wrote from owned `String` keys and a `Vec<Op>`; a test
 //! holds this writer to the bytes it wrote (and `wire_record_pins` to the joined-buffer bytes before that). The one commit writer.
 
-use std::cell::Cell;
 use std::fmt::{self, Write as _};
 
 use busbar_plugin_abi::fail::Fail;
@@ -17,22 +16,9 @@ use busbar_plugin_abi::records::{
 
 use crate::tool_tasks::Ops;
 
-thread_local! {
-    static BUF: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
-}
-
-/// Run `f` over this thread's reused record buffer: taken for the call and put back after it, so a nested
-/// call simply starts from an empty one (as `keybuf::with`).
-pub(crate) fn with_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    let mut buf = BUF.with(Cell::take);
-    let out = f(&mut buf);
-    BUF.with(|slot| slot.set(buf));
-    out
-}
-
-/// Run `f` over a commit writer on this thread's reused buffer.
-pub(crate) fn with_writer<R>(f: impl FnOnce(&mut CommitWriter<'_>) -> R) -> R {
-    with_buf(|buf| f(&mut CommitWriter::new(buf)))
+/// Run `f` over a commit writer on `buf`, the call's reused buffer (`Call::scratch`).
+pub(crate) fn with_writer<R>(buf: &mut Vec<u8>, f: impl FnOnce(&mut CommitWriter<'_>) -> R) -> R {
+    f(&mut CommitWriter::new(buf))
 }
 
 /// A byte buffer that formatted text is written into.
