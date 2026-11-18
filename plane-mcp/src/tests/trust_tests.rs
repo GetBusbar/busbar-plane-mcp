@@ -4,7 +4,7 @@
 //! The trust surface's derivations: the digest, the observation, the state, the changes
 //! queue and the views.
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_contract::json::{json, Value};
 
 use super::*;
 
@@ -255,7 +255,6 @@ mod reference {
     use super::super::{KernelItem, Observation, Sighting, State};
     use crate::tools_config::McpServerDefCfg;
     use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Value};
-    use busbar_contract::redacted::sha256_hex;
     use std::collections::BTreeMap;
 
     /// THE OBSERVATION a `tools/list` result carries, or why it is not one. Strict about the shape: a

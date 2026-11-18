@@ -12,7 +12,8 @@ use busbar_plugin_abi::records::{
 };
 
 use super::CommitWriter;
-use crate::tool_tasks::{Op, Ops, Pred};
+use crate::tests::commit_ops::{Op, Pred};
+use crate::tool_tasks::Ops;
 
 fn len32(n: usize) -> Result<u32, Fail> {
     u32::try_from(n).map_err(|_| Fail::unsupported())

@@ -23,7 +23,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use busbar_contract::json::Value;
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane;
@@ -156,7 +155,7 @@ impl Mcp {
         }
         // A held stream like any other: past its owner's quota it is refused, and no other is ended for it.
         let Some(slot) = self.streams.hold(&s.principal) else {
-            let refusal = self.streams.refusal_for(&s.principal, Some(id.clone()));
+            let refusal = self.streams.refusal_for(&s.principal, Some(id));
             return s.refuse(out, &refusal);
         };
         // On HTTP the session is the subscription: its response is the stream, its keys the uris it watches.

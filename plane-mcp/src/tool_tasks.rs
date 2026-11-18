@@ -1143,27 +1143,6 @@ pub fn not_kept(what: &str, bytes: usize) -> String {
     )
 }
 
-/// A predicate of a [`Op::Pred`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Pred {
-    /// The key holds nothing.
-    Absent,
-    /// The key holds exactly these bytes.
-    Equals(Vec<u8>),
-}
-
-/// One operation of a `COMMIT`, every key in the caller's scope. Predicates come first. (What `Ops` writers
-/// are held to: `wire::commit_ops`' input, until the lane that owns `wire.rs` deletes it.)
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Op {
-    /// Hold only if the key satisfies the predicate.
-    Pred(String, Pred),
-    /// Write `value` under the key, expiring after `ttl_s` seconds.
-    Put(String, Vec<u8>, u64),
-    /// Delete the key.
-    Del(String),
-}
-
 /// WHERE A COMMIT'S OPERATIONS ARE WRITTEN: each key (and a formatted value) is handed over as format
 /// arguments, so a writer formats it straight into the record it is building
 /// ([`crate::commit_writer::CommitWriter`]) and no key is a `String` of its own.

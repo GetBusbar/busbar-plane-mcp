@@ -14,6 +14,8 @@ mod admin_tests;
 mod apps_flow_tests;
 /// A stdio member's own requests while a call is outstanding (C-MCP-CHANNEL).
 mod child_tests;
+/// The operation lists a COMMIT was once written from: the commit-writer tests' oracle input.
+pub(crate) mod commit_ops;
 /// The caller-connection verbs over core's CONNECT (C-MCP-CONNECT).
 mod connect_tests;
 /// The declared describe tables and the diagnostics catalog file.

@@ -5,6 +5,7 @@
 //! each key and value was joined into a fresh buffer first (`commit_ops`, before the swap).
 
 use super::CommitWriter;
+use crate::tool_tasks::Ops as _;
 use busbar_plugin_abi::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
@@ -58,7 +59,7 @@ fn the_commit_tail_is_the_bytes_the_joined_buffers_wrote() {
         .put(format_args!("task/{}", "c333"), b"\x00value\xff", 3600)
         .unwrap();
     writer.del(format_args!("task/{}", "d4444")).unwrap();
-    assert_eq!(writer.tail_bytes(), oracle().as_bytes());
+    assert_eq!(writer.tail(), oracle().as_bytes());
 }
 
 #[test]
@@ -66,8 +67,8 @@ fn a_reused_buffer_leaves_nothing_of_the_last_commit() {
     let mut buffer = b"left over from the last commit".to_vec();
     let mut first = CommitWriter::new(&mut buffer);
     first.put(format_args!("k{}", 1), b"v", 1).unwrap();
-    let once = first.tail_bytes().to_vec();
+    let once = first.tail().to_vec();
     let mut second = CommitWriter::new(&mut buffer);
     second.put(format_args!("k{}", 1), b"v", 1).unwrap();
-    assert_eq!(second.tail_bytes(), once.as_slice());
+    assert_eq!(second.tail(), once.as_slice());
 }

@@ -3,8 +3,8 @@
 
 //! THE COMMIT WRITER: a COMMIT (or one STORE) written operation by operation, each key formatted
 //! straight into the record body, in a buffer the thread reuses. It writes the bytes
-//! `wire::commit_ops` and `wire::store_caller` write from owned `String` keys and `Vec<Op>`; a test
-//! holds it to them. `wire::commit_ops` goes when its last caller does.
+//! `wire::commit_ops` (deleted, its last caller gone) wrote from owned `String` keys and a `Vec<Op>`; a test
+//! holds this writer to the bytes it wrote (and `wire_record_pins` to the joined-buffer bytes before that). The one commit writer.
 
 use std::cell::Cell;
 use std::fmt::{self, Write as _};
@@ -236,3 +236,7 @@ pub(crate) fn store_caller_key(
 #[cfg(test)]
 #[path = "tests/commit_writer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/wire_record_pins.rs"]
+mod wire_record_pins;

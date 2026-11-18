@@ -14,6 +14,7 @@ use serde::Serialize;
 
 use super::*;
 use crate::ask::CallerAsk;
+use crate::tests::commit_ops::{Op, Pred};
 use crate::tools_config::{AskEntryCfg, TaskSupport};
 
 /// The tree of anything the module writes (the tests assert on members).
