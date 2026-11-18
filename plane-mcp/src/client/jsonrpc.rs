@@ -50,7 +50,7 @@ pub struct AdvertisedCaps {
 /// A call whose complete stdio identity may be a JSON-RPC string instead of a legacy number.
 pub fn tools_call_id(
     url: &str,
-    key: &ToolKey,
+    key: &ToolKey<'_>,
     arguments: &Value,
     request_id: &Value,
     authorization: Option<&str>,

@@ -59,7 +59,7 @@ pub(super) struct Ses {
 }
 
 impl Ses {
-    fn new(h: &Host) -> Self {
+    fn new(h: &Host, now_ns: u64) -> Self {
         Ses {
             id: String::new(),
             carriage: Carriage::Endpoint,
@@ -74,7 +74,7 @@ impl Ses {
                 .map(|b| sessions::hex(&b))
                 .unwrap_or_default(),
             seq: 0,
-            now_ns: h.now_ns(),
+            now_ns,
             stream: None,
         }
     }
@@ -220,7 +220,7 @@ impl Mcp {
             Arrival::Rejected(refusal) => call.refuse(out, &refusal)?,
             Arrival::Notice => call.direct(out, STATUS_ACCEPTED, &[])?,
             Arrival::Open { id, requested } => {
-                let mut ses = Ses::new(h);
+                let mut ses = Ses::new(h, call.wall_ns);
                 ses.opening = Some(Opening {
                     id,
                     revision: revision::negotiate(requested.as_deref()),
@@ -241,7 +241,7 @@ impl Mcp {
                 header,
                 then,
             } => {
-                let mut ses = Ses::new(h);
+                let mut ses = Ses::new(h, call.wall_ns);
                 ses.id = id;
                 ses.carriage = carriage;
                 ses.header = header;
@@ -395,7 +395,7 @@ impl Mcp {
             },
         )?;
         self.stream_adopt(call, slot, id.clone(), h.mono_ns());
-        let mut ses = Ses::new(h);
+        let mut ses = Ses::new(h, call.wall_ns);
         ses.id = id;
         ses.stream = Some(Stream { armed: true });
         call.ses = Some(ses);
@@ -558,7 +558,7 @@ impl Mcp {
         value: Value,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        s.fields.retain(|(name, _)| !name.starts_with("mcp-"));
+        s.fields.truncate(s.mirrored_at);
         if value.get("method").and_then(Value::as_str) == Some(crate::codec::METHOD_TOOLS_CALL) {
             let schema = json::pointer(&value, "/params/name")
                 .and_then(Value::as_str)

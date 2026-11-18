@@ -171,9 +171,9 @@ fn well_formed(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The host's wall clock in Unix milliseconds.
-fn wall_ms(h: &Host) -> u64 {
-    h.now_ns() / 1_000_000
+/// The host's wall clock in Unix milliseconds, as this op read it at its entry.
+fn wall_ms(s: &Call) -> u64 {
+    s.wall_ns / 1_000_000
 }
 
 /// A `-32602` refusal.
@@ -335,14 +335,9 @@ impl Mcp {
     }
 
     /// The task is read: decide the verb.
-    pub(crate) fn task_read_done(
-        &self,
-        h: &Host,
-        s: &mut Call,
-        out: &mut Out<'_>,
-    ) -> Result<(), Fail> {
+    pub(crate) fn task_read_done(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let params = s.params.clone();
-        let now = wall_ms(h);
+        let now = wall_ms(s);
         let Some(t) = s.task.as_mut() else {
             return Ok(());
         };
@@ -587,7 +582,7 @@ impl Mcp {
             return s.refuse(out, &refusal);
         };
         let id = URL_SAFE_NO_PAD.encode(random);
-        let now = wall_ms(h);
+        let now = wall_ms(s);
         let run = run_params(&admitted, s.params.as_ref());
         let rounds =
             tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);

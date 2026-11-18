@@ -188,10 +188,6 @@ pub struct ChildLeg {
 /// Why a presented `requestState` was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejected {
-    /// Not the form this plane writes.
-    Malformed,
-    /// The seal did not verify.
-    BadSignature,
     /// Past its window.
     Expired,
     /// Sealed for another principal.
@@ -211,8 +207,6 @@ impl Rejected {
     #[must_use]
     pub fn audit_reason(self) -> &'static str {
         match self {
-            Rejected::Malformed => "state_malformed",
-            Rejected::BadSignature => "state_bad_signature",
             Rejected::Expired => "state_expired",
             Rejected::WrongPrincipal => "state_wrong_principal",
             Rejected::WrongRequest => "state_wrong_request",
@@ -301,7 +295,7 @@ pub trait Seal {
     ///
     /// # Errors
     ///
-    /// [`Rejected::Malformed`] or [`Rejected::BadSignature`].
+    /// [`Rejected::AlreadySpent`] for a state it does not hold (unknown, spent or expired).
     fn open(&mut self, blob: &str) -> Result<AskState, Rejected>;
     /// A fresh nonce; `None` when no randomness is reachable.
     fn nonce(&mut self) -> Option<String>;
@@ -370,11 +364,6 @@ pub enum AskRefusal {
         /// The capability.
         capability: String,
     },
-    /// The host's clock could not be read: the state's window can be neither stamped nor judged.
-    ClockUnavailable {
-        /// The capability.
-        capability: String,
-    },
 }
 
 impl AskRefusal {
@@ -388,7 +377,6 @@ impl AskRefusal {
             AskRefusal::Unsolicited { .. } => "ask_unsolicited_state",
             AskRefusal::Unanswered { .. } => "ask_unanswered",
             AskRefusal::NoSealer { .. } => "ask_no_sealer",
-            AskRefusal::ClockUnavailable { .. } => "ask_clock_unavailable",
         }
     }
 
@@ -461,13 +449,6 @@ impl std::fmt::Display for AskRefusal {
                 f,
                 "the retry of `{capability}` answered none of the requested inputs (expected \
                  `{missing}`)."
-            ),
-            AskRefusal::ClockUnavailable { capability } => write!(
-                f,
-                "`{capability}` is configured to request input, but the host's clock could not be \
-                 read, so the window of the `requestState` the protocol requires can be neither \
-                 stamped nor checked. The call is refused rather than served with a state judged \
-                 at no time."
             ),
             AskRefusal::NoSealer { capability } => write!(
                 f,

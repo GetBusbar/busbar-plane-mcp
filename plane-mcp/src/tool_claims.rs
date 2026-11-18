@@ -3,9 +3,6 @@
 
 //! The carriers and paths this plane serves.
 
-/// The transport a locally launched server speaks over.
-pub const CARRIER_STDIO: &str = "stdio";
-
 /// The ONE path this protocol is served at. Fixed, not operator-configurable: a configured address
 /// naming any other path is refused at validation (CG-17), and the validation reads this constant.
 pub const DEFAULT_MOUNT: &str = "/mcp";

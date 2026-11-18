@@ -9,4 +9,3 @@
 pub mod compat;
 pub mod jsonrpc;
 pub mod peer;
-pub mod verb;

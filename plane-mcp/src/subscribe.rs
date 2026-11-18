@@ -61,17 +61,17 @@ const KINDS: [(&str, &str); 3] = [
 
 /// What a caller asked for, and what it is given: the subscription filter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Filter {
+struct Filter {
     /// `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`.
-    pub lists: [bool; 3],
+    lists: [bool; 3],
     /// `resourceSubscriptions`; `None` = the category is not in it.
-    pub resources: Option<Vec<String>>,
+    resources: Option<Vec<String>>,
 }
 
 impl Filter {
     /// The filter as the wire carries it.
     #[must_use]
-    pub fn render(&self) -> Value {
+    fn render(&self) -> Value {
         let mut out = Map::new();
         for (on, (key, _)) in self.lists.iter().zip(KINDS) {
             if *on {

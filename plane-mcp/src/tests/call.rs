@@ -198,7 +198,7 @@ fn an_unknown_and_an_ungranted_tool_read_the_same_and_log_apart() {
 
 #[test]
 fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
-    let cases: [(Trust, Option<(u32, &str)>); 8] = [
+    let cases: [(Trust, Option<(u32, &str)>); 7] = [
         (Trust::Verdict(super::DISTRUST_NONE), None),
         (
             Trust::Verdict(super::DISTRUST_UNKNOWN_ITEM),
@@ -224,10 +224,6 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             Trust::Verdict(u64::from(busbar_plugin_abi::plane::DISTRUST_UNKNOWN)),
             Some((403, "not_serving")),
         ),
-        (
-            Trust::Unreached("down".to_string()),
-            Some((200, "upstream_failed")),
-        ),
     ];
     for (trust, want) in cases {
         let mut asked = Vec::new();
@@ -239,7 +235,7 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             &everyone,
             &mut |entry: &ToolEntry| {
                 asked.push((entry.server.clone(), entry.tool.clone()));
-                trust.clone()
+                trust
             },
             &mut proceed,
         );
@@ -252,15 +248,6 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             None => {
                 go(admission);
             }
-            Some((200, reason)) => match admission {
-                Admission::Unreached(body, line) => {
-                    let body: Value = busbar_contract::json::parse(&body).expect("json");
-                    assert_eq!(body["result"]["isError"], json!(true), "a tool error");
-                    assert_eq!(line.reason, reason);
-                    assert_eq!(line.outcome, "refused", "never sent");
-                }
-                other => panic!("the unreached call is a tool error: {other:?}"),
-            },
             Some((status, reason)) => {
                 let (r, line) = refused(admission);
                 assert_eq!(r.status, status, "{trust:?}");
@@ -534,10 +521,10 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
 
 #[test]
 fn the_target_is_the_urls_path_and_query() {
-    assert_eq!(path_of("https://h.example"), "/");
-    assert_eq!(path_of("https://h.example/a/b"), "/a/b");
-    assert_eq!(path_of("https://h.example/a?x=1"), "/a?x=1");
-    assert_eq!(path_of("https://h.example?x=1"), "/?x=1");
+    assert_eq!(into_path("https://h.example".to_string()), "/");
+    assert_eq!(into_path("https://h.example/a/b".to_string()), "/a/b");
+    assert_eq!(into_path("https://h.example/a?x=1".to_string()), "/a?x=1");
+    assert_eq!(into_path("https://h.example?x=1".to_string()), "/?x=1");
 }
 
 #[test]

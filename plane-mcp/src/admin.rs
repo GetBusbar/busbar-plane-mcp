@@ -261,10 +261,11 @@ pub(crate) fn listing_sighting(status: u32, raw: &[u8], sse: bool, sent_id: &Val
     }
 }
 
+/// Each tool's name and 32-byte digest, in name order.
+pub(crate) type ToolDigests = Vec<(String, [u8; 32])>;
+
 /// What a sighting tells the trust book: the whole listing's hash and each tool's digest, name order.
-pub(crate) fn sight_payload(
-    observation: &Observation,
-) -> Option<([u8; 32], Vec<(String, [u8; 32])>)> {
+pub(crate) fn sight_payload(observation: &Observation) -> Option<([u8; 32], ToolDigests)> {
     let catalogue = digest_bytes(&trust::catalogue_hash(observation))?;
     let items = observation
         .capabilities

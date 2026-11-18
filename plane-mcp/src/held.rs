@@ -39,11 +39,6 @@ pub(crate) const REPLAY_TTL_S: u64 = 300;
 /// The longest stream nonce an event id may carry.
 const NONCE_MAX: usize = 32;
 
-/// The `id:` of event `n` of the stream `nonce`: `<nonce>-<n>`.
-pub(crate) fn event_id(nonce: &str, n: u64) -> String {
-    crate::cold::fmt(format_args!("{nonce}-{n}"))
-}
-
 /// A `Last-Event-ID` this plane wrote, read back: the stream's nonce and the last event the client saw.
 /// Anything else (another server's id, a tampered one) names no stream, and nothing is replayed for it.
 pub(crate) fn parse_event_id(text: &str) -> Option<(String, u64)> {
@@ -71,7 +66,8 @@ pub(crate) fn event_key(session: &str, nonce: &str, n: u64) -> String {
     crate::cold::fmt(format_args!("sev/{session}/{nonce}/{n:020}"))
 }
 
-/// One event of a held stream, as it is written and as it is kept for a replay: its `id:`, then the frame.
+/// One event of a held stream, as it is written and as it is kept for a replay: its `id:` (`<nonce>-<n>`),
+/// then the frame.
 pub(crate) fn event_bytes(frame: &Value, nonce: &str, n: u64) -> Vec<u8> {
     let mut out = Vec::new();
     write!(out, "id: {nonce}-{n}\nevent: message\ndata: ").ok();

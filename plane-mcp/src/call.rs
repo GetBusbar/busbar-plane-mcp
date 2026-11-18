@@ -294,9 +294,6 @@ pub enum Admission {
     Refused(Refusal, Option<CallLine>),
     /// Busbar asks its own caller first: the `input_required` answer and the call-log line.
     Asked(Vec<u8>, CallLine),
-    /// Answered here and never sent: the upstream-failure tool error of a call whose server the
-    /// door's live re-fetch could not reach, and the call-log line.
-    Unreached(Vec<u8>, CallLine),
 }
 
 /// A JSON-RPC error answer.
@@ -484,18 +481,13 @@ pub fn custom_param_mismatch(
     None
 }
 
-/// THE KERNEL'S TRUST VERDICT ON ONE TOOL, as the door read it on the route leg after its live
-/// re-fetch (route, re-fetch and sight, the kernel's Approve, serve). The door states
-/// facts and judges none: the verdict is `trust.serves`'s, and the only answer the door renders on
-/// its own is the fact that its re-fetch failed, which leaves nothing to sight.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// THE KERNEL'S TRUST VERDICT ON ONE TOOL, as the plane read it from the trust book core hands the
+/// request. The plane states facts and judges none: the verdict is `trust.serves`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trust {
     /// `trust.serves`'s answer for the tool's registration and trust key: [`DISTRUST_NONE`] (it
     /// serves) or the `DISTRUST_*` that refuses it.
     Verdict(u64),
-    /// The live re-fetch could not reach the server, with the reason: reported to the kernel as an
-    /// unreachable sighting (its last verdict stands), and the call fails as an upstream failure.
-    Unreached(String),
 }
 
 /// The refusal reason of a tool the server does not offer (the catalogue's own word).
@@ -512,17 +504,7 @@ fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Opti
             Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason)),
         )
     };
-    let code = match trust {
-        Trust::Verdict(code) => code,
-        Trust::Unreached(reason) => {
-            let why: String =
-                crate::cold::owned!("busbar could not reach it to verify its tool list: {reason}");
-            return Some(Admission::Unreached(
-                complete(id, upstream_failure_result(server, &why)),
-                CallLine::resolved(entry, vocab::OUTCOME_REFUSED, vocab::REASON_UPSTREAM_FAILED),
-            ));
-        }
-    };
+    let Trust::Verdict(code) = trust;
     Some(match code {
         DISTRUST_NONE => return None,
         DISTRUST_UNKNOWN_ITEM => Admission::Refused(
@@ -888,20 +870,8 @@ pub struct OutboundCall {
     pub body: Vec<u8>,
 }
 
-/// The path and query of `url`: everything from the first `/` after the authority, or `/`.
-#[must_use]
-pub fn path_of(url: &str) -> String {
-    let url = url.split('#').next().unwrap_or(url);
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    match rest.find(['/', '?']) {
-        Some(at) if rest[at..].starts_with('/') => crate::cold::text(&rest[at..]),
-        Some(at) => crate::cold::owned!("/{}", &rest[at..]),
-        None => crate::cold::text("/"),
-    }
-}
-
-/// [`path_of`] on a URL already owned: its own buffer cut down to the path and query in place,
-/// no copy made.
+/// The path and query of `url`: everything from the first `/` after the authority, or `/`; the
+/// URL's own buffer cut down in place, no copy made.
 pub(crate) fn into_path(mut url: String) -> String {
     if let Some(fragment) = url.find('#') {
         url.truncate(fragment);
@@ -1205,19 +1175,6 @@ pub enum AskRefusal {
         /// The cap.
         cap: u32,
     },
-    /// The deployment cannot seal the state the relayed ask is answered under (no signing key).
-    NoSealer {
-        /// The server.
-        server: String,
-    },
-    /// The ask could not be carried to the caller: the work handle a stdio child's ask is
-    /// correlated under could not be opened.
-    Unavailable {
-        /// The server.
-        server: String,
-        /// Why.
-        reason: String,
-    },
     /// A granted `sampling/createMessage` ask is larger than the operator's
     /// `tools.<server>.sampling_bounds` allow: refused by name, never relayed.
     SamplingBound {
@@ -1252,18 +1209,6 @@ impl std::fmt::Display for AskRefusal {
                  dispatch, and no further round is relayed. The cap is hard: an upstream that can \
                  ask indefinitely can amplify cost indefinitely. Raise `tools.{server}.max_input_required_rounds` only if this \
                  exchange genuinely needs more rounds."
-            ),
-            AskRefusal::NoSealer { server } => write!(
-                f,
-                "MCP server `{server}` asked for input that would be relayed to you, but this \
-                 deployment has no `auth.signing_key` and cannot seal the `requestState` a relayed \
-                 ask is answered under. The ask is refused rather than relayed with unprotected \
-                 state."
-            ),
-            AskRefusal::Unavailable { server, reason } => write!(
-                f,
-                "the ask MCP server `{server}` made could not be relayed to busbar's caller: \
-                 {reason}"
             ),
             AskRefusal::SamplingBound {
                 server,
@@ -1304,8 +1249,6 @@ impl AskRefusal {
             AskRefusal::Malformed { .. } => "ask_malformed",
             AskRefusal::Ungranted { .. } => "ask_ungranted",
             AskRefusal::RoundCapExceeded { .. } => "ask_round_cap",
-            AskRefusal::NoSealer { .. } => "ask_no_sealer",
-            AskRefusal::Unavailable { .. } => "ask_unavailable",
             AskRefusal::SamplingBound { .. } => "sampling_bound_exceeded",
         }
     }

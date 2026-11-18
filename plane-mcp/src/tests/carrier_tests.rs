@@ -167,10 +167,14 @@ fn a_carrier_drives_a_bounded_number_of_asks() {
 #[test]
 fn a_cancel_drops_the_asks_of_its_request() {
     let carriers = Carriers::default();
-    carriers.liven(5, (original(), fallback(), 0), &input_required(), 0);
+    assert!(carriers
+        .liven(5, (original(), fallback(), 0), &input_required(), 0)
+        .is_some());
     let mut other = original();
     other["id"] = json!("call-1");
-    carriers.liven(5, (other, fallback(), 0), &input_required(), 0);
+    assert!(carriers
+        .liven(5, (other, fallback(), 0), &input_required(), 0)
+        .is_some());
     assert!(carriers.cancel(5, &json!("call-0")));
     assert!(!carriers.cancel(5, &json!("call-0")), "once");
     assert!(
@@ -216,7 +220,9 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
         panic!("the acknowledgement is first");
     };
     assert_eq!(ack[0]["method"], crate::subscribe::ACKNOWLEDGED);
-    assert!(carriers.subscribe(1, listen, everything.clone()));
+    assert!(carriers
+        .subscribe_watched(1, listen, everything.clone(), Default::default())
+        .is_some());
 
     assert!(
         carriers.tick(1, &first, &|_| false).is_empty(),
@@ -260,10 +266,14 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     let params = json!({ "notifications": { "toolsListChanged": true } });
     for n in 0..MAX_SUBSCRIPTIONS {
         let listen = Box::new(Listen::open(Some(&params), json!(n), 0, |_| false).expect("opens"));
-        assert!(carriers.subscribe(1, listen, Default::default()));
+        assert!(carriers
+            .subscribe_watched(1, listen, Default::default(), Default::default())
+            .is_some());
     }
     let listen = Box::new(Listen::open(Some(&params), json!("late"), 0, |_| false).expect("opens"));
-    assert!(!carriers.subscribe(1, listen, Default::default()));
+    assert!(carriers
+        .subscribe_watched(1, listen, Default::default(), Default::default())
+        .is_none());
 }
 
 /// (d) The end of a carrier drops everything it held, and only its own; the instance holds a bounded number
@@ -320,12 +330,16 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
 
     // Hidden when it opened and hidden on the tick: nothing changed.
     let carriers = Carriers::default();
-    assert!(carriers.subscribe(1, open(&hide_stat), everything.clone()));
+    assert!(carriers
+        .subscribe_watched(1, open(&hide_stat), everything.clone(), Default::default())
+        .is_some());
     assert!(carriers.tick(1, &cat, &hide_stat).is_empty());
 
     // Listed when it opened and hidden on the tick: the list the caller can read changed.
     let carriers = Carriers::default();
-    assert!(carriers.subscribe(1, open(&|_| false), everything.clone()));
+    assert!(carriers
+        .subscribe_watched(1, open(&|_| false), everything.clone(), Default::default())
+        .is_some());
     let owed = carriers.tick(1, &cat, &hide_stat);
     assert_eq!(owed.len(), 1);
     assert_eq!(

@@ -276,8 +276,6 @@ pub struct LiveAsk {
     pub round: u32,
     /// When the ask in flight lapses, on the host's monotonic clock.
     pub deadline_ns: u64,
-    /// Failed attempts to emit the terminal fallback, bounded to three driver ticks.
-    pub fallback_attempts: u8,
 }
 
 impl LiveAsk {
@@ -310,7 +308,6 @@ impl LiveAsk {
             state,
             round,
             deadline_ns: 0,
-            fallback_attempts: 0,
         })
     }
 

@@ -67,7 +67,7 @@ fn wire_bytes(req: &crate::client::jsonrpc::OutboundRequest) -> Vec<u8> {
 }
 
 /// A routing key for a valid test server and tool.
-fn tkey(server: &str, tool: &str) -> crate::identity::ToolKey {
+fn tkey<'a>(server: &'a str, tool: &'a str) -> crate::identity::ToolKey<'a> {
     let server = crate::identity::ServerId::new(server).expect("test server id must be valid");
     crate::identity::ToolKey::new(server, tool).expect("test tool key must be valid")
 }

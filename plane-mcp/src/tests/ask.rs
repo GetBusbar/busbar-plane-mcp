@@ -37,8 +37,9 @@ impl Seal for Plain {
         ))
     }
     fn open(&mut self, blob: &str) -> Result<AskState, Rejected> {
-        let body = blob.strip_prefix(MARK).ok_or(Rejected::BadSignature)?;
-        busbar_contract::json::parse_str(body).map_err(|_| Rejected::Malformed)
+        // As the record seal: a state it does not hold is one refusal (unknown, spent or expired).
+        let body = blob.strip_prefix(MARK).ok_or(Rejected::AlreadySpent)?;
+        busbar_contract::json::parse_str(body).map_err(|_| Rejected::AlreadySpent)
     }
     fn nonce(&mut self) -> Option<String> {
         self.next += 1;
@@ -248,7 +249,7 @@ fn state_for_another_caller_or_request_is_refused_as_tampered() {
     ) else {
         panic!("refused");
     };
-    assert_eq!(r.audit_reason(), "state_bad_signature");
+    assert_eq!(r.audit_reason(), "state_already_spent");
 }
 
 #[test]
@@ -511,7 +512,7 @@ fn a_childs_relayed_ask_is_answered_whole_by_the_caller_and_spent_once() {
     };
     assert_eq!(
         decide(&[], 3, &caps(), forged, bind("k"), "d", Some(&mut seal)),
-        AskDecision::Refuse(AskRefusal::StateRejected(Rejected::BadSignature)),
+        AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent)),
         "a forged state is explicitly rejected"
     );
 }

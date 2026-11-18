@@ -96,7 +96,7 @@ fn an_http_target_never_carries_the_url_fragment() {
         ("https://up.example#private", "/"),
         ("https://up.example?x=1#private", "/?x=1"),
     ] {
-        assert_eq!(path_of(url), target);
+        assert_eq!(into_path(url.to_string()), target);
     }
 }
 

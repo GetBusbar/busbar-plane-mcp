@@ -8,7 +8,7 @@ use crate::identity::{NameError, ServerId, ToolKey};
 #[test]
 fn a_server_id_containing_the_separator_is_refused() {
     let err = ServerId::new("file_system").expect_err("`_` in a server id must be refused");
-    assert_eq!(err, NameError::ServerIdHasSeparator("file_system".into()));
+    assert_eq!(err, NameError::ServerIdHasSeparator("file_system"));
 
     let msg = err.to_string();
     assert!(

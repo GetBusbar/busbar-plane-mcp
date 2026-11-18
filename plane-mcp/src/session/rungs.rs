@@ -65,7 +65,7 @@ impl Mcp {
     }
 
     /// Core's pieces on one of the ladder's own exchanges (`initialize`, the notification, the DELETE).
-    pub(super) fn from_rung(
+    pub(super) fn piece_from_rung(
         &self,
         h: &Host,
         s: &mut Call,
@@ -212,7 +212,7 @@ impl Mcp {
 impl Mcp {
     /// Core's pieces on the `2024-11-05` link: the stream's head and events (the address, then each answer),
     /// and the POSTs' own endings, whose answers say nothing but whether they were taken.
-    pub(super) fn from_link(
+    pub(super) fn piece_from_link(
         &self,
         h: &Host,
         s: &mut Call,

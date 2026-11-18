@@ -275,7 +275,7 @@ pub fn run_key(id: &str, gen: u64) -> String {
 
 /// The key of chunk `n` of task `id`'s terminal value: ordered, so a listing reads them back in order.
 #[must_use]
-pub fn chunk_key(id: &str, n: u32) -> String {
+fn chunk_key(id: &str, n: u32) -> String {
     format!("task/{id}/r/{n:04}")
 }
 

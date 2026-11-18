@@ -195,13 +195,6 @@ impl Carriers {
         .unwrap_or(false)
     }
 
-    /// Hold a subscription on carrier `id`, entitled under `grants`. Whether it was held.
-    #[must_use]
-    pub fn subscribe(&self, id: u64, listen: Box<Listen>, grants: BTreeMap<String, bool>) -> bool {
-        self.subscribe_watched(id, listen, grants, BTreeSet::new())
-            .is_some()
-    }
-
     /// Hold a subscription on carrier `id`, entitled under `grants` and hiding `hidden` (the trust book's
     /// verdicts its opening read): its number, which its watcher re-grants it by, or `None` past a bound.
     #[must_use]

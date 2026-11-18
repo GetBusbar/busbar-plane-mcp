@@ -5,7 +5,6 @@
 //! (generated from rmcp's own model; it moved here from busbar's `qa/`).
 
 use crate::client::peer::{classify, ServerMessage};
-use crate::client::verb::UpstreamVerb;
 use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
 /// The MCP method inventory.
@@ -41,6 +40,7 @@ fn inventory_methods() -> std::collections::BTreeSet<String> {
 /// The client-originated methods of the inventory busbar does NOT send an upstream: no
 /// production site constructs them.
 const NOT_ISSUED: &[&str] = &[
+    "server/discover",
     "completion/complete",
     "logging/setLevel",
     "notifications/cancelled",
@@ -71,11 +71,15 @@ fn the_issued_method_set_accounts_for_the_inventory() {
          a filter that matched nothing would report a complete column of nothing.",
         owed.len()
     );
+    // The handshake (the stdio greeting and the HTTP ladder, by these constants) and the dispatch and
+    // verify paths' builders.
     let mut issued = std::collections::BTreeSet::new();
-    for verb in UpstreamVerb::all() {
-        issued.insert(verb.method().to_string());
-    }
-    for method in ["tools/call", "tools/list"] {
+    for method in [
+        crate::adapt::METHOD_INITIALIZE,
+        crate::adapt::METHOD_INITIALIZED,
+        "tools/call",
+        "tools/list",
+    ] {
         issued.insert(method.to_string());
     }
     let invented: Vec<&String> = issued.difference(&owed).collect();

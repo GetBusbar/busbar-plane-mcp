@@ -139,7 +139,7 @@ fn a_caller_without_the_extension_sees_no_ui_metadata_and_no_mapping_is_made() {
     let cfg = enabled_cfg();
     let m = meta();
     let tool_of = |name: &str| {
-        (name == "dash").then(|| Listed {
+        (name == "dash").then_some(Listed {
             server: "files",
             apps: &cfg,
             meta: Some(&m),

@@ -410,9 +410,15 @@ fn digest_is(expected: &str, bytes: &[u8]) -> bool {
     let digest = digest.as_slice();
     expected.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 2 * digest.len()
-            && hex.as_bytes().chunks_exact(2).zip(digest).all(|(pair, b)| {
-                pair[0] == HEX[usize::from(b >> 4)] && pair[1] == HEX[usize::from(b & 0x0f)]
-            })
+            && hex
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(digest)
+                .all(|([hi, lo], b)| {
+                    *hi == HEX[usize::from(b >> 4)] && *lo == HEX[usize::from(b & 0x0f)]
+                })
     })
 }
 

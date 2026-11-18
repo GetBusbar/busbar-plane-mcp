@@ -124,6 +124,16 @@ struct Asked<'a> {
     method: &'a str,
 }
 
+/// Who asks, and when: what an ask decision binds its state to besides the request itself.
+#[derive(Clone, Copy)]
+struct Standing<'a> {
+    principal: &'a str,
+    now: u64,
+    /// A task's continuation: its state is not bound to the configuration generation.
+    task_mode: bool,
+    roots_epoch: u64,
+}
+
 /// The record key of one ask state.
 fn ask_key(id: &str) -> String {
     crate::cold::owned!("ask/{id}")
@@ -261,8 +271,10 @@ pub struct Call {
     apps: Option<AppsJob>,
     /// The caller's roots epoch, read with the first round of answers (0 = never moved).
     roots_epoch: u64,
-    /// Head fields, lower-case names.
+    /// Head fields, lower-case names: every `mcp-` field after the others, from [`Self::mirrored_at`] on.
     pub(crate) fields: Vec<(String, String)>,
+    /// Where the `mcp-` head fields (the stateless revision's mirrors) start in [`Self::fields`].
+    pub(crate) mirrored_at: usize,
     pub(crate) disposition: Option<Disposition>,
     pub(crate) params: Option<Value>,
     pub(crate) waiting: u8,
@@ -309,6 +321,9 @@ pub struct Call {
     pub(crate) slot: u64,
     pub(crate) sent_bytes: u64,
     pub(crate) now: u64,
+    /// The host's wall clock (Unix ns), read once at the entry of the op in progress (request, probe,
+    /// piece; the ops that read the wall clock): every later reading in the op is this value.
+    pub(crate) wall_ns: u64,
     /// What the task this session is, or acts on, keeps.
     pub(crate) task: Option<crate::task_flow::TaskCall>,
     /// The line carrier this request is a line of (0 = not a line).
@@ -353,6 +368,7 @@ impl Call {
             line,
             principal,
             fields: Vec::new(),
+            mirrored_at: 0,
             disposition: None,
             params: None,
             waiting: 0,
@@ -380,6 +396,7 @@ impl Call {
             awaiting: None,
             sent_bytes: 0,
             now: 0,
+            wall_ns: 0,
             ses: None,
             template: None,
             up_scope: None,
@@ -569,83 +586,6 @@ fn selected_channel(
     attach_channel(s, member, out)
 }
 
-#[cfg(test)]
-mod channel_record_tests {
-    use super::*;
-    use busbar_plugin_abi::records::Reply;
-
-    #[test]
-    fn selected_callback_matches_the_retained_request_before_emitting() {
-        let mut section = crate::tools_config::ToolsCfg::default();
-        let def: McpServerDefCfg = json::parse_str(
-            r#"{
-            "transport":"stdio", "command":"/opt/mcp/server",
-            "pin":{"mechanism":"local_program","key":"/opt/mcp/server"}
-        }"#,
-        )
-        .unwrap();
-        section.servers.insert("selected".into(), def.clone());
-        section.servers.insert("other".into(), def);
-        let mut call = Call::new(false, String::new());
-        call.probe = Some(ProbeJob {
-            name: "selected".into(),
-            sight: true,
-            outcome: None,
-        });
-        let mut target = Target {
-            attempt: 0,
-            flags: 0,
-            dialect: Str::EMPTY,
-            model: Str::EMPTY,
-            base_path: Str::EMPTY,
-            upstream: Str::new("other"),
-            provider: Str::EMPTY,
-            params: busbar_plugin_abi::types::Slice::EMPTY,
-            admission: Bytes::EMPTY,
-        };
-        let mut answer = Reply::new();
-        assert!(selected_channel(&section, &mut call, &target, &mut answer).is_err());
-        assert!(answer.as_bytes().is_empty());
-        assert!(matches!(call.channel, Channel::None));
-        target.upstream = Str::new("selected");
-        selected_channel(&section, &mut call, &target, &mut answer).unwrap();
-        assert_eq!(Records::new(answer.as_bytes()).count(), 1);
-        assert_eq!(
-            Records::new(answer.as_bytes()).next().unwrap().unwrap().tag,
-            tag::CHANNEL
-        );
-        section.servers.get_mut("selected").unwrap().transport = None;
-        let mut refused = Reply::new();
-        assert!(selected_channel(&section, &mut call, &target, &mut refused).is_err());
-        assert!(refused.as_bytes().is_empty());
-    }
-
-    #[test]
-    fn attach_encodes_the_native_nested_channel_key() {
-        let mut call = Call::new(false, String::new());
-        let mut answer = Reply::new();
-        attach_channel(&mut call, "stdio-member", &mut answer).unwrap();
-        assert!(matches!(call.channel, Channel::Attaching));
-        let mut records = Records::new(answer.as_bytes());
-        let record = records.next().unwrap().unwrap();
-        assert_eq!(record.tag, tag::CHANNEL);
-        let (channel, tail) = record.pod_tail::<ChanRec>().unwrap();
-        assert_eq!(channel.exchange, 1);
-        assert_eq!(channel.carrier, plane::CARRIER_STDIO);
-        assert_eq!(channel.flags, plane::CH_SERIAL);
-        assert_eq!(channel.framing, plane::CH_FRAME_NDJSON);
-        let mut nested = Records::new(tail);
-        let key = nested
-            .next()
-            .unwrap()
-            .expect("native CHANNEL tail is nested records");
-        assert_eq!(key.tag, generic::TEXT);
-        assert_eq!(key.text().unwrap(), "stdio-member");
-        assert!(nested.next().is_none());
-        assert!(records.next().is_none());
-    }
-}
-
 /// The principal a request is for: the auth answer's subject, or the ungoverned chain's.
 fn principal_of(identity: &[u8]) -> String {
     for rec in Records::new(identity).flatten() {
@@ -731,7 +671,8 @@ impl Plane for Mcp {
     ) -> Result<Call, Fail> {
         let line = req.route == route::LINE;
         let mut call = Call::new(line, principal_of(req.identity.get()));
-        call.now = h.now_s();
+        call.wall_ns = h.now_ns();
+        call.now = call.wall_ns / 1_000_000_000;
         match req.route {
             route::METADATA => {
                 let doc = self.protected_resource();
@@ -756,11 +697,24 @@ impl Plane for Mcp {
                 return self.unserved(call, out, 501, "this route is not served by this build");
             }
         }
-        for pair in req.headers.get() {
-            call.fields.push((
-                crate::cold::lower(pair.name.get()),
-                crate::cold::text(&String::from_utf8_lossy(pair.value.get())),
-            ));
+        // The `mcp-` fields last, so a message raised in a session drops them by truncation (flows).
+        let mirrored = |name: &str| {
+            name.get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp-"))
+        };
+        for mirrors in [false, true] {
+            if mirrors {
+                call.mirrored_at = call.fields.len();
+            }
+            for pair in req.headers.get() {
+                if mirrored(pair.name.get()) != mirrors {
+                    continue;
+                }
+                call.fields.push((
+                    crate::cold::lower(pair.name.get()),
+                    crate::cold::text(&String::from_utf8_lossy(pair.value.get())),
+                ));
+            }
         }
         // The origin first: a browser origin neither loopback nor on the operator's list is refused (the
         // DNS-rebinding defence). A request with no `Origin` is not a browser's.
@@ -918,10 +872,11 @@ impl Plane for Mcp {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        s.wall_ns = h.now_ns();
         let bytes = bytes.get();
         match from {
-            plane::FROM_UPSTREAM => self.from_upstream(h, s, exchange, flags, bytes, out),
-            plane::FROM_CORE => self.from_core(h, s, flags, bytes, out),
+            plane::FROM_UPSTREAM => self.piece_from_upstream(h, s, exchange, flags, bytes, out),
+            plane::FROM_CORE => self.piece_from_core(h, s, flags, bytes, out),
             _ => Ok(()),
         }
     }
@@ -1032,7 +987,8 @@ impl Plane for Mcp {
     fn probe(&self, h: &Host, target: &Target<'_>, out: &mut Out<'_>) -> Result<Call, Fail> {
         let member = target.upstream.get();
         let mut call = Call::new(false, crate::cold::text(crate::ask::UNGOVERNED));
-        call.now = h.now_s();
+        call.wall_ns = h.now_ns();
+        call.now = call.wall_ns / 1_000_000_000;
         call.probe = Some(ProbeJob {
             name: crate::cold::text(member),
             sight: target.flags & plane::TGT_SIGHT != 0,
@@ -1721,7 +1677,7 @@ impl Mcp {
     }
 
     /// Core's answers: lookup hits, entitlement answers, trust verdicts, the redeeming commit, destination verdicts.
-    fn from_core(
+    fn piece_from_core(
         &self,
         h: &Host,
         s: &mut Call,
@@ -1882,7 +1838,7 @@ impl Mcp {
             return Ok(());
         }
         match s.stage {
-            Stage::TaskRead => self.task_read_done(h, s, out),
+            Stage::TaskRead => self.task_read_done(s, out),
             Stage::TaskCommit => self.task_committed(h, s, committed, out),
             Stage::Gathering => self.evaluate(h, s, out),
             Stage::Redeeming => {
@@ -2449,16 +2405,14 @@ impl Mcp {
                     minted: Vec::new(),
                     redeemed: None,
                 };
-                let decision = self.decide_ask(
-                    entry,
-                    params.as_ref(),
-                    digest,
-                    &principal,
+                let standing = Standing {
+                    principal: &principal,
                     now,
                     task_mode,
                     roots_epoch,
-                    &mut seal,
-                );
+                };
+                let decision =
+                    self.decide_ask(entry, params.as_ref(), digest, &standing, &mut seal);
                 seal_state = (seal.minted, seal.redeemed);
                 decision
             };
@@ -2485,10 +2439,6 @@ impl Mcp {
                 self.write_minted(s, out)?;
                 self.record_line(out, &line)?;
                 self.answer_input_required(s, out, &body)
-            }
-            Admission::Unreached(body, line) => {
-                self.record_line(out, &line)?;
-                s.answer(out, 200, &body)
             }
             go @ Admission::Go(_) => {
                 s.admission = Some(go);
@@ -2522,10 +2472,7 @@ impl Mcp {
         entry: &ToolEntry,
         params: Option<&Value>,
         args_digest: &str,
-        principal: &str,
-        now: u64,
-        task_mode: bool,
-        roots_epoch: u64,
+        standing: &Standing<'_>,
         seal: &mut RecordSeal<'_>,
     ) -> AskDecision {
         let asked = Asked {
@@ -2534,16 +2481,7 @@ impl Mcp {
             rounds: &entry.ask_caller,
             method: crate::codec::METHOD_TOOLS_CALL,
         };
-        self.decide_ask_for(
-            &asked,
-            params,
-            args_digest,
-            principal,
-            now,
-            task_mode,
-            roots_epoch,
-            seal,
-        )
+        self.decide_ask_for(&asked, params, args_digest, standing, seal)
     }
 
     /// busbar's own ask before `asked` (a tool's call, or a prompt's rendering): the pure decision, over records.
@@ -2552,12 +2490,15 @@ impl Mcp {
         asked: &Asked<'_>,
         params: Option<&Value>,
         args_digest: &str,
-        principal: &str,
-        now: u64,
-        task_mode: bool,
-        roots_epoch: u64,
+        standing: &Standing<'_>,
         seal: &mut RecordSeal<'_>,
     ) -> AskDecision {
+        let Standing {
+            principal,
+            now,
+            task_mode,
+            roots_epoch,
+        } = *standing;
         let cap = self
             .section
             .servers
@@ -2642,16 +2583,14 @@ impl Mcp {
             minted: Vec::new(),
             redeemed: None,
         };
-        let decision = self.decide_ask_for(
-            &asked,
-            s.params.as_ref(),
-            &digest,
-            &s.principal,
-            s.now,
-            false,
-            s.roots_epoch,
-            &mut seal,
-        );
+        let standing = Standing {
+            principal: &s.principal,
+            now: s.now,
+            task_mode: false,
+            roots_epoch: s.roots_epoch,
+        };
+        let decision =
+            self.decide_ask_for(&asked, s.params.as_ref(), &digest, &standing, &mut seal);
         let (minted, redeemed) = (seal.minted, seal.redeemed);
         let resource = crate::cold::owned!("mcp_prompt:{}", prompt.namespaced);
         match decision {
@@ -2799,7 +2738,7 @@ impl Mcp {
                 Ok(())
             }
             other => {
-                // Asked and Unreached never reach here: the first pass answered them.
+                // Asked never reaches here: the first pass answered them.
                 let _ = other;
                 Ok(())
             }
@@ -3060,7 +2999,7 @@ impl Mcp {
     }
 
     /// The member's answer, piece by piece (IF 8.6 attempt rule).
-    fn from_upstream(
+    fn piece_from_upstream(
         &self,
         h: &Host,
         s: &mut Call,
@@ -3070,7 +3009,7 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if s.channel != Channel::None {
-            return self.from_channel(h, s, flags, bytes, out);
+            return self.piece_from_channel(h, s, flags, bytes, out);
         }
         if s.listing_member().is_some() {
             return self.listing_piece(s, flags, bytes, out);
@@ -3079,10 +3018,10 @@ impl Mcp {
             return self.apps_piece(s, flags, bytes, out);
         }
         if s.link.is_some() {
-            return self.from_link(h, s, exchange, flags, bytes, out);
+            return self.piece_from_link(h, s, exchange, flags, bytes, out);
         }
         if s.ladder.is_some() && exchange != 0 && exchange != crate::ladder::exchange::CALL {
-            return self.from_rung(h, s, flags, bytes, out);
+            return self.piece_from_rung(h, s, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
             let (status, content_type, retry_after) = read_head(bytes);
@@ -3160,7 +3099,7 @@ impl Mcp {
     }
 
     /// An answer message from a stdio member's channel.
-    fn from_channel(
+    fn piece_from_channel(
         &self,
         h: &Host,
         s: &mut Call,
@@ -3596,3 +3535,84 @@ fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
     };
     crate::ask::AskRefusal::StateRejected(why).refusal(&id)
 }
+
+#[cfg(test)]
+mod channel_record_tests {
+    use super::*;
+    use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn selected_callback_matches_the_retained_request_before_emitting() {
+        let mut section = crate::tools_config::ToolsCfg::default();
+        let def: McpServerDefCfg = json::parse_str(
+            r#"{
+            "transport":"stdio", "command":"/opt/mcp/server",
+            "pin":{"mechanism":"local_program","key":"/opt/mcp/server"}
+        }"#,
+        )
+        .unwrap();
+        section.servers.insert("selected".into(), def.clone());
+        section.servers.insert("other".into(), def);
+        let mut call = Call::new(false, String::new());
+        call.probe = Some(ProbeJob {
+            name: "selected".into(),
+            sight: true,
+            outcome: None,
+        });
+        let mut target = Target {
+            attempt: 0,
+            flags: 0,
+            dialect: Str::EMPTY,
+            model: Str::EMPTY,
+            base_path: Str::EMPTY,
+            upstream: Str::new("other"),
+            provider: Str::EMPTY,
+            params: busbar_plugin_abi::types::Slice::EMPTY,
+            admission: Bytes::EMPTY,
+        };
+        let mut answer = Reply::new();
+        assert!(selected_channel(&section, &mut call, &target, &mut answer).is_err());
+        assert!(answer.as_bytes().is_empty());
+        assert!(matches!(call.channel, Channel::None));
+        target.upstream = Str::new("selected");
+        selected_channel(&section, &mut call, &target, &mut answer).unwrap();
+        assert_eq!(Records::new(answer.as_bytes()).count(), 1);
+        assert_eq!(
+            Records::new(answer.as_bytes()).next().unwrap().unwrap().tag,
+            tag::CHANNEL
+        );
+        section.servers.get_mut("selected").unwrap().transport = None;
+        let mut refused = Reply::new();
+        assert!(selected_channel(&section, &mut call, &target, &mut refused).is_err());
+        assert!(refused.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn attach_encodes_the_native_nested_channel_key() {
+        let mut call = Call::new(false, String::new());
+        let mut answer = Reply::new();
+        attach_channel(&mut call, "stdio-member", &mut answer).unwrap();
+        assert!(matches!(call.channel, Channel::Attaching));
+        let mut records = Records::new(answer.as_bytes());
+        let record = records.next().unwrap().unwrap();
+        assert_eq!(record.tag, tag::CHANNEL);
+        let (channel, tail) = record.pod_tail::<ChanRec>().unwrap();
+        assert_eq!(channel.exchange, 1);
+        assert_eq!(channel.carrier, plane::CARRIER_STDIO);
+        assert_eq!(channel.flags, plane::CH_SERIAL);
+        assert_eq!(channel.framing, plane::CH_FRAME_NDJSON);
+        let mut nested = Records::new(tail);
+        let key = nested
+            .next()
+            .unwrap()
+            .expect("native CHANNEL tail is nested records");
+        assert_eq!(key.tag, generic::TEXT);
+        assert_eq!(key.text().unwrap(), "stdio-member");
+        assert!(nested.next().is_none());
+        assert!(records.next().is_none());
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/stdio_greeting_tests.rs"]
+mod stdio_greeting_tests;

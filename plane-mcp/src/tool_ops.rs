@@ -75,9 +75,6 @@ pub(crate) const OP_ROOTS_LIST: OpClassId = OpClassId::new("roots_list");
 /// An upstream asking the caller for something, mid-call.
 pub(crate) const OP_ELICITATION: OpClassId = OpClassId::new("elicitation");
 
-/// A message that obliges no answer.
-const OP_NOTIFICATION: OpClassId = OpClassId::new("notification");
-
 /// Authorize a caller-owned upstream connection.
 pub(crate) const OP_CONNECTION_AUTHORIZE: OpClassId = OpClassId::new("connection_authorize");
 /// Confirm the caller is back from consent (core consumed the one-use OAuth callback at its own URL).
@@ -108,7 +105,6 @@ pub(crate) const OP_CLASSES: &[OpClassId] = &[
     OP_SAMPLING,
     OP_ROOTS_LIST,
     OP_ELICITATION,
-    OP_NOTIFICATION,
     OP_CONNECTION_AUTHORIZE,
     OP_CONNECTION_CALLBACK,
     OP_CONNECTION_REFRESH,
