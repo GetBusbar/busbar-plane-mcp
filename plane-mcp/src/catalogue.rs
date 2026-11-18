@@ -38,6 +38,9 @@ pub struct ToolEntry {
     /// Set once, when the catalogue is built: the argument guard's plan ([`Self::schema_plan`])
     /// is derived from it for the generation.
     pub(crate) input_schema: Option<Value>,
+    /// The input schema as written (a seam of the swap, lane D): what the argument guard and the
+    /// parameter annotations read without a tree.
+    pub(crate) input_raw: Option<crate::raw::Raw>,
     pub(crate) output_schema: Option<Value>,
     /// The argument guard's plan of the input schema, built on the tool's first call and shared
     /// by every copy of the entry for its generation.
@@ -70,8 +73,8 @@ impl std::fmt::Debug for PlanCell {
 }
 
 /// The schema an undeclared tool's arguments are guarded against.
-static UNDECLARED_SCHEMA: std::sync::LazyLock<Value> =
-    std::sync::LazyLock::new(|| json!({ "type": "object" }));
+static UNDECLARED_SCHEMA: std::sync::LazyLock<crate::raw::Raw> =
+    std::sync::LazyLock::new(|| crate::raw::Raw::of(&json!({ "type": "object" })));
 
 /// One listed prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,6 +290,7 @@ impl Catalogue {
                         schema_hash: approved_hash(allow.schema_hash.as_deref()),
                         description: allow.description.clone(),
                         input_schema: allow.input_schema.clone(),
+                        input_raw: allow.input_schema.as_ref().map(crate::raw::Raw::of),
                         output_schema: allow.output_schema.clone(),
                         ask_caller: allow.ask_caller.clone(),
                         task_support: allow.task_support,
@@ -524,8 +528,8 @@ impl ToolEntry {
     /// The pinned schema the argument guard walks a call's arguments against: the approved input
     /// schema, else an undeclared tool's `{"type":"object"}`.
     #[must_use]
-    pub(crate) fn guarded_schema(&self) -> &Value {
-        self.input_schema.as_ref().unwrap_or(&UNDECLARED_SCHEMA)
+    pub(crate) fn guarded_schema(&self) -> &crate::raw::Raw {
+        self.input_raw.as_ref().unwrap_or(&UNDECLARED_SCHEMA)
     }
 
     /// The argument guard's plan of [`Self::guarded_schema`], built once for the generation.

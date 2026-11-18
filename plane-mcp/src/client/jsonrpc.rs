@@ -94,6 +94,17 @@ impl Headers {
         });
     }
 
+    /// The custom parameter header of an annotation: `mcp-param-<suffix>` lower-cased, its value
+    /// `text` as a mirror header carries it.
+    pub fn push_param(&mut self, suffix: &str, text: &str) {
+        self.row(|n, v| {
+            n.push_str("mcp-param-");
+            n.push_str(suffix);
+            n.make_ascii_lowercase();
+            write_sentinel(v, text);
+        });
+    }
+
     /// One row whose value is `text` as a mirror header carries it ([`write_sentinel`]).
     pub fn push_sentinel(&mut self, name: &str, text: &str) {
         self.row(|n, v| {

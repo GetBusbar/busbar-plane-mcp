@@ -172,11 +172,12 @@ pub fn initialize_request(
         })
         .flatten()
         .map(|span| span.of(body));
-    let params = crate::cold::initialize_params(asked.wire(), capabilities, client_version);
+    out.body.clear();
+    crate::cold::initialize_params(&mut out.body, asked.wire(), capabilities, client_version);
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(&INITIALIZE_ID),
         crate::adapt::METHOD_INITIALIZE,
-        Some(&params),
+        Some(&out.body),
     );
     session_envelope(out, template, url, body, None, None);
 }

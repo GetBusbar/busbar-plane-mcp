@@ -841,7 +841,8 @@ impl Plane for Mcp {
         out.put_text(generic::H_PATH, &call.target)?;
         // The scope this call asks the member's token for (round 22): derived, never configured.
         if crate::tool_scope::exchanges(&def, self.section.effective_upstream_credentials(member)) {
-            let scope = crate::tool_scope::caller_downscope(
+            let mut scope = s.up_scope.take().unwrap_or_default();
+            crate::tool_scope::caller_downscope(
                 &self.catalogue,
                 member,
                 &admitted.entry.namespaced,
@@ -851,6 +852,7 @@ impl Plane for Mcp {
                         s.entitled.get(key).copied().unwrap_or(false)
                     })
                 },
+                &mut scope,
             );
             out.put_text(tag::UP_SCOPE, &scope)?;
             s.up_scope = Some(scope);
@@ -1203,10 +1205,10 @@ impl Mcp {
                 }
                 return Ok(());
             }
-            Disposition::Notice { method } => {
+            Disposition::Notice { announces_roots } => {
                 call.stage = Stage::Answered;
                 call.responded = true;
-                if crate::roots::announces(method) {
+                if *announces_roots {
                     // The caller's roots moved: a fresh epoch, so every ask sealed under the old one is stale.
                     let epoch =
                         crate::roots::moved(h.random::<8>().map_err(|_| Fail::unsupported())?);
@@ -1346,7 +1348,8 @@ impl Mcp {
         s.listing_url.clone_from(&def.url);
         s.listing_scope = None;
         if crate::tool_scope::exchanges(&def, self.section.effective_upstream_credentials(member)) {
-            let scope = crate::tool_scope::registration_scope(member, &def);
+            let mut scope = String::new();
+            crate::tool_scope::registration_scope(member, &def, &mut scope);
             out.put_text(tag::UP_SCOPE, &scope)?;
             s.listing_scope = Some(scope);
         }

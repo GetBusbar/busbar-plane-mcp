@@ -1206,7 +1206,7 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
             }
         }
         if let Some(schema) = &allow.input_schema {
-            crate::adapt::validate_param_annotations(Some(schema))
+            crate::adapt::validate_param_annotations(Some(&crate::raw::Raw::of(schema)))
                 .map_err(|reason| format!("{at}: `tools_allow.{tool}.input_schema`: {reason}"))?;
         }
         validate_capability_name(&at, TOOL_APPROVALS_KEY, tool)?;

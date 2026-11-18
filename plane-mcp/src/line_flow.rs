@@ -55,9 +55,10 @@ pub(crate) fn lowered<'a>(
     if revision == Revision::R2026_07_28 {
         return Cow::Borrowed(body);
     }
-    match adapt::lower_answer(body) {
+    let mut spliced = Vec::new();
+    match adapt::lower_answer(body, &mut spliced) {
         Some(Lowered::Unchanged) | None => Cow::Borrowed(body),
-        Some(Lowered::Spliced(bytes)) => Cow::Owned(bytes),
+        Some(Lowered::Spliced) => Cow::Owned(spliced),
         Some(Lowered::Inexpressible) => Cow::Owned(busbar_contract::jsonrpc::error_bytes(
             id.as_bytes(),
             crate::codec::CODE_INTERNAL,
@@ -118,7 +119,9 @@ impl Mcp {
             .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))
             .is_some();
         if let Some(revision) = self.carriers.revision(carrier).filter(|_| !stateless) {
-            if adapt::raise(message).is_some() {
+            if let Some(raised) = adapt::raise(&crate::raw::Raw::of(message)) {
+                // seam (lane D): the raised line as the tree the session lane still reads.
+                *message = raised.to_value();
                 call.revision = Some(revision);
             }
         }

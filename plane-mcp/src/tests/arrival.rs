@@ -116,7 +116,7 @@ fn a_notification_is_acknowledged() {
     assert_eq!(
         decide(parsed(&b).as_ref(), no_fields),
         Disposition::Notice {
-            method: cancel.to_string()
+            announces_roots: false
         }
     );
 }

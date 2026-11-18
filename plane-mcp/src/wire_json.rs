@@ -23,11 +23,6 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value, json::Error> {
     json::parse_value(bytes)
 }
 
-/// TRANSITIONAL: [`parse`] for one event's text.
-pub(crate) fn parse_str(text: &str) -> Result<Value, json::Error> {
-    parse(text.as_bytes())
-}
-
 /// Whether `bytes` is one document the contract's reader (`json::parse_value`) accepts, read
 /// without building anything.
 pub(crate) fn valid(bytes: &[u8]) -> bool {
@@ -405,4 +400,110 @@ pub(crate) fn raw_at(doc: &[u8], span: Span) -> Option<crate::raw::Raw> {
 /// The document `doc` as [`Raw`](crate::raw::Raw) holds a value; `None` when [`valid`] refuses it.
 pub(crate) fn raw_of(doc: &[u8]) -> Option<crate::raw::Raw> {
     crate::raw::Raw::built(|out| canonical(doc, out)).ok()
+}
+
+/// Each element of the array at `array` of `doc`, where it lies; `None` where that is no array.
+pub(crate) fn each_element(doc: &[u8], array: Span, mut each: impl FnMut(Span)) -> Option<()> {
+    let end = array.end.min(doc.len());
+    if doc.get(array.start) != Some(&b'[') {
+        return None;
+    }
+    let mut i = skip_ws(doc, array.start + 1);
+    while i < end && doc.get(i) != Some(&b']') {
+        let stop = spans::value_end(doc, i)?;
+        each(Span::new(i, stop));
+        i = skip_ws(doc, stop);
+        if doc.get(i) == Some(&b',') {
+            i = skip_ws(doc, i + 1);
+        }
+    }
+    Some(())
+}
+
+/// Element `index` of the array at `array` of `doc`; `None` where it is no array or is shorter.
+pub(crate) fn nth_element(doc: &[u8], array: Span, index: usize) -> Option<Span> {
+    let mut seen = 0;
+    let mut found = None;
+    each_element(doc, array, |element| {
+        if seen == index {
+            found = Some(element);
+        }
+        seen += 1;
+    })?;
+    found
+}
+
+/// Each member of the object at `object` of `doc`, its key decoded and its value where it lies (a
+/// duplicate key is met as often as it is written); `None` where that is no readable object.
+pub(crate) fn each_member<'d>(
+    doc: &'d [u8],
+    object: Span,
+    mut each: impl FnMut(Cow<'d, str>, Span),
+) -> Option<()> {
+    let mut readable = true;
+    spans::scan(doc, object.start, |m| {
+        match text(doc, Span::new(m.key_start, m.key_start + m.raw_key.len())) {
+            Some(key) => each(key, m.value()),
+            None => readable = false,
+        }
+    })?;
+    readable.then_some(())
+}
+
+/// Whether the value at `span` of `doc` is the JSON literal `true`.
+pub(crate) fn is_true(doc: &[u8], span: Span) -> bool {
+    span.of(doc) == b"true"
+}
+
+/// Whether the value at `span` of `doc` is `true` or `false`.
+pub(crate) fn is_bool(doc: &[u8], span: Span) -> bool {
+    matches!(span.of(doc), b"true" | b"false")
+}
+
+/// One value being written: bytes the facade already wrote, a string, or an object whose members
+/// are edited before it is written (its keys in byte order, as the facade writes an object).
+pub(crate) enum Part<'a> {
+    /// A value as written.
+    Written(&'a [u8]),
+    /// A string.
+    Text(&'a str),
+    /// An object, member by member.
+    Object(BTreeMap<Cow<'a, str>, Part<'a>>),
+}
+
+impl<'a> Part<'a> {
+    /// `{}`.
+    pub(crate) fn empty() -> Self {
+        Part::Object(BTreeMap::new())
+    }
+
+    /// The object `doc` is (its members as written, the last of a duplicate key kept); `None` where
+    /// it is no readable object.
+    pub(crate) fn object_of(doc: &'a [u8]) -> Option<BTreeMap<Cow<'a, str>, Part<'a>>> {
+        let mut members = BTreeMap::new();
+        each_member(doc, Span::new(0, doc.len()), |key, value| {
+            members.insert(key, Part::Written(value.of(doc)));
+        })?;
+        Some(members)
+    }
+}
+
+impl serde::Serialize for Part<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Part::Written(bytes) => {
+                let lazy: json::LazyValue<'_> =
+                    json::parse(bytes).map_err(serde::ser::Error::custom)?;
+                serde::Serialize::serialize(&lazy, serializer)
+            }
+            Part::Text(text) => serializer.serialize_str(text),
+            Part::Object(members) => serializer.collect_map(members),
+        }
+    }
+}
+
+/// [`parse`] for one event's text, for the tests.
+#[cfg(test)]
+pub(crate) fn parse_str(text: &str) -> Result<Value, json::Error> {
+    parse(text.as_bytes())
 }

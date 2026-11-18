@@ -128,32 +128,49 @@ fn a_resolved_distrust_keeps_its_server_and_digest_in_the_call_log() {
     }
 }
 
+/// The custom parameter headers an entry's annotations make of `arguments`.
+fn mirror_of(entry: &ToolEntry, arguments: &Value) -> Vec<(String, String)> {
+    let mut mirror = Vec::new();
+    crate::adapt::param_mirror(
+        entry.input_raw.as_ref(),
+        Some(&Raw::of(arguments)),
+        |suffix, text| {
+            mirror.push((
+                format!("mcp-param-{suffix}").to_ascii_lowercase(),
+                text.to_string(),
+            ));
+        },
+    );
+    mirror
+}
+
 #[test]
 fn invalid_custom_header_suffixes_are_refused_before_any_header_is_emitted() {
     let mut entry = catalogue().tool("fs_read_file").unwrap().clone();
     for suffix in ["", "bad name", "bad:header", "a\r\nX-Injected: 1"] {
-        entry.input_schema = Some(json!({"properties":{"value":{"x-mcp-header":suffix}}}));
+        entry.input_raw = Some(Raw::of(
+            &json!({"properties":{"value":{"x-mcp-header":suffix}}}),
+        ));
         assert!(
             custom_param_mismatch(&entry, &Raw::of(&json!({"value":"text"})), &|_| Some(
                 "text".into()
             ))
             .is_some()
         );
-        assert!(crate::adapt::param_mirror(
-            entry.input_schema.as_ref(),
-            Some(&Raw::of(&json!({"value":"text"})))
-        )
-        .is_empty());
+        assert!(mirror_of(&entry, &json!({"value":"text"})).is_empty());
     }
-    entry.input_schema =
-        Some(json!({"properties":{"a":{"x-mcp-header":"Same"},"b":{"x-mcp-header":"same"}}}));
+    entry.input_raw = Some(Raw::of(
+        &json!({"properties":{"a":{"x-mcp-header":"Same"},"b":{"x-mcp-header":"same"}}}),
+    ));
     assert!(custom_param_mismatch(
         &entry,
         &Raw::of(&json!({"a":"text","b":"text"})),
         &|_| Some("text".into())
     )
     .is_some());
-    entry.input_schema = Some(json!({"properties":{"value":{"x-mcp-header":"Route"}}}));
+    entry.input_raw = Some(Raw::of(
+        &json!({"properties":{"value":{"x-mcp-header":"Route"}}}),
+    ));
     assert!(
         custom_param_mismatch(&entry, &Raw::of(&json!({"value":"text"})), &|_| Some(
             "text".into()
@@ -161,10 +178,7 @@ fn invalid_custom_header_suffixes_are_refused_before_any_header_is_emitted() {
         .is_none()
     );
     assert_eq!(
-        crate::adapt::param_mirror(
-            entry.input_schema.as_ref(),
-            Some(&Raw::of(&json!({"value":"text"}))),
-        ),
+        mirror_of(&entry, &json!({"value":"text"})),
         vec![("mcp-param-route".into(), "text".into())]
     );
 }

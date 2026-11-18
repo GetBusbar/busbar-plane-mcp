@@ -436,11 +436,11 @@ fn a_malformed_message_keeps_its_refusal_status_and_other_answers_are_200() {
 #[test]
 fn the_legacy_stream_opens_with_the_endpoint_event_and_carries_answers_as_message_events() {
     assert_eq!(
-        opening_event("/mcp", ID),
+        opening_event("/mcp", ID, |b| String::from_utf8_lossy(b).into_owned()),
         format!("event: endpoint\ndata: /mcp?sessionId={ID}\n\n")
     );
     assert_eq!(
-        message_event(br#"{"id":7}"#),
+        message_event(br#"{"id":7}"#, |b| String::from_utf8_lossy(b).into_owned()),
         "event: message\ndata: {\"id\":7}\n\n"
     );
 }

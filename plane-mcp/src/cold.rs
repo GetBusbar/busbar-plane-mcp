@@ -99,20 +99,24 @@ struct ClientInfo<'a> {
 #[cold]
 #[inline(never)]
 pub(crate) fn initialize_params(
+    out: &mut Vec<u8>,
     protocol_version: &str,
     declared: Option<&[u8]>,
     client_version: &str,
-) -> Vec<u8> {
+) {
     let apps = crate::apps::Profile::parse(declared).unwrap_or_default();
-    json::to_vec(&InitializeParams {
-        capabilities: &apps.capabilities(),
-        client_info: ClientInfo {
-            name: "busbar",
-            version: client_version,
+    json::to_writer(
+        out,
+        &InitializeParams {
+            capabilities: &apps.capabilities(),
+            client_info: ClientInfo {
+                name: "busbar",
+                version: client_version,
+            },
+            protocol_version,
         },
-        protocol_version,
-    })
-    .unwrap_or_default()
+    )
+    .ok();
 }
 
 /// `format!`, routed through [`fmt`]: the text is built in this module's cold fn from `format_args!`, so

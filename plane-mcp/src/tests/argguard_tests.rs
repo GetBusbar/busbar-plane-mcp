@@ -1866,7 +1866,8 @@ fn schema_scope_index_shares_inherited_bases_and_bounds_expanded_identifiers() {
     for i in 0..600 {
         schema["$defs"][&format!("s{i}")] = json!({});
     }
-    let index = super::SchemaReferences::new(&schema).unwrap_or_else(|_| panic!("bounded schema"));
+    let index = super::SchemaReferences::new(crate::raw::Raw::of(&schema).as_bytes())
+        .unwrap_or_else(|_| panic!("bounded schema"));
     let mut bases = index.bases.values();
     let first = bases.next().unwrap();
     assert!(bases.all(|base| std::sync::Arc::ptr_eq(first, base)));
@@ -2024,16 +2025,22 @@ fn guard_answers_identical_with_plan() {
         ),
     ];
     for (schema, arguments) in cases {
-        let plan = super::SchemaPlan::new(&schema);
+        let schema_raw = crate::raw::Raw::of(&schema);
+        let plan = super::SchemaPlan::new(&schema_raw);
         for _ in 0..3 {
             for args in &arguments {
                 assert_eq!(
-                    super::guard_planned(&plan, &schema, &crate::raw::Raw::of(args), public()),
+                    super::guard_planned(&plan, &schema_raw, &crate::raw::Raw::of(args), public()),
                     guard(&schema, args, public()),
                     "{schema} / {args}"
                 );
                 assert_eq!(
-                    super::guard_planned(&plan, &schema, &crate::raw::Raw::of(args), private_ok()),
+                    super::guard_planned(
+                        &plan,
+                        &schema_raw,
+                        &crate::raw::Raw::of(args),
+                        private_ok()
+                    ),
                     guard(&schema, args, private_ok()),
                     "{schema} / {args}"
                 );

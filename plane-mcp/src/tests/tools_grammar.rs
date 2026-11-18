@@ -348,13 +348,13 @@ fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
             .expect("RFC 6749 punctuation remains legal in a scope token");
         assert_eq!(published_names(&cfg), vec![published.to_string()]);
         assert_eq!(
-            crate::tool_scope::registration_scope("fs", &cfg.servers["fs"]),
+            crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
             published
         );
         let catalogue = crate::catalogue::Catalogue::build(1, &cfg);
         for wildcard in [false, true] {
             assert_eq!(
-                crate::tool_scope::caller_downscope(
+                crate::tool_scope::caller_downscope_text(
                     &catalogue,
                     "fs",
                     published,
@@ -370,7 +370,7 @@ fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
     let cfg = door_validate(&section).expect("the namespaced default remains one scope token");
     assert_eq!(published_names(&cfg), vec!["fs_read_file".to_string()]);
     assert_eq!(
-        crate::tool_scope::registration_scope("fs", &cfg.servers["fs"]),
+        crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
         "fs_read_file"
     );
 }

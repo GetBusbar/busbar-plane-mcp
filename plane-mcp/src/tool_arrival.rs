@@ -66,8 +66,8 @@ pub enum Disposition {
     },
     /// A notification: acknowledged, never answered.
     Notice {
-        /// Its method.
-        method: String,
+        /// Whether its method announces the caller's roots moved ([`crate::roots::announces`]).
+        announces_roots: bool,
     },
     /// Refused at arrival.
     Refused(Refusal),
@@ -76,18 +76,18 @@ pub enum Disposition {
 /// What a JSON-RPC message IS once its envelope has been read: a request (its `id` a JSON string or
 /// number, as written, never `null` and never absent) or a notification (no `id`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Envelope {
+pub enum Envelope<'a> {
     /// A request: its id, as written, and its method.
     Request {
         /// The request's `id`, echoed verbatim on its answer.
         id: Raw,
         /// The `method` member.
-        method: String,
+        method: Cow<'a, str>,
     },
     /// A notification: acknowledged with no body.
     Notification {
         /// The `method` member.
-        method: String,
+        method: Cow<'a, str>,
     },
 }
 
@@ -111,7 +111,7 @@ fn legible_id(id: &[u8]) -> bool {
 /// The shared MCP request envelope, including the shape of present parameters. Session and
 /// line housekeeping use this before changing state, just as the stateless dispatch does. `body` is
 /// the message as the facade writes it; it is read in place, never as a tree.
-pub fn request(body: &Raw) -> Result<Envelope, Refusal> {
+pub fn request(body: &Raw) -> Result<Envelope<'_>, Refusal> {
     let body = body.as_bytes();
     if body.first() != Some(&b'{') {
         return Err(invalid(
@@ -134,7 +134,6 @@ pub fn request(body: &Raw) -> Result<Envelope, Refusal> {
             echo(),
         ));
     };
-    let method = crate::cold::text(&method);
     let envelope = match id {
         None => Envelope::Notification { method },
         Some(b"null") => {
@@ -215,7 +214,9 @@ pub fn decide<'a>(body: Option<&Raw>, field: impl Fn(&str) -> Option<&'a str>) -
     };
     let (id, method) = match envelope {
         Envelope::Notification { method } => {
-            return Disposition::Notice { method };
+            return Disposition::Notice {
+                announces_roots: crate::roots::announces(&method),
+            };
         }
         Envelope::Request { id, method } => (id, method),
     };
