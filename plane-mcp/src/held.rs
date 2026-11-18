@@ -238,7 +238,7 @@ impl Held {
             }
         }
         for uri in std::mem::take(&mut self.updates) {
-            let wanted = subs.iter().any(|s| *s == uri);
+            let wanted = subs.contains(&uri);
             if wanted && matches!(watchable.get(&uri), Some(Some(_))) {
                 tick.frames.push(crate::cold::resource_updated(&uri));
             }

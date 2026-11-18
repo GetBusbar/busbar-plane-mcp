@@ -652,7 +652,7 @@ fn principal_of(identity: &[u8]) -> String {
         if rec.tag == generic::ID_SUBJECT {
             if let Ok(subject) = rec.text() {
                 if !subject.is_empty() {
-                    return crate::cold::text(&subject);
+                    return crate::cold::text(subject);
                 }
             }
         }
@@ -1034,7 +1034,7 @@ impl Plane for Mcp {
         let mut call = Call::new(false, crate::cold::text(crate::ask::UNGOVERNED));
         call.now = h.now_s();
         call.probe = Some(ProbeJob {
-            name: crate::cold::text(&member),
+            name: crate::cold::text(member),
             sight: target.flags & plane::TGT_SIGHT != 0,
             outcome: None,
         });
@@ -1291,7 +1291,7 @@ impl Mcp {
                 self.section
                     .servers
                     .contains_key(name)
-                    .then(|| (verb, crate::cold::text(&name)))
+                    .then(|| (verb, crate::cold::text(name)))
             });
         let Some((verb, name)) = found else {
             call.answer_plain(out, crate::tool_arrival::STATUS_NOT_FOUND, "")?;
@@ -1685,7 +1685,7 @@ impl Mcp {
                 .and_then(Value::as_str)
             {
                 wire::lookup_caller(out, &ask_key(state))?;
-                call.loaded = Some((crate::cold::text(&state), placeholder_state()));
+                call.loaded = Some((crate::cold::text(state), placeholder_state()));
                 call.waiting |= wait::LOOKUP;
             }
         } else {
@@ -1946,7 +1946,7 @@ impl Mcp {
             403,
             &id,
             crate::codec::CODE_REFUSED,
-            crate::cold::text(&why),
+            crate::cold::text(why),
             None,
         );
         s.refuse(out, &refusal)
@@ -2255,7 +2255,7 @@ impl Mcp {
             403,
             id,
             crate::codec::CODE_REFUSED,
-            crate::cold::text(&why.message()),
+            crate::cold::text(why.message()),
             None,
         );
         s.refuse(out, &refusal)
@@ -2280,7 +2280,7 @@ impl Mcp {
                 .is_some_and(|server| self.connectable(server)),
             &call.principal,
         ) {
-            Ok(server) => crate::cold::text(&server),
+            Ok(server) => crate::cold::text(server),
             Err(why) => return Self::connect_refused(call, out, id, why),
         };
         call.stage = Stage::Gathering;
@@ -2728,7 +2728,7 @@ impl Mcp {
         let mut found: Vec<String> = Vec::new();
         let _ = judge_arguments(admission, &mut |_, dest| {
             if !found.iter().any(|d| d == dest) {
-                found.push(crate::cold::text(&dest));
+                found.push(crate::cold::text(dest));
             }
             Some(u64::from(plane::DEST_ALLOWED))
         });

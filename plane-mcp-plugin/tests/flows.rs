@@ -246,7 +246,7 @@ impl Told {
         let data = text
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
-            .last()
+            .next_back()
             .map(str::to_owned)
             .unwrap_or_else(|| text.into_owned());
         busbar_contract::json::parse_str(&data).unwrap_or_default()
