@@ -28,3 +28,5 @@ mod roots_tests;
 mod sanitize_complexity_tests;
 /// Authored registration policy metadata stays separate from lifecycle settings.
 mod settings_schema;
+/// The bytes the JSON-value swap must keep: the ask-state record format and key order on the wire.
+mod wire_format_pins;
