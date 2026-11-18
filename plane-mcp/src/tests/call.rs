@@ -932,7 +932,7 @@ fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
 #[test]
 fn an_ask_of_the_caller_and_a_task_are_audited_in_the_engines_words() {
     let mut ask = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Ask {
-        asks: Vec::new(),
+        round: 0,
         request_state: "s".to_string(),
     };
     let line = match admit_call(

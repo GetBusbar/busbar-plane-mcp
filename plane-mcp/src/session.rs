@@ -42,7 +42,7 @@ use busbar_plugin_abi::Plane;
 
 use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
-use crate::ask::{AskDecision, AskState, Bind, Rejected, Retry, Seal};
+use crate::ask::{AskDecision, AskState, AskStateRef, Bind, Rejected, Retry, Seal};
 use crate::call::{
     admit_trusted, judge_arguments, outbound, outbound_program, settle_call_as, Admission,
     AdmittedCall, CallLine, Settled, Trust,
@@ -641,10 +641,10 @@ struct RecordSeal<'a> {
 }
 
 impl Seal for RecordSeal<'_> {
-    fn mint(&mut self, state: &AskState) -> Option<String> {
+    fn mint(&mut self, state: &AskStateRef<'_>) -> Option<String> {
         let id = URL_SAFE_NO_PAD.encode(self.h.random::<16>().ok()?);
         let value = json::to_vec(state).ok()?;
-        self.minted.push((id.clone(), value, state.ttl_secs));
+        self.minted.push((id.clone(), value, state.ttl_secs()));
         Some(id)
     }
 
@@ -2748,7 +2748,7 @@ impl Mcp {
                     crate::call::ACTION_CALLER_ASK,
                     &resource,
                 )?;
-                s.refuse(out, &refusal.refusal(&id))
+                s.refuse(out, &refusal.refusal(&prompt.namespaced, &id))
             }
             AskDecision::Relayed(_) => {
                 wire::audit(
@@ -2759,10 +2759,10 @@ impl Mcp {
                     &resource,
                 )?;
                 let refusal = crate::ask::AskRefusal::StateRejected(Rejected::WrongRequest);
-                s.refuse(out, &refusal.refusal(&id))
+                s.refuse(out, &refusal.refusal(&prompt.namespaced, &id))
             }
             AskDecision::Ask {
-                asks,
+                round,
                 request_state,
             } => {
                 s.minted = minted;
@@ -2774,7 +2774,17 @@ impl Mcp {
                     crate::call::ACTION_CALLER_ASK,
                     &resource,
                 )?;
-                let body = crate::ask::input_required_result(&id, &asks, &request_state);
+                let capabilities = s
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.at(CLIENT_CAPABILITIES_POINTER))
+                    .unwrap_or_else(Raw::null);
+                let body = prompt
+                    .ask_caller
+                    .get(round as usize)
+                    .map_or_else(Vec::new, |cfg| {
+                        crate::ask::input_required_result(&id, cfg, &capabilities, &request_state)
+                    });
                 self.answer_input_required(s, out, &body)
             }
         }
@@ -3686,7 +3696,7 @@ impl Mcp {
         } else {
             ASK_TTL_S
         };
-        let state = crate::ask::relay_state_for(bind, &admitted.sent_digest, leg, ttl, &mut seal);
+        let state = crate::ask::relay_state_for(bind, &admitted.sent_digest, &leg, ttl, &mut seal);
         s.minted.extend(seal.minted);
         state.ok_or_else(|| crate::call::AskRefusal::Malformed {
             server,
@@ -3734,7 +3744,7 @@ fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
         Some(Disposition::Request { id, .. }) => id.clone(),
         _ => Raw::null(),
     };
-    crate::ask::AskRefusal::StateRejected(why).refusal(&id)
+    crate::ask::AskRefusal::StateRejected(why).refusal("", &id)
 }
 
 #[cfg(test)]

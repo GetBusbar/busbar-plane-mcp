@@ -14,6 +14,7 @@ use busbar_contract::json::{
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use crate::ask::read::{
     canonical, elements, is_empty_object, is_object, map_of, member, members, owned_text, text,
@@ -352,6 +353,14 @@ struct ApprovalBody<'a> {
     version: &'static str,
 }
 
+/// `sha256:` and the digest in lowercase hex: the approval digest the caller keeps.
+fn sha256_text(digest: &[u8]) -> String {
+    let mut out = String::from("sha256:");
+    // Writing to a String cannot fail.
+    let _ = write!(out, "{}", crate::ask::Hex(digest));
+    out
+}
+
 /// Apps approvals have a domain-separated digest. Legacy tools retain their existing digest.
 pub(crate) fn digest(
     name: &str,
@@ -373,10 +382,7 @@ pub(crate) fn digest(
         }
         context.update(&(canon_len as u64).to_be_bytes());
         canonical(&schema, &mut |part| context.update(part));
-        return Ok(crate::cold::fmt(format_args!(
-            "sha256:{}",
-            crate::ask::Hex(&context.finish())
-        )));
+        return Ok(sha256_text(&context.finish()));
     };
     let meta = meta.map(Written::written);
     let mut normalized = meta.as_deref().map(map_of).unwrap_or_default();
@@ -393,10 +399,7 @@ pub(crate) fn digest(
     });
     let mut context = busbar_contract::crypto::Sha256::new();
     canonical(body.as_bytes(), &mut |part| context.update(part));
-    Ok(crate::cold::fmt(format_args!(
-        "sha256:{}",
-        crate::ask::Hex(&context.finish())
-    )))
+    Ok(sha256_text(&context.finish()))
 }
 
 /// Whether `url` is an exact origin of `schemes`: no userinfo, query, fragment or path.

@@ -13,6 +13,7 @@
 //! visibility as identity. The `Plane` impl (`session`) drives these between its intents.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use busbar_contract::json::Value;
 use serde::{Deserialize, Serialize};
@@ -65,10 +66,14 @@ pub(crate) struct Mapping {
 pub(crate) fn published(principal: &str, generation: u64, server: &str, original: &str) -> String {
     // The tuple as a compact array: what a canonical tree of it was written as.
     let tuple = crate::codec::json(&("mcp-apps-uri-v2", principal, generation, server, original));
-    crate::cold::fmt(format_args!(
-        "{PUBLIC_PREFIX}{}",
-        busbar_contract::redacted::sha256_hex(&tuple)
-    ))
+    let mut uri = String::from(PUBLIC_PREFIX);
+    // Writing to a String cannot fail.
+    let _ = write!(
+        uri,
+        "{}",
+        crate::ask::Hex(busbar_contract::crypto::sha256(&tuple).as_ref())
+    );
+    uri
 }
 
 /// The record key of a published URI; any other `ui://` URI (or malformed hash) names none.

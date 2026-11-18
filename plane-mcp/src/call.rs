@@ -707,16 +707,22 @@ pub fn admit_trusted(
         }
         crate::ask::AskDecision::Refuse(refusal) => {
             return Admission::Refused(
-                refusal.refusal(id),
+                refusal.refusal(&entry.namespaced, id),
                 line(refusal.audit_reason()).map(|l| l.asking(false)),
             );
         }
         crate::ask::AskDecision::Ask {
-            asks,
+            round,
             request_state,
         } => {
+            let body = entry
+                .ask_caller
+                .get(round as usize)
+                .map_or_else(Vec::new, |cfg| {
+                    crate::ask::input_required_result(id, cfg, &capabilities, &request_state)
+                });
             return Admission::Asked(
-                crate::ask::input_required_result(id, &asks, &request_state),
+                body,
                 CallLine::resolved(
                     entry,
                     vocab::OUTCOME_REFUSED,

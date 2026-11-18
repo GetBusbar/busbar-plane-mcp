@@ -232,11 +232,14 @@ mod authored {
         /// THE ONLY CONSTRUCTOR: an operator-written map entry.
         #[must_use]
         pub fn from_config(key: &str, cfg: &AskEntryCfg) -> Self {
-            let (key, method, params) = crate::cold::ask_entry(key, cfg);
+            // What a task that parks on this ask keeps of it: made once here, owned by the park.
             CallerAsk {
-                key,
-                method,
-                params,
+                key: String::from(key),
+                method: cfg.method.clone(),
+                params: match &cfg.params {
+                    Some(params) => Raw::of(params),
+                    None => Raw::empty_object(),
+                },
             }
         }
 
@@ -244,18 +247,6 @@ mod authored {
         #[must_use]
         pub fn key(&self) -> &str {
             &self.key
-        }
-
-        /// The client method asked for.
-        #[must_use]
-        pub fn method(&self) -> &str {
-            &self.method
-        }
-
-        /// The request `params`, verbatim.
-        #[must_use]
-        pub fn params(&self) -> &Raw {
-            &self.params
         }
 
         /// The ask taken apart, its key, method and `params` moved out: what a parked task
@@ -437,12 +428,71 @@ impl std::fmt::Display for Rejected {
     }
 }
 
-impl AskState {
-    /// A fresh state for `bind`'s request over `args_digest`, round `round`, standing `ttl_secs`.
-    fn minted(bind: Bind<'_>, args_digest: &str, round: u32, nonce: String, ttl_secs: u64) -> Self {
-        crate::cold::ask_state(bind, args_digest, round, nonce, ttl_secs)
-    }
+/// THE SEALED PAYLOAD, AS IT IS MINTED: [`AskState`]'s members, borrowed from what the call holds
+/// (written in the same order, so the bytes are the record's).
+#[derive(serde::Serialize)]
+pub struct AskStateRef<'a> {
+    #[serde(rename = "p")]
+    principal: &'a str,
+    #[serde(rename = "m")]
+    method: &'a str,
+    #[serde(rename = "c")]
+    capability: &'a str,
+    #[serde(rename = "d")]
+    args_digest: &'a str,
+    #[serde(rename = "g")]
+    generation: u64,
+    #[serde(rename = "r")]
+    round: u32,
+    #[serde(rename = "n")]
+    nonce: &'a str,
+    #[serde(rename = "i")]
+    issued_at: u64,
+    #[serde(rename = "t")]
+    ttl_secs: u64,
+    #[serde(rename = "e", skip_serializing_if = "Option::is_none")]
+    roots_epoch: Option<u64>,
+    #[serde(rename = "u", skip_serializing_if = "Option::is_none")]
+    upstream: Option<&'a UpstreamLeg>,
+    #[serde(rename = "a", skip_serializing_if = "Option::is_none")]
+    answers: Option<&'a Raw>,
+}
 
+impl AskStateRef<'_> {
+    /// Seconds of validity.
+    #[must_use]
+    pub fn ttl_secs(&self) -> u64 {
+        self.ttl_secs
+    }
+}
+
+impl<'a> AskStateRef<'a> {
+    /// A fresh state for `bind`'s request over `args_digest`, round `round`, standing `ttl_secs`.
+    fn minted(
+        bind: Bind<'a>,
+        args_digest: &'a str,
+        round: u32,
+        nonce: &'a str,
+        ttl_secs: u64,
+    ) -> Self {
+        AskStateRef {
+            principal: bind.principal,
+            method: bind.method,
+            capability: bind.capability,
+            args_digest,
+            generation: bind.generation,
+            round,
+            nonce,
+            issued_at: bind.now,
+            ttl_secs,
+            roots_epoch: None,
+            upstream: None,
+            answers: None,
+        }
+    }
+}
+
+impl AskState {
     /// When its window closes.
     fn expires_at(&self) -> u64 {
         self.issued_at.saturating_add(self.ttl_secs)
@@ -478,7 +528,7 @@ impl AskState {
 /// and the one-time redemption of a completed exchange.
 pub trait Seal {
     /// The sealed form of `state`; `None` when it cannot be sealed.
-    fn mint(&mut self, state: &AskState) -> Option<String>;
+    fn mint(&mut self, state: &AskStateRef<'_>) -> Option<String>;
     /// The state `blob` seals.
     ///
     /// # Errors
@@ -501,8 +551,8 @@ pub enum AskDecision {
     Answered(Raw),
     /// Ask the caller.
     Ask {
-        /// The round's asks the caller can answer.
-        asks: Vec<CallerAsk>,
+        /// The round whose asks the caller is asked (those it can answer: [`input_required_result`]).
+        round: u32,
         /// The sealed state the retry presents.
         request_state: String,
     },
@@ -519,8 +569,6 @@ pub enum AskDecision {
 pub enum AskRefusal {
     /// The caller declares none of the capabilities the round needs.
     NoDeclaredCapability {
-        /// The capability.
-        capability: String,
         /// The round.
         round: u32,
         /// The capabilities it needs (distinct, in the order the round names them).
@@ -528,30 +576,20 @@ pub enum AskRefusal {
     },
     /// The round cap was reached.
     RoundCapExceeded {
-        /// The capability.
-        capability: String,
         /// The cap.
         cap: u32,
     },
     /// The presented state was refused.
     StateRejected(Rejected),
     /// State or answers presented where nothing was asked.
-    Unsolicited {
-        /// The capability.
-        capability: String,
-    },
+    Unsolicited,
     /// A retry answered nothing.
     Unanswered {
-        /// The capability.
-        capability: String,
         /// What was asked.
         missing: String,
     },
     /// No seal: the state cannot be protected.
-    NoSealer {
-        /// The capability.
-        capability: String,
-    },
+    NoSealer,
 }
 
 impl AskRefusal {
@@ -562,16 +600,20 @@ impl AskRefusal {
             AskRefusal::NoDeclaredCapability { .. } => "ask_no_declared_capability",
             AskRefusal::RoundCapExceeded { .. } => "ask_round_cap",
             AskRefusal::StateRejected(r) => r.audit_reason(),
-            AskRefusal::Unsolicited { .. } => "ask_unsolicited_state",
+            AskRefusal::Unsolicited => "ask_unsolicited_state",
             AskRefusal::Unanswered { .. } => "ask_unanswered",
-            AskRefusal::NoSealer { .. } => "ask_no_sealer",
+            AskRefusal::NoSealer => "ask_no_sealer",
         }
     }
 
     /// The refusal as the caller is answered: `400` `-32602` for refused state, `400` `-32021`
     /// naming the capabilities for an undeclared one, `403` `-32000` otherwise.
     #[must_use]
-    pub fn refusal(&self, id: &impl serde::Serialize) -> crate::tool_arrival::Refusal {
+    pub fn refusal(
+        &self,
+        capability: &str,
+        id: &impl serde::Serialize,
+    ) -> crate::tool_arrival::Refusal {
         let reason = Raw::of(&Reason {
             reason: self.audit_reason(),
         });
@@ -593,7 +635,7 @@ impl AskRefusal {
             }
             _ => (403, crate::codec::CODE_REFUSED, reason),
         };
-        let message: String = crate::cold::fmt(format_args!("{self}"));
+        let message: String = crate::cold::fmt(format_args!("{}", self.described(capability)));
         crate::tool_arrival::Refusal {
             status,
             id: Some(Raw::of(id)),
@@ -604,40 +646,53 @@ impl AskRefusal {
     }
 }
 
-impl std::fmt::Display for AskRefusal {
+impl AskRefusal {
+    /// The refusal in words, naming the capability it was made over.
+    #[must_use]
+    pub fn described<'a>(&'a self, capability: &'a str) -> Described<'a> {
+        Described {
+            refusal: self,
+            capability,
+        }
+    }
+}
+
+/// An [`AskRefusal`] with the capability it was made over: it displays as the caller is told.
+pub struct Described<'a> {
+    refusal: &'a AskRefusal,
+    capability: &'a str,
+}
+
+impl std::fmt::Display for Described<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AskRefusal::NoDeclaredCapability {
-                capability, round, ..
-            } => write!(
+        let capability = self.capability;
+        match self.refusal {
+            AskRefusal::NoDeclaredCapability { round, .. } => write!(
                 f,
                 "`{capability}` requires input from you before it runs, and your \
                  `_meta.io.modelcontextprotocol/clientCapabilities` declares none of the \
                  capabilities round {round} of that exchange needs. Declaring no capabilities does \
                  not skip the operator's gate; it means the call cannot proceed."
             ),
-            AskRefusal::RoundCapExceeded { capability, cap } => write!(
+            AskRefusal::RoundCapExceeded { cap } => write!(
                 f,
                 "this exchange with `{capability}` has already used its {cap} input rounds. The cap \
                  is hard and it is carried inside the request state, so it cannot be reset by \
                  replaying an earlier one."
             ),
             AskRefusal::StateRejected(r) => write!(f, "{r}"),
-            AskRefusal::Unsolicited { capability } => write!(
+            AskRefusal::Unsolicited => write!(
                 f,
                 "`{capability}` did not ask you for any input, so `inputResponses` and \
                  `requestState` have nothing to answer. This server does not accept request state it \
                  did not mint."
             ),
-            AskRefusal::Unanswered {
-                capability,
-                missing,
-            } => write!(
+            AskRefusal::Unanswered { missing } => write!(
                 f,
                 "the retry of `{capability}` answered none of the requested inputs (expected \
                  `{missing}`)."
             ),
-            AskRefusal::NoSealer { capability } => write!(
+            AskRefusal::NoSealer => write!(
                 f,
                 "`{capability}` is configured to request input, but this deployment has no \
                  `auth.signing_key` and therefore cannot mint the integrity-protected `requestState` \
@@ -691,17 +746,22 @@ pub fn digest_arguments(arguments: &(impl serde::Serialize + ?Sized)) -> String 
         // As `to_vec(..).unwrap_or_default()`: a serialisation that fails hashes nothing.
         Err(_) => busbar_contract::crypto::sha256(b""),
     };
-    crate::cold::fmt(format_args!("{}", Hex(digest.as_ref())))
+    hex_text(digest.as_ref())
 }
 
 /// [`digest_arguments`] of arguments held as the bytes they are written as: the same digest, the hash
 /// taken straight over those bytes.
 #[must_use]
 pub fn digest_written(arguments: &crate::raw::Raw) -> String {
-    crate::cold::fmt(format_args!(
-        "{}",
-        Hex(busbar_contract::crypto::sha256(arguments.as_bytes()).as_ref())
-    ))
+    hex_text(busbar_contract::crypto::sha256(arguments.as_bytes()).as_ref())
+}
+
+/// `bytes` as lowercase hex text: the digest the call keeps.
+fn hex_text(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    // Writing to a String cannot fail.
+    let _ = write!(out, "{}", Hex(bytes));
+    out
 }
 
 /// The bytes [`Hashing`] gathers before it hands them to the hash.
@@ -755,12 +815,26 @@ impl std::fmt::Display for Hex<'_> {
     }
 }
 
+/// The entries of `round` whose capability the caller declared, as the operator keyed them.
+fn declared_asks<'a>(
+    round: &'a AskRoundCfg,
+    capabilities: &'a Raw,
+) -> impl Iterator<Item = (&'a str, &'a crate::tools_config::AskEntryCfg)> {
+    round
+        .iter()
+        .filter(|(_, cfg)| {
+            capability_of(&cfg.method)
+                .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
+        })
+        .map(|(key, cfg)| (key.as_str(), cfg))
+}
+
 /// THE ASKS OF ONE ROUND busbar makes of its caller from inside a task, filtered to the capabilities
 /// the caller declared (the served engine's `asks_for_round`): an ask whose capability the caller
 /// did not declare is not made.
 #[must_use]
 pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Raw) -> Vec<CallerAsk> {
-    let mut asks = crate::cold::vec_with_capacity(round.len());
+    let mut asks = Vec::with_capacity(round.len());
     for (key, cfg) in round {
         if capability_of(&cfg.method)
             .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
@@ -814,20 +888,17 @@ pub fn decide_digesting<'d>(
     let mut opened_state = None;
     if let (Some(blob), Some(sealer)) = (retry.state, seal.as_deref_mut()) {
         {
-            let opened = match sealer.open(blob) {
+            let mut opened = match sealer.open(blob) {
                 Ok(opened) => opened,
                 Err(error) => return AskDecision::Refuse(AskRefusal::StateRejected(error)),
             };
-            if let Some(leg) = opened.upstream.clone() {
+            if let Some(leg) = opened.upstream.take() {
                 if let Err(e) = opened.matches(bind, args_digest()) {
                     return AskDecision::Refuse(AskRefusal::StateRejected(e));
                 }
 
                 if let Some(missing) = leg.child.as_ref().and_then(|c| unanswered(c, retry)) {
-                    return AskDecision::Refuse(crate::cold::ask_unanswered(
-                        bind.capability,
-                        missing,
-                    ));
+                    return AskDecision::Refuse(AskRefusal::Unanswered { missing });
                 }
                 if !sealer.redeem(&opened.nonce, opened.expires_at(), bind.now) {
                     return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent));
@@ -839,11 +910,11 @@ pub fn decide_digesting<'d>(
     }
     if rounds.is_empty() {
         if retry.state.is_some() || retry.responses.is_some() {
-            return AskDecision::Refuse(crate::cold::ask_unsolicited(bind.capability));
+            return AskDecision::Refuse(AskRefusal::Unsolicited);
         }
         return AskDecision::Proceed;
     }
-    let no_sealer = || AskDecision::Refuse(crate::cold::ask_no_sealer(bind.capability));
+    let no_sealer = || AskDecision::Refuse(AskRefusal::NoSealer);
     let mut presented: Option<(String, u64)> = None;
     // BUSBAR'S OWN ANSWERS SO FAR, in key order, each value as written: the sealed earlier rounds'
     // (held in `sealed`, which the map borrows from) then the answers this retry gives.
@@ -876,23 +947,21 @@ pub fn decide_digesting<'d>(
         }
     };
     if next_round >= cap && (next_round as usize) < rounds.len() {
-        return AskDecision::Refuse(crate::cold::ask_round_cap(bind.capability, cap));
+        return AskDecision::Refuse(AskRefusal::RoundCapExceeded { cap });
     }
     let this_round = rounds.get(next_round as usize);
     if next_round > 0 {
         let Some(previous_round) = rounds.get(next_round as usize - 1) else {
             return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::WrongRequest));
         };
-        let shown_previous = asks_for_round(previous_round, caller_capabilities);
         let answered = retry.responses.is_some_and(|m| {
             is_object(m.as_bytes())
-                && shown_previous
-                    .iter()
-                    .all(|ask| has_member(m.as_bytes(), ask.key()))
+                && declared_asks(previous_round, caller_capabilities)
+                    .all(|(key, _)| has_member(m.as_bytes(), key))
         });
         if !answered {
             let previous = crate::cold::fmt(format_args!("{}", Joined(previous_round.keys())));
-            return AskDecision::Refuse(crate::cold::ask_unanswered(bind.capability, previous));
+            return AskDecision::Refuse(AskRefusal::Unanswered { missing: previous });
         }
 
         if let Some(given) = retry.responses {
@@ -912,8 +981,10 @@ pub fn decide_digesting<'d>(
         }
         return AskDecision::Answered(Raw::of(&answers));
     };
-    let asks = asks_for_round(this_round, caller_capabilities);
-    if asks.is_empty() {
+    if declared_asks(this_round, caller_capabilities)
+        .next()
+        .is_none()
+    {
         let mut required = [None; 3];
         let mut named = 0;
         for cfg in this_round.values() {
@@ -926,11 +997,10 @@ pub fn decide_digesting<'d>(
                 }
             }
         }
-        return AskDecision::Refuse(crate::cold::ask_no_declared_capability(
-            bind.capability,
-            next_round,
+        return AskDecision::Refuse(AskRefusal::NoDeclaredCapability {
+            round: next_round,
             required,
-        ));
+        });
     }
     let Some(seal) = seal else {
         return no_sealer();
@@ -942,15 +1012,16 @@ pub fn decide_digesting<'d>(
         .iter()
         .flat_map(|round| round.values())
         .any(|cfg| cfg.method == ASK_ROOTS);
-    let Some(request_state) = seal.mint(&AskState {
+    let answered = (!answers.is_empty()).then(|| Raw::of(&answers));
+    let Some(request_state) = seal.mint(&AskStateRef {
         roots_epoch: exchange_asks_roots.then_some(bind.roots_epoch),
-        answers: (!answers.is_empty()).then(|| Raw::of(&answers)),
-        ..AskState::minted(bind, args_digest(), next_round, nonce, DEFAULT_TTL_SECS)
+        answers: answered.as_ref(),
+        ..AskStateRef::minted(bind, args_digest(), next_round, &nonce, DEFAULT_TTL_SECS)
     }) else {
         return no_sealer();
     };
     AskDecision::Ask {
-        asks,
+        round: next_round,
         request_state,
     }
 }
@@ -958,9 +1029,9 @@ pub fn decide_digesting<'d>(
 /// An `input_required` result (members in key order): the asks keyed as the operator keyed them, and
 /// the sealed state.
 #[derive(serde::Serialize)]
-struct InputRequired<'a> {
+struct InputRequired<'a, P> {
     #[serde(rename = "inputRequests")]
-    input_requests: BTreeMap<&'a str, AskRequest<'a>>,
+    input_requests: BTreeMap<&'a str, AskRequest<'a, P>>,
     #[serde(rename = "requestState")]
     request_state: &'a str,
     #[serde(rename = "resultType")]
@@ -969,9 +1040,21 @@ struct InputRequired<'a> {
 
 /// One ask of an `inputRequests` map.
 #[derive(serde::Serialize)]
-struct AskRequest<'a> {
+struct AskRequest<'a, P> {
     method: &'a str,
-    params: &'a Raw,
+    params: Params<'a, P>,
+}
+
+/// An ask's `params` as the operator wrote them, `{}` when it wrote none.
+struct Params<'a, P>(Option<&'a P>);
+
+impl<P: serde::Serialize> serde::Serialize for Params<'_, P> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Some(params) => params.serialize(serializer),
+            None => EmptyObject {}.serialize(serializer),
+        }
+    }
 }
 
 /// The `input_required` result busbar composes from its own asks: `200`, the asks keyed as the
@@ -979,16 +1062,17 @@ struct AskRequest<'a> {
 #[must_use]
 pub fn input_required_result(
     id: &impl serde::Serialize,
-    asks: &[CallerAsk],
+    round: &AskRoundCfg,
+    capabilities: &Raw,
     request_state: &str,
 ) -> Vec<u8> {
-    let mut input_requests: BTreeMap<&str, AskRequest<'_>> = BTreeMap::new();
-    for ask in asks {
+    let mut input_requests = BTreeMap::new();
+    for (key, cfg) in declared_asks(round, capabilities) {
         input_requests.insert(
-            ask.key(),
+            key,
             AskRequest {
-                method: ask.method(),
-                params: ask.params(),
+                method: &cfg.method,
+                params: Params(cfg.params.as_ref()),
             },
         );
     }
@@ -1067,14 +1151,14 @@ where
 pub fn relay_state_for(
     bind: Bind<'_>,
     args_digest: &str,
-    leg: UpstreamLeg,
+    leg: &UpstreamLeg,
     ttl_secs: u64,
     seal: &mut dyn Seal,
 ) -> Option<String> {
     let nonce = seal.nonce()?;
-    seal.mint(&AskState {
+    seal.mint(&AskStateRef {
         upstream: Some(leg),
-        ..AskState::minted(bind, args_digest, 0, nonce, ttl_secs)
+        ..AskStateRef::minted(bind, args_digest, 0, &nonce, ttl_secs)
     })
 }
 

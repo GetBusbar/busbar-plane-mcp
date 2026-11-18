@@ -31,6 +31,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::{Serialize, Serializer};
 
@@ -119,7 +120,10 @@ pub fn observe(result: &(impl Written + ?Sized)) -> Result<Observation, String> 
             return;
         }
         match crate::apps::digest(name, description, schema, meta, true) {
-            Ok(digest) => crate::cold::note_capability(&mut capabilities, name, digest),
+            Ok(digest) => {
+                // The key the sighting keeps.
+                capabilities.insert(String::from(name), digest);
+            }
             Err(why) => failure = Some(why),
         }
     })?;
@@ -207,10 +211,10 @@ pub fn catalogue_hash(observation: &Observation) -> String {
         context.update(digest.as_bytes());
         context.update(b"\n");
     }
-    crate::cold::fmt(format_args!(
-        "sha256:{}",
-        crate::ask::Hex(&context.finish())
-    ))
+    let mut out = String::from("sha256:");
+    // Writing to a String cannot fail.
+    let _ = write!(out, "{}", crate::ask::Hex(&context.finish()));
+    out
 }
 
 /// The last contact with a server, over what it offered. `Never` is not a failure: a declaratively
