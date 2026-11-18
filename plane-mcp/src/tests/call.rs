@@ -1369,7 +1369,7 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
         state: None,
         round: 1,
         child: None,
-        answers,
+        answers: answers.map(|a| crate::raw::Raw::of(&a)),
     };
     let retry = json!({ "name": "fs_confirm", "arguments": { "n": 1 },
         "inputResponses": { "u": true }, "requestState": "ours", "_meta": {} });

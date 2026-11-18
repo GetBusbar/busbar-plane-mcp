@@ -10,6 +10,7 @@
 use busbar_contract::json::{json, JsonValueTrait as _, Map, Value};
 
 use crate::ask::{AskState, ChildLeg, UpstreamLeg};
+use crate::raw::Raw;
 
 /// One ask state with every member present, as `RecordSeal::mint` writes it (`json::to_vec`).
 fn full_state() -> AskState {
@@ -28,18 +29,18 @@ fn full_state() -> AskState {
         roots_epoch: Some(2),
         upstream: Some(UpstreamLeg {
             member: "fs".to_string(),
-            state: Some(json!("s1")),
+            state: Some(Raw::of(&json!("s1"))),
             round: 1,
             child: Some(ChildLeg {
                 launch: Some((4, 5)),
                 generation: 5,
-                wait: json!(7),
-                asks: vec![("k".to_string(), json!("c-1"))],
+                wait: Raw::of(&json!(7)),
+                asks: vec![("k".to_string(), Raw::of(&json!("c-1")))],
                 work: Some("w1".to_string()),
             }),
-            answers: Some(upstream_answers),
+            answers: Some(Raw::of(&upstream_answers)),
         }),
-        answers: Some(answers),
+        answers: Some(Raw::of(&answers)),
     }
 }
 

@@ -129,7 +129,7 @@ pub(crate) fn unowned(message: &Value, member: &str, def: Option<&McpServerDefCf
 /// request verbatim, keyed by the child's own id (a string id as it is, any other as its JSON), and the keys
 /// paired with the ids the answers go back under.
 #[must_use]
-pub(crate) fn relayed_asks(asks: &[ChildAsk]) -> (Value, Vec<(String, Value)>) {
+pub(crate) fn relayed_asks(asks: &[ChildAsk]) -> (Value, Vec<(String, crate::raw::Raw)>) {
     let mut requests = Map::new();
     let mut keys = Vec::new();
     for ask in asks {
@@ -144,7 +144,7 @@ pub(crate) fn relayed_asks(asks: &[ChildAsk]) -> (Value, Vec<(String, Value)>) {
             key = format!("{base}#{n}");
         }
         requests.insert(&key, ask.request.clone());
-        keys.push((key, ask.id.clone()));
+        keys.push((key, crate::raw::Raw::of(&ask.id)));
     }
     let result = json!({
         "resultType": crate::codec::RESULT_TYPE_INPUT_REQUIRED,

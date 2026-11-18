@@ -381,7 +381,7 @@ fn a_relayed_asks_retry_is_pinned_spent_once_and_bound_to_its_caller() {
     let mut seal = Plain::default();
     let leg = UpstreamLeg {
         member: "fs".to_owned(),
-        state: Some(json!("upstream-state")),
+        state: Some(crate::raw::Raw::of(&json!("upstream-state"))),
         round: 1,
         child: None,
         answers: None,
@@ -462,8 +462,11 @@ fn child_leg() -> UpstreamLeg {
         child: Some(ChildLeg {
             launch: None,
             generation: 3,
-            wait: busbar_contract::json::json!(77),
-            asks: vec![("srv-1".into(), json!("srv-1")), ("9".into(), json!(9))],
+            wait: crate::raw::Raw::of(&busbar_contract::json::json!(77)),
+            asks: vec![
+                ("srv-1".into(), crate::raw::Raw::of(&json!("srv-1"))),
+                ("9".into(), crate::raw::Raw::of(&json!(9))),
+            ],
             work: Some("ab".repeat(16)),
         }),
         answers: None,

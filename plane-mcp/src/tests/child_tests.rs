@@ -140,14 +140,14 @@ fn the_childs_asks_go_out_verbatim_and_the_answers_come_back_under_its_ids() {
     assert_eq!(
         keys,
         vec![
-            ("srv-1".to_string(), json!("srv-1")),
-            ("7".to_string(), json!(7))
+            ("srv-1".to_string(), crate::raw::Raw::of(&json!("srv-1"))),
+            ("7".to_string(), crate::raw::Raw::of(&json!(7)))
         ]
     );
     let leg = ChildLeg {
         launch: None,
         generation: 1,
-        wait: json!("3.1"),
+        wait: crate::raw::Raw::of(&json!("3.1")),
         asks: keys,
         work: Some("x".to_owned()),
     };
@@ -175,7 +175,10 @@ fn two_asks_with_one_id_get_two_keys() {
     let (result, keys) = relayed_asks(&[ask(1), ask(2)]);
     assert_eq!(result["inputRequests"]["same"]["params"]["n"], json!(1));
     assert_eq!(result["inputRequests"]["same#2"]["params"]["n"], json!(2));
-    assert_eq!(keys[1], ("same#2".to_string(), json!("same")));
+    assert_eq!(
+        keys[1],
+        ("same#2".to_string(), crate::raw::Raw::of(&json!("same")))
+    );
 }
 
 /// THE CALLER'S ANSWER TO A STDIO CHILD'S ASK is bounded by `sampling_bounds.max_input_response_bytes`: the bytes
@@ -187,8 +190,8 @@ fn a_callers_answer_to_a_stdio_childs_ask_over_the_cap_is_refused() {
     let child = ChildLeg {
         launch: None,
         generation: 1,
-        wait: json!("1.1"),
-        asks: vec![("s".to_string(), json!(9))],
+        wait: crate::raw::Raw::of(&json!("1.1")),
+        asks: vec![("s".to_string(), crate::raw::Raw::of(&json!(9)))],
         work: None,
     };
     let responses = json!({ "s": { "text": "z".repeat(100) } });

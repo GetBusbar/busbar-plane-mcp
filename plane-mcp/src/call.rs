@@ -645,7 +645,11 @@ pub fn admit_trusted(
         crate::ask::AskDecision::Answered(answers) => answered = Some(answers),
 
         crate::ask::AskDecision::Relayed(leg) => {
-            if let (Some(mut own), Some(merged)) = (leg.answers, arguments.as_object_mut()) {
+            if let (Some(mut own), Some(merged)) = (
+                // F: transitional tree.
+                leg.answers.and_then(|a| a.to_value().into_object()),
+                arguments.as_object_mut(),
+            ) {
                 merged.append(&mut own);
             }
             let mut continuation = Map::new();
@@ -653,7 +657,7 @@ pub fn admit_trusted(
                 continuation.insert("inputResponses", responses.clone());
             }
             if let Some(state) = leg.state {
-                continuation.insert("requestState", state.as_str());
+                continuation.insert("requestState", state.to_value().as_str());
             }
             relay = Some(Box::new(RelayedRetry {
                 member: leg.member,

@@ -3290,7 +3290,7 @@ impl Mcp {
         let leg = crate::ask::ChildLeg {
             launch: None,
             generation: s.generation,
-            wait: Value::from(crate::cold::owned!("{}.{}", s.slot, s.round).as_str()),
+            wait: crate::raw::Raw::of(&crate::cold::owned!("{}.{}", s.slot, s.round)),
             asks: keys,
             work: Some(exchange.clone()),
         };
@@ -3465,10 +3465,10 @@ impl Mcp {
         let task_mode = s.task.is_some();
         let leg = crate::ask::UpstreamLeg {
             member: server.clone(),
-            state: result.get("requestState").cloned(),
+            state: result.get("requestState").map(crate::raw::Raw::of),
             round: round.saturating_add(1),
             child,
-            answers: crate::call::own_answers(admitted),
+            answers: crate::call::own_answers(admitted).map(|own| crate::raw::Raw::of(&own)),
         };
         let mut seal = RecordSeal {
             h,

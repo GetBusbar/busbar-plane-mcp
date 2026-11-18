@@ -130,7 +130,7 @@ pub struct AskState {
     /// the `inputRequests` of the result it retries (MRTR), so an earlier round's answers ride here
     /// and the exchange's last retry merges them all. `None` before any round was answered.
     #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
-    pub answers: Option<Map>,
+    pub answers: Option<crate::raw::Raw>,
 }
 
 /// AN UPSTREAM'S ASK, RELAYED: the pool member that asked (the retry goes back to it), the state it
@@ -143,7 +143,7 @@ pub struct UpstreamLeg {
     pub member: String,
     /// The upstream's own `requestState`, verbatim.
     #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<Value>,
+    pub state: Option<crate::raw::Raw>,
     /// The upstream rounds relayed so far: the next request is round `round`.
     #[serde(rename = "r")]
     pub round: u32,
@@ -156,7 +156,7 @@ pub struct UpstreamLeg {
     /// the arguments): merged again on the retry, so the retry is the same request plus the
     /// upstream's answers. `None` when the call went out with none.
     #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
-    pub answers: Option<Map>,
+    pub answers: Option<crate::raw::Raw>,
 }
 
 /// THE CHILD'S SIDE OF A RELAYED ASK (across separate HTTP arrivals the
@@ -176,10 +176,10 @@ pub struct ChildLeg {
     pub generation: u64,
     /// The id of the call in flight on the child.
     #[serde(rename = "w")]
-    pub wait: Value,
+    pub wait: crate::raw::Raw,
     /// `(inputRequests key, the child's request id)`, in the order the child asked.
     #[serde(rename = "i")]
-    pub asks: Vec<(String, Value)>,
+    pub asks: Vec<(String, crate::raw::Raw)>,
     /// The work handle's reference (`work.open`), once one is opened.
     #[serde(rename = "h", default, skip_serializing_if = "Option::is_none")]
     pub work: Option<String>,
@@ -671,7 +671,11 @@ pub fn decide_digesting<'d>(
                 return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::StaleRoots));
             }
             let expires_at = opened.expires_at();
-            answers = opened.answers.unwrap_or_default();
+            // F: transitional tree (the ask lane merges the written answers).
+            answers = opened
+                .answers
+                .and_then(|a| a.to_value().into_object())
+                .unwrap_or_default();
             presented = Some((opened.nonce, expires_at));
             opened.round.saturating_add(1)
         }
@@ -752,7 +756,7 @@ pub fn decide_digesting<'d>(
         .any(|cfg| cfg.method == ASK_ROOTS);
     let Some(request_state) = seal.mint(&AskState {
         roots_epoch: exchange_asks_roots.then_some(bind.roots_epoch),
-        answers: (!answers.is_empty()).then_some(answers),
+        answers: (!answers.is_empty()).then(|| crate::raw::Raw::of(&answers)),
         ..AskState::minted(bind, args_digest(), next_round, nonce, DEFAULT_TTL_SECS)
     }) else {
         return no_sealer();
