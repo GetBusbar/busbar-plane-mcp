@@ -1323,7 +1323,7 @@ impl Mcp {
             state.sighting_after(job.failure.clone())
         };
         let body = admin::view(job.verb, &job.name, def, &sighting, &state.items);
-        s.answer(out, 200, body.as_bytes())?;
+        s.answer(out, 200, &body)?;
         audit(out, plane::AUDIT_APPLIED)
     }
 

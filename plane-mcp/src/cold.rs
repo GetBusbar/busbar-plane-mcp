@@ -301,3 +301,14 @@ pub(crate) fn ask_entry(
 pub(crate) fn vec_with_capacity<T>(n: usize) -> Vec<T> {
     Vec::with_capacity(n)
 }
+
+/// One observed capability: the tool's name (as owned text) and its digest, kept in the sighting.
+#[cold]
+#[inline(never)]
+pub(crate) fn note_capability(
+    capabilities: &mut std::collections::BTreeMap<String, String>,
+    name: &str,
+    digest: String,
+) {
+    capabilities.insert(text(name), digest);
+}

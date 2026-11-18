@@ -4,7 +4,7 @@
 //! The trust surface's derivations: the digest, the observation, the state, the changes
 //! queue and the views.
 
-use busbar_contract::json::json;
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::*;
 
@@ -128,8 +128,7 @@ fn the_views_render_the_served_engines_fields_in_its_order() {
     let good =
         seen(json!([{ "name": "read", "description": "reads a file", "inputSchema": schema() }]));
     let items = [item("read", "same", Some(&digest))];
-    let view: Value =
-        busbar_contract::json::parse_str(&trust_view("fs", &def, &good, &items)).unwrap();
+    let view: Value = busbar_contract::json::parse(&trust_view("fs", &def, &good, &items)).unwrap();
     assert_eq!(
         view,
         json!({
@@ -143,10 +142,10 @@ fn the_views_render_the_served_engines_fields_in_its_order() {
         })
     );
     assert!(
-        trust_view("fs", &def, &good, &items).starts_with(r#"{"name":"fs","state":"approved","#)
+        trust_view("fs", &def, &good, &items).starts_with(br#"{"name":"fs","state":"approved","#)
     );
     let health: Value =
-        busbar_contract::json::parse_str(&health_view("fs", &Sighting::Never, &items)).unwrap();
+        busbar_contract::json::parse(&health_view("fs", &Sighting::Never, &items)).unwrap();
     assert_eq!(
         health,
         json!({ "name": "fs", "state": "approved", "serving": true, "contacted": false,
@@ -201,15 +200,14 @@ fn the_views_read_the_verdict_the_kernel_enforces() {
     let restored = [item("read", "quarantined", Some(&digest))];
     assert_eq!(state(&restored, &Sighting::Never), State::Quarantined);
     let health: Value =
-        busbar_contract::json::parse_str(&health_view("fs", &Sighting::Never, &restored)).unwrap();
+        busbar_contract::json::parse(&health_view("fs", &Sighting::Never, &restored)).unwrap();
     assert_eq!(
         (&health["state"], &health["serving"]),
         (&json!("quarantined"), &json!(false)),
         "a restored quarantine does not serve: {health}"
     );
     let view: Value =
-        busbar_contract::json::parse_str(&trust_view("fs", &def, &Sighting::Never, &restored))
-            .unwrap();
+        busbar_contract::json::parse(&trust_view("fs", &def, &Sighting::Never, &restored)).unwrap();
     assert_eq!(view["changed"], json!(["read"]), "{view}");
     assert_ne!(view["capabilities"][0]["status"], "approved", "{view}");
 
@@ -217,10 +215,10 @@ fn the_views_read_the_verdict_the_kernel_enforces() {
     for sighting in [Sighting::Never, good] {
         assert_eq!(state(&revoked, &sighting), State::Pending, "{sighting:?}");
         let health: Value =
-            busbar_contract::json::parse_str(&health_view("fs", &sighting, &revoked)).unwrap();
+            busbar_contract::json::parse(&health_view("fs", &sighting, &revoked)).unwrap();
         assert_eq!(health["serving"], false, "{health}");
         let view: Value =
-            busbar_contract::json::parse_str(&trust_view("fs", &def, &sighting, &revoked)).unwrap();
+            busbar_contract::json::parse(&trust_view("fs", &def, &sighting, &revoked)).unwrap();
         assert_ne!(view["capabilities"][0]["status"], "approved", "{view}");
     }
 }
@@ -232,13 +230,9 @@ mod reported;
 fn demoted_capability_keeps_its_approved_digest_visible() {
     let registration = rooted("sha256:old");
     let items = [item("read", "drifted", Some("sha256:old"))];
-    let view: Value = busbar_contract::json::parse_str(&trust_view(
-        "fs",
-        &registration,
-        &Sighting::Never,
-        &items,
-    ))
-    .unwrap();
+    let view: Value =
+        busbar_contract::json::parse(&trust_view("fs", &registration, &Sighting::Never, &items))
+            .unwrap();
     assert_eq!(view["capabilities"][0]["approved_digest"], "sha256:old");
     assert_eq!(view["capabilities"][0]["status"], "rejected");
 }
@@ -252,5 +246,386 @@ fn page_shape_validation_matches_observation_validation() {
         json!({"tools":[{"name":"read","inputSchema":{"type":"object"}}]}),
     ] {
         assert_eq!(validate_tools(&page), observe(&page).map(|_| ()));
+    }
+}
+
+/// THE TREE FUNCTIONS THESE REPLACED (54c40cb's trust.rs, verbatim but for their names): the byte
+/// readers and the lazily written views answer as they did, byte for byte and in the error text.
+mod reference {
+    use super::super::{KernelItem, Observation, Sighting, State};
+    use crate::tools_config::McpServerDefCfg;
+    use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+    use busbar_contract::redacted::sha256_hex;
+    use std::collections::BTreeMap;
+
+    /// THE OBSERVATION a `tools/list` result carries, or why it is not one. Strict about the shape: a
+    /// missing `description` is the empty string and a missing `inputSchema` is `{}`, both hashed at
+    /// their defaulted value, so an upstream that later supplies one has drifted.
+    ///
+    /// # Errors
+    ///
+    /// The result carries no `tools` array, or an entry with no (or an empty) `name`.
+    pub fn old_observe(result: &Value) -> Result<Observation, String> {
+        old_validate_tools(result)?;
+        let mut capabilities = BTreeMap::new();
+        for item in result["tools"].as_array().expect("validated tools") {
+            let name = item["name"].as_str().expect("validated name");
+            let digest = crate::apps::digest(
+                name,
+                item.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                item.get("inputSchema").unwrap_or(&json!({})),
+                item.get("_meta"),
+                true,
+            )?;
+            capabilities.insert(name.to_string(), digest);
+        }
+        Ok(Observation { capabilities })
+    }
+
+    /// Validate a tools page without computing digests which its eventual observation will compute.
+    pub fn old_validate_tools(result: &Value) -> Result<(), String> {
+        visit_tools(result, |_, _, _| {})
+    }
+
+    fn visit_tools(
+        result: &Value,
+        mut visit: impl FnMut(&str, &str, &Value),
+    ) -> Result<(), String> {
+        let Some(items) = result.get("tools").and_then(Value::as_array) else {
+            return Err("the `tools/list` result carries no `tools` array".to_string());
+        };
+        let mut names = std::collections::BTreeSet::new();
+        let empty_schema = json!({});
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                return Err("a `tools/list` entry carries no `name`".to_string());
+            };
+            if name.trim().is_empty() {
+                return Err("a `tools/list` entry carries an empty `name`".to_string());
+            }
+            let description = match item.get("description").map(Value::as_str) {
+                None => "",
+                Some(Some(description)) => description,
+                Some(None) => {
+                    return Err(
+                        "a `tools/list` entry carries a `description` that is not a string"
+                            .to_string(),
+                    )
+                }
+            };
+            if !names.insert(name) {
+                return Err("a `tools/list` result repeats a tool name".to_string());
+            }
+            crate::apps::tool_meta(item.get("_meta"), true)?;
+            visit(
+                name,
+                description,
+                item.get("inputSchema").unwrap_or(&empty_schema),
+            );
+        }
+        Ok(())
+    }
+
+    /// The changes queue: what the server offers now against what the kernel holds approved.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Drift {
+        /// Offered now, approved at nothing.
+        pub added: Vec<String>,
+        /// Approved, and the kernel holds it drifted (or quarantined): the rug-pull row.
+        pub changed: Vec<String>,
+        /// Approved, and no longer offered.
+        pub removed: Vec<String>,
+    }
+
+    /// The changes queue of `sighting` against the kernel's `items`. The verdict on a tool offered at
+    /// another digest is the kernel's word, never a comparison here, so a tool the kernel holds demoted
+    /// is `changed` with or without a successful sighting (after a restart the plane has sighted
+    /// nothing while the kernel replayed the demotion); `added` and `removed` need a sighting.
+    #[must_use]
+    pub fn old_drift(items: &[KernelItem], sighting: &Sighting) -> Drift {
+        let Sighting::Seen(obs) = sighting else {
+            return Drift {
+                changed: items
+                    .iter()
+                    .filter(|i| i.demoted())
+                    .map(|i| i.item.clone())
+                    .collect(),
+                ..Drift::default()
+            };
+        };
+        let indexed: BTreeMap<_, _> = items
+            .iter()
+            .map(|item| (item.item.as_str(), item))
+            .collect();
+        let held = |name: &str| indexed.get(name).copied();
+        let mut d = Drift::default();
+        for name in obs.capabilities.keys() {
+            match held(name) {
+                Some(i) if i.demoted() => d.changed.push(name.clone()),
+                Some(i) if i.serves() => {}
+                _ => d.added.push(name.clone()),
+            }
+        }
+        for i in items {
+            if i.serves() && !obs.capabilities.contains_key(&i.item) {
+                d.removed.push(i.item.clone());
+            }
+        }
+        d
+    }
+
+    /// The view's state, read off the verdict the kernel enforces. Order is precedence: a failed
+    /// contact is never reported as trust; a tool the kernel holds demoted is quarantine; nothing the
+    /// kernel serves is pending; drift is quarantine.
+    #[must_use]
+    pub fn old_state(items: &[KernelItem], sighting: &Sighting) -> State {
+        if matches!(sighting, Sighting::Failed(_)) {
+            return State::Error;
+        }
+        if items.iter().any(KernelItem::demoted) {
+            return State::Quarantined;
+        }
+        if !items.iter().any(KernelItem::serves) {
+            return State::Pending;
+        }
+        let d = old_drift(items, sighting);
+        if d.added.is_empty() && d.changed.is_empty() && d.removed.is_empty() {
+            State::Approved
+        } else {
+            State::Quarantined
+        }
+    }
+
+    /// How many tools the last successful sighting carried.
+    fn observed(sighting: &Sighting) -> usize {
+        match sighting {
+            Sighting::Seen(o) => o.capabilities.len(),
+            _ => 0,
+        }
+    }
+
+    /// Why the last contact failed, when it did.
+    fn failure(sighting: &Sighting) -> Option<&str> {
+        match sighting {
+            Sighting::Failed(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// One capability's standing status, in the trust view.
+    #[derive(serde::Serialize)]
+    struct CapabilityView<'a> {
+        tool: &'a str,
+        status: &'static str,
+        approved_digest: Option<&'a str>,
+    }
+
+    /// THE TRUST VIEW of one registration (`connect` and `changes` answer it), field for field the
+    /// served engine's: its name, the derived state, the pin mechanism, the identity axis, the changes
+    /// queue, the observation's size, the failure and every capability's standing status in name order.
+    #[derive(serde::Serialize)]
+    struct TrustView<'a> {
+        name: &'a str,
+        state: &'static str,
+        pin_mechanism: &'static str,
+        pin_changed: bool,
+        added: Vec<String>,
+        changed: Vec<String>,
+        removed: Vec<String>,
+        observed_tools: usize,
+        failure: Option<&'a str>,
+        capabilities: Vec<CapabilityView<'a>>,
+    }
+
+    /// THE HEALTH VIEW (`health` answers it): the one bit a caller polls for, and why.
+    #[derive(serde::Serialize)]
+    struct HealthView<'a> {
+        name: &'a str,
+        state: &'static str,
+        serving: bool,
+        contacted: bool,
+        failure: Option<&'a str>,
+        observed_tools: usize,
+    }
+
+    /// The trust view of registration `name` (`def`) under `sighting` and the kernel's trust state of
+    /// it (`items`), serialized in declaration order.
+    #[must_use]
+    pub fn old_trust_view(
+        name: &str,
+        def: &McpServerDefCfg,
+        sighting: &Sighting,
+        items: &[KernelItem],
+    ) -> String {
+        let d = old_drift(items, sighting);
+        let mut capabilities: BTreeMap<&str, CapabilityView<'_>> = items
+            .iter()
+            .filter_map(|i| {
+                let digest = i.approved.as_deref()?;
+                Some((
+                    i.item.as_str(),
+                    CapabilityView {
+                        tool: &i.item,
+                        status: if i.serves() {
+                            "approved"
+                        } else if i.demoted() {
+                            "rejected"
+                        } else {
+                            "pending"
+                        },
+                        approved_digest: Some(digest),
+                    },
+                ))
+            })
+            .collect();
+
+        let others = items.iter().map(|i| i.item.as_str());
+        for tool in others.chain(def.tools_allow.keys().map(String::as_str)) {
+            capabilities.entry(tool).or_insert(CapabilityView {
+                tool,
+                status: "pending",
+                approved_digest: None,
+            });
+        }
+        let view = TrustView {
+            name,
+            state: old_state(items, sighting).word(),
+            pin_mechanism: def.pin.mechanism.token(),
+
+            pin_changed: false,
+            added: d.added,
+            changed: d.changed,
+            removed: d.removed,
+            observed_tools: observed(sighting),
+            failure: failure(sighting),
+            capabilities: capabilities.into_values().collect(),
+        };
+        json::to_string(&view).unwrap_or_default()
+    }
+
+    /// The health view of registration `name` under `sighting` and the kernel's trust state of it
+    /// (`items`), serialized in declaration order.
+    #[must_use]
+    pub fn old_health_view(name: &str, sighting: &Sighting, items: &[KernelItem]) -> String {
+        let derived = old_state(items, sighting);
+        let view = HealthView {
+            name,
+            state: derived.word(),
+            serving: derived == State::Approved,
+            contacted: !matches!(sighting, Sighting::Never),
+            failure: failure(sighting),
+            observed_tools: observed(sighting),
+        };
+        json::to_string(&view).unwrap_or_default()
+    }
+}
+
+fn lists() -> Vec<Value> {
+    let parse = |t: &str| crate::codec::wire_json::parse(t.as_bytes()).expect("a document");
+    [
+        r#"{"tools":[{"name":"read","description":"reads","inputSchema":{"b":1,"a":[1,2.50]},"_meta":{"ui":{"resourceUri":"ui://x/y","visibility":["app"]}}},{"name":"write"}]}"#,
+        r#"{ "tools" : [ {"description":"x","name":"zé","inputSchema":{"type":"object","properties":{"p":{"type":"string"}}}} ] }"#,
+        r#"{"tools":[]}"#,
+        r#"{"tools":{}}"#,
+        r#"{"tools":[1]}"#,
+        r#"{"tools":[{"name":5}]}"#,
+        r#"{"tools":[{"name":" "}]}"#,
+        r#"{"tools":[{"name":"a"},{"name":"a"}]}"#,
+        r#"{"tools":[{"name":"a","description":5}]}"#,
+        r#"{"tools":[{"name":"a","description":null}]}"#,
+        r#"{"tools":[{"name":"a","_meta":{"ui":5}}]}"#,
+        r#"{"tools":[{"name":"a","_meta":{"ui/resourceUri":"ui://x/y"}}]}"#,
+        r#"{"other":1}"#,
+        r#"[]"#,
+    ]
+    .iter()
+    .map(|t| parse(t))
+    .collect()
+}
+
+#[test]
+fn the_byte_readers_answer_as_the_tree_readers_did() {
+    for page in lists() {
+        assert_eq!(
+            reference::old_observe(&page),
+            observe(&page),
+            "observe {page}"
+        );
+        assert_eq!(
+            reference::old_validate_tools(&page),
+            super::validate_tools(&page),
+            "validate {page}"
+        );
+        // the same page as written bytes
+        assert_eq!(
+            reference::old_observe(&page),
+            observe(&crate::raw::Raw::of(&page)),
+            "observe (written) {page}"
+        );
+    }
+}
+
+#[test]
+fn the_lazily_written_views_are_the_tree_views_bytes() {
+    let digest = |n: &str| format!("sha256:{}", n.repeat(64));
+    let def = rooted(&digest("a"));
+    let obs = |names: &[&str]| {
+        Sighting::Seen(Observation {
+            capabilities: names.iter().map(|n| (n.to_string(), digest("b"))).collect(),
+        })
+    };
+    let sets: Vec<Vec<KernelItem>> = vec![
+        vec![],
+        vec![item("read", "same", Some(&digest("a")))],
+        vec![
+            item("read", "same", Some(&digest("a"))),
+            item("write", "drifted", Some(&digest("c"))),
+        ],
+        vec![
+            item("read", "quarantined", Some(&digest("a"))),
+            item("extra", "new", None),
+        ],
+        vec![
+            item("read", "approved", Some(&digest("a"))),
+            item("read", "drifted", Some(&digest("a"))),
+        ],
+        vec![
+            item("gone", "approved", Some(&digest("a"))),
+            item("write", "new", None),
+        ],
+    ];
+    let sightings = [
+        Sighting::Never,
+        Sighting::Failed("down \"now\"".into()),
+        obs(&[]),
+        obs(&["read"]),
+        obs(&["read", "write", "other"]),
+        obs(&["other"]),
+    ];
+    for items in &sets {
+        for sighting in &sightings {
+            assert_eq!(
+                reference::old_trust_view("fs", &def, sighting, items).into_bytes(),
+                trust_view("fs", &def, sighting, items),
+                "trust_view {items:?} {sighting:?}"
+            );
+            assert_eq!(
+                reference::old_health_view("fs", sighting, items).into_bytes(),
+                health_view("fs", sighting, items),
+                "health_view {items:?} {sighting:?}"
+            );
+            assert_eq!(
+                reference::old_state(items, sighting),
+                state(items, sighting)
+            );
+            let old = reference::old_drift(items, sighting);
+            let new = drift(items, sighting);
+            assert_eq!(
+                (old.added, old.changed, old.removed),
+                (new.added, new.changed, new.removed)
+            );
+        }
     }
 }

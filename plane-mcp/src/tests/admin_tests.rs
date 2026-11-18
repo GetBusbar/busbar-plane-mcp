@@ -231,19 +231,14 @@ fn the_views_are_the_served_engines() {
     );
     let state = read_state(&bytes, 0).unwrap();
     let sighting = state.sighting();
-    let trust: Value = busbar_contract::json::parse_str(&view(
-        Verb::Changes,
-        "fs",
-        &def(),
-        &sighting,
-        &state.items,
-    ))
-    .unwrap();
+    let trust: Value =
+        busbar_contract::json::parse(&view(Verb::Changes, "fs", &def(), &sighting, &state.items))
+            .unwrap();
     assert_eq!(trust["state"], "approved");
     assert_eq!(trust["observed_tools"], 1);
     assert_eq!(trust["capabilities"][0]["approved_digest"], json!(digest));
     let health: Value =
-        busbar_contract::json::parse_str(&view(Verb::Health, "fs", &def(), &Sighting::Never, &[]))
+        busbar_contract::json::parse(&view(Verb::Health, "fs", &def(), &Sighting::Never, &[]))
             .unwrap();
     assert_eq!(health["contacted"], false);
     assert_eq!(health["serving"], false);
@@ -327,7 +322,7 @@ fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
         Sighting::Failed(reason.to_owned())
     );
     for verb in [Verb::Changes, Verb::Health] {
-        let body: Value = busbar_contract::json::parse_str(&view(
+        let body: Value = busbar_contract::json::parse(&view(
             verb,
             "fs",
             &def(),

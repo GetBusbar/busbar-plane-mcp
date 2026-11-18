@@ -241,7 +241,10 @@ pub(crate) fn resource_uri(ui: &Raw) -> Option<Cow<'_, str>> {
 /// Validate and normalize only the declared metadata location; arbitrary strings are never rewritten.
 /// The normalized `_meta.ui`: its members in key order, `resourceUri` the deprecated flat key's when
 /// the object names none, `visibility` the sorted set of what it names (both when it names none).
-pub(crate) fn tool_meta(meta: Option<&impl Written>, legacy: bool) -> Result<Option<Raw>, String> {
+pub(crate) fn tool_meta(
+    meta: Option<&(impl Written + ?Sized)>,
+    legacy: bool,
+) -> Result<Option<Raw>, String> {
     let Some(meta) = meta else {
         return Ok(None);
     };
@@ -328,11 +331,11 @@ fn lists(ui: &Raw, who: &str) -> bool {
 
 /// Whether a tool's UI metadata makes it visible to the app that renders it (`visibility` names `app`); a tool
 /// with no UI metadata, or malformed metadata, is not an app's.
-pub(crate) fn app_visible(meta: Option<&impl Written>) -> bool {
+pub(crate) fn app_visible(meta: Option<&(impl Written + ?Sized)>) -> bool {
     tool_meta(meta, true).is_ok_and(|ui| ui.is_some_and(|ui| lists(&ui, "app")))
 }
 
-pub(crate) fn model_visible(meta: Option<&impl Written>, legacy: bool) -> bool {
+pub(crate) fn model_visible(meta: Option<&(impl Written + ?Sized)>, legacy: bool) -> bool {
     tool_meta(meta, legacy).is_ok_and(|ui| ui.is_none_or(|ui| lists(&ui, "model")))
 }
 
@@ -353,8 +356,8 @@ struct ApprovalBody<'a> {
 pub(crate) fn digest(
     name: &str,
     description: &str,
-    schema: &impl Written,
-    meta: Option<&impl Written>,
+    schema: &(impl Written + ?Sized),
+    meta: Option<&(impl Written + ?Sized)>,
     legacy: bool,
 ) -> Result<String, String> {
     let schema = schema.written();

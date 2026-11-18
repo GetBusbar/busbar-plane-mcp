@@ -243,7 +243,7 @@ pub(crate) fn listing_sighting(
                     .to_owned(),
             )
         }
-        RpcOutcome::Result(value) => match trust::observe(&value.to_value()) {
+        RpcOutcome::Result(value) => match trust::observe(&value) {
             Ok(observation) => Sighting::Seen(observation),
             Err(reason) => Sighting::Failed(reason),
         },
@@ -287,7 +287,7 @@ pub(crate) fn view(
     def: &McpServerDefCfg,
     sighting: &Sighting,
     items: &[KernelItem],
-) -> String {
+) -> Vec<u8> {
     match verb {
         Verb::Health => trust::health_view(name, sighting, items),
         Verb::Connect | Verb::Changes => trust::trust_view(name, def, sighting, items),
