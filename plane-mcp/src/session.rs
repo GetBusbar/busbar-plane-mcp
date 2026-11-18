@@ -54,6 +54,7 @@ use crate::child::{
 };
 use crate::describe::id as route;
 use crate::projection;
+use crate::raw::Raw;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 use crate::tool_arrival::{decide, Disposition, Refusal};
 use crate::tool_ops::{
@@ -82,8 +83,8 @@ const DEST_MAX: usize = 2_048;
 const CONNECT_ACTION: &str = "connect";
 
 /// The id of the listing sent on a stdio member's channel: `<slot>.1`, the slot `demux` reads the reply's owner from.
-fn listing_channel_id(slot: u64) -> Value {
-    Value::from(crate::cold::owned!("{slot}.1").as_str())
+fn listing_channel_id(slot: u64) -> Raw {
+    Raw::of(&crate::cold::owned!("{slot}.1"))
 }
 
 /// A member's HTTP head: its status, its content type (lower-case) and its `Retry-After` seconds.
@@ -442,8 +443,8 @@ impl Call {
             match self.revision {
                 Some(revision) if !body.is_empty() => {
                     let id = match &self.disposition {
-                        Some(Disposition::Request { id, .. }) => id.to_value(),
-                        _ => Value::new(),
+                        Some(Disposition::Request { id, .. }) => id.clone(),
+                        _ => Raw::null(),
                     };
                     let lowered = crate::line_flow::lowered(&body, revision, &id);
                     wire::respond_line(out, &lowered)
@@ -924,7 +925,6 @@ impl Plane for Mcp {
         else {
             return Err(refuse("this request holds no call to rewrite"));
         };
-        let id = &id.to_value();
         if admitted.relay.is_some() || !admitted.entry.ask_caller.is_empty() {
             return Err(refuse("a call in an ask exchange is not rewritten"));
         }
@@ -1358,12 +1358,12 @@ impl Mcp {
     /// message on its channel (stdio, id `<slot>.<page>`, whose slot `demux` reads).
     fn listing_next(&self, s: &mut Call, cursor: &str, out: &mut Out<'_>) -> Result<(), Fail> {
         if s.channel != Channel::None {
-            let id = Value::from(crate::cold::owned!("{}.{}", s.slot, s.pages.next_id()).as_str());
+            let id = crate::cold::owned!("{}.{}", s.slot, s.pages.next_id());
             let mut page = crate::client::jsonrpc::OutboundRequest::default();
             crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor);
             return self.channel_write(out, &page.body, plane::MSG_TEXT | plane::MSG_ASK);
         }
-        let id = Value::from(s.pages.next_id());
+        let id = s.pages.next_id();
         let mut page = crate::client::jsonrpc::OutboundRequest::default();
         crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
         out.put_pod(
@@ -1390,12 +1390,12 @@ impl Mcp {
     }
 
     /// The id the page in flight was asked under: on a channel `<slot>.<page>`, over HTTP the page number.
-    fn listing_sent_id(s: &Call) -> Value {
+    fn listing_sent_id(s: &Call) -> Raw {
         let page = s.pages.next_id();
         if s.channel != Channel::None {
-            Value::from(crate::cold::owned!("{}.{page}", s.slot).as_str())
+            Raw::of(&crate::cold::owned!("{}.{page}", s.slot))
         } else {
-            Value::from(page)
+            Raw::of(&page)
         }
     }
 
@@ -1586,9 +1586,9 @@ impl Mcp {
         let Some(Disposition::Request { row, id }) = call.disposition.clone() else {
             return Ok(());
         };
-        let id = id.to_value();
         if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
-            return self.task_gather(call, out, row.op, &id);
+            // seam (lane C): task_gather takes the id as a tree until lane C converts it.
+            return self.task_gather(call, out, row.op, &id.to_value());
         }
         if let Some(verb) = crate::connect::verb_of(row.op) {
             return self.connect_gather(call, out, verb, &id);
@@ -1895,8 +1895,8 @@ impl Mcp {
     /// The `ui://` read refused (`403`).
     fn apps_refused(s: &mut Call, out: &mut Out<'_>, why: &str) -> Result<(), Fail> {
         let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.to_value(),
-            _ => Value::new(),
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Raw::null(),
         };
         s.apps = None;
         let refusal = crate::call::error(
@@ -2007,8 +2007,8 @@ impl Mcp {
             return Err(Fail::unsupported());
         }
         let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.to_value(),
-            _ => Value::new(),
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Raw::null(),
         };
         let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(&def.apps);
         let request = crate::apps_flow::read_request(&def.url, &id, &mapping, &effective);
@@ -2059,8 +2059,8 @@ impl Mcp {
         }
         let raw = std::mem::take(&mut s.raw);
         let sent = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.to_value(),
-            _ => Value::new(),
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Raw::null(),
         };
         self.apps_finish(s, &raw, &sent, out)
     }
@@ -2086,7 +2086,7 @@ impl Mcp {
         &self,
         s: &mut Call,
         raw: &[u8],
-        sent: &Value,
+        sent: &Raw,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         const FAILED: &str = "UI resource read failed.";
@@ -2097,14 +2097,23 @@ impl Mcp {
             return Self::apps_refused(s, out, FAILED);
         };
         let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.to_value(),
-            _ => Value::new(),
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Raw::null(),
         };
         let Some(cfg) = self.section.servers.get(&mapping.server).map(|d| &d.apps) else {
             return Self::apps_refused(s, out, FAILED);
         };
         let read =
-            crate::apps_flow::finish_read_as(raw, s.sse, sent, &id, &mapping, &job.published, cfg);
+            // seam (lane C): finish_read_as takes both ids as trees until lane C converts it.
+            crate::apps_flow::finish_read_as(
+                raw,
+                s.sse,
+                &sent.to_value(),
+                &id.to_value(),
+                &mapping,
+                &job.published,
+                cfg,
+            );
         match read {
             Ok(body) => s.answer(out, 200, &body),
             Err(why) => Self::apps_refused(s, out, &why),
@@ -2194,13 +2203,8 @@ impl Mcp {
                 Ok((200, done.body))
             }
             Err(why) => {
-                let refusal = crate::call::error(
-                    403,
-                    &admitted.id.to_value(),
-                    crate::codec::CODE_REFUSED,
-                    why,
-                    None,
-                );
+                let refusal =
+                    crate::call::error(403, &admitted.id, crate::codec::CODE_REFUSED, why, None);
                 Ok((refusal.status, refusal.body()))
             }
         }
@@ -2210,7 +2214,7 @@ impl Mcp {
     fn connect_refused(
         s: &mut Call,
         out: &mut Out<'_>,
-        id: &Value,
+        id: &Raw,
         why: crate::connect::Denied,
     ) -> Result<(), Fail> {
         let refusal = crate::call::error(
@@ -2230,7 +2234,7 @@ impl Mcp {
         call: &mut Call,
         out: &mut Out<'_>,
         verb: crate::connect::Verb,
-        id: &Value,
+        id: &Raw,
     ) -> Result<(), Fail> {
         let params = call.params.clone();
         let server = match crate::connect::precheck(
@@ -2252,7 +2256,7 @@ impl Mcp {
     }
 
     /// The grant is answered: authorizing needs the caller's consent, then core is asked.
-    fn connect_begin(&self, s: &mut Call, out: &mut Out<'_>, id: &Value) -> Result<(), Fail> {
+    fn connect_begin(&self, s: &mut Call, out: &mut Out<'_>, id: &Raw) -> Result<(), Fail> {
         let Some(job) = s.connect.as_ref() else {
             return Ok(());
         };
@@ -2276,8 +2280,8 @@ impl Mcp {
             return Ok(());
         };
         let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.to_value(),
-            _ => Value::new(),
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => Raw::null(),
         };
         let Some(answered) = crate::connect::read_answer(bytes, 0) else {
             return Self::connect_refused(s, out, &id, crate::connect::Denied::HostRefused);
@@ -2316,7 +2320,6 @@ impl Mcp {
         let Disposition::Request { row, id } = &disposition else {
             return Ok(());
         };
-        let id = &id.to_value();
         if row.op == OP_SUBSCRIPTIONS_LISTEN {
             return self.listen_open(h, s, out);
         }
@@ -2566,7 +2569,6 @@ impl Mcp {
         let Some(Disposition::Request { id, .. }) = s.disposition.clone() else {
             return Ok(());
         };
-        let id = id.to_value();
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| {
             crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
@@ -2663,7 +2665,6 @@ impl Mcp {
         let Some(Disposition::Request { id, .. }) = s.disposition.clone() else {
             return Ok(());
         };
-        let id = id.to_value();
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| {
             crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
@@ -2990,7 +2991,7 @@ impl Mcp {
         let Some(def) = member_def(self, &member, "") else {
             return Ok(());
         };
-        let id = Value::from(crate::cold::owned!("{}.{}", s.slot, s.round).as_str());
+        let id = crate::cold::owned!("{}.{}", s.slot, s.round);
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
         let Some(call) = outbound_program(&admitted, &member, &def, continuation, &id) else {
             return wire::attempt(
@@ -3385,10 +3386,10 @@ impl Mcp {
             return Ok(());
         };
         let def = self.section.servers.get(&admitted.entry.server);
-        let sent_id: Value = if s.channel == Channel::None {
-            Value::from(crate::client::jsonrpc::dispatch_request_id(s.round))
+        let sent_id = if s.channel == Channel::None {
+            Raw::of(&crate::client::jsonrpc::dispatch_request_id(s.round))
         } else {
-            Value::from(crate::cold::owned!("{}.{}", s.slot, s.round).as_str())
+            Raw::of(&crate::cold::owned!("{}.{}", s.slot, s.round))
         };
         let task_leg = s
             .task
@@ -3554,8 +3555,8 @@ fn placeholder_state() -> AskState {
 
 fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
     let id = match &s.disposition {
-        Some(Disposition::Request { id, .. }) => id.to_value(),
-        _ => Value::new(),
+        Some(Disposition::Request { id, .. }) => id.clone(),
+        _ => Raw::null(),
     };
     crate::ask::AskRefusal::StateRejected(why).refusal(&id)
 }

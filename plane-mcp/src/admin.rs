@@ -223,7 +223,12 @@ pub(crate) fn read_state(bytes: &[u8], check: u32) -> Option<StateRead> {
 }
 
 /// A member's `tools/list` answer, as the sighting it is: the observation, or the reason there is none.
-pub(crate) fn listing_sighting(status: u32, raw: &[u8], sse: bool, sent_id: &Value) -> Sighting {
+pub(crate) fn listing_sighting(
+    status: u32,
+    raw: &[u8],
+    sse: bool,
+    sent_id: &impl serde::Serialize,
+) -> Sighting {
     if (300..400).contains(&status) {
         return Sighting::Failed(format!(
             "the upstream answered HTTP {status}, a redirect; busbar never follows one, and nothing \
@@ -333,7 +338,13 @@ impl Pages {
     /// THE NEXT PAGE's answer (`sent_id` the id it was asked under): its tools are gathered and either the next
     /// page is asked for or the whole listing is the sighting. Anything but a tool list (an error, a redirect, a
     /// malformed or uncorrelated answer, an ask) fails the listing in [`listing_sighting`]'s words.
-    pub(crate) fn take(&mut self, status: u32, raw: &[u8], sse: bool, sent_id: &Value) -> Page {
+    pub(crate) fn take(
+        &mut self,
+        status: u32,
+        raw: &[u8],
+        sse: bool,
+        sent_id: &impl serde::Serialize,
+    ) -> Page {
         if (300..400).contains(&status) {
             return Page::Done(listing_sighting(status, raw, sse, sent_id));
         }

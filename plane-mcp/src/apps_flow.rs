@@ -237,7 +237,7 @@ pub(crate) fn rewrite_reply(
 /// profile intersected with the member's configuration).
 pub(crate) fn read_request(
     url: &str,
-    id: &Value,
+    id: &impl serde::Serialize,
     mapping: &Mapping,
     effective: &Profile,
 ) -> OutboundRequest {
