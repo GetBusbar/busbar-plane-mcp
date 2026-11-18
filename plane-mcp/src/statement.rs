@@ -24,7 +24,7 @@ struct OAuthError {
 /// The body of a GET or DELETE the endpoint does not serve.
 #[must_use]
 pub fn method_not_allowed_body() -> Vec<u8> {
-    serde_json::to_vec(&OAuthError {
+    busbar_contract::json::to_vec(&OAuthError {
         error: "method_not_allowed",
         error_description:
             "A GET or DELETE here must name an MCP session (Mcp-Session-Id). MCP 2026-07-28 is \
@@ -41,7 +41,7 @@ pub const STATUS_FORBIDDEN_ORIGIN: u32 = 403;
 /// THE DNS-REBINDING REFUSAL's body: an OAuth-style error object, not a JSON-RPC one.
 #[must_use]
 pub fn forbidden_origin_body() -> Vec<u8> {
-    serde_json::to_vec(&OAuthError {
+    busbar_contract::json::to_vec(&OAuthError {
         error: "invalid_origin",
         error_description:
             "This Origin is not allowed. Browser origins must be listed in mcp.allowed_origins.",
@@ -70,7 +70,7 @@ pub mod test_support {
         if settings.is_empty() {
             return Ok(ToolsCfg::default());
         }
-        let cfg = serde_json::from_slice::<ToolsCfg>(settings).map_err(|e| e.to_string())?;
+        let cfg = busbar_contract::json::parse::<ToolsCfg>(settings).map_err(|e| e.to_string())?;
         crate::tools_config::validate_published_names(&cfg)?;
         Ok(cfg)
     }

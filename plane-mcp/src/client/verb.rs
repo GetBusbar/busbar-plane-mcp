@@ -35,6 +35,7 @@
 //! a child's argument vector, which is config-only.
 
 use super::jsonrpc::{envelope, OutboundRequest};
+use busbar_contract::json::{JsonValueMutTrait as _, JsonValueTrait as _, Value};
 
 /// ONE METHOD BUSBAR SENDS TO AN UPSTREAM, with its parameters.
 ///
@@ -73,7 +74,7 @@ impl UpstreamVerb {
     /// The `params` object, WITHOUT `_meta` — which [`Self::build`] adds, once, for every verb.
     ///
     /// Split that way so no variant can forget the revision's required `_meta`.
-    fn params(&self) -> serde_json::Value {
+    fn params(&self) -> Value {
         match self {
             UpstreamVerb::Discover | UpstreamVerb::NotificationsInitialized => {
                 crate::cold::empty_object()
@@ -98,7 +99,7 @@ impl UpstreamVerb {
         let mut params = self.params();
         if let Some(obj) = params.as_object_mut() {
             obj.insert(
-                crate::cold::text("_meta"),
+                "_meta",
                 crate::cold::request_meta(crate::cold::empty_object()),
             );
         }
@@ -115,7 +116,7 @@ impl UpstreamVerb {
         };
         let name = crate::codec::name_source_of(method)
             .and_then(|source| params.get(source))
-            .and_then(serde_json::Value::as_str);
+            .and_then(Value::as_str);
         envelope(url, method, name, body, authorization)
     }
 }

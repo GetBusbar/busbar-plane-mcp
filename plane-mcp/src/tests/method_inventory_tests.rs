@@ -6,21 +6,23 @@
 
 use crate::client::peer::{classify, ServerMessage};
 use crate::client::verb::UpstreamVerb;
+use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
 /// The MCP method inventory.
 fn inventory() -> String {
     include_str!("../../tests/data/method-inventory.json").to_string()
 }
 
-fn line(raw: &str) -> serde_json::Value {
-    serde_json::from_str(raw).expect("the fixture is JSON")
+fn line(raw: &str) -> busbar_contract::json::Value {
+    busbar_contract::json::parse_str(raw).expect("the fixture is JSON")
 }
 
 /// Every `mcp|<transport>|client|client|<method>` cell the generated inventory names, over
 /// both transports: the methods a client may originate.
 fn inventory_methods() -> std::collections::BTreeSet<String> {
     let raw = inventory();
-    let doc: serde_json::Value = serde_json::from_str(&raw).expect("method-inventory.json parses");
+    let doc: busbar_contract::json::Value =
+        busbar_contract::json::parse_str(&raw).expect("method-inventory.json parses");
     doc["cells"]
         .as_array()
         .expect("a `cells` array")
@@ -97,7 +99,7 @@ fn the_issued_method_set_accounts_for_the_inventory() {
 #[test]
 fn every_server_originated_method_in_the_inventory_is_classified() {
     let raw = inventory();
-    let doc: serde_json::Value = serde_json::from_str(&raw).expect("parses");
+    let doc: busbar_contract::json::Value = busbar_contract::json::parse_str(&raw).expect("parses");
     let owed: Vec<String> = doc["cells"]
         .as_array()
         .expect("cells")

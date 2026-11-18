@@ -6,7 +6,8 @@
 //! outstanding, and the record a relayed exchange hands from the call that asked to the call that continues.
 //! The assertions are `tool_program.rs`'s (1.5), over the same functions in their new home.
 
-use serde_json::{json, Value};
+use busbar_contract::json::JsonValueTrait as _;
+use busbar_contract::json::{json, Value};
 
 use crate::ask::ChildLeg;
 use crate::child::{
@@ -34,7 +35,7 @@ fn sampling(id: Value, messages: usize) -> Value {
 }
 
 fn reply(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes).expect("a JSON-RPC message")
+    busbar_contract::json::parse(bytes).expect("a JSON-RPC message")
 }
 
 /// LAW 11: a GRANTED authority ask is taken for the caller, verbatim, and busbar writes the child nothing in its
@@ -255,7 +256,7 @@ fn the_fallback_for_a_child_with_no_call_outstanding() {
 #[test]
 fn a_fallback_over_the_bound_is_no_fallback() {
     let def = def("{}");
-    let id = Value::String("i".repeat(5_000));
+    let id = Value::from("i".repeat(5_000).as_str());
     let big = json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
     assert!(unowned(&big, "kid", Some(&def)).is_empty());
 }

@@ -5,7 +5,8 @@
 //! and `a_stateless_upstream_sees_the_stateless_request_unchanged` assert it: a refused stateless attempt
 //! opens a session (`initialize`, `initialized`), the call rides it lowered, and the session is closed.
 
-use serde_json::{json, Value};
+use busbar_contract::json::JsonValueTrait as _;
+use busbar_contract::json::{json, Value};
 
 use super::*;
 
@@ -31,7 +32,7 @@ fn template() -> OutboundCall {
             ("mcp-method".to_owned(), "tools/call".to_owned()),
             ("mcp-name".to_owned(), "read_file".to_owned()),
         ],
-        body: serde_json::to_vec(&body).expect("a request"),
+        body: busbar_contract::json::to_vec(&body).expect("a request"),
     }
 }
 
@@ -48,7 +49,7 @@ fn offer(version: &str) -> Answer {
         "result": {"protocolVersion": version, "capabilities": {}, "serverInfo": {"name": "up", "version": "1"}}});
     Answer {
         status: 200,
-        raw: serde_json::to_vec(&body).expect("an answer"),
+        raw: busbar_contract::json::to_vec(&body).expect("an answer"),
         sse: false,
     }
 }
@@ -61,7 +62,7 @@ fn field<'a>(call: &'a OutboundCall, name: &str) -> Option<&'a str> {
 }
 
 fn body(call: &OutboundCall) -> Value {
-    serde_json::from_slice(&call.body).expect("a JSON-RPC message")
+    busbar_contract::json::parse(&call.body).expect("a JSON-RPC message")
 }
 
 #[test]
@@ -120,8 +121,11 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
     assert_eq!(sent["method"], json!("tools/call"));
     assert_eq!(sent["id"], json!(0), "the round's own id");
     assert!(
-        sent.pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
-            .is_none(),
+        busbar_contract::json::pointer(
+            &sent,
+            "/params/_meta/io.modelcontextprotocol~1protocolVersion"
+        )
+        .is_none(),
         "lowered into the session revision: {sent}"
     );
     assert_eq!(field(&call.call, "mcp-session-id"), Some(SESSION));

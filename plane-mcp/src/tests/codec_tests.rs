@@ -4,7 +4,7 @@
 //! The codec's tests: the fields a body implies.
 
 use super::*;
-use serde_json::json;
+use busbar_contract::json::json;
 
 #[test]
 fn the_mirrored_fields_are_what_the_body_states_and_nothing_else() {

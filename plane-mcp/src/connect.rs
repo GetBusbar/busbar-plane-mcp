@@ -15,10 +15,10 @@
 //! The `Plane` impl (`session`) drives these between its intents.
 
 use busbar_contract::ids::OpClassId;
+use busbar_contract::json::{json, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, ConnectAns};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
-use serde_json::{json, Value};
 
 use crate::tool_ops::{
     OP_CONNECTION_AUTHORIZE, OP_CONNECTION_CALLBACK, OP_CONNECTION_DISCOVER, OP_CONNECTION_REFRESH,

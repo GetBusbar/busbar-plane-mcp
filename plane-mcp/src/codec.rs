@@ -6,6 +6,8 @@
 #[path = "wire_json.rs"]
 pub(crate) mod wire_json;
 
+use busbar_contract::json::{JsonValueTrait as _, Value};
+
 /// The discriminator on a result this node is handing over as finished.
 pub const RESULT_TYPE_COMPLETE: &str = "complete";
 
@@ -13,21 +15,7 @@ pub const RESULT_TYPE_COMPLETE: &str = "complete";
 /// splices in.
 #[must_use]
 pub fn json(value: &impl serde::Serialize) -> Vec<u8> {
-    serde_json::to_vec(value).unwrap_or_default()
-}
-
-/// Whether `serde_json::Map` keeps its members in key order (its default) rather than in
-/// insertion order (`preserve_order`, which another crate in the final link can turn on): the
-/// order a hand-written object must follow to be the bytes `to_vec` of a `Map` writes. Probed
-/// once.
-pub(crate) fn map_keys_sorted() -> bool {
-    static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SORTED.get_or_init(|| {
-        let mut probe = serde_json::Map::new();
-        probe.insert(crate::cold::text("b"), serde_json::Value::Null);
-        probe.insert(crate::cold::text("a"), serde_json::Value::Null);
-        probe.keys().next().map(String::as_str) == Some("a")
-    })
+    busbar_contract::json::to_vec(value).unwrap_or_default()
 }
 
 /// The discriminator on a result that asks the caller for something first.
@@ -119,7 +107,7 @@ pub fn name_source_of(method: &str) -> Option<&'static str> {
 /// a logging level or a progress token asked for the frames only a stream carries), the method,
 /// the target name where the method has one, and the protocol version its `_meta` states.
 #[must_use]
-pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
+pub fn mirrored(value: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let meta = value.get("params").and_then(|p| p.get("_meta"));
     let wants_stream = meta.is_some_and(|m| {
@@ -133,14 +121,14 @@ pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
             "application/json, text/event-stream"
         }),
     ));
-    if let Some(method) = value.get("method").and_then(serde_json::Value::as_str) {
+    if let Some(method) = value.get("method").and_then(Value::as_str) {
         out.push((
             crate::cold::text(H_MCP_METHOD),
             crate::client::jsonrpc::encode_sentinel(method),
         ));
         if let Some(name) = name_source_of(method)
             .and_then(|source| value.get("params").and_then(|p| p.get(source)))
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
         {
             out.push((
                 crate::cold::text(H_MCP_NAME),
@@ -150,7 +138,7 @@ pub fn mirrored(value: &serde_json::Value) -> Vec<(String, String)> {
     }
     if let Some(version) = meta
         .and_then(|m| m.get(META_PROTOCOL_VERSION))
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
     {
         out.push((
@@ -181,7 +169,7 @@ pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
         }
     }
     let mut counter = Counter(0);
-    if serde_json::to_writer(&mut counter, value).is_err() {
+    if busbar_contract::json::to_writer(&mut counter, value).is_err() {
         usize::MAX
     } else {
         counter.0

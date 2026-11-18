@@ -6,6 +6,7 @@
 //! `upstream_credentials` are reserved at the section level as on every plane. A published wire
 //! name resolves to exactly one `(server, tool)`, enforced by [`validate_published_names`].
 
+use busbar_contract::json::{json, JsonValueTrait as _, Value};
 use busbar_contract::{config::UpstreamCreds, section::split_section};
 
 use serde::{Deserialize, Serialize};
@@ -145,7 +146,7 @@ pub struct McpTlsCfg {
 pub struct ToolAllowCfg {
     /// Full approved tool metadata, including MCP Apps UI metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<serde_json::Value>,
+    pub meta: Option<Value>,
     /// The APPROVED schema/description hash; empty = pending, which does not serve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_hash: Option<String>,
@@ -154,11 +155,11 @@ pub struct ToolAllowCfg {
     pub description: Option<String>,
     /// The tool's JSON Schema, echoed verbatim in `tools/list`. Opaque to busbar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_schema: Option<serde_json::Value>,
+    pub input_schema: Option<Value>,
     /// The tool's OUTPUT JSON Schema, published as `outputSchema`; the operator's, never the
     /// upstream's, and never checked against results. Absent = none published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_schema: Option<serde_json::Value>,
+    pub output_schema: Option<Value>,
     /// The wire name busbar publishes (and `mcp_tool:` grants name); absent = `{server}_{tool}`.
     /// With `token_exchange:`, this must also be one RFC 6749 scope token.
     /// Uniqueness is [`validate_published_names`]'s.
@@ -252,7 +253,7 @@ pub struct AskEntryCfg {
     /// The request `params`, EXACTLY as the operator wrote them. Opaque to busbar and never
     /// inspected; what validates them is the caller's own schema check on receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub params: Option<serde_json::Value>,
+    pub params: Option<Value>,
 }
 
 /// `tools.<server>.prompts_allow.<name>.messages[]` — ONE typed message.
@@ -1185,10 +1186,7 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
             let expected = crate::apps::digest(
                 tool,
                 allow.description.as_deref().unwrap_or(""),
-                allow
-                    .input_schema
-                    .as_ref()
-                    .unwrap_or(&serde_json::json!({})),
+                allow.input_schema.as_ref().unwrap_or(&json!({})),
                 allow.meta.as_ref(),
                 def.apps.allow_legacy_resource_meta,
             )?;
@@ -1199,7 +1197,7 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
             {
                 return Err(format!("{at}: Apps approval requires the versioned definition and metadata digest {expected}"));
             }
-            if let Some(uri) = ui.get("resourceUri").and_then(serde_json::Value::as_str) {
+            if let Some(uri) = ui.get("resourceUri").and_then(Value::as_str) {
                 if !def.apps.resources.contains_key(uri) {
                     return Err(format!(
                         "{at}: UI resource requires an apps.resources policy"

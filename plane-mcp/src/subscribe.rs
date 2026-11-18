@@ -19,8 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
 use busbar_contract::jsonrpc::{error_body, INVALID_REQUEST};
-use serde_json::{json, Map, Value};
 
 use crate::catalogue::Catalogue;
 
@@ -75,13 +75,13 @@ impl Filter {
         let mut out = Map::new();
         for (on, (key, _)) in self.lists.iter().zip(KINDS) {
             if *on {
-                out.insert(key.to_string(), Value::Bool(true));
+                out.insert(key, true);
             }
         }
         if let Some(uris) = &self.resources {
-            out.insert("resourceSubscriptions".to_string(), json!(uris));
+            out.insert("resourceSubscriptions", json!(uris));
         }
-        Value::Object(out)
+        Value::from(out)
     }
 
     /// Read a requested filter; a shape the protocol does not define reads as no category. Its
@@ -93,16 +93,16 @@ impl Filter {
         };
         let mut lists = [false; 3];
         for (slot, (key, _)) in lists.iter_mut().zip(KINDS) {
-            match n.get(key) {
+            match n.get(&key).map(Value::as_bool) {
                 None => {}
-                Some(Value::Bool(b)) => *slot = *b,
-                Some(_) => return (Filter::default(), 0),
+                Some(Some(b)) => *slot = b,
+                Some(None) => return (Filter::default(), 0),
             }
         }
         let mut distinct = 0;
-        let resources = match n.get("resourceSubscriptions") {
+        let resources = match n.get(&"resourceSubscriptions").map(Value::as_array) {
             None => None,
-            Some(Value::Array(a)) => {
+            Some(Some(a)) => {
                 let mut seen = BTreeSet::new();
                 let mut uris = Vec::new();
                 for u in a {
@@ -121,7 +121,7 @@ impl Filter {
                 }
                 Some(uris)
             }
-            Some(_) => return (Filter::default(), 0),
+            Some(None) => return (Filter::default(), 0),
         };
         (Filter { lists, resources }, distinct)
     }
@@ -218,8 +218,8 @@ impl Listen {
             let valid = notifications.as_object().is_some_and(|fields| {
                 KINDS
                     .iter()
-                    .all(|(name, _)| fields.get(*name).is_none_or(Value::is_boolean))
-                    && fields.get("resourceSubscriptions").is_none_or(|uris| {
+                    .all(|(name, _)| fields.get(name).is_none_or(Value::is_boolean))
+                    && fields.get(&"resourceSubscriptions").is_none_or(|uris| {
                         uris.as_array()
                             .is_some_and(|uris| uris.iter().all(Value::is_string))
                     })
@@ -262,12 +262,9 @@ impl Listen {
 
     /// One notification tagged with this subscription.
     fn notification(&self, method: &str, extra: Value) -> Value {
-        let mut params = match extra {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
-        params.insert("_meta".to_string(), self.meta.clone());
-        json!({ "jsonrpc": "2.0", "method": method, "params": Value::Object(params) })
+        let mut params = extra.into_object().unwrap_or_default();
+        params.insert("_meta", self.meta.clone());
+        json!({ "jsonrpc": "2.0", "method": method, "params": params })
     }
 
     /// The revision's own graceful end, correlated to the request that opened the stream.
@@ -363,7 +360,7 @@ impl Listen {
                 let mut out: Vec<Value> = Vec::new();
                 for (on, (_, method)) in changed.into_iter().zip(KINDS) {
                     if on {
-                        out.push(self.notification(method, Value::Null));
+                        out.push(self.notification(method, Value::new()));
                     }
                 }
 
@@ -424,7 +421,7 @@ fn change_keys_visible(
     admit: &impl Fn(&str, &str) -> bool,
     hidden: &impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> [u64; 3] {
-    let id = Value::Null;
+    let id = Value::new();
     [
         change_key(&[catalogue.tools_list(&id, admit, hidden)]),
         change_key(&[catalogue.prompts_list(&id, admit)]),

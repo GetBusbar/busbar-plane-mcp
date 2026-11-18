@@ -3,7 +3,7 @@
 
 //! One arrival decided as the served engine decides it.
 
-use serde_json::json;
+use busbar_contract::json::json;
 
 use super::*;
 use crate::codec::{
@@ -11,12 +11,12 @@ use crate::codec::{
     PROTOCOL_VERSION,
 };
 
-fn meta() -> serde_json::Value {
+fn meta() -> busbar_contract::json::Value {
     json!({ META_PROTOCOL_VERSION: PROTOCOL_VERSION, META_CLIENT_CAPABILITIES: {} })
 }
 
-fn body(v: serde_json::Value) -> Vec<u8> {
-    serde_json::to_vec(&v).expect("a document")
+fn body(v: busbar_contract::json::Value) -> Vec<u8> {
+    busbar_contract::json::to_vec(&v).expect("a document")
 }
 
 /// The head fields of a well-formed stateless request for `method`.
@@ -37,8 +37,8 @@ fn no_fields(_: &str) -> Option<&'static str> {
 }
 
 /// The body as the door parses it once (`None` = not JSON).
-fn parsed(b: &[u8]) -> Option<serde_json::Value> {
-    serde_json::from_slice(b).ok()
+fn parsed(b: &[u8]) -> Option<busbar_contract::json::Value> {
+    busbar_contract::json::parse(b).ok()
 }
 
 #[test]
@@ -125,7 +125,8 @@ fn a_refusal_body_echoes_its_id() {
         message: "m".into(),
         data: None,
     };
-    let v: serde_json::Value = serde_json::from_slice(&r.body()).expect("a document");
+    let v: busbar_contract::json::Value =
+        busbar_contract::json::parse(&r.body()).expect("a document");
     assert_eq!(
         v,
         json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32601, "message": "m"}})

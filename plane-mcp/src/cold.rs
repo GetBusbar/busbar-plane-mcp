@@ -7,8 +7,8 @@
 //! `#[cold]`, none loops, and none sweeps request data. The hot path calls in, and the allocation (a message,
 //! a JSON tree) is paid on the path that is already leaving the fast lane.
 
+use busbar_contract::json::{self, Map, Value};
 use serde::Serialize;
-use serde_json::{Map, Value};
 use std::fmt;
 
 /// An owned copy of fixed or refusal text.
@@ -29,21 +29,21 @@ pub(crate) fn fmt(args: fmt::Arguments<'_>) -> String {
 #[cold]
 #[inline(never)]
 pub(crate) fn string(s: &str) -> Value {
-    Value::String(String::from(s))
+    Value::from(s)
 }
 
 /// The JSON value of any serializable (a number, a list, a set); `null` when it has no JSON form.
 #[cold]
 #[inline(never)]
 pub(crate) fn value_of<T: Serialize + ?Sized>(x: &T) -> Value {
-    serde_json::to_value(x).unwrap_or(Value::Null)
+    json::to_value(x).unwrap_or_default()
 }
 
 /// `{}`.
 #[cold]
 #[inline(never)]
 pub(crate) fn empty_object() -> Value {
-    Value::Object(Map::new())
+    Value::new_object()
 }
 
 /// A one-key object: `{ key: value }`.
@@ -51,8 +51,8 @@ pub(crate) fn empty_object() -> Value {
 #[inline(never)]
 pub(crate) fn object1(key: &str, value: Value) -> Value {
     let mut map = Map::new();
-    map.insert(String::from(key), value);
-    Value::Object(map)
+    map.insert(key, value);
+    Value::from(map)
 }
 
 /// A two-key object: `{ k1: v1, k2: v2 }`.
@@ -60,9 +60,9 @@ pub(crate) fn object1(key: &str, value: Value) -> Value {
 #[inline(never)]
 pub(crate) fn object2(k1: &str, v1: Value, k2: &str, v2: Value) -> Value {
     let mut map = Map::new();
-    map.insert(String::from(k1), v1);
-    map.insert(String::from(k2), v2);
-    Value::Object(map)
+    map.insert(k1, v1);
+    map.insert(k2, v2);
+    Value::from(map)
 }
 
 /// The Apps capability a session advertises: `{"extensions": {EXTENSION: {"mimeTypes": [...]}}}`.
@@ -92,27 +92,27 @@ pub(crate) fn apps_digest_body(
     meta: &Value,
 ) -> Value {
     let mut map = Map::new();
-    map.insert(String::from("version"), string("busbar-mcp-apps-v1"));
-    map.insert(String::from("name"), string(name));
-    map.insert(String::from("description"), string(description));
-    map.insert(String::from("inputSchema"), schema.clone());
-    map.insert(String::from("ui"), ui.clone());
-    map.insert(String::from("meta"), meta.clone());
-    Value::Object(map)
+    map.insert("version", string("busbar-mcp-apps-v1"));
+    map.insert("name", string(name));
+    map.insert("description", string(description));
+    map.insert("inputSchema", schema.clone());
+    map.insert("ui", ui.clone());
+    map.insert("meta", meta.clone());
+    Value::from(map)
 }
 
 /// An `input_required` result document: the asks keyed as the operator keyed them and the sealed state.
 #[cold]
 #[inline(never)]
-pub(crate) fn input_required_doc(requests: Map<String, Value>, request_state: &str) -> Value {
+pub(crate) fn input_required_doc(requests: Map, request_state: &str) -> Value {
     let mut map = Map::new();
     map.insert(
-        String::from("resultType"),
+        "resultType",
         string(crate::codec::RESULT_TYPE_INPUT_REQUIRED),
     );
-    map.insert(String::from("inputRequests"), Value::Object(requests));
-    map.insert(String::from("requestState"), string(request_state));
-    Value::Object(map)
+    map.insert("inputRequests", Value::from(requests));
+    map.insert("requestState", string(request_state));
+    Value::from(map)
 }
 
 /// The `notifications/resources/updated` frame for `uri`.
@@ -120,13 +120,10 @@ pub(crate) fn input_required_doc(requests: Map<String, Value>, request_state: &s
 #[inline(never)]
 pub(crate) fn resource_updated(uri: &str) -> Value {
     let mut map = Map::new();
-    map.insert(String::from("jsonrpc"), string("2.0"));
-    map.insert(
-        String::from("method"),
-        string("notifications/resources/updated"),
-    );
-    map.insert(String::from("params"), object1("uri", string(uri)));
-    Value::Object(map)
+    map.insert("jsonrpc", string("2.0"));
+    map.insert("method", string("notifications/resources/updated"));
+    map.insert("params", object1("uri", string(uri)));
+    Value::from(map)
 }
 
 /// A request's `_meta`: the protocol version and the capabilities this side declares.
@@ -135,14 +132,11 @@ pub(crate) fn resource_updated(uri: &str) -> Value {
 pub(crate) fn request_meta(capabilities: Value) -> Value {
     let mut map = Map::new();
     map.insert(
-        String::from(crate::codec::META_PROTOCOL_VERSION),
+        crate::codec::META_PROTOCOL_VERSION,
         string(crate::codec::PROTOCOL_VERSION),
     );
-    map.insert(
-        String::from(crate::codec::META_CLIENT_CAPABILITIES),
-        capabilities,
-    );
-    Value::Object(map)
+    map.insert(crate::codec::META_CLIENT_CAPABILITIES, capabilities);
+    Value::from(map)
 }
 
 /// The params of a `tools/list` page: its `_meta`, and the member's own `cursor` for a page after the first.
@@ -151,10 +145,10 @@ pub(crate) fn request_meta(capabilities: Value) -> Value {
 pub(crate) fn list_params(cursor: Option<&str>) -> Value {
     let mut map = Map::new();
     if let Some(cursor) = cursor {
-        map.insert(String::from("cursor"), string(cursor));
+        map.insert("cursor", string(cursor));
     }
-    map.insert(String::from("_meta"), request_meta(empty_object()));
-    Value::Object(map)
+    map.insert("_meta", request_meta(empty_object()));
+    Value::from(map)
 }
 
 /// The params of an `initialize` request.
@@ -166,13 +160,13 @@ pub(crate) fn initialize_params(
     client_version: &str,
 ) -> Value {
     let mut info = Map::new();
-    info.insert(String::from("name"), string("busbar"));
-    info.insert(String::from("version"), string(client_version));
+    info.insert("name", string("busbar"));
+    info.insert("version", string(client_version));
     let mut map = Map::new();
-    map.insert(String::from("protocolVersion"), string(protocol_version));
-    map.insert(String::from("capabilities"), capabilities);
-    map.insert(String::from("clientInfo"), Value::Object(info));
-    Value::Object(map)
+    map.insert("protocolVersion", string(protocol_version));
+    map.insert("capabilities", capabilities);
+    map.insert("clientInfo", Value::from(info));
+    Value::from(map)
 }
 
 /// The `{ "jsonrpc": "2.0", "id": id, "result": {} }` a child's ping is answered with.
@@ -180,10 +174,10 @@ pub(crate) fn initialize_params(
 #[inline(never)]
 pub(crate) fn empty_result(id: &Value) -> Value {
     let mut map = Map::new();
-    map.insert(String::from("jsonrpc"), string("2.0"));
-    map.insert(String::from("id"), id.clone());
-    map.insert(String::from("result"), empty_object());
-    Value::Object(map)
+    map.insert("jsonrpc", string("2.0"));
+    map.insert("id", id.clone());
+    map.insert("result", empty_object());
+    Value::from(map)
 }
 
 /// `format!`, routed through [`fmt`]: the text is built in this module's cold fn from `format_args!`, so
@@ -213,16 +207,13 @@ pub(crate) fn tasks_not_declared(extension_id: &str) -> Value {
 #[inline(never)]
 pub(crate) fn tool_failure_result(result_type: &str, text: &str) -> Value {
     let mut block = Map::new();
-    block.insert(String::from("type"), string("text"));
-    block.insert(String::from("text"), string(text));
+    block.insert("type", string("text"));
+    block.insert("text", string(text));
     let mut map = Map::new();
-    map.insert(String::from("resultType"), string(result_type));
-    map.insert(String::from("isError"), Value::Bool(true));
-    map.insert(
-        String::from("content"),
-        Value::Array(vec![Value::Object(block)]),
-    );
-    Value::Object(map)
+    map.insert("resultType", string(result_type));
+    map.insert("isError", Value::from(true));
+    map.insert("content", Value::from(vec![Value::from(block)]));
+    Value::from(map)
 }
 
 /// An ASCII-lower-cased owned copy (a stored header name or content type).
@@ -247,7 +238,7 @@ pub(crate) fn unserved_body(status: u32, description: &str) -> Vec<u8> {
         "error_description",
         string(description),
     );
-    serde_json::to_vec(&doc).unwrap_or_default()
+    json::to_vec(&doc).unwrap_or_default()
 }
 
 /// The RFC 9728 protected-resource document.
@@ -263,20 +254,11 @@ where
     B: Serialize + ?Sized,
 {
     let mut map = Map::new();
-    map.insert(
-        String::from("resource"),
-        resource.map_or(Value::Null, string),
-    );
-    map.insert(
-        String::from("authorization_servers"),
-        value_of(authorization_servers),
-    );
-    map.insert(String::from("scopes_supported"), value_of(scopes_supported));
-    map.insert(
-        String::from("bearer_methods_supported"),
-        value_of(&["header"]),
-    );
-    serde_json::to_vec(&Value::Object(map)).unwrap_or_default()
+    map.insert("resource", resource.map_or_else(Value::new, string));
+    map.insert("authorization_servers", value_of(authorization_servers));
+    map.insert("scopes_supported", value_of(scopes_supported));
+    map.insert("bearer_methods_supported", value_of(&["header"]));
+    json::to_vec(&Value::from(map)).unwrap_or_default()
 }
 
 /// The `initialize` request busbar sends a stdio child on attach.
@@ -284,18 +266,18 @@ where
 #[inline(never)]
 pub(crate) fn channel_initialize(id: String, protocol_version: &str, version: &str) -> Value {
     let mut info = Map::new();
-    info.insert(String::from("name"), string("busbar"));
-    info.insert(String::from("version"), string(version));
+    info.insert("name", string("busbar"));
+    info.insert("version", string(version));
     let mut params = Map::new();
-    params.insert(String::from("protocolVersion"), string(protocol_version));
-    params.insert(String::from("capabilities"), empty_object());
-    params.insert(String::from("clientInfo"), Value::Object(info));
+    params.insert("protocolVersion", string(protocol_version));
+    params.insert("capabilities", empty_object());
+    params.insert("clientInfo", Value::from(info));
     let mut map = Map::new();
-    map.insert(String::from("jsonrpc"), string("2.0"));
-    map.insert(String::from("id"), Value::String(id));
-    map.insert(String::from("method"), string("initialize"));
-    map.insert(String::from("params"), Value::Object(params));
-    Value::Object(map)
+    map.insert("jsonrpc", string("2.0"));
+    map.insert("id", id.as_str());
+    map.insert("method", string("initialize"));
+    map.insert("params", Value::from(params));
+    Value::from(map)
 }
 
 /// The `notifications/initialized` notification busbar sends a stdio child once it answered.

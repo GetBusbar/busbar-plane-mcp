@@ -6,7 +6,8 @@
 //! gateway is off unless a member's `apps.enabled` is set and the caller declared the extension; the old
 //! door's wanted behaviour, over the pure functions the `Plane` impl drives.
 
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
+use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
 use crate::apps::{AppsCfg, Profile, ResourcePolicy, EXTENSION, MIME};
 use crate::apps_flow::{
@@ -44,7 +45,7 @@ fn meta() -> Value {
 }
 
 fn listing() -> Vec<u8> {
-    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+    busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
         {"name": "dash", "_meta": {"ui": {"resourceUri": ORIGINAL, "visibility": ["model", "app"]}, "ui/resourceUri": ORIGINAL}},
         {"name": "plain", "_meta": {"other": 1}},
         {"name": "off", "_meta": {"ui": {"resourceUri": ORIGINAL}}}
@@ -110,7 +111,7 @@ fn a_listing_publishes_session_uris_for_an_enabled_member_and_a_capable_caller()
         _ => None,
     };
     let done = project_list(&listing(), &offered(), "bob", 7, tool_of).expect("projected");
-    let doc: Value = serde_json::from_slice(&done.body).unwrap();
+    let doc: Value = busbar_contract::json::parse(&done.body).unwrap();
     let tools = doc["result"]["tools"].as_array().unwrap();
     let uri = published("bob", 7, "files", ORIGINAL);
     assert_eq!(tools[0]["_meta"]["ui"]["resourceUri"], uri);
@@ -145,7 +146,7 @@ fn a_caller_without_the_extension_sees_no_ui_metadata_and_no_mapping_is_made() {
         })
     };
     let done = project_list(&listing(), &Profile::default(), "bob", 7, tool_of).unwrap();
-    let doc: Value = serde_json::from_slice(&done.body).unwrap();
+    let doc: Value = busbar_contract::json::parse(&done.body).unwrap();
     let dash = &doc["result"]["tools"][0]["_meta"];
     assert!(dash.get("ui").is_none() && dash.get("ui/resourceUri").is_none());
     assert!(done.mappings.is_empty());
@@ -154,7 +155,7 @@ fn a_caller_without_the_extension_sees_no_ui_metadata_and_no_mapping_is_made() {
 #[test]
 fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
     let cfg = enabled_cfg();
-    let reply = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+    let reply = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
     "_meta": {"ui": {"resourceUri": ORIGINAL}},
     "content": [
         {"type": "text", "text": "ui://dashboard/index.html stays text"},
@@ -164,7 +165,7 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
     .unwrap();
     let uri = published("bob", 7, "files", ORIGINAL);
     let done = rewrite_reply(&reply, "files", "dash", &cfg, true, "bob", 7).expect("rewritten");
-    let doc: Value = serde_json::from_slice(&done.body).unwrap();
+    let doc: Value = busbar_contract::json::parse(&done.body).unwrap();
     assert_eq!(doc["result"]["_meta"]["ui"]["resourceUri"], uri);
     assert_eq!(
         doc["result"]["content"][0]["text"],
@@ -174,14 +175,14 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
     assert_eq!(doc["result"]["content"][2]["resource"]["uri"], uri);
     assert_eq!(done.mappings.len(), 1, "one resource, one record");
 
-    let stray = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+    let stray = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
         "content": [{"type": "resource_link", "uri": "ui://other/x"}]}}))
     .unwrap();
     assert_eq!(
         rewrite_reply(&stray, "files", "dash", &cfg, true, "bob", 7).unwrap_err(),
         "Unmapped UI reference in tool reply"
     );
-    let flat = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+    let flat = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
         "_meta": {"ui/resourceUri": ORIGINAL}}}))
     .unwrap();
     assert!(rewrite_reply(&flat, "files", "dash", &cfg, true, "bob", 7).is_err());
@@ -190,12 +191,12 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
 #[test]
 fn a_caller_without_the_extension_gets_a_reply_with_the_ui_stripped() {
     let cfg = enabled_cfg();
-    let reply = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+    let reply = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
         "_meta": {"ui": {"resourceUri": ORIGINAL}, "ui/resourceUri": ORIGINAL, "keep": 1},
         "content": [{"type": "text", "text": "hi"}, {"type": "resource_link", "uri": ORIGINAL}]}}))
     .unwrap();
     let done = rewrite_reply(&reply, "files", "dash", &cfg, false, "bob", 7).unwrap();
-    let doc: Value = serde_json::from_slice(&done.body).unwrap();
+    let doc: Value = busbar_contract::json::parse(&done.body).unwrap();
     assert_eq!(doc["result"]["_meta"], json!({"keep": 1}));
     assert_eq!(
         doc["result"]["content"],
@@ -219,7 +220,7 @@ fn the_read_asks_the_member_for_the_original_with_the_effective_capability() {
         &mapping,
         &offered().effective(&cfg),
     );
-    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    let body: Value = busbar_contract::json::parse(&request.body).unwrap();
     assert_eq!(body["method"], "resources/read");
     assert_eq!(body["id"], 9);
     assert_eq!(body["params"]["uri"], ORIGINAL);
@@ -239,11 +240,12 @@ fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
         generation: 7,
     };
     let uri = published("bob", 7, "files", ORIGINAL);
-    let good = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
+    let good =
+        busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
         {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}))
-    .unwrap();
+        .unwrap();
     let done = finish_read(&good, false, &json!(9), &mapping, &uri, &cfg).expect("an answer");
-    let doc: Value = serde_json::from_slice(&done).unwrap();
+    let doc: Value = busbar_contract::json::parse(&done).unwrap();
     assert_eq!(doc["id"], 9);
     assert_eq!(doc["result"]["contents"][0]["uri"], uri);
     assert_eq!(
@@ -251,11 +253,12 @@ fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
         true
     );
 
-    let wrong = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
+    let wrong =
+        busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
         {"uri": ORIGINAL, "mimeType": "text/html", "text": "<p>hi</p>"}]}}))
-    .unwrap();
+        .unwrap();
     assert!(finish_read(&wrong, false, &json!(9), &mapping, &uri, &cfg).is_err());
-    let error = serde_json::to_vec(
+    let error = busbar_contract::json::to_vec(
         &json!({"jsonrpc": "2.0", "id": 9, "error": {"code": -1, "message": "no"}}),
     )
     .unwrap();
@@ -279,17 +282,17 @@ fn a_stdio_members_ui_resource_is_read_under_the_channels_id_and_answered_under_
     };
     let uri = published("bob", 7, "files", ORIGINAL);
     let request = read_request("", &json!("4.1"), &mapping, &offered());
-    let sent: Value = serde_json::from_slice(&request.body).unwrap();
+    let sent: Value = busbar_contract::json::parse(&request.body).unwrap();
     assert_eq!(sent["id"], "4.1");
     assert_eq!(sent["method"], "resources/read");
-    let line = serde_json::to_vec(
+    let line = busbar_contract::json::to_vec(
         &json!({"jsonrpc": "2.0", "id": "4.1", "result": {"contents": [
         {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}),
     )
     .unwrap();
     let done = finish_read_as(&line, false, &json!("4.1"), &json!(9), &mapping, &uri, &cfg)
         .expect("an answer");
-    let doc: Value = serde_json::from_slice(&done).unwrap();
+    let doc: Value = busbar_contract::json::parse(&done).unwrap();
     assert_eq!(doc["id"], 9, "the caller's id");
     assert_eq!(doc["result"]["contents"][0]["uri"], uri);
     assert!(

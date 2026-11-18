@@ -28,7 +28,8 @@ path = "src/lib.rs"
 # THE MIN-3 SDK (IF §15 rule 1): the one busbar crate a plugin names for its interface.
 busbar-plugin-abi = { workspace = true }
 # The pure helpers the protocol modules still read (the JSON-RPC envelope reader, the URL and host parsers,
-# the redaction digest, the section grammar, the duration reader). Not the old plugin ABI: nothing under
+# the redaction digest, the section grammar, the duration reader) and the JSON facade every wire tree is
+# read and written through (`busbar_contract::json`, sonic-rs). Not the old plugin ABI: nothing under
 # `busbar_contract::abi` is named here.
 busbar-contract = { workspace = true }
 # The `Mcp-Name` header's `=?base64?…?=` sentinel for a name a header value cannot carry, and the base64url
@@ -40,7 +41,6 @@ foldhash = { workspace = true }
 # The fleet's ECMA-262 property-pattern matcher; no schema/format validation of tool arguments.
 jsonschema = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 tracing = { workspace = true }
 # The WHATWG host parser (`url::Host::parse`) the argument guard reads a host with.
 url = { workspace = true }

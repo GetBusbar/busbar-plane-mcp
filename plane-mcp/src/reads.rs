@@ -17,9 +17,9 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 use serde::ser::{SerializeSeq, Serializer};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::answer::complete_typed;
 use crate::call::error;
@@ -75,7 +75,7 @@ fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result
             .then_some(Cow::Borrowed(template))
             .ok_or(());
     };
-    substitute_with(template, |name| args.get(name).and_then(Value::as_str)).map(Cow::Owned)
+    substitute_with(template, |name| args.get(&name).and_then(Value::as_str)).map(Cow::Owned)
 }
 
 /// The `messages` a prompt renders, in whichever form the operator declared: substituted first,

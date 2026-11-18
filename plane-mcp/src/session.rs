@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use busbar_contract::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
@@ -38,7 +39,6 @@ use busbar_plugin_abi::plane::{
 use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
 use busbar_plugin_abi::types::{Bytes, Str};
 use busbar_plugin_abi::Plane;
-use serde_json::Value;
 
 use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
@@ -83,7 +83,7 @@ const CONNECT_ACTION: &str = "connect";
 
 /// The id of the listing sent on a stdio member's channel: `<slot>.1`, the slot `demux` reads the reply's owner from.
 fn listing_channel_id(slot: u64) -> Value {
-    Value::from(crate::cold::owned!("{slot}.1"))
+    Value::from(crate::cold::owned!("{slot}.1").as_str())
 }
 
 /// A member's HTTP head: its status, its content type (lower-case) and its `Retry-After` seconds.
@@ -426,7 +426,7 @@ impl Call {
                 Some(revision) if !body.is_empty() => {
                     let id = match &self.disposition {
                         Some(Disposition::Request { id, .. }) => id.clone(),
-                        _ => Value::Null,
+                        _ => Value::new(),
                     };
                     let lowered = crate::line_flow::lowered(&body, revision, &id);
                     wire::respond_line(out, &lowered)
@@ -549,7 +549,7 @@ struct RecordSeal<'a> {
 impl Seal for RecordSeal<'_> {
     fn mint(&mut self, state: &AskState) -> Option<String> {
         let id = URL_SAFE_NO_PAD.encode(self.h.random::<16>().ok()?);
-        let value = serde_json::to_vec(state).ok()?;
+        let value = json::to_vec(state).ok()?;
         self.minted.push((id.clone(), value, state.ttl_secs));
         Some(id)
     }
@@ -1000,7 +1000,7 @@ impl Plane for Mcp {
             // A resource of a member changed: every subscription watching that uri of that member (each is
             // registered under its `<server>\n<uri>`) hears it.
             (Some("notifications/resources/updated"), None) => {
-                let uri = value.pointer("/params/uri").and_then(Value::as_str);
+                let uri = json::pointer(&value, "/params/uri").and_then(Value::as_str);
                 let key = uri.map(|uri| crate::held::signal_key(key.get(), uri));
                 if let Some(key) = key.filter(|k| (1..=128).contains(&k.len())) {
                     out.put_pod_tail(
@@ -1263,7 +1263,7 @@ impl Mcp {
     /// message on its channel (stdio, id `<slot>.<page>`, whose slot `demux` reads).
     fn listing_next(&self, s: &mut Call, cursor: &str, out: &mut Out<'_>) -> Result<(), Fail> {
         if s.channel != Channel::None {
-            let id = Value::from(crate::cold::owned!("{}.{}", s.slot, s.pages.next_id()));
+            let id = Value::from(crate::cold::owned!("{}.{}", s.slot, s.pages.next_id()).as_str());
             let page = crate::client::jsonrpc::tools_list_page("", &id, cursor);
             return self.channel_write(out, &page.body, plane::MSG_TEXT | plane::MSG_ASK);
         }
@@ -1296,7 +1296,7 @@ impl Mcp {
     fn listing_sent_id(s: &Call) -> Value {
         let page = s.pages.next_id();
         if s.channel != Channel::None {
-            Value::from(crate::cold::owned!("{}.{page}", s.slot))
+            Value::from(crate::cold::owned!("{}.{page}", s.slot).as_str())
         } else {
             Value::from(page)
         }
@@ -1684,9 +1684,9 @@ impl Mcp {
                             value,
                             s.apps.as_mut().filter(|j| key == Some(j.key.as_bytes())),
                         ) {
-                            job.mapping = serde_json::from_slice(value).ok();
+                            job.mapping = json::parse(value).ok();
                         } else if let (Some(value), Some((id, _))) = (value, s.loaded.as_ref()) {
-                            if let Ok(state) = serde_json::from_slice::<AskState>(value) {
+                            if let Ok(state) = json::parse::<AskState>(value) {
                                 let id = id.clone();
                                 s.loaded = Some((id, state));
                                 miss_lookup = false;
@@ -1797,7 +1797,7 @@ impl Mcp {
     fn apps_refused(s: &mut Call, out: &mut Out<'_>, why: &str) -> Result<(), Fail> {
         let id = match &s.disposition {
             Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Value::Null,
+            _ => Value::new(),
         };
         s.apps = None;
         let refusal = crate::call::error(
@@ -1909,7 +1909,7 @@ impl Mcp {
         }
         let id = match &s.disposition {
             Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Value::Null,
+            _ => Value::new(),
         };
         let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(&def.apps);
         let request = crate::apps_flow::read_request(&def.url, &id, &mapping, &effective);
@@ -1961,7 +1961,7 @@ impl Mcp {
         let raw = std::mem::take(&mut s.raw);
         let sent = match &s.disposition {
             Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Value::Null,
+            _ => Value::new(),
         };
         self.apps_finish(s, &raw, &sent, out)
     }
@@ -1999,7 +1999,7 @@ impl Mcp {
         };
         let id = match &s.disposition {
             Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Value::Null,
+            _ => Value::new(),
         };
         let Some(cfg) = self.section.servers.get(&mapping.server).map(|d| &d.apps) else {
             return Self::apps_refused(s, out, FAILED);
@@ -2018,7 +2018,7 @@ impl Mcp {
         mappings: &[(String, crate::apps_flow::Mapping)],
     ) -> Result<(), Fail> {
         for (key, mapping) in mappings {
-            let value = serde_json::to_vec(mapping).map_err(|_| Fail::unsupported())?;
+            let value = json::to_vec(mapping).map_err(|_| Fail::unsupported())?;
             wire::store_caller(out, key, &value, crate::apps_flow::RECORD_TTL_S)?;
         }
         Ok(())
@@ -2173,7 +2173,7 @@ impl Mcp {
         };
         let id = match &s.disposition {
             Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Value::Null,
+            _ => Value::new(),
         };
         let Some(answered) = crate::connect::read_answer(bytes, 0) else {
             return Self::connect_refused(s, out, &id, crate::connect::Denied::HostRefused);
@@ -2422,7 +2422,7 @@ impl Mcp {
             .get(asked.server)
             .and_then(|d| d.max_caller_ask_rounds)
             .unwrap_or(crate::tools_config::DEFAULT_MAX_CALLER_ASK_ROUNDS);
-        let null = Value::Null;
+        let null = Value::new();
         let capabilities = params
             .and_then(|p| p.get("_meta"))
             .and_then(|m| m.get(crate::codec::META_CLIENT_CAPABILITIES))
@@ -2486,7 +2486,7 @@ impl Mcp {
             .as_ref()
             .and_then(|p| p.get("arguments"))
             .cloned()
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            .unwrap_or_else(Value::new_object);
         let digest = crate::ask::digest_arguments(&arguments);
         let asked = Asked {
             server: &prompt.server,
@@ -2890,7 +2890,7 @@ impl Mcp {
         let Some(def) = member_def(self, &member, "") else {
             return Ok(());
         };
-        let id = crate::cold::owned!("{}.{}", s.slot, s.round);
+        let id = Value::from(crate::cold::owned!("{}.{}", s.slot, s.round).as_str());
         let continuation = admitted.relay.as_ref().map(|r| r.continuation.clone());
         let Some(call) = outbound_program(&admitted, &member, &def, continuation.as_ref(), id)
         else {
@@ -3193,7 +3193,7 @@ impl Mcp {
         let leg = crate::ask::ChildLeg {
             launch: None,
             generation: s.generation,
-            wait: Value::from(crate::cold::owned!("{}.{}", s.slot, s.round)),
+            wait: Value::from(crate::cold::owned!("{}.{}", s.slot, s.round).as_str()),
             asks: keys,
             work: Some(exchange.clone()),
         };
@@ -3280,7 +3280,7 @@ impl Mcp {
         let sent_id: Value = if s.channel == Channel::None {
             Value::from(crate::client::jsonrpc::dispatch_request_id(s.round))
         } else {
-            Value::from(crate::cold::owned!("{}.{}", s.slot, s.round))
+            Value::from(crate::cold::owned!("{}.{}", s.slot, s.round).as_str())
         };
         let task_leg = s
             .task
@@ -3442,7 +3442,7 @@ fn placeholder_state() -> AskState {
 fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
     let id = match &s.disposition {
         Some(Disposition::Request { id, .. }) => id.clone(),
-        _ => Value::Null,
+        _ => Value::new(),
     };
     crate::ask::AskRefusal::StateRejected(why).refusal(&id)
 }

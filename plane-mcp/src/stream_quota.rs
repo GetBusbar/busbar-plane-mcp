@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use serde_json::json;
+use busbar_contract::json::{json, Value};
 
 use crate::tool_arrival::Refusal;
 
@@ -94,7 +94,7 @@ impl Streams {
 
     /// The refusal of `owner`'s next stream, once [`Self::hold`] said no: its own quota when it is the one
     /// full, otherwise the instance's.
-    pub(crate) fn refusal_for(&self, owner: &str, id: Option<serde_json::Value>) -> Refusal {
+    pub(crate) fn refusal_for(&self, owner: &str, id: Option<Value>) -> Refusal {
         if self.held_by(owner) >= MAX_STREAMS_PER_OWNER {
             refusal(id)
         } else {
@@ -117,7 +117,7 @@ impl Drop for Slot {
 }
 
 /// The refusal of a stream past its owner's quota.
-pub(crate) fn refusal(id: Option<serde_json::Value>) -> Refusal {
+pub(crate) fn refusal(id: Option<Value>) -> Refusal {
     Refusal {
         status: 429,
         id,
@@ -132,7 +132,7 @@ pub(crate) fn refusal(id: Option<serde_json::Value>) -> Refusal {
 
 /// The refusal of a stream while the instance holds the most it may: no caller's is ended for it, so this
 /// one is told to come back later.
-pub(crate) fn instance_refusal(id: Option<serde_json::Value>) -> Refusal {
+pub(crate) fn instance_refusal(id: Option<Value>) -> Refusal {
     Refusal {
         status: 503,
         id,

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use serde_json::json;
+use busbar_contract::json::json;
 
 #[test]
 fn event_frames_normalize_each_sse_line_ending() {
@@ -151,8 +151,8 @@ fn red_initialize_declares_no_stateless_only_capability() {
     assert_eq!(r["serverInfo"]["name"], "busbar");
     let caps = r["capabilities"].as_object().unwrap();
     let keys: Vec<&str> = caps
-        .keys()
-        .map(String::as_str)
+        .iter()
+        .map(|(k, _)| k)
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -280,23 +280,23 @@ fn a_bare_cr_in_framed_data_ends_its_data_line() {
 #[test]
 fn invalid_annotations_are_reported_instead_of_ignored() {
     for suffix in [
-        serde_json::json!(true),
-        serde_json::json!(""),
-        serde_json::json!("bad name"),
+        busbar_contract::json::json!(true),
+        busbar_contract::json::json!(""),
+        busbar_contract::json::json!("bad name"),
     ] {
-        let schema = serde_json::json!({"properties":{"a":{"x-mcp-header":suffix}}});
+        let schema = busbar_contract::json::json!({"properties":{"a":{"x-mcp-header":suffix}}});
         assert!(validate_param_annotations(Some(&schema))
             .unwrap_err()
             .contains("field-name token"));
     }
-    let duplicate =
-        serde_json::json!({"properties":{"a":{"x-mcp-header":"One"},"b":{"x-mcp-header":"one"}}});
+    let duplicate = busbar_contract::json::json!({"properties":{"a":{"x-mcp-header":"One"},"b":{"x-mcp-header":"one"}}});
     assert!(validate_param_annotations(Some(&duplicate))
         .unwrap_err()
         .contains("repeat"));
-    let mut deep = serde_json::json!({"properties":{"target":{"x-mcp-header":"Target"}}});
+    let mut deep =
+        busbar_contract::json::json!({"properties":{"target":{"x-mcp-header":"Target"}}});
     for _ in 0..MAX_PARAM_DEPTH {
-        deep = serde_json::json!({"properties":{"nested":deep}});
+        deep = busbar_contract::json::json!({"properties":{"nested":deep}});
     }
     assert!(validate_param_annotations(Some(&deep))
         .unwrap_err()

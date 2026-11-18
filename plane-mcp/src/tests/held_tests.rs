@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use serde_json::json;
+use busbar_contract::json::json;
 
 use super::*;
 use crate::stream_quota::Streams;

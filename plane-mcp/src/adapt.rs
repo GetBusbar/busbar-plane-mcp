@@ -20,8 +20,10 @@
 //! The `2024-11-05` event-stream framing lives here as values ([`frame`], [`endpoint_event`]);
 //! writing them to a connection is the caller's.
 
+use busbar_contract::json::{
+    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
+};
 use busbar_contract::spans::members;
-use serde_json::{Map, Value};
 
 use crate::codec::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::revision::Revision;
@@ -152,14 +154,14 @@ pub fn raise(message: &mut Value) -> Option<()> {
     let params = message
         .as_object_mut()?
         .entry("params")
-        .or_insert_with(|| Value::Object(Map::new()))
+        .or_insert_with(Value::new_object)
         .as_object_mut()?;
     let meta = params
         .entry("_meta")
-        .or_insert_with(|| Value::Object(Map::new()))
+        .or_insert_with(Value::new_object)
         .as_object_mut()?;
-    meta.insert(META_PROTOCOL_VERSION.into(), PROTOCOL_VERSION.into());
-    meta.insert(META_CLIENT_CAPABILITIES.into(), Value::Object(Map::new()));
+    meta.insert(META_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    meta.insert(META_CLIENT_CAPABILITIES, Value::new_object());
     Some(())
 }
 
@@ -201,7 +203,7 @@ pub(crate) fn validate_param_annotations(schema: Option<&Value>) -> Result<(), S
                 "The tool's header annotations exceed the supported property depth.".into(),
             );
         }
-        for definition in properties.values() {
+        for (_, definition) in properties {
             if let Some(raw) = definition.get("x-mcp-header") {
                 let Some(suffix) = raw.as_str().filter(|s| param_suffix_valid(s)) else {
                     return Err(
@@ -261,7 +263,7 @@ fn annotations(schema: &Value, path: &mut Vec<String>, found: &mut Vec<(Vec<Stri
         return;
     };
     for (property, definition) in props {
-        path.push(property.clone());
+        path.push(property.to_owned());
         match definition.get("x-mcp-header").and_then(Value::as_str) {
             Some(suffix) => found.push((path.clone(), suffix.to_string())),
             None => annotations(definition, path, found),
@@ -280,12 +282,16 @@ pub fn argument_at<'a>(arguments: &'a Value, path: &[String]) -> Option<&'a Valu
 /// in decimal, a boolean as `true` or `false`; `None` for any other value (no header mirrors it).
 #[must_use]
 pub fn param_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(s) => Some(s.clone()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string()),
-        _ => None,
+    if let Some(s) = value.as_str() {
+        return Some(s.to_owned());
     }
+    if let Some(b) = value.as_bool() {
+        return Some(b.to_string());
+    }
+    if value.is_i64() || value.is_u64() {
+        return json::number_text(value);
+    }
+    None
 }
 
 /// THE CUSTOM PARAMETER MIRROR a raised or relayed `tools/call` must carry (a session client's
@@ -348,21 +354,23 @@ const PARAM_HEADER_PREFIX: &str = "mcp-param-";
 /// [`param_text`], borrowed: a string as it is, a boolean as `true` or `false`, an integer in
 /// decimal written into `digits`.
 fn param_str<'a>(value: &'a Value, digits: &'a mut [u8; 40]) -> Option<&'a str> {
-    match value {
-        Value::String(s) => Some(s),
-        Value::Bool(true) => Some("true"),
-        Value::Bool(false) => Some("false"),
-        Value::Number(n) if n.is_i64() || n.is_u64() => {
-            let free = {
-                let mut cursor = &mut digits[..];
-                std::io::Write::write_fmt(&mut cursor, format_args!("{n}")).ok()?;
-                cursor.len()
-            };
-            let written: &'a [u8] = &digits[..digits.len() - free];
-            std::str::from_utf8(written).ok()
-        }
-        _ => None,
+    if let Some(s) = value.as_str() {
+        return Some(s);
     }
+    if let Some(b) = value.as_bool() {
+        return Some(if b { "true" } else { "false" });
+    }
+    if value.is_i64() || value.is_u64() {
+        // A number value writes as its lexeme.
+        let free = {
+            let mut cursor = &mut digits[..];
+            std::io::Write::write_fmt(&mut cursor, format_args!("{value}")).ok()?;
+            cursor.len()
+        };
+        let written: &'a [u8] = &digits[..digits.len() - free];
+        return std::str::from_utf8(written).ok();
+    }
+    None
 }
 
 /// The stateless revision's result members no session revision defines.
@@ -374,12 +382,12 @@ pub fn lower_result(result: &mut Value) -> bool {
     let Some(obj) = result.as_object_mut() else {
         return true;
     };
-    match obj.get("resultType").and_then(Value::as_str) {
+    match obj.get(&"resultType").and_then(Value::as_str) {
         None | Some(crate::codec::RESULT_TYPE_COMPLETE) => {}
         Some(_) => return false,
     }
     for k in STATELESS_ONLY_MEMBERS {
-        obj.remove(*k);
+        obj.remove(k);
     }
     true
 }
@@ -415,8 +423,7 @@ pub fn lower_answer(answer: &[u8]) -> Option<Lowered> {
         return Some(Lowered::Unchanged);
     }
 
-    let spliced =
-        splice_result(text).unwrap_or_else(|| serde_json::to_vec(&value).unwrap_or_default());
+    let spliced = splice_result(text).unwrap_or_else(|| json::to_vec(&value).unwrap_or_default());
     Some(Lowered::Spliced(spliced))
 }
 
@@ -473,23 +480,23 @@ pub fn initialize_result(discovery: &Value, revision: Revision) -> Value {
     let mut caps = Map::new();
     for group in ["tools", "prompts", "resources"] {
         if has(group) {
-            caps.insert(group.into(), serde_json::json!({ "listChanged": false }));
+            caps.insert(group, json!({ "listChanged": false }));
         }
     }
-    if let Some(resources) = caps.get_mut("resources").and_then(Value::as_object_mut) {
-        resources.insert("subscribe".into(), Value::Bool(true));
+    if let Some(resources) = caps.get_mut(&"resources").and_then(Value::as_object_mut) {
+        resources.insert("subscribe", true);
     }
     if has("logging") {
-        caps.insert("logging".into(), Value::Object(Map::new()));
+        caps.insert("logging", Value::new_object());
     }
     if has("completions") && revision != Revision::R2024_11_05 {
-        caps.insert("completions".into(), Value::Object(Map::new()));
+        caps.insert("completions", Value::new_object());
     }
     let server_info = discovery
         .get("serverInfo")
         .cloned()
-        .unwrap_or_else(|| serde_json::json!({ "name": "busbar", "version": "" }));
-    serde_json::json!({
+        .unwrap_or_else(|| json!({ "name": "busbar", "version": "" }));
+    json!({
         "protocolVersion": revision.wire(),
         "capabilities": caps,
         "serverInfo": server_info,

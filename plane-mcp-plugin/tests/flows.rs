@@ -17,25 +17,24 @@
 //! What only core's ledger can show (DETACH/SIGNAL fan-out across replicas, the channel's slot table, a
 //! decode FAULT) is core's side of the same cases (`busbar-plugin-test/tests/c_mcp_*.rs`).
 
+use busbar_contract::json::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use busbar_contract::json::{json, Value};
 use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
 use busbar_plugin_abi::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Records, Reply, Writer,
 };
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
-use busbar_plugin_loader::encode::plane::{
+use busbar_plugin_test::fake_needs::FakeNeeds;
+use busbar_plugin_test::suites::harness::Harness;
+use busbar_ports::codec::plane::{
     encode_chan_attach, encode_committed, encode_connect_answers, encode_entitle_answers,
     encode_judged, encode_lookup_hits, encode_refusal, encode_trust_answers, encode_upstream_head,
 };
-use busbar_plugin_loader::ports::plane::{
-    PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer,
-};
-use busbar_plugin_loader::ports::{FactRef, PortError};
-use busbar_plugin_test::fake_needs::FakeNeeds;
-use busbar_plugin_test::suites::harness::Harness;
-use serde_json::{json, Value};
+use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
+use busbar_ports::{FactRef, PortError};
 
 /// `describe::id` (the ids `PlaneReq.route` carries): the endpoint and the process's line carrier.
 const ROUTE_MCP: u32 = 2;
@@ -250,20 +249,21 @@ impl Told {
             .last()
             .map(str::to_owned)
             .unwrap_or_else(|| text.into_owned());
-        serde_json::from_str(&data).unwrap_or(Value::Null)
+        busbar_contract::json::parse_str(&data).unwrap_or_default()
     }
 }
 
 /// The first string under `key` anywhere in `value`.
 fn find_str(value: &Value, key: &str) -> Option<String> {
-    match value {
-        Value::Object(map) => map
-            .get(key)
+    if let Some(map) = value.as_object() {
+        map.get(&key)
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .or_else(|| map.values().find_map(|v| find_str(v, key))),
-        Value::Array(items) => items.iter().find_map(|v| find_str(v, key)),
-        _ => None,
+            .or_else(|| map.iter().find_map(|(_, v)| find_str(v, key)))
+    } else if let Some(items) = value.as_array() {
+        items.iter().find_map(|v| find_str(v, key))
+    } else {
+        None
     }
 }
 
@@ -310,7 +310,11 @@ impl Core {
         let mut spec = self.harness.spec(name, CONFIG);
         spec.caller_upstreams = &caller_upstreams;
         self.harness
-            .block_on(self.harness.registry().open_plane(&spec))
+            .block_on(self.harness.registry().open_plane(
+                &spec,
+                &self.harness.needs_arc(),
+                &self.harness.refs_arc(),
+            ))
             .unwrap_or_else(|error| panic!("flows: open {name}: {error:?}"))
     }
 
@@ -574,15 +578,17 @@ fn meta(capabilities: Value) -> Value {
 /// One JSON-RPC request with `params` (its `_meta` added).
 fn message(method: &str, mut params: Value, capabilities: Value) -> Vec<u8> {
     params["_meta"] = meta(capabilities);
-    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
-        .expect("a document")
+    busbar_contract::json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+    )
+    .expect("a document")
 }
 
 fn tools_call(name: &str, arguments: Value, extra: Value, capabilities: Value) -> Vec<u8> {
     let mut params = json!({"name": name, "arguments": arguments});
     if let (Some(into), Some(from)) = (params.as_object_mut(), extra.as_object()) {
         for (key, value) in from {
-            into.insert(key.clone(), value.clone());
+            into.insert(key, value.clone());
         }
     }
     message("tools/call", params, capabilities)
@@ -653,6 +659,8 @@ impl Flight {
             upstream: &member,
             provider: "",
             params: &[],
+            // No host-prepared resource records: this target carries no resource authority.
+            admission: &[],
         };
         let port = Arc::clone(&self.port);
         let mut told = Told::default();
@@ -1085,7 +1093,7 @@ fn c_mcp_channel_c_an_ungranted_ask_is_refused_on_the_childs_input() {
         0,
         "an answer to the child never waits its turn"
     );
-    let refusal: Value = serde_json::from_slice(refusal).expect("a JSON-RPC answer");
+    let refusal: Value = busbar_contract::json::parse(refusal).expect("a JSON-RPC answer");
     assert_eq!(refusal["id"], 8);
     assert!(refusal.get("error").is_some(), "{refusal}");
     assert_eq!(flight.told.status, None, "the call is not answered by it");
@@ -1179,7 +1187,7 @@ fn c_mcp_connect_the_five_verbs_are_core_custody() {
         let mut params = json!({"server": "gh"});
         if let (Some(into), Some(from)) = (params.as_object_mut(), extra.as_object()) {
             for (key, value) in from {
-                into.insert(key.clone(), value.clone());
+                into.insert(key, value.clone());
             }
         }
         message(method, params, json!({}))
@@ -1427,7 +1435,7 @@ impl Flight {
 fn assert_core_refusal(told: &Told, status: u16) {
     assert_eq!(told.status, Some(status), "core's status is the client's");
     let answer: Value =
-        serde_json::from_slice(&told.body).expect("the refusal is one JSON-RPC object");
+        busbar_contract::json::parse(&told.body).expect("the refusal is one JSON-RPC object");
     let error = answer.get("error").expect("the answer has an error member");
     assert!(answer.get("result").is_none(), "no result member: {answer}");
     assert_eq!(error.get("code"), Some(&json!(-32000)), "{answer}");

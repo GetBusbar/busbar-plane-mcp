@@ -31,8 +31,8 @@
 
 use std::collections::BTreeMap;
 
+use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 use busbar_contract::redacted::sha256_hex;
-use serde_json::Value;
 
 use crate::tools_config::McpServerDefCfg;
 
@@ -59,32 +59,30 @@ pub fn canonical_json(value: &Value) -> String {
 }
 
 fn write_canonical(value: &Value, out: &mut String) {
-    match value {
-        Value::Object(map) => {
-            let mut sorted: Vec<_> = map.iter().collect();
-            sorted.sort_by_key(|(a, _)| *a);
-            out.push('{');
-            for (i, (k, v)) in sorted.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                out.push(':');
-                write_canonical(v, out);
+    if let Some(map) = value.as_object() {
+        let mut sorted: Vec<_> = map.iter().collect();
+        sorted.sort_by_key(|(a, _)| *a);
+        out.push('{');
+        for (i, (k, v)) in sorted.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
-            out.push('}');
+            out.push_str(&json::to_string(k).unwrap_or_default());
+            out.push(':');
+            write_canonical(v, out);
         }
-        Value::Array(items) => {
-            out.push('[');
-            for (i, v) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical(v, out);
+        out.push('}');
+    } else if let Some(items) = value.as_array() {
+        out.push('[');
+        for (i, v) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
-            out.push(']');
+            write_canonical(v, out);
         }
-        other => out.push_str(&other.to_string()),
+        out.push(']');
+    } else {
+        out.push_str(&value.to_string());
     }
 }
 
@@ -112,7 +110,7 @@ pub fn observe(result: &Value) -> Result<Observation, String> {
             item.get("description")
                 .and_then(Value::as_str)
                 .unwrap_or(""),
-            item.get("inputSchema").unwrap_or(&serde_json::json!({})),
+            item.get("inputSchema").unwrap_or(&json!({})),
             item.get("_meta"),
             true,
         )?;
@@ -131,7 +129,7 @@ fn visit_tools(result: &Value, mut visit: impl FnMut(&str, &str, &Value)) -> Res
         return Err("the `tools/list` result carries no `tools` array".to_string());
     };
     let mut names = std::collections::BTreeSet::new();
-    let empty_schema = serde_json::json!({});
+    let empty_schema = json!({});
     for item in items {
         let Some(name) = item.get("name").and_then(Value::as_str) else {
             return Err("a `tools/list` entry carries no `name`".to_string());
@@ -139,10 +137,10 @@ fn visit_tools(result: &Value, mut visit: impl FnMut(&str, &str, &Value)) -> Res
         if name.trim().is_empty() {
             return Err("a `tools/list` entry carries an empty `name`".to_string());
         }
-        let description = match item.get("description") {
+        let description = match item.get("description").map(Value::as_str) {
             None => "",
-            Some(Value::String(description)) => description,
-            Some(_) => {
+            Some(Some(description)) => description,
+            Some(None) => {
                 return Err(
                     "a `tools/list` entry carries a `description` that is not a string".to_string(),
                 )
@@ -428,7 +426,7 @@ pub fn trust_view(
         failure: failure(sighting),
         capabilities: capabilities.into_values().collect(),
     };
-    serde_json::to_string(&view).unwrap_or_default()
+    json::to_string(&view).unwrap_or_default()
 }
 
 /// The health view of registration `name` under `sighting` and the kernel's trust state of it
@@ -444,7 +442,7 @@ pub fn health_view(name: &str, sighting: &Sighting, items: &[KernelItem]) -> Str
         failure: failure(sighting),
         observed_tools: observed(sighting),
     };
-    serde_json::to_string(&view).unwrap_or_default()
+    json::to_string(&view).unwrap_or_default()
 }
 
 #[cfg(test)]

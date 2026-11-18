@@ -26,11 +26,13 @@
 //! It drives the `session` module's [`Call`] and sits beside it, outside the request-path module tree.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use busbar_contract::json::{
+    json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
+};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, LookupHit};
 use busbar_plugin_abi::records::Out;
-use serde_json::{json, Map, Value};
 
 use crate::call::{self, AdmittedCall};
 use crate::session::{wait, Call, Channel, Stage};
@@ -80,8 +82,8 @@ enum Then {
     /// An update: stay parked, or continue the task here.
     Update {
         next: Next,
-        answers: Map<String, Value>,
-        relayed: Map<String, Value>,
+        answers: Map,
+        relayed: Map,
         local: Box<Task>,
     },
     /// Parked again before the call went out: acknowledge and end.
@@ -94,8 +96,8 @@ struct Continue {
     park: Park,
     state: State,
     local: Task,
-    answers: Map<String, Value>,
-    relayed: Map<String, Value>,
+    answers: Map,
+    relayed: Map,
 }
 
 /// What a session that is, or acts on, a task keeps.
@@ -120,7 +122,7 @@ pub(crate) struct TaskCall {
     /// How a continued call is admitted again.
     pub resume: Option<Resume>,
     /// The answers to the task's own asks, which a continued call's arguments carry.
-    pub answers: Map<String, Value>,
+    pub answers: Map,
     /// What the client is owed.
     pub ack: Ack,
     /// The call went out: ticks and the settle go through the runner's paths.
@@ -400,7 +402,7 @@ impl Mcp {
                         for (key, value) in &responses {
                             if remaining.iter().any(|(k, _)| k == key) {
                                 let held = if relay { &mut relayed } else { &mut answers };
-                                held.insert(key.clone(), value.clone());
+                                held.insert(key, value.clone());
                             }
                         }
                         let state = task.state.moved(Status::InputRequired, now);
@@ -529,19 +531,19 @@ impl Mcp {
         let mut params = park.params.clone();
         let resume = if let Some(relay) = &park.relay {
             if let Some(obj) = params.as_object_mut() {
-                obj.insert("inputResponses".into(), Value::Object(relayed));
-                obj.insert("requestState".into(), Value::from(relay.state.clone()));
+                obj.insert("inputResponses", Value::from(relayed));
+                obj.insert("requestState", relay.state.as_str());
             }
             Resume::Relay(park.digest.clone())
         } else {
             if let Some(obj) = params.as_object_mut() {
-                obj.remove("inputResponses");
-                obj.remove("requestState");
-                let arguments = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                obj.insert(
-                    "arguments".into(),
-                    tasks::merge_answers(&arguments, &answers),
-                );
+                obj.remove(&"inputResponses");
+                obj.remove(&"requestState");
+                let arguments = obj
+                    .get(&"arguments")
+                    .cloned()
+                    .unwrap_or_else(Value::new_object);
+                obj.insert("arguments", tasks::merge_answers(&arguments, &answers));
             }
             Resume::Own
         };
@@ -880,16 +882,16 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
 /// for the continuation's progress).
 pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Value>) -> Value {
     let mut out = Map::new();
-    out.insert("name".into(), admitted.entry.namespaced.clone().into());
-    out.insert("arguments".into(), admitted.arguments.clone());
+    out.insert("name", admitted.entry.namespaced.as_str());
+    out.insert("arguments", admitted.arguments.clone());
     if let Some(responses) = &admitted.initial_input_responses {
-        out.insert("inputResponses".into(), responses.clone());
+        out.insert("inputResponses", responses.clone());
     }
     if let Some(mut meta) = params.and_then(|p| p.get("_meta")).cloned() {
         if let Some(m) = meta.as_object_mut() {
-            m.remove("progressToken");
+            m.remove(&"progressToken");
         }
-        out.insert("_meta".into(), meta);
+        out.insert("_meta", meta);
     }
-    Value::Object(out)
+    Value::from(out)
 }

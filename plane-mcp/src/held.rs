@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 
-use serde_json::Value;
+use busbar_contract::json::Value;
 
 use crate::stream_quota::Slot;
 use crate::subscribe::{Standing, KEEPALIVE_NS};

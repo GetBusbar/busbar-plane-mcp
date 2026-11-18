@@ -5,7 +5,7 @@
 //! `a_session_presented_by_another_owner_is_unknown`, `a_sessionless_get_is_the_legacy_stream_or_405`),
 //! restated over the pure arrival rules, the record and the lowering.
 
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
 
 use super::*;
 
@@ -254,11 +254,17 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
         panic!("tools/list is dispatched");
     };
     assert_eq!(
-        raised.pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion"),
+        busbar_contract::json::pointer(
+            &raised,
+            "/params/_meta/io.modelcontextprotocol~1protocolVersion"
+        ),
         Some(&json!("2026-07-28"))
     );
     assert_eq!(
-        raised.pointer("/params/_meta/io.modelcontextprotocol~1clientCapabilities"),
+        busbar_contract::json::pointer(
+            &raised,
+            "/params/_meta/io.modelcontextprotocol~1clientCapabilities"
+        ),
         Some(&json!({}))
     );
 }
@@ -357,11 +363,11 @@ fn the_subscriptions_of_one_session_are_bounded() {
 fn initialize_answers_the_revision_asked_for_in_the_session_shape() {
     let discovery = crate::answer::discover(
         &crate::catalogue::Catalogue::build(0, &crate::tools_config::ToolsCfg::default()),
-        &Value::Null,
+        &Value::new(),
         &crate::tests::everyone,
     );
     let answer = initialize_answer(&json!(1), &discovery, Revision::R2025_06_18).expect("a result");
-    let body: Value = serde_json::from_slice(&answer).expect("json");
+    let body: Value = busbar_contract::json::parse(&answer).expect("json");
     assert_eq!(body["id"], json!(1));
     assert_eq!(body["result"]["protocolVersion"], json!("2025-06-18"));
     assert!(body["result"]["capabilities"]["tools"].is_object());
@@ -375,7 +381,7 @@ fn a_result_is_lowered_and_answered_at_200() {
         br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[],"resultType":"complete","ttlMs":0}}"#;
     let (status, lowered) = lowered(202, body);
     assert_eq!(status, 200);
-    let value: Value = serde_json::from_slice(&lowered).expect("json");
+    let value: Value = busbar_contract::json::parse(&lowered).expect("json");
     assert!(value["result"].get("resultType").is_none() && value["result"].get("ttlMs").is_none());
     assert_eq!(value["result"]["tools"], json!([]));
 }
@@ -385,7 +391,7 @@ fn a_result_no_session_revision_can_carry_becomes_an_error() {
     let body = br#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"input_required"}}"#;
     let (status, lowered) = lowered(200, body);
     assert_eq!(status, 200);
-    let value: Value = serde_json::from_slice(&lowered).expect("json");
+    let value: Value = busbar_contract::json::parse(&lowered).expect("json");
     assert_eq!(value["id"], json!(2));
     assert_eq!(value["error"]["code"], json!(crate::codec::CODE_INTERNAL));
 }
@@ -434,21 +440,21 @@ fn mailbox_keys_order_by_the_clock_then_the_sequence() {
 /// unless the message declares its own. The record keeps them; a record without them reads as before.
 #[test]
 fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declared() {
-    let caps =
-        serde_json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
+    let caps = busbar_contract::json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
     let mut rec = SessionRec::new(Revision::R2025_11_25, false);
     rec.caps = Some(caps.clone());
     assert_eq!(SessionRec::decode(&rec.encode()), Some(rec.clone()));
     let older = br#"{"v":"2025-11-25"}"#;
     assert_eq!(SessionRec::decode(older).and_then(|r| r.caps), None);
 
-    let mut call = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
+    let mut call = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
     with_session_caps(&mut call, &caps);
     assert_eq!(
         call["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         caps
     );
-    let mut bare = serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
+    let mut bare =
+        busbar_contract::json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
     with_session_caps(&mut bare, &caps);
     assert_eq!(
         bare["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
@@ -456,8 +462,8 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
     );
 
     // A message's own declaration wins.
-    let own = serde_json::json!({"sampling": {}});
-    let mut declared = serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+    let own = busbar_contract::json::json!({"sampling": {}});
+    let mut declared = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": {"name": "fs_read", "_meta": {}}});
     declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES] = own.clone();
     with_session_caps(&mut declared, &caps);
@@ -466,7 +472,7 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
         own
     );
     // A response from the client carries no method and is left as it is.
-    let mut reply = serde_json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
+    let mut reply = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
     with_session_caps(&mut reply, &caps);
     assert!(reply.get("params").is_none());
 }

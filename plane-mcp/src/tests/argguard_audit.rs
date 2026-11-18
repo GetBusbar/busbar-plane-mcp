@@ -7,7 +7,7 @@
 
 use super::{guard, ArgWhy};
 use super::{DEST_ALLOWED, DEST_METADATA};
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
 
 /// The cloud-metadata address every case plants.
 const METADATA: &str = "169.254.169.254";
@@ -164,7 +164,7 @@ fn a_reference_cycle_ends_without_spending_the_budget() {
 fn schema_and_argument_cross_product_is_bounded_before_judging() {
     let branches: Vec<Value> = (0..2000).map(|_| json!({"type":"object"})).collect();
     let schema = json!({"allOf": branches});
-    let args = Value::Array(vec![json!("https://example.com"); 1000]);
+    let args = Value::from(vec![json!("https://example.com"); 1000]);
     let refusal = guard(&schema, &args, |_| panic!("budget checked first")).unwrap_err();
     assert_eq!(refusal.why, ArgWhy::WorkExceeded);
 }
@@ -180,7 +180,7 @@ fn offending_strings_are_bounded_in_diagnostics() {
 fn repeated_destinations_use_one_host_verdict_per_walk() {
     let mut calls = 0;
     let args = json!(["https://example.com/a", "https://example.com/b"]);
-    let scan = guard(&Value::Null, &args, |_| {
+    let scan = guard(&Value::new(), &args, |_| {
         calls += 1;
         Some(DEST_ALLOWED)
     })

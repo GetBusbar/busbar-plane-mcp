@@ -3,8 +3,9 @@
 
 use super::wire_json::{parse, parse_str};
 use crate::client::jsonrpc::{parse_response_id, RpcOutcome};
+use busbar_contract::json::JsonValueTrait as _;
+use busbar_contract::json::Value;
 use busbar_contract::spans::MAX_JSON_DEPTH;
-use serde_json::Value;
 
 #[test]
 fn marker_object_ids_are_rejected_after_actual_wire_parse() {
@@ -34,7 +35,7 @@ fn valid_numeric_and_string_ids_remain_exact_and_distinct() {
         r#""9007199254740993""#,
     ] {
         let sent = parse_str(raw).unwrap();
-        assert_eq!(serde_json::to_string(&sent).unwrap(), raw);
+        assert_eq!(busbar_contract::json::to_string(&sent).unwrap(), raw);
         let body =
             format!(r#"{{"jsonrpc":"2.0","id":{raw},"result":{{"count":27.0000000000000001}}}}"#);
         let RpcOutcome::Result(result) = parse_response_id(body.as_bytes(), &sent) else {
@@ -79,7 +80,7 @@ fn opaque_marker_objects_and_numbers_keep_their_wire_types() {
     assert_eq!(result["nested"][0]["$serde_json::private::Number"], "27");
     assert_eq!(result["nested"][1].to_string(), "1e+400");
     assert_eq!(result["nested"][2].to_string(), "9007199254740993");
-    assert!(serde_json::to_string(&result)
+    assert!(busbar_contract::json::to_string(&result)
         .unwrap()
         .contains(r#"{"$serde_json::private::Number":"27"}"#));
 }
@@ -110,8 +111,8 @@ fn the_one_pass_reader_answers_what_the_contract_reader_answers() {
             (Ok(a), Ok(b)) => {
                 assert_eq!(a, b, "{}", String::from_utf8_lossy(body));
                 assert_eq!(
-                    serde_json::to_vec(a).unwrap(),
-                    serde_json::to_vec(b).unwrap(),
+                    busbar_contract::json::to_vec(a).unwrap(),
+                    busbar_contract::json::to_vec(b).unwrap(),
                     "{}",
                     String::from_utf8_lossy(body)
                 );

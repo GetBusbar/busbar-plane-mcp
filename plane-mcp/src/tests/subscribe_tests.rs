@@ -4,7 +4,8 @@
 //! A subscription: the acknowledgement first and narrowed, a change only when what THIS caller can
 //! see changed, the permission re-asked on every frame, a keepalive when quiet, and its bound.
 
-use serde_json::json;
+use busbar_contract::json::json;
+use busbar_contract::json::JsonValueMutTrait as _;
 
 use super::*;
 
@@ -45,8 +46,9 @@ fn content_only_changes_use_full_visible_lists_and_ignore_unlisted_content() {
         "resources_allow":{"file:///r":{"name":"r","description":"old","text":"body"}},
         "resource_templates_allow":{"file:///{name}":{"description":"old","text":"body {name}"}}
     }});
-    let build =
-        |generation, value: &Value| catalogue(generation, &serde_json::to_vec(value).unwrap());
+    let build = |generation, value: &Value| {
+        catalogue(generation, &busbar_contract::json::to_vec(value).unwrap())
+    };
     for (kind, field) in [
         (0, "tools_allow"),
         (1, "prompts_allow"),

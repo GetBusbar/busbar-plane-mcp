@@ -26,7 +26,9 @@
 //! - A SUBSCRIPTION is answered with its acknowledgement and kept on the session: what changes, a
 //!   keepalive and its end are emitted on the session, until the carrier ends.
 
-use serde_json::{json, Map, Value};
+use busbar_contract::json::{
+    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
+};
 
 use crate::codec::PROTOCOL_VERSION;
 use crate::revision::Revision;
@@ -85,12 +87,12 @@ pub fn initialize_result(id: &Value) -> Value {
 pub fn session_initialize_result(id: &Value, revision: Revision) -> Value {
     let mut caps = capabilities();
     for group in ["tools", "prompts", "resources"] {
-        caps[group]["listChanged"] = Value::Bool(false);
+        caps[group]["listChanged"] = Value::from(false);
     }
     if revision == Revision::R2024_11_05 {
         caps.as_object_mut()
             .expect("capabilities is an object")
-            .remove("completions");
+            .remove(&"completions");
     }
     result(
         id,
@@ -154,20 +156,19 @@ pub fn era(value: &Value) -> Era {
         Ok(busbar_contract::jsonrpc::Envelope::Request { id, .. }) => id,
         Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => return Era::Dispatch,
         Err(refusal) => {
-            return Era::Answer(serde_json::from_slice(&refusal.body()).expect("a refusal is JSON"))
+            return Era::Answer(json::parse_value(&refusal.body()).expect("a refusal is JSON"))
         }
     };
     match method {
-        crate::adapt::METHOD_INITIALIZE => match value
-            .pointer("/params/protocolVersion")
-            .and_then(Value::as_str)
-        {
-            Some(requested) if requested != PROTOCOL_VERSION => {
-                let revision = crate::revision::negotiate(Some(requested));
-                Era::Opened(revision, session_initialize_result(&id, revision))
+        crate::adapt::METHOD_INITIALIZE => {
+            match json::pointer(value, "/params/protocolVersion").and_then(Value::as_str) {
+                Some(requested) if requested != PROTOCOL_VERSION => {
+                    let revision = crate::revision::negotiate(Some(requested));
+                    Era::Opened(revision, session_initialize_result(&id, revision))
+                }
+                _ => Era::Answer(initialize_result(&id)),
             }
-            _ => Era::Answer(initialize_result(&id)),
-        },
+        }
         crate::adapt::METHOD_PING => Era::Answer(result(&id, json!({}))),
         "logging/setLevel" => Era::Answer(unsupported(
             id,
@@ -205,16 +206,16 @@ fn ask_of(id: &Value) -> Option<u64> {
 #[must_use]
 pub fn reply(value: &Value) -> Option<Reply> {
     let obj = value.as_object()?;
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    if obj.get(&"jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return None;
     }
-    match obj.get("method").and_then(Value::as_str) {
+    match obj.get(&"method").and_then(Value::as_str) {
         None => {
-            if obj.contains_key("method") {
+            if obj.contains_key(&"method") {
                 return None;
             }
-            let n = ask_of(obj.get("id")?)?;
-            match busbar_contract::jsonrpc::read_response(value, obj.get("id")?).ok()? {
+            let n = ask_of(obj.get(&"id")?)?;
+            match busbar_contract::jsonrpc::read_response(value, obj.get(&"id")?).ok()? {
                 busbar_contract::jsonrpc::Reply::Result(result) => Some(Reply::Answered(n, result)),
                 busbar_contract::jsonrpc::Reply::Error { .. } => Some(Reply::Failed(n)),
             }
@@ -226,8 +227,8 @@ pub fn reply(value: &Value) -> Option<Reply> {
             ) {
                 return None;
             }
-            let n = ask_of(value.pointer("/params/requestId")?)?;
-            Some(match value.pointer("/params/response") {
+            let n = ask_of(json::pointer(value, "/params/requestId")?)?;
+            Some(match json::pointer(value, "/params/response") {
                 Some(response) if !response.is_null() => Reply::Answered(n, response.clone()),
                 _ => Reply::Failed(n),
             })
@@ -240,7 +241,7 @@ pub fn reply(value: &Value) -> Option<Reply> {
 #[must_use]
 pub fn cancelled(value: &Value) -> Option<Value> {
     (value.get("method").and_then(Value::as_str) == Some("notifications/cancelled"))
-        .then(|| value.pointer("/params/requestId").cloned())
+        .then(|| json::pointer(value, "/params/requestId").cloned())
         .flatten()
         .filter(|i| i.is_string() || i.is_number())
 }
@@ -249,9 +250,9 @@ pub fn cancelled(value: &Value) -> Option<Value> {
 /// correlate on the wire) never collide.
 #[must_use]
 pub fn id_key(id: &Value) -> String {
-    match id {
-        Value::String(s) => format!("s:{s}"),
-        other => format!("n:{other}"),
+    match id.as_str() {
+        Some(s) => format!("s:{s}"),
+        None => format!("n:{id}"),
     }
 }
 
@@ -268,7 +269,7 @@ pub struct LiveAsk {
     /// The key of the ask in flight.
     pub current: String,
     /// The answers so far, by key.
-    pub responses: Map<String, Value>,
+    pub responses: Map,
     /// The sealed state the retry echoes.
     pub state: String,
     /// The live round this is (`0` = the request's first).
@@ -290,7 +291,7 @@ impl LiveAsk {
             .iter()
             .filter_map(|(key, ask)| {
                 Some((
-                    key.clone(),
+                    key.to_owned(),
                     ask.get("method")?.as_str()?.to_string(),
                     ask.get("params").cloned(),
                 ))
@@ -348,7 +349,7 @@ impl LiveAsk {
     /// The caller's answer to the ask in flight.
     pub fn answered(&mut self, response: Value) {
         self.responses
-            .insert(std::mem::take(&mut self.current), response);
+            .insert(&std::mem::take(&mut self.current), response);
     }
 
     /// THE RETRY: the request as the caller sent it, carrying the round's answers and the sealed
@@ -357,11 +358,8 @@ impl LiveAsk {
     pub fn retry(&self) -> Option<Value> {
         let mut retry = self.original.clone();
         let params = retry.get_mut("params")?.as_object_mut()?;
-        params.insert(
-            "inputResponses".to_string(),
-            Value::Object(self.responses.clone()),
-        );
-        params.insert("requestState".to_string(), Value::from(self.state.clone()));
+        params.insert("inputResponses", Value::from(self.responses.clone()));
+        params.insert("requestState", self.state.as_str());
         Some(retry)
     }
 }

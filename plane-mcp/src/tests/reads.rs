@@ -3,7 +3,7 @@
 
 //! `prompts/get` and `resources/read` answer from the section as the served engine does.
 
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
 
 use super::*;
 use crate::tests::everyone;
@@ -42,7 +42,7 @@ fn only_fs(kind: &str, name: &str) -> bool {
 }
 
 fn read(bytes: Vec<u8>) -> Value {
-    serde_json::from_slice(&bytes).expect("a document")
+    busbar_contract::json::parse(&bytes).expect("a document")
 }
 
 #[test]

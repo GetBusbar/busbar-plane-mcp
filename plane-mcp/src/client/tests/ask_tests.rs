@@ -9,7 +9,7 @@ use crate::client::jsonrpc::{parse_response, RpcOutcome, ServerAsk, ServerReques
 /// An `InputRequiredResult` in the shape the SPECIFICATION defines, which is the only shape
 /// a conformant upstream ever puts on the wire.
 fn input_required(method: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
+    busbar_contract::json::to_vec(&busbar_contract::json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "result": {
@@ -54,7 +54,7 @@ fn an_unrecognised_ask_is_refused_rather_than_passed_through_as_a_result() {
 /// ask, and it must terminate exactly like one that names methods.
 #[test]
 fn an_ask_carrying_only_request_state_is_still_an_ask() {
-    let body = serde_json::to_vec(&serde_json::json!({
+    let body = busbar_contract::json::to_vec(&busbar_contract::json::json!({
         "jsonrpc": "2.0", "id": 1,
         "result": { "resultType": "input_required", "requestState": "opaque" },
     }))
@@ -73,11 +73,11 @@ fn an_ask_carrying_only_request_state_is_still_an_ask() {
 #[test]
 fn a_complete_result_is_not_mistaken_for_an_ask() {
     for result in [
-        serde_json::json!({ "content": [{ "type": "text", "text": "hi" }] }),
-        serde_json::json!({ "resultType": "complete", "content": [] }),
-        serde_json::json!({ "content": [{ "type": "input_required", "text": "not a discriminator" }] }),
+        busbar_contract::json::json!({ "content": [{ "type": "text", "text": "hi" }] }),
+        busbar_contract::json::json!({ "resultType": "complete", "content": [] }),
+        busbar_contract::json::json!({ "content": [{ "type": "input_required", "text": "not a discriminator" }] }),
     ] {
-        let body = serde_json::to_vec(&serde_json::json!({
+        let body = busbar_contract::json::to_vec(&busbar_contract::json::json!({
             "jsonrpc": "2.0", "id": 1, "result": result,
         }))
         .expect("fixture serialises");
@@ -93,7 +93,7 @@ fn a_complete_result_is_not_mistaken_for_an_ask() {
 /// at once).
 #[test]
 fn a_multi_method_ask_is_judged_against_the_most_privileged_method_it_names() {
-    let body = serde_json::to_vec(&serde_json::json!({
+    let body = busbar_contract::json::to_vec(&busbar_contract::json::json!({
         "jsonrpc": "2.0", "id": 1,
         "result": {
             "resultType": "input_required",

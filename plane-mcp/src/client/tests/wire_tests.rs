@@ -5,21 +5,22 @@
 
 use crate::client::jsonrpc::{parse_response, tools_list, RpcOutcome};
 use crate::codec::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION};
+use busbar_contract::json::{JsonValueMutTrait as _, JsonValueTrait as _};
 
 fn tools_call(
     url: &str,
     key: &crate::identity::ToolKey,
-    arguments: &serde_json::Value,
+    arguments: &busbar_contract::json::Value,
     request_id: u64,
     authorization: Option<&str>,
     advertise: crate::client::jsonrpc::AdvertisedCaps,
-    continuation: Option<&serde_json::Value>,
+    continuation: Option<&busbar_contract::json::Value>,
 ) -> crate::client::jsonrpc::OutboundRequest {
     crate::client::jsonrpc::tools_call_id(
         url,
         key,
         arguments,
-        &serde_json::Value::from(request_id),
+        &busbar_contract::json::Value::from(request_id),
         authorization,
         advertise,
         continuation,
@@ -31,7 +32,7 @@ fn an_unrequested_progress_token_is_absent_rather_than_null() {
     let request = tools_call(
         "https://u.example",
         &tkey("fs", "read"),
-        &serde_json::json!({}),
+        &busbar_contract::json::json!({}),
         5,
         None,
         Default::default(),
@@ -41,7 +42,7 @@ fn an_unrequested_progress_token_is_absent_rather_than_null() {
     assert!(body["params"]["_meta"].get("progressToken").is_none());
     assert_eq!(
         body,
-        serde_json::json!({
+        busbar_contract::json::json!({
             "jsonrpc": "2.0", "id": 5, "method": "tools/call",
             "params": {
                 "name": "read", "arguments": {},
@@ -71,8 +72,8 @@ fn tkey(server: &str, tool: &str) -> crate::identity::ToolKey {
     crate::identity::ToolKey::new(server, tool).expect("test tool key must be valid")
 }
 
-fn body_of(req: &crate::client::jsonrpc::OutboundRequest) -> serde_json::Value {
-    serde_json::from_slice(&req.body).expect("the body we build must be JSON")
+fn body_of(req: &crate::client::jsonrpc::OutboundRequest) -> busbar_contract::json::Value {
+    busbar_contract::json::parse(&req.body).expect("the body we build must be JSON")
 }
 
 fn header<'a>(req: &'a crate::client::jsonrpc::OutboundRequest, name: &str) -> Option<&'a str> {
@@ -87,7 +88,7 @@ fn the_outbound_name_is_the_un_namespaced_tool() {
     let req = tools_call(
         "https://u.example/mcp",
         &tkey("filesystem", "read_file"),
-        &serde_json::json!({"path": "/tmp/x"}),
+        &busbar_contract::json::json!({"path": "/tmp/x"}),
         1,
         None,
         Default::default(),
@@ -113,7 +114,7 @@ fn meta_lives_at_params_meta_and_not_at_the_top_level() {
 
     assert_eq!(
         body["params"]["_meta"][META_CLIENT_CAPABILITIES],
-        serde_json::json!({})
+        busbar_contract::json::json!({})
     );
 }
 
@@ -122,7 +123,7 @@ fn the_mirrored_headers_agree_with_the_body_they_mirror() {
     let req = tools_call(
         "https://u.example/mcp",
         &tkey("fs", "read"),
-        &serde_json::json!({}),
+        &busbar_contract::json::json!({}),
         9,
         Some("tok"),
         Default::default(),
@@ -151,7 +152,7 @@ fn there_is_no_session_header_on_any_request() {
         tools_call(
             "https://u.example/mcp",
             &tkey("fs", "read"),
-            &serde_json::json!({}),
+            &busbar_contract::json::json!({}),
             2,
             Some("t"),
             Default::default(),
@@ -207,7 +208,10 @@ fn an_error_without_an_integer_code_is_malformed_not_code_zero() {
 #[test]
 fn a_result_is_returned_verbatim() {
     let out = parse_response(br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#, 1);
-    assert_eq!(out, RpcOutcome::Result(serde_json::json!({"content": []})));
+    assert_eq!(
+        out,
+        RpcOutcome::Result(busbar_contract::json::json!({"content": []}))
+    );
 }
 
 #[test]
@@ -237,7 +241,7 @@ fn a_call_that_asks_no_progress_carries_no_progress_token_member() {
         body_of(&tools_call(
             "https://u.example/mcp",
             &tkey("fs", "read"),
-            &serde_json::json!({}),
+            &busbar_contract::json::json!({}),
             7,
             None,
             crate::client::jsonrpc::AdvertisedCaps {
@@ -259,17 +263,17 @@ fn a_call_that_asks_no_progress_carries_no_progress_token_member() {
 fn audit_continuation_state_without_responses_is_preserved() {
     let key = crate::identity::ToolKey::new(crate::identity::ServerId::new("s").unwrap(), "echo")
         .unwrap();
-    let state = serde_json::json!({"requestState":"opaque"});
+    let state = busbar_contract::json::json!({"requestState":"opaque"});
     let request = super::tools_call_id(
         "https://up.test/mcp",
         &key,
-        &serde_json::json!({}),
-        &serde_json::json!(1),
+        &busbar_contract::json::json!({}),
+        &busbar_contract::json::json!(1),
         None,
         super::AdvertisedCaps::default(),
         Some(&state),
     );
-    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    let body: busbar_contract::json::Value = busbar_contract::json::parse(&request.body).unwrap();
     assert_eq!(body["params"]["requestState"], "opaque");
     assert!(body["params"].get("inputResponses").is_none());
 }
@@ -283,7 +287,7 @@ fn audit_continuation_state_without_responses_is_preserved() {
 fn the_written_params_are_the_json_trees_bytes() {
     use crate::client::jsonrpc::{progress_token, tools_call_id, AdvertisedCaps};
     use crate::codec::{json, PROTOCOL_VERSION};
-    use serde_json::{json as tree, Value};
+    use busbar_contract::json::{json as tree, Value};
     fn oracle(
         key: &crate::identity::ToolKey,
         arguments: &Value,
@@ -293,14 +297,14 @@ fn the_written_params_are_the_json_trees_bytes() {
     ) -> Vec<u8> {
         let name = key.tool();
         let progress_token: Option<String> = advertise.progress.then(|| progress_token(request_id));
-        let mut capabilities = serde_json::Map::new();
+        let mut capabilities = busbar_contract::json::Map::new();
         for (on, cap) in [
             (advertise.roots, "roots"),
             (advertise.sampling, "sampling"),
             (advertise.elicitation, "elicitation"),
         ] {
             if on {
-                capabilities.insert(cap.to_string(), tree!({}));
+                capabilities.insert(cap, tree!({}));
             }
         }
         let mut meta = tree!({
@@ -308,7 +312,7 @@ fn the_written_params_are_the_json_trees_bytes() {
             META_CLIENT_CAPABILITIES: capabilities,
         });
         if let (Some(meta), Some(token)) = (meta.as_object_mut(), progress_token) {
-            meta.insert("progressToken".to_string(), token.into());
+            meta.insert("progressToken", token.as_str());
         }
         let mut params = tree!({
             "name": name,
@@ -318,7 +322,7 @@ fn the_written_params_are_the_json_trees_bytes() {
         if let (Some(params), Some(continuation)) = (params.as_object_mut(), continuation) {
             for key in ["inputResponses", "requestState"] {
                 if let Some(value) = continuation.get(key) {
-                    params.insert(key.to_string(), value.clone());
+                    params.insert(key, value.clone());
                 }
             }
         }

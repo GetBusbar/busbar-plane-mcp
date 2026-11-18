@@ -22,7 +22,7 @@
 //! answered its client, so it stays DETACHed under the exchange's key and hands what it settles to the call that
 //! continues through one record ([`out_pack`]).
 
-use serde_json::{Map, Value};
+use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
 
 use crate::ask::ChildLeg;
 use crate::call::AskRefusal;
@@ -57,7 +57,7 @@ pub(crate) enum Reaction {
 }
 
 fn encode(value: &Value) -> Vec<u8> {
-    serde_json::to_vec(value).unwrap_or_default()
+    json::to_vec(value).unwrap_or_default()
 }
 
 /// The reaction to `message`, a message member `member`'s child sent, under that registration's grants and bounds.
@@ -78,15 +78,12 @@ pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>
                         &refusal.to_string(),
                     )));
                 }
-                let mut request = match message {
-                    Value::Object(request) => request.clone(),
-                    _ => Map::new(),
-                };
-                request.remove("jsonrpc");
-                request.remove("id");
+                let mut request = message.as_object().cloned().unwrap_or_default();
+                request.remove(&"jsonrpc");
+                request.remove(&"id");
                 Reaction::Relay(ChildAsk {
                     id,
-                    request: Value::Object(request),
+                    request: Value::from(request),
                 })
             }
             _ => peer::answer(&id, verb, &grants, member)
@@ -136,22 +133,22 @@ pub(crate) fn relayed_asks(asks: &[ChildAsk]) -> (Value, Vec<(String, Value)>) {
     let mut requests = Map::new();
     let mut keys = Vec::new();
     for ask in asks {
-        let base = match &ask.id {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
+        let base = ask
+            .id
+            .as_str()
+            .map_or_else(|| ask.id.to_string(), str::to_owned);
         let mut key = base.clone();
         let mut n = 1;
         while requests.contains_key(&key) {
             n += 1;
             key = format!("{base}#{n}");
         }
-        requests.insert(key.clone(), ask.request.clone());
+        requests.insert(&key, ask.request.clone());
         keys.push((key, ask.id.clone()));
     }
-    let result = serde_json::json!({
+    let result = json!({
         "resultType": crate::codec::RESULT_TYPE_INPUT_REQUIRED,
-        "inputRequests": Value::Object(requests),
+        "inputRequests": requests,
     });
     (result, keys)
 }

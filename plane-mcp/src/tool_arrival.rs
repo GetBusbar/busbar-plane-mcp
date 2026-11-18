@@ -13,7 +13,7 @@
 //! 3. The stateless revision's envelope checks ([`crate::checks`]).
 //! 4. A method this dispatch does not carry is `404` + `-32601`. A method only an upstream may send
 //!    is one a caller may not, so it reads the same.
-use serde_json::Value;
+use busbar_contract::json::{JsonValueTrait as _, Value};
 
 use crate::checks::{check_request, STATUS};
 use crate::codec::CODE_METHOD_NOT_FOUND;

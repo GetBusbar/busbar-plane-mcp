@@ -4,7 +4,7 @@
 //! What a line is before and after the one dispatch: written as one line, and lowered into the revision its
 //! carrier negotiated (C-LINE-CARRIER (a): the revision is kept across lines).
 
-use serde_json::json;
+use busbar_contract::json::json;
 
 use super::*;
 
@@ -16,7 +16,7 @@ fn a_body_is_one_line() {
     let spread = b"{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"result\": {}\n}\n";
     let compact = one_line(spread);
     assert!(!compact.contains(&b'\n'));
-    let value: Value = serde_json::from_slice(&compact).expect("still JSON");
+    let value: Value = busbar_contract::json::parse(&compact).expect("still JSON");
     assert_eq!(value["id"], 1);
     assert!(matches!(one_line(b"not json\nat all"), Cow::Borrowed(_)));
     assert!(matches!(one_line(b""), Cow::Borrowed(_)));
@@ -32,13 +32,14 @@ fn an_answer_is_lowered_into_the_carriers_revision() {
         complete.to_vec()
     );
     let lowered_to = lowered(complete, Revision::R2025_06_18, &json!(3));
-    let value: Value = serde_json::from_slice(&lowered_to).expect("JSON");
+    let value: Value = busbar_contract::json::parse(&lowered_to).expect("JSON");
     assert!(value["result"].get("resultType").is_none());
     assert_eq!(value["result"]["content"], json!([]));
 
     let asking = br#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required"}}"#;
     let refused: Value =
-        serde_json::from_slice(&lowered(asking, Revision::R2025_11_25, &json!(3))).expect("JSON");
+        busbar_contract::json::parse(&lowered(asking, Revision::R2025_11_25, &json!(3)))
+            .expect("JSON");
     assert_eq!(refused["id"], 3);
     assert_eq!(refused["error"]["code"], crate::codec::CODE_INTERNAL);
 }

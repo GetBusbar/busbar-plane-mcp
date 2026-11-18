@@ -5,7 +5,8 @@
 //! published name, the normalised description, the caching hints, and an approval visible from the
 //! generation that carries it and no earlier one.
 
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
+use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
 use super::*;
 use crate::tests::everyone;
@@ -45,7 +46,7 @@ fn holding(grants: &'static [&'static str]) -> impl Fn(&str, &str) -> bool {
 }
 
 fn read(bytes: Vec<u8>) -> Value {
-    serde_json::from_slice(&bytes).expect("a document")
+    busbar_contract::json::parse(&bytes).expect("a document")
 }
 
 fn names(listing: &Value, member: &str, key: &str) -> Vec<String> {
@@ -246,7 +247,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
         }
       }
     }"#;
-    let mut apps: Value = serde_json::from_slice(APPS).unwrap();
+    let mut apps: Value = busbar_contract::json::parse(APPS).unwrap();
     let hash = crate::apps::digest(
         "dash",
         "",
@@ -256,7 +257,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
     )
     .unwrap();
     apps["fs"]["tools_allow"]["dash"]["schema_hash"] = hash.into();
-    let c = catalogue(1, &serde_json::to_vec(&apps).unwrap());
+    let c = catalogue(1, &busbar_contract::json::to_vec(&apps).unwrap());
     let listed = |app_sees: bool, hide_dash: bool| {
         names(
             &read(c.tools_list_seen(

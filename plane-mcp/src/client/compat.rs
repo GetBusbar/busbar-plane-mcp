@@ -6,7 +6,7 @@
 //! is built once, stateless, and LOWERED here ([`lower_request`]); the answers are read back for
 //! the ladder. Pure: no I/O, no clock, no randomness.
 
-use serde_json::Value;
+use busbar_contract::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
 
 use super::jsonrpc::OutboundRequest;
 use crate::adapt::H_SESSION_ID;
@@ -48,7 +48,7 @@ pub fn probe_outcome(status: u16, body: &[u8]) -> StepOutcome {
     }
     let code = crate::codec::wire_json::parse(body)
         .ok()
-        .and_then(|v| v.pointer("/error/code").and_then(Value::as_i64));
+        .and_then(|v| json::pointer(&v, "/error/code").and_then(Value::as_i64));
     match code {
         Some(c)
             if c == CODE_METHOD_NOT_FOUND
@@ -151,8 +151,11 @@ pub fn initialize_request(
     let capabilities = crate::codec::wire_json::parse(&template.body)
         .ok()
         .and_then(|v| {
-            v.pointer("/params/_meta/io.modelcontextprotocol~1clientCapabilities")
-                .cloned()
+            json::pointer(
+                &v,
+                "/params/_meta/io.modelcontextprotocol~1clientCapabilities",
+            )
+            .cloned()
         });
     let apps = crate::apps::Profile::parse(capabilities.as_ref()).unwrap_or_default();
     let params = crate::cold::initialize_params(asked.wire(), apps.capabilities(), client_version);
@@ -203,31 +206,31 @@ pub fn lower_request(
     session: Option<&str>,
     id: Option<u64>,
 ) -> OutboundRequest {
-    let mut body: Value = crate::codec::wire_json::parse(&req.body).unwrap_or(Value::Null);
+    let mut body: Value = crate::codec::wire_json::parse(&req.body).unwrap_or_default();
     if let (Some(id), Some(obj)) = (id, body.as_object_mut()) {
-        obj.insert(crate::cold::text("id"), Value::from(id));
+        obj.insert("id", id);
 
         if let Some(token) = obj
-            .get_mut("params")
+            .get_mut(&"params")
             .and_then(|p| p.get_mut("_meta"))
             .and_then(|m| m.get_mut("progressToken"))
             .filter(|t| !t.is_null())
         {
-            *token = Value::from(super::jsonrpc::progress_token(&Value::from(id)));
+            *token = Value::from(super::jsonrpc::progress_token(&Value::from(id)).as_str());
         }
     }
     if let Some(params) = body.get_mut("params").and_then(Value::as_object_mut) {
         let empty = params
-            .get_mut("_meta")
+            .get_mut(&"_meta")
             .and_then(Value::as_object_mut)
             .map(|meta| {
-                meta.remove(META_PROTOCOL_VERSION);
-                meta.remove(META_CLIENT_CAPABILITIES);
+                meta.remove(&META_PROTOCOL_VERSION);
+                meta.remove(&META_CLIENT_CAPABILITIES);
                 meta.is_empty()
             })
             .unwrap_or(false);
         if empty {
-            params.remove("_meta");
+            params.remove(&"_meta");
         }
     }
     session_envelope(req, url, json(&body), Some(revision), session)

@@ -5,9 +5,9 @@
 //! against the pinned input schema, asking the host's one destination judge (`dest.judge`)
 //! about every host they carry.
 
+use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
 use busbar_contract::net::{extract_normalized_host, url_host_to_ascii};
 use busbar_plugin_abi::plane;
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -334,29 +334,26 @@ fn weigh(value: &Value) -> Result<Weight, ArgWhy> {
         if *nodes > MAX_INSPECTION_WORK {
             return Err(ArgWhy::WorkExceeded);
         }
-        match value {
-            Value::Object(map) => {
-                *refs += REFERENCES
-                    .iter()
-                    .filter(|key| map.contains_key(**key))
-                    .count();
-                if let Some(Value::Object(p)) = map.get("patternProperties") {
-                    *patterns = patterns.saturating_add(p.keys().map(String::len).sum::<usize>());
-                }
-                for (key, child) in map {
-                    *nodes = nodes.saturating_add(key.len());
-                    if *nodes > MAX_INSPECTION_WORK {
-                        return Err(ArgWhy::WorkExceeded);
-                    }
-                    weight(child, depth + 1, nodes, refs, patterns)?;
-                }
+        if let Some(map) = value.as_object() {
+            *refs += REFERENCES
+                .iter()
+                .filter(|key| map.contains_key(*key))
+                .count();
+            if let Some(p) = map.get(&"patternProperties").and_then(Value::as_object) {
+                *patterns =
+                    patterns.saturating_add(p.iter().map(|(key, _)| key.len()).sum::<usize>());
             }
-            Value::Array(items) => {
-                for child in items {
-                    weight(child, depth + 1, nodes, refs, patterns)?;
+            for (key, child) in map {
+                *nodes = nodes.saturating_add(key.len());
+                if *nodes > MAX_INSPECTION_WORK {
+                    return Err(ArgWhy::WorkExceeded);
                 }
+                weight(child, depth + 1, nodes, refs, patterns)?;
             }
-            _ => {}
+        } else if let Some(items) = value.as_array() {
+            for child in items {
+                weight(child, depth + 1, nodes, refs, patterns)?;
+            }
         }
         Ok(())
     }
@@ -438,43 +435,42 @@ fn walk<'a>(
         declared_format: None,
         why,
     })?;
-    match value {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let mark = pointer.len();
-                pointer.push('/');
-                push_token(pointer, k);
-                let children =
-                    child_for_key(&nodes, k, inspect.patterns).map_err(|why| ArgRefusal {
-                        pointer: excerpt(pointer),
-                        declared_format: None,
-                        why,
-                    })?;
-                walk(&children, v, pointer, depth + 1, judge, scan, inspect)?;
-                pointer.truncate(mark);
-            }
-            Ok(())
+    if let Some(map) = value.as_object() {
+        for (k, v) in map {
+            let mark = pointer.len();
+            pointer.push('/');
+            push_token(pointer, k);
+            let children =
+                child_for_key(&nodes, k, inspect.patterns).map_err(|why| ArgRefusal {
+                    pointer: excerpt(pointer),
+                    declared_format: None,
+                    why,
+                })?;
+            walk(&children, v, pointer, depth + 1, judge, scan, inspect)?;
+            pointer.truncate(mark);
         }
-        Value::Array(items) => {
-            for (i, v) in items.iter().enumerate() {
-                let mark = pointer.len();
-                pointer.push('/');
-                let _ = write!(pointer, "{i}");
-                walk(
-                    &child_for_index(&nodes, i),
-                    v,
-                    pointer,
-                    depth + 1,
-                    judge,
-                    scan,
-                    inspect,
-                )?;
-                pointer.truncate(mark);
-            }
-            Ok(())
+        Ok(())
+    } else if let Some(items) = value.as_array() {
+        for (i, v) in items.iter().enumerate() {
+            let mark = pointer.len();
+            pointer.push('/');
+            let _ = write!(pointer, "{i}");
+            walk(
+                &child_for_index(&nodes, i),
+                v,
+                pointer,
+                depth + 1,
+                judge,
+                scan,
+                inspect,
+            )?;
+            pointer.truncate(mark);
         }
-        Value::String(s) => judge_string(&nodes, s, pointer, judge, scan),
-        _ => Ok(()),
+        Ok(())
+    } else if let Some(s) = value.as_str() {
+        judge_string(&nodes, s, pointer, judge, scan)
+    } else {
+        Ok(())
     }
 }
 
@@ -1008,7 +1004,7 @@ fn expand_into<'a>(
         }
         for key in SAME_POSITION_MAPS {
             if let Some(dependents) = node.get(key).and_then(Value::as_object) {
-                applied.extend(dependents.values().filter(|s| s.is_object()));
+                applied.extend(dependents.iter().map(|(_, s)| s).filter(|s| s.is_object()));
             }
         }
         for key in REFERENCES {
@@ -1181,7 +1177,7 @@ impl<'a> SchemaReferences<'a> {
             "dependencies",
         ] {
             if let Some(map) = node.get(key).and_then(Value::as_object) {
-                for child in map.values() {
+                for (_, child) in map {
                     self.visit(child, &base)?;
                 }
             }
@@ -1232,7 +1228,7 @@ impl<'a> SchemaReferences<'a> {
             return Some(resource);
         }
         if fragment.starts_with('/') {
-            let target = resource.pointer(&fragment)?;
+            let target = json::pointer(resource, &fragment)?;
             return (target.is_object() || target.is_boolean()).then_some(target);
         }
         address.set_fragment(Some(&fragment));
@@ -1348,7 +1344,7 @@ fn child_for_key<'a>(
         if let Some(named) = node
             .get("properties")
             .and_then(Value::as_object)
-            .and_then(|m| m.get(key))
+            .and_then(|m| m.get(&key))
         {
             out.push(named);
             covered = true;
@@ -1393,10 +1389,16 @@ fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool
             None => {
                 #[cfg(test)]
                 counts::bump(&counts::PATTERN_COMPILES);
-                let schema = serde_json::json!({"pattern": pattern});
-                let matcher = jsonschema::validator_for(&schema)
-                    .ok()
-                    .map(std::sync::Arc::new);
+                // jsonschema builds only from its own tree: the schema enters through the facade's
+                // foreign door, so no other JSON library is named here.
+                let matcher = json::to_vec(&crate::cold::object1(
+                    "pattern",
+                    crate::cold::string(pattern),
+                ))
+                .ok()
+                .and_then(|schema| json::parse_foreign(&schema).ok())
+                .and_then(|schema| jsonschema::validator_for(&schema).ok())
+                .map(std::sync::Arc::new);
                 compiled.insert(pattern.to_string(), matcher.clone());
                 matcher
             }
@@ -1405,7 +1407,12 @@ fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool
     let Some(matcher) = matcher else {
         return Err(ArgWhy::SchemaPattern);
     };
-    let key = Value::String(key.to_string());
+    let Some(key) = json::to_vec(key)
+        .ok()
+        .and_then(|key| json::parse_foreign(&key).ok())
+    else {
+        return Err(ArgWhy::SchemaPattern);
+    };
     let matched = matcher.validate(&key);
     match matched {
         Ok(()) => Ok(true),
@@ -1436,11 +1443,10 @@ fn child_for_index<'a>(nodes: &[&'a Value], index: usize) -> Vec<&'a Value> {
         let item = if let Some(at) = tuple.and_then(|tuple| tuple.get(index)) {
             Some(at)
         } else {
-            match node.get("items") {
-                Some(Value::Array(tuple)) => {
-                    tuple.get(index).or_else(|| node.get("additionalItems"))
-                }
-                single => single,
+            let items = node.get("items");
+            match items.and_then(Value::as_array) {
+                Some(tuple) => tuple.get(index).or_else(|| node.get("additionalItems")),
+                None => items,
             }
         };
         if let Some(item) = item.filter(|s| s.is_object() || s.is_boolean()) {

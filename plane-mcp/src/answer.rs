@@ -4,8 +4,8 @@
 //! THE ANSWERS THE PLANE GIVES FROM WHAT IT HOLDS: every request whose answer is the generation's
 //! catalogue or the section's own content, and that reaches no far end.
 
+use busbar_contract::json::{JsonValueTrait as _, Value};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::catalogue::{Catalogue, CACHE_SCOPE, CACHE_TTL_MS};
 use crate::checks::SUPPORTED_PROTOCOL_VERSIONS;
