@@ -45,7 +45,7 @@ fn a_streams_place_is_released_when_it_ends() {
 
 #[test]
 fn the_refusal_is_a_429_that_names_the_quota() {
-    let refusal = refusal(Some(busbar_contract::json::json!(7)));
+    let refusal = refusal(Some(crate::raw::Raw::of(&busbar_contract::json::json!(7))));
     assert_eq!(refusal.status, 429);
     assert_eq!(
         refusal.data.as_ref().unwrap().to_value()["reason"],
@@ -68,7 +68,10 @@ fn the_instance_holds_at_most_its_cap_across_owners() {
         streams.hold("alice").is_none(),
         "for an owner under its own quota too"
     );
-    let refused = streams.refusal_for("dave", Some(busbar_contract::json::json!(1)));
+    let refused = streams.refusal_for(
+        "dave",
+        Some(crate::raw::Raw::of(&busbar_contract::json::json!(1))),
+    );
     assert_eq!(refused.status, 503);
     assert_eq!(
         refused.data.as_ref().unwrap().to_value()["reason"],
@@ -92,5 +95,17 @@ fn an_owner_at_its_quota_is_refused_in_the_quotas_words() {
     assert_eq!(
         refused.data.as_ref().unwrap().to_value()["reason"],
         "stream_quota"
+    );
+}
+
+/// The quota sentence names the quota the plane holds, as the sentence written with `format!` did.
+#[test]
+fn the_quota_sentence_names_the_quota() {
+    assert_eq!(
+        super::QUOTA_MESSAGE,
+        format!(
+            "this caller holds {} open streams, the most one caller may hold; close one and open again",
+            super::MAX_STREAMS_PER_OWNER
+        )
     );
 }

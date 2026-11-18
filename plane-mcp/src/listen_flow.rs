@@ -158,7 +158,10 @@ impl Mcp {
         }
         // A held stream like any other: past its owner's quota it is refused, and no other is ended for it.
         let Some(slot) = self.streams.hold(&s.principal) else {
-            let refusal = self.streams.refusal_for(&s.principal, Some(id));
+            // seam (o1b, stream_quota): the refusal takes the id as written.
+            let refusal = self
+                .streams
+                .refusal_for(&s.principal, Some(crate::raw::Raw::of(&id)));
             return s.refuse(out, &refusal);
         };
         // On HTTP the session is the subscription: its response is the stream, its keys the uris it watches.
