@@ -1188,11 +1188,52 @@ fn failure_answer(
 /// carry progress ahead of the response, and the response is what the stream was opened to
 /// deliver.
 #[must_use]
-pub fn last_sse_data(raw: &[u8]) -> Vec<u8> {
-    match event_stream_events(&String::from_utf8_lossy(raw)).last() {
-        Some(Cow::Owned(joined)) => joined.into_bytes(),
-        Some(Cow::Borrowed(data)) => data.as_bytes().to_vec(),
-        None => Vec::new(),
+pub fn last_sse_data(raw: &[u8]) -> Cow<'_, [u8]> {
+    match String::from_utf8_lossy(raw) {
+        Cow::Borrowed(text) => match event_stream_events(text).last() {
+            Some(Cow::Owned(joined)) => Cow::Owned(joined.into_bytes()),
+            Some(Cow::Borrowed(data)) => Cow::Borrowed(data.as_bytes()),
+            None => Cow::Borrowed(&[]),
+        },
+        Cow::Owned(text) => {
+            let found = Found::of(&text, event_stream_events(&text).last());
+            Cow::Owned(found.into_bytes(text))
+        }
+    }
+}
+
+/// Where the chosen event of a stream's text is: a slice of the text itself, or the joined data of a
+/// multi-line event (which is its own string already).
+enum Found {
+    At(usize, usize),
+    Joined(String),
+    Nothing,
+}
+
+impl Found {
+    /// `event` (one of `text`'s events, or none) located in `text`, borrowing nothing from it.
+    fn of(text: &str, event: Option<Cow<'_, str>>) -> Self {
+        match event {
+            None => Found::Nothing,
+            Some(Cow::Owned(joined)) => Found::Joined(joined),
+            Some(Cow::Borrowed(data)) => {
+                let start = (data.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+                Found::At(start, start + data.len())
+            }
+        }
+    }
+
+    /// The event's bytes, cut out of `text` in place where it is a slice of it.
+    fn into_bytes(self, mut text: String) -> Vec<u8> {
+        match self {
+            Found::Nothing => Vec::new(),
+            Found::Joined(joined) => joined.into_bytes(),
+            Found::At(start, end) => {
+                text.truncate(end);
+                text.replace_range(..start, "");
+                text.into_bytes()
+            }
+        }
     }
 }
 
@@ -1504,12 +1545,7 @@ pub fn settle_call_as(
         );
         return upstream_failed(admitted, &reason);
     }
-    // A whole answer is read where it lies; a stream's correlated event is its own copy.
-    let body: std::borrow::Cow<'_, [u8]> = if sse {
-        std::borrow::Cow::Owned(answer_body(raw, sse, sent_id))
-    } else {
-        std::borrow::Cow::Borrowed(raw)
-    };
+    let body = answer_body(raw, sse, sent_id);
     match wire::parse_response_id(&body, sent_id) {
         RpcOutcome::Result(_) => completed(admitted, &body),
         failure @ (RpcOutcome::Error { .. }
@@ -1530,29 +1566,39 @@ pub fn settle_call_as(
 
 /// The correlated response of an event stream, else the body itself. Notifications may follow
 /// the response; they do not replace it.
-pub(crate) fn answer_body(raw: &[u8], sse: bool, sent_id: &impl Serialize) -> Vec<u8> {
-    if sse {
-        let text = String::from_utf8_lossy(raw);
-        // The latest event that answers the id, else the last event of the stream.
-        let mut answering: Option<Cow<'_, str>> = None;
-        let mut last: Option<Cow<'_, str>> = None;
-        for event in event_stream_events(&text) {
-            if matches!(
-                wire::parse_response_id(event.as_bytes(), sent_id),
-                RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. } | RpcOutcome::Error { .. }
-            ) {
-                answering = Some(event);
-                last = None;
-            } else {
-                last = Some(event);
-            }
-        }
-        answering
-            .or(last)
-            .map_or_else(Vec::new, |event| event.as_bytes().to_vec())
-    } else {
-        raw.to_vec()
+pub(crate) fn answer_body<'a>(raw: &'a [u8], sse: bool, sent_id: &impl Serialize) -> Cow<'a, [u8]> {
+    if !sse {
+        return Cow::Borrowed(raw);
     }
+    match String::from_utf8_lossy(raw) {
+        Cow::Borrowed(text) => match answering_event(text, sent_id) {
+            Some(Cow::Borrowed(event)) => Cow::Borrowed(event.as_bytes()),
+            Some(Cow::Owned(joined)) => Cow::Owned(joined.into_bytes()),
+            None => Cow::Borrowed(&[]),
+        },
+        Cow::Owned(text) => {
+            let found = Found::of(&text, answering_event(&text, sent_id));
+            Cow::Owned(found.into_bytes(text))
+        }
+    }
+}
+
+/// The latest event of `text` that answers the id, else the last event of the stream.
+fn answering_event<'t>(text: &'t str, sent_id: &impl Serialize) -> Option<Cow<'t, str>> {
+    let mut answering: Option<Cow<'t, str>> = None;
+    let mut last: Option<Cow<'t, str>> = None;
+    for event in event_stream_events(text) {
+        if matches!(
+            wire::parse_response_id(event.as_bytes(), sent_id),
+            RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. } | RpcOutcome::Error { .. }
+        ) {
+            answering = Some(event);
+            last = None;
+        } else {
+            last = Some(event);
+        }
+    }
+    answering.or(last)
 }
 
 /// Why one round's answer is an UPSTREAM FAILURE (the call went out and the far end did not answer

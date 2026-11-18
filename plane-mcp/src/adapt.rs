@@ -297,11 +297,11 @@ fn param_text(value: &[u8]) -> Option<Cow<'_, str>> {
 /// The text the `Mcp-Param-*` header of the argument at `path` (an [`annotated_params`] path) in
 /// `arguments` (the bytes they are written as) carries ([`param_text`]), read in place.
 #[must_use]
-pub fn argument_text_at(arguments: &[u8], path: &[String]) -> Option<String> {
+pub fn argument_text_at<'a>(arguments: &'a [u8], path: &[String]) -> Option<Cow<'a, str>> {
     let leaf = path
         .iter()
         .try_fold(arguments, |at, key| crate::checks::member(at, key))?;
-    param_text(leaf).map(Cow::into_owned)
+    param_text(leaf)
 }
 
 /// THE CUSTOM PARAMETER MIRROR a raised or relayed `tools/call` must carry (a session client's
