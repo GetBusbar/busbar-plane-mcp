@@ -294,19 +294,17 @@ impl Mcp {
         op: busbar_contract::ids::OpClassId,
         id: &Value,
     ) -> Result<(), Fail> {
-        // seam (lane C): the session holds params as written; lane C reads them without a tree.
-        let params = call.params.as_ref().map(crate::raw::Raw::to_value);
-        let written = params.as_ref().map(crate::raw::Raw::of);
-        if !call::client_declares_tasks(&call::client_capabilities(written.as_ref())) {
+        if !call::client_declares_tasks(&call::client_capabilities(call.params.as_ref())) {
             return call.refuse(out, &call::missing_tasks_capability(id));
         }
-        let task_id = params
+        let task_id = call
+            .params
             .as_ref()
-            .and_then(|p| p.get("taskId"))
-            .and_then(Value::as_str)
-            .filter(|t| well_formed(t));
+            .and_then(|p| crate::checks::text_member(p.as_bytes(), "taskId"))
+            .filter(|t| well_formed(t))
+            .map(std::borrow::Cow::into_owned);
         let Some(task_id) = task_id else {
-            return call.refuse(out, &call::task_verb(id, written.as_ref()));
+            return call.refuse(out, &call::task_verb(id, call.params.as_ref()));
         };
         let verb = if op == OP_TASK_GET {
             Verb::Get
@@ -315,12 +313,7 @@ impl Mcp {
         } else {
             Verb::Cancel
         };
-        call.task = Some(TaskCall::new(
-            task_id.to_owned(),
-            Some(verb),
-            id.clone(),
-            Ack::Updated,
-        ));
+        call.task = Some(TaskCall::new(task_id, Some(verb), id.clone(), Ack::Updated));
         self.task_read(call, out)
     }
 
@@ -338,8 +331,6 @@ impl Mcp {
 
     /// The task is read: decide the verb.
     pub(crate) fn task_read_done(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        // seam (lane C): the session holds params as written; lane C reads them without a tree.
-        let params = s.params.as_ref().map(crate::raw::Raw::to_value);
         let now = wall_ms(s);
         let Some(t) = s.task.as_mut() else {
             return Ok(());
@@ -351,10 +342,7 @@ impl Mcp {
         );
         let (id, rpc_id, verb) = (t.id.clone(), t.rpc_id.clone(), t.verb);
         let Some(task) = rows.task(&id) else {
-            return s.refuse(
-                out,
-                &call::task_verb(&rpc_id, params.as_ref().map(crate::raw::Raw::of).as_ref()),
-            );
+            return s.refuse(out, &call::task_verb(&rpc_id, s.params.as_ref()));
         };
         match verb {
             Some(Verb::Get) => {
@@ -385,11 +373,13 @@ impl Mcp {
                 Ok(())
             }
             Some(Verb::Update) => {
-                let responses = params
+                // `plan_update` (tool_tasks, lane C) takes the answers as a map.
+                let responses = s
+                    .params
                     .as_ref()
-                    .and_then(|p| p.get("inputResponses"))
-                    .and_then(Value::as_object)
-                    .cloned()
+                    .and_then(|p| crate::checks::member(p.as_bytes(), "inputResponses"))
+                    .and_then(|r| crate::codec::wire_json::parse(r).ok())
+                    .and_then(Value::into_object)
                     .unwrap_or_default();
                 match tasks::plan_update(&task, &responses, now) {
                     Update::Ack => self.task_ack(s, out, false),
@@ -895,16 +885,17 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
 /// asks merged in), and the caller's `_meta` (its capabilities), its progress token cut (nobody is listening
 /// for the continuation's progress).
 pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&crate::raw::Raw>) -> Value {
-    // seam (lane C): params as written; lane C reads `_meta` without a tree.
-    let params = params.map(crate::raw::Raw::to_value);
-    let params = params.as_ref();
     let mut out = Map::new();
     out.insert("name", admitted.entry.namespaced.as_str());
     out.insert("arguments", admitted.arguments.to_value());
     if let Some(responses) = &admitted.initial_input_responses {
         out.insert("inputResponses", responses.to_value());
     }
-    if let Some(mut meta) = params.and_then(|p| p.get("_meta")).cloned() {
+    // `_meta` is read in place; only that member becomes the document `Park` keeps (tool_tasks, lane C).
+    let meta = params
+        .and_then(|p| crate::checks::member(p.as_bytes(), "_meta"))
+        .and_then(|m| crate::codec::wire_json::parse(m).ok());
+    if let Some(mut meta) = meta {
         if let Some(m) = meta.as_object_mut() {
             m.remove(&"progressToken");
         }
