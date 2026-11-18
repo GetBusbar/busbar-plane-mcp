@@ -77,7 +77,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 /// A message of a session, raised for the one dispatch, decided under the capabilities its client declared in
 /// `initialize`: `caps` stands as the message's `_meta` client capabilities unless the message declares its own
 /// (a request's own declaration wins, as it does on the stateless revision).
-pub(crate) fn with_session_caps(message: &mut Value, caps: &Value) {
+pub(crate) fn with_session_caps(message: &mut Value, caps: &crate::raw::Raw) {
     let Some(object) = message.as_object_mut() else {
         return;
     };
@@ -91,7 +91,7 @@ pub(crate) fn with_session_caps(message: &mut Value, caps: &Value) {
     let meta = params.entry("_meta").or_insert_with(Value::new_object);
     if let Some(meta) = meta.as_object_mut() {
         meta.entry(crate::codec::META_CLIENT_CAPABILITIES)
-            .or_insert_with(|| caps.clone());
+            .or_insert_with(|| crate::codec::wire_json::parse(caps.as_bytes()).unwrap_or_default());
     }
 }
 
@@ -112,7 +112,7 @@ pub(crate) struct SessionRec {
     /// The capabilities the client declared in its `initialize`: what every message of the session is decided
     /// under when it declares none of its own (an ask the client can answer, the tasks extension, MCP Apps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caps: Option<Value>,
+    pub caps: Option<crate::raw::Raw>,
 }
 
 impl SessionRec {
@@ -321,8 +321,10 @@ pub(crate) enum Step {
 }
 
 /// Reads one message of a session. `legacy` = it arrived at the message address.
-pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
-    let Some(mut value) = message else {
+pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
+    // The message was read and written by the facade when it arrived: it reads back.
+    let Some(mut value) = message.and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok())
+    else {
         return Step::Refuse(Refusal {
             status: STATUS_BAD_REQUEST,
             id: None,
@@ -429,14 +431,14 @@ pub(crate) fn empty_result(id: &Value) -> Vec<u8> {
 /// The `initialize` answer for `id`, at `revision`, from the discovery answer's bytes: `None` when
 /// that answer is not a result.
 pub(crate) fn initialize_answer(
-    id: &Value,
+    id: &crate::raw::Raw,
     discovery: &[u8],
     revision: Revision,
 ) -> Option<Vec<u8>> {
     let answer = json::parse_value(discovery).ok()?;
     let result = adapt::initialize_result(answer.get("result")?, revision);
     Some(busbar_contract::jsonrpc::result_bytes(
-        &crate::codec::json(id),
+        id.as_bytes(),
         &crate::codec::json(&result),
     ))
 }

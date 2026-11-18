@@ -139,7 +139,9 @@ fn the_session_record_is_written_as_these_bytes_and_reads_back_unchanged() {
     let mut rec = SessionRec::new(crate::revision::Revision::R2025_11_25, true);
     rec.log = Some("debug".to_string());
     rec.subs = vec!["file:///a".to_string()];
-    rec.caps = Some(json!({"sampling": {}, "elicitation": {"form": {}}}));
+    rec.caps = Some(Raw::of(
+        &json!({"sampling": {}, "elicitation": {"form": {}}}),
+    ));
     const FULL: &str = r#"{"v":"2025-11-25","legacy":true,"log":"debug","subs":["file:///a"],"caps":{"elicitation":{"form":{}},"sampling":{}}}"#;
     assert_eq!(String::from_utf8(rec.encode()).unwrap(), FULL);
     let read = SessionRec::decode(FULL.as_bytes()).expect("the record reads");

@@ -15,6 +15,7 @@ use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, W
 
 use super::{wait, Call, Stage};
 use crate::answer::STATUS_ACCEPTED;
+use crate::raw::Raw;
 use crate::revision::{self, Revision};
 use crate::sessions::{self, Arrival, Carriage, SessionRec, Step, Then};
 use crate::tool_arrival::Refusal;
@@ -24,12 +25,12 @@ use crate::Mcp;
 /// The handshake a session answer waits on: `initialize`, answered from the discovery document.
 #[derive(Debug)]
 struct Opening {
-    id: Value,
+    id: Raw,
     revision: Revision,
     /// A new session is opened for it (the endpoint), rather than the legacy session it arrived in.
     mint: bool,
-    /// The capabilities the client declared, kept on the session it opens.
-    caps: Option<Value>,
+    /// The capabilities the client declared, as written, kept on the session it opens.
+    caps: Option<Raw>,
 }
 
 /// A legacy stream held open: whether its poll timer is set.
@@ -45,8 +46,8 @@ pub(super) struct Ses {
     carriage: Carriage,
     header: Option<String>,
     then: Then,
-    /// The message the session record is being read for.
-    message: Option<Value>,
+    /// The message the session record is being read for, as written.
+    message: Option<Raw>,
     opening: Option<Opening>,
     /// The record was found and this is its message: answers are lowered into the revision's shape.
     serving: bool,
@@ -144,22 +145,24 @@ impl Call {
     }
 
     /// The id the message in hand carries, to echo in a refusal.
-    fn message_id(&self) -> Option<Value> {
-        self.ses
-            .as_ref()
-            .and_then(|s| s.message.as_ref())
-            .and_then(|m| m.get("id"))
-            .filter(|id| !id.is_null())
-            .cloned()
+    fn message_id(&self) -> Option<Raw> {
+        let message = self.ses.as_ref()?.message.as_ref()?.as_bytes();
+        let busbar_contract::spans::Resolved::Found(span) =
+            busbar_contract::spans::resolve_pointer(message, "/id")
+        else {
+            return None;
+        };
+        let id = span.of(message);
+        (id != b"null").then(|| Raw::of(&crate::codec::wire_json::parse(id).ok()))
     }
 }
 
 /// The refusal of a session that cannot serve this request.
-fn session_refusal(status: u32, id: Option<&Value>) -> Refusal {
+fn session_refusal(status: u32, id: Option<Raw>) -> Refusal {
     if status == sessions::STATUS_BAD_REQUEST {
         Refusal {
             status,
-            id: id.map(crate::raw::Raw::of),
+            id,
             code: crate::codec::CODE_HEADER_MISMATCH,
             message: "The `MCP-Protocol-Version` header does not name this session's revision."
                 .into(),
@@ -168,7 +171,7 @@ fn session_refusal(status: u32, id: Option<&Value>) -> Refusal {
     } else {
         Refusal {
             status: sessions::STATUS_NOT_FOUND,
-            id: id.map(crate::raw::Raw::of),
+            id,
             code: crate::codec::CODE_INVALID_REQUEST,
             message: "No such session: it is unknown, ended or expired.".into(),
             data: None,
@@ -209,11 +212,11 @@ impl Mcp {
                     .as_ref()
                     .and_then(|v| v.get("id"))
                     .filter(|id| !id.is_null())
-                    .cloned();
+                    .map(Raw::of);
                 call.direct(
                     out,
                     sessions::STATUS_NOT_FOUND,
-                    &session_refusal(sessions::STATUS_NOT_FOUND, id.as_ref()).body(),
+                    &session_refusal(sessions::STATUS_NOT_FOUND, id).body(),
                 )?;
             }
             Arrival::Rejected(refusal) => call.refuse(out, &refusal)?,
@@ -221,14 +224,14 @@ impl Mcp {
             Arrival::Open { id, requested } => {
                 let mut ses = Ses::new(h, call.wall_ns);
                 ses.opening = Some(Opening {
-                    id,
+                    id: Raw::of(&id),
                     revision: revision::negotiate(requested.as_deref()),
                     mint: true,
                     caps: value
                         .as_ref()
                         .and_then(|v| json::pointer(v, "/params/capabilities"))
                         .filter(|c| c.is_object())
-                        .cloned(),
+                        .map(Raw::of),
                 });
                 call.ses = Some(ses);
                 self.gather_open(h, call, out)?;
@@ -245,7 +248,7 @@ impl Mcp {
                 ses.carriage = carriage;
                 ses.header = header;
                 ses.then = then;
-                ses.message.clone_from(value);
+                ses.message = value.as_ref().map(Raw::of);
                 wire::lookup_caller(out, &sessions::session_key(&ses.id))?;
                 call.ses = Some(ses);
                 call.stage = Stage::Session;
@@ -287,13 +290,13 @@ impl Mcp {
         let discovery = crate::answer::discover(&self.catalogue, &Value::new(), &admit);
         let Some(body) = sessions::initialize_answer(&opening.id, &discovery, opening.revision)
         else {
-            return Self::unavailable(s, out, Some(&opening.id));
+            return Self::unavailable(s, out, Some(opening.id));
         };
         if !opening.mint {
             return s.answer(out, 200, &body);
         }
         let Ok(raw) = h.random::<16>() else {
-            return Self::unavailable(s, out, Some(&opening.id));
+            return Self::unavailable(s, out, Some(opening.id));
         };
         let id = sessions::hex(&raw);
         let mut rec = SessionRec::new(opening.revision, false);
@@ -321,10 +324,10 @@ impl Mcp {
     }
 
     /// A session that could not be opened.
-    fn unavailable(s: &mut Call, out: &mut Out<'_>, id: Option<&Value>) -> Result<(), Fail> {
+    fn unavailable(s: &mut Call, out: &mut Out<'_>, id: Option<Raw>) -> Result<(), Fail> {
         let refusal = Refusal {
             status: 503,
-            id: id.map(crate::raw::Raw::of),
+            id,
             code: crate::codec::CODE_INTERNAL,
             message: "A session could not be opened.".into(),
             data: None,
@@ -472,7 +475,7 @@ impl Mcp {
 
     /// A session that cannot serve this request answers it plainly (never through the session's shape).
     fn session_refused(&self, s: &mut Call, status: u32, out: &mut Out<'_>) -> Result<(), Fail> {
-        let refusal = session_refusal(status, s.message_id().as_ref());
+        let refusal = session_refusal(status, s.message_id());
         s.direct(out, status, &refusal.body())
     }
 
@@ -509,7 +512,7 @@ impl Mcp {
                 s.serve(legacy);
                 if let Some(ses) = s.ses.as_mut() {
                     ses.opening = Some(Opening {
-                        id,
+                        id: Raw::of(&id),
                         revision,
                         mint: false,
                         caps: None,
