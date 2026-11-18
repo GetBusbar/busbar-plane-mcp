@@ -224,13 +224,8 @@ impl Mcp {
         }
         let id = s.hold.as_ref().map(|hc| hc.id.clone()).unwrap_or_default();
         if flags & plane::P_SIGNAL != 0 && flags & plane::P_TEXT != 0 {
-            let heard = crate::codec::wire_json::parse(bytes).ok();
-            let uri = heard
-                .as_ref()
-                .and_then(|m| json::pointer(m, "/params/uri"))
-                .and_then(Value::as_str);
-            if let (Some(uri), Some(hc)) = (uri, s.hold.as_mut()) {
-                hc.held.hear(uri);
+            if let (Some(uri), Some(hc)) = (heard_uri(bytes), s.hold.as_mut()) {
+                hc.held.hear(&uri);
             }
         }
         // A reconnection's replay: what followed the last event its client saw, in order, before anything new.
@@ -358,8 +353,21 @@ impl Mcp {
     }
 }
 
+/// The uri an upstream's `notifications/resources/updated` names (`params.uri`), when the message is one
+/// document the contract's reader accepts and that member is a string.
+pub(super) fn heard_uri(bytes: &[u8]) -> Option<String> {
+    let heard = crate::codec::wire_json::parse(bytes).ok()?;
+    json::pointer(&heard, "/params/uri")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 /// The stream is over: its response ends and its session with it.
 fn end(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(tag::END, &[])?;
     wire::finish(out)
 }
+
+#[cfg(test)]
+#[path = "../tests/heard_uri_tests.rs"]
+mod heard_uri_tests;
