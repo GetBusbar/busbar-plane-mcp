@@ -776,7 +776,7 @@ impl Mcp {
         let timeout = s
             .admitted
             .as_ref()
-            .and_then(|a| self.section.servers.get(&a.entry.server))
+            .and_then(|a| self.section.servers.get(&*a.entry.server))
             .map_or(0, crate::tools_config::McpServerDefCfg::timeout_ms);
         respond_ack(s, out)?;
         let Some(t) = s.task.as_mut() else {

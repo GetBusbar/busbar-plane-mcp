@@ -598,7 +598,7 @@ fn selected_channel(
         .or_else(|| {
             s.admitted
                 .as_ref()
-                .map(|admitted| admitted.entry.server.clone())
+                .map(|admitted| admitted.entry.server.to_string())
         });
     if expected.as_deref() != Some(member)
         || !section
@@ -831,7 +831,7 @@ impl Plane for Mcp {
             );
         };
         let member = target.upstream.get();
-        if admitted.entry.server != member {
+        if *admitted.entry.server != *member {
             // Not the member this call names: core's walk moves on without dialling.
             return wire::attempt(
                 out,
@@ -992,7 +992,7 @@ impl Plane for Mcp {
         let mut trust = |entry: &ToolEntry| {
             Trust::Verdict(
                 trusted
-                    .get(&(entry.server.clone(), entry.tool.clone()))
+                    .get(&(entry.server.to_string(), entry.tool.clone()))
                     .copied()
                     .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN)),
             )
@@ -1760,7 +1760,7 @@ impl Mcp {
                 call.ask_grant(out, SCOPE_TOOL, &entry.namespaced)?;
                 // A member bound to the token exchange states the scope its caller may reach: every tool
                 // of the member the caller is granted.
-                let def = self.section.servers.get(&entry.server);
+                let def = self.section.servers.get(&*entry.server);
                 if def.is_some_and(|d| {
                     crate::tool_scope::exchanges(
                         d,
@@ -1773,7 +1773,8 @@ impl Mcp {
                 }
                 let check = u32::try_from(call.trusts.len()).map_err(|_| Fail::unsupported())?;
                 wire::trust_serves(out, check, &entry.server, &entry.tool)?;
-                call.trusts.push((entry.server.clone(), entry.tool.clone()));
+                call.trusts
+                    .push((entry.server.to_string(), entry.tool.clone()));
                 call.waiting |= wait::TRUST;
                 // The session this caller's last call to the member opened and kept, if it kept one.
                 wire::lookup_caller(out, &crate::ladder::kept_key(&entry.server))?;
@@ -2062,7 +2063,7 @@ impl Mcp {
         let Some(entry) = self
             .catalogue
             .tool(&mapping.tool)
-            .filter(|e| e.server == mapping.server)
+            .filter(|e| *e.server == *mapping.server)
         else {
             return Self::apps_refused(
                 s,
@@ -2081,7 +2082,8 @@ impl Mcp {
         s.ask_grant(out, SCOPE_TOOL, &mapping.tool)?;
         let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
         wire::trust_serves(out, check, &entry.server, &entry.tool)?;
-        s.trusts.push((entry.server.clone(), entry.tool.clone()));
+        s.trusts
+            .push((entry.server.to_string(), entry.tool.clone()));
         s.waiting |= wait::TRUST;
         s.stage = Stage::AppsGrant;
         Ok(())
@@ -2101,7 +2103,7 @@ impl Mcp {
         let approved = self
             .catalogue
             .tool(&mapping.tool)
-            .and_then(|e| s.trusted.get(&(e.server.clone(), e.tool.clone())))
+            .and_then(|e| s.trusted.get(&(e.server.to_string(), e.tool.clone())))
             == Some(&u64::from(plane::DISTRUST_NONE));
         let enabled = self.section.servers.get(&mapping.server).is_some_and(|d| {
             crate::apps_flow::profile_of(s.params.as_ref())
@@ -2287,7 +2289,7 @@ impl Mcp {
             self.catalogue.generation(),
             |name| {
                 let entry = self.catalogue.tool(name)?;
-                let def = self.section.servers.get(&entry.server)?;
+                let def = self.section.servers.get(&*entry.server)?;
                 Some(crate::apps_flow::Listed {
                     server: &entry.server,
                     apps: &def.apps,
@@ -2316,7 +2318,7 @@ impl Mcp {
         let Some(cfg) = self
             .section
             .servers
-            .get(&admitted.entry.server)
+            .get(&*admitted.entry.server)
             .map(|d| &d.apps)
             .filter(|a| a.enabled && status == 200)
         else {
@@ -2463,7 +2465,7 @@ impl Mcp {
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
             let hidden = |entry: &ToolEntry| {
                 s.trusted
-                    .get(&(entry.server.clone(), entry.tool.clone()))
+                    .get(&(entry.server.to_string(), entry.tool.clone()))
                     .is_some_and(|verdict| admin::hides(*verdict))
             };
             // A host that renders MCP Apps is listed the tools only its apps call (it keeps them from the model).
@@ -2472,7 +2474,7 @@ impl Mcp {
                 let app_sees = |entry: &ToolEntry| {
                     self.section
                         .servers
-                        .get(&entry.server)
+                        .get(&*entry.server)
                         .is_some_and(|d| d.apps.enabled && profile.effective(&d.apps).enabled())
                 };
                 let body = self.catalogue.tools_list_seen(id, &admit, hidden, app_sees);
@@ -2521,7 +2523,7 @@ impl Mcp {
         let mut trust = |entry: &ToolEntry| {
             Trust::Verdict(
                 trusted
-                    .get(&(entry.server.clone(), entry.tool.clone()))
+                    .get(&(entry.server.to_string(), entry.tool.clone()))
                     .copied()
                     .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN)),
             )
@@ -3036,7 +3038,7 @@ impl Mcp {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
-        let member = admitted.entry.server.clone();
+        let member = admitted.entry.server.to_string();
         let def = self.section.servers.get(&member);
         let exchange = child
             .work
@@ -3138,7 +3140,7 @@ impl Mcp {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
-        let member = admitted.entry.server.clone();
+        let member = admitted.entry.server.to_string();
         let Some(def) = member_def(self, &member, "") else {
             return Ok(());
         };
@@ -3388,7 +3390,7 @@ impl Mcp {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
-        let member = admitted.entry.server.clone();
+        let member = admitted.entry.server.to_string();
         match react(&message, &member, self.section.servers.get(&member)) {
             Reaction::Pass => Ok(()),
             Reaction::Reply(reply) => self.channel_write(out, &reply, plane::MSG_TEXT),
@@ -3409,7 +3411,7 @@ impl Mcp {
         let cap = self
             .section
             .servers
-            .get(&admitted.entry.server)
+            .get(&*admitted.entry.server)
             .and_then(|d| d.max_input_required_rounds)
             .unwrap_or(crate::tools_config::DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);
         // The rounds this exchange has used: the retries that led here, and the asks this call already relayed.
@@ -3422,7 +3424,7 @@ impl Mcp {
             // Refused on the child's input, which goes on to its answer: the ask has nowhere to go.
             let refusal = if over_cap {
                 let why = crate::call::AskRefusal::RoundCapExceeded {
-                    server: admitted.entry.server.clone(),
+                    server: admitted.entry.server.to_string(),
                     cap,
                 };
                 crate::client::peer::refused(
@@ -3570,7 +3572,7 @@ impl Mcp {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
-        let def = self.section.servers.get(&admitted.entry.server);
+        let def = self.section.servers.get(&*admitted.entry.server);
         let sent_id = if s.channel == Channel::None {
             Raw::of(&crate::client::jsonrpc::dispatch_request_id(s.round))
         } else {
@@ -3677,7 +3679,7 @@ impl Mcp {
         round: u32,
         child: Option<crate::ask::ChildLeg>,
     ) -> Result<String, crate::call::AskRefusal> {
-        let server = admitted.entry.server.clone();
+        let server = admitted.entry.server.to_string();
         let task_mode = s.task.is_some();
         let leg = crate::ask::UpstreamLeg {
             member: server.clone(),

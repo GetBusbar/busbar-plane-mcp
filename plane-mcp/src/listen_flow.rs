@@ -80,7 +80,7 @@ pub(crate) fn sse(frame: &impl serde::Serialize) -> Vec<u8> {
 /// Whether the trust book's verdict on a tool, as `trusted` holds it, hides the tool from a listing.
 fn hides(trusted: &BTreeMap<(String, String), u64>, entry: &ToolEntry) -> bool {
     trusted
-        .get(&(entry.server.clone(), entry.tool.clone()))
+        .get(&(entry.server.to_string(), entry.tool.clone()))
         .is_some_and(|verdict| crate::admin::hides(*verdict))
 }
 

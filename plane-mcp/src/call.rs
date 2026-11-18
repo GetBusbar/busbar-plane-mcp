@@ -102,9 +102,9 @@ pub const REASON_ANSWER_UNDECLARED: &str = "caller_ask_answer_undeclared";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallLine {
     /// The server the call resolved to.
-    pub server: String,
+    pub server: std::sync::Arc<str>,
     /// The published tool name, or the name the caller asked for before resolution.
-    pub tool: String,
+    pub tool: std::sync::Arc<str>,
     /// The approved digest the call rode.
     pub tool_digest: String,
     /// `dispatched` or `refused`.
@@ -202,10 +202,9 @@ impl AuditRow {
 impl CallLine {
     /// A refusal before the name resolved: audited as a rejected call of the name asked for.
     fn asked(name: &str, reason: &'static str) -> Self {
-        let tool: String = crate::cold::owned!("{}", name);
         CallLine {
-            server: String::new(),
-            tool,
+            server: std::sync::Arc::from(""),
+            tool: std::sync::Arc::from(name),
             tool_digest: String::new(),
             outcome: vocab::OUTCOME_REFUSED,
             reason: Reason(reason),
@@ -1845,7 +1844,7 @@ fn judge_ask(
     kind: wire::ServerAsk,
     payload: Raw,
 ) -> Result<Settled, AskRefusal> {
-    let server = || admitted.entry.server.clone();
+    let server = || admitted.entry.server.to_string();
     let cap = def
         .and_then(|d| d.max_input_required_rounds)
         .unwrap_or(DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);

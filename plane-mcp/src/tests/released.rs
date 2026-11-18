@@ -5,29 +5,9 @@
 //! caller keeps, made once where it is kept, is returned to the allocator when its owner ends. The
 //! owner is made and dropped inside the watch; the bytes it allocated must all have been freed.
 
-use busbar_contract::json::{json, Value};
-use busbar_plugin_test::Watch;
-
 use super::*;
-
-/// The one watched allocator of the crate's test binary (armed only inside [`released`]).
-#[global_allocator]
-static WATCH: Watch = Watch::new();
-
-/// Runs `work` (which makes its owner and drops it) and fails unless something was allocated and
-/// every byte of it was freed.
-fn released(what: &str, work: impl FnOnce()) {
-    let freed = WATCH.armed_here(b"", work);
-    assert!(
-        freed.allocs > 0,
-        "{what}: the owner allocated nothing, so the test proves nothing"
-    );
-    assert_eq!(
-        (freed.alloc_bytes, freed.allocs),
-        (freed.bytes, freed.count),
-        "{what}: bytes the owner allocated were not freed when it ended"
-    );
-}
+use crate::codec::allocation_release::released;
+use busbar_contract::json::{json, Value};
 
 /// THE CALL keeps `sent_digest` (the arguments' digest, for the retry's binding) from admission
 /// until the call ends; the admitted call owns it and frees it with the rest.
@@ -143,15 +123,5 @@ fn an_admin_jobs_trust_answer_and_failure_are_released_with_the_job() {
         let state = crate::admin::StateRead::new(0, &tail);
         assert_eq!(crate::trust::Items::items(&state).count(), 0);
         drop((tail, failure));
-    });
-}
-
-/// The watch sees a leak: an owner that is forgotten, not dropped, fails the proof.
-#[test]
-#[should_panic(expected = "were not freed")]
-fn the_proof_fails_for_an_owner_that_is_not_released() {
-    released("a forgotten buffer", || {
-        let kept: Vec<u8> = Vec::from([1u8; 64]);
-        std::mem::forget(kept);
     });
 }

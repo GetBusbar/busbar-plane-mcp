@@ -124,7 +124,7 @@ fn a_call_with_no_name_is_malformed_and_logged_with_no_tool() {
     assert_eq!(r.message, "`params.name` is required and must be a string.");
     let line = line.expect("logged");
     assert_eq!(
-        (line.tool.as_str(), line.reason.as_str()),
+        (&*line.tool, line.reason.as_str()),
         ("", "malformed_params")
     );
     assert_eq!(
@@ -241,7 +241,10 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             &mut proceed,
         );
         assert_eq!(
-            asked,
+            asked
+                .iter()
+                .map(|(s, t)| (s.to_string(), t.clone()))
+                .collect::<Vec<_>>(),
             [("fs".to_string(), "draft".to_string())],
             "the verdict is asked once, of the called tool's registration and trust key"
         );
@@ -302,11 +305,7 @@ fn a_mirrored_parameter_must_agree_with_the_body() {
         "a header mismatch is malformed, never audited"
     );
     assert_eq!(
-        (
-            line.server.as_str(),
-            line.tool.as_str(),
-            line.tool_digest.as_str()
-        ),
+        (&*line.server, &*line.tool, line.tool_digest.as_str()),
         ("fs", "fs_read_file", "sha256:aa")
     );
     let wrong = |name: &str| (name == "mcp-param-path").then(|| "/b".to_string());
@@ -1655,7 +1654,7 @@ fn incomplete_sse_events_are_discarded_and_bare_data_is_a_field() {
 fn relayed_input_responses_are_destination_judged() {
     let mut call = admitted();
     call.relay = Some(Box::new(RelayedRetry {
-        member: call.entry.server.clone(),
+        member: call.entry.server.to_string(),
         round: 1,
         child: None,
         continuation: crate::raw::Raw::of(

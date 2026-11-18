@@ -132,7 +132,8 @@ impl Mcp {
         for entry in self.catalogue.tools_for(&|_: &str, _: &str| true) {
             let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
             wire::trust_serves(out, check, &entry.server, &entry.tool)?;
-            s.trusts.push((entry.server.clone(), entry.tool.clone()));
+            s.trusts
+                .push((entry.server.to_string(), entry.tool.clone()));
             s.waiting |= wait::TRUST;
         }
         Ok(())
