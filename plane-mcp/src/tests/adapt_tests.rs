@@ -102,7 +102,7 @@ fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
     let mut m = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"echo","arguments":{},"_meta":{"progressToken":7}}});
     assert_eq!(raise(&mut m), Some(()));
-    let mirror = crate::codec::mirrored(&m);
+    let mirror = crate::codec::mirrored(&crate::codec::json(&m));
     let get = |n: &str| mirror.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     assert_eq!(get("mcp-protocol-version"), Some("2026-07-28"));
     assert_eq!(get("mcp-method"), Some("tools/call"));
@@ -114,7 +114,7 @@ fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
 
     let mut bare = json!({"jsonrpc":"2.0","id":4,"method":"tools/list"});
     assert_eq!(raise(&mut bare), Some(()));
-    assert!(crate::codec::mirrored(&bare)
+    assert!(crate::codec::mirrored(&crate::codec::json(&bare))
         .iter()
         .all(|(k, _)| k != "mcp-name"));
     assert!(bare["params"]["_meta"].is_object());

@@ -28,10 +28,23 @@ impl Raw {
         Self(crate::codec::json(value))
     }
 
+    /// Bytes the facade wrote (or `wire_json::canonical` wrote of a document): added by lane O1e for
+    /// `wire_json::raw_at`, which writes a value held by a document straight into its own buffer.
+    #[must_use]
+    pub(crate) fn from_written(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
     /// JSON `null`.
     #[must_use]
     pub fn null() -> Self {
         Self::of(&())
+    }
+
+    /// The written bytes, moved out.
+    #[must_use]
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.0
     }
 
     /// The written bytes.

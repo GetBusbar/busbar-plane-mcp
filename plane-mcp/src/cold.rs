@@ -126,58 +126,26 @@ pub(crate) fn resource_updated(uri: &str) -> Value {
     Value::from(map)
 }
 
-/// A request's `_meta`: the protocol version and the capabilities this side declares.
-#[cold]
-#[inline(never)]
-pub(crate) fn request_meta(capabilities: Value) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        crate::codec::META_PROTOCOL_VERSION,
-        string(crate::codec::PROTOCOL_VERSION),
-    );
-    map.insert(crate::codec::META_CLIENT_CAPABILITIES, capabilities);
-    Value::from(map)
-}
-
-/// The params of a `tools/list` page: its `_meta`, and the member's own `cursor` for a page after the first.
-#[cold]
-#[inline(never)]
-pub(crate) fn list_params(cursor: Option<&str>) -> Value {
-    let mut map = Map::new();
-    if let Some(cursor) = cursor {
-        map.insert("cursor", string(cursor));
-    }
-    map.insert("_meta", request_meta(empty_object()));
-    Value::from(map)
-}
-
-/// The params of an `initialize` request.
+/// The params of an `initialize` request, as the bytes written: the capabilities this side declares
+/// are the Apps extension the stateless request (`declared`, its `clientCapabilities` as written)
+/// carried, when it carried one this plane can carry.
 #[cold]
 #[inline(never)]
 pub(crate) fn initialize_params(
     protocol_version: &str,
-    capabilities: Value,
+    declared: Option<&[u8]>,
     client_version: &str,
-) -> Value {
+) -> Vec<u8> {
+    let declared = declared.and_then(|bytes| crate::codec::wire_json::parse(bytes).ok());
+    let apps = crate::apps::Profile::parse(declared.as_ref()).unwrap_or_default();
     let mut info = Map::new();
     info.insert("name", string("busbar"));
     info.insert("version", string(client_version));
     let mut map = Map::new();
     map.insert("protocolVersion", string(protocol_version));
-    map.insert("capabilities", capabilities);
+    map.insert("capabilities", apps.capabilities());
     map.insert("clientInfo", Value::from(info));
-    Value::from(map)
-}
-
-/// The `{ "jsonrpc": "2.0", "id": id, "result": {} }` a child's ping is answered with.
-#[cold]
-#[inline(never)]
-pub(crate) fn empty_result(id: &Value) -> Value {
-    let mut map = Map::new();
-    map.insert("jsonrpc", string("2.0"));
-    map.insert("id", id.clone());
-    map.insert("result", empty_object());
-    Value::from(map)
+    json::to_vec(&Value::from(map)).unwrap_or_default()
 }
 
 /// `format!`, routed through [`fmt`]: the text is built in this module's cold fn from `format_args!`, so

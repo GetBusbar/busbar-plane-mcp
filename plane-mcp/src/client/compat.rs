@@ -4,18 +4,23 @@
 //! THE CLIENT HALF OF THE SESSION REVISIONS: how busbar, calling an upstream that does not speak
 //! the stateless `2026-07-28` revision, speaks `2025-11-25`, `2025-06-18` or `2024-11-05`. A request
 //! is built once, stateless, and LOWERED here ([`lower_request`]); the answers are read back for
-//! the ladder. Pure: no I/O, no clock, no randomness.
+//! the ladder. Pure: no I/O, no clock, no randomness. A body is read where it lies and a lowered
+//! one is cut and spliced as bytes: no value is held as a tree.
 
-use busbar_contract::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
+use std::borrow::Cow;
 
-use super::jsonrpc::OutboundRequest;
+use busbar_contract::spans::{self, Edit, Span};
+
+use super::jsonrpc::{OutboundRequest, ProgressToken};
 use crate::adapt::H_SESSION_ID;
 use crate::codec::json;
+use crate::codec::wire_json::{at, int, is_object, member, raw_of, text, valid};
 use crate::codec::{
     CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST, CODE_METHOD_NOT_FOUND,
     CODE_MISSING_CLIENT_CAPABILITY, CODE_REFUSED, CODE_UNSUPPORTED_PROTOCOL_VERSION, H_MCP_METHOD,
     H_MCP_NAME, H_PROTOCOL_VERSION, META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION,
 };
+use crate::raw::Raw;
 use crate::revision::{Revision, StepOutcome};
 
 /// The id busbar's own `initialize` carries: `2^53 - 1`, the largest integer a JavaScript peer
@@ -31,12 +36,7 @@ pub fn probe_outcome(status: u16, body: &[u8]) -> StepOutcome {
         return StepOutcome::Unreachable;
     }
     if modern_error(body).is_some()
-        || (status == 404
-            && crate::codec::wire_json::parse(body)
-                .ok()
-                .as_ref()
-                .and_then(response_error)
-                == Some(CODE_METHOD_NOT_FOUND))
+        || (status == 404 && response_error(body) == Some(CODE_METHOD_NOT_FOUND))
     {
         return StepOutcome::Answered;
     }
@@ -46,9 +46,9 @@ pub fn probe_outcome(status: u16, body: &[u8]) -> StepOutcome {
     if (400..500).contains(&status) {
         return StepOutcome::Answered;
     }
-    let code = crate::codec::wire_json::parse(body)
-        .ok()
-        .and_then(|v| json::pointer(&v, "/error/code").and_then(Value::as_i64));
+    let code = valid(body)
+        .then(|| at(body, "/error/code").and_then(|code| int(body, code)))
+        .flatten();
     match code {
         Some(c)
             if c == CODE_METHOD_NOT_FOUND
@@ -64,8 +64,7 @@ pub fn probe_outcome(status: u16, body: &[u8]) -> StepOutcome {
 /// A recognized modern protocol error, independent of the transport status. These codes
 /// establish the peer's era; they must never trigger an initialization fallback.
 fn modern_error(body: &[u8]) -> Option<i64> {
-    let value: Value = crate::codec::wire_json::parse(body).ok()?;
-    let code = response_error(&value)?;
+    let code = response_error(body)?;
     matches!(
         code,
         CODE_HEADER_MISMATCH | CODE_MISSING_CLIENT_CAPABILITY | CODE_UNSUPPORTED_PROTOCOL_VERSION
@@ -73,13 +72,28 @@ fn modern_error(body: &[u8]) -> Option<i64> {
     .then_some(code)
 }
 
-fn response_error(value: &Value) -> Option<i64> {
-    if value.get("jsonrpc")?.as_str()? != "2.0" || value.get("result").is_some() {
+/// The `code` of a JSON-RPC error response (`jsonrpc` `2.0`, no `result`, an `error` with a
+/// string `message` and an integer `code`).
+fn response_error(body: &[u8]) -> Option<i64> {
+    if !valid(body) {
         return None;
     }
-    let error = value.get("error")?;
-    error.get("message")?.as_str()?;
-    error.get("code")?.as_i64()
+    let (mut jsonrpc, mut result, mut error) = (None, false, None);
+    spans::scan(body, 0, |m| {
+        if m.is("jsonrpc") {
+            jsonrpc = Some(m.value());
+        } else if m.is("result") {
+            result = true;
+        } else if m.is("error") {
+            error = Some(m.value());
+        }
+    })?;
+    if text(body, jsonrpc?)? != "2.0" || result {
+        return None;
+    }
+    let error = error?;
+    text(body, member(body, error.start, "message")?)?;
+    int(body, member(body, error.start, "code")?)
 }
 
 /// Classifies a stateless request's response without discarding modern protocol errors.
@@ -92,9 +106,8 @@ pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
     if (500..600).contains(&status) {
         return StepOutcome::Unreachable;
     }
-    let value = crate::codec::wire_json::parse(body).ok();
     if modern_error(body).is_some()
-        || (status == 404 && value.as_ref().and_then(response_error) == Some(CODE_METHOD_NOT_FOUND))
+        || (status == 404 && response_error(body) == Some(CODE_METHOD_NOT_FOUND))
     {
         return StepOutcome::Answered;
     }
@@ -104,16 +117,17 @@ pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
     if (400..500).contains(&status) {
         return StepOutcome::Answered;
     }
-    let error = value
-        .and_then(|mut v| v.get_mut("error").map(Value::take))
-        .filter(Value::is_object);
+    let error = valid(body)
+        .then(|| at(body, "/error"))
+        .flatten()
+        .filter(|error| is_object(body, *error));
     let Some(error) = error else {
         return StepOutcome::Answered;
     };
-    let code = error.get("code").and_then(Value::as_i64);
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
+    let code = member(body, error.start, "code").and_then(|code| int(body, code));
+    let message = member(body, error.start, "message").and_then(|m| text(body, m));
+    let message = message
+        .as_deref()
         .unwrap_or("")
         .trim()
         .trim_end_matches('.');
@@ -148,21 +162,21 @@ pub fn initialize_request(
     asked: Revision,
     client_version: &str,
 ) -> OutboundRequest {
-    let capabilities = crate::codec::wire_json::parse(&template.body)
-        .ok()
-        .and_then(|v| {
-            json::pointer(
-                &v,
+    let body = &template.body;
+    let capabilities = valid(body)
+        .then(|| {
+            at(
+                body,
                 "/params/_meta/io.modelcontextprotocol~1clientCapabilities",
             )
-            .cloned()
-        });
-    let apps = crate::apps::Profile::parse(capabilities.as_ref()).unwrap_or_default();
-    let params = crate::cold::initialize_params(asked.wire(), apps.capabilities(), client_version);
+        })
+        .flatten()
+        .map(|span| span.of(body));
+    let params = crate::cold::initialize_params(asked.wire(), capabilities, client_version);
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(&INITIALIZE_ID),
         crate::adapt::METHOD_INITIALIZE,
-        Some(&json(&params)),
+        Some(&params),
     );
     session_envelope(template, url, body, None, None)
 }
@@ -183,13 +197,13 @@ pub fn initialized_notification(
 /// busbar must not continue with: the spec's rule for a client offered a revision it cannot speak.
 #[must_use]
 pub fn offered_revision(body: &[u8]) -> Option<Revision> {
-    let v: Value = crate::codec::wire_json::parse(body).ok()?;
-    let busbar_contract::jsonrpc::Reply::Result(result) =
-        busbar_contract::jsonrpc::read_response(&v, &Value::from(INITIALIZE_ID)).ok()?
+    let super::jsonrpc::Answer::Result(result) =
+        super::jsonrpc::read_answer(body, &Raw::of(&INITIALIZE_ID)).ok()?
     else {
         return None;
     };
-    crate::revision::accept_offered(result.get("protocolVersion")?.as_str()?)
+    let version = member(body, result.start, "protocolVersion")?;
+    crate::revision::accept_offered(&text(body, version)?)
 }
 
 /// LOWERS a stateless request into `revision`: the stateless `_meta` members go (a session
@@ -206,34 +220,65 @@ pub fn lower_request(
     session: Option<&str>,
     id: Option<u64>,
 ) -> OutboundRequest {
-    let mut body: Value = crate::codec::wire_json::parse(&req.body).unwrap_or_default();
-    if let (Some(id), Some(obj)) = (id, body.as_object_mut()) {
-        obj.insert("id", id);
+    // The body as the facade writes it (a body that is not JSON is `null`), cut and spliced where
+    // it lies, then written once more so a member put in is in key order.
+    let mut body: Vec<u8> = raw_of(&req.body).unwrap_or_default().into_bytes();
+    if let (Some(id), true) = (id, body.first() == Some(&b'{')) {
+        let token =
+            at(&body, "/params/_meta/progressToken").filter(|token| !is_null_at(&body, *token));
+        if let Some(meta) = token.and_then(|_| at(&body, "/params/_meta")) {
+            let token = json(&ProgressToken(&Raw::of(&id)));
+            body = edit(body, meta, &[Edit::Set("progressToken", Cow::Owned(token))]);
+        }
+        body = edit_top(body, &[Edit::Set("id", Cow::Owned(json(&id)))]);
+    }
+    if let Some(params) = at(&body, "/params").filter(|params| is_object(&body, *params)) {
+        let meta = member(&body, params.start, "_meta").filter(|meta| is_object(&body, *meta));
+        if let Some(meta) = meta {
+            let kept = spans::members(&body, meta.start).map_or(0, |object| {
+                object
+                    .members
+                    .iter()
+                    .filter(|m| m.key != META_PROTOCOL_VERSION && m.key != META_CLIENT_CAPABILITIES)
+                    .count()
+            });
+            body = edit(
+                body,
+                meta,
+                &[
+                    Edit::Remove(META_PROTOCOL_VERSION),
+                    Edit::Remove(META_CLIENT_CAPABILITIES),
+                ],
+            );
+            if kept == 0 {
+                if let Some(params) = at(&body, "/params") {
+                    body = edit(body, params, &[Edit::Remove("_meta")]);
+                }
+            }
+        }
+    }
+    let body = raw_of(&body).unwrap_or_default().into_bytes();
+    session_envelope(req, url, body, Some(revision), session)
+}
 
-        if let Some(token) = obj
-            .get_mut(&"params")
-            .and_then(|p| p.get_mut("_meta"))
-            .and_then(|m| m.get_mut("progressToken"))
-            .filter(|t| !t.is_null())
-        {
-            *token = Value::from(super::jsonrpc::progress_token(&Value::from(id)).as_str());
-        }
+fn is_null_at(doc: &[u8], span: Span) -> bool {
+    crate::codec::wire_json::is_null(doc, span)
+}
+
+/// `doc` with `edits` made to the object at `object` (unchanged when there is nothing to change).
+fn edit(doc: Vec<u8>, object: Span, edits: &[Edit<'_>]) -> Vec<u8> {
+    match spans::members(&doc, object.start).and_then(|object| spans::apply(&doc, &object, edits)) {
+        Some(changed) => changed,
+        None => doc,
     }
-    if let Some(params) = body.get_mut("params").and_then(Value::as_object_mut) {
-        let empty = params
-            .get_mut(&"_meta")
-            .and_then(Value::as_object_mut)
-            .map(|meta| {
-                meta.remove(&META_PROTOCOL_VERSION);
-                meta.remove(&META_CLIENT_CAPABILITIES);
-                meta.is_empty()
-            })
-            .unwrap_or(false);
-        if empty {
-            params.remove(&"_meta");
-        }
+}
+
+/// `doc` with `edits` made to its top-level object.
+fn edit_top(doc: Vec<u8>, edits: &[Edit<'_>]) -> Vec<u8> {
+    match spans::apply_top(&doc, edits) {
+        Some(changed) => changed,
+        None => doc,
     }
-    session_envelope(req, url, json(&body), Some(revision), session)
 }
 
 /// The shared session-revision envelope: `template`'s headers without the stateless mirror, plus

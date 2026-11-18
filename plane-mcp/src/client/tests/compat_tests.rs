@@ -4,6 +4,7 @@
 use super::*;
 use crate::client::jsonrpc::envelope;
 use busbar_contract::json::json;
+use busbar_contract::json::{JsonValueTrait as _, Value};
 
 #[test]
 fn application_errors_mentioning_sessions_are_not_revision_refusals() {

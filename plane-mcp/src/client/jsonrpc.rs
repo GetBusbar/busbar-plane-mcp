@@ -9,12 +9,19 @@
 //! is self-describing. `params.name` is the UN-namespaced tool (busbar's `{server}_{tool}` is its
 //! own). An upstream's `InputRequiredResult` is relayed to the caller only under the operator's
 //! per-server grant ([`ServerRequestGrants`], deny by default), re-read every round.
+//!
+//! No value is held as a tree here. A request's `params` is a borrowed struct written in key order
+//! (the order the facade writes an object in) around the bytes of the caller's arguments; an answer
+//! is read where it lies and its `result` is kept as the bytes [`Raw`] holds.
 
-use crate::codec::{json, H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use crate::codec::wire_json::{int, member, raw_at, same_id, text, valid};
+use crate::codec::{H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::identity::ToolKey;
-use busbar_contract::json::{
-    self, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
+use crate::raw::Raw;
+use busbar_contract::json;
+use busbar_contract::spans::{self, Span};
+use serde::ser::Error as _;
+use serde::{Serialize, Serializer};
 
 /// A request busbar is about to send: everything, serialized, in one value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +48,80 @@ pub struct AdvertisedCaps {
     pub progress: bool,
 }
 
+/// `{}`, written for a capability a request declares.
+#[derive(Serialize)]
+struct Declared {}
+
+/// The client capabilities a request's `_meta` declares, in key order.
+#[derive(Serialize)]
+struct Capabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elicitation: Option<Declared>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roots: Option<Declared>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<Declared>,
+}
+
+/// A request's `_meta`, its members in key order.
+#[derive(Serialize)]
+struct Meta<'a> {
+    #[serde(rename = "io.modelcontextprotocol/clientCapabilities")]
+    capabilities: Capabilities,
+    #[serde(rename = "io.modelcontextprotocol/protocolVersion")]
+    protocol_version: &'static str,
+    #[serde(rename = "progressToken", skip_serializing_if = "Option::is_none")]
+    progress_token: Option<ProgressToken<'a>>,
+}
+
+impl<'a> Meta<'a> {
+    fn of(advertise: AdvertisedCaps, request_id: &'a Raw) -> Self {
+        let declared = |on: bool| on.then_some(Declared {});
+        Self {
+            capabilities: Capabilities {
+                elicitation: declared(advertise.elicitation),
+                roots: declared(advertise.roots),
+                sampling: declared(advertise.sampling),
+            },
+            protocol_version: PROTOCOL_VERSION,
+            progress_token: advertise.progress.then_some(ProgressToken(request_id)),
+        }
+    }
+}
+
+/// The `params` of a `tools/call`, its members in key order (`_meta`, `arguments`,
+/// `inputResponses`, `name`, `requestState`): the object the facade writes for them.
+#[derive(Serialize)]
+struct CallParams<'a> {
+    #[serde(rename = "_meta")]
+    meta: Meta<'a>,
+    arguments: &'a Raw,
+    #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+    input_responses: Option<Written<'a>>,
+    name: &'a str,
+    #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
+    request_state: Option<Written<'a>>,
+}
+
+/// The `params` of a `tools/list`: `_meta`, then the page's `cursor`.
+#[derive(Serialize)]
+struct ListParams<'a> {
+    #[serde(rename = "_meta")]
+    meta: Meta<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<&'a str>,
+}
+
+/// A value already written by the facade, written again as it is.
+struct Written<'a>(&'a [u8]);
+
+impl Serialize for Written<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let lazy: json::LazyValue<'_> = json::parse(self.0).map_err(S::Error::custom)?;
+        lazy.serialize(serializer)
+    }
+}
+
 /// Build a `tools/call` for `key` against `url`.
 ///
 /// `authorization` is the already-planned credential header value: this builder never sees the
@@ -51,99 +132,51 @@ pub struct AdvertisedCaps {
 pub fn tools_call_id(
     url: &str,
     key: &ToolKey<'_>,
-    arguments: &crate::raw::Raw,
-    request_id: &Value,
+    arguments: &Raw,
+    request_id: &Raw,
     authorization: Option<&str>,
     advertise: AdvertisedCaps,
-    continuation: Option<&Value>,
+    continuation: Option<&Raw>,
 ) -> OutboundRequest {
     let name = key.tool();
-
-    let progress_token: Option<String> = advertise.progress.then(|| progress_token(request_id));
-    let mut capabilities = Map::new();
-    for (on, cap) in [
-        (advertise.roots, "roots"),
-        (advertise.sampling, "sampling"),
-        (advertise.elicitation, "elicitation"),
-    ] {
-        if on {
-            capabilities.insert(cap, crate::cold::empty_object());
-        }
-    }
-    let mut meta = crate::cold::request_meta(Value::from(capabilities));
-    if let (Some(meta), Some(token)) = (meta.as_object_mut(), progress_token) {
-        meta.insert("progressToken", token.as_str());
-    }
-    // `params` is the object `json!({"name", "arguments", "_meta"})` with the continuation's
-    // members inserted after them, written as the facade writes that object (keys in byte order)
-    // without first copying the caller's arguments into a second value tree.
-    let name_value = crate::cold::string(name);
-    let mut members: [(&str, Option<Member<'_>>); 5] = [
-        ("name", Some(Member::Tree(&name_value))),
-        ("arguments", Some(Member::Written(arguments.as_bytes()))),
-        ("_meta", Some(Member::Tree(&meta))),
-        ("inputResponses", None),
-        ("requestState", None),
-    ];
-    if let Some(continuation) = continuation {
-        members[3].1 = continuation.get("inputResponses").map(Member::Tree);
-        members[4].1 = continuation.get("requestState").map(Member::Tree);
-    }
-    // The five keys in byte order (`_meta`, `arguments`, `inputResponses`, `name`,
-    // `requestState`), as the facade writes an object: a fixed permutation, so nothing is sorted
-    // per call.
-    members.swap(0, 2);
-    members.swap(2, 3);
+    let held = continuation.map(Raw::as_bytes);
+    let of = |member_name: &str| {
+        held.and_then(|doc| member(doc, 0, member_name).map(|span| Written(span.of(doc))))
+    };
+    let params = CallParams {
+        meta: Meta::of(advertise, request_id),
+        arguments,
+        input_responses: of("inputResponses"),
+        name,
+        request_state: of("requestState"),
+    };
+    // As `json(&params)`: a document that cannot be written is written as nothing.
     let body = busbar_contract::jsonrpc::request_bytes(
-        &json(request_id),
+        request_id.as_bytes(),
         "tools/call",
-        Some(&object_bytes(&members)),
+        Some(&crate::codec::json(&params)),
     );
     envelope(url, "tools/call", Some(name), body, authorization)
 }
 
-/// One member's value of an object [`object_bytes`] writes: a tree, or bytes already written (a
-/// [`crate::raw::Raw`]'s, copied as they are).
+/// The progress token corresponding to the exact typed id sent to a child: `busbar-` and the id
+/// (a string's own text, anything else as written).
 #[derive(Clone, Copy)]
-enum Member<'a> {
-    Tree(&'a Value),
-    Written(&'a [u8]),
-}
+pub struct ProgressToken<'a>(pub &'a Raw);
 
-/// The JSON object of `members` (keys that need no escaping; absent values skipped), in the order
-/// given: what `json::to_vec` writes for an object holding them (its keys in byte order).
-fn object_bytes(members: &[(&str, Option<Member<'_>>)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
-    out.push(b'{');
-    let mut first = true;
-    for (key, value) in members {
-        let Some(value) = value else { continue };
-        if !first {
-            out.push(b',');
-        }
-        first = false;
-        out.push(b'"');
-        out.extend_from_slice(key.as_bytes());
-        out.extend_from_slice(b"\":");
-        match value {
-            Member::Tree(value) => {
-                if json::to_writer(&mut out, value).is_err() {
-                    // As `json(&params)`: a document that cannot be written is written as nothing.
-                    return Vec::new();
-                }
-            }
-            Member::Written(bytes) => out.extend_from_slice(bytes),
+impl std::fmt::Display for ProgressToken<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let id = self.0.as_bytes();
+        match text(id, Span::new(0, id.len())) {
+            Some(text) => write!(f, "busbar-{text}"),
+            None => write!(f, "busbar-{}", self.0.as_text()),
         }
     }
-    out.push(b'}');
-    out
 }
 
-/// The progress token corresponding to the exact typed id sent to a child.
-pub fn progress_token(id: &Value) -> String {
-    match id.as_str() {
-        Some(text) => crate::cold::fmt(format_args!("busbar-{text}")),
-        None => crate::cold::fmt(format_args!("busbar-{id}")),
+impl Serialize for ProgressToken<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
@@ -151,37 +184,39 @@ pub fn progress_token(id: &Value) -> String {
 /// verify-on-call fetch send a member over HTTP (`crate::plane_door`), and the one a stdio child is
 /// asked over its pipe (`crate::plane_door`'s program leg).
 pub fn tools_list(url: &str, request_id: u64, authorization: Option<&str>) -> OutboundRequest {
-    tools_list_id(url, &Value::from(request_id), authorization)
+    tools_list_id(url, &Raw::of(&request_id), authorization)
 }
 
 /// A `tools/list` whose correlation id may be a full ticket's JSON-RPC string id.
 pub fn tools_list_id(
     url: &str,
-    request_id: &Value,
+    request_id: &impl Serialize,
     authorization: Option<&str>,
 ) -> OutboundRequest {
-    let params = crate::cold::list_params(None);
-    let body = busbar_contract::jsonrpc::request_bytes(
-        &json(request_id),
-        "tools/list",
-        Some(&json(&params)),
-    );
+    let body = list_body(&Raw::of(request_id), None);
     envelope(url, "tools/list", None, body, authorization)
 }
 
 /// The next page of a `tools/list`: the same request, asked from the member's own `cursor`.
-pub fn tools_list_page(url: &str, request_id: &Value, cursor: &str) -> OutboundRequest {
-    let params = crate::cold::list_params(Some(cursor));
-    let body = busbar_contract::jsonrpc::request_bytes(
-        &json(request_id),
-        "tools/list",
-        Some(&json(&params)),
-    );
+pub fn tools_list_page(url: &str, request_id: &impl Serialize, cursor: &str) -> OutboundRequest {
+    let body = list_body(&Raw::of(request_id), Some(cursor));
     envelope(url, "tools/list", None, body, None)
 }
 
+fn list_body(request_id: &Raw, cursor: Option<&str>) -> Vec<u8> {
+    let params = ListParams {
+        meta: Meta::of(AdvertisedCaps::default(), request_id),
+        cursor,
+    };
+    busbar_contract::jsonrpc::request_bytes(
+        request_id.as_bytes(),
+        "tools/list",
+        Some(&crate::codec::json(&params)),
+    )
+}
+
 /// The shared envelope: the mirrored headers this revision REQUIRES, written from the same values
-/// that went into the body so they cannot disagree. `super::verb` builds through it too.
+/// that went into the body so they cannot disagree.
 pub fn envelope(
     url: &str,
     method: &str,
@@ -240,8 +275,8 @@ pub fn encode_sentinel(name: &str) -> String {
 /// The parsed shape of a JSON-RPC response, reduced to the outcomes dispatch cares about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RpcOutcome {
-    /// A normal result.
-    Result(Value),
+    /// A normal result, as the bytes [`Raw`] holds.
+    Result(Raw),
     /// A JSON-RPC error object with an integer `code`.
     Error {
         /// The error's `code`.
@@ -306,46 +341,137 @@ const _: () = assert!(HANDSHAKE_REQUEST_ID > dispatch_request_id(u32::MAX));
 
 /// Parse an upstream response body AS THE ANSWER TO THE REQUEST `sent_id` NAMES. The envelope rules
 /// (the `jsonrpc` member, the `id` cases, exactly one of `result`/`error`) are
-/// [`busbar_contract::jsonrpc::read_response`]'s.
+/// [`busbar_contract::jsonrpc::read_response`]'s, read over the bytes.
 #[cfg(test)]
 pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome {
-    parse_response_id(body, &Value::from(sent_id))
+    parse_response_id(body, &sent_id)
+}
+
+/// What an envelope that is a response to the request sent holds: where its `result` lies, or
+/// where its `error` does.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Answer {
+    /// The `result` member (a present `null` is a result).
+    Result(Span),
+    /// The `error` member (a `null` one is no error).
+    Error(Span),
+}
+
+/// Read `body` as the JSON-RPC 2.0 response to the request whose id was `sent_id`, without
+/// building a tree: [`busbar_contract::jsonrpc::read_response`]'s judgement, its reasons in its
+/// words. `Err` is the outcome of a body that is no answer.
+pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutcome> {
+    use crate::cold::fmt;
+    if !valid(body) {
+        return Err(RpcOutcome::Malformed(crate::cold::text(
+            "upstream response is not valid JSON",
+        )));
+    }
+    let (mut jsonrpc, mut id, mut result, mut error) = (None, None, None, None);
+    let is_object = spans::scan(body, 0, |m| {
+        if m.is("jsonrpc") {
+            jsonrpc = Some(m.value());
+        } else if m.is("id") {
+            id = Some(m.value());
+        } else if m.is("result") {
+            result = Some(m.value());
+        } else if m.is("error") {
+            error = Some(m.value());
+        }
+    })
+    .is_some();
+    let malformed = |reason: &str| Err(RpcOutcome::Malformed(crate::cold::text(reason)));
+    let uncorrelated = |reason: &str| Err(RpcOutcome::Uncorrelated(crate::cold::text(reason)));
+    if !is_object {
+        return malformed("the response is not a single JSON-RPC message object");
+    }
+    if jsonrpc.and_then(|s| text(body, s)).as_deref() != Some("2.0") {
+        return malformed(
+            "the response has no `jsonrpc` member equal to \"2.0\", so it is not a JSON-RPC 2.0 \
+             response",
+        );
+    }
+    match id {
+        None => return uncorrelated(
+            "the response carries no `id` member; JSON-RPC 2.0 section 5 makes it REQUIRED, and \
+                 a response that names no request cannot be attributed to one",
+        ),
+        Some(span) if span.of(body) == b"null" => {
+            return uncorrelated(
+                "the response carries `\"id\": null`, which JSON-RPC 2.0 section 5 reserves for a \
+                 request whose id the sender could not establish; it is not an answer to any \
+                 request",
+            )
+        }
+        Some(span) => {
+            let got = raw_at(body, span);
+            let same = got
+                .as_ref()
+                .is_some_and(|got| same_id(got.as_bytes(), sent_id.as_bytes()));
+            if !same {
+                let got = got.as_ref().map_or("null", Raw::as_text);
+                return Err(RpcOutcome::Uncorrelated(fmt(format_args!(
+                    "the response is correlated to `id` {got}, but this dispatch sent `id` {sent_id}; \
+                     it is the answer to a different request and is refused rather than served"
+                ))));
+            }
+        }
+    }
+    let error = error.filter(|span| span.of(body) != b"null");
+    match (result, error) {
+        (Some(_), Some(_)) => malformed(
+            "the response carries BOTH `result` and `error`; JSON-RPC 2.0 section 5 says both MUST \
+             NOT be included, and guessing which one the sender meant is how a failure gets served \
+             as a success",
+        ),
+        (None, None) => malformed(
+            "the response carries neither `result` nor `error`; JSON-RPC 2.0 section 5 requires \
+             exactly one",
+        ),
+        (_, Some(error)) => Ok(Answer::Error(error)),
+        (Some(result), None) => Ok(Answer::Result(result)),
+    }
 }
 
 /// Parse the response under the exact JSON-RPC id sent, including its string/number type.
-pub fn parse_response_id(body: &[u8], sent_id: &Value) -> RpcOutcome {
-    use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply};
-
-    let Ok(mut value) = crate::codec::wire_json::parse(body) else {
-        return RpcOutcome::Malformed(crate::cold::text("upstream response is not valid JSON"));
+pub fn parse_response_id(body: &[u8], sent_id: &impl Serialize) -> RpcOutcome {
+    let answer = match read_answer(body, &Raw::of(sent_id)) {
+        Ok(answer) => answer,
+        Err(outcome) => return outcome,
     };
-    // The contract's reader answers a result by cloning it; it judges only that a `result` member
-    // is THERE (and the `jsonrpc`, `id` and `error` members), never what it holds. The result is
-    // moved out first (`null` left in its place) and is the one answered, not a deep copy.
-    let held_result = value.get_mut("result").map(std::mem::take);
-    let reply = match read_response(&value, sent_id) {
-        Ok(reply) => reply,
-        Err(e) => {
-            return match e.kind {
-                NotAnAnswerKind::Uncorrelated => RpcOutcome::Uncorrelated(e.reason),
-                NotAnAnswerKind::NotAResponse => RpcOutcome::Malformed(e.reason),
+    match answer {
+        Answer::Error(error) => {
+            let code = member(body, error.start, "code").and_then(|code| int(body, code));
+            let message = match member(body, error.start, "message").and_then(|m| text(body, m)) {
+                Some(message) => crate::cold::text(&message),
+                // Non-conforming upstream: keep its text (bounded) rather than dropping it.
+                None => {
+                    let written = raw_at(body, error).unwrap_or_default();
+                    let text = written.as_text();
+                    let end = text
+                        .char_indices()
+                        .nth(512)
+                        .map_or(text.len(), |(at, _)| at);
+                    crate::cold::text(text.get(..end).unwrap_or_default())
+                }
             };
-        }
-    };
-    match reply {
-        Reply::Error { code, message } => match code.as_ref().and_then(Value::as_i64) {
-            Some(code) => RpcOutcome::Error { code, message },
-
-            None => {
-                let reason: String = crate::cold::fmt(format_args!(
-                    "upstream error object has no integer `code` (message: {message})"
-                ));
-                RpcOutcome::Malformed(reason)
+            match code {
+                Some(code) => RpcOutcome::Error { code, message },
+                None => {
+                    let reason: String = crate::cold::fmt(format_args!(
+                        "upstream error object has no integer `code` (message: {message})"
+                    ));
+                    RpcOutcome::Malformed(reason)
+                }
             }
-        },
-        Reply::Result(_) => {
-            let result = held_result.unwrap_or_default();
-            match input_required_kind(&result) {
+        }
+        Answer::Result(result) => {
+            let Some(result) = raw_at(body, result) else {
+                return RpcOutcome::Malformed(crate::cold::text(
+                    "upstream response is not valid JSON",
+                ));
+            };
+            match input_required_kind(result.as_bytes()) {
                 Some(ask) => RpcOutcome::InputRequired { kind: ask },
                 None => RpcOutcome::Result(result),
             }
@@ -354,26 +480,29 @@ pub fn parse_response_id(body: &[u8], sent_id: &Value) -> RpcOutcome {
 }
 
 /// Recognise an `InputRequiredResult` (MRTR: `resultType: "input_required"`, its asks a map at
-/// `inputRequests`) and the MOST PRIVILEGED ask it names ([`ServerAsk::of_method`]).
-pub(crate) fn input_required_kind(result: &Value) -> Option<ServerAsk> {
-    let obj = result.as_object()?;
-    let by_spec = obj.get(&"resultType").and_then(|v| v.as_str()) == Some("input_required");
-
-    let legacy = obj.get(&"type").and_then(|v| v.as_str()) == Some("input_required");
+/// `inputRequests`) and the MOST PRIVILEGED ask it names ([`ServerAsk::of_method`]). `result` is a
+/// value as [`Raw`] holds it.
+pub(crate) fn input_required_kind(result: &[u8]) -> Option<ServerAsk> {
+    let by_spec = member(result, 0, "resultType")
+        .and_then(|s| text(result, s))
+        .as_deref()
+        == Some("input_required");
+    let legacy = member(result, 0, "type")
+        .and_then(|s| text(result, s))
+        .as_deref()
+        == Some("input_required");
     if !by_spec && !legacy {
         return None;
     }
-    let kind = obj
-        .get(&"inputRequests")
-        .and_then(|v| v.as_object())
-        .and_then(|requests| {
-            requests
-                .iter()
-                .map(|(_, request)| {
-                    ServerAsk::of_method(request.get("method").and_then(|v| v.as_str()))
-                })
-                .max()
+    let mut kind: Option<ServerAsk> = None;
+    if let Some(requests) = member(result, 0, "inputRequests") {
+        spans::scan(result, requests.start, |request| {
+            let method =
+                member(result, request.value_start, "method").and_then(|span| text(result, span));
+            let ask = ServerAsk::of_method(method.as_deref());
+            kind = kind.max(Some(ask));
         });
+    }
     Some(kind.unwrap_or(ServerAsk::Sampling))
 }
 

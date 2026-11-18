@@ -20,10 +20,10 @@ fn tools_call(
         url,
         key,
         &crate::raw::Raw::of(arguments),
-        &busbar_contract::json::Value::from(request_id),
+        &crate::raw::Raw::of(&busbar_contract::json::Value::from(request_id)),
         authorization,
         advertise,
-        continuation,
+        continuation.map(crate::raw::Raw::of).as_ref(),
     )
 }
 
@@ -210,7 +210,9 @@ fn a_result_is_returned_verbatim() {
     let out = parse_response(br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#, 1);
     assert_eq!(
         out,
-        RpcOutcome::Result(busbar_contract::json::json!({"content": []}))
+        RpcOutcome::Result(crate::raw::Raw::of(
+            &busbar_contract::json::json!({"content": []})
+        ))
     );
 }
 
@@ -268,10 +270,10 @@ fn audit_continuation_state_without_responses_is_preserved() {
         "https://up.test/mcp",
         &key,
         &crate::raw::Raw::of(&busbar_contract::json::json!({})),
-        &busbar_contract::json::json!(1),
+        &crate::raw::Raw::of(&busbar_contract::json::json!(1)),
         None,
         super::AdvertisedCaps::default(),
-        Some(&state),
+        Some(&crate::raw::Raw::of(&state)),
     );
     let body: busbar_contract::json::Value = busbar_contract::json::parse(&request.body).unwrap();
     assert_eq!(body["params"]["requestState"], "opaque");
@@ -285,7 +287,7 @@ fn audit_continuation_state_without_responses_is_preserved() {
 /// ids and arguments with escapes and exact numbers.
 #[test]
 fn the_written_params_are_the_json_trees_bytes() {
-    use crate::client::jsonrpc::{progress_token, tools_call_id, AdvertisedCaps};
+    use crate::client::jsonrpc::{tools_call_id, AdvertisedCaps, ProgressToken};
     use crate::codec::{json, PROTOCOL_VERSION};
     use busbar_contract::json::{json as tree, Value};
     fn oracle(
@@ -296,7 +298,9 @@ fn the_written_params_are_the_json_trees_bytes() {
         continuation: Option<&Value>,
     ) -> Vec<u8> {
         let name = key.tool();
-        let progress_token: Option<String> = advertise.progress.then(|| progress_token(request_id));
+        let progress_token: Option<String> = advertise
+            .progress
+            .then(|| ProgressToken(&crate::raw::Raw::of(request_id)).to_string());
         let mut capabilities = busbar_contract::json::Map::new();
         for (on, cap) in [
             (advertise.roots, "roots"),
@@ -365,10 +369,10 @@ fn the_written_params_are_the_json_trees_bytes() {
                         "https://mcp.example/fs",
                         &key,
                         &crate::raw::Raw::of(arguments),
-                        &id,
+                        &crate::raw::Raw::of(&id),
                         None,
                         advertise,
-                        continuation.as_ref(),
+                        continuation.as_ref().map(crate::raw::Raw::of).as_ref(),
                     );
                     assert_eq!(
                         String::from_utf8_lossy(&ours.body),

@@ -39,12 +39,12 @@ fn call(
     advertise: AdvertisedCaps,
     continuation: Option<&str>,
 ) -> OutboundRequest {
-    let continuation = continuation.map(|c| crate::codec::wire_json::parse(c.as_bytes()).unwrap());
+    let continuation = continuation.map(raw);
     crate::client::jsonrpc::tools_call_id(
         "https://mcp.example/fs",
         &key("read_file"),
         &raw(arguments),
-        &crate::codec::wire_json::parse(id.as_bytes()).unwrap(),
+        &raw(id),
         Some("tok"),
         advertise,
         continuation.as_ref(),
@@ -74,10 +74,7 @@ fn response(body: &str, sent: &str) -> String {
 }
 
 fn classified(line: &str) -> String {
-    let Ok(parsed) = crate::codec::wire_json::parse(line.as_bytes()) else {
-        return "None".to_string();
-    };
-    match classify(&parsed) {
+    match classify(line.as_bytes()) {
         None => "None".to_string(),
         Some(ServerMessage::Notification(n)) => format!("Notification {n:?}"),
         Some(ServerMessage::UnknownNotification(m)) => format!("UnknownNotification {m}"),
@@ -96,19 +93,19 @@ fn answered(id: &str, verb: ServerRequestVerb, sampling: bool) -> Option<String>
         elicitation: false,
         roots: false,
     };
-    answer(&id_value(id), verb, &grants, "fs").map(|reply| text(&reply))
+    answer(&raw(id), verb, &grants, "fs").map(|reply| String::from_utf8_lossy(&reply).into_owned())
 }
 
 fn refusal(id: &str) -> String {
-    text(&refused(&id_value(id), "ask_unattributed", "no \"call\"\n"))
+    String::from_utf8_lossy(&refused(&raw(id), "ask_unattributed", "no \"call\"\n")).into_owned()
 }
 
 fn unknown(id: &str) -> String {
-    text(&method_not_found(&id_value(id), "x/\u{e9}"))
+    String::from_utf8_lossy(&method_not_found(&raw(id), "x/\u{e9}")).into_owned()
 }
 
 fn mirror(body: &str) -> String {
-    let fields = crate::codec::mirrored(&id_value(body));
+    let fields = crate::codec::mirrored(body.as_bytes());
     fields
         .iter()
         .map(|(k, v)| format!("{k}={v}"))

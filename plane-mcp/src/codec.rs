@@ -6,7 +6,7 @@
 #[path = "wire_json.rs"]
 pub(crate) mod wire_json;
 
-use busbar_contract::json::{JsonValueTrait as _, Value};
+use wire_json::{at, is_null, member, text};
 
 /// The discriminator on a result this node is handing over as finished.
 pub const RESULT_TYPE_COMPLETE: &str = "complete";
@@ -106,12 +106,17 @@ pub fn name_source_of(method: &str) -> Option<&'static str> {
 /// The fields THIS BODY implies, by lower-case name: the `Accept` preference (a request that named
 /// a logging level or a progress token asked for the frames only a stream carries), the method,
 /// the target name where the method has one, and the protocol version its `_meta` states.
+///
+/// Read where the body lies: the last of a duplicate key, a member that is not a string stating
+/// nothing.
 #[must_use]
-pub fn mirrored(value: &Value) -> Vec<(String, String)> {
+pub fn mirrored(body: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let meta = value.get("params").and_then(|p| p.get("_meta"));
+    let params = at(body, "/params");
+    let meta = params.and_then(|p| member(body, p.start, "_meta"));
     let wants_stream = meta.is_some_and(|m| {
-        m.get(META_LOGGING_LEVEL).is_some() || m.get("progressToken").is_some_and(|t| !t.is_null())
+        member(body, m.start, META_LOGGING_LEVEL).is_some()
+            || member(body, m.start, "progressToken").is_some_and(|t| !is_null(body, t))
     });
     out.push((
         crate::cold::text("accept"),
@@ -121,29 +126,29 @@ pub fn mirrored(value: &Value) -> Vec<(String, String)> {
             "application/json, text/event-stream"
         }),
     ));
-    if let Some(method) = value.get("method").and_then(Value::as_str) {
+    if let Some(method) = at(body, "/method").and_then(|s| text(body, s)) {
         out.push((
             crate::cold::text(H_MCP_METHOD),
-            crate::client::jsonrpc::encode_sentinel(method),
+            crate::client::jsonrpc::encode_sentinel(&method),
         ));
-        if let Some(name) = name_source_of(method)
-            .and_then(|source| value.get("params").and_then(|p| p.get(source)))
-            .and_then(Value::as_str)
+        if let Some(name) = name_source_of(&method)
+            .and_then(|source| params.and_then(|p| member(body, p.start, source)))
+            .and_then(|s| text(body, s))
         {
             out.push((
                 crate::cold::text(H_MCP_NAME),
-                crate::client::jsonrpc::encode_sentinel(name),
+                crate::client::jsonrpc::encode_sentinel(&name),
             ));
         }
     }
     if let Some(version) = meta
-        .and_then(|m| m.get(META_PROTOCOL_VERSION))
-        .and_then(Value::as_str)
+        .and_then(|m| member(body, m.start, META_PROTOCOL_VERSION))
+        .and_then(|s| text(body, s))
         .filter(|v| !v.is_empty())
     {
         out.push((
             crate::cold::text(H_PROTOCOL_VERSION),
-            crate::cold::text(version),
+            crate::cold::text(&version),
         ));
     }
     out

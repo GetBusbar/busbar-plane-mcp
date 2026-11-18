@@ -12,8 +12,10 @@ fn inventory() -> String {
     include_str!("../../tests/data/method-inventory.json").to_string()
 }
 
-fn line(raw: &str) -> busbar_contract::json::Value {
-    busbar_contract::json::parse_str(raw).expect("the fixture is JSON")
+fn line(raw: &str) -> Vec<u8> {
+    busbar_contract::json::parse_str::<busbar_contract::json::Value>(raw)
+        .expect("the fixture is JSON");
+    raw.as_bytes().to_vec()
 }
 
 /// Every `mcp|<transport>|client|client|<method>` cell the generated inventory names, over

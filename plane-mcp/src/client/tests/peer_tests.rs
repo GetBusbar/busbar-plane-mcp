@@ -13,8 +13,17 @@ use super::super::peer::{
 use crate::client::jsonrpc::ServerRequestGrants;
 use busbar_contract::json::JsonValueTrait as _;
 
-fn line(raw: &str) -> busbar_contract::json::Value {
-    busbar_contract::json::parse_str(raw).expect("the fixture is JSON")
+fn line(raw: &str) -> Vec<u8> {
+    raw.as_bytes().to_vec()
+}
+
+/// The tree of bytes the plane wrote to a child, for the assertions.
+fn tree(bytes: &[u8]) -> busbar_contract::json::Value {
+    busbar_contract::json::parse(bytes).expect("what is written is JSON")
+}
+
+fn raw_id(id: busbar_contract::json::Value) -> crate::raw::Raw {
+    crate::raw::Raw::of(&id)
 }
 
 /// A RESPONSE IS NOT A SERVER MESSAGE, and this is the assertion that keeps the stream in sync.
@@ -53,7 +62,7 @@ fn a_present_but_null_id_on_a_request_method_is_still_a_request() {
             r#"{"jsonrpc":"2.0","id":null,"method":"roots/list","params":{}}"#
         )),
         Some(ServerMessage::Request {
-            id: busbar_contract::json::Value::new(),
+            id: crate::raw::Raw::null(),
             verb: ServerRequestVerb::RootsList,
         }),
         "an explicit null id on a REQUEST method must still be answered, not silently dropped"
@@ -80,7 +89,7 @@ fn an_unknown_request_is_answered_and_an_unknown_notification_is_not() {
         panic!("an unrecognised request must be classified as one");
     };
     assert_eq!(method, "totally/unknown");
-    let reply = method_not_found(&id, &method);
+    let reply = tree(&method_not_found(&id, &method));
     assert_eq!(reply["id"], 5);
     assert_eq!(reply["error"]["code"], -32601);
 
@@ -96,14 +105,16 @@ fn an_unknown_request_is_answered_and_an_unknown_notification_is_not() {
 /// `ping` IS ANSWERED UNCONDITIONALLY, and it is the ONLY request that is.
 #[test]
 fn ping_is_answered_with_an_empty_result_under_no_grants() {
-    let id = busbar_contract::json::json!(9);
-    let reply = answer(
-        &id,
-        ServerRequestVerb::Ping,
-        &ServerRequestGrants::default(),
-        "fs",
-    )
-    .expect("busbar answers a ping itself: it is keepalive, not an ask");
+    let id = raw_id(busbar_contract::json::json!(9));
+    let reply = tree(
+        &answer(
+            &id,
+            ServerRequestVerb::Ping,
+            &ServerRequestGrants::default(),
+            "fs",
+        )
+        .expect("busbar answers a ping itself: it is keepalive, not an ask"),
+    );
     assert_eq!(reply["id"], 9);
     assert_eq!(reply["result"], busbar_contract::json::json!({}));
     assert!(
@@ -132,8 +143,10 @@ fn the_three_authority_asks_are_denied_by_default_and_name_their_grant() {
             !none.allows(ask),
             "{kind} must be denied when the operator granted nothing"
         );
-        let reply = answer(&busbar_contract::json::json!(3), verb, &none, "fs")
-            .expect("an ungranted ask is refused on the child's input");
+        let reply = tree(
+            &answer(&raw_id(busbar_contract::json::json!(3)), verb, &none, "fs")
+                .expect("an ungranted ask is refused on the child's input"),
+        );
         let message = reply["error"]["message"].as_str().unwrap_or_default();
         assert!(
             message.contains(&format!("tools.fs.grants.{kind}: true")),
@@ -170,14 +183,14 @@ fn a_granted_ask_is_relayed_and_never_answered_by_busbar() {
         assert!(all.allows(ask), "{}", ask.key());
         assert!(!ServerRequestGrants::default().allows(ask));
         assert_eq!(
-            answer(&busbar_contract::json::json!(1), verb, &all, "fs"),
+            answer(&raw_id(busbar_contract::json::json!(1)), verb, &all, "fs"),
             None,
             "busbar answers a granted `{}` ask with nothing: the caller does",
             ask.key()
         );
         assert!(
             answer(
-                &busbar_contract::json::json!(1),
+                &raw_id(busbar_contract::json::json!(1)),
                 verb,
                 &ServerRequestGrants::default(),
                 "fs"
