@@ -6,15 +6,15 @@
 //! (`format` 2) and hands the core config the older shape held back through `Open::settled`:
 //!
 //! - a server's `url`, `tls` (CA, SPKI pin, client identity) and, for a stdio server, its program (command, args,
-//!   env, `cwd` and the `local_program` pin) become `CORE_CFG(UPSTREAM, <server>, UpstreamDef)`;
+//!   env, `cwd` and the `local_program` pin) become core-owned fields inside `servers.<server>`;
 //! - `token_exchange:` (with `aud` as the resource) and `oauth:` become that definition's `auth` member
-//!   (`upstreams.<server>.auth`, IF 12.18 round 21): core builds the implicit auth instance and keeps the
+//!   (`servers.<server>.auth`, IF 12.18 round 21): core builds the implicit auth instance and keeps the
 //!   credential, the cache and the caller's grants;
 //! - the plane keeps what is protocol policy: the allow-lists (tools, prompts, resources, templates), asks,
 //!   sampling bounds, the pin mechanism word, timeouts, transport word, hooks and the `mcp:` block's resource facts.
 //!
 //! The marker is `format`: absent = the 1.5.x shape (the bare `tools:` section, or wrapped as `{tools, mcp}`);
-//! `2` = current (one read, nothing written); anything newer is refused R_VERSION, text starting NEWER, and
+//! `2` = current (normalized CONFIG is returned); anything newer is refused R_VERSION, text starting NEWER, and
 //! nothing is written. Pools are core's top-level `pools:`; the host used to inject them into this section and
 //! they are dropped here.
 
@@ -28,7 +28,7 @@ use crate::tools_config::ToolsCfg;
 /// The settings format this plugin writes and reads as current.
 pub(crate) const FORMAT: u64 = 2;
 
-/// The members a server entry loses to core's `upstreams:` when it is converted.
+/// The members of a server entry that are core-owned registration fields.
 const CORE_OWNED: &[&str] = &[
     "url",
     "tls",
@@ -39,6 +39,8 @@ const CORE_OWNED: &[&str] = &[
     "cwd",
     "token_exchange",
     "aud",
+    "allow_private",
+    "upstream_credentials",
 ];
 
 /// The `mcp:` block, as the plane keeps it (the audience is core's `public_url`; the facts the discovery document
@@ -53,10 +55,8 @@ pub(crate) struct Resource {
 /// What judging a bag produced.
 #[derive(Debug)]
 pub(crate) struct Settled {
-    /// The canonical bag, only when the bag given was an older shape (None = already canonical, write nothing).
+    /// Normalized CONFIG, including an unchanged canonical bag.
     pub config: Option<Vec<u8>>,
-    /// `(server, UpstreamDef JSON)` for `CORE_CFG(UPSTREAM)`.
-    pub upstreams: Vec<(String, Vec<u8>)>,
     /// The registrations, judged.
     pub section: ToolsCfg,
     /// Core's public base URL, as bound (None when the bag held none).
@@ -66,6 +66,20 @@ pub(crate) struct Settled {
     pub caller_upstreams: Vec<String>,
     /// The resource facts and admitted origins.
     pub resource: Resource,
+}
+
+fn check_name(name: &str) -> Result<(), Fail> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
+    {
+        return Err(config_error(format!(
+            "servers.{name}: an upstream name must match [a-z0-9_.-]{{1,64}}"
+        )));
+    }
+    Ok(())
 }
 
 fn config_error(text: impl Into<std::borrow::Cow<'static, str>>) -> Fail {
@@ -170,6 +184,7 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
             ));
         }
     }
+    let normalized = to_bytes(&Value::from(top.clone()))?;
     top.remove(&"format");
     // Written by core at D_PUBLIC_URL_PATH; the plane reads it from the public URL, never from here.
     let public_url = top
@@ -196,6 +211,7 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
     }
     let mut section = top;
     for (name, def) in &servers {
+        check_name(name)?;
         if section.insert(name, def.clone()).is_some() {
             return Err(config_error(format!(
                 "servers.{name}: the name is reserved for a section key"
@@ -203,8 +219,7 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         }
     }
     Ok(Settled {
-        config: None,
-        upstreams: Vec::new(),
+        config: Some(normalized),
         section: parse_section(section)?,
         public_url,
         caller_upstreams,
@@ -245,10 +260,34 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
     section.remove(&"pools");
     section.remove(&"usage_observations");
     // The whole legacy section is judged first, in its grammar's words.
-    let legacy = parse_section(section.clone())?;
+    let mut legacy_section = section.clone();
+    for (name, value) in &mut legacy_section {
+        if matches!(name, "hooks" | "upstream_credentials") {
+            continue;
+        }
+        if let Some(def) = value.as_object_mut() {
+            if def.get(&"client_identity").is_some_and(|v| !v.is_null()) {
+                return Err(config_error(format!("servers.{name}.client_identity: combine the certificate and private key PEM into one secret reference for canonical tls.client_identity")));
+            }
+            if let Some(private) = def.remove(&"allow_private") {
+                if !private.is_boolean() {
+                    return Err(config_error(format!(
+                        "servers.{name}.allow_private must be a boolean"
+                    )));
+                }
+                if def.get(&"transport").and_then(Value::as_str) == Some("stdio") {
+                    return Err(config_error(format!(
+                        "servers.{name}.allow_private is inapplicable to stdio"
+                    )));
+                }
+            }
+        }
+    }
+    let legacy = parse_section(legacy_section)?;
+
     let resource = resource_of(block.as_ref())?;
 
-    let mut upstreams = Vec::new();
+    let mut authored_servers = Map::new();
     let mut canonical = Map::new();
     let mut servers = Map::new();
     for (name, value) in &section {
@@ -259,7 +298,12 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
         let Some(mut def) = value.as_object().cloned() else {
             return Err(config_error(format!("tools.{name} must be a mapping")));
         };
-        let upstream = upstream_of(&def);
+        check_name(name)?;
+        let mut upstream = upstream_of(&def);
+        if let Some(credentials) = legacy.effective_upstream_credentials(name) {
+            upstream.insert("upstream_credentials", json!(credentials));
+        }
+
         for key in CORE_OWNED {
             def.remove(key);
         }
@@ -274,11 +318,14 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
         {
             def.insert("exchanges_token", true);
         }
-        upstreams.push((name.to_owned(), to_bytes(&upstream)?));
+        let mut authored = def.clone();
+        authored.append(&mut upstream);
+        authored_servers.insert(name, Value::from(authored));
+
         servers.insert(name, Value::from(def));
     }
-    let had_entry = !servers.is_empty() || !canonical.is_empty() || block.is_some();
-    let config = if had_entry {
+
+    let config = {
         let mut bag = Map::new();
         bag.insert("format", FORMAT);
         for (k, v) in &canonical {
@@ -294,17 +341,15 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
                 }),
             );
         }
-        bag.insert("servers", Value::from(servers.clone()));
+        bag.insert("servers", Value::from(authored_servers));
         Some(to_bytes(&Value::from(bag))?)
-    } else {
-        None
     };
     // The state the instance serves is the canonical shape's, so both load paths run one reader.
     let mut served = canonical;
     served.append(&mut servers);
     let section = parse_section(served)?;
     let caller_upstreams = caller_upstreams.unwrap_or_else(|| {
-        section
+        legacy
             .servers
             .keys()
             .filter(|name| {
@@ -318,7 +363,6 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
     });
     Ok(Settled {
         config,
-        upstreams,
         section,
         public_url,
         caller_upstreams,
@@ -335,8 +379,8 @@ fn to_bytes(value: &Value) -> Result<Vec<u8>, Fail> {
     })
 }
 
-/// One server entry's core-owned part: core's `UpstreamDef` (round 21) with `auth` in IF 12.18's vocabulary.
-fn upstream_of(def: &Map) -> Value {
+/// One server entry's core-owned fields, kept inside its registration (`auth` in IF 12.18's vocabulary).
+fn upstream_of(def: &Map) -> Map {
     let mut up = Map::new();
     if let Some(url) = def
         .get(&"url")
@@ -351,7 +395,7 @@ fn upstream_of(def: &Map) -> Value {
     let key = pin.and_then(|p| p.get(&"key")).cloned();
     let mut tls = Map::new();
     if let Some(ca) = def.get(&"tls").and_then(|t| t.get("ca_cert_pem")) {
-        tls.insert("ca_cert_pem", ca.clone());
+        tls.insert("trust", ca.clone());
     }
     if let (Some("cert_spki" | "mtls"), Some(key)) = (mechanism, key.clone()) {
         tls.insert("pin_spki", json!([key]));
@@ -363,17 +407,29 @@ fn upstream_of(def: &Map) -> Value {
         up.insert("tls", Value::from(tls));
     }
     if def.get(&"transport").and_then(Value::as_str) == Some("stdio") {
-        let mut program = Map::new();
-        for member in ["command", "args", "env", "cwd"] {
+        let mut command = Map::new();
+        let mut argv: Vec<Value> = Vec::new();
+        if let Some(program) = def.get(&"command").and_then(Value::as_str) {
+            argv.push(Value::from(program));
+        }
+        if let Some(args) = def.get(&"args").and_then(Value::as_array) {
+            argv.extend(args.iter().cloned());
+        }
+        command.insert("argv", Value::from(argv));
+        for member in ["env", "cwd"] {
             if let Some(v) = def.get(&member) {
-                program.insert(member, v.clone());
+                command.insert(member, v.clone());
             }
         }
         if let (Some("local_program"), Some(key)) = (mechanism, key) {
-            program.insert("pin", key);
+            command.insert("pin", json!({"mechanism": "local_program", "key": key}));
         }
-        up.insert("program", Value::from(program));
+        up.insert("command", Value::from(command));
     }
+    if let Some(private) = def.get(&"allow_private") {
+        up.insert("allow_private", private.clone());
+    }
+
     if let Some(exchange) = def.get(&"token_exchange").and_then(Value::as_object) {
         let mut tx = Map::new();
         for member in ["token_url", "subject_token", "subject_token_type"] {
@@ -388,5 +444,78 @@ fn upstream_of(def: &Map) -> Value {
     } else if let Some(oauth) = def.get(&"oauth") {
         up.insert("auth", json!({ "connection": oauth }));
     }
-    Value::from(up)
+    up
+}
+
+#[cfg(test)]
+mod declared_tests {
+    use super::*;
+
+    #[test]
+    fn conversion_keeps_core_fields_in_the_registration_without_fragments() {
+        let settled = settle(
+            br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}"#,
+        )
+        .expect("legacy");
+        let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
+        assert_eq!(config["servers"]["files"]["url"], "https://mcp.example/mcp");
+        assert!(settled.section.servers["files"].url.is_empty());
+    }
+
+    #[test]
+    fn canonical_open_always_returns_normalized_config() {
+        let settled = settle(br#"{"format":2,"servers":{"files":{"core_upstream":true,"pin":{"mechanism":"unpinned"}}}}"#).expect("visible bag");
+        assert!(settled.config.is_some());
+    }
+
+    #[test]
+    fn split_client_identity_refuses_with_bundle_guidance() {
+        let error = settle(br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"},"client_identity":{"cert":{"module":"file","settings":{"path":"/cert"}},"key":{"module":"file","settings":{"path":"/key"}}}}}"#).expect_err("split identity");
+        assert!(error.text().contains("files"));
+        assert!(error.text().contains("one secret reference"));
+    }
+}
+
+#[cfg(test)]
+mod registration_policy_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_private_reach_stays_only_in_authored_core_fields() {
+        let s = settle(br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"},"allow_private":true}}"#).expect("legacy private");
+        let config: Value = json::parse(&s.config.expect("CONFIG")).expect("JSON");
+        assert_eq!(config["servers"]["files"]["allow_private"], true);
+        for value in ["null", "0", "\"true\"", "[]", "{}"] {
+            let bag = format!(
+                r#"{{"files":{{"url":"https://mcp.example/mcp","pin":{{"mechanism":"unpinned"}},"allow_private":{value}}}}}"#
+            );
+            assert!(settle(bag.as_bytes()).is_err(), "{value}");
+        }
+        assert!(settle(br#"{"files":{"transport":"stdio","command":"/bin/files","pin":{"mechanism":"unpinned"},"allow_private":false}}"#).is_err());
+    }
+
+    #[test]
+    fn stdio_conversion_uses_core_command_argv_grammar() {
+        let s = settle(br#"{"files":{"transport":"stdio","command":"/bin/files","args":["--read-only"],"pin":{"mechanism":"unpinned"}}}"#).expect("legacy stdio");
+        let config: Value = json::parse(&s.config.expect("CONFIG")).expect("JSON");
+        assert_eq!(
+            config["servers"]["files"]["command"]["argv"],
+            json!(["/bin/files", "--read-only"])
+        );
+        assert!(config["servers"]["files"].get("program").is_none());
+        assert!(s.section.servers["files"].command.is_none());
+    }
+}
+
+#[cfg(test)]
+mod injected_conversion_tests {
+    #[test]
+    fn host_values_are_not_legacy_registrations() {
+        let settled = super::settle(br#"{"public_url":"https://gateway.example","caller_upstreams":[],"tools":{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}}"#).expect("wrapped legacy with host values");
+        assert_eq!(
+            settled.public_url.as_deref(),
+            Some("https://gateway.example")
+        );
+        assert!(settled.section.servers.contains_key("files"));
+    }
 }

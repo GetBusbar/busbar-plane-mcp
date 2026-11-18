@@ -33,11 +33,12 @@ pub(crate) const METHODS: u64 = plane::REQUIRED
     | plane::M_REWRITE
     | plane::M_RENDER
     | plane::M_DEMUX
+    | plane::M_CHANNEL
     | plane::M_PROBE
     | plane::M_ADMIN;
 
 /// The fact bits: core may call `probe` per member.
-pub(crate) const FACTS: u64 = plane::FB_PROBES;
+pub(crate) const FACTS: u64 = plane::FB_PROBES | plane::FB_CHANNEL_OPEN;
 
 /// How often core calls `admin(ADMIN_TICK)`, in seconds: what the line carriers' asks, subscriptions and
 /// keepalives are stepped on.
@@ -144,22 +145,10 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         .methods(METHODS)
         .facts(FACTS)
         .errors(ERRORS);
-    // Where core writes its public base URL and the caller-mode members into the bag, and where an older bag
-    // holds a secret reference (a client identity, a token-exchange subject, a stdio child's environment).
-    d.public_url_path("/public_url")
+    // Registration dial policy is consumed by core before the visible bag is bound.
+    d.upstream_path("/servers/*")
+        .public_url_path("/public_url")
         .caller_upstreams_path("/caller_upstreams");
-    for pointer in [
-        "/*/client_identity/cert",
-        "/*/client_identity/key",
-        "/*/token_exchange/subject_token",
-        "/*/env/*",
-        "/tools/*/client_identity/cert",
-        "/tools/*/client_identity/key",
-        "/tools/*/token_exchange/subject_token",
-        "/tools/*/env/*",
-    ] {
-        d.secret_path(pointer);
-    }
     for (unit, class) in [
         (plane::UNIT_COUNT, "tool_calls"),
         (plane::UNIT_BYTES, "bytes"),
