@@ -68,7 +68,7 @@ fn content_only_changes_use_full_visible_lists_and_ignore_unlisted_content() {
         let params = json!({"notifications":{"toolsListChanged":true,"promptsListChanged":true,"resourcesListChanged":true}});
         let mut listen = Listen::open(
             Some(&crate::raw::Raw::of(&params)),
-            crate::raw::Raw::of(&json!(1)),
+            &crate::raw::Raw::of(&json!(1)),
             0,
             |_| false,
         )
@@ -96,7 +96,7 @@ fn a_hidden_tools_content_does_not_notify_but_visibility_changes_do() {
     let params = json!({"notifications":{"toolsListChanged":true}});
     let mut listen = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!(1)),
+        &crate::raw::Raw::of(&json!(1)),
         0,
         |_| false,
     )
@@ -129,7 +129,7 @@ fn the_acknowledgement_is_first_and_carries_the_accepted_subset() {
     }});
     let mut l = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!("sub")),
+        &crate::raw::Raw::of(&json!("sub")),
         0,
         |u| u == "file:///readme",
     )
@@ -155,7 +155,7 @@ fn a_subscription_that_can_deliver_nothing_is_refused_and_too_many_uris_are_refu
     let nothing = json!({ "notifications": { "resourceSubscriptions": ["file:///hidden"] } });
     assert!(Listen::open(
         Some(&crate::raw::Raw::of(&nothing)),
-        crate::raw::Raw::of(&json!(1)),
+        &crate::raw::Raw::of(&json!(1)),
         0,
         |_| false
     )
@@ -166,7 +166,7 @@ fn a_subscription_that_can_deliver_nothing_is_refused_and_too_many_uris_are_refu
     let many = json!({ "notifications": { "resourceSubscriptions": uris } });
     let refused = Listen::open(
         Some(&crate::raw::Raw::of(&many)),
-        crate::raw::Raw::of(&json!(1)),
+        &crate::raw::Raw::of(&json!(1)),
         0,
         |_| true,
     )
@@ -179,7 +179,7 @@ fn a_change_the_caller_can_see_notifies_and_one_it_cannot_does_not() {
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let mut l = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!(1)),
+        &crate::raw::Raw::of(&json!(1)),
         0,
         |_| false,
     )
@@ -202,7 +202,7 @@ fn a_change_the_caller_can_see_notifies_and_one_it_cannot_does_not() {
     };
     let mut l = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!(1)),
+        &crate::raw::Raw::of(&json!(1)),
         0,
         |_| false,
     )
@@ -225,7 +225,7 @@ fn a_lapsed_permission_ends_the_stream_on_that_frame_and_the_bound_ends_it_grace
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let mut l = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!(1)),
+        &crate::raw::Raw::of(&json!(1)),
         0,
         |_| false,
     )
@@ -245,7 +245,7 @@ fn a_lapsed_permission_ends_the_stream_on_that_frame_and_the_bound_ends_it_grace
     );
     let mut l = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!(1)),
+        &crate::raw::Raw::of(&json!(1)),
         0,
         |_| false,
     )
@@ -279,7 +279,7 @@ fn an_upstream_announcement_reaches_only_a_subscriber_entitled_to_the_announcing
     let params = json!({ "notifications": { "resourceSubscriptions": ["file:///readme"] } });
     let mut l = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!(1)),
+        &crate::raw::Raw::of(&json!(1)),
         0,
         |_| true,
     )
@@ -309,7 +309,7 @@ fn the_long_lived_response_holds_no_principal_it_resolved_at_open() {
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let mut l = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!("sub")),
+        &crate::raw::Raw::of(&json!("sub")),
         0,
         |_| false,
     )
@@ -366,7 +366,7 @@ fn the_distinct_uris_are_counted_through_a_set_and_the_ceiling_refuses_at_once()
     let params = json!({ "notifications": { "resourceSubscriptions": many } });
     let refused = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!("sub")),
+        &crate::raw::Raw::of(&json!("sub")),
         0,
         |_| true,
     )
@@ -384,7 +384,7 @@ fn the_distinct_uris_are_counted_through_a_set_and_the_ceiling_refuses_at_once()
     let params = json!({ "notifications": { "resourceSubscriptions": copies } });
     let l = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!("sub")),
+        &crate::raw::Raw::of(&json!("sub")),
         0,
         |_| true,
     )
@@ -398,7 +398,7 @@ fn a_grant_change_notifies_without_a_catalogue_reload() {
     let params = json!({"notifications":{"toolsListChanged":true}});
     let mut listen = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!("role-change")),
+        &crate::raw::Raw::of(&json!("role-change")),
         0,
         |_| false,
     )
@@ -434,7 +434,7 @@ fn malformed_notification_filter_reports_its_shape() {
     let params = json!({"notifications":{"toolsListChanged":true,"resourceSubscriptions":[3]}});
     let error = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        crate::raw::Raw::of(&json!(1)),
+        &crate::raw::Raw::of(&json!(1)),
         0,
         |_| true,
     )

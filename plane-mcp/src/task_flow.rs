@@ -26,7 +26,6 @@
 //! It drives the `session` module's [`Call`] and sits beside it, outside the request-path module tree.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_contract::json::json;
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, LookupHit};
@@ -159,6 +158,41 @@ impl TaskCall {
             (Ack::Created, Some(task)) => tasks::task_result(&self.rpc_id, task.created()),
             _ => done(&self.rpc_id),
         }
+    }
+}
+
+/// The `data` of a refusal for a task that could not be started.
+#[derive(serde::Serialize)]
+struct Unavailable {
+    reason: &'static str,
+}
+
+const UNAVAILABLE: Unavailable = Unavailable {
+    reason: "task_unavailable",
+};
+
+/// `notifications/cancelled` for the call the runner sent. Members in byte order.
+#[derive(serde::Serialize)]
+struct Cancelled {
+    jsonrpc: &'static str,
+    method: &'static str,
+    params: CancelledParams,
+}
+
+/// Its params. Members in byte order.
+#[derive(serde::Serialize)]
+struct CancelledParams {
+    reason: &'static str,
+    #[serde(rename = "requestId")]
+    request_id: SlotRound,
+}
+
+/// The id a stdio call is sent under, `<slot>.<round>`, written as a string without building one.
+struct SlotRound(u64, u32);
+
+impl serde::Serialize for SlotRound {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{}.{}", self.0, self.1))
     }
 }
 
@@ -474,12 +508,10 @@ impl Mcp {
                         out,
                         &Refusal {
                             status: 503,
-                            id: Some(rpc_id.clone()),
+                            id: Some(rpc_id),
                             code: crate::codec::CODE_REFUSED,
                             message: "this task could not be started".into(),
-                            data: Some(crate::raw::Raw::of(
-                                &json!({ "reason": "task_unavailable" }),
-                            )),
+                            data: Some(crate::raw::Raw::of(&UNAVAILABLE)),
                         },
                     )
                 }
@@ -595,12 +627,10 @@ impl Mcp {
         let Ok(random) = h.random::<16>() else {
             let refusal = Refusal {
                 status: 503,
-                id: Some(admitted.id.clone()),
+                id: Some(admitted.id),
                 code: crate::codec::CODE_REFUSED,
                 message: "this task could not be started".into(),
-                data: Some(crate::raw::Raw::of(
-                    &json!({ "reason": "task_unavailable" }),
-                )),
+                data: Some(crate::raw::Raw::of(&UNAVAILABLE)),
             };
             return s.refuse(out, &refusal);
         };
@@ -627,12 +657,10 @@ impl Mcp {
                 Err(bytes) => {
                     let refusal = Refusal {
                         status: 503,
-                        id: Some(admitted.id.clone()),
+                        id: Some(admitted.id),
                         code: crate::codec::CODE_REFUSED,
                         message: tasks::not_kept("ask", bytes).into(),
-                        data: Some(crate::raw::Raw::of(
-                            &json!({ "reason": "task_unavailable" }),
-                        )),
+                        data: Some(crate::raw::Raw::of(&UNAVAILABLE)),
                     };
                     return s.refuse(out, &refusal);
                 }
@@ -682,11 +710,9 @@ impl Mcp {
     ) -> Result<(), Fail> {
         self.write_minted(s, out)?;
         wire::forward(out, &admitted.entry.server, false)?;
-        wire::audit(
-            out,
-            plane::AUDIT_APPLIED,
-            "mcp_tool.call",
-            &format!("mcp_tool:{}", admitted.entry.namespaced),
+        crate::keybuf::with(
+            format_args!("mcp_tool:{}", admitted.entry.namespaced),
+            |resource| wire::audit(out, plane::AUDIT_APPLIED, "mcp_tool.call", resource),
         )?;
         s.admitted = Some(admitted.clone());
         s.stage = Stage::Forwarded;
@@ -848,14 +874,14 @@ impl Mcp {
         t.settling = true;
         wire::up_cut(out)?;
         if s.channel == Channel::Calling {
-            let cancelled = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": {
-                    "requestId": format!("{}.{}", s.slot, s.round),
-                    "reason": "the task was cancelled",
+            let cancelled = Cancelled {
+                jsonrpc: "2.0",
+                method: "notifications/cancelled",
+                params: CancelledParams {
+                    reason: "the task was cancelled",
+                    request_id: SlotRound(s.slot, s.round),
                 },
-            });
+            };
             self.channel_send(out, &cancelled, plane::MSG_TEXT)?;
         }
         wire::finish(out)?;

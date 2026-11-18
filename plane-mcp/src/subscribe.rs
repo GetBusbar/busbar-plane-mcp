@@ -240,7 +240,7 @@ impl Listen {
     /// Too many uris, or nothing deliverable for this caller.
     pub fn open(
         params: Option<&crate::raw::Raw>,
-        id: Raw,
+        id: &Raw,
         now_ns: u64,
         entitled: impl Fn(&str) -> bool,
     ) -> Result<Self, Value> {
@@ -254,12 +254,12 @@ impl Listen {
                     elements(uris).is_some_and(|mut uris| uris.all(|u| u.first() == Some(&b'"')))
                 });
             if !valid {
-                return Err(invalid(&id, "`params.notifications` must be an object with boolean list categories and an array of string resource subscriptions"));
+                return Err(invalid(id, "`params.notifications` must be an object with boolean list categories and an array of string resource subscriptions"));
             }
         }
         let (requested, distinct) = Filter::read(notifications, &entitled);
         if requested.resources.is_some() && distinct > MAX_SUBSCRIBED_URIS {
-            return Err(invalid(&id, TOO_MANY_URIS));
+            return Err(invalid(id, TOO_MANY_URIS));
         }
         let accepted = Filter {
             lists: requested.lists,
@@ -276,7 +276,7 @@ impl Listen {
                  to say.",
             ));
         }
-        let id = tree_of(&id);
+        let id = tree_of(id);
         let meta = json!({ SUBSCRIPTION_ID: id });
         Ok(Listen {
             id,

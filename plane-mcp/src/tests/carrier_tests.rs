@@ -259,7 +259,7 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
     let mut listen = Box::new(
         Listen::open(
             Some(&crate::raw::Raw::of(&params)),
-            crate::raw::Raw::of(&json!("sub")),
+            &crate::raw::Raw::of(&json!("sub")),
             0,
             |_| false,
         )
@@ -319,7 +319,7 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
         let listen = Box::new(
             Listen::open(
                 Some(&crate::raw::Raw::of(&params)),
-                crate::raw::Raw::of(&json!(n)),
+                &crate::raw::Raw::of(&json!(n)),
                 0,
                 |_| false,
             )
@@ -332,7 +332,7 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     let listen = Box::new(
         Listen::open(
             Some(&crate::raw::Raw::of(&params)),
-            crate::raw::Raw::of(&json!("late")),
+            &crate::raw::Raw::of(&json!("late")),
             0,
             |_| false,
         )
@@ -397,7 +397,7 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
         let mut listen = Box::new(
             Listen::open(
                 Some(&crate::raw::Raw::of(&params)),
-                crate::raw::Raw::of(&json!("sub")),
+                &crate::raw::Raw::of(&json!("sub")),
                 0,
                 |_| false,
             )
@@ -449,7 +449,7 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     let mut listen = Box::new(
         Listen::open(
             Some(&crate::raw::Raw::of(&params)),
-            crate::raw::Raw::of(&json!("sub")),
+            &crate::raw::Raw::of(&json!("sub")),
             0,
             |_| false,
         )
@@ -517,7 +517,7 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
     let mut listen = Box::new(
         Listen::open(
             Some(&crate::raw::Raw::of(&params)),
-            crate::raw::Raw::of(&json!("sub")),
+            &crate::raw::Raw::of(&json!("sub")),
             0,
             |_| false,
         )
