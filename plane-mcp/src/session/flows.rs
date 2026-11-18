@@ -60,6 +60,25 @@ pub(super) struct Ses {
 }
 
 impl Ses {
+    /// A request in a session, as `progress_to` sees it (tests).
+    #[cfg(test)]
+    pub(super) fn in_session() -> Self {
+        Ses {
+            id: String::new(),
+            carriage: Carriage::Endpoint,
+            header: None,
+            then: Then::Message,
+            message: None,
+            opening: None,
+            serving: true,
+            to_mailbox: false,
+            salt: String::new(),
+            seq: 0,
+            now_ns: 0,
+            stream: None,
+        }
+    }
+
     fn new(h: &Host, now_ns: u64) -> Self {
         Ses {
             id: String::new(),

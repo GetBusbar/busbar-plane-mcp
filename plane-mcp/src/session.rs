@@ -303,6 +303,8 @@ pub struct Call {
     /// One buffer the call's record writers reuse (a record's key and value joined for the host, a COMMIT's
     /// tail): made with the call, cleared by each writer, kept across its pieces, released with it.
     pub(crate) scratch: Vec<u8>,
+    /// The progress this call relays to its caller (live, when the caller asked): its own state and buffer.
+    pub(crate) progress: crate::call::ProgressRelay,
     /// The ask state a presented `requestState` names, once looked up.
     pub(crate) loaded: Option<(String, AskState)>,
     /// What the seal minted or redeemed deciding this call.
@@ -396,6 +398,7 @@ impl Call {
             trusts: Vec::new(),
             trusted: std::sync::Arc::default(),
             scratch: Vec::new(),
+            progress: crate::call::ProgressRelay::default(),
             loaded: None,
             minted: Vec::new(),
             redeemed: None,
@@ -472,6 +475,15 @@ impl Call {
             }
         } else if let Some(ses) = self.ses.as_mut().filter(|s| s.serving()) {
             ses.deliver(out, &mut self.scratch, status, body)
+        } else if self.progress.streaming() {
+            // The response began as an event stream with the first relayed progress message: the
+            // answer is its last event.
+            let event = self.progress.last_event(body);
+            if !event.is_empty() {
+                wire::body(out, event)?;
+            }
+            out.put(tag::END, &[])?;
+            Ok(())
         } else {
             wire::respond(out, status, "application/json", body)
         }
@@ -876,6 +888,7 @@ impl Plane for Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &call.body)?;
+        s.progress.sent(&call.body);
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
         // A member that refuses the stateless revision is climbed to with this request as the template.
         s.template = Some(template);
@@ -1131,6 +1144,21 @@ impl Plane for Mcp {
                     )?;
                 }
             }
+            // A member's progress on a call carries busbar's own token, `busbar-<slot>.<round>`: it goes
+            // to the attachment holding that slot and does not complete its ask (no DX_FINAL).
+            (Some("notifications/progress"), None) => {
+                let token = message.text_at("/params/progressToken");
+                if let Some(slot) = token.as_deref().and_then(crate::call::progress_slot) {
+                    out.put_pod(
+                        tag::DEMUX,
+                        &DemuxRec {
+                            slot,
+                            flags: 0,
+                            _r: 0,
+                        },
+                    )?;
+                }
+            }
             (Some("notifications/tools/list_changed"), None) => {
                 out.put_pod(
                     tag::DEMUX,
@@ -1167,6 +1195,77 @@ impl Plane for Mcp {
 
 fn is_notification(message: &Raw) -> bool {
     message.has("/method") && !message.has("/id")
+}
+
+/// Where this call's progress goes, or `None` when it has nowhere to go: the caller has its answer,
+/// the call is a task's, or the request is in a session.
+fn progress_to(s: &Call) -> Option<crate::call::ProgressTo> {
+    if s.responded || s.task.is_some() {
+        return None;
+    }
+    if s.line {
+        return (s.carrier != 0).then_some(crate::call::ProgressTo::Line(s.carrier));
+    }
+    if s.ses.is_some() {
+        return None;
+    }
+    Some(crate::call::ProgressTo::Stream)
+}
+
+/// One relayed message, written: a line on the caller's carrier, or one event of its response,
+/// which the first one begins.
+fn write_progress(
+    out: &mut Out<'_>,
+    to: crate::call::ProgressTo,
+    begun: &mut bool,
+    frame: &[u8],
+) -> Result<(), Fail> {
+    match to {
+        crate::call::ProgressTo::Line(carrier) => wire::emit(out, carrier, frame),
+        crate::call::ProgressTo::Stream => {
+            if !*begun {
+                wire::respond_stream(out)?;
+                *begun = true;
+            }
+            wire::body(out, frame)
+        }
+    }
+}
+
+/// The progress messages the member's event-stream answer has completed so far, relayed in order.
+fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    let Some(to) = progress_to(s) else {
+        return Ok(());
+    };
+    let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
+        return Ok(());
+    };
+    let mut begun = s.progress.streaming();
+    crate::call::progress_frames_bounded(&s.raw, &mut s.progress, caller, to, &mut |frame| {
+        write_progress(out, to, &mut begun, frame)
+    })?;
+    if begun {
+        s.progress.begin_stream();
+    }
+    Ok(())
+}
+
+/// One message of a stdio member that is a progress notification, relayed when it is this call's.
+fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    let Some(to) = progress_to(s) else {
+        return Ok(());
+    };
+    let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
+        return Ok(());
+    };
+    let mut begun = s.progress.streaming();
+    if let Some(frame) = s.progress.frame(message, caller, to) {
+        write_progress(out, to, &mut begun, frame)?;
+    }
+    if begun {
+        s.progress.begin_stream();
+    }
+    Ok(())
 }
 
 /// A REFUSAL record's status and text (a core decision, IF 8.6); 503 when the bytes are not one.
@@ -3032,6 +3131,7 @@ impl Mcp {
         };
         s.channel = Channel::Calling;
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
+        s.progress.sent(&call.body);
         out.put_pod_tail(
             tag::EX_MSG,
             &ExMsg {
@@ -3112,6 +3212,9 @@ impl Mcp {
             ));
             return crate::task_flow::end_task(s, out, end);
         }
+        if flags & plane::P_ERROR != 0 && s.progress.streaming() && !s.responded {
+            return self.fail_streaming(h, s, "the exchange with the member failed", out);
+        }
         if flags & plane::P_ERROR != 0 && !s.responded {
             s.failed = true;
             return wire::attempt(
@@ -3127,6 +3230,15 @@ impl Mcp {
         }
         if flags & plane::P_BODY != 0 {
             if s.raw.len().saturating_add(bytes.len()) > ANSWER_MAX {
+                if s.progress.streaming() {
+                    wire::up_cut(out)?;
+                    return self.fail_streaming(
+                        h,
+                        s,
+                        "the member's answer is larger than this deployment reads",
+                        out,
+                    );
+                }
                 s.failed = true;
                 return wire::attempt(
                     out,
@@ -3137,6 +3249,9 @@ impl Mcp {
                 );
             }
             s.raw.extend_from_slice(bytes);
+            if s.sse && s.status == 200 {
+                relay_stream(s, out)?;
+            }
         }
         if flags & plane::P_END != 0 {
             let raw = std::mem::take(&mut s.raw);
@@ -3178,6 +3293,9 @@ impl Mcp {
             let settled =
                 crate::call::upstream_failed(&admitted, "the member's channel failed mid-call");
             return self.conclude(h, s, &admitted, settled, 0, out);
+        }
+        if flags & plane::P_ERROR != 0 && s.progress.streaming() && !s.responded {
+            return self.fail_streaming(h, s, "the member's channel failed mid-call", out);
         }
         if flags & plane::P_ERROR != 0 && !s.responded {
             s.failed = true;
@@ -3231,6 +3349,13 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if matches!(
+            crate::client::peer::classify(bytes),
+            Some(crate::client::peer::ServerMessage::Notification(n))
+                if n.effect() == crate::client::peer::NotificationEffect::RelayProgress
+        ) {
+            return relay_message(s, bytes, out);
+        }
         let message = crate::codec::wire_json::parse(bytes).ok();
         let Some(message) = message.filter(|_| crate::client::peer::classify(bytes).is_some())
         else {
@@ -3444,6 +3569,26 @@ impl Mcp {
     /// What the call settled to, said to whoever holds its client: the client itself, or, for a call that
     /// already answered its client with a relayed child ask, the call that continues (`deliver`). A parked
     /// call is over once it has delivered a final answer.
+    /// The member failed after this call's answer began as an event stream: the failure is the
+    /// stream's last event, the call's own failure answer. The call is taken out and put back so
+    /// it is not copied; `conclude` reads it only through its parameter for a `Settled::Answer`.
+    fn fail_streaming(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        reason: &str,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        s.failed = true;
+        let Some(admitted) = s.admitted.take() else {
+            return Ok(());
+        };
+        let settled = crate::call::upstream_failed(&admitted, reason);
+        let done = self.conclude(h, s, &admitted, settled, 0, out);
+        s.admitted = Some(admitted);
+        done
+    }
+
     fn conclude(
         &self,
         h: &Host,
@@ -3666,6 +3811,43 @@ mod channel_record_tests {
         assert_eq!(key.text().unwrap(), "stdio-member");
         assert!(nested.next().is_none());
         assert!(records.next().is_none());
+    }
+}
+
+#[cfg(test)]
+mod progress_to_tests {
+    use super::*;
+    use crate::call::ProgressTo;
+
+    #[test]
+    fn a_stateless_http_caller_is_written_progress_as_its_response_stream() {
+        assert_eq!(
+            progress_to(&Call::new(false, String::new())),
+            Some(ProgressTo::Stream)
+        );
+    }
+
+    #[test]
+    fn a_line_caller_is_written_progress_on_its_carrier_and_only_with_one() {
+        let mut call = Call::new(true, String::new());
+        call.carrier = 7;
+        assert_eq!(progress_to(&call), Some(ProgressTo::Line(7)));
+        call.carrier = 0;
+        assert_eq!(progress_to(&call), None);
+    }
+
+    #[test]
+    fn a_session_caller_is_written_no_progress() {
+        let mut call = Call::new(false, String::new());
+        call.ses = Some(flows::Ses::in_session());
+        assert_eq!(progress_to(&call), None);
+    }
+
+    #[test]
+    fn a_caller_that_has_its_answer_is_written_no_progress() {
+        let mut call = Call::new(false, String::new());
+        call.responded = true;
+        assert_eq!(progress_to(&call), None);
     }
 }
 

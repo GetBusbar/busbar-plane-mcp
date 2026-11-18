@@ -204,6 +204,7 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &exchange.call.body)?;
+        s.progress.sent(&exchange.call.body);
         s.sent_bytes = s.sent_bytes.saturating_add(exchange.call.body.len() as u64);
         s.raw.clear();
         Ok(())
