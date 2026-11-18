@@ -19,10 +19,10 @@
 
 use std::borrow::Cow;
 
+use busbar_contract::json::{self, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::records::Out;
-use serde_json::Value;
 
 use crate::adapt::{self, Lowered};
 use crate::carrier::Live;
@@ -110,8 +110,7 @@ impl Mcp {
                 return self.line_answer(call, out, &crate::codec::json(&answer));
             }
         }
-        let stateless = message
-            .pointer("/params/_meta")
+        let stateless = json::pointer(message, "/params/_meta")
             .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))
             .is_some();
         if let Some(revision) = self.carriers.revision(carrier).filter(|_| !stateless) {

@@ -5,13 +5,13 @@
 //! session, the session's DELETE, the legacy `2024-11-05` event stream (a detached response that collects
 //! its answers from a mailbox of records). The rules and words are `sessions`; this writes the records.
 
+use busbar_contract::json::{self, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, CommittedRec, DetachRec, LookupHit, LookupRec, PlaneReq, Respond, SignalRec, WakeAt,
 };
 use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
-use serde_json::Value;
 
 use super::{wait, Call, Stage};
 use crate::answer::STATUS_ACCEPTED;
@@ -227,7 +227,7 @@ impl Mcp {
                     mint: true,
                     caps: value
                         .as_ref()
-                        .and_then(|v| v.pointer("/params/capabilities"))
+                        .and_then(|v| json::pointer(v, "/params/capabilities"))
                         .filter(|c| c.is_object())
                         .cloned(),
                 });
@@ -285,7 +285,7 @@ impl Mcp {
                 entitled.get(key).copied().unwrap_or(false)
             })
         };
-        let discovery = crate::answer::discover(&self.catalogue, &Value::Null, &admit);
+        let discovery = crate::answer::discover(&self.catalogue, &Value::new(), &admit);
         let Some(body) = sessions::initialize_answer(&opening.id, &discovery, opening.revision)
         else {
             return Self::unavailable(s, out, Some(opening.id));
@@ -560,14 +560,14 @@ impl Mcp {
     ) -> Result<(), Fail> {
         s.fields.retain(|(name, _)| !name.starts_with("mcp-"));
         if value.get("method").and_then(Value::as_str) == Some(crate::codec::METHOD_TOOLS_CALL) {
-            let schema = value
-                .pointer("/params/name")
+            let schema = json::pointer(&value, "/params/name")
                 .and_then(Value::as_str)
                 .and_then(|name| self.catalogue.tool(name))
                 .and_then(|entry| entry.input_schema.clone());
-            for (name, text) in
-                crate::adapt::param_mirror(schema.as_ref(), value.pointer("/params/arguments"))
-            {
+            for (name, text) in crate::adapt::param_mirror(
+                schema.as_ref(),
+                json::pointer(&value, "/params/arguments"),
+            ) {
                 s.fields.push((crate::cold::lower(&name), text));
             }
         }

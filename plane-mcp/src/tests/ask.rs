@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
 
 use super::*;
 use crate::tools_config::AskRoundCfg;
@@ -31,11 +31,14 @@ const MARK: &str = "sealed:";
 
 impl Seal for Plain {
     fn mint(&mut self, state: &AskState) -> Option<String> {
-        Some(format!("{MARK}{}", serde_json::to_string(state).ok()?))
+        Some(format!(
+            "{MARK}{}",
+            busbar_contract::json::to_string(state).ok()?
+        ))
     }
     fn open(&mut self, blob: &str) -> Result<AskState, Rejected> {
         let body = blob.strip_prefix(MARK).ok_or(Rejected::BadSignature)?;
-        serde_json::from_str(body).map_err(|_| Rejected::Malformed)
+        busbar_contract::json::parse_str(body).map_err(|_| Rejected::Malformed)
     }
     fn nonce(&mut self) -> Option<String> {
         self.next += 1;
@@ -47,16 +50,11 @@ impl Seal for Plain {
 }
 
 fn round(entries: &[(&str, &str)]) -> AskRoundCfg {
-    let map: serde_json::Map<String, Value> = entries
-        .iter()
-        .map(|(k, m)| {
-            (
-                (*k).to_string(),
-                json!({ "method": m, "params": { "message": "sure?" } }),
-            )
-        })
-        .collect();
-    serde_json::from_value(Value::Object(map)).expect("the operator's round reads")
+    let mut map = busbar_contract::json::Map::new();
+    for (k, m) in entries {
+        map.insert(k, json!({ "method": m, "params": { "message": "sure?" } }));
+    }
+    busbar_contract::json::from_value(&Value::from(map)).expect("the operator's round reads")
 }
 
 fn confirm() -> Vec<AskRoundCfg> {
@@ -155,7 +153,7 @@ fn the_exchange_asks_then_proceeds_once() {
     let sealed = seal.open(&request_state).expect("the minted state opens");
     assert_eq!((asks.len(), sealed.round), (1, 0));
     let body: Value =
-        serde_json::from_slice(&input_required_result(&json!(4), &asks, &request_state))
+        busbar_contract::json::parse(&input_required_result(&json!(4), &asks, &request_state))
             .expect("json");
     assert_eq!(body["result"]["resultType"], json!("input_required"));
     assert_eq!(
@@ -345,7 +343,7 @@ fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
         "message": "Confirm the transfer",
         "requestedSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } } },
     });
-    let rounds: Vec<AskRoundCfg> = serde_json::from_value(json!([
+    let rounds: Vec<AskRoundCfg> = busbar_contract::json::from_value(&json!([
         { "confirm": { "method": crate::tools_config::ASK_ELICITATION, "params": params.clone() } }
     ]))
     .expect("the operator's rounds read");
@@ -368,7 +366,7 @@ fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
     };
     assert_eq!(asks[0].params(), &params);
     let body: Value =
-        serde_json::from_slice(&input_required_result(&json!(1), &asks, &request_state))
+        busbar_contract::json::parse(&input_required_result(&json!(1), &asks, &request_state))
             .expect("json");
     assert_eq!(body["result"]["inputRequests"]["confirm"]["params"], params);
 }
@@ -448,7 +446,7 @@ fn the_relayed_result_keeps_the_upstreams_requests_verbatim() {
         "requestState": "theirs",
     });
     let body: Value =
-        serde_json::from_slice(&relayed_result(&json!(7), &upstream, "ours")).expect("json");
+        busbar_contract::json::parse(&relayed_result(&json!(7), &upstream, "ours")).expect("json");
     assert_eq!(body["id"], json!(7));
     assert_eq!(body["result"]["inputRequests"], upstream["inputRequests"]);
     assert_eq!(body["result"]["requestState"], json!("ours"));
@@ -463,7 +461,7 @@ fn child_leg() -> UpstreamLeg {
         child: Some(ChildLeg {
             launch: None,
             generation: 3,
-            wait: serde_json::json!(77),
+            wait: busbar_contract::json::json!(77),
             asks: vec![("srv-1".into(), json!("srv-1")), ("9".into(), json!(9))],
             work: Some("ab".repeat(16)),
         }),
@@ -597,7 +595,9 @@ fn the_streamed_digest_is_the_digest_of_the_whole_serialisation() {
     for v in &values {
         assert_eq!(
             digest_arguments(v),
-            busbar_contract::redacted::sha256_hex(&serde_json::to_vec(v).unwrap_or_default()),
+            busbar_contract::redacted::sha256_hex(
+                &busbar_contract::json::to_vec(v).unwrap_or_default()
+            ),
             "{v}"
         );
     }

@@ -6,7 +6,7 @@
 //! call's answer read off the stream; an address on another origin, a head that is no event stream and a
 //! stream that ends early leave the stateless answer standing.
 
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
 
 use super::*;
 use crate::client::compat::INITIALIZE_ID;
@@ -31,7 +31,7 @@ fn template() -> OutboundCall {
             ("mcp-protocol-version".to_owned(), "2026-07-28".to_owned()),
             ("mcp-method".to_owned(), "tools/call".to_owned()),
         ],
-        body: serde_json::to_vec(&body).expect("a request"),
+        body: busbar_contract::json::to_vec(&body).expect("a request"),
     }
 }
 
@@ -107,7 +107,7 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     assert_eq!(init.call.verb, "POST");
     assert_eq!(init.call.target, "/messages?sessionId=abc");
     assert_eq!(field(&init.call, "authorization"), Some("Bearer t"));
-    let body: Value = serde_json::from_slice(&init.call.body).unwrap();
+    let body: Value = busbar_contract::json::parse(&init.call.body).unwrap();
     assert_eq!(body["method"], "initialize");
     assert_eq!(body["params"]["protocolVersion"], "2024-11-05");
     // The POST's own answer is not the member's: it says nothing until the stream does.
@@ -116,13 +116,13 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     let initialized = sent(link.feed(&message(&offer())));
     assert_eq!(initialized.exchange, ladder::exchange::INITIALIZED);
     assert_eq!(initialized.call.target, "/messages?sessionId=abc");
-    let body: Value = serde_json::from_slice(&initialized.call.body).unwrap();
+    let body: Value = busbar_contract::json::parse(&initialized.call.body).unwrap();
     assert_eq!(body["method"], "notifications/initialized");
 
     let call = sent(link.posted(initialized.exchange, 202));
     assert_eq!(call.exchange, ladder::exchange::CALL);
     assert_eq!(call.call.target, "/messages?sessionId=abc");
-    let body: Value = serde_json::from_slice(&call.call.body).unwrap();
+    let body: Value = busbar_contract::json::parse(&call.call.body).unwrap();
     assert_eq!(body["method"], "tools/call");
     assert_eq!(body["id"], 4_000_000_001u64);
     assert!(
@@ -139,7 +139,7 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     assert_eq!(answer.status, 200);
     assert!(!answer.sse);
     assert_eq!(
-        serde_json::from_slice::<Value>(&answer.raw).unwrap(),
+        busbar_contract::json::parse_value(&answer.raw).unwrap(),
         result
     );
     assert!(link.over());

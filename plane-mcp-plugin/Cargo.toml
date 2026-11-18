@@ -27,9 +27,11 @@ busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
 busbar-plane-mcp-plugin = { path = ".", features = ["dropped-in"] }
-busbar-plugin-loader = { workspace = true }
 busbar-plugin-test = { workspace = true }
-serde_json = { workspace = true }
+# The plane port vocabulary and its codecs, as core's session task drives the port (`tests/flows.rs`).
+busbar-ports = { workspace = true }
+# The JSON facade the flows read and write the wire through.
+busbar-contract = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_MCP_CDYLIB"]

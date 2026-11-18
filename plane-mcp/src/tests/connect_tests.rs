@@ -5,9 +5,10 @@
 //! old door's wanted behaviour (what a caller must hold and say, what each verb answers), stated over the pure
 //! functions the `Plane` impl drives between its `CONNECT` intents. The grant itself is core's custody.
 
+use busbar_contract::json::json;
+use busbar_contract::json::JsonValueTrait as _;
 use busbar_plugin_abi::plane::{self, tag, ConnectAns};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
-use serde_json::json;
 
 use crate::connect::{
     after_grant, outcome, precheck, read_answer, request_tail, verb_of, Denied, Verb,
@@ -18,7 +19,7 @@ use crate::tool_ops::{
 };
 
 fn oauth() -> crate::tools_config::McpOAuthCfg {
-    serde_json::from_value(json!({
+    busbar_contract::json::from_value(&json!({
         "issuer": "https://auth.example",
         "resource": "https://fs.example/rpc",
         "client_id": "public-client",

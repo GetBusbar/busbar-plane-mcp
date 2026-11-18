@@ -11,11 +11,12 @@
 
 use super::{guard, ArgRefusal, ArgWhy};
 use super::{DEST_ALLOWED, DEST_INTERNAL, DEST_METADATA, DEST_OBFUSCATED};
+use busbar_contract::json::JsonValueTrait as _;
+use busbar_contract::json::{json, Value};
 use busbar_contract::net::{
     dns_name_is_internal, host_ip, host_is_cloud_metadata, ip_is_internal,
     is_alternate_ipv4_encoding,
 };
-use serde_json::{json, Value};
 
 #[test]
 fn schema_combinator_exhaustion_refuses_instead_of_dropping_host_declarations() {
@@ -1554,7 +1555,7 @@ fn every_gap_the_differential_review_found_is_refused() {
     let mut cases = 0usize;
     let mut allowed: Vec<String> = Vec::new();
     for &(literal, fields, class, closed_by) in REVIEW_GAPS {
-        let value: String = serde_json::from_str(literal)
+        let value: String = busbar_contract::json::parse_str(literal)
             .unwrap_or_else(|e| panic!("`{literal}` is not a JSON string literal: {e}"));
         for &field in fields {
             cases += 1;
@@ -1880,13 +1881,15 @@ fn schema_scope_index_shares_inherited_bases_and_bounds_expanded_identifiers() {
 
 #[test]
 fn property_key_bytes_count_toward_pattern_cross_product_work() {
-    let patterns: serde_json::Map<String, Value> =
-        (0..100).map(|i| (format!("^p{i}"), json!({}))).collect();
+    let mut patterns = busbar_contract::json::Map::new();
+    for i in 0..100 {
+        patterns.insert(&format!("^p{i}"), json!({}));
+    }
     let schema = json!({"patternProperties": patterns});
     assert!(guard(&schema, &json!({"plain": 1}), public()).is_ok());
-    let mut args = serde_json::Map::new();
-    args.insert("x".repeat(10_000), json!(1));
-    let error = guard(&schema, &Value::Object(args), public()).unwrap_err();
+    let mut args = busbar_contract::json::Map::new();
+    args.insert(&"x".repeat(10_000), json!(1));
+    let error = guard(&schema, &Value::from(args), public()).unwrap_err();
     assert_eq!(error.why, ArgWhy::WorkExceeded);
 }
 

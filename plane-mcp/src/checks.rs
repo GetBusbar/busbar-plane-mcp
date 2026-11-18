@@ -3,7 +3,7 @@
 
 //! THE STATELESS REVISION'S ENVELOPE CHECKS: `params._meta` and its required members, the mirrored
 //! request fields, and the revision the request names.
-use serde_json::Value;
+use busbar_contract::json::{JsonValueTrait as _, Value};
 
 use crate::codec::{
     name_source_of, CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_UNSUPPORTED_PROTOCOL_VERSION,

@@ -8,7 +8,8 @@
 //! published-name invariant (`validate_published_names`, read off the built `Catalogue`)
 //! and the Statement facts the root side reads the plane's words from.
 
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
+use busbar_contract::json::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _};
 
 use super::{namespaced, validate_published_names, ToolsCfg};
 use crate::client::jsonrpc::ServerAsk;
@@ -16,13 +17,13 @@ use crate::client::jsonrpc::ServerAsk;
 /// The section read by the grammar alone, as the door reads its settings (no rule spanning
 /// registrations): what one server's well-formedness is judged by.
 fn grammar(section: Value) -> Result<ToolsCfg, String> {
-    serde_json::from_value::<ToolsCfg>(section).map_err(|e| e.to_string())
+    busbar_contract::json::from_value::<ToolsCfg>(&section).map_err(|e| e.to_string())
 }
 
 /// The door's own `validate` over the whole section (what boot runs through the folded row).
 fn door_validate(section: &Value) -> Result<ToolsCfg, String> {
     crate::statement::test_support::read_tools_section(
-        &serde_json::to_vec(section).expect("a section serialises"),
+        &busbar_contract::json::to_vec(section).expect("a section serialises"),
     )
 }
 
@@ -176,9 +177,10 @@ fn sampling_bounds_grammar_defaults_round_trips_and_refuses() {
         b.max_prompt_bytes, 65536,
         "an unwritten key keeps its default"
     );
-    let again: super::SamplingBoundsCfg =
-        serde_json::from_value(serde_json::to_value(b).expect("public bounds serialize"))
-            .expect("public bounds round trip");
+    let again: super::SamplingBoundsCfg = busbar_contract::json::from_value(
+        &busbar_contract::json::to_value(b).expect("public bounds serialize"),
+    )
+    .expect("public bounds round trip");
     assert_eq!(again, b);
     assert_eq!(d, super::SamplingBoundsCfg::default());
     assert_ne!(b, super::SamplingBoundsCfg::default());
@@ -406,7 +408,7 @@ fn ordinary_published_names_keep_their_non_oauth_spelling() {
         section["fs"]
             .as_object_mut()
             .unwrap()
-            .remove("token_exchange");
+            .remove(&"token_exchange");
         let cfg = door_validate(&section)
             .expect("an ordinary MCP published name need not be an OAuth scope token");
         assert_eq!(published_names(&cfg), vec![published.to_string()]);
@@ -566,7 +568,7 @@ fn a_servers_timeout_bounds_the_doors_own_fetches_and_the_kernel_owns_its_judgem
             "tools_allow": { "read_file": {} },
         });
         if let (Some(s), Some(extra)) = (s.as_object_mut(), extra.as_object()) {
-            s.extend(extra.clone());
+            s.append(&mut extra.clone());
         }
         s
     };
@@ -766,7 +768,7 @@ fn a_member_tls_bundle_keeps_public_material_and_legacy_client_identity_separate
         let def = &cfg.servers["fs"];
         assert_eq!(def.tls.as_ref().unwrap().ca_cert_pem, public_material);
         assert_eq!(def.client_identity.is_some(), with_identity);
-        let encoded = serde_json::to_value(def.tls.as_ref().unwrap()).unwrap();
+        let encoded = busbar_contract::json::to_value(def.tls.as_ref().unwrap()).unwrap();
         assert_eq!(encoded["ca_cert_pem"], public_material);
         assert!(encoded.get("client_identity").is_none());
     }
@@ -826,9 +828,10 @@ fn refusal_of(extra: Value) -> String {
         "tools_allow": { "read_file": {} },
     });
     if let (Some(s), Some(extra)) = (s.as_object_mut(), extra.as_object()) {
-        s.extend(extra.clone());
+        s.append(&mut extra.clone());
     }
-    let def: super::McpServerDefCfg = serde_json::from_value(s).expect("the shape reads");
+    let def: super::McpServerDefCfg =
+        busbar_contract::json::from_value(&s).expect("the shape reads");
     super::validate_server("canary", &def).expect_err("the registration is refused")
 }
 
@@ -1146,8 +1149,11 @@ fn audit_prompt_content_refuses_unknown_keys() {
 
 #[test]
 fn pinned_schema_rejects_invalid_header_annotations_at_configuration_time() {
-    for annotation in [serde_json::json!(true), serde_json::json!("bad name")] {
-        let section = serde_json::json!({"s":{"url":"https://example.com/mcp","pin":{"mechanism":"unpinned"},
+    for annotation in [
+        busbar_contract::json::json!(true),
+        busbar_contract::json::json!("bad name"),
+    ] {
+        let section = busbar_contract::json::json!({"s":{"url":"https://example.com/mcp","pin":{"mechanism":"unpinned"},
             "tools_allow":{"t":{"input_schema":{"properties":{"target":{"x-mcp-header":annotation}}}}}}});
         assert!(
             crate::statement::test_support::read_tools_section(section.to_string().as_bytes())

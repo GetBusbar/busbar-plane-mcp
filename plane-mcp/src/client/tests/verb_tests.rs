@@ -5,6 +5,7 @@
 //! against a list in a comment.
 
 use super::super::verb::UpstreamVerb;
+use busbar_contract::json::JsonValueTrait as _;
 
 /// `all()` IS ONE INSTANCE OF EVERY VARIANT, not most of them.
 #[test]
@@ -41,8 +42,8 @@ fn notifications_carry_no_id_and_requests_do() {
     let mut notifications = 0;
     for verb in UpstreamVerb::all() {
         let request = verb.build("https://u.example.com/mcp", 42, None);
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("the body is JSON");
+        let body: busbar_contract::json::Value =
+            busbar_contract::json::parse(&request.body).expect("the body is JSON");
         assert_eq!(
             body["jsonrpc"],
             "2.0",
@@ -83,7 +84,8 @@ fn notifications_carry_no_id_and_requests_do() {
 fn every_verb_carries_the_required_meta() {
     for verb in UpstreamVerb::all() {
         let request = verb.build("https://u.example.com/mcp", 1, None);
-        let body: serde_json::Value = serde_json::from_slice(&request.body).expect("json");
+        let body: busbar_contract::json::Value =
+            busbar_contract::json::parse(&request.body).expect("json");
         let meta = &body["params"]["_meta"];
         assert!(
             meta.is_object(),
@@ -162,6 +164,6 @@ fn initialization_requests_a_supported_session_revision() {
     }
     .build("", 1, None)
     .body;
-    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let value: busbar_contract::json::Value = busbar_contract::json::parse(&body).unwrap();
     assert_eq!(value["params"]["protocolVersion"], "2025-11-25");
 }

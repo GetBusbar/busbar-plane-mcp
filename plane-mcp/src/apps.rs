@@ -4,10 +4,12 @@
 //! MCP Apps 2026-01-26 gateway policy. Rendering and app/model origin enforcement belong to
 //! the authenticated downstream host. Nothing in this module treats visibility as identity.
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
 #[cfg(test)]
-use serde_json::json;
-use serde_json::Value;
+use busbar_contract::json::json;
+use busbar_contract::json::{
+    JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
+};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -158,11 +160,11 @@ pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Val
         return Ok(None);
     };
     let obj = meta.as_object().ok_or("Tool _meta must be an object")?;
-    let flat = obj.get("ui/resourceUri");
+    let flat = obj.get(&"ui/resourceUri");
     if flat.is_some() && !legacy {
         return Err("Deprecated UI metadata requires explicit compatibility opt-in".into());
     }
-    let mut ui = obj.get("ui").cloned();
+    let mut ui = obj.get(&"ui").cloned();
     if ui.as_ref().is_some_and(|v| !v.is_object()) {
         return Err("Tool _meta.ui must be an object".into());
     }
@@ -175,7 +177,7 @@ pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Val
                 return Err("Conflicting UI resource URIs".into());
             }
         } else {
-            ui.get_or_insert_with(empty_object)["resourceUri"] = Value::String(uri.into());
+            ui.get_or_insert_with(empty_object)["resourceUri"] = Value::from(uri);
         }
     }
     let Some(mut ui) = ui else {
@@ -184,7 +186,7 @@ pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Val
     let obj = ui
         .as_object_mut()
         .ok_or("Tool _meta.ui must be an object")?;
-    if let Some(uri) = obj.get("resourceUri") {
+    if let Some(uri) = obj.get(&"resourceUri") {
         validate_uri(uri.as_str().ok_or("UI resourceUri must be a string")?)?;
     }
     let visibility = obj
@@ -244,7 +246,7 @@ pub(crate) fn digest(
     normalized
         .as_object_mut()
         .expect("validated metadata")
-        .remove("ui/resourceUri");
+        .remove(&"ui/resourceUri");
     normalized["ui"] = ui.clone();
     let body = crate::cold::apps_digest_body(name, description, schema, &ui, &normalized);
     Ok(crate::cold::fmt(format_args!(
@@ -258,12 +260,12 @@ pub(crate) fn security_metadata(ui: &Value) -> Result<(), String> {
         .as_object()
         .ok_or("Resource _meta.ui must be an object")?;
     for (key, value) in obj {
-        match key.as_str() {
+        match key {
             "csp" => {
                 let csp = value.as_object().ok_or("UI CSP must be an object")?;
                 for (key, domains) in csp {
                     if !matches!(
-                        key.as_str(),
+                        key,
                         "connectDomains" | "resourceDomains" | "frameDomains" | "baseUriDomains"
                     ) {
                         return Err("Unknown CSP directive".into());
@@ -296,7 +298,7 @@ pub(crate) fn security_metadata(ui: &Value) -> Result<(), String> {
                     .ok_or("UI permissions must be an object")?
                 {
                     if !matches!(
-                        key.as_str(),
+                        key,
                         "camera" | "microphone" | "geolocation" | "clipboardWrite"
                     ) || value.as_object().is_none_or(|v| !v.is_empty())
                     {
@@ -346,11 +348,13 @@ pub(crate) fn resource_result(
     {
         return Err("UI read returned an unexpected URI or MIME type".into());
     }
-    let bytes: std::borrow::Cow<'_, [u8]> = match (content.get("text"), content.get("blob")) {
-        (Some(Value::String(text)), None) if text.len() <= cfg.max_resource_bytes => {
+    let text = content.get("text").map(Value::as_str);
+    let blob = content.get("blob").map(Value::as_str);
+    let bytes: std::borrow::Cow<'_, [u8]> = match (text, blob) {
+        (Some(Some(text)), None) if text.len() <= cfg.max_resource_bytes => {
             std::borrow::Cow::Borrowed(text.as_bytes())
         }
-        (None, Some(Value::String(blob)))
+        (None, Some(Some(blob)))
             if blob.len()
                 <= cfg
                     .max_resource_bytes

@@ -4,7 +4,7 @@
 //! The line carrier's meanings: the fields a body implies, the stdio-era verbs, busbar's
 //! own asks issued in order and their retry, and what a line that answers busbar is.
 
-use serde_json::json;
+use busbar_contract::json::json;
 
 use super::*;
 
@@ -87,11 +87,13 @@ fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_t
         "requestState": "sealed"
     });
     let mut ask = LiveAsk::of(original, b"{}".to_vec(), &result, 0).expect("a round");
-    let first: Value = serde_json::from_slice(&ask.issue(10).expect("the first ask")).unwrap();
+    let first: Value =
+        busbar_contract::json::parse(&ask.issue(10).expect("the first ask")).unwrap();
     assert_eq!(first["id"], "busbar:10");
     assert_eq!(first["method"], "elicitation/create");
     ask.answered(json!({ "action": "accept" }));
-    let second: Value = serde_json::from_slice(&ask.issue(11).expect("the second ask")).unwrap();
+    let second: Value =
+        busbar_contract::json::parse(&ask.issue(11).expect("the second ask")).unwrap();
     assert_eq!(second["method"], "roots/list");
     ask.answered(json!({ "roots": [] }));
     assert!(ask.issue(12).is_none(), "the round is spent");
@@ -151,7 +153,7 @@ fn initialize_negotiates_a_session_revision() {
 fn an_upstream_ask_without_params_remains_without_params() {
     let result = json!({"inputRequests":{"a":{"method":"roots/list"}},"requestState":"sealed"});
     let mut live = LiveAsk::of(json!({"params":{}}), b"{}".to_vec(), &result, 0).unwrap();
-    let request: Value = serde_json::from_slice(&live.issue(1).unwrap()).unwrap();
+    let request: Value = busbar_contract::json::parse(&live.issue(1).unwrap()).unwrap();
     assert_eq!(request["method"], "roots/list");
     assert!(
         request.get("params").is_none(),
@@ -159,8 +161,8 @@ fn an_upstream_ask_without_params_remains_without_params() {
     );
     let explicit = json!({"inputRequests":{"a":{"method":"roots/list","params":null}},"requestState":"sealed"});
     let mut live = LiveAsk::of(json!({"params":{}}), Vec::new(), &explicit, 0).unwrap();
-    let request: Value = serde_json::from_slice(&live.issue(2).unwrap()).unwrap();
-    assert_eq!(request.get("params"), Some(&Value::Null));
+    let request: Value = busbar_contract::json::parse(&live.issue(2).unwrap()).unwrap();
+    assert_eq!(request.get("params"), Some(&Value::new()));
 }
 
 #[test]

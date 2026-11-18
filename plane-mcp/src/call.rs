@@ -22,7 +22,9 @@
 
 use std::borrow::Cow;
 
-use serde_json::{Map, Value};
+use busbar_contract::json::{
+    self, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
+};
 
 use crate::answer::TASKS_EXTENSION_ID;
 use crate::catalogue::{complete, granted, Catalogue, ToolEntry};
@@ -357,7 +359,7 @@ pub fn client_capabilities(params: Option<&Value>) -> Value {
         .and_then(|p| p.get("_meta"))
         .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
         .cloned()
-        .unwrap_or(Value::Null)
+        .unwrap_or_default()
 }
 
 /// Whether the caller's `_meta` client capabilities declare the tasks extension.
@@ -657,22 +659,20 @@ pub fn admit_trusted(
         crate::ask::AskDecision::Answered(answers) => answered = Some(answers),
 
         crate::ask::AskDecision::Relayed(leg) => {
-            if let (Some(own), Some(merged)) = (leg.answers, arguments.as_object_mut()) {
-                for (key, value) in own {
-                    merged.insert(key, value);
-                }
+            if let (Some(mut own), Some(merged)) = (leg.answers, arguments.as_object_mut()) {
+                merged.append(&mut own);
             }
             let mut continuation = Map::new();
             if let Some(responses) = params.and_then(|p| p.get("inputResponses")) {
-                continuation.insert(crate::cold::text("inputResponses"), responses.clone());
+                continuation.insert("inputResponses", responses.clone());
             }
             if let Some(state) = leg.state {
-                continuation.insert(crate::cold::text("requestState"), state);
+                continuation.insert("requestState", state.as_str());
             }
             relay = Some(Box::new(RelayedRetry {
                 member: leg.member,
                 round: leg.round,
-                continuation: Value::Object(continuation),
+                continuation: Value::from(continuation),
                 child: leg.child,
             }));
         }
@@ -700,12 +700,9 @@ pub fn admit_trusted(
 
     if let Some(responses) = &answered {
         let sealed = arguments.as_object();
-        if let Some(offending) = responses.keys().find(|k| {
-            !entry
-                .ask_caller
-                .iter()
-                .any(|round| round.contains_key(k.as_str()))
-                || sealed.is_some_and(|o| o.contains_key(k.as_str()))
+        if let Some(offending) = responses.iter().map(|(k, _)| k).find(|k| {
+            !entry.ask_caller.iter().any(|round| round.contains_key(*k))
+                || sealed.is_some_and(|o| o.contains_key(k))
         }) {
             let message: String = crate::cold::owned!(
                 "the answer named `{offending}`, which is not one of the inputs `{}` \
@@ -720,7 +717,7 @@ pub fn admit_trusted(
         }
         if let Some(merged) = arguments.as_object_mut() {
             for (key, value) in responses {
-                merged.insert(key.clone(), value.clone());
+                merged.insert(key, value.clone());
             }
         }
         if let Some(message) = custom_param_mismatch(entry, &arguments, header) {
@@ -766,13 +763,13 @@ pub fn admit_trusted(
 /// BUSBAR'S OWN ANSWERS `admitted` goes out with: its arguments under the keys its tool's
 /// `ask_caller` rounds declare, as merged.
 #[must_use]
-pub fn own_answers(admitted: &AdmittedCall) -> Option<Map<String, Value>> {
+pub fn own_answers(admitted: &AdmittedCall) -> Option<Map> {
     let arguments = admitted.arguments.as_object()?;
-    let mut own: Map<String, Value> = Map::new();
+    let mut own = Map::new();
     for round in &admitted.entry.ask_caller {
         for key in round.keys() {
             if let Some(answer) = arguments.get(key) {
-                own.insert(key.clone(), answer.clone());
+                own.insert(key, answer.clone());
             }
         }
     }
@@ -805,7 +802,7 @@ pub fn judge_arguments(
             .and_then(|r| r.continuation.get("inputResponses"))
             .or(admitted.initial_input_responses.as_ref())
         {
-            crate::argguard::guard(&Value::Null, responses, |dest| judge(entry, dest))?;
+            crate::argguard::guard(&Value::new(), responses, |dest| judge(entry, dest))?;
         }
         Ok(scan)
     });
@@ -857,12 +854,14 @@ pub fn rewritten(request: &mut Value, rewrite: &[u8]) -> Option<()> {
                 continue;
             }
         };
-        let resolved = match candidate {
-            Value::Object(_) => Some(candidate.clone()),
-            Value::String(text) => crate::codec::wire_json::parse_str(text)
+        let resolved = if candidate.is_object() {
+            Some(candidate.clone())
+        } else if let Some(text) = candidate.as_str() {
+            crate::codec::wire_json::parse_str(text)
                 .ok()
-                .filter(Value::is_object),
-            _ => None,
+                .filter(Value::is_object)
+        } else {
+            None
         };
         arguments = resolved;
     }
@@ -871,7 +870,7 @@ pub fn rewritten(request: &mut Value, rewrite: &[u8]) -> Option<()> {
         return None;
     }
     let params = request.get_mut("params")?.as_object_mut()?;
-    params.insert(crate::cold::text("arguments"), arguments);
+    params.insert("arguments", arguments);
     Some(())
 }
 
@@ -1147,14 +1146,14 @@ pub(crate) fn progress_frames_bounded(raw: &[u8], limit: usize) -> Vec<Value> {
 #[must_use]
 pub fn upstream_ask_field(value: &Value) -> Option<&'static str> {
     let obj = value.as_object()?;
-    if obj.get("resultType").and_then(|v| v.as_str())
+    if obj.get(&"resultType").and_then(|v| v.as_str())
         == Some(crate::codec::RESULT_TYPE_INPUT_REQUIRED)
     {
         return Some("resultType");
     }
     ["inputRequests", "requestState"]
         .into_iter()
-        .find(|field| obj.contains_key(*field))
+        .find(|field| obj.contains_key(field))
 }
 
 /// A property path written as `a.b.c`.
@@ -1463,10 +1462,9 @@ pub fn leg_of(settled: &Settled, raw: &[u8], sse: bool, sent_id: impl Into<Value
             return Leg::Done(result);
         }
     }
-    let answer = crate::codec::wire_json::parse(body).unwrap_or(Value::Null);
-    let words = answer
-        .pointer("/error/message")
-        .or_else(|| answer.pointer("/result/content/0/text"))
+    let answer = crate::codec::wire_json::parse(body).unwrap_or_default();
+    let words = json::pointer(&answer, "/error/message")
+        .or_else(|| json::pointer(&answer, "/result/content/0/text"))
         .and_then(Value::as_str)
         .unwrap_or(&line.reason);
     let failed: String = crate::cold::owned!("{}", words);
@@ -1512,7 +1510,7 @@ fn judge_ask(
             server: server(),
             reason: crate::cold::text("inputRequests is not an object"),
         })?;
-    for request in requests.values() {
+    for (_, request) in requests {
         if !matches!(
             request.get("method").and_then(Value::as_str),
             Some(
@@ -1529,8 +1527,8 @@ fn judge_ask(
         }
     }
     if let Some(denied) = requests
-        .values()
-        .map(|r| wire::ServerAsk::of_method(r.get("method").and_then(Value::as_str)))
+        .iter()
+        .map(|(_, r)| wire::ServerAsk::of_method(r.get("method").and_then(Value::as_str)))
         .chain(std::iter::once(kind))
         .find(|k| !grants.allows(*k))
     {
@@ -1543,7 +1541,7 @@ fn judge_ask(
     judge_sampling_bounds(
         &admitted.entry.server,
         &def.map(|d| d.sampling_bounds).unwrap_or_default(),
-        requests.values(),
+        requests.iter().map(|(_, request)| request),
     )?;
     Ok(Settled::Relay {
         result: payload,
@@ -1599,12 +1597,12 @@ pub fn judge_sampling_bounds<'a>(
             .get("params")
             .and_then(Value::as_object)
             .ok_or_else(|| malformed("sampling params is not an object"))?;
-        let messages = match params.get("messages") {
+        let messages = match params.get(&"messages").map(Value::as_array) {
             None => None,
-            Some(Value::Array(messages)) => Some(messages),
-            Some(_) => return Err(malformed("sampling messages is not an array")),
+            Some(Some(messages)) => Some(messages),
+            Some(None) => return Err(malformed("sampling messages is not an array")),
         };
-        let count = messages.map_or(0, Vec::len);
+        let count = messages.map_or(0, |messages| messages.len());
         if count as u64 > u64::from(bounds.max_messages) {
             let refusal = refuse(
                 "max_messages",
@@ -1613,10 +1611,10 @@ pub fn judge_sampling_bounds<'a>(
             );
             return Err(refusal);
         }
-        let mut prompt_bytes = match params.get("systemPrompt") {
+        let mut prompt_bytes = match params.get(&"systemPrompt").map(Value::as_str) {
             None => 0,
-            Some(Value::String(prompt)) => prompt.len(),
-            Some(_) => return Err(malformed("sampling systemPrompt is not a string")),
+            Some(Some(prompt)) => prompt.len(),
+            Some(None) => return Err(malformed("sampling systemPrompt is not a string")),
         };
         for message in messages.into_iter().flatten() {
             if !message.is_object() {
@@ -1624,8 +1622,10 @@ pub fn judge_sampling_bounds<'a>(
             }
             let content = message.get("content");
             let parts: &[Value] = match content {
-                Some(Value::Array(parts)) => parts,
-                Some(one) => std::slice::from_ref(one),
+                Some(one) => match one.as_array() {
+                    Some(parts) => parts,
+                    None => std::slice::from_ref(one),
+                },
                 None => &[],
             };
             for part in parts {
@@ -1647,7 +1647,7 @@ pub fn judge_sampling_bounds<'a>(
             );
             return Err(refusal);
         }
-        if let Some(stops) = params.get("stopSequences") {
+        if let Some(stops) = params.get(&"stopSequences") {
             let stops = stops
                 .as_array()
                 .ok_or_else(|| malformed("sampling stopSequences is not an array"))?;
@@ -1677,7 +1677,7 @@ pub fn judge_sampling_bounds<'a>(
                 return Err(refusal);
             }
         }
-        if let Some(t) = params.get("temperature") {
+        if let Some(t) = params.get(&"temperature") {
             let temperature = t
                 .as_f64()
                 .filter(|v| v.is_finite())
@@ -1800,7 +1800,7 @@ const ENVELOPE_RESULT: &[u8] = b",\"jsonrpc\":\"2.0\",\"result\":";
 /// The member a relayed result that named no `resultType` opens with, up to its value.
 const RESULT_TYPE_OPENING: &[u8] = b"{\"resultType\":\"";
 
-/// The upstream's `result` member as it sits in `body` (an answer serde_json already read): its
+/// The upstream's `result` member as it sits in `body` (an answer the facade already read): its
 /// value's own bytes, found by the SDK's span scanner, never re-written.
 fn result_bytes(body: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(body).ok()?;

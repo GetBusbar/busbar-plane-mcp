@@ -4,7 +4,8 @@
 //! The stateless revision's envelope checks answer as the served engine does: the same order, the
 //! same codes and the same sentences.
 
-use serde_json::{json, Value};
+use busbar_contract::json::JsonValueMutTrait as _;
+use busbar_contract::json::{json, Value};
 
 use super::*;
 
@@ -64,7 +65,7 @@ fn a_well_formed_request_passes_every_check() {
 #[test]
 fn a_missing_meta_or_member_is_a_400_invalid_params_in_the_served_words() {
     let (mut v, f) = well_formed("tools/list");
-    v["params"].as_object_mut().unwrap().remove("_meta");
+    v["params"].as_object_mut().unwrap().remove(&"_meta");
     let r = check(&v, "tools/list", &f).unwrap_err();
     assert_eq!(r.code, -32602);
     assert!(r

@@ -14,11 +14,11 @@
 
 use std::collections::BTreeMap;
 
+use busbar_contract::json::{self, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, LookupHit};
 use busbar_plugin_abi::records::{Out, Records, Writer};
-use serde_json::Value;
 
 use super::{wait, Call, Stage};
 use crate::held::{self, Held};
@@ -227,7 +227,7 @@ impl Mcp {
             let heard = crate::codec::wire_json::parse(bytes).ok();
             let uri = heard
                 .as_ref()
-                .and_then(|m| m.pointer("/params/uri"))
+                .and_then(|m| json::pointer(m, "/params/uri"))
                 .and_then(Value::as_str);
             if let (Some(uri), Some(hc)) = (uri, s.hold.as_mut()) {
                 hc.held.hear(uri);

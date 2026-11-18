@@ -4,6 +4,7 @@
 //! MARKUP-NORMALISATION — asserted on the OUTPUT string, character by character.
 
 use super::normalise;
+use busbar_contract::json::JsonValueTrait as _;
 
 /// Strip the markup used by CVE-2025-54136-class tool poisoning while preserving its text.
 #[test]

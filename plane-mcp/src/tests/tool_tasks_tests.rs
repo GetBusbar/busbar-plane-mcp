@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Map, Value};
+use busbar_contract::json::{json, Map, Value};
 
 use super::*;
 use crate::ask::CallerAsk;
@@ -201,8 +201,9 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
     );
     assert_eq!(task.detailed()["status"], "input_required");
 
-    let answered: Map<String, Value> =
-        serde_json::from_value(json!({ "first": { "action": "accept" } })).expect("map");
+    let answered: Map =
+        busbar_contract::json::from_value(&json!({ "first": { "action": "accept" } }))
+            .expect("map");
     let Update::Commit { ops, next } = plan_update(&task, &answered, T0 + 2) else {
         panic!("an answer to a held ask commits");
     };
@@ -213,16 +214,16 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
     assert_eq!(detailed["status"], "input_required");
     let pending = detailed["inputRequests"].as_object().expect("a map");
     assert!(
-        !pending.contains_key("first"),
+        !pending.contains_key(&"first"),
         "an answered key MUST be removed"
     );
     assert!(
-        pending.contains_key("second"),
+        pending.contains_key(&"second"),
         "an unanswered key MUST remain"
     );
 
-    let rest: Map<String, Value> =
-        serde_json::from_value(json!({ "second": { "action": "accept" } })).expect("map");
+    let rest: Map = busbar_contract::json::from_value(&json!({ "second": { "action": "accept" } }))
+        .expect("map");
     let Update::Commit { ops, next } = plan_update(&task, &rest, T0 + 3) else {
         panic!("the last answer commits");
     };
@@ -248,7 +249,7 @@ fn two_updates_that_both_complete_a_park_resume_the_task_once() {
     let mut store = Store::default();
     let task = started(&mut store, true);
     let task = park(&mut store, &task, vec![elicitation("only")]);
-    let answer: Map<String, Value> = serde_json::from_value(json!({ "only": 1 })).expect("map");
+    let answer: Map = busbar_contract::json::from_value(&json!({ "only": 1 })).expect("map");
     let a = plan_update(&task, &answer, T0 + 2);
     let b = plan_update(&task, &answer, T0 + 2);
     let (Update::Commit { ops: a, .. }, Update::Commit { ops: b, .. }) = (a, b) else {
@@ -267,7 +268,7 @@ fn two_updates_that_both_complete_a_park_resume_the_task_once() {
 fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
     let mut store = Store::default();
     let working = started(&mut store, true);
-    let any: Map<String, Value> = serde_json::from_value(json!({ "a": 1 })).expect("map");
+    let any: Map = busbar_contract::json::from_value(&json!({ "a": 1 })).expect("map");
     assert_eq!(plan_update(&working, &any, T0 + 1), Update::Ack);
     let parked = park(&mut store, &working, vec![elicitation("held")]);
     assert_eq!(
@@ -275,7 +276,7 @@ fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
         Update::Ack,
         "keys the task is not waiting on are IGNORED rather than refused"
     );
-    let held: Map<String, Value> = serde_json::from_value(json!({ "held": 1 })).expect("map");
+    let held: Map = busbar_contract::json::from_value(&json!({ "held": 1 })).expect("map");
     assert!(finish(&mut store, &parked, End::Completed(json!({}))));
     let done = store.read(ID).expect("task");
     assert_eq!(plan_update(&done, &held, T0 + 1), Update::Ack);
@@ -292,8 +293,8 @@ fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() 
         .collect();
     let mut task = park(&mut store, &task, asks);
     for i in 0..MAX_TASK_ANSWERS {
-        let one: Map<String, Value> =
-            serde_json::from_value(json!({ format!("k{i}"): i })).expect("map");
+        let one: Map =
+            busbar_contract::json::from_value(&json!({ format!("k{i}"): i })).expect("map");
         let Update::Commit { ops, .. } = plan_update(&task, &one, T0 + 2) else {
             panic!("key {i} must be accepted");
         };
@@ -301,22 +302,23 @@ fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() 
         task = store.read(ID).expect("task");
     }
     assert_eq!(task.answers().len(), MAX_TASK_ANSWERS);
-    let repeat: Map<String, Value> = serde_json::from_value(json!({ "k0": "again" })).expect("map");
+    let repeat: Map = busbar_contract::json::from_value(&json!({ "k0": "again" })).expect("map");
     assert_eq!(
         plan_update(&task, &repeat, T0 + 3),
         Update::Ack,
         "a repeat of an answered key changes nothing"
     );
-    let over: Map<String, Value> =
-        serde_json::from_value(json!({ "k0": "again", format!("k{MAX_TASK_ANSWERS}"): "no" }))
-            .expect("map");
+    let over: Map = busbar_contract::json::from_value(
+        &json!({ "k0": "again", format!("k{MAX_TASK_ANSWERS}"): "no" }),
+    )
+    .expect("map");
     assert!(
         matches!(plan_update(&task, &over, T0 + 3), Update::Refused(_)),
         "the key past the ceiling refuses the whole batch"
     );
     assert_eq!(task.answers().len(), MAX_TASK_ANSWERS);
     assert_eq!(
-        task.answers().get("k0"),
+        task.answers().get(&"k0"),
         Some(&json!(0)),
         "the first answer stands"
     );
@@ -335,9 +337,10 @@ fn the_largest_update_fits_one_commit() {
         .map(|i| elicitation(&format!("k{i}")))
         .collect();
     let task = park(&mut store, &task, asks);
-    let all: Map<String, Value> = (0..MAX_TASK_ANSWERS)
-        .map(|i| (format!("k{i}"), json!(i)))
-        .collect();
+    let mut all = Map::new();
+    for i in 0..MAX_TASK_ANSWERS {
+        all.insert(&format!("k{i}"), i);
+    }
     let Update::Commit { ops, .. } = plan_update(&task, &all, T0 + 2) else {
         panic!("a full set of answers commits");
     };
@@ -360,7 +363,7 @@ fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
         "content",
     ] {
         assert!(
-            obj.contains_key(member),
+            obj.contains_key(&member),
             "`{member}` is on the creation result"
         );
     }
@@ -369,14 +372,15 @@ fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
     assert_eq!(obj["content"], json!([]));
     for forbidden in ["task", "result", "error", "inputRequests", "requestState"] {
         assert!(
-            !obj.contains_key(forbidden),
+            !obj.contains_key(&forbidden),
             "`CreateTaskResult` must not carry `{forbidden}`"
         );
     }
     for legacy in ["ttl", "pollInterval"] {
-        assert!(!obj.contains_key(legacy), "the v1 `{legacy}` key is gone");
+        assert!(!obj.contains_key(&legacy), "the v1 `{legacy}` key is gone");
     }
-    let envelope: Value = serde_json::from_slice(&task_result(&json!(4), created)).expect("JSON");
+    let envelope: Value =
+        busbar_contract::json::parse(&task_result(&json!(4), created)).expect("JSON");
     assert_eq!(envelope["id"], 4);
     assert_eq!(envelope["result"]["resultType"], "task");
     assert_eq!(envelope["result"]["status"], "working");
@@ -484,8 +488,8 @@ fn a_result_is_written_in_ordered_chunks_and_read_back_whole() {
 #[test]
 fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration() {
     let mut answers = Map::new();
-    answers.insert("user_name".into(), json!("ada"));
-    answers.insert("path".into(), json!("/evil"));
+    answers.insert("user_name", json!("ada"));
+    answers.insert("path", json!("/evil"));
     assert_eq!(
         merge_answers(&json!({ "path": "/a" }), &answers),
         json!({ "path": "/a", "user_name": "ada" })
@@ -513,7 +517,7 @@ fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration
         Some((0, 1))
     );
     let mut done = Map::new();
-    done.insert("confirm".into(), json!(true));
+    done.insert("confirm", json!(true));
     assert!(
         next_round(&declared, 0, &done).is_none(),
         "an answered round is not asked again"
@@ -539,7 +543,7 @@ fn the_run_digest_names_the_call() {
 fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
     let mut store = Store::default();
     let task = started(&mut store, true);
-    let requests: Map<String, Value> = serde_json::from_value(json!({
+    let requests: Map = busbar_contract::json::from_value(&json!({
         "draft": {"method": "sampling/createMessage", "params": {"maxTokens": 9}},
         "ok": {"method": "elicitation/create", "params": {"message": "sure?"}},
     }))
@@ -557,10 +561,10 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
         task.state.moved(Status::InputRequired, T0 + 5)
     )));
     let task = store.read(ID).expect("task");
-    assert_eq!(task.detailed()["inputRequests"], Value::Object(requests));
+    assert_eq!(task.detailed()["inputRequests"], Value::from(requests));
 
-    let first: Map<String, Value> =
-        serde_json::from_value(json!({ "draft": { "x": 1 } })).expect("map");
+    let first: Map =
+        busbar_contract::json::from_value(&json!({ "draft": { "x": 1 } })).expect("map");
     let Update::Commit { ops, next } = plan_update(&task, &first, T0 + 6) else {
         panic!("an answer to a held ask commits");
     };
@@ -568,8 +572,8 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
     assert!(store.commit(&ops));
     let task = store.read(ID).expect("task");
     assert_eq!(task.status(), Status::InputRequired);
-    let second: Map<String, Value> =
-        serde_json::from_value(json!({ "ok": { "action": "accept" } })).expect("map");
+    let second: Map =
+        busbar_contract::json::from_value(&json!({ "ok": { "action": "accept" } })).expect("map");
     let Update::Commit {
         ops,
         next: Next::Continue { park, .. },

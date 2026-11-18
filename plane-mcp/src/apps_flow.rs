@@ -12,8 +12,8 @@
 //! Rendering and app/model origin enforcement belong to the downstream host (`apps`); nothing here treats
 //! visibility as identity. The `Plane` impl (`session`) drives these between its intents.
 
+use busbar_contract::json::{self, json, JsonValueMutTrait as _, JsonValueTrait as _, Value};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 use crate::apps::{self, AppsCfg, Profile};
 use crate::client::jsonrpc::{parse_response_id, OutboundRequest, RpcOutcome};
@@ -110,11 +110,9 @@ pub(crate) fn project_list<'x>(
     generation: u64,
     tool_of: impl Fn(&str) -> Option<Listed<'x>>,
 ) -> Result<Rewritten, String> {
-    let mut wire: Value = serde_json::from_slice(body).map_err(|_| "Invalid Apps tool list")?;
+    let mut wire = json::parse_value(body).map_err(|_| "Invalid Apps tool list")?;
     let mut mappings = Vec::new();
-    if let Some(tools) = wire
-        .pointer_mut("/result/tools")
-        .and_then(Value::as_array_mut)
+    if let Some(tools) = json::pointer_mut(&mut wire, "/result/tools").and_then(Value::as_array_mut)
     {
         for tool in tools {
             let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_owned) else {
@@ -127,8 +125,8 @@ pub(crate) fn project_list<'x>(
                 continue;
             };
             if !profile.effective(listed.apps).enabled() {
-                meta.remove("ui");
-                meta.remove("ui/resourceUri");
+                meta.remove(&"ui");
+                meta.remove(&"ui/resourceUri");
                 continue;
             }
             let Some(mut ui) =
@@ -150,10 +148,10 @@ pub(crate) fn project_list<'x>(
                     &original,
                 )
                 .ok_or("The Apps resource could not be published.")?;
-                ui["resourceUri"] = uri.into();
+                ui["resourceUri"] = Value::from(uri.as_str());
             }
-            meta.insert("ui".to_owned(), ui);
-            meta.remove("ui/resourceUri");
+            meta.insert("ui", ui);
+            meta.remove(&"ui/resourceUri");
         }
     }
     Ok(Rewritten {
@@ -174,7 +172,7 @@ pub(crate) fn rewrite_reply(
     principal: &str,
     generation: u64,
 ) -> Result<Rewritten, String> {
-    let mut wire: Value = serde_json::from_slice(body).map_err(|_| "Invalid Apps tool reply")?;
+    let mut wire = json::parse_value(body).map_err(|_| "Invalid Apps tool reply")?;
     let mut mappings = Vec::new();
     let mut rewrite = |uri: &mut Value| -> Result<(), String> {
         let Some(original) = uri.as_str().filter(|u| u.starts_with("ui://")) else {
@@ -185,19 +183,19 @@ pub(crate) fn rewrite_reply(
         }
         let published = mapping_for(&mut mappings, principal, generation, server, tool, original)
             .ok_or("The Apps resource could not be published.")?;
-        *uri = published.into();
+        *uri = Value::from(published.as_str());
         Ok(())
     };
     if let Some(result) = wire.get_mut("result") {
         if let Some(meta) = result.get_mut("_meta").and_then(Value::as_object_mut) {
             if !enabled {
-                meta.remove("ui");
-                meta.remove("ui/resourceUri");
+                meta.remove(&"ui");
+                meta.remove(&"ui/resourceUri");
             } else {
-                if meta.contains_key("ui/resourceUri") {
+                if meta.contains_key(&"ui/resourceUri") {
                     return Err("Flat result UI metadata is unsupported".into());
                 }
-                if let Some(uri) = meta.get_mut("ui").and_then(|u| u.get_mut("resourceUri")) {
+                if let Some(uri) = meta.get_mut(&"ui").and_then(|u| u.get_mut("resourceUri")) {
                     rewrite(uri)?;
                 }
             }
@@ -206,7 +204,7 @@ pub(crate) fn rewrite_reply(
             if !enabled {
                 content.retain(|c| {
                     !c.get("uri")
-                        .or_else(|| c.pointer("/resource/uri"))
+                        .or_else(|| json::pointer(c, "/resource/uri"))
                         .and_then(Value::as_str)
                         .is_some_and(|u| u.starts_with("ui://"))
                 });
@@ -219,7 +217,7 @@ pub(crate) fn rewrite_reply(
                             }
                         }
                         Some("resource") => {
-                            if let Some(uri) = item.pointer_mut("/resource/uri") {
+                            if let Some(uri) = json::pointer_mut(item, "/resource/uri") {
                                 rewrite(uri)?;
                             }
                         }

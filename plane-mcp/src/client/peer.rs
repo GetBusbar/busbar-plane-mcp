@@ -18,6 +18,7 @@
 
 use super::jsonrpc::{ServerAsk, ServerRequestGrants};
 use crate::codec::CODE_METHOD_NOT_FOUND;
+use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 use busbar_contract::jsonrpc::error_body;
 
 /// The code an authority ask busbar will not relay is refused with: a policy answer, not `-32601`.
@@ -33,7 +34,7 @@ pub enum ServerMessage {
     /// A request busbar recognises. MUST be answered.
     Request {
         /// The request's JSON-RPC id, echoed on the reply.
-        id: serde_json::Value,
+        id: Value,
         /// Which of the four requests it is.
         verb: ServerRequestVerb,
     },
@@ -41,7 +42,7 @@ pub enum ServerMessage {
     /// leaves the child blocked on a reply that never comes.
     UnknownRequest {
         /// The request's JSON-RPC id, echoed on the `-32601` reply.
-        id: serde_json::Value,
+        id: Value,
         /// The method name as the peer sent it.
         method: String,
     },
@@ -131,17 +132,17 @@ impl ServerNotification {
 ///
 /// A known notification method is a notification whatever `id` holds; anything else is a request
 /// exactly when the `id` MEMBER is present (a `null` id is still a request, and is answered).
-pub fn classify(value: &serde_json::Value) -> Option<ServerMessage> {
+pub fn classify(value: &Value) -> Option<ServerMessage> {
     let obj = value.as_object()?;
 
-    if obj.contains_key("result") || obj.contains_key("error") {
+    if obj.contains_key(&"result") || obj.contains_key(&"error") {
         return None;
     }
-    let method = obj.get("method").and_then(|m| m.as_str())?;
+    let method = obj.get(&"method").and_then(|m| m.as_str())?;
     if let Some(n) = notification_of(method) {
         return Some(ServerMessage::Notification(n));
     }
-    let Some(id) = obj.get("id").cloned() else {
+    let Some(id) = obj.get(&"id").cloned() else {
         let method: String = crate::cold::text(method);
         return Some(ServerMessage::UnknownNotification(method));
     };
@@ -183,11 +184,11 @@ fn request_of(method: &str) -> Option<ServerRequestVerb> {
 /// refusal. `None` for a granted ask: it is the caller's to answer. The grants are read
 /// at the moment of the decision, so a revocation bites on the next message.
 pub fn answer(
-    id: &serde_json::Value,
+    id: &Value,
     verb: ServerRequestVerb,
     grants: &ServerRequestGrants,
     server: &str,
-) -> Option<serde_json::Value> {
+) -> Option<Value> {
     let Some(ask) = verb.ask() else {
         return Some(crate::cold::empty_result(id));
     };
@@ -205,7 +206,7 @@ pub fn answer(
 }
 
 /// A REFUSAL of an ask of the child's own: `-32001`, `message`, and the audit reason word in `data`.
-pub fn refused(id: &serde_json::Value, reason: &str, message: &str) -> serde_json::Value {
+pub fn refused(id: &Value, reason: &str, message: &str) -> Value {
     let data = crate::cold::object1("reason", crate::cold::string(reason));
     let id = id.clone();
     error_body(id, ASK_REFUSED, message, Some(data))
@@ -213,7 +214,7 @@ pub fn refused(id: &serde_json::Value, reason: &str, message: &str) -> serde_jso
 
 /// The `-32601` a child gets for a request busbar does not implement: answered, never dropped (a
 /// dropped request is a child blocked on a reply forever).
-pub fn method_not_found(id: &serde_json::Value, method: &str) -> serde_json::Value {
+pub fn method_not_found(id: &Value, method: &str) -> Value {
     let message: String = crate::cold::fmt(format_args!(
         "busbar's MCP client leg does not implement `{method}`; it answers `ping` and gates \
          `roots/list`, `sampling/createMessage` and `elicitation/create` on the operator's \

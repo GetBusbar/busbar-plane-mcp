@@ -12,7 +12,7 @@
 //! credential, the pin and the dial are core's on every one. Pure: it reads what each exchange answered and
 //! says what is sent next, or which answer is the call's.
 
-use serde_json::Value;
+use busbar_contract::json::{JsonValueTrait as _, Value};
 
 use crate::call::OutboundCall;
 use crate::client::compat::{self, EventReader};
@@ -126,7 +126,7 @@ impl Link {
         let call_id = crate::codec::wire_json::parse(&template.body)
             .ok()
             .and_then(|body| body.get("id").cloned())
-            .unwrap_or(Value::Null);
+            .unwrap_or_default();
         Link {
             stage: Stage::Opening,
             reader: EventReader::new(EVENT_MAX),

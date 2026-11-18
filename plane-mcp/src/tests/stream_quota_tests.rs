@@ -45,7 +45,7 @@ fn a_streams_place_is_released_when_it_ends() {
 
 #[test]
 fn the_refusal_is_a_429_that_names_the_quota() {
-    let refusal = refusal(Some(serde_json::json!(7)));
+    let refusal = refusal(Some(busbar_contract::json::json!(7)));
     assert_eq!(refusal.status, 429);
     assert_eq!(refusal.data.as_ref().unwrap()["reason"], "stream_quota");
 }
@@ -65,7 +65,7 @@ fn the_instance_holds_at_most_its_cap_across_owners() {
         streams.hold("alice").is_none(),
         "for an owner under its own quota too"
     );
-    let refused = streams.refusal_for("dave", Some(serde_json::json!(1)));
+    let refused = streams.refusal_for("dave", Some(busbar_contract::json::json!(1)));
     assert_eq!(refused.status, 503);
     assert_eq!(refused.data.as_ref().unwrap()["reason"], "stream_cap");
     assert_eq!(streams.held(), 3, "none was ended for it");

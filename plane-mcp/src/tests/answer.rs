@@ -3,7 +3,8 @@
 
 //! Each arrival is answered here or sent on, and what is answered here is the served engine's.
 
-use serde_json::{json, Value};
+use busbar_contract::json::JsonContainerTrait as _;
+use busbar_contract::json::{json, Value};
 
 use super::*;
 use crate::tests::everyone;
@@ -59,7 +60,7 @@ fn run(method: &str, params: Value) -> Answer {
 
 fn body(a: &Answer) -> Value {
     match a {
-        Answer::Here { body, .. } => serde_json::from_slice(body).expect("a document"),
+        Answer::Here { body, .. } => busbar_contract::json::parse(body).expect("a document"),
         Answer::Far => panic!("answered elsewhere"),
     }
 }
@@ -143,13 +144,13 @@ fn resources_without_display_names_still_render_protocol_names() {
     let cfg = crate::statement::test_support::read_tools_section(br#"{"only":{"url":"https://mcp.example","pin":{"mechanism":"unpinned"},"resources_allow":{"file:///readme":{"text":"x"}},"resource_templates_allow":{"file:///{id}":{"text":"{id}"}}}}"#).unwrap();
     let cat = Catalogue::build(1, &cfg);
     let resources: Value =
-        serde_json::from_slice(&cat.resources_list(&json!(1), &everyone)).unwrap();
+        busbar_contract::json::parse(&cat.resources_list(&json!(1), &everyone)).unwrap();
     assert_eq!(
         resources["result"]["resources"][0]["name"],
         "file:///readme"
     );
     let templates: Value =
-        serde_json::from_slice(&cat.resource_templates_list(&json!(1), &everyone)).unwrap();
+        busbar_contract::json::parse(&cat.resource_templates_list(&json!(1), &everyone)).unwrap();
     assert_eq!(
         templates["result"]["resourceTemplates"][0]["name"],
         "file:///{id}"
@@ -237,7 +238,7 @@ fn discovery_includes_a_server_that_only_publishes_resource_templates() {
         &crate::statement::test_support::read_tools_section(section).unwrap(),
     );
     let bytes = discover_visible(&catalogue, &json!(1), &everyone, |_| false);
-    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let value: Value = busbar_contract::json::parse(&bytes).unwrap();
     assert_eq!(value["result"]["servers"], json!(["docs"]));
     assert_eq!(value["result"]["counts"]["resourceTemplates"], 1);
     assert_eq!(value["result"]["registryEmpty"], false);

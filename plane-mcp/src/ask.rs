@@ -5,8 +5,8 @@
 //! configuration, filtered by the caller's declared capabilities and sealed in a `requestState`
 //! busbar mints.
 
+use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
 use busbar_contract::jsonrpc::result_bytes;
-use serde_json::{Map, Value};
 
 use crate::codec::json;
 
@@ -24,7 +24,7 @@ mod authored {
     pub struct CallerAsk {
         key: String,
         method: String,
-        params: serde_json::Value,
+        params: Value,
     }
 
     impl CallerAsk {
@@ -52,14 +52,14 @@ mod authored {
 
         /// The request `params`, verbatim.
         #[must_use]
-        pub fn params(&self) -> &serde_json::Value {
+        pub fn params(&self) -> &Value {
             &self.params
         }
 
         /// The ask taken apart, its key, method and `params` moved out: what a parked task
         /// keeps of it.
         #[must_use]
-        pub fn into_parts(self) -> (String, String, serde_json::Value) {
+        pub fn into_parts(self) -> (String, String, Value) {
             (self.key, self.method, self.params)
         }
     }
@@ -88,7 +88,7 @@ pub const NOTIFY_ROOTS_LIST_CHANGED: &str = "notifications/roots/list_changed";
 pub const UNGOVERNED: &str = "<ungoverned>";
 
 /// THE SEALED PAYLOAD: who, which request, which round, and when.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AskState {
     /// The authenticated principal.
     #[serde(rename = "p")]
@@ -129,13 +129,13 @@ pub struct AskState {
     /// the `inputRequests` of the result it retries (MRTR), so an earlier round's answers ride here
     /// and the exchange's last retry merges them all. `None` before any round was answered.
     #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
-    pub answers: Option<Map<String, Value>>,
+    pub answers: Option<Map>,
 }
 
 /// AN UPSTREAM'S ASK, RELAYED: the pool member that asked (the retry goes back to it), the state it
 /// sealed for itself (handed back to it verbatim on the retry; `None` when it sealed none), and how
 /// many of its rounds this call has relayed.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UpstreamLeg {
     /// The registration that asked.
     #[serde(rename = "m")]
@@ -155,7 +155,7 @@ pub struct UpstreamLeg {
     /// the arguments): merged again on the retry, so the retry is the same request plus the
     /// upstream's answers. `None` when the call went out with none.
     #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
-    pub answers: Option<Map<String, Value>>,
+    pub answers: Option<Map>,
 }
 
 /// THE CHILD'S SIDE OF A RELAYED ASK (across separate HTTP arrivals the
@@ -309,13 +309,13 @@ pub trait Seal {
 }
 
 /// What the ask decision answers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AskDecision {
     /// No ask stands between the caller and the call.
     Proceed,
     /// THE EXCHANGE COMPLETED: busbar's own asks were answered, every round's answers here (the
     /// sealed earlier rounds' and the last retry's), to be merged into the arguments.
-    Answered(Map<String, Value>),
+    Answered(Map),
     /// Ask the caller.
     Ask {
         /// The round's asks the caller can answer.
@@ -401,7 +401,7 @@ impl AskRefusal {
             AskRefusal::NoDeclaredCapability { required, .. } => {
                 let mut caps = Map::new();
                 for k in required {
-                    caps.insert(crate::cold::text(k), crate::cold::empty_object());
+                    caps.insert(k, crate::cold::empty_object());
                 }
                 (
                     400,
@@ -410,7 +410,7 @@ impl AskRefusal {
                         "reason",
                         crate::cold::string(self.audit_reason()),
                         "requiredCapabilities",
-                        Value::Object(caps),
+                        Value::from(caps),
                     ),
                 )
             }
@@ -509,7 +509,7 @@ pub struct Bind<'a> {
 ///
 /// The serialisation is streamed into the hash through a stack buffer (no copy of the arguments
 /// is built), and the hash uses the swappable crypto facade; the bytes hashed
-/// and the hex answered are `sha256_hex(&serde_json::to_vec(arguments).unwrap_or_default())`'s.
+/// and the hex answered are `sha256_hex(&json::to_vec(arguments).unwrap_or_default())`'s.
 #[must_use]
 pub fn digest_arguments(arguments: &Value) -> String {
     let mut hashing = Hashing {
@@ -517,7 +517,7 @@ pub fn digest_arguments(arguments: &Value) -> String {
         buf: [0; HASHING_CHUNK],
         len: 0,
     };
-    let digest = match serde_json::to_writer(&mut hashing, arguments) {
+    let digest = match json::to_writer(&mut hashing, arguments) {
         Ok(()) => hashing.finish(),
         // As `to_vec(..).unwrap_or_default()`: a serialisation that fails hashes nothing.
         Err(_) => busbar_contract::crypto::sha256(b""),
@@ -528,7 +528,7 @@ pub fn digest_arguments(arguments: &Value) -> String {
 /// The bytes [`Hashing`] gathers before it hands them to the hash.
 const HASHING_CHUNK: usize = 512;
 
-/// A writer hashing what is written, in [`HASHING_CHUNK`] pieces (serde_json writes a value in
+/// A writer hashing what is written, in [`HASHING_CHUNK`] pieces (the facade writes a value in
 /// many small pieces; one hash update each would cost more than the copy).
 struct Hashing {
     context: busbar_contract::crypto::Sha256,
@@ -672,7 +672,7 @@ pub fn decide_digesting<'d>(
         })
     };
     let mut presented: Option<(String, u64)> = None;
-    let mut answers: Map<String, Value> = Map::new();
+    let mut answers: Map = Map::new();
     let next_round = match retry.state {
         None => 0u32,
         Some(_) => {
@@ -709,7 +709,7 @@ pub fn decide_digesting<'d>(
         let answered = retry
             .responses
             .and_then(Value::as_object)
-            .is_some_and(|m| shown_previous.iter().all(|ask| m.contains_key(ask.key())));
+            .is_some_and(|m| shown_previous.iter().all(|ask| m.contains_key(&ask.key())));
         if !answered {
             let mut previous = String::new();
             for key in previous_round.keys() {
@@ -729,7 +729,7 @@ pub fn decide_digesting<'d>(
                 if !previous_round.contains_key(key) {
                     continue;
                 }
-                answers.entry(key.clone()).or_insert_with(|| value.clone());
+                answers.entry(key).or_insert_with(|| value.clone());
             }
         }
     }
@@ -793,7 +793,7 @@ pub fn input_required_result(id: &Value, asks: &[CallerAsk], request_state: &str
             "params",
             ask.params().clone(),
         );
-        requests.insert(crate::cold::text(ask.key()), request);
+        requests.insert(ask.key(), request);
     }
     let result = crate::cold::input_required_doc(requests, request_state);
     result_bytes(&json(id), &json(&result))
@@ -806,7 +806,7 @@ fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
         .asks
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| !answered.is_some_and(|m| m.contains_key(*key)));
+        .filter(|key| !answered.is_some_and(|m| m.contains_key(key)));
     let first = missing.next()?;
     let mut joined: String = crate::cold::text(first);
     for key in missing {
@@ -839,7 +839,7 @@ pub fn relay_state_for(
 #[must_use]
 pub fn relayed_result(id: &Value, upstream: &Value, state: &str) -> Vec<u8> {
     let mut result = upstream.as_object().cloned().unwrap_or_default();
-    result.insert("requestState".into(), state.into());
+    result.insert("requestState", state);
     result_bytes(&json(id), &json(&result))
 }
 

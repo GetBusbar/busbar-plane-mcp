@@ -18,8 +18,10 @@
 //! nothing is written. Pools are core's top-level `pools:`; the host used to inject them into this section and
 //! they are dropped here.
 
+use busbar_contract::json::{
+    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
+};
 use busbar_plugin_abi::fail::{refused, Fail};
-use serde_json::{json, Map, Value};
 
 use crate::tools_config::ToolsCfg;
 
@@ -71,18 +73,20 @@ fn config_error(text: impl Into<std::borrow::Cow<'static, str>>) -> Fail {
 }
 
 fn string_list(value: Option<&Value>, at: &str) -> Result<Vec<String>, Fail> {
-    match value {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| config_error(format!("{at} must be a list of strings")))
-            })
-            .collect(),
-        Some(_) => Err(config_error(format!("{at} must be a list of strings"))),
-    }
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(config_error(format!("{at} must be a list of strings")));
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| config_error(format!("{at} must be a list of strings")))
+        })
+        .collect()
 }
 
 fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
@@ -92,9 +96,9 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
     let Some(map) = block.as_object() else {
         return Err(config_error("mcp: must be a mapping"));
     };
-    for key in map.keys() {
+    for (key, _) in map {
         if !matches!(
-            key.as_str(),
+            key,
             "canonical_uri" | "authorization_servers" | "scopes_supported" | "allowed_origins"
         ) {
             return Err(config_error(format!("mcp: unknown key `{key}`")));
@@ -102,11 +106,11 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
     }
     Ok(Resource {
         authorization_servers: string_list(
-            map.get("authorization_servers"),
+            map.get(&"authorization_servers"),
             "mcp.authorization_servers",
         )?,
-        scopes_supported: string_list(map.get("scopes_supported"), "mcp.scopes_supported")?,
-        allowed_origins: string_list(map.get("allowed_origins"), "mcp.allowed_origins")?,
+        scopes_supported: string_list(map.get(&"scopes_supported"), "mcp.scopes_supported")?,
+        allowed_origins: string_list(map.get(&"allowed_origins"), "mcp.allowed_origins")?,
     })
 }
 
@@ -117,12 +121,12 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
 /// plugin does not know.
 pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     let trimmed = bag.trim_ascii();
-    let top: Map<String, Value> = if trimmed.is_empty() || trimmed == b"null" {
+    let top = if trimmed.is_empty() || trimmed == b"null" {
         Map::new()
     } else {
-        match serde_json::from_slice::<Value>(trimmed) {
-            Ok(Value::Object(map)) => map,
-            Ok(_) => {
+        match json::parse_value(trimmed).map(Value::into_object) {
+            Ok(Some(map)) => map,
+            Ok(None) => {
                 return Err(config_error(
                     "the mcp plane's settings must be one JSON object",
                 ))
@@ -134,21 +138,21 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
             }
         }
     };
-    match top.get("format") {
-        Some(format) => current(top.clone(), format.as_u64()),
+    match top.get(&"format").map(Value::as_u64) {
+        Some(format) => current(top, format),
         None => older(top),
     }
 }
 
 /// The section's text for `ToolsCfg`: reserved keys and the servers, one object.
-fn parse_section(section: Map<String, Value>) -> Result<ToolsCfg, Fail> {
-    let cfg = serde_json::from_value::<ToolsCfg>(Value::Object(section))
+fn parse_section(section: Map) -> Result<ToolsCfg, Fail> {
+    let cfg = json::from_value::<ToolsCfg>(&Value::from(section))
         .map_err(|e| config_error(e.to_string()))?;
     crate::tools_config::validate_published_names(&cfg).map_err(config_error)?;
     Ok(cfg)
 }
 
-fn current(mut top: Map<String, Value>, format: Option<u64>) -> Result<Settled, Fail> {
+fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
     match format {
         Some(FORMAT) => {}
         Some(newer) if newer > FORMAT => {
@@ -166,30 +170,33 @@ fn current(mut top: Map<String, Value>, format: Option<u64>) -> Result<Settled, 
             ));
         }
     }
-    top.remove("format");
+    top.remove(&"format");
     // Written by core at D_PUBLIC_URL_PATH; the plane reads it from the public URL, never from here.
     let public_url = top
-        .remove("public_url")
+        .remove(&"public_url")
         .and_then(|v| v.as_str().map(str::to_owned));
     let caller_upstreams =
-        string_list(top.remove("caller_upstreams").as_ref(), "caller_upstreams")?;
-    let resource = resource_of(top.remove("resource").as_ref())?;
-    let servers = match top.remove("servers") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(servers)) => servers,
-        Some(_) => return Err(config_error("servers: must be a mapping")),
+        string_list(top.remove(&"caller_upstreams").as_ref(), "caller_upstreams")?;
+    let resource = resource_of(top.remove(&"resource").as_ref())?;
+    let servers = match top.remove(&"servers") {
+        None => Map::new(),
+        Some(servers) if servers.is_null() => Map::new(),
+        Some(servers) => servers
+            .into_object()
+            .ok_or_else(|| config_error("servers: must be a mapping"))?,
     };
     if let Some(unknown) = top
-        .keys()
-        .find(|k| !matches!(k.as_str(), "hooks" | "upstream_credentials"))
+        .iter()
+        .map(|(k, _)| k)
+        .find(|k| !matches!(*k, "hooks" | "upstream_credentials"))
     {
         return Err(config_error(format!(
             "the mcp plane's settings: unknown key `{unknown}`"
         )));
     }
     let mut section = top;
-    for (name, def) in servers {
-        if section.insert(name.clone(), def).is_some() {
+    for (name, def) in &servers {
+        if section.insert(name, def.clone()).is_some() {
             return Err(config_error(format!(
                 "servers.{name}: the name is reserved for a section key"
             )));
@@ -205,12 +212,12 @@ fn current(mut top: Map<String, Value>, format: Option<u64>) -> Result<Settled, 
     })
 }
 
-fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
+fn older(mut top: Map) -> Result<Settled, Fail> {
     // IF §12.7 writes these core values before open, including a legacy bag.
     let public_url = top
-        .remove("public_url")
+        .remove(&"public_url")
         .and_then(|v| v.as_str().map(str::to_owned));
-    let caller_upstreams = top.remove("caller_upstreams");
+    let caller_upstreams = top.remove(&"caller_upstreams");
     let caller_upstreams = caller_upstreams
         .as_ref()
         .map(|value| string_list(Some(value), "caller_upstreams"))
@@ -218,23 +225,25 @@ fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
     // The 1.5.x bag is the section itself; a host that wrapped it as `{tools: <section>, mcp: <block>}` is read
     // the same way. A server named `tools` is told apart by its `pin`.
     let wrapped = !top.is_empty()
-        && top.keys().all(|k| k == "tools" || k == "mcp")
+        && top.iter().all(|(k, _)| k == "tools" || k == "mcp")
         && top
-            .get("tools")
+            .get(&"tools")
             .is_none_or(|t| t.is_null() || (t.is_object() && t.get("pin").is_none()));
-    let (mut section, block): (Map<String, Value>, Option<Value>) = if wrapped {
-        let section = match top.remove("tools") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map,
-            Some(_) => return Err(config_error("tools: must be a mapping")),
+    let (mut section, block): (Map, Option<Value>) = if wrapped {
+        let section = match top.remove(&"tools") {
+            None => Map::new(),
+            Some(tools) if tools.is_null() => Map::new(),
+            Some(tools) => tools
+                .into_object()
+                .ok_or_else(|| config_error("tools: must be a mapping"))?,
         };
-        (section, top.remove("mcp"))
+        (section, top.remove(&"mcp"))
     } else {
         (top, None)
     };
     // Pools and the host-only accounting policy are core's.
-    section.remove("pools");
-    section.remove("usage_observations");
+    section.remove(&"pools");
+    section.remove(&"usage_observations");
     // The whole legacy section is judged first, in its grammar's words.
     let legacy = parse_section(section.clone())?;
     let resource = resource_of(block.as_ref())?;
@@ -242,42 +251,42 @@ fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
     let mut upstreams = Vec::new();
     let mut canonical = Map::new();
     let mut servers = Map::new();
-    for (name, value) in section {
-        if matches!(name.as_str(), "hooks" | "upstream_credentials") {
-            canonical.insert(name, value);
+    for (name, value) in &section {
+        if matches!(name, "hooks" | "upstream_credentials") {
+            canonical.insert(name, value.clone());
             continue;
         }
-        let Value::Object(mut def) = value else {
+        let Some(mut def) = value.as_object().cloned() else {
             return Err(config_error(format!("tools.{name} must be a mapping")));
         };
         let upstream = upstream_of(&def);
         for key in CORE_OWNED {
-            def.remove(*key);
+            def.remove(key);
         }
-        if let Some(pin) = def.get_mut("pin").and_then(Value::as_object_mut) {
-            pin.remove("key");
+        if let Some(pin) = def.get_mut(&"pin").and_then(Value::as_object_mut) {
+            pin.remove(&"key");
         }
-        def.insert("core_upstream".to_owned(), Value::Bool(true));
+        def.insert("core_upstream", true);
         if legacy
             .servers
-            .get(&name)
+            .get(name)
             .is_some_and(|d| d.token_exchange.is_some())
         {
-            def.insert("exchanges_token".to_owned(), Value::Bool(true));
+            def.insert("exchanges_token", true);
         }
-        upstreams.push((name.clone(), to_bytes(&upstream)?));
-        servers.insert(name, Value::Object(def));
+        upstreams.push((name.to_owned(), to_bytes(&upstream)?));
+        servers.insert(name, Value::from(def));
     }
     let had_entry = !servers.is_empty() || !canonical.is_empty() || block.is_some();
     let config = if had_entry {
         let mut bag = Map::new();
-        bag.insert("format".to_owned(), json!(FORMAT));
+        bag.insert("format", FORMAT);
         for (k, v) in &canonical {
-            bag.insert(k.clone(), v.clone());
+            bag.insert(k, v.clone());
         }
         if resource != Resource::default() {
             bag.insert(
-                "resource".to_owned(),
+                "resource",
                 json!({
                     "authorization_servers": resource.authorization_servers,
                     "scopes_supported": resource.scopes_supported,
@@ -285,14 +294,14 @@ fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
                 }),
             );
         }
-        bag.insert("servers".to_owned(), Value::Object(servers.clone()));
-        Some(to_bytes(&Value::Object(bag))?)
+        bag.insert("servers", Value::from(servers.clone()));
+        Some(to_bytes(&Value::from(bag))?)
     } else {
         None
     };
     // The state the instance serves is the canonical shape's, so both load paths run one reader.
     let mut served = canonical;
-    served.extend(servers);
+    served.append(&mut servers);
     let section = parse_section(served)?;
     let caller_upstreams = caller_upstreams.unwrap_or_else(|| {
         section
@@ -318,7 +327,7 @@ fn older(mut top: Map<String, Value>) -> Result<Settled, Fail> {
 }
 
 fn to_bytes(value: &Value) -> Result<Vec<u8>, Fail> {
-    serde_json::to_vec(value).map_err(|e| {
+    json::to_vec(value).map_err(|e| {
         Fail::failed_because(
             busbar_plugin_abi::fail::failed::F_INTERNAL,
             format!("the mcp plane could not write its settings: {e}"),
@@ -327,55 +336,57 @@ fn to_bytes(value: &Value) -> Result<Vec<u8>, Fail> {
 }
 
 /// One server entry's core-owned part: core's `UpstreamDef` (round 21) with `auth` in IF 12.18's vocabulary.
-fn upstream_of(def: &Map<String, Value>) -> Value {
+fn upstream_of(def: &Map) -> Value {
     let mut up = Map::new();
     if let Some(url) = def
-        .get("url")
+        .get(&"url")
         .filter(|u| u.as_str().is_some_and(|s| !s.is_empty()))
     {
-        up.insert("url".to_owned(), url.clone());
+        up.insert("url", url.clone());
     }
-    let pin = def.get("pin").and_then(Value::as_object);
-    let mechanism = pin.and_then(|p| p.get("mechanism")).and_then(Value::as_str);
-    let key = pin.and_then(|p| p.get("key")).cloned();
+    let pin = def.get(&"pin").and_then(Value::as_object);
+    let mechanism = pin
+        .and_then(|p| p.get(&"mechanism"))
+        .and_then(Value::as_str);
+    let key = pin.and_then(|p| p.get(&"key")).cloned();
     let mut tls = Map::new();
-    if let Some(ca) = def.get("tls").and_then(|t| t.get("ca_cert_pem")) {
-        tls.insert("ca_cert_pem".to_owned(), ca.clone());
+    if let Some(ca) = def.get(&"tls").and_then(|t| t.get("ca_cert_pem")) {
+        tls.insert("ca_cert_pem", ca.clone());
     }
     if let (Some("cert_spki" | "mtls"), Some(key)) = (mechanism, key.clone()) {
-        tls.insert("pin_spki".to_owned(), json!([key]));
+        tls.insert("pin_spki", json!([key]));
     }
-    if let Some(identity) = def.get("client_identity") {
-        tls.insert("client_identity".to_owned(), identity.clone());
+    if let Some(identity) = def.get(&"client_identity") {
+        tls.insert("client_identity", identity.clone());
     }
     if !tls.is_empty() {
-        up.insert("tls".to_owned(), Value::Object(tls));
+        up.insert("tls", Value::from(tls));
     }
-    if def.get("transport").and_then(Value::as_str) == Some("stdio") {
+    if def.get(&"transport").and_then(Value::as_str) == Some("stdio") {
         let mut program = Map::new();
         for member in ["command", "args", "env", "cwd"] {
-            if let Some(v) = def.get(member) {
-                program.insert(member.to_owned(), v.clone());
+            if let Some(v) = def.get(&member) {
+                program.insert(member, v.clone());
             }
         }
         if let (Some("local_program"), Some(key)) = (mechanism, key) {
-            program.insert("pin".to_owned(), key);
+            program.insert("pin", key);
         }
-        up.insert("program".to_owned(), Value::Object(program));
+        up.insert("program", Value::from(program));
     }
-    if let Some(exchange) = def.get("token_exchange").and_then(Value::as_object) {
+    if let Some(exchange) = def.get(&"token_exchange").and_then(Value::as_object) {
         let mut tx = Map::new();
         for member in ["token_url", "subject_token", "subject_token_type"] {
-            if let Some(v) = exchange.get(member) {
-                tx.insert(member.to_owned(), v.clone());
+            if let Some(v) = exchange.get(&member) {
+                tx.insert(member, v.clone());
             }
         }
-        if let Some(aud) = def.get("aud") {
-            tx.insert("resource".to_owned(), aud.clone());
+        if let Some(aud) = def.get(&"aud") {
+            tx.insert("resource", aud.clone());
         }
-        up.insert("auth".to_owned(), json!({ "token_exchange": tx }));
-    } else if let Some(oauth) = def.get("oauth") {
-        up.insert("auth".to_owned(), json!({ "connection": oauth }));
+        up.insert("auth", json!({ "token_exchange": tx }));
+    } else if let Some(oauth) = def.get(&"oauth") {
+        up.insert("auth", json!({ "connection": oauth }));
     }
-    Value::Object(up)
+    Value::from(up)
 }

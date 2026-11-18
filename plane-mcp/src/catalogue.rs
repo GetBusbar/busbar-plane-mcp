@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Map, Value};
+use busbar_contract::json::{json, JsonValueMutTrait as _, Map, Value};
 
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::statement::{SCOPE, SCOPE_TOOL};
@@ -243,8 +243,8 @@ fn listing(id: &Value, key: &str, entries: impl Iterator<Item = Value>) -> Vec<u
 /// A cacheable result with its two hints.
 pub(crate) fn cache_hints(mut value: Value) -> Value {
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("cacheScope".into(), CACHE_SCOPE.into());
-        obj.insert("ttlMs".into(), CACHE_TTL_MS.into());
+        obj.insert("cacheScope", CACHE_SCOPE);
+        obj.insert("ttlMs", CACHE_TTL_MS);
     }
     value
 }
@@ -253,7 +253,7 @@ pub(crate) fn cache_hints(mut value: Value) -> Value {
 #[must_use]
 pub fn complete(id: &Value, mut value: Value) -> Vec<u8> {
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("resultType".into(), RESULT_TYPE_COMPLETE.into());
+        obj.insert("resultType", RESULT_TYPE_COMPLETE);
     }
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&value))
 }
@@ -531,27 +531,27 @@ impl ToolEntry {
     #[must_use]
     pub fn render(&self) -> Value {
         let mut obj = Map::new();
-        obj.insert("name".into(), self.namespaced.clone().into());
+        obj.insert("name", self.namespaced.as_str());
         if let Some(d) = self.description.as_deref().map(normalise) {
-            obj.insert("description".into(), d.into());
+            obj.insert("description", d.as_str());
         }
         obj.insert(
-            "inputSchema".into(),
+            "inputSchema",
             self.input_schema
                 .clone()
                 .unwrap_or_else(|| json!({ "type": "object" })),
         );
         if let Some(s) = &self.output_schema {
-            obj.insert("outputSchema".into(), s.clone());
+            obj.insert("outputSchema", s.clone());
         }
         if let Some(meta) = &self.meta {
-            obj.insert("_meta".into(), meta.clone());
+            obj.insert("_meta", meta.clone());
         }
         if let Some(h) = &self.schema_hash {
-            obj.entry("_meta").or_insert_with(|| json!({}))["io.busbar/schemaHash"] =
-                h.clone().into();
+            obj.entry("_meta").or_insert_with(Value::new_object)["io.busbar/schemaHash"] =
+                Value::from(h.as_str());
         }
-        Value::Object(obj)
+        Value::from(obj)
     }
 }
 
@@ -563,17 +563,17 @@ fn listed(
     mime_type: Option<&String>,
 ) -> Value {
     let mut obj = Map::new();
-    obj.insert(key.0.into(), key.1.into());
+    obj.insert(key.0, key.1);
     if let Some(n) = name.map(normalise) {
-        obj.insert("name".into(), n.into());
+        obj.insert("name", n.as_str());
     }
     if let Some(d) = description.map(normalise) {
-        obj.insert("description".into(), d.into());
+        obj.insert("description", d.as_str());
     }
     if let Some(m) = mime_type {
-        obj.insert("mimeType".into(), m.clone().into());
+        obj.insert("mimeType", m.as_str());
     }
-    Value::Object(obj)
+    Value::from(obj)
 }
 
 impl PromptEntry {

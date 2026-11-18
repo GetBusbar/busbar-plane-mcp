@@ -4,7 +4,7 @@
 //! The relayed call, pure: admission in the engine's order and words, the request the client
 //! dialect builds, and the far end's answer settled.
 
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
 
 use super::*;
 use crate::ask::tests::Plain;
@@ -254,7 +254,7 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             }
             Some((200, reason)) => match admission {
                 Admission::Unreached(body, line) => {
-                    let body: Value = serde_json::from_slice(&body).expect("json");
+                    let body: Value = busbar_contract::json::parse(&body).expect("json");
                     assert_eq!(body["result"]["isError"], json!(true), "a tool error");
                     assert_eq!(line.reason, reason);
                     assert_eq!(line.outcome, "refused", "never sent");
@@ -501,7 +501,7 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
     let def = section.servers.get("fs").expect("registered");
     let o = outbound(&admitted(), "fs", def, 0, None).expect("reachable");
     assert_eq!((o.verb, o.target.as_str()), ("POST", "/fs"));
-    let body: Value = serde_json::from_slice(&o.body).expect("json");
+    let body: Value = busbar_contract::json::parse(&o.body).expect("json");
     assert_eq!(
         body["params"]["name"],
         json!("read_file"),
@@ -517,7 +517,7 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
     let mut declaring = admitted();
     declaring.capabilities = json!({ "roots": {}, "sampling": {} });
     let o = outbound(&declaring, "fs", def, 0, None).expect("reachable");
-    let body: Value = serde_json::from_slice(&o.body).expect("json");
+    let body: Value = busbar_contract::json::parse(&o.body).expect("json");
     assert_eq!(
         body["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         json!({ "roots": {} }),
@@ -549,9 +549,11 @@ fn the_last_event_is_the_answer() {
 
 fn answer_of(s: Settled) -> (u32, Value, CallLine) {
     match s {
-        Settled::Answer { status, body, line } => {
-            (status, serde_json::from_slice(&body).expect("json"), line)
-        }
+        Settled::Answer { status, body, line } => (
+            status,
+            busbar_contract::json::parse(&body).expect("json"),
+            line,
+        ),
         other => panic!("an answer: {other:?}"),
     }
 }
@@ -614,7 +616,7 @@ fn a_result_reaches_its_caller_as_the_upstream_sent_it() {
     assert_eq!(body["id"], json!(7));
     assert_eq!(
         body["result"],
-        serde_json::from_str::<Value>(sent).expect("json"),
+        busbar_contract::json::parse_str::<Value>(sent).expect("json"),
         "the upstream's result, unchanged"
     );
     assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
@@ -627,7 +629,7 @@ fn structured_output_breaking_the_published_schema_is_relayed_unchanged() {
     assert_eq!(status, 200);
     assert_eq!(
         body["result"],
-        serde_json::from_str::<Value>(sent).expect("json"),
+        busbar_contract::json::parse_str::<Value>(sent).expect("json"),
         "the upstream's result, as it came"
     );
     assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
@@ -729,7 +731,7 @@ fn a_granted_roots_ask_is_relayed_to_the_caller_as_it_came() {
                 child, None,
                 "an `input_required` result is not a child's request"
             );
-            let sent: Value = serde_json::from_str(far).expect("json");
+            let sent: Value = busbar_contract::json::parse_str(far).expect("json");
             assert_eq!(
                 result, sent["result"],
                 "the upstream's result, byte for byte"
@@ -756,7 +758,7 @@ fn a_granted_sampling_ask_is_relayed_to_the_caller_unchanged() {
         } => {
             assert_eq!(round, 0);
             assert_eq!(child, None);
-            let sent: Value = serde_json::from_str(far).expect("json");
+            let sent: Value = busbar_contract::json::parse_str(far).expect("json");
             assert_eq!(
                 result, sent["result"],
                 "the upstream's sampling ask, byte for byte"
@@ -862,32 +864,35 @@ fn a_tasks_verb_is_gated_then_names_no_task_of_this_callers() {
 #[test]
 fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
     let body = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fs_read","arguments":{"path":"/secret"},"_meta":{"k":"v"}}}"#;
-    let request = || serde_json::from_slice::<Value>(body).unwrap();
-    let args = |rewrite: serde_json::Value| {
+    let request = || busbar_contract::json::parse_value(body).unwrap();
+    let args = |rewrite: busbar_contract::json::Value| {
         let mut v = request();
-        rewritten(&mut v, &serde_json::to_vec(&rewrite).unwrap()).map(|()| {
-            assert_eq!(v["params"]["_meta"], serde_json::json!({ "k": "v" }));
+        rewritten(&mut v, &busbar_contract::json::to_vec(&rewrite).unwrap()).map(|()| {
+            assert_eq!(
+                v["params"]["_meta"],
+                busbar_contract::json::json!({ "k": "v" })
+            );
             assert_eq!(v["id"], 7);
             v["params"]["arguments"].clone()
         })
     };
-    let object = serde_json::json!({ "path": "/x" });
+    let object = busbar_contract::json::json!({ "path": "/x" });
     assert_eq!(
-        args(serde_json::json!({ "messages": [{ "role": "user", "content": object }] })),
+        args(busbar_contract::json::json!({ "messages": [{ "role": "user", "content": object }] })),
         Some(object.clone())
     );
     assert_eq!(
         args(
-            serde_json::json!({ "messages": [{ "role": "user", "content": "{\"path\":\"/x\"}" }] })
+            busbar_contract::json::json!({ "messages": [{ "role": "user", "content": "{\"path\":\"/x\"}" }] })
         ),
         Some(object.clone())
     );
     assert_eq!(
-        args(serde_json::json!({ "messages": [{ "path": "/x" }] })),
+        args(busbar_contract::json::json!({ "messages": [{ "path": "/x" }] })),
         Some(object.clone())
     );
     assert_eq!(
-        args(serde_json::json!({ "messages": [
+        args(busbar_contract::json::json!({ "messages": [
             { "role": "user", "content": { "path": "/first" } },
             { "role": "user", "content": "plain words" },
             { "role": "user", "content": { "path": "/x" } },
@@ -896,14 +901,14 @@ fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
     );
 
     assert_eq!(
-        args(serde_json::json!({ "messages": [{ "role": "user" }] })),
+        args(busbar_contract::json::json!({ "messages": [{ "role": "user" }] })),
         None
     );
     assert_eq!(
-        args(serde_json::json!({ "messages": [{ "role": "user", "content": "7" }] })),
+        args(busbar_contract::json::json!({ "messages": [{ "role": "user", "content": "7" }] })),
         None
     );
-    assert_eq!(args(serde_json::json!({ "tools": [] })), None);
+    assert_eq!(args(busbar_contract::json::json!({ "tools": [] })), None);
     let mut untouched = request();
     assert_eq!(rewritten(&mut untouched, b"not json"), None);
     assert_eq!(untouched, request());
@@ -985,11 +990,9 @@ fn sampling_settle(def: &crate::tools_config::McpServerDefCfg, params: Value) ->
 }
 
 fn text_messages(n: usize, text: &str) -> Value {
-    Value::Array(
-        (0..n)
-            .map(|_| json!({ "role": "user", "content": { "type": "text", "text": text } }))
-            .collect(),
-    )
+    (0..n)
+        .map(|_| json!({ "role": "user", "content": { "type": "text", "text": text } }))
+        .collect::<Value>()
 }
 
 /// Refused: 403, `sampling_bound_exceeded`, the message names `key` and the limit.
@@ -1240,7 +1243,7 @@ fn asked_state(a: Admission) -> String {
     let Admission::Asked(body, _) = a else {
         panic!("busbar asks its caller: {a:?}");
     };
-    let body: Value = serde_json::from_slice(&body).expect("json");
+    let body: Value = busbar_contract::json::parse(&body).expect("json");
     body["result"]["requestState"]
         .as_str()
         .expect("a sealed state")
@@ -1282,7 +1285,7 @@ fn a_two_round_exchange_goes_out_with_every_rounds_answers() {
 /// continuation. The relayed state carries busbar's own answers sealed (`a`).
 #[test]
 fn a_relayed_asks_retry_goes_out_with_busbars_own_answers_merged_again() {
-    let leg: crate::ask::UpstreamLeg = serde_json::from_value(json!({
+    let leg: crate::ask::UpstreamLeg = busbar_contract::json::from_value(&json!({
         "m": "fs", "s": "theirs", "r": 1, "a": { "ok": true }
     }))
     .expect("a leg reads");
@@ -1663,7 +1666,7 @@ fn relayed_input_responses_are_destination_judged() {
 #[test]
 fn unknown_tool_uses_invalid_params_without_disclosing_existence() {
     let refusal = not_granted(&json!(1), "missing");
-    let body: Value = serde_json::from_slice(&refusal.body()).unwrap();
+    let body: Value = busbar_contract::json::parse(&refusal.body()).unwrap();
     assert_eq!(body["error"]["code"], CODE_INVALID_PARAMS);
 }
 
@@ -1711,12 +1714,12 @@ fn initial_upstream_input_responses_remain_untrusted_data() {
         );
         assert_eq!(call.arguments, json!({}), "answers are never arguments");
         let wire = outbound(&call, "fs", &section().servers["fs"], 0, None).unwrap();
-        let body: Value = serde_json::from_slice(&wire.body).unwrap();
+        let body: Value = busbar_contract::json::parse(&wire.body).unwrap();
         assert_eq!(body["params"]["inputResponses"], responses);
         assert!(body["params"].get("requestState").is_none());
         let retry = json!({"inputResponses":{"other":true},"requestState":"upstream-state"});
         let wire = outbound(&call, "fs", &section().servers["fs"], 1, Some(&retry)).unwrap();
-        let body: Value = serde_json::from_slice(&wire.body).unwrap();
+        let body: Value = busbar_contract::json::parse(&wire.body).unwrap();
         assert_eq!(body["params"]["inputResponses"], retry["inputResponses"]);
         assert_eq!(body["params"]["requestState"], retry["requestState"]);
     }
@@ -1724,7 +1727,7 @@ fn initial_upstream_input_responses_remain_untrusted_data() {
 
 #[test]
 fn initial_upstream_input_responses_refuse_malformed_maps_and_nested_destinations() {
-    for malformed in [Value::Null, json!(13), json!([]), json!("answers")] {
+    for malformed in [Value::new(), json!(13), json!([]), json!("answers")] {
         let supplied =
             json!({"name":"fs_read_file","arguments":{},"inputResponses":malformed,"_meta":{}});
         let (refusal, _) = refused(admit_call(
@@ -1827,7 +1830,7 @@ fn a_relayed_answer_is_the_contracts_envelope_byte_for_byte() {
         let value = crate::codec::wire_json::parse(body)
             .ok()
             .and_then(|v| v.get("result").cloned())
-            .unwrap_or(Value::Null);
+            .unwrap_or_default();
         for id in &ids {
             let ours = relayed(id, &value, body);
             assert_eq!(

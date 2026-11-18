@@ -5,9 +5,10 @@
 //! trust state read back, and the hiding of quarantined tools: the old door's wanted behaviour, stated over
 //! the pure functions the `Plane` impl drives.
 
+use busbar_contract::json::JsonValueTrait as _;
+use busbar_contract::json::{json, Value};
 use busbar_plugin_abi::plane::{self, tag, TrustAns, TrustItemState};
 use busbar_plugin_abi::records::{Reply, Writer};
-use serde_json::{json, Value};
 
 use crate::admin::{
     contact_failure, contact_key, contact_value, digest_bytes, hides, listing_sighting,
@@ -17,7 +18,7 @@ use crate::describe::id;
 use crate::trust::{observe, Sighting};
 
 fn def() -> crate::tools_config::McpServerDefCfg {
-    serde_json::from_value(json!({
+    busbar_contract::json::from_value(&json!({
         "url": "https://fs.example/rpc",
         "pin": { "mechanism": "cert_spki", "key": "sha256/47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" },
         "tools_allow": { "read": {}, "write": {} }
@@ -163,7 +164,7 @@ fn nothing_sighted_is_never_contacted() {
 
 #[test]
 fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
-    let body = serde_json::to_vec(&json!({
+    let body = busbar_contract::json::to_vec(&json!({
         "jsonrpc": "2.0", "id": 1,
         "result": { "tools": [ { "name": "read", "description": "reads" } ] }
     }))
@@ -230,13 +231,20 @@ fn the_views_are_the_served_engines() {
     );
     let state = read_state(&bytes, 0).unwrap();
     let sighting = state.sighting();
-    let trust: Value =
-        serde_json::from_str(&view(Verb::Changes, "fs", &def(), &sighting, &state.items)).unwrap();
+    let trust: Value = busbar_contract::json::parse_str(&view(
+        Verb::Changes,
+        "fs",
+        &def(),
+        &sighting,
+        &state.items,
+    ))
+    .unwrap();
     assert_eq!(trust["state"], "approved");
     assert_eq!(trust["observed_tools"], 1);
     assert_eq!(trust["capabilities"][0]["approved_digest"], json!(digest));
     let health: Value =
-        serde_json::from_str(&view(Verb::Health, "fs", &def(), &Sighting::Never, &[])).unwrap();
+        busbar_contract::json::parse_str(&view(Verb::Health, "fs", &def(), &Sighting::Never, &[]))
+            .unwrap();
     assert_eq!(health["contacted"], false);
     assert_eq!(health["serving"], false);
     assert!(
@@ -319,7 +327,7 @@ fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
         Sighting::Failed(reason.to_owned())
     );
     for verb in [Verb::Changes, Verb::Health] {
-        let body: Value = serde_json::from_str(&view(
+        let body: Value = busbar_contract::json::parse_str(&view(
             verb,
             "fs",
             &def(),
@@ -355,7 +363,8 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
         if let Some(next) = next {
             result["nextCursor"] = json!(next);
         }
-        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap()
+        busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            .unwrap()
     };
     let mut pages = Pages::default();
     assert_eq!(pages.next_id(), LISTING_ID);

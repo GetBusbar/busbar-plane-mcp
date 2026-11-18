@@ -4,7 +4,7 @@
 //! The hook projection of a `tools/call`: one `user` turn whose text is the arguments as JSON, the size facts
 //! beside it, and a hook's REWRITE of that conversation read back as the call's arguments.
 
-use serde_json::{json, Value};
+use busbar_contract::json::{json, Value};
 
 use crate::projection::project;
 
@@ -16,7 +16,7 @@ fn call(arguments: Value) -> Value {
 fn a_tool_call_is_one_user_turn_of_its_arguments() {
     let arguments = json!({ "path": "/tmp/a" });
     let projection = project(&call(arguments.clone())).expect("a tools/call");
-    let conversation: Value = serde_json::from_slice(&projection.conversation).unwrap();
+    let conversation: Value = busbar_contract::json::parse(&projection.conversation).unwrap();
     assert_eq!(
         conversation,
         json!({ "messages": [ { "role": "user", "content": arguments.to_string() } ] })
@@ -33,7 +33,7 @@ fn a_tool_call_is_one_user_turn_of_its_arguments() {
 #[test]
 fn a_call_with_no_arguments_projects_the_empty_object() {
     let projection = project(&json!({ "name": "files_read" })).expect("a tools/call");
-    let conversation: Value = serde_json::from_slice(&projection.conversation).unwrap();
+    let conversation: Value = busbar_contract::json::parse(&projection.conversation).unwrap();
     assert_eq!(conversation["messages"][0]["content"], "{}");
 }
 

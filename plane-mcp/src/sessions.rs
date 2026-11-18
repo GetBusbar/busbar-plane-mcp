@@ -11,8 +11,10 @@
 //! (`lg/<id>/<order>`) that the stream session collects on its signal and on its poll tick. Pure:
 //! the flows that write the records are `session.rs`.
 
+use busbar_contract::json::{
+    self, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::adapt::{self, PostKind, SessionMethod};
 use crate::revision::{self, Revision};
@@ -79,18 +81,14 @@ pub(crate) fn with_session_caps(message: &mut Value, caps: &Value) {
     let Some(object) = message.as_object_mut() else {
         return;
     };
-    if !object.contains_key("method") {
+    if !object.contains_key(&"method") {
         return;
     }
-    let params = object
-        .entry("params")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let params = object.entry("params").or_insert_with(Value::new_object);
     let Some(params) = params.as_object_mut() else {
         return;
     };
-    let meta = params
-        .entry("_meta")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let meta = params.entry("_meta").or_insert_with(Value::new_object);
     if let Some(meta) = meta.as_object_mut() {
         meta.entry(crate::codec::META_CLIENT_CAPABILITIES)
             .or_insert_with(|| caps.clone());
@@ -136,12 +134,12 @@ impl SessionRec {
 
     /// The record's value.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_default()
+        json::to_vec(self).unwrap_or_default()
     }
 
     /// Reads a record's value back.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
-        serde_json::from_slice(bytes).ok()
+        json::parse(bytes).ok()
     }
 }
 
@@ -251,8 +249,7 @@ pub(crate) fn arrive(
                 (PostKind::Initialize, Some(value)) => match crate::tool_arrival::request(value) {
                     Ok(busbar_contract::jsonrpc::Envelope::Request { id, .. }) => Arrival::Open {
                         id,
-                        requested: value
-                            .pointer("/params/protocolVersion")
+                        requested: json::pointer(value, "/params/protocolVersion")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                     },
@@ -434,7 +431,7 @@ pub(crate) fn initialize_answer(
     discovery: &[u8],
     revision: Revision,
 ) -> Option<Vec<u8>> {
-    let answer: Value = serde_json::from_slice(discovery).ok()?;
+    let answer = json::parse_value(discovery).ok()?;
     let result = adapt::initialize_result(answer.get("result")?, revision);
     Some(busbar_contract::jsonrpc::result_bytes(
         &crate::codec::json(id),
@@ -446,15 +443,15 @@ pub(crate) fn initialize_answer(
 /// revision's shape (one it cannot carry becomes an error), every JSON-RPC answer at `200` but a
 /// malformed message, which keeps its refusal status.
 pub(crate) fn lowered(status: u32, body: &[u8]) -> (u32, Vec<u8>) {
-    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+    let Ok(parsed) = json::parse_value(body) else {
         return (status, body.to_vec());
     };
-    let Some(envelope) = parsed.as_object().filter(|o| o.contains_key("jsonrpc")) else {
+    let Some(envelope) = parsed.as_object().filter(|o| o.contains_key(&"jsonrpc")) else {
         return (status, body.to_vec());
     };
-    let id = envelope.get("id").cloned().unwrap_or(Value::Null);
+    let id = envelope.get(&"id").cloned().unwrap_or_default();
     let malformed = envelope
-        .get("error")
+        .get(&"error")
         .and_then(|e| e.get("code"))
         .and_then(Value::as_i64)
         .is_some_and(|code| {

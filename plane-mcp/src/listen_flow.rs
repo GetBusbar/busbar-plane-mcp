@@ -23,11 +23,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use busbar_contract::json::{self, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane;
 use busbar_plugin_abi::records::{Out, Writer};
-use serde_json::Value;
 
 use crate::catalogue::ToolEntry;
 use crate::held::signal_key;
@@ -126,7 +126,7 @@ impl Mcp {
         else {
             return Ok(());
         };
-        let acknowledgement = frames.first().cloned().unwrap_or(Value::Null);
+        let acknowledgement = frames.first().cloned().unwrap_or_default();
         if s.line {
             let watches_tools = listen.watches_tools();
             let had_grants = grants.values().any(|granted| *granted);
@@ -214,7 +214,7 @@ impl Mcp {
         }
         if flags & plane::P_SIGNAL != 0 && flags & plane::P_TEXT != 0 {
             let uri = crate::codec::wire_json::parse(bytes).ok().and_then(|m| {
-                m.pointer("/params/uri")
+                json::pointer(&m, "/params/uri")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             });

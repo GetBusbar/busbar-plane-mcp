@@ -11,9 +11,10 @@ use super::super::peer::{
     ServerRequestVerb,
 };
 use crate::client::jsonrpc::ServerRequestGrants;
+use busbar_contract::json::JsonValueTrait as _;
 
-fn line(raw: &str) -> serde_json::Value {
-    serde_json::from_str(raw).expect("the fixture is JSON")
+fn line(raw: &str) -> busbar_contract::json::Value {
+    busbar_contract::json::parse_str(raw).expect("the fixture is JSON")
 }
 
 /// A RESPONSE IS NOT A SERVER MESSAGE, and this is the assertion that keeps the stream in sync.
@@ -52,7 +53,7 @@ fn a_present_but_null_id_on_a_request_method_is_still_a_request() {
             r#"{"jsonrpc":"2.0","id":null,"method":"roots/list","params":{}}"#
         )),
         Some(ServerMessage::Request {
-            id: serde_json::Value::Null,
+            id: busbar_contract::json::Value::new(),
             verb: ServerRequestVerb::RootsList,
         }),
         "an explicit null id on a REQUEST method must still be answered, not silently dropped"
@@ -95,7 +96,7 @@ fn an_unknown_request_is_answered_and_an_unknown_notification_is_not() {
 /// `ping` IS ANSWERED UNCONDITIONALLY, and it is the ONLY request that is.
 #[test]
 fn ping_is_answered_with_an_empty_result_under_no_grants() {
-    let id = serde_json::json!(9);
+    let id = busbar_contract::json::json!(9);
     let reply = answer(
         &id,
         ServerRequestVerb::Ping,
@@ -104,7 +105,7 @@ fn ping_is_answered_with_an_empty_result_under_no_grants() {
     )
     .expect("busbar answers a ping itself: it is keepalive, not an ask");
     assert_eq!(reply["id"], 9);
-    assert_eq!(reply["result"], serde_json::json!({}));
+    assert_eq!(reply["result"], busbar_contract::json::json!({}));
     assert!(
         reply.get("error").is_none(),
         "a ping is never refused: {reply}"
@@ -131,7 +132,7 @@ fn the_three_authority_asks_are_denied_by_default_and_name_their_grant() {
             !none.allows(ask),
             "{kind} must be denied when the operator granted nothing"
         );
-        let reply = answer(&serde_json::json!(3), verb, &none, "fs")
+        let reply = answer(&busbar_contract::json::json!(3), verb, &none, "fs")
             .expect("an ungranted ask is refused on the child's input");
         let message = reply["error"]["message"].as_str().unwrap_or_default();
         assert!(
@@ -169,14 +170,14 @@ fn a_granted_ask_is_relayed_and_never_answered_by_busbar() {
         assert!(all.allows(ask), "{}", ask.key());
         assert!(!ServerRequestGrants::default().allows(ask));
         assert_eq!(
-            answer(&serde_json::json!(1), verb, &all, "fs"),
+            answer(&busbar_contract::json::json!(1), verb, &all, "fs"),
             None,
             "busbar answers a granted `{}` ask with nothing: the caller does",
             ask.key()
         );
         assert!(
             answer(
-                &serde_json::json!(1),
+                &busbar_contract::json::json!(1),
                 verb,
                 &ServerRequestGrants::default(),
                 "fs"

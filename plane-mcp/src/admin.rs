@@ -9,9 +9,9 @@
 
 use std::collections::BTreeMap;
 
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 use busbar_plugin_abi::plane::{self, tag, TrustAns, TrustItemState};
 use busbar_plugin_abi::records::Records;
-use serde_json::Value;
 
 use crate::client::jsonrpc::{parse_response_id, RpcOutcome};
 use crate::describe::id;
@@ -355,18 +355,19 @@ impl Pages {
                 "the tool list names more than {MAX_LISTED_TOOLS} tools across its pages; busbar does not sight a catalogue that large"
             )));
         }
-        match value.get("nextCursor") {
-            Some(Value::String(cursor)) if !cursor.is_empty() => {
+        let cursor = value.get("nextCursor");
+        match cursor.map(|cursor| (cursor.as_str(), cursor.is_null())) {
+            Some((Some(cursor), _)) if !cursor.is_empty() => {
                 if self.pages >= MAX_LISTING_PAGES {
                     Page::Done(Sighting::Failed(format!(
                         "the tool list is paginated past {MAX_LISTING_PAGES} pages; busbar reads at most that many, and a part of a catalogue is not the catalogue"
                     )))
                 } else {
-                    Page::More(cursor.clone())
+                    Page::More(cursor.to_owned())
                 }
             }
-            None | Some(Value::Null) => {
-                let whole = serde_json::json!({ "tools": std::mem::take(&mut self.tools) });
+            None | Some((None, true)) => {
+                let whole = json!({ "tools": std::mem::take(&mut self.tools) });
                 Page::Done(trust::observe(&whole).map_or_else(Sighting::Failed, Sighting::Seen))
             }
             Some(_) => Page::Done(Sighting::Failed(

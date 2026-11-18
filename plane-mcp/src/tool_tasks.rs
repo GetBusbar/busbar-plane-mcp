@@ -31,7 +31,9 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Map, Value};
+use busbar_contract::json::{
+    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
+};
 
 use crate::ask::CallerAsk;
 
@@ -244,7 +246,7 @@ impl Meta {
 /// `_meta`), written in the task's meta by the creating call.
 #[must_use]
 pub fn run_digest(params: &Value) -> String {
-    busbar_contract::redacted::sha256_hex(&serde_json::to_vec(params).unwrap_or_default())
+    busbar_contract::redacted::sha256_hex(&json::to_vec(params).unwrap_or_default())
 }
 
 /// The prefix every record of task `id` is keyed under (and the key of its state).
@@ -305,7 +307,7 @@ pub type Records = Vec<(String, Vec<u8>)>;
 ///
 /// The value's length, when the records do not keep it.
 pub fn chunked(key: impl Fn(u32) -> String, value: &Value) -> Result<Records, usize> {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    let bytes = json::to_vec(value).unwrap_or_default();
     if bytes.len() > kept_bytes() {
         return Err(bytes.len());
     }
@@ -330,8 +332,10 @@ pub fn result_chunks(id: &str, terminal: &Value) -> Result<Records, usize> {
 #[must_use]
 pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Value> {
     let bytes: Vec<u8> = chunks.flatten().copied().collect();
-    serde_json::Deserializer::from_slice(&bytes)
-        .into_iter::<Value>()
+    // The first document of the stream: the bytes after it are never read.
+    json::Deserializer::from_slice(&bytes)
+        .use_rawnumber()
+        .into_stream::<Value>()
         .next()?
         .ok()
 }
@@ -385,20 +389,15 @@ impl Park {
     /// A park on the upstream's ask, relayed: its `inputRequests` verbatim and in its order, under busbar's
     /// sealed `state`; the retry runs `params`.
     #[must_use]
-    pub fn relayed(
-        requests: &Map<String, Value>,
-        state: String,
-        params: Value,
-        digest: String,
-    ) -> Self {
+    pub fn relayed(requests: &Map, state: String, params: Value, digest: String) -> Self {
         Park {
             requests: requests
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .map(|(k, v)| (k.to_owned(), v.clone()))
                 .collect(),
             relay: Some(Relay {
                 state,
-                keys: requests.keys().cloned().collect(),
+                keys: requests.iter().map(|(k, _)| k.to_owned()).collect(),
             }),
             round: 0,
             params,
@@ -430,8 +429,8 @@ impl Park {
                 Some((pair.first()?.as_str()?.to_owned(), pair.get(1)?.clone()))
             })
             .collect();
-        let relay = match document.get("relay") {
-            Some(Value::Object(r)) => Some(Relay {
+        let relay = match document.get("relay").filter(|r| r.is_object()) {
+            Some(r) => Some(Relay {
                 state: r.get("state")?.as_str()?.to_owned(),
                 keys: r
                     .get("keys")?
@@ -470,8 +469,8 @@ pub struct Rows {
     leased: bool,
     result: BTreeMap<String, Vec<u8>>,
     park: BTreeMap<String, Vec<u8>>,
-    own: BTreeMap<String, Value>,
-    relayed: BTreeMap<String, Value>,
+    own: BTreeMap,
+    relayed: BTreeMap,
 }
 
 impl Rows {
@@ -507,11 +506,9 @@ impl Rows {
                             rows.park.insert(tail.to_owned(), value.to_vec());
                         }
                         "a" | "x" => {
-                            if let Some((k, v)) =
-                                serde_json::from_slice::<Value>(value).ok().and_then(|d| {
-                                    Some((d.get(0)?.as_str()?.to_owned(), d.get(1)?.clone()))
-                                })
-                            {
+                            if let Some((k, v)) = json::parse_value(value).ok().and_then(|d| {
+                                Some((d.get(0)?.as_str()?.to_owned(), d.get(1)?.clone()))
+                            }) {
                                 let held = if kind == "x" {
                                     &mut rows.relayed
                                 } else {
@@ -586,9 +583,9 @@ pub struct Task {
     /// What it is parked on, when it is `input_required`.
     pub park: Option<Park>,
     /// The answers to its own asks, by key.
-    own: BTreeMap<String, Value>,
+    own: BTreeMap,
     /// The answers to its upstream's ask, by key.
-    relayed: BTreeMap<String, Value>,
+    relayed: BTreeMap,
 }
 
 impl Task {
@@ -653,20 +650,14 @@ impl Task {
 
     /// The answers to its own asks, to merge into the tool arguments.
     #[must_use]
-    pub fn answers(&self) -> Map<String, Value> {
-        self.own
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+    pub fn answers(&self) -> Map {
+        self.own.iter().collect()
     }
 
     /// The answers to its upstream's ask, to carry back to the member that asked.
     #[must_use]
-    pub fn relay_answers(&self) -> Map<String, Value> {
-        self.relayed
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+    pub fn relay_answers(&self) -> Map {
+        self.relayed.iter().collect()
     }
 
     /// The `DetailedTask` a `tasks/get` answers with, minus the `resultType` the response builder stamps.
@@ -676,20 +667,20 @@ impl Task {
         let mut obj = self.shape();
         if let Some(terminal) = &self.terminal {
             if let Some(result) = terminal.get("result") {
-                obj.insert("result".into(), result.clone());
+                obj.insert("result", result.clone());
             }
             if let Some(error) = terminal.get("error") {
-                obj.insert("error".into(), error.clone());
+                obj.insert("error", error.clone());
             }
         }
         let remaining = self.remaining();
         if !remaining.is_empty() {
             obj.insert(
-                "inputRequests".into(),
-                Value::Object(remaining.into_iter().collect()),
+                "inputRequests",
+                remaining.iter().map(|(k, v)| (k, v)).collect::<Map>(),
             );
         }
-        Value::Object(obj)
+        Value::from(obj)
     }
 
     /// The `CreateTaskResult` a `tools/call` answers with: a FLAT `Result & Task` intersection, carrying none
@@ -698,23 +689,24 @@ impl Task {
     #[must_use]
     pub fn created(&self) -> Value {
         let mut obj = self.shape();
-        obj.insert("content".into(), json!([]));
-        Value::Object(obj)
+        obj.insert("content", Value::new_array());
+        Value::from(obj)
     }
 
     /// The fields both task shapes carry.
-    fn shape(&self) -> Map<String, Value> {
-        [
+    fn shape(&self) -> Map {
+        let mut shape = Map::new();
+        for (k, v) in [
             ("taskId", json!(self.id)),
             ("status", json!(self.state.status.token())),
             ("createdAt", json!(iso8601_ms(self.meta.created_ms))),
             ("lastUpdatedAt", json!(iso8601_ms(self.state.at_ms))),
             ("ttlMs", json!(TASK_TTL_MS)),
             ("pollIntervalMs", json!(TASK_POLL_INTERVAL_MS)),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
-        .collect()
+        ] {
+            shape.insert(k, v);
+        }
+        shape
     }
 }
 
@@ -873,7 +865,7 @@ pub enum Next {
 /// holds; refused whole past [`MAX_TASK_ANSWERS`] distinct keys or an answer a record cannot hold; and, once
 /// every ask is answered, the commit that resumes the task under the next generation's one-time claim.
 #[must_use]
-pub fn plan_update(task: &Task, responses: &Map<String, Value>, now_ms: u64) -> Update {
+pub fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Update {
     if task.status() != Status::InputRequired {
         return Update::Ack;
     }
@@ -882,7 +874,7 @@ pub fn plan_update(task: &Task, responses: &Map<String, Value>, now_ms: u64) -> 
     };
     let relay = park.relay.is_some();
     let remaining = task.remaining();
-    let accepted: Vec<(&String, &Value)> = responses
+    let accepted: Vec<(&str, &Value)> = responses
         .iter()
         .filter(|(k, _)| remaining.iter().any(|(r, _)| r == *k))
         .collect();
@@ -901,7 +893,7 @@ pub fn plan_update(task: &Task, responses: &Map<String, Value>, now_ms: u64) -> 
     let mut ops = vec![Op::Pred(prefix(&task.id), Pred::Equals(task.raw.clone()))];
     let mut puts = Vec::new();
     for (key, value) in &accepted {
-        let bytes = serde_json::to_vec(&json!([key, value])).unwrap_or_default();
+        let bytes = json::to_vec(&json!([key, value])).unwrap_or_default();
         if bytes.len() > RESULT_CHUNK_BYTES {
             return Update::Refused(format!(
                 "the answer to `{key}` is {} bytes, more than the {RESULT_CHUNK_BYTES} bytes one answer keeps",
@@ -960,17 +952,17 @@ pub fn plan_update(task: &Task, responses: &Map<String, Value>, now_ms: u64) -> 
 /// and the argument guard judged the admitted arguments; an answer may never rewrite one). A clone, never a
 /// mutation.
 #[must_use]
-pub fn merge_answers(arguments: &Value, answers: &Map<String, Value>) -> Value {
+pub fn merge_answers(arguments: &Value, answers: &Map) -> Value {
     if answers.is_empty() {
         return arguments.clone();
     }
     let mut merged = arguments.as_object().cloned().unwrap_or_default();
     for (key, value) in answers {
-        if !merged.contains_key(key) {
-            merged.insert(key.clone(), value.clone());
+        if !merged.contains_key(&key) {
+            merged.insert(key, value.clone());
         }
     }
-    Value::Object(merged)
+    Value::from(merged)
 }
 
 /// The task-scoped ask rounds for a tool, filtered to what this caller declared it can answer. A round left
@@ -993,7 +985,7 @@ pub fn task_ask_rounds(
 pub fn next_round(
     rounds: &[Vec<CallerAsk>],
     from: usize,
-    answers: &Map<String, Value>,
+    answers: &Map,
 ) -> Option<(usize, Vec<CallerAsk>)> {
     rounds
         .iter()
@@ -1002,7 +994,7 @@ pub fn next_round(
         .map(|(i, asks)| {
             let open: Vec<CallerAsk> = asks
                 .iter()
-                .filter(|a| !answers.contains_key(a.key()))
+                .filter(|a| !answers.contains_key(&a.key()))
                 .cloned()
                 .collect();
             (i, open)
@@ -1014,7 +1006,7 @@ pub fn next_round(
 #[must_use]
 pub fn task_result(id: &Value, mut created: Value) -> Vec<u8> {
     if let Some(obj) = created.as_object_mut() {
-        obj.insert("resultType".into(), "task".into());
+        obj.insert("resultType", "task");
     }
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&created))
 }

@@ -5,14 +5,15 @@
 //! routes, PLUGIN-ERROR-CODES r4): what core would refuse at `add` is caught here first.
 
 use crate::describe::{id, Route, ERRORS, METHODS, ROUTES};
+use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
 use busbar_plugin_abi::plane;
 use std::collections::BTreeSet;
 
 /// The repo's catalog, as written.
 const CATALOG: &str = include_str!("../../../docs/diagnostics.json");
 
-fn catalog() -> Vec<serde_json::Value> {
-    serde_json::from_str(CATALOG).expect("docs/diagnostics.json is a JSON array")
+fn catalog() -> Vec<busbar_contract::json::Value> {
+    busbar_contract::json::parse_str(CATALOG).expect("docs/diagnostics.json is a JSON array")
 }
 
 #[test]
@@ -66,12 +67,13 @@ fn the_admin_routes_are_the_trust_verbs_and_operator_only() {
     let verbs: BTreeSet<&str> = crate::statement::ADMIN_VERBS.iter().map(|v| v.1).collect();
     assert_eq!(paths, verbs);
     // D_ADMIN_OPENAPI covers exactly those paths (plus `components`).
-    let doc: serde_json::Value = serde_json::from_str(crate::statement::ADMIN_OPENAPI).unwrap();
+    let doc: busbar_contract::json::Value =
+        busbar_contract::json::parse_str(crate::statement::ADMIN_OPENAPI).unwrap();
     let keys: BTreeSet<&str> = doc
         .as_object()
         .unwrap()
-        .keys()
-        .map(String::as_str)
+        .iter()
+        .map(|(k, _)| k)
         .filter(|k| *k != "components")
         .collect();
     assert_eq!(keys, paths);

@@ -12,6 +12,9 @@
 
 use crate::codec::{json, H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::identity::ToolKey;
+use busbar_contract::json::{
+    self, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
+};
 
 /// A request busbar is about to send: everything, serialized, in one value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,34 +51,34 @@ pub struct AdvertisedCaps {
 pub fn tools_call_id(
     url: &str,
     key: &ToolKey,
-    arguments: &serde_json::Value,
-    request_id: &serde_json::Value,
+    arguments: &Value,
+    request_id: &Value,
     authorization: Option<&str>,
     advertise: AdvertisedCaps,
-    continuation: Option<&serde_json::Value>,
+    continuation: Option<&Value>,
 ) -> OutboundRequest {
     let name = key.tool();
 
     let progress_token: Option<String> = advertise.progress.then(|| progress_token(request_id));
-    let mut capabilities = serde_json::Map::new();
+    let mut capabilities = Map::new();
     for (on, cap) in [
         (advertise.roots, "roots"),
         (advertise.sampling, "sampling"),
         (advertise.elicitation, "elicitation"),
     ] {
         if on {
-            capabilities.insert(crate::cold::text(cap), crate::cold::empty_object());
+            capabilities.insert(cap, crate::cold::empty_object());
         }
     }
-    let mut meta = crate::cold::request_meta(serde_json::Value::Object(capabilities));
+    let mut meta = crate::cold::request_meta(Value::from(capabilities));
     if let (Some(meta), Some(token)) = (meta.as_object_mut(), progress_token) {
-        meta.insert(crate::cold::text("progressToken"), token.into());
+        meta.insert("progressToken", token.as_str());
     }
     // `params` is the object `json!({"name", "arguments", "_meta"})` with the continuation's
-    // members inserted after them, written as serde_json writes that `Map` (in its member order)
+    // members inserted after them, written as the facade writes that object (keys in byte order)
     // without first copying the caller's arguments into a second value tree.
     let name_value = crate::cold::string(name);
-    let mut members: [(&str, Option<&serde_json::Value>); 5] = [
+    let mut members: [(&str, Option<&Value>); 5] = [
         ("name", Some(&name_value)),
         ("arguments", Some(arguments)),
         ("_meta", Some(&meta)),
@@ -86,12 +89,11 @@ pub fn tools_call_id(
         members[3].1 = continuation.get("inputResponses");
         members[4].1 = continuation.get("requestState");
     }
-    if crate::codec::map_keys_sorted() {
-        // The five keys in byte order (`_meta`, `arguments`, `inputResponses`, `name`,
-        // `requestState`): a fixed permutation, so nothing is sorted per call.
-        members.swap(0, 2);
-        members.swap(2, 3);
-    }
+    // The five keys in byte order (`_meta`, `arguments`, `inputResponses`, `name`,
+    // `requestState`), as the facade writes an object: a fixed permutation, so nothing is sorted
+    // per call.
+    members.swap(0, 2);
+    members.swap(2, 3);
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(request_id),
         "tools/call",
@@ -101,8 +103,8 @@ pub fn tools_call_id(
 }
 
 /// The JSON object of `members` (keys that need no escaping; absent values skipped), in the order
-/// given: what `serde_json::to_vec` writes for a `Map` holding them in that order.
-fn object_bytes(members: &[(&str, Option<&serde_json::Value>)]) -> Vec<u8> {
+/// given: what `json::to_vec` writes for an object holding them (its keys in byte order).
+fn object_bytes(members: &[(&str, Option<&Value>)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
     let mut first = true;
@@ -115,7 +117,7 @@ fn object_bytes(members: &[(&str, Option<&serde_json::Value>)]) -> Vec<u8> {
         out.push(b'"');
         out.extend_from_slice(key.as_bytes());
         out.extend_from_slice(b"\":");
-        if serde_json::to_writer(&mut out, value).is_err() {
+        if json::to_writer(&mut out, value).is_err() {
             // As `json(&params)`: a document that cannot be written is written as nothing.
             return Vec::new();
         }
@@ -125,10 +127,10 @@ fn object_bytes(members: &[(&str, Option<&serde_json::Value>)]) -> Vec<u8> {
 }
 
 /// The progress token corresponding to the exact typed id sent to a child.
-pub fn progress_token(id: &serde_json::Value) -> String {
-    match id {
-        serde_json::Value::String(id) => crate::cold::fmt(format_args!("busbar-{}", id.as_str())),
-        id => crate::cold::fmt(format_args!("busbar-{id}")),
+pub fn progress_token(id: &Value) -> String {
+    match id.as_str() {
+        Some(text) => crate::cold::fmt(format_args!("busbar-{text}")),
+        None => crate::cold::fmt(format_args!("busbar-{id}")),
     }
 }
 
@@ -136,13 +138,13 @@ pub fn progress_token(id: &serde_json::Value) -> String {
 /// verify-on-call fetch send a member over HTTP (`crate::plane_door`), and the one a stdio child is
 /// asked over its pipe (`crate::plane_door`'s program leg).
 pub fn tools_list(url: &str, request_id: u64, authorization: Option<&str>) -> OutboundRequest {
-    tools_list_id(url, &serde_json::Value::from(request_id), authorization)
+    tools_list_id(url, &Value::from(request_id), authorization)
 }
 
 /// A `tools/list` whose correlation id may be a full ticket's JSON-RPC string id.
 pub fn tools_list_id(
     url: &str,
-    request_id: &serde_json::Value,
+    request_id: &Value,
     authorization: Option<&str>,
 ) -> OutboundRequest {
     let params = crate::cold::list_params(None);
@@ -155,7 +157,7 @@ pub fn tools_list_id(
 }
 
 /// The next page of a `tools/list`: the same request, asked from the member's own `cursor`.
-pub fn tools_list_page(url: &str, request_id: &serde_json::Value, cursor: &str) -> OutboundRequest {
+pub fn tools_list_page(url: &str, request_id: &Value, cursor: &str) -> OutboundRequest {
     let params = crate::cold::list_params(Some(cursor));
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(request_id),
@@ -226,7 +228,7 @@ pub fn encode_sentinel(name: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RpcOutcome {
     /// A normal result.
-    Result(serde_json::Value),
+    Result(Value),
     /// A JSON-RPC error object with an integer `code`.
     Error {
         /// The error's `code`.
@@ -294,11 +296,11 @@ const _: () = assert!(HANDSHAKE_REQUEST_ID > dispatch_request_id(u32::MAX));
 /// [`busbar_contract::jsonrpc::read_response`]'s.
 #[cfg(test)]
 pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome {
-    parse_response_id(body, &serde_json::Value::from(sent_id))
+    parse_response_id(body, &Value::from(sent_id))
 }
 
 /// Parse the response under the exact JSON-RPC id sent, including its string/number type.
-pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome {
+pub fn parse_response_id(body: &[u8], sent_id: &Value) -> RpcOutcome {
     use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply};
 
     let Ok(mut value) = crate::codec::wire_json::parse(body) else {
@@ -307,10 +309,7 @@ pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome
     // The contract's reader answers a result by cloning it; it judges only that a `result` member
     // is THERE (and the `jsonrpc`, `id` and `error` members), never what it holds. The result is
     // moved out first (`null` left in its place) and is the one answered, not a deep copy.
-    let held_result = value
-        .as_object_mut()
-        .and_then(|members| members.get_mut("result"))
-        .map(std::mem::take);
+    let held_result = value.get_mut("result").map(std::mem::take);
     let reply = match read_response(&value, sent_id) {
         Ok(reply) => reply,
         Err(e) => {
@@ -321,7 +320,7 @@ pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome
         }
     };
     match reply {
-        Reply::Error { code, message } => match code.as_ref().and_then(serde_json::Value::as_i64) {
+        Reply::Error { code, message } => match code.as_ref().and_then(Value::as_i64) {
             Some(code) => RpcOutcome::Error { code, message },
 
             None => {
@@ -343,21 +342,23 @@ pub fn parse_response_id(body: &[u8], sent_id: &serde_json::Value) -> RpcOutcome
 
 /// Recognise an `InputRequiredResult` (MRTR: `resultType: "input_required"`, its asks a map at
 /// `inputRequests`) and the MOST PRIVILEGED ask it names ([`ServerAsk::of_method`]).
-pub(crate) fn input_required_kind(result: &serde_json::Value) -> Option<ServerAsk> {
+pub(crate) fn input_required_kind(result: &Value) -> Option<ServerAsk> {
     let obj = result.as_object()?;
-    let by_spec = obj.get("resultType").and_then(|v| v.as_str()) == Some("input_required");
+    let by_spec = obj.get(&"resultType").and_then(|v| v.as_str()) == Some("input_required");
 
-    let legacy = obj.get("type").and_then(|v| v.as_str()) == Some("input_required");
+    let legacy = obj.get(&"type").and_then(|v| v.as_str()) == Some("input_required");
     if !by_spec && !legacy {
         return None;
     }
     let kind = obj
-        .get("inputRequests")
+        .get(&"inputRequests")
         .and_then(|v| v.as_object())
         .and_then(|requests| {
             requests
-                .values()
-                .map(|request| ServerAsk::of_method(request.get("method").and_then(|v| v.as_str())))
+                .iter()
+                .map(|(_, request)| {
+                    ServerAsk::of_method(request.get("method").and_then(|v| v.as_str()))
+                })
                 .max()
         });
     Some(kind.unwrap_or(ServerAsk::Sampling))
