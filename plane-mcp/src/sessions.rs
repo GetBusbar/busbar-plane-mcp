@@ -240,7 +240,7 @@ pub(crate) fn arrive(
         "POST" => {
             let at = adapt::message_session_of(Some(query));
             let kind = match body {
-                Some(value) => adapt::classify_post(value, session, at),
+                Some(value) => adapt::classify_post(&crate::codec::json(value), session, at),
                 None if at.is_some() => PostKind::EventStreamMessage,
                 None if session.is_some() => PostKind::InSession,
                 None => PostKind::Stateless,
@@ -337,7 +337,8 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
         // A client's response to a request of the server's.
         return Step::Accepted;
     }
-    let (id, method) = match crate::tool_arrival::request(&crate::raw::Raw::of(&value)) {
+    let written = crate::raw::Raw::of(&value);
+    let (id, method) = match crate::tool_arrival::request(&written) {
         Ok(crate::tool_arrival::Envelope::Notification { .. }) => return Step::Accepted,
         Ok(crate::tool_arrival::Envelope::Request { id, method }) => (id.to_value(), method),
         Err(refusal) => return Step::Refuse(refusal),
@@ -349,7 +350,7 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
         SessionMethod::Accept => Step::Accepted,
         SessionMethod::Ping => Step::Ping(id),
         SessionMethod::Dispatch => {
-            if adapt::raise(&mut value).is_none() {
+            let Some(raised) = adapt::raise(&crate::raw::Raw::of(&value)) else {
                 return Step::Refuse(Refusal {
                     status: STATUS_BAD_REQUEST,
                     id: Some(crate::raw::Raw::of(&id)),
@@ -357,12 +358,17 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
                     message: "`params` must be an object when present.".into(),
                     data: None,
                 });
-            }
-            Step::Dispatch(Box::new(value))
+            };
+            // seam (lane D): the raised message as the tree the session lane still dispatches.
+            Step::Dispatch(Box::new(raised.to_value()))
         }
         SessionMethod::Session => {
             let params = value.get_mut("params").map(Value::take);
-            Step::State { id, method, params }
+            Step::State {
+                id,
+                method: method.into_owned(),
+                params,
+            }
         }
         SessionMethod::NotFound => Step::Refuse(Refusal {
             status: 200,
@@ -435,11 +441,14 @@ pub(crate) fn initialize_answer(
     discovery: &[u8],
     revision: Revision,
 ) -> Option<Vec<u8>> {
-    let answer = json::parse_value(discovery).ok()?;
-    let result = adapt::initialize_result(answer.get("result")?, revision);
+    if !crate::codec::wire_json::valid(discovery) {
+        return None;
+    }
+    let result = crate::codec::wire_json::at(discovery, "/result")?;
+    let result = adapt::initialize_result(result.of(discovery), revision);
     Some(busbar_contract::jsonrpc::result_bytes(
         id.as_bytes(),
-        &crate::codec::json(&result),
+        result.as_bytes(),
     ))
 }
 
@@ -463,9 +472,10 @@ pub(crate) fn lowered(status: u32, body: &[u8]) -> (u32, Vec<u8>) {
                 || code == crate::codec::CODE_INVALID_REQUEST
         });
     let kept = if malformed { status } else { 200 };
-    match adapt::lower_answer(body) {
+    let mut spliced = Vec::new();
+    match adapt::lower_answer(body, &mut spliced) {
         None | Some(adapt::Lowered::Unchanged) => (kept, body.to_vec()),
-        Some(adapt::Lowered::Spliced(spliced)) => (kept, spliced),
+        Some(adapt::Lowered::Spliced) => (kept, spliced),
         Some(adapt::Lowered::Inexpressible) => (
             200,
             busbar_contract::jsonrpc::error_bytes(
@@ -479,17 +489,18 @@ pub(crate) fn lowered(status: u32, body: &[u8]) -> (u32, Vec<u8>) {
 }
 
 /// One answer as the event the legacy stream carries it in.
-pub(crate) fn message_event(body: &[u8]) -> String {
-    adapt::frame(
+pub(crate) fn message_event<R>(body: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    adapt::with_frame(
         None,
         Some(adapt::EVENT_MESSAGE),
         &String::from_utf8_lossy(body),
+        f,
     )
 }
 
 /// The legacy stream's opening bytes: the event that names the message address.
-pub(crate) fn opening_event(mount_path: &str, session: &str) -> String {
-    adapt::endpoint_event(mount_path, session)
+pub(crate) fn opening_event<R>(mount_path: &str, session: &str, f: impl FnOnce(&[u8]) -> R) -> R {
+    adapt::with_endpoint_event(mount_path, session, f)
 }
 
 #[cfg(test)]

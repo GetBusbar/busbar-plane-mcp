@@ -21,9 +21,9 @@
 //! and rewrite, the outbound credential, the breaker and the pool walk, the budget and the meter.
 
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 
 use busbar_contract::abi::sdk::body::read_raw;
-use busbar_contract::json::Value;
 
 use crate::answer::{complete_typed, TASKS_EXTENSION_ID};
 use crate::catalogue::{granted, Catalogue, ToolEntry};
@@ -456,73 +456,58 @@ pub fn custom_param_mismatch(
     arguments: &Raw,
     header: &impl Fn(&str) -> Option<String>,
 ) -> Option<Cow<'static, str>> {
-    if let Err(error) = crate::adapt::validate_param_annotations(entry.input_schema.as_ref()) {
-        return Some(Cow::Owned(error));
+    if let Err(error) = crate::adapt::validate_param_annotations(entry.input_raw.as_ref()) {
+        return Some(Cow::Borrowed(error));
     }
-    let annotated = crate::adapt::annotated_params(entry.input_schema.as_ref());
-    for (at, (path, suffix)) in annotated.iter().enumerate() {
-        if !crate::adapt::param_suffix_valid(suffix) {
-            return Some(Cow::Borrowed(
-                "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token.",
-            ));
-        }
-        if annotated[..at]
-            .iter()
-            .any(|(_, seen)| seen.eq_ignore_ascii_case(suffix))
-        {
-            return Some(Cow::Borrowed(
-                "The tool's `x-mcp-header` annotations repeat a header name after case folding.",
-            ));
-        }
-        let property = || Dotted(path);
-
+    // The grammar and the repeats are judged above, so every annotation met here is a valid,
+    // distinct token.
+    let refused = crate::adapt::for_each_annotation(entry.input_raw.as_ref(), |path, suffix| {
+        let property = || path;
         let mut header_name = crate::cold::owned!("mcp-param-{suffix}");
         header_name.make_ascii_lowercase();
         let value = header(&header_name);
         let header_value = value.as_deref().map(str::trim);
-        let body = crate::adapt::argument_text_at(arguments.as_bytes(), path);
-        match (header_value, body.as_deref()) {
-            (None, None) => continue,
-            (None, Some(_)) => {
-                let refusal: String = crate::cold::owned!(
-                    "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
-                     sets it must also carry the `Mcp-Param-{suffix}` header. Without it an \
-                     intermediary routes on a parameter it cannot see.",
-                    property = property()
-                );
-                return Some(Cow::Owned(refusal));
-            }
-            (Some(_), None) => {
-                let refusal: String = crate::cold::owned!(
-                    "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
-                     is absent or is not a string, an integer or a boolean, so there is nothing \
-                     for it to mirror.",
-                    property = property()
-                );
-                return Some(Cow::Owned(refusal));
-            }
+        let body = path.argument_text(arguments.as_bytes());
+        let refusal = match (header_value, body.as_deref()) {
+            (None, None) => return ControlFlow::Continue(()),
+            (None, Some(_)) => crate::cold::owned!(
+                "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
+                 sets it must also carry the `Mcp-Param-{suffix}` header. Without it an \
+                 intermediary routes on a parameter it cannot see.",
+                property = property()
+            ),
+            (Some(_), None) => crate::cold::owned!(
+                "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
+                 is absent or is not a string, an integer or a boolean, so there is nothing \
+                 for it to mirror.",
+                property = property()
+            ),
             (Some(header_value), Some(body)) => {
                 let Some(decoded) = decode_sentinel(header_value) else {
-                    let refusal: String = crate::cold::owned!(
+                    return ControlFlow::Break(crate::cold::owned!(
                         "The `Mcp-Param-{suffix}` header carries a `=?base64?…?=` sentinel whose \
                          contents are not valid Base64. It is refused rather than decoded \
                          leniently: two intermediaries that disagree about the same bytes are two \
                          different requests."
-                    );
-                    return Some(Cow::Owned(refusal));
+                    ));
                 };
                 if decoded != body {
-                    let refusal: String = crate::cold::owned!(
+                    crate::cold::owned!(
                         "The `Mcp-Param-{suffix}` header does not match the body's \
                          `arguments.{property}`.",
                         property = property()
-                    );
-                    return Some(Cow::Owned(refusal));
+                    )
+                } else {
+                    return ControlFlow::Continue(());
                 }
             }
-        }
+        };
+        ControlFlow::Break(refusal)
+    });
+    match refused {
+        ControlFlow::Break(refusal) => Some(Cow::Owned(refusal)),
+        ControlFlow::Continue(()) => None,
     }
-    None
 }
 
 /// THE KERNEL'S TRUST VERDICT ON ONE TOOL, as the plane read it from the trust book core hands the
@@ -1080,14 +1065,11 @@ pub fn outbound(
         continuation,
     )?;
 
-    for (name, value) in crate::adapt::param_mirror(
-        admitted.entry.input_schema.as_ref(),
+    crate::adapt::param_mirror(
+        admitted.entry.input_raw.as_ref(),
         Some(&admitted.arguments),
-    ) {
-        let mut name = name;
-        name.make_ascii_lowercase();
-        request.headers.push(&name, &value);
-    }
+        |suffix, text| request.headers.push_param(suffix, text),
+    );
     Some(OutboundCall {
         verb: "POST",
         target: into_path(request.url),
@@ -1309,18 +1291,20 @@ fn event_stream_lines(text: &str) -> impl Iterator<Item = &str> {
 /// server-originated frame busbar relays to its own caller.
 #[must_use]
 #[cfg(test)]
-pub fn progress_frames(raw: &[u8]) -> Vec<Value> {
-    progress_frames_bounded(raw, usize::MAX)
+pub fn progress_frames(raw: &[u8]) -> Vec<Raw> {
+    let mut frames = Vec::new();
+    progress_frames_bounded(raw, usize::MAX, &mut frames);
+    frames
 }
 
-pub(crate) fn progress_frames_bounded(raw: &[u8], limit: usize) -> Vec<Value> {
+/// [`progress_frames`], at most `limit`, appended to `frames` (the caller's reused list).
+pub(crate) fn progress_frames_bounded(raw: &[u8], limit: usize, frames: &mut Vec<Raw>) {
     use crate::client::peer::{NotificationEffect, ServerMessage};
-    let mut frames = Vec::new();
     for data in event_stream_events(&String::from_utf8_lossy(raw)) {
         if frames.len() >= limit {
             break;
         }
-        let Ok(frame) = crate::codec::wire_json::parse_str(data.trim()) else {
+        let Some(frame) = crate::codec::wire_json::raw_of(data.trim().as_bytes()) else {
             continue;
         };
         if matches!(
@@ -1330,7 +1314,6 @@ pub(crate) fn progress_frames_bounded(raw: &[u8], limit: usize) -> Vec<Value> {
             frames.push(frame);
         }
     }
-    frames
 }
 
 /// Which MRTR ask field, if any, a supposedly complete result still carries: the discriminator, or
@@ -1345,21 +1328,6 @@ pub fn upstream_ask_field(result: &[u8]) -> Option<&'static str> {
     ["inputRequests", "requestState"]
         .into_iter()
         .find(|field| member(result, field).is_some())
-}
-
-/// A property path written as `a.b.c`.
-struct Dotted<'a>(&'a [String]);
-
-impl std::fmt::Display for Dotted<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (at, part) in self.0.iter().enumerate() {
-            if at > 0 {
-                f.write_str(".")?;
-            }
-            f.write_str(part)?;
-        }
-        Ok(())
-    }
 }
 
 /// The tool-execution-error RESULT for an upstream leg that failed: `isError: true` with the

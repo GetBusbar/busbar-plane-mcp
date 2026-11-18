@@ -105,12 +105,9 @@ impl Ses {
         }
         let key = sessions::mailbox_key(&self.id, self.now_ns, &self.salt, self.seq);
         self.seq = self.seq.saturating_add(1);
-        wire::store_caller(
-            out,
-            &key,
-            sessions::message_event(&body).as_bytes(),
-            sessions::MAILBOX_TTL_S,
-        )?;
+        sessions::message_event(&body, |event| {
+            wire::store_caller(out, &key, event, sessions::MAILBOX_TTL_S)
+        })?;
         out.put_pod_tail(
             tag::SIGNAL,
             &SignalRec {
@@ -380,7 +377,7 @@ impl Mcp {
         out.put_pair(generic::PAIR, "content-type", b"text/event-stream")?;
         out.put_pair(generic::PAIR, "cache-control", b"no-cache")?;
         let mount = req.path.get().split('?').next().unwrap_or_default();
-        out.put(tag::BODY, sessions::opening_event(mount, &id).as_bytes())?;
+        sessions::opening_event(mount, &id, |event| out.put(tag::BODY, event))?;
         out.put_pod_tail(
             tag::DETACH,
             &DetachRec {
@@ -562,16 +559,21 @@ impl Mcp {
     ) -> Result<(), Fail> {
         s.fields.truncate(s.mirrored_at);
         if message.text_at("/method").as_deref() == Some(crate::codec::METHOD_TOOLS_CALL) {
-            let schema = message
-                .text_at("/params/name")
+            let name = message.text_at("/params/name");
+            let schema = name
                 .and_then(|name| self.catalogue.tool(&name))
-                .and_then(|entry| entry.input_schema.clone());
-            for (name, text) in crate::adapt::param_mirror(
-                schema.as_ref(),
+                .and_then(|entry| entry.input_raw.as_ref());
+            crate::adapt::param_mirror(
+                schema,
                 message.at("/params/arguments").as_ref(),
-            ) {
-                s.fields.push((crate::cold::lower(&name), text));
-            }
+                |suffix, text| {
+                    let mut name = crate::cold::owned!("mcp-param-{suffix}");
+                    name.make_ascii_lowercase();
+                    let mut value = String::new();
+                    crate::client::jsonrpc::write_sentinel(&mut value, text);
+                    s.fields.push((name, value));
+                },
+            );
         }
         self.proceed(h, s, Some(message), out)
     }
