@@ -111,7 +111,7 @@ impl Mcp {
     /// The uris `entitled` lets a caller read, each with the one server that publishes it (`None` = two
     /// servers publish it, so it is watched under neither).
     pub(crate) fn watchable(&self, entitled: &super::Grants) -> BTreeMap<String, Option<String>> {
-        let admit = |kind: &str, name: &str| super::granted(&entitled, kind, name);
+        let admit = |kind: &str, name: &str| super::granted(entitled, kind, name);
         let mut servers: BTreeMap<String, Option<String>> = BTreeMap::new();
         for entry in self.catalogue.resources_for(&admit) {
             servers

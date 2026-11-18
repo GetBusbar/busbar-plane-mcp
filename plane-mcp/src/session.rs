@@ -2880,7 +2880,7 @@ impl Mcp {
                     &mut s.scratch,
                     plane::AUDIT_APPLIED,
                     "mcp_tool.call",
-                    &crate::cold::owned!("mcp_tool:{}", admitted.entry.namespaced),
+                    format_args!("mcp_tool:{}", admitted.entry.namespaced),
                 )?;
                 // A retry of a relayed ask is the next round of its exchange.
                 if let Some(relay) = &admitted.relay {
