@@ -145,7 +145,7 @@ fn next_round(
     from: usize,
     answers: &Map,
 ) -> Option<(usize, Vec<CallerAsk>)> {
-    super::next_round(rounds, from, &Raw::of(answers))
+    super::next_round(rounds.iter().cloned(), from, &Raw::of(answers))
 }
 
 const T0: u64 = 1_700_000_000_000;
@@ -600,7 +600,7 @@ fn a_result_is_written_in_ordered_chunks_and_read_back_whole() {
     assert_eq!(keys, sorted, "keys sort in write order");
     assert_eq!(
         read_document(chunks.iter().map(|(_, v)| v.as_slice())),
-        Some(terminal)
+        Some(Raw::of(&terminal))
     );
     let huge = json!({ "result": "y".repeat(RESULT_CHUNK_BYTES * (MAX_RESULT_CHUNKS + 1)) });
     assert!(result_chunks(ID, &huge).is_err());
@@ -640,8 +640,12 @@ fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration
         },
     );
     let rounds = vec![round];
-    assert!(task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({}))).is_empty());
-    let declared = task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({ "elicitation": {} })));
+    assert_eq!(
+        task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({}))).count(),
+        0
+    );
+    let declared: Vec<Vec<CallerAsk>> =
+        task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({ "elicitation": {} }))).collect();
     assert_eq!(declared.len(), 1);
     assert_eq!(declared[0][0].key(), "confirm");
 
@@ -755,9 +759,7 @@ fn a_park_document_reads_back_whole_over_an_earlier_longer_one() {
     store.put_all(short.records(ID, 1).expect("kept"));
     let bytes: Vec<&[u8]> = store.0.values().map(Vec::as_slice).collect();
     assert_eq!(
-        read_document(bytes.into_iter())
-            .as_ref()
-            .and_then(Park::read),
+        read_document(bytes.into_iter()).and_then(|doc| Park::read(doc.as_bytes())),
         Some(short)
     );
 }
