@@ -73,12 +73,25 @@ fn an_observation_is_read_strictly() {
     );
 }
 
+/// No contact yet, of the default observation type.
+fn never() -> Sighting {
+    Sighting::Never
+}
+
 /// One kernel trust-state item, as `trust.state` answers it.
-fn item(name: &str, word: &str, approved: Option<&str>) -> KernelItem {
+fn item<'a>(name: &'a str, word: &'static str, approved: Option<&str>) -> KernelItem<'a> {
+    // The 32 digest bytes of `sha256:<64 hex>`, held for the rest of the test run.
+    let bytes = |digest: &str| -> &'static [u8] {
+        let hex = digest.strip_prefix("sha256:").expect("a sha256 digest");
+        let bytes: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
+            .collect();
+        Box::leak(bytes.into_boxed_slice())
+    };
     KernelItem {
-        item: name.to_string(),
-        word: word.to_string(),
-        approved: approved.map(str::to_string),
+        item: name,
+        word,
+        approved: approved.map(bytes),
     }
 }
 
@@ -88,7 +101,7 @@ fn item(name: &str, word: &str, approved: Option<&str>) -> KernelItem {
 fn the_views_state_reads_the_kernels_trust_state_and_the_last_sighting() {
     let digest = tool_digest("read", "reads a file", &schema());
     let approved = [item("read", "approved", Some(&digest))];
-    assert_eq!(state(&approved, &Sighting::Never), State::Approved);
+    assert_eq!(state(&approved, &never()), State::Approved);
     let good =
         seen(json!([{ "name": "read", "description": "reads a file", "inputSchema": schema() }]));
     let same = [item("read", "same", Some(&digest))];
@@ -112,7 +125,7 @@ fn the_views_state_reads_the_kernels_trust_state_and_the_last_sighting() {
         "`extra` is still added"
     );
     assert!(drift(&same, &pulled).changed.is_empty());
-    let failed = Sighting::Failed("down".to_string());
+    let failed: Sighting = Sighting::Failed("down".to_string());
     assert_eq!(state(&same, &failed), State::Error);
     assert_eq!(state(&[], &good), State::Pending);
     assert_eq!(state(&[item("read", "new", None)], &good), State::Pending);
@@ -144,8 +157,7 @@ fn the_views_render_the_served_engines_fields_in_its_order() {
     assert!(
         trust_view("fs", &def, &good, &items).starts_with(br#"{"name":"fs","state":"approved","#)
     );
-    let health: Value =
-        busbar_contract::json::parse(&health_view("fs", &Sighting::Never, &items)).unwrap();
+    let health: Value = busbar_contract::json::parse(&health_view("fs", &never(), &items)).unwrap();
     assert_eq!(
         health,
         json!({ "name": "fs", "state": "approved", "serving": true, "contacted": false,
@@ -198,16 +210,16 @@ fn the_views_read_the_verdict_the_kernel_enforces() {
         seen(json!([{ "name": "read", "description": "reads a file", "inputSchema": schema() }]));
 
     let restored = [item("read", "quarantined", Some(&digest))];
-    assert_eq!(state(&restored, &Sighting::Never), State::Quarantined);
+    assert_eq!(state(&restored, &never()), State::Quarantined);
     let health: Value =
-        busbar_contract::json::parse(&health_view("fs", &Sighting::Never, &restored)).unwrap();
+        busbar_contract::json::parse(&health_view("fs", &never(), &restored)).unwrap();
     assert_eq!(
         (&health["state"], &health["serving"]),
         (&json!("quarantined"), &json!(false)),
         "a restored quarantine does not serve: {health}"
     );
     let view: Value =
-        busbar_contract::json::parse(&trust_view("fs", &def, &Sighting::Never, &restored)).unwrap();
+        busbar_contract::json::parse(&trust_view("fs", &def, &never(), &restored)).unwrap();
     assert_eq!(view["changed"], json!(["read"]), "{view}");
     assert_ne!(view["capabilities"][0]["status"], "approved", "{view}");
 
@@ -228,12 +240,13 @@ mod reported;
 
 #[test]
 fn demoted_capability_keeps_its_approved_digest_visible() {
-    let registration = rooted("sha256:old");
-    let items = [item("read", "drifted", Some("sha256:old"))];
+    // The kernel holds a digest as 32 bytes: the view writes it as `sha256:` and 64 hex digits.
+    let old = format!("sha256:{}", "ab".repeat(32));
+    let registration = rooted(&old);
+    let items = [item("read", "drifted", Some(&old))];
     let view: Value =
-        busbar_contract::json::parse(&trust_view("fs", &registration, &Sighting::Never, &items))
-            .unwrap();
-    assert_eq!(view["capabilities"][0]["approved_digest"], "sha256:old");
+        busbar_contract::json::parse(&trust_view("fs", &registration, &never(), &items)).unwrap();
+    assert_eq!(view["capabilities"][0]["approved_digest"], json!(old));
     assert_eq!(view["capabilities"][0]["status"], "rejected");
 }
 
@@ -252,7 +265,34 @@ fn page_shape_validation_matches_observation_validation() {
 /// THE TREE FUNCTIONS THESE REPLACED (54c40cb's trust.rs, verbatim but for their names): the byte
 /// readers and the lazily written views answer as they did, byte for byte and in the error text.
 mod reference {
-    use super::super::{KernelItem, Observation, Sighting, State};
+    use super::super::{Observation, Sighting, State};
+    /// One item of the kernel's trust state (`trust.state`): the kernel owns every
+    /// approval and every verdict; the plane's views read them, they derive none.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct KernelItem {
+        /// The item (the tool, as `tools_allow` names it).
+        pub item: String,
+        /// Its state word: `new`, `same`, `drifted`, `quarantined` or `approved`.
+        pub word: String,
+        /// The digest the kernel holds it approved at; `None` = none.
+        pub approved: Option<String>,
+    }
+
+    impl KernelItem {
+        /// The kernel serves it: its word is `approved` or `same` and it holds an approved digest. A
+        /// digest beside any other word (`new` for a revoked counterparty or an unapproved pin) is the
+        /// configured approval the kernel is not honouring now.
+        fn serves(&self) -> bool {
+            self.approved.is_some() && (self.word == "approved" || self.word == "same")
+        }
+
+        /// The kernel holds it demoted: `drifted`, or `quarantined` (a durable demotion it replayed
+        /// after a restart included), whatever the plane last sighted.
+        fn demoted(&self) -> bool {
+            self.word == "drifted" || self.word == "quarantined"
+        }
+    }
+
     use crate::tools_config::McpServerDefCfg;
     use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Value};
     use std::collections::BTreeMap;
@@ -566,6 +606,21 @@ fn the_byte_readers_answer_as_the_tree_readers_did() {
     }
 }
 
+/// The kernel items in the form the tree functions read them.
+fn old_items(items: &[KernelItem<'_>]) -> Vec<reference::KernelItem> {
+    items
+        .iter()
+        .map(|i| reference::KernelItem {
+            item: i.item.to_string(),
+            word: i.word.to_string(),
+            approved: i.approved.map(|d| {
+                let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+                format!("sha256:{hex}")
+            }),
+        })
+        .collect()
+}
+
 #[test]
 fn the_lazily_written_views_are_the_tree_views_bytes() {
     let digest = |n: &str| format!("sha256:{}", n.repeat(64));
@@ -575,7 +630,7 @@ fn the_lazily_written_views_are_the_tree_views_bytes() {
             capabilities: names.iter().map(|n| (n.to_string(), digest("b"))).collect(),
         })
     };
-    let sets: Vec<Vec<KernelItem>> = vec![
+    let sets: Vec<Vec<KernelItem<'_>>> = vec![
         vec![],
         vec![item("read", "same", Some(&digest("a")))],
         vec![
@@ -604,22 +659,24 @@ fn the_lazily_written_views_are_the_tree_views_bytes() {
         obs(&["other"]),
     ];
     for items in &sets {
+        let old_items = old_items(items);
+        let items = items;
         for sighting in &sightings {
             assert_eq!(
-                reference::old_trust_view("fs", &def, sighting, items).into_bytes(),
+                reference::old_trust_view("fs", &def, sighting, &old_items).into_bytes(),
                 trust_view("fs", &def, sighting, items),
                 "trust_view {items:?} {sighting:?}"
             );
             assert_eq!(
-                reference::old_health_view("fs", sighting, items).into_bytes(),
+                reference::old_health_view("fs", sighting, &old_items).into_bytes(),
                 health_view("fs", sighting, items),
                 "health_view {items:?} {sighting:?}"
             );
             assert_eq!(
-                reference::old_state(items, sighting),
+                reference::old_state(&old_items, sighting),
                 state(items, sighting)
             );
-            let old = reference::old_drift(items, sighting);
+            let old = reference::old_drift(&old_items, sighting);
             let new = drift(items, sighting);
             assert_eq!(
                 (old.added, old.changed, old.removed),

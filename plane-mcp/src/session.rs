@@ -238,10 +238,13 @@ struct AdminJob {
     verb: Verb,
     name: String,
     sighting: Sighting,
-    /// The trust book's state, once core answered.
-    state: Option<admin::StateRead>,
-    /// The failed contact the plane recorded for the server, when it recorded one.
-    failure: Option<String>,
+    /// The trust book's answer, once core gave it: its verdict, and (in `trust_tail`, the call's own buffer)
+    /// its item records, kept from the answer to the render and released with the job.
+    trust_verdict: Option<u32>,
+    trust_tail: Vec<u8>,
+    /// The failed contact the plane recorded for the server (empty: it recorded none), in the call's own
+    /// buffer: made when the record is read, moved into the sighting at the render.
+    failure: String,
 }
 
 /// A relayed `ui://` read in flight: the published URI asked for, its record key and what the record held.
@@ -926,7 +929,7 @@ impl Plane for Mcp {
                 out,
                 &mut s.scratch,
                 &admin::contact_key(&probe.name),
-                &admin::contact_value(reason),
+                admin::contact_value(reason),
                 admin::CONTACT_TTL_S,
             )?,
             Sighting::Seen(_) => wire::delete_shared(out, &admin::contact_key(&probe.name))?,
@@ -934,8 +937,13 @@ impl Plane for Mcp {
         }
         out.put_fact(plane::F_PROBE_OK, u64::from(outcome.seen().is_some()))?;
         if let (true, Some(observation)) = (probe.sight, outcome.seen()) {
-            if let Some((catalogue, items)) = admin::sight_payload(observation) {
-                wire::sight(out, &probe.name, &catalogue, &items)?;
+            if let Some(catalogue) = admin::sight_catalogue(observation) {
+                wire::sight(
+                    out,
+                    &probe.name,
+                    &catalogue,
+                    admin::sight_items(observation),
+                )?;
             }
         }
         Ok(())
@@ -1408,15 +1416,16 @@ impl Mcp {
             verb,
             name,
             sighting: Sighting::Never,
-            state: None,
-            failure: None,
+            trust_verdict: None,
+            trust_tail: Vec::new(),
+            failure: String::new(),
         });
         Ok(call)
     }
 
     /// The trust book's state arrived: render the verb's view (a `connect` renders the contact it just made).
     fn render_view(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(job) = s.admin.take() else {
+        let Some(mut job) = s.admin.take() else {
             return Ok(());
         };
         let connect = job.verb == Verb::Connect;
@@ -1427,18 +1436,20 @@ impl Mcp {
                 Ok(())
             }
         };
-        let (Some(def), Some(state)) = (self.section.servers.get(&job.name), job.state.as_ref())
+        let (Some(def), Some(verdict)) = (self.section.servers.get(&job.name), job.trust_verdict)
         else {
             let text = "the kernel could not read this server's trust state";
             s.answer_plain(out, 503, text)?;
             return audit(out, &mut s.scratch, plane::AUDIT_REJECTED);
         };
-        let sighting = if connect {
-            job.sighting.clone()
+        let state = admin::StateRead::new(verdict, &job.trust_tail);
+        let body = if connect {
+            admin::view(job.verb, &job.name, def, &job.sighting, &state)
         } else {
-            state.sighting_after(job.failure.clone())
+            let failure = std::mem::take(&mut job.failure);
+            let sighting = state.sighting_after((!failure.is_empty()).then_some(failure));
+            admin::view(job.verb, &job.name, def, &sighting, &state)
         };
-        let body = admin::view(job.verb, &job.name, def, &sighting, &state.items);
         s.answer(out, 200, &body)?;
         audit(out, &mut s.scratch, plane::AUDIT_APPLIED)
     }
@@ -1635,12 +1646,12 @@ impl Mcp {
         let Some(job) = s.admin.as_mut() else {
             return Ok(());
         };
-        let sighting = match sighting.seen().map(admin::sight_payload) {
-            Some(Some((catalogue, items))) => {
-                wire::sight(out, &job.name, &catalogue, &items)?;
+        let sighting = match sighting.seen().map(|o| (o, admin::sight_catalogue(o))) {
+            Some((observation, Some(catalogue))) => {
+                wire::sight(out, &job.name, &catalogue, admin::sight_items(observation))?;
                 sighting
             }
-            Some(None) => {
+            Some((_, None)) => {
                 Sighting::Failed(crate::cold::text("a tool digest is not a sha256 digest"))
             }
             None => sighting,
@@ -1652,7 +1663,7 @@ impl Mcp {
                 out,
                 &mut s.scratch,
                 &admin::contact_key(&job.name),
-                &admin::contact_value(reason),
+                admin::contact_value(reason),
                 admin::CONTACT_TTL_S,
             )?,
             _ => wire::delete_shared(out, &admin::contact_key(&job.name))?,
@@ -1941,11 +1952,14 @@ impl Mcp {
             }
         }
         if let Some(job) = s.admin.as_mut() {
-            if let Some(state) = admin::read_state(bytes, 0) {
-                job.state = Some(state);
+            if let Some((verdict, tail)) = admin::read_state(bytes, 0) {
+                job.trust_verdict = Some(verdict);
+                job.trust_tail.clear();
+                job.trust_tail.extend_from_slice(tail);
             }
             if let Some(failure) = admin::read_contact(bytes, &admin::contact_key(&job.name)) {
-                job.failure = Some(failure);
+                job.failure.clear();
+                job.failure.push_str(failure);
             }
         }
         if miss_lookup {
