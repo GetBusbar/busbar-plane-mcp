@@ -16,6 +16,21 @@ fn len32(n: usize) -> Result<u32, Fail> {
     u32::try_from(n).map_err(|_| Fail::unsupported())
 }
 
+thread_local! {
+    /// The bytes a record's variable part is joined in (a key and its value), kept between calls on
+    /// this thread: taken while in use and handed back after.
+    static BODIES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `f` over one of this thread's cleared record-body buffers.
+fn with_body<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    let mut body = BODIES.with_borrow_mut(Vec::pop).unwrap_or_default();
+    body.clear();
+    let out = f(&mut body);
+    BODIES.with_borrow_mut(|pool| pool.push(body));
+    out
+}
+
 /// Answer the client locally: RESPOND, its content type, one BODY, END.
 pub(crate) fn respond(
     out: &mut Out<'_>,
@@ -69,17 +84,15 @@ pub(crate) fn audit(
     action: &str,
     resource: &str,
 ) -> Result<(), Fail> {
-    let mut tail = Vec::with_capacity(action.len() + resource.len());
-    tail.extend_from_slice(action.as_bytes());
-    tail.extend_from_slice(resource.as_bytes());
-    out.put_pod_tail(
-        tag::AUDIT,
-        &AuditRec {
-            verdict,
-            action_len: len32(action.len())?,
-        },
-        &tail,
-    )?;
+    let record = AuditRec {
+        verdict,
+        action_len: len32(action.len())?,
+    };
+    with_body(|tail| {
+        tail.extend_from_slice(action.as_bytes());
+        tail.extend_from_slice(resource.as_bytes());
+        out.put_pod_tail(tag::AUDIT, &record, tail)
+    })?;
     Ok(())
 }
 
@@ -171,19 +184,7 @@ pub(crate) fn store_caller(
     value: &[u8],
     ttl_s: u64,
 ) -> Result<(), Fail> {
-    let mut tail = Vec::with_capacity(key.len() + value.len());
-    tail.extend_from_slice(key.as_bytes());
-    tail.extend_from_slice(value);
-    out.put_pod_tail(
-        tag::STORE,
-        &StoreRec {
-            flags: plane::LK_CALLER,
-            key_len: len32(key.len())?,
-            ttl_s,
-        },
-        &tail,
-    )?;
-    Ok(())
+    store_caller_key(out, format_args!("{key}"), value, ttl_s)
 }
 
 /// COMMIT: redeem `key` once, in the caller's scope: the record must be present, and is deleted with it.
@@ -233,54 +234,20 @@ pub(crate) fn commit_ops(
     ops: &[crate::tool_tasks::Op],
 ) -> Result<(), Fail> {
     use crate::tool_tasks::{Op, Pred};
-    let mut tail = Reply::new();
-    for op in ops {
-        match op {
-            Op::Pred(key, pred) => {
-                let (flags, expected): (u32, &[u8]) = match pred {
-                    Pred::Absent => (commit::PRED_ABSENT, &[]),
-                    Pred::Equals(bytes) => (commit::PRED_EQUALS, bytes),
-                };
-                let mut body = Vec::with_capacity(key.len() + expected.len());
-                body.extend_from_slice(key.as_bytes());
-                body.extend_from_slice(expected);
-                tail.put_pod_tail(
-                    generic::REC_PRED,
-                    &RecPredRec {
-                        flags: flags | commit::REC_CALLER,
-                        key_len: len32(key.len())?,
-                    },
-                    &body,
-                )?;
-            }
-            Op::Put(key, value, ttl_s) => {
-                let mut body = Vec::with_capacity(key.len() + value.len());
-                body.extend_from_slice(key.as_bytes());
-                body.extend_from_slice(value);
-                tail.put_pod_tail(
-                    generic::REC_PUT,
-                    &RecPutRec {
-                        flags: commit::REC_CALLER,
-                        key_len: len32(key.len())?,
-                        ttl_s: *ttl_s,
-                    },
-                    &body,
-                )?;
-            }
-            Op::Del(key) => {
-                tail.put_pod_tail(
-                    generic::REC_DEL,
-                    &RecDelRec {
-                        flags: commit::REC_CALLER,
-                        _r: 0,
-                    },
-                    key.as_bytes(),
-                )?;
+    with_body(|body| {
+        let mut writer = CommitWriter::new(body);
+        for op in ops {
+            match op {
+                Op::Pred(key, Pred::Absent) => writer.pred_absent(format_args!("{key}"))?,
+                Op::Pred(key, Pred::Equals(expected)) => {
+                    writer.pred_equals(format_args!("{key}"), expected)?;
+                }
+                Op::Put(key, value, ttl_s) => writer.put(format_args!("{key}"), value, *ttl_s)?,
+                Op::Del(key) => writer.del(format_args!("{key}"))?,
             }
         }
-    }
-    out.put_pod_tail(tag::COMMIT, &CommitRec { check, _r: 0 }, tail.as_bytes())?;
-    Ok(())
+        writer.finish(out, check)
+    })
 }
 
 /// WAKE_AT: call this session back (a `P_TIMER` piece) when the host's monotonic clock reaches `mono_ns`.
@@ -362,18 +329,16 @@ pub(crate) fn store_shared(
     value: &[u8],
     ttl_s: u64,
 ) -> Result<(), Fail> {
-    let mut tail = Vec::with_capacity(key.len() + value.len());
-    tail.extend_from_slice(key.as_bytes());
-    tail.extend_from_slice(value);
-    out.put_pod_tail(
-        tag::STORE,
-        &StoreRec {
-            flags: 0,
-            key_len: len32(key.len())?,
-            ttl_s,
-        },
-        &tail,
-    )?;
+    let record = StoreRec {
+        flags: 0,
+        key_len: len32(key.len())?,
+        ttl_s,
+    };
+    with_body(|tail| {
+        tail.extend_from_slice(key.as_bytes());
+        tail.extend_from_slice(value);
+        out.put_pod_tail(tag::STORE, &record, tail)
+    })?;
     Ok(())
 }
 
@@ -445,3 +410,131 @@ pub(crate) fn connect(out: &mut Out<'_>, check: u32, op: u32, tail: &[u8]) -> Re
     out.put_pod_tail(tag::CONNECT, &ConnectRec { check, op }, tail)?;
     Ok(())
 }
+
+/// A COMMIT record written op by op, every key formatted straight into one reused buffer and
+/// every key in the caller's scope (the bytes `commit_ops` writes). `buf` is the caller's, cleared
+/// by [`CommitWriter::new`].
+pub(crate) struct CommitWriter<'b> {
+    tail: Reply,
+    body: &'b mut Vec<u8>,
+}
+
+impl<'b> CommitWriter<'b> {
+    /// A writer over `buf`, cleared.
+    pub(crate) fn new(buf: &'b mut Vec<u8>) -> Self {
+        buf.clear();
+        CommitWriter {
+            tail: Reply::new(),
+            body: buf,
+        }
+    }
+
+    /// The key, then `rest`, written into the body; the key's length.
+    fn joined(&mut self, key: std::fmt::Arguments<'_>, rest: &[u8]) -> Result<u32, Fail> {
+        self.body.clear();
+        std::io::Write::write_fmt(self.body, key).map_err(|_| Fail::unsupported())?;
+        let key_len = len32(self.body.len())?;
+        self.body.extend_from_slice(rest);
+        Ok(key_len)
+    }
+
+    /// The record at `key` must be absent.
+    pub(crate) fn pred_absent(&mut self, key: std::fmt::Arguments<'_>) -> Result<(), Fail> {
+        self.pred(commit::PRED_ABSENT, key, &[])
+    }
+
+    /// The record at `key` must hold `expected`.
+    pub(crate) fn pred_equals(
+        &mut self,
+        key: std::fmt::Arguments<'_>,
+        expected: &[u8],
+    ) -> Result<(), Fail> {
+        self.pred(commit::PRED_EQUALS, key, expected)
+    }
+
+    fn pred(
+        &mut self,
+        flags: u32,
+        key: std::fmt::Arguments<'_>,
+        expected: &[u8],
+    ) -> Result<(), Fail> {
+        let key_len = self.joined(key, expected)?;
+        let record = RecPredRec {
+            flags: flags | commit::REC_CALLER,
+            key_len,
+        };
+        self.tail
+            .put_pod_tail(generic::REC_PRED, &record, self.body)?;
+        Ok(())
+    }
+
+    /// Write `value` at `key` for `ttl_s`.
+    pub(crate) fn put(
+        &mut self,
+        key: std::fmt::Arguments<'_>,
+        value: &[u8],
+        ttl_s: u64,
+    ) -> Result<(), Fail> {
+        let key_len = self.joined(key, value)?;
+        let record = RecPutRec {
+            flags: commit::REC_CALLER,
+            key_len,
+            ttl_s,
+        };
+        self.tail
+            .put_pod_tail(generic::REC_PUT, &record, self.body)?;
+        Ok(())
+    }
+
+    /// Delete the record at `key`.
+    pub(crate) fn del(&mut self, key: std::fmt::Arguments<'_>) -> Result<(), Fail> {
+        self.joined(key, &[])?;
+        let record = RecDelRec {
+            flags: commit::REC_CALLER,
+            _r: 0,
+        };
+        self.tail
+            .put_pod_tail(generic::REC_DEL, &record, self.body)?;
+        Ok(())
+    }
+
+    /// Write the COMMIT record for `check`.
+    /// The records written so far, for the tests.
+    #[cfg(test)]
+    pub(crate) fn tail_bytes(&self) -> &[u8] {
+        self.tail.as_bytes()
+    }
+
+    pub(crate) fn finish(self, out: &mut Out<'_>, check: u32) -> Result<(), Fail> {
+        out.put_pod_tail(
+            tag::COMMIT,
+            &CommitRec { check, _r: 0 },
+            self.tail.as_bytes(),
+        )?;
+        Ok(())
+    }
+}
+
+/// STORE of one record in the caller's scope, its key formatted straight into the record.
+pub(crate) fn store_caller_key(
+    out: &mut Out<'_>,
+    key: std::fmt::Arguments<'_>,
+    value: &[u8],
+    ttl_s: u64,
+) -> Result<(), Fail> {
+    with_body(|body| {
+        std::io::Write::write_fmt(body, key).map_err(|_| Fail::unsupported())?;
+        let record = StoreRec {
+            flags: plane::LK_CALLER,
+            key_len: len32(body.len())?,
+            ttl_s,
+        };
+        body.extend_from_slice(value);
+        out.put_pod_tail(tag::STORE, &record, body)?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+#[path = "tests/wire_record_pins.rs"]
+mod wire_record_pins;
