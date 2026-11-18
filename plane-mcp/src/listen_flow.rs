@@ -105,11 +105,7 @@ impl Mcp {
             return Ok(());
         };
         let grants = s.entitled.clone();
-        let admit = |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                grants.get(key).copied().unwrap_or(false)
-            })
-        };
+        let admit = |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
         let trusted = s.trusted.clone();
         let hidden = |entry: &ToolEntry| hides(&trusted, entry);
         let now = h.mono_ns();
@@ -127,7 +123,7 @@ impl Mcp {
         let acknowledgement = listen.frames().first().cloned().unwrap_or_default();
         if s.line {
             let watches_tools = listen.watches_tools();
-            let had_grants = grants.values().any(|granted| *granted);
+            let had_grants = crate::session::any_granted(&grants);
             let Some(sub) =
                 self.carriers
                     .subscribe_watched(s.carrier, listen, grants, hidden_set(&s.trusted))
@@ -187,7 +183,7 @@ impl Mcp {
         s.listen = Some(ListenCall {
             listen,
             _slot: slot,
-            had_grants: grants.values().any(|granted| *granted),
+            had_grants: crate::session::any_granted(&grants),
             servers: watched,
             updates: Vec::new(),
         });
@@ -238,17 +234,13 @@ impl Mcp {
         }
         let grants = s.entitled.clone();
         let trusted = s.trusted.clone();
-        let admit = |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                grants.get(key).copied().unwrap_or(false)
-            })
-        };
+        let admit = |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
         let hidden = |entry: &ToolEntry| hides(&trusted, entry);
         let principal = s.principal.clone();
         let Some(l) = s.listen.as_mut() else {
             return Ok(());
         };
-        l.had_grants |= grants.values().any(|granted| *granted);
+        l.had_grants |= crate::session::any_granted(&grants);
         let standing = crate::held::standing(l.had_grants, &principal, &grants);
         let updates = std::mem::take(&mut l.updates);
         let step =
@@ -302,7 +294,7 @@ impl Mcp {
         let Some(w) = s.watch.as_mut() else {
             return Ok(());
         };
-        w.had_grants |= grants.values().any(|granted| *granted);
+        w.had_grants |= crate::session::any_granted(&grants);
         let standing = crate::held::standing(w.had_grants, &principal, &grants);
         let lapsed = standing != Standing::Live;
         let (carrier, sub, watches_tools) = (w.carrier, w.sub, w.watches_tools);

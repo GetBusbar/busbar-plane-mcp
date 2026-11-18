@@ -58,19 +58,37 @@ impl HeldCall {
     }
 }
 
+/// The scope kind `kind` names, as the constant a grant map is keyed by.
+fn scope_kind(kind: &str) -> Option<&'static str> {
+    [crate::statement::SCOPE, crate::statement::SCOPE_TOOL]
+        .into_iter()
+        .find(|scope| *scope == kind)
+}
+
 /// Take the grant answers and trust verdicts a piece carries.
 pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
     for rec in Records::new(bytes).flatten() {
         match rec.tag {
             tag::ENTITLE_ANS => {
                 if let Ok(ans) = rec.pod::<plane::EntitleAns>() {
-                    if let Some(grant) = usize::try_from(ans.check)
+                    let Some(grant) = usize::try_from(ans.check)
                         .ok()
-                        .and_then(|i| s.grants.get(i))
-                    {
-                        std::sync::Arc::make_mut(&mut s.entitled)
-                            .insert(grant.clone(), ans.granted == 1);
-                    }
+                        .and_then(|i| s.grants.get_mut(i))
+                    else {
+                        continue;
+                    };
+                    // The grant was asked as `kind:name`: its name moves into the answers (no copy); the list
+                    // keeps its place, so the check numbers after it stand.
+                    let Some(kind) = grant.split_once(':').and_then(|(kind, _)| scope_kind(kind))
+                    else {
+                        continue;
+                    };
+                    let mut name = std::mem::take(grant);
+                    name.drain(..=kind.len());
+                    std::sync::Arc::make_mut(&mut s.entitled)
+                        .entry(kind)
+                        .or_default()
+                        .insert(name, ans.granted == 1);
                 }
             }
             tag::TRUST_ANS => {
@@ -92,15 +110,8 @@ pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
 impl Mcp {
     /// The uris `entitled` lets a caller read, each with the one server that publishes it (`None` = two
     /// servers publish it, so it is watched under neither).
-    pub(crate) fn watchable(
-        &self,
-        entitled: &BTreeMap<String, bool>,
-    ) -> BTreeMap<String, Option<String>> {
-        let admit = |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                entitled.get(key).copied().unwrap_or(false)
-            })
-        };
+    pub(crate) fn watchable(&self, entitled: &super::Grants) -> BTreeMap<String, Option<String>> {
+        let admit = |kind: &str, name: &str| super::granted(&entitled, kind, name);
         let mut servers: BTreeMap<String, Option<String>> = BTreeMap::new();
         for entry in self.catalogue.resources_for(&admit) {
             servers

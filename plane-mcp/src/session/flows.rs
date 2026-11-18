@@ -299,11 +299,7 @@ impl Mcp {
             return Ok(());
         };
         let entitled = s.entitled.clone();
-        let admit = move |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                entitled.get(key).copied().unwrap_or(false)
-            })
-        };
+        let admit = move |kind: &str, name: &str| super::granted(&entitled, kind, name);
         let discovery = crate::answer::discover(&self.catalogue, &Raw::null(), &admit);
         let Some(body) = sessions::initialize_answer(&opening.id, &discovery, opening.revision)
         else {

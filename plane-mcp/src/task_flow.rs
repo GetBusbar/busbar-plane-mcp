@@ -381,9 +381,11 @@ impl Mcp {
             return Ok(());
         };
         t.hits.clear();
-        tasks::with_prefix(&t.id, |prefix| {
-            wire::lookup_prefix_caller(out, prefix, tasks::READ_LIMIT)
-        })?;
+        wire::lookup_prefix_caller(
+            out,
+            tasks::key_prefix(&mut call.scratch, &t.id),
+            tasks::READ_LIMIT,
+        )?;
         call.stage = Stage::TaskRead;
         call.waiting |= wait::LOOKUP;
         Ok(())
@@ -741,17 +743,12 @@ impl Mcp {
     ) -> Result<(), Fail> {
         self.write_minted(s, out)?;
         wire::forward(out, &admitted.entry.server, false)?;
-        crate::keybuf::with(
+        wire::audit(
+            out,
+            &mut s.scratch,
+            plane::AUDIT_APPLIED,
+            "mcp_tool.call",
             format_args!("mcp_tool:{}", admitted.entry.namespaced),
-            |resource| {
-                wire::audit(
-                    out,
-                    &mut s.scratch,
-                    plane::AUDIT_APPLIED,
-                    "mcp_tool.call",
-                    resource,
-                )
-            },
         )?;
         s.admitted = Some(admitted.clone());
         s.stage = Stage::Forwarded;
@@ -783,7 +780,7 @@ impl Mcp {
             return Ok(());
         };
         let ttl_s = timeout.saturating_add(tasks::RUN_LEASE_MS) / 1000;
-        tasks::with_prefix(&t.id, |prefix| wire::detach(out, ttl_s, prefix))?;
+        wire::detach(out, ttl_s, tasks::key_prefix(&mut s.scratch, &t.id))?;
         let now = h.mono_ns();
         t.lease_due_ns = now.saturating_add(tasks::RUN_LEASE_MS * 1_000_000 / 3);
         wire::wake_at(out, now.saturating_add(RUNNER_TICK_NS))
@@ -876,7 +873,7 @@ impl Mcp {
             return Ok(());
         }
         t.hits.clear();
-        tasks::with_prefix(&t.id, |prefix| wire::lookup_caller(out, prefix))?;
+        wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, &t.id))?;
         let now = h.mono_ns();
         if now >= t.lease_due_ns {
             tasks::store_lease(out, &mut s.scratch, &t.id)?;
@@ -902,7 +899,7 @@ impl Mcp {
         let held = t
             .hits
             .drain(..)
-            .find(|(k, _)| tasks::with_prefix(&t.id, |prefix| k.as_slice() == prefix.as_bytes()))
+            .find(|(k, _)| tasks::is_prefix(k, &t.id))
             .map(|(_, v)| v);
         if held.as_deref() == Some(t.own.as_slice()) {
             return wire::wake_at(out, h.mono_ns().saturating_add(RUNNER_TICK_NS));

@@ -103,10 +103,10 @@ fn a_lapsed_permission_ends_the_stream() {
 #[test]
 fn a_principal_that_held_grants_and_holds_none_has_lapsed() {
     let mut stream = held();
-    let live = BTreeMap::from([("mcp_tool:fs".to_owned(), true)]);
+    let live = BTreeMap::from([("mcp_tool", BTreeMap::from([("fs".to_owned(), true)]))]);
     stream.note_grants(&live);
     assert_eq!(stream.standing("alice", &live), Standing::Live);
-    let none = BTreeMap::from([("mcp_tool:fs".to_owned(), false)]);
+    let none = BTreeMap::from([("mcp_tool", BTreeMap::from([("fs".to_owned(), false)]))]);
     let Standing::Lapsed { reason, .. } = stream.standing("alice", &none) else {
         panic!("a principal with no grants left is not live");
     };

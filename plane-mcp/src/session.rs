@@ -138,6 +138,26 @@ struct Standing<'a> {
 /// Where a request's `params` carry the client's declared capabilities (RFC 6901: the key's `/` is `~1`).
 const CLIENT_CAPABILITIES_POINTER: &str = "/_meta/io.modelcontextprotocol~1clientCapabilities";
 
+/// The grant answers of a call: scope kind (`mcp_server`, `mcp_tool`) -> name -> granted. Keyed by its two parts so a
+/// lookup borrows them and builds no key.
+pub(crate) type Grants = BTreeMap<&'static str, BTreeMap<String, bool>>;
+
+/// Whether `grants` holds `kind:name` granted.
+pub(crate) fn granted(grants: &Grants, kind: &str, name: &str) -> bool {
+    grants
+        .get(kind)
+        .and_then(|names| names.get(name))
+        .copied()
+        .unwrap_or(false)
+}
+
+/// Whether `grants` holds any grant at all.
+pub(crate) fn any_granted(grants: &Grants) -> bool {
+    grants
+        .values()
+        .any(|names| names.values().any(|granted| *granted))
+}
+
 /// Empty `map` for the next round: in place when this call holds the only reference, else a new empty map (a reader
 /// still holds the old one).
 pub(crate) fn cleared<K: Ord, V>(map: &mut std::sync::Arc<BTreeMap<K, V>>) {
@@ -294,8 +314,8 @@ pub struct Call {
     pub(crate) waiting: u8,
     /// `ENTITLE` check number -> grant text.
     pub(crate) grants: Vec<String>,
-    /// Grant text -> granted, shared (a copy handed to a reader is a reference count, not the map).
-    pub(crate) entitled: std::sync::Arc<BTreeMap<String, bool>>,
+    /// The grant answers, shared (a copy handed to a reader is a reference count, not the map).
+    pub(crate) entitled: std::sync::Arc<Grants>,
     /// `TRUST` check number -> (server, tool).
     pub(crate) trusts: Vec<(String, String)>,
     /// (server, tool) -> the trust book's verdict, shared as `entitled` is.
@@ -538,13 +558,20 @@ impl Call {
         self.admitted = None;
     }
 
-    /// The grants this call has asked core about, so a repeat is not asked twice.
+    /// Ask core about grant `kind:name`, once a call: not when it is answered already or still asked.
     pub(crate) fn ask_grant(
         &mut self,
         out: &mut Out<'_>,
         kind: &str,
         name: &str,
     ) -> Result<(), Fail> {
+        if self
+            .entitled
+            .get(kind)
+            .is_some_and(|names| names.contains_key(name))
+        {
+            return Ok(());
+        }
         let grant = crate::cold::owned!("{kind}:{name}");
         if self.grants.contains(&grant) {
             return Ok(());
@@ -874,11 +901,7 @@ impl Plane for Mcp {
                 member,
                 &admitted.entry.namespaced,
                 false,
-                &|name| {
-                    crate::keybuf::with(format_args!("{SCOPE_TOOL}:{name}"), |key| {
-                        s.entitled.get(key).copied().unwrap_or(false)
-                    })
-                },
+                &|name| granted(&s.entitled, SCOPE_TOOL, name),
                 &mut scope,
             );
             out.put_text(tag::UP_SCOPE, &scope)?;
@@ -968,11 +991,7 @@ impl Plane for Mcp {
             return Err(refuse("the rewrite does not fit a tool call"));
         };
         let entitled = s.entitled.clone();
-        let admit = move |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                entitled.get(key).copied().unwrap_or(false)
-            })
-        };
+        let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
         let fields = s.fields.clone();
         let header = move |name: &str| {
             fields
@@ -2079,11 +2098,7 @@ impl Mcp {
         let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
             return Ok(());
         };
-        let granted = |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                s.entitled.get(key).copied().unwrap_or(false)
-            })
-        };
+        let granted = |kind: &str, name: &str| granted(&s.entitled, kind, name);
         let approved = self
             .catalogue
             .tool(&mapping.tool)
@@ -2382,9 +2397,7 @@ impl Mcp {
             return Ok(());
         };
         let (verb, server) = (job.verb, job.server.clone());
-        let granted = crate::keybuf::with(format_args!("{SCOPE}:{server}"), |key| {
-            s.entitled.get(key).copied().unwrap_or(false)
-        });
+        let granted = granted(&s.entitled, SCOPE, &server);
         if let Err(why) = crate::connect::after_grant(verb, s.params.as_ref(), granted) {
             s.connect = None;
             return Self::connect_refused(s, out, id, why);
@@ -2431,11 +2444,7 @@ impl Mcp {
             return Ok(());
         };
         let entitled = s.entitled.clone();
-        let admit = move |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                entitled.get(key).copied().unwrap_or(false)
-            })
-        };
+        let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
         let Disposition::Request { row, id } = &disposition else {
             return Ok(());
         };
@@ -2688,11 +2697,7 @@ impl Mcp {
             return Ok(());
         };
         let entitled = s.entitled.clone();
-        let admit = move |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                entitled.get(key).copied().unwrap_or(false)
-            })
-        };
+        let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
         let prompt = match crate::reads::prompt_named(
             &self.catalogue,
             &id,
@@ -2796,11 +2801,7 @@ impl Mcp {
             return Ok(());
         };
         let entitled = s.entitled.clone();
-        let admit = move |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                entitled.get(key).copied().unwrap_or(false)
-            })
-        };
+        let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
         let written = s.params.as_ref().map(crate::raw::Raw::of);
         let rendered = crate::reads::prompt_named(&self.catalogue, &id, written.as_ref(), &admit)
             .and_then(|prompt| crate::reads::prompts_get(prompt, &id, written.as_ref()));

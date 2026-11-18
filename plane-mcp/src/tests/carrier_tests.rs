@@ -274,7 +274,7 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
         .subscribe_watched(
             1,
             listen,
-            std::sync::Arc::new(everything.clone()),
+            std::sync::Arc::new(by_kind(&everything)),
             Default::default()
         )
         .is_some());
@@ -417,7 +417,7 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
         .subscribe_watched(
             1,
             open(&hide_stat),
-            std::sync::Arc::new(everything.clone()),
+            std::sync::Arc::new(by_kind(&everything)),
             Default::default()
         )
         .is_some());
@@ -429,7 +429,7 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
         .subscribe_watched(
             1,
             open(&|_| false),
-            std::sync::Arc::new(everything.clone()),
+            std::sync::Arc::new(by_kind(&everything)),
             Default::default()
         )
         .is_some());
@@ -475,7 +475,7 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
         .subscribe_watched(
             1,
             listen,
-            std::sync::Arc::new(everything.clone()),
+            std::sync::Arc::new(by_kind(&everything)),
             Default::default(),
         )
         .expect("held");
@@ -489,7 +489,7 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     assert!(carriers.regrant(
         1,
         sub,
-        std::sync::Arc::new(everything.clone()),
+        std::sync::Arc::new(by_kind(&everything)),
         hidden,
         Standing::Live
     ));
@@ -504,14 +504,14 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     assert!(!carriers.regrant(
         2,
         sub,
-        std::sync::Arc::new(everything.clone()),
+        std::sync::Arc::new(by_kind(&everything)),
         Default::default(),
         Standing::Live
     ));
     assert!(!carriers.regrant(
         1,
         sub + 100,
-        std::sync::Arc::new(everything.clone()),
+        std::sync::Arc::new(by_kind(&everything)),
         Default::default(),
         Standing::Live
     ));
@@ -520,7 +520,7 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
         !carriers.regrant(
             1,
             sub,
-            std::sync::Arc::new(everything),
+            std::sync::Arc::new(by_kind(&everything)),
             Default::default(),
             Standing::Live
         ),
@@ -560,7 +560,7 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
         .subscribe_watched(
             1,
             listen,
-            std::sync::Arc::new(everything.clone()),
+            std::sync::Arc::new(by_kind(&everything)),
             Default::default(),
         )
         .expect("held");
@@ -574,8 +574,24 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
     assert!(!carriers.regrant(
         1,
         sub,
-        std::sync::Arc::new(everything),
+        std::sync::Arc::new(by_kind(&everything)),
         Default::default(),
         Standing::Live
     ));
+}
+
+/// The grants `kind:name -> granted` as a call keeps them (by kind, then name).
+fn by_kind(flat: &std::collections::BTreeMap<String, bool>) -> crate::session::Grants {
+    let mut grants = crate::session::Grants::new();
+    for (grant, granted) in flat {
+        let (kind, name) = grant.split_once(':').expect("kind:name");
+        grants
+            .entry(match kind {
+                "mcp_server" => crate::statement::SCOPE,
+                _ => crate::statement::SCOPE_TOOL,
+            })
+            .or_default()
+            .insert(name.to_owned(), *granted);
+    }
+    grants
 }

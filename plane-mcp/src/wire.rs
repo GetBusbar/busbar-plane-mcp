@@ -68,7 +68,7 @@ pub(crate) fn audit(
     buf: &mut Vec<u8>,
     verdict: u32,
     action: &str,
-    resource: &str,
+    resource: impl std::fmt::Display,
 ) -> Result<(), Fail> {
     let record = AuditRec {
         verdict,
@@ -76,7 +76,7 @@ pub(crate) fn audit(
     };
     buf.clear();
     buf.extend_from_slice(action.as_bytes());
-    buf.extend_from_slice(resource.as_bytes());
+    std::io::Write::write_fmt(buf, format_args!("{resource}")).map_err(|_| Fail::unsupported())?;
     out.put_pod_tail(tag::AUDIT, &record, buf)?;
     Ok(())
 }

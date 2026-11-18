@@ -48,7 +48,7 @@ struct Subscription {
     id: u64,
     listen: Box<Listen>,
     /// The grants it watches under, `kind:name` -> granted: its opening's, then each round its watcher read.
-    grants: Arc<BTreeMap<String, bool>>,
+    grants: Arc<crate::session::Grants>,
     /// The tools the trust book held quarantined or changed when its watcher last asked.
     hidden: BTreeSet<(String, String)>,
     /// Whether its caller's permission still stood when its watcher last asked.
@@ -199,7 +199,7 @@ impl Carriers {
         &self,
         id: u64,
         listen: Box<Listen>,
-        grants: Arc<BTreeMap<String, bool>>,
+        grants: Arc<crate::session::Grants>,
         hidden: BTreeSet<(String, String)>,
     ) -> Option<u64> {
         self.make(id, |c| {
@@ -226,7 +226,7 @@ impl Carriers {
         &self,
         id: u64,
         sub: u64,
-        grants: Arc<BTreeMap<String, bool>>,
+        grants: Arc<crate::session::Grants>,
         hidden: BTreeSet<(String, String)>,
         standing: Standing,
     ) -> bool {
@@ -269,12 +269,8 @@ impl Carriers {
             let mut pings = 0;
             carrier.subs.retain_mut(|sub| {
                 let grants = sub.grants.clone();
-                let admit = move |kind: &str, name: &str| {
-                    grants
-                        .get(&format!("{kind}:{name}"))
-                        .copied()
-                        .unwrap_or(false)
-                };
+                let admit =
+                    move |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
                 let held_hidden = sub.hidden.clone();
                 let hides = |entry: &crate::catalogue::ToolEntry| {
                     hidden(entry)

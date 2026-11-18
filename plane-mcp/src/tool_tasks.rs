@@ -357,9 +357,18 @@ fn answer_record(key: &str, value: &impl serde::Serialize) -> Vec<u8> {
     json::to_vec(&(key, value)).unwrap_or_default()
 }
 
-/// Run `f` over the key of task `id`, which is the prefix every record of the task is keyed under.
-pub(crate) fn with_prefix<R>(id: &str, f: impl FnOnce(&str) -> R) -> R {
-    crate::keybuf::with(format_args!("task/{id}"), f)
+/// The key of task `id` (`task/<id>`), the prefix every record of the task is keyed under, written into the
+/// call's buffer `buf`.
+pub(crate) fn key_prefix<'b>(buf: &'b mut Vec<u8>, id: &str) -> &'b str {
+    buf.clear();
+    buf.extend_from_slice(b"task/");
+    buf.extend_from_slice(id.as_bytes());
+    std::str::from_utf8(buf).unwrap_or_default()
+}
+
+/// Whether `key` is the key of task `id` (`task/<id>`).
+pub(crate) fn is_prefix(key: &[u8], id: &str) -> bool {
+    key.strip_prefix(b"task/".as_slice()) == Some(id.as_bytes())
 }
 
 /// STORE the lease of task `id`: a runner holds the task while it stands.

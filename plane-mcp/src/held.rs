@@ -108,8 +108,8 @@ pub(crate) fn replayed<'a>(
 /// Whether a caller's permission still stands: a principal that held grants (`had_grants`) and now holds none
 /// has stopped resolving live. The ABI has no standing question of its own; the grants the caller was asked
 /// about each tick are the live resolution of its principal.
-pub(crate) fn standing(had_grants: bool, who: &str, entitled: &BTreeMap<String, bool>) -> Standing {
-    if had_grants && !entitled.values().any(|granted| *granted) {
+pub(crate) fn standing(had_grants: bool, who: &str, entitled: &crate::session::Grants) -> Standing {
+    if had_grants && !crate::session::any_granted(entitled) {
         Standing::Lapsed {
             message: crate::cold::fmt(format_args!(
                 "`{who}` is no longer live, so the standing decision it was admitted under no longer applies"
@@ -196,14 +196,14 @@ impl Held {
     }
 
     /// Whether the caller stands on any grant yet: the first answer that grants one records it.
-    pub(crate) fn note_grants(&mut self, entitled: &BTreeMap<String, bool>) {
-        if entitled.values().any(|granted| *granted) {
+    pub(crate) fn note_grants(&mut self, entitled: &crate::session::Grants) {
+        if crate::session::any_granted(entitled) {
             self.had_grants = true;
         }
     }
 
     /// Whether the caller's permission still stands (see [`standing`]).
-    pub(crate) fn standing(&self, who: &str, entitled: &BTreeMap<String, bool>) -> Standing {
+    pub(crate) fn standing(&self, who: &str, entitled: &crate::session::Grants) -> Standing {
         standing(self.had_grants, who, entitled)
     }
 
