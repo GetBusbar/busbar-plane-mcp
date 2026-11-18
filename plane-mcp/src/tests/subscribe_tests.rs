@@ -8,6 +8,7 @@ use busbar_contract::json::{json, Value};
 use busbar_contract::json::{JsonValueMutTrait as _, JsonValueTrait as _};
 
 use super::*;
+use crate::subscribe::Stepped;
 
 const SECTION: &[u8] = br#"{
   "fs": {
@@ -73,7 +74,7 @@ fn content_only_changes_use_full_visible_lists_and_ignore_unlisted_content() {
         )
         .unwrap();
         listen.step(&build(1, &first), &everything, &Standing::Live, &[], 1);
-        let Step::Frames(frames) =
+        let Stepped::Frames(frames) =
             listen.step(&build(2, &changed), &everything, &Standing::Live, &[], 2)
         else {
             panic!("visible description change must notify")
@@ -100,9 +101,9 @@ fn a_hidden_tools_content_does_not_notify_but_visibility_changes_do() {
         |_| false,
     )
     .unwrap();
-    listen.step_visible(&cat, &everything, &|_| true, &Standing::Live, &[], 1);
+    listen.stepped(&cat, &everything, &|_| true, &Standing::Live, &[], 1);
     assert_eq!(
-        listen.step_visible(
+        listen.stepped(
             &catalogue(2, SECTION_MORE),
             &everything,
             &|_| true,
@@ -110,10 +111,10 @@ fn a_hidden_tools_content_does_not_notify_but_visibility_changes_do() {
             &[],
             2
         ),
-        Step::Quiet
+        Stepped::Quiet
     );
-    let Step::Frames(frames) =
-        listen.step_visible(&cat, &everything, &|_| false, &Standing::Live, &[], 3)
+    let Stepped::Frames(frames) =
+        listen.stepped(&cat, &everything, &|_| false, &Standing::Live, &[], 3)
     else {
         panic!("revealing a tool changes the visible list")
     };
@@ -140,7 +141,8 @@ fn the_acknowledgement_is_first_and_carries_the_accepted_subset() {
         l.accepted.resources,
         Some(vec!["file:///readme".to_string()])
     );
-    let Step::Frames(frames) = l.step(&catalogue(1, SECTION), &everything, &Standing::Live, &[], 1)
+    let Stepped::Frames(frames) =
+        l.step(&catalogue(1, SECTION), &everything, &Standing::Live, &[], 1)
     else {
         panic!("the acknowledgement is owed first");
     };
@@ -192,7 +194,7 @@ fn a_change_the_caller_can_see_notifies_and_one_it_cannot_does_not() {
     .expect("opened");
     let _ack = l.step(&catalogue(1, SECTION), &everything, &Standing::Live, &[], 1);
 
-    let Step::Frames(frames) = l.step(
+    let Stepped::Frames(frames) = l.step(
         &catalogue(2, SECTION_MORE),
         &everything,
         &Standing::Live,
@@ -225,7 +227,7 @@ fn a_change_the_caller_can_see_notifies_and_one_it_cannot_does_not() {
             &[],
             2
         ),
-        Step::Quiet
+        Stepped::Quiet
     );
 }
 
@@ -244,7 +246,7 @@ fn a_lapsed_permission_ends_the_stream_on_that_frame_and_the_bound_ends_it_grace
         message: "the key was revoked".to_string(),
         reason: "identity_not_live".to_string(),
     };
-    let Step::End(frames) = l.step(&catalogue(1, SECTION), &everything, &lapsed, &[], 2) else {
+    let Stepped::End(frames) = l.step(&catalogue(1, SECTION), &everything, &lapsed, &[], 2) else {
         panic!("a lapsed permission ends the stream");
     };
     assert_eq!(
@@ -253,7 +255,7 @@ fn a_lapsed_permission_ends_the_stream_on_that_frame_and_the_bound_ends_it_grace
     );
     assert_eq!(
         l.step(&catalogue(1, SECTION), &everything, &Standing::Live, &[], 3),
-        Step::Closed
+        Stepped::Closed
     );
     let mut l = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
@@ -271,9 +273,9 @@ fn a_lapsed_permission_ends_the_stream_on_that_frame_and_the_bound_ends_it_grace
             &[],
             KEEPALIVE_NS + 1
         ),
-        Step::Keepalive
+        Stepped::Keepalive
     );
-    let Step::End(frames) = l.step(
+    let Stepped::End(frames) = l.step(
         &catalogue(1, SECTION),
         &everything,
         &Standing::Live,
@@ -301,10 +303,10 @@ fn an_upstream_announcement_reaches_only_a_subscriber_entitled_to_the_announcing
     let other = [("db".to_string(), "file:///readme".to_string())];
     assert_eq!(
         l.step(&cat, &everything, &Standing::Live, &other, 2),
-        Step::Quiet
+        Stepped::Quiet
     );
     let own = [("fs".to_string(), "file:///readme".to_string())];
-    let Step::Frames(frames) = l.step(&cat, &everything, &Standing::Live, &own, 3) else {
+    let Stepped::Frames(frames) = l.step(&cat, &everything, &Standing::Live, &own, 3) else {
         panic!("the announcing server's own resource is relayed");
     };
     assert_eq!(
@@ -332,7 +334,7 @@ fn the_long_lived_response_holds_no_principal_it_resolved_at_open() {
     let cat = catalogue(1, SECTION);
     assert!(matches!(
         l.step(&cat, &everything, &Standing::Live, &[], 1),
-        Step::Frames(_)
+        Stepped::Frames(_)
     ));
     assert_eq!(
         l.step(
@@ -342,18 +344,18 @@ fn the_long_lived_response_holds_no_principal_it_resolved_at_open() {
             &[],
             2
         ),
-        Step::Frames(Frames::of([crate::raw::Raw::of(&json!({
+        Stepped::Frames(vec![crate::raw::Raw::of(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/tools/list_changed",
             "params": { "_meta": { SUBSCRIPTION_ID: "sub" } },
-        }))])),
+        }))]),
         "while the principal stands, what changed is written"
     );
     let lapsed = Standing::Lapsed {
         message: "`agent` is no longer live".to_string(),
         reason: "identity_not_live".to_string(),
     };
-    let Step::End(frames) = l.step(&catalogue(3, SECTION), &everything, &lapsed, &[], 3) else {
+    let Stepped::End(frames) = l.step(&catalogue(3, SECTION), &everything, &lapsed, &[], 3) else {
         panic!("the frame after the principal stopped standing ends the stream");
     };
     assert_eq!(frames.len(), 1);
@@ -370,7 +372,7 @@ fn the_long_lived_response_holds_no_principal_it_resolved_at_open() {
             &[],
             4
         ),
-        Step::Closed,
+        Stepped::Closed,
         "an ended stream writes nothing more, whatever a later frame would say"
     );
 }
@@ -424,10 +426,10 @@ fn a_grant_change_notifies_without_a_catalogue_reload() {
     .unwrap();
     assert!(matches!(
         listen.step(&cat, &everything, &Standing::Live, &[], 1),
-        Step::Frames(_)
+        Stepped::Frames(_)
     ));
     let nothing = |_: &str, _: &str| false;
-    let Step::Frames(frames) = listen.step(&cat, &nothing, &Standing::Live, &[], 2) else {
+    let Stepped::Frames(frames) = listen.step(&cat, &nothing, &Standing::Live, &[], 2) else {
         panic!("the caller's visible list changed even though the catalogue generation did not");
     };
     assert_eq!(frames.len(), 1);
@@ -437,7 +439,7 @@ fn a_grant_change_notifies_without_a_catalogue_reload() {
     );
     assert_eq!(
         listen.step(&cat, &nothing, &Standing::Live, &[], 3),
-        Step::Quiet
+        Stepped::Quiet
     );
 }
 
@@ -489,8 +491,8 @@ fn the_frames_are_written_as_these_bytes() {
         |_| true,
     )
     .expect("opened");
-    let text = |step: Step| match step {
-        Step::Frames(frames) | Step::End(frames) => frames
+    let text = |step: Stepped| match step {
+        Stepped::Frames(frames) | Stepped::End(frames) => frames
             .iter()
             .map(|f| f.as_text().to_string())
             .collect::<Vec<_>>(),

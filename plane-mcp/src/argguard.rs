@@ -347,6 +347,7 @@ fn guard_written(
             .as_ref()
             .map_err(|why| refused_whole(why.clone()))?,
         patterns: &plan.patterns,
+        work: Work::default(),
     };
     let root = [Span::new(0, schema.len())];
     // The pointer buffer is this thread's, reused call to call (a nested walk takes an empty one).
@@ -369,20 +370,28 @@ fn guard_written(
 thread_local! {
     /// The JSON Pointer the walk builds as it descends, kept between calls on this thread.
     static POINTER: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
-    /// The schema-node lists the walk builds, one per nesting level, kept between calls on this
-    /// thread: taken while in use and handed back after.
-    static NODES: std::cell::RefCell<Vec<Vec<Span>>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The bytes a property name is written into before the pattern engine reads it.
-    static KEY_BYTES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `f` over one of this thread's cleared schema-node lists.
-fn with_nodes<R>(f: impl FnOnce(&mut Vec<Span>) -> R) -> R {
-    let mut list = NODES.with_borrow_mut(Vec::pop).unwrap_or_default();
-    list.clear();
-    let out = f(&mut list);
-    NODES.with_borrow_mut(|pool| pool.push(list));
-    out
+/// The working buffers of ONE guard call: made with it, reused down the walk's levels, released
+/// with it.
+#[derive(Default)]
+struct Work {
+    /// The schema-node lists, one per nesting level in use.
+    lists: std::cell::RefCell<Vec<Vec<Span>>>,
+    /// The bytes a property name is written into before the pattern engine reads it.
+    key: std::cell::RefCell<Vec<u8>>,
+}
+
+impl Work {
+    /// `f` over a cleared node list (one of this call's, or a new one while all are in use).
+    fn nodes<R>(&self, f: impl FnOnce(&mut Vec<Span>) -> R) -> R {
+        let spare = self.lists.borrow_mut().pop();
+        let mut list = spare.unwrap_or_default();
+        list.clear();
+        let out = f(&mut list);
+        self.lists.borrow_mut().push(list);
+        out
+    }
 }
 
 /// A schema node: where a value lies in the pinned schema's bytes.
@@ -540,6 +549,8 @@ struct Inspect<'a> {
     references: &'a SchemaReferences,
     /// Each distinct `patternProperties` expression, compiled once for the plan.
     patterns: &'a Patterns,
+    /// This call's working buffers.
+    work: Work,
 }
 
 /// The value-driven walk. The VALUE drives and the schema rides alongside, which is what lets the
@@ -561,7 +572,7 @@ fn walk(
             why: ArgWhy::DepthExceeded,
         });
     }
-    with_nodes(|nodes| {
+    inspect.work.nodes(|nodes| {
         expanded(inspect, schemas, nodes).map_err(|why| ArgRefusal {
             pointer: excerpt(pointer),
             declared_format: None,
@@ -583,7 +594,7 @@ fn walk(
                 let mark = pointer.len();
                 pointer.push('/');
                 push_token(pointer, k);
-                with_nodes(|children| {
+                inspect.work.nodes(|children| {
                     child_for_key(inspect, nodes, k, children).map_err(|why| ArgRefusal {
                         pointer: excerpt(pointer),
                         declared_format: None,
@@ -599,7 +610,7 @@ fn walk(
                 let mark = pointer.len();
                 pointer.push('/');
                 let _ = write!(pointer, "{i}");
-                with_nodes(|children| {
+                inspect.work.nodes(|children| {
                     child_for_index(inspect, nodes, i, children);
                     walk(children, v, pointer, depth + 1, judge, scan, inspect)
                 })?;
@@ -1165,7 +1176,7 @@ fn expand_into(
             continue;
         }
         out.push(node);
-        with_nodes(|applied| {
+        inspect.work.nodes(|applied| {
             for key in SAME_POSITION_LISTS {
                 if let Some(branches) = get(doc, node, key) {
                     each_element(doc, branches, |s| {
@@ -1578,7 +1589,7 @@ fn child_for_key(
                 if failed.is_some() {
                     return;
                 }
-                match pattern_matches(&pattern, key, inspect.patterns) {
+                match pattern_matches(&pattern, key, inspect.patterns, &inspect.work.key) {
                     Ok(true) => {
                         out.push(child);
                         covered = true;
@@ -1620,7 +1631,12 @@ struct PatternSchema<'a> {
 
 /// Use the fleet's JSON Schema engine's ECMA-262 translation, not Rust regex syntax. Compile each
 /// distinct expression once for the plan; no tool arguments survive the call.
-fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool, ArgWhy> {
+fn pattern_matches(
+    pattern: &str,
+    key: &str,
+    patterns: &Patterns,
+    scratch: &std::cell::RefCell<Vec<u8>>,
+) -> Result<bool, ArgWhy> {
     let matcher = {
         let mut compiled = patterns
             .0
@@ -1633,11 +1649,13 @@ fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool
                 counts::bump(&counts::PATTERN_COMPILES);
                 // jsonschema builds only from its own tree: the schema enters through the facade's
                 // foreign door, so no other JSON library is named here.
-                let matcher = KEY_BYTES
-                    .with_borrow_mut(|bytes| {
+                let matcher = scratch
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut bytes| {
                         bytes.clear();
                         json::to_writer(&mut *bytes, &PatternSchema { pattern }).ok()?;
-                        json::parse_foreign(bytes).ok()
+                        json::parse_foreign(&bytes[..]).ok()
                     })
                     .and_then(|schema| jsonschema::validator_for(&schema).ok())
                     .map(std::sync::Arc::new);
@@ -1649,10 +1667,10 @@ fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool
     let Some(matcher) = matcher else {
         return Err(ArgWhy::SchemaPattern);
     };
-    let Some(key) = KEY_BYTES.with_borrow_mut(|bytes| {
+    let Some(key) = scratch.try_borrow_mut().ok().and_then(|mut bytes| {
         bytes.clear();
         json::to_writer(&mut *bytes, key).ok()?;
-        json::parse_foreign(bytes).ok()
+        json::parse_foreign(&bytes[..]).ok()
     }) else {
         return Err(ArgWhy::SchemaPattern);
     };

@@ -9,7 +9,7 @@ use busbar_contract::json::{json, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::line::ASK_TIMEOUT_NS;
-use crate::subscribe::{KEEPALIVE_NS, MAX_LIFETIME_NS};
+use crate::subscribe::{Stepped, KEEPALIVE_NS, MAX_LIFETIME_NS};
 
 const SECTION: &[u8] = br#"{
   "fs": {
@@ -265,8 +265,7 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
         )
         .expect("opens"),
     );
-    let Step::Frames(ack) =
-        listen.step_visible(&first, &admit, &|_| false, &Standing::Live, &[], 0)
+    let Stepped::Frames(ack) = listen.stepped(&first, &admit, &|_| false, &Standing::Live, &[], 0)
     else {
         panic!("the acknowledgement is first");
     };
@@ -408,7 +407,7 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
             )
             .expect("opens"),
         );
-        listen.step_visible(&cat, &admit, &hidden, &Standing::Live, &[], 0);
+        listen.stepped(&cat, &admit, &hidden, &Standing::Live, &[], 0);
         listen
     };
 
@@ -470,7 +469,7 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
         )
         .expect("opens"),
     );
-    listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
+    listen.stepped(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
     let carriers = Carriers::default();
     let sub = carriers
         .subscribe_watched(
@@ -555,7 +554,7 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
         )
         .expect("opens"),
     );
-    listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
+    listen.stepped(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
     let carriers = Carriers::default();
     let sub = carriers
         .subscribe_watched(

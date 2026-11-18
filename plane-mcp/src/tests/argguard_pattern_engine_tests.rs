@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use super::super::{pattern_matches, Patterns};
+use super::super::Patterns;
+
+/// A pattern against a key, with a scratch of the test's own.
+fn pattern_matches(
+    pattern: &str,
+    key: &str,
+    patterns: &Patterns,
+) -> Result<bool, super::super::ArgWhy> {
+    super::super::pattern_matches(pattern, key, patterns, &Default::default())
+}
 use super::ArgWhy;
 use busbar_contract::json::{self, json};
 
