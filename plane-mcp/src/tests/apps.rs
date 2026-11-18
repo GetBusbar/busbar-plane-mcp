@@ -342,6 +342,27 @@ mod reference {
         crate::cold::empty_object()
     }
 
+    fn default_visibility() -> Value {
+        crate::cold::value_of(&["model", "app"])
+    }
+
+    fn apps_digest_body(
+        name: &str,
+        description: &str,
+        schema: &Value,
+        ui: &Value,
+        meta: &Value,
+    ) -> Value {
+        let mut map = busbar_contract::json::Map::new();
+        map.insert("version", Value::from("busbar-mcp-apps-v1"));
+        map.insert("name", Value::from(name));
+        map.insert("description", Value::from(description));
+        map.insert("inputSchema", schema.clone());
+        map.insert("ui", ui.clone());
+        map.insert("meta", meta.clone());
+        Value::from(map)
+    }
+
     /// Validate and normalize only the declared metadata location; arbitrary strings are never rewritten.
     pub(crate) fn old_tool_meta(
         meta: Option<&Value>,
@@ -380,9 +401,7 @@ mod reference {
         if let Some(uri) = obj.get(&"resourceUri") {
             validate_uri(uri.as_str().ok_or("UI resourceUri must be a string")?)?;
         }
-        let visibility = obj
-            .entry("visibility")
-            .or_insert_with(crate::cold::default_visibility);
+        let visibility = obj.entry("visibility").or_insert_with(default_visibility);
         let values = visibility
             .as_array()
             .ok_or("UI visibility must be an array")?;
@@ -570,7 +589,7 @@ mod reference {
             .expect("validated metadata")
             .remove(&"ui/resourceUri");
         normalized["ui"] = ui.clone();
-        let body = crate::cold::apps_digest_body(name, description, schema, &ui, &normalized);
+        let body = apps_digest_body(name, description, schema, &ui, &normalized);
         Ok(crate::cold::fmt(format_args!(
             "sha256:{}",
             busbar_contract::redacted::sha256_hex(crate::trust::canonical_json(&body).as_bytes())

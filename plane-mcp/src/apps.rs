@@ -16,7 +16,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ask::read::{
-    canonical, elements, is_empty_object, is_object, map_of, member, members, text, Verbatim,
+    canonical, elements, is_empty_object, is_object, map_of, member, members, owned_text, text,
+    Verbatim,
 };
 use crate::raw::Raw;
 
@@ -47,6 +48,9 @@ impl Written for Raw {
 #[derive(Serialize)]
 struct EmptyObject {}
 
+/// The one UI type a member supports unless its configuration names others.
+static DEFAULT_MIME_TYPES: [Cow<'static, str>; 1] = [Cow::Borrowed(MIME)];
+
 /// Per-member Apps opt-in. The gateway implements HTTP relay, not a browser sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -56,7 +60,7 @@ pub struct AppsCfg {
     /// Pinned extension version.
     pub spec_version: Cow<'static, str>,
     /// Supported UI types; intersected with the downstream session's advertised types.
-    pub mime_types: Vec<String>,
+    pub mime_types: Cow<'static, [Cow<'static, str>]>,
     /// Maximum decoded HTML bytes per resource response.
     pub max_resource_bytes: usize,
     /// Explicit compatibility adapter for deprecated `_meta["ui/resourceUri"]`.
@@ -69,7 +73,7 @@ impl Default for AppsCfg {
         Self {
             enabled: false,
             spec_version: Cow::Borrowed(SPEC),
-            mime_types: vec![MIME.into()],
+            mime_types: Cow::Borrowed(&DEFAULT_MIME_TYPES),
             max_resource_bytes: 1_048_576,
             allow_legacy_resource_meta: false,
             resources: BTreeMap::new(),
@@ -95,9 +99,12 @@ fn empty_object() -> Raw {
 }
 impl AppsCfg {
     pub(crate) fn validate(&self) -> Result<(), String> {
+        let mut mime_types_ok = !self.mime_types.is_empty();
+        for mime in &*self.mime_types {
+            mime_types_ok &= *mime == MIME;
+        }
         if self.spec_version != SPEC
-            || self.mime_types.is_empty()
-            || self.mime_types.iter().any(|m| m != MIME)
+            || !mime_types_ok
             || !(1..=8 * 1024 * 1024).contains(&self.max_resource_bytes)
         {
             return Err("apps: unsupported version, MIME type or resource byte bound".into());
@@ -120,7 +127,7 @@ impl AppsCfg {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub(crate) struct Profile(pub BTreeSet<String>);
+pub(crate) struct Profile(pub BTreeSet<Cow<'static, str>>);
 
 /// `{"extensions": {EXTENSION: {"mimeTypes": [..]}}}` (members in key order).
 #[derive(Serialize)]
@@ -132,7 +139,7 @@ struct Capabilities<'a> {
 #[derive(Serialize)]
 struct MimeTypes<'a> {
     #[serde(rename = "mimeTypes")]
-    mime_types: &'a BTreeSet<String>,
+    mime_types: &'a BTreeSet<Cow<'static, str>>,
 }
 
 impl Profile {
@@ -156,10 +163,21 @@ impl Profile {
         }
         let mut result = BTreeSet::new();
         let mut valid = true;
-        elements(types.unwrap_or_default(), |mime| {
-            match text(mime).filter(|s| !s.is_empty() && s.len() <= 128) {
+        elements(types.unwrap_or_default(), |element| {
+            match text(element).filter(|s| !s.is_empty() && s.len() <= 128) {
                 Some(mime) => {
-                    result.insert(crate::cold::text(&mime));
+                    // The supported type is the static one; any other is read out as owned text.
+                    result.insert(if mime == MIME {
+                        Cow::Borrowed(MIME)
+                    } else {
+                        match owned_text(element) {
+                            Some(owned) => owned,
+                            None => {
+                                valid = false;
+                                return;
+                            }
+                        }
+                    });
                 }
                 None => valid = false,
             }
@@ -342,17 +360,20 @@ pub(crate) fn digest(
 ) -> Result<String, String> {
     let schema = schema.written();
     let Some(ui) = tool_meta(meta, legacy)? else {
-        // `trust::tool_digest`: the name, the description and the canonical schema, length-framed.
-        let mut canon = Vec::new();
-        canonical(&schema, &mut canon);
-        let mut framed = Vec::new();
-        for part in [name.as_bytes(), description.as_bytes(), canon.as_slice()] {
-            framed.extend_from_slice(&(part.len() as u64).to_be_bytes());
-            framed.extend_from_slice(part);
+        // `trust::tool_digest`: the name, the description and the canonical schema, each
+        // length-framed, hashed as they are written.
+        let mut canon_len = 0;
+        canonical(&schema, &mut |part| canon_len += part.len());
+        let mut context = busbar_contract::crypto::Sha256::new();
+        for part in [name.as_bytes(), description.as_bytes()] {
+            context.update(&(part.len() as u64).to_be_bytes());
+            context.update(part);
         }
+        context.update(&(canon_len as u64).to_be_bytes());
+        canonical(&schema, &mut |part| context.update(part));
         return Ok(crate::cold::fmt(format_args!(
             "sha256:{}",
-            busbar_contract::redacted::sha256_hex(&framed)
+            crate::ask::Hex(&context.finish())
         )));
     };
     let meta = meta.map(Written::written);
@@ -368,11 +389,11 @@ pub(crate) fn digest(
         ui: Verbatim(ui.as_bytes()),
         version: "busbar-mcp-apps-v1",
     });
-    let mut canon = Vec::new();
-    canonical(body.as_bytes(), &mut canon);
+    let mut context = busbar_contract::crypto::Sha256::new();
+    canonical(body.as_bytes(), &mut |part| context.update(part));
     Ok(crate::cold::fmt(format_args!(
         "sha256:{}",
-        busbar_contract::redacted::sha256_hex(&canon)
+        crate::ask::Hex(&context.finish())
     )))
 }
 

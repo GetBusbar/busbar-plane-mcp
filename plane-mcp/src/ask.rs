@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use busbar_contract::json;
 use busbar_contract::jsonrpc::result_bytes;
@@ -157,37 +158,56 @@ pub(crate) mod read {
         }
     }
 
-    /// `bytes` written with every object's members in key order, recursively, into `out`: key order
-    /// is not part of what a digest binds, any change of key, value or shape is.
-    pub(crate) fn canonical(bytes: &[u8], out: &mut Vec<u8>) {
+    /// The text of the JSON string `bytes` holds, as an owned `String` read out by the facade.
+    pub(crate) fn owned_text(bytes: &[u8]) -> Option<Cow<'static, str>> {
+        json::parse::<String>(bytes).ok().map(Cow::Owned)
+    }
+
+    /// What a sink is handed to write into.
+    struct SinkWriter<'a, F>(&'a mut F);
+
+    impl<F: FnMut(&[u8])> std::io::Write for SinkWriter<'_, F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            (self.0)(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `bytes` written with every object's members in key order, recursively, to `sink`, piece by
+    /// piece: key order is not part of what a digest binds, any change of key, value or shape is.
+    pub(crate) fn canonical<F: FnMut(&[u8])>(bytes: &[u8], sink: &mut F) {
         match bytes.first() {
             Some(b'{') => {
-                out.push(b'{');
+                sink(b"{");
                 let mut first = true;
                 for (key, value) in &map_of(bytes) {
                     if !first {
-                        out.push(b',');
+                        sink(b",");
                     }
                     first = false;
-                    out.extend_from_slice(&crate::codec::json(key));
-                    out.push(b':');
-                    canonical(value.0, out);
+                    // A string always has a written form.
+                    let _written = json::to_writer(&mut SinkWriter(sink), key);
+                    sink(b":");
+                    canonical(value.0, sink);
                 }
-                out.push(b'}');
+                sink(b"}");
             }
             Some(b'[') => {
-                out.push(b'[');
+                sink(b"[");
                 let mut first = true;
                 elements(bytes, |element| {
                     if !first {
-                        out.push(b',');
+                        sink(b",");
                     }
                     first = false;
-                    canonical(element, out);
+                    canonical(element, sink);
                 });
-                out.push(b']');
+                sink(b"]");
             }
-            _ => out.extend_from_slice(bytes),
+            _ => sink(bytes),
         }
     }
 }
@@ -250,17 +270,17 @@ mod authored {
     }
 }
 
-impl CallerAsk {
-    /// The client capability that gates this ask.
-    fn capability_key(&self) -> Option<&'static str> {
-        match self.method() {
-            ASK_ELICITATION => Some("elicitation"),
-            ASK_SAMPLING => Some("sampling"),
-            ASK_ROOTS => Some("roots"),
-            _ => None,
-        }
+/// The client capability that gates an ask of `method`.
+fn capability_of(method: &str) -> Option<&'static str> {
+    match method {
+        ASK_ELICITATION => Some("elicitation"),
+        ASK_SAMPLING => Some("sampling"),
+        ASK_ROOTS => Some("roots"),
+        _ => None,
     }
 }
+
+impl CallerAsk {}
 
 /// How long a minted `requestState` stands, in seconds: a short replay window.
 pub const DEFAULT_TTL_SECS: u64 = 300;
@@ -423,20 +443,7 @@ impl std::fmt::Display for Rejected {
 impl AskState {
     /// A fresh state for `bind`'s request over `args_digest`, round `round`, standing `ttl_secs`.
     fn minted(bind: Bind<'_>, args_digest: &str, round: u32, nonce: String, ttl_secs: u64) -> Self {
-        AskState {
-            principal: crate::cold::text(bind.principal),
-            method: crate::cold::text(bind.method),
-            capability: crate::cold::text(bind.capability),
-            args_digest: crate::cold::text(args_digest),
-            generation: bind.generation,
-            round,
-            nonce,
-            issued_at: bind.now,
-            ttl_secs,
-            roots_epoch: None,
-            upstream: None,
-            answers: None,
-        }
+        crate::cold::ask_state(bind, args_digest, round, nonce, ttl_secs)
     }
 
     /// When its window closes.
@@ -519,8 +526,8 @@ pub enum AskRefusal {
         capability: String,
         /// The round.
         round: u32,
-        /// The capabilities it needs.
-        required: Vec<&'static str>,
+        /// The capabilities it needs (distinct, in the order the round names them).
+        required: [Option<&'static str>; 3],
     },
     /// The round cap was reached.
     RoundCapExceeded {
@@ -575,7 +582,7 @@ impl AskRefusal {
             AskRefusal::StateRejected(_) => (400, crate::codec::CODE_INVALID_PARAMS, reason),
             AskRefusal::NoDeclaredCapability { required, .. } => {
                 let mut caps: BTreeMap<&str, EmptyObject> = BTreeMap::new();
-                for k in required {
+                for k in required.iter().flatten() {
                     caps.insert(k, EmptyObject {});
                 }
                 (
@@ -687,7 +694,7 @@ pub fn digest_arguments(arguments: &(impl serde::Serialize + ?Sized)) -> String 
         // As `to_vec(..).unwrap_or_default()`: a serialisation that fails hashes nothing.
         Err(_) => busbar_contract::crypto::sha256(b""),
     };
-    lower_hex(digest.as_ref())
+    crate::cold::fmt(format_args!("{}", Hex(digest.as_ref())))
 }
 
 /// [`digest_arguments`] of arguments held as the bytes they are written as: the same digest, the hash
@@ -734,15 +741,18 @@ impl std::io::Write for Hashing {
     }
 }
 
-/// `bytes` in lowercase hex (`hex::encode`).
-fn lower_hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(char::from(DIGITS[usize::from(b >> 4)]));
-        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+/// `bytes` written in lowercase hex (`hex::encode`).
+pub(crate) struct Hex<'a>(pub(crate) &'a [u8]);
+
+impl std::fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        for b in self.0 {
+            f.write_char(char::from(DIGITS[usize::from(b >> 4)]))?;
+            f.write_char(char::from(DIGITS[usize::from(b & 0x0f)]))?;
+        }
+        Ok(())
     }
-    out
 }
 
 /// THE ASKS OF ONE ROUND busbar makes of its caller from inside a task, filtered to the capabilities
@@ -752,12 +762,10 @@ fn lower_hex(bytes: &[u8]) -> String {
 pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Raw) -> Vec<CallerAsk> {
     let mut asks = Vec::with_capacity(round.len());
     for (key, cfg) in round {
-        let ask = CallerAsk::from_config(key, cfg);
-        if ask
-            .capability_key()
+        if capability_of(&cfg.method)
             .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
         {
-            asks.push(ask);
+            asks.push(CallerAsk::from_config(key, cfg));
         }
     }
     asks
@@ -801,7 +809,6 @@ pub fn decide_digesting<'d>(
     let digest = std::cell::OnceCell::new();
     let digest = &digest;
     let args_digest = || -> &str { digest.get_or_init(args_digest) };
-    let capability = || crate::cold::text(bind.capability);
     let mut seal = seal;
 
     let mut opened_state = None;
@@ -817,10 +824,10 @@ pub fn decide_digesting<'d>(
                 }
 
                 if let Some(missing) = leg.child.as_ref().and_then(|c| unanswered(c, retry)) {
-                    return AskDecision::Refuse(AskRefusal::Unanswered {
-                        capability: capability(),
+                    return AskDecision::Refuse(crate::cold::ask_unanswered(
+                        bind.capability,
                         missing,
-                    });
+                    ));
                 }
                 if !sealer.redeem(&opened.nonce, opened.expires_at(), bind.now) {
                     return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent));
@@ -832,17 +839,11 @@ pub fn decide_digesting<'d>(
     }
     if rounds.is_empty() {
         if retry.state.is_some() || retry.responses.is_some() {
-            return AskDecision::Refuse(AskRefusal::Unsolicited {
-                capability: capability(),
-            });
+            return AskDecision::Refuse(crate::cold::ask_unsolicited(bind.capability));
         }
         return AskDecision::Proceed;
     }
-    let no_sealer = || {
-        AskDecision::Refuse(AskRefusal::NoSealer {
-            capability: capability(),
-        })
-    };
+    let no_sealer = || AskDecision::Refuse(crate::cold::ask_no_sealer(bind.capability));
     let mut presented: Option<(String, u64)> = None;
     // BUSBAR'S OWN ANSWERS SO FAR, in key order, each value as written: the sealed earlier rounds'
     // (held in `sealed`, which the map borrows from) then the answers this retry gives.
@@ -875,10 +876,7 @@ pub fn decide_digesting<'d>(
         }
     };
     if next_round >= cap && (next_round as usize) < rounds.len() {
-        return AskDecision::Refuse(AskRefusal::RoundCapExceeded {
-            capability: capability(),
-            cap,
-        });
+        return AskDecision::Refuse(crate::cold::ask_round_cap(bind.capability, cap));
     }
     let this_round = rounds.get(next_round as usize);
     if next_round > 0 {
@@ -893,17 +891,8 @@ pub fn decide_digesting<'d>(
                     .all(|ask| has_member(m.as_bytes(), ask.key()))
         });
         if !answered {
-            let mut previous = String::new();
-            for key in previous_round.keys() {
-                if !previous.is_empty() {
-                    previous.push_str(", ");
-                }
-                previous.push_str(key);
-            }
-            return AskDecision::Refuse(AskRefusal::Unanswered {
-                capability: capability(),
-                missing: previous,
-            });
+            let previous = crate::cold::fmt(format_args!("{}", Joined(previous_round.keys())));
+            return AskDecision::Refuse(crate::cold::ask_unanswered(bind.capability, previous));
         }
 
         if let Some(given) = retry.responses {
@@ -925,19 +914,23 @@ pub fn decide_digesting<'d>(
     };
     let asks = asks_for_round(this_round, caller_capabilities);
     if asks.is_empty() {
-        let mut required: Vec<&'static str> = Vec::new();
-        for (key, cfg) in this_round {
-            if let Some(k) = CallerAsk::from_config(key, cfg).capability_key() {
-                if !required.contains(&k) {
-                    required.push(k);
+        let mut required = [None; 3];
+        let mut named = 0;
+        for cfg in this_round.values() {
+            if let Some(k) = capability_of(&cfg.method) {
+                if !required.contains(&Some(k)) {
+                    if let Some(slot) = required.get_mut(named) {
+                        *slot = Some(k);
+                        named += 1;
+                    }
                 }
             }
         }
-        return AskDecision::Refuse(AskRefusal::NoDeclaredCapability {
-            capability: capability(),
-            round: next_round,
+        return AskDecision::Refuse(crate::cold::ask_no_declared_capability(
+            bind.capability,
+            next_round,
             required,
-        });
+        ));
     }
     let Some(seal) = seal else {
         return no_sealer();
@@ -1007,24 +1000,57 @@ pub fn input_required_result(
     result_bytes(&json(id), &json(&result))
 }
 
+/// Whether the retry answers the child's request `key`.
+fn answered(retry: Retry<'_>, key: &str) -> bool {
+    retry
+        .responses
+        .is_some_and(|m| has_member(m.as_bytes(), key))
+}
+
 /// The keys of a child's requests the retry did not answer, joined; `None` when it answered all.
 fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
-    let mut missing = child
-        .asks
-        .iter()
-        .map(|(key, _)| key.as_str())
-        .filter(|key| {
-            !retry
-                .responses
-                .is_some_and(|m| has_member(m.as_bytes(), key))
-        });
-    let first = missing.next()?;
-    let mut joined: String = crate::cold::text(first);
-    for key in missing {
-        joined.push_str(", ");
-        joined.push_str(key);
+    let missing = Missing { child, retry };
+    missing
+        .keys()
+        .next()
+        .map(|_| crate::cold::fmt(format_args!("{}", Joined(missing.keys()))))
+}
+
+/// A child's requests the retry did not answer.
+#[derive(Clone, Copy)]
+struct Missing<'a> {
+    child: &'a ChildLeg,
+    retry: Retry<'a>,
+}
+
+impl<'a> Missing<'a> {
+    /// Their keys, in the order the child asked.
+    fn keys(self) -> impl Iterator<Item = &'a str> + Clone {
+        self.child
+            .asks
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .filter(move |key| !answered(self.retry, key))
     }
-    Some(joined)
+}
+
+/// The items of an iterator, written `, `-separated.
+struct Joined<I>(I);
+
+impl<I> std::fmt::Display for Joined<I>
+where
+    I: Iterator + Clone,
+    I::Item: std::fmt::Display,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, item) in self.0.clone().enumerate() {
+            if at > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{item}")?;
+        }
+        Ok(())
+    }
 }
 
 /// A relayed state standing `ttl_secs`: a task parked on its caller's answer waits as long as the
