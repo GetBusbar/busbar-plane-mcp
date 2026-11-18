@@ -99,10 +99,9 @@ fn empty_object() -> Raw {
 }
 impl AppsCfg {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        let mut mime_types_ok = !self.mime_types.is_empty();
-        for mime in &*self.mime_types {
-            mime_types_ok &= *mime == MIME;
-        }
+        // Non-empty, and every entry the one supported type: one run of equal entries, naming it.
+        let mut runs = self.mime_types.chunk_by(|a, b| a == b);
+        let mime_types_ok = runs.next().is_some_and(|run| run[0] == MIME) && runs.next().is_none();
         if self.spec_version != SPEC
             || !mime_types_ok
             || !(1..=8 * 1024 * 1024).contains(&self.max_resource_bytes)

@@ -217,7 +217,6 @@ use read::{has_member, is_object, member, members, Verbatim};
 /// THE PRIVACY BOUNDARY: outside this module a [`CallerAsk`]'s fields do not exist, so the one way
 /// to make one is [`CallerAsk::from_config`].
 mod authored {
-    use super::EmptyObject;
     use crate::raw::Raw;
     use crate::tools_config::AskEntryCfg;
 
@@ -233,13 +232,11 @@ mod authored {
         /// THE ONLY CONSTRUCTOR: an operator-written map entry.
         #[must_use]
         pub fn from_config(key: &str, cfg: &AskEntryCfg) -> Self {
+            let (key, method, params) = crate::cold::ask_entry(key, cfg);
             CallerAsk {
-                key: crate::cold::text(key),
-                method: cfg.method.clone(),
-                params: cfg
-                    .params
-                    .as_ref()
-                    .map_or_else(|| Raw::of(&EmptyObject {}), Raw::of),
+                key,
+                method,
+                params,
             }
         }
 
@@ -763,7 +760,7 @@ impl std::fmt::Display for Hex<'_> {
 /// did not declare is not made.
 #[must_use]
 pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Raw) -> Vec<CallerAsk> {
-    let mut asks = Vec::with_capacity(round.len());
+    let mut asks = crate::cold::vec_with_capacity(round.len());
     for (key, cfg) in round {
         if capability_of(&cfg.method)
             .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
@@ -1012,28 +1009,35 @@ fn answered(retry: Retry<'_>, key: &str) -> bool {
 
 /// The keys of a child's requests the retry did not answer, joined; `None` when it answered all.
 fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
-    let missing = Missing { child, retry };
-    missing
-        .keys()
-        .next()
-        .map(|_| crate::cold::fmt(format_args!("{}", Joined(missing.keys()))))
+    let missing = Missing {
+        child,
+        retry,
+        any: std::cell::Cell::new(false),
+    };
+    let joined = crate::cold::fmt(format_args!("{missing}"));
+    missing.any.get().then_some(joined)
 }
 
-/// A child's requests the retry did not answer.
-#[derive(Clone, Copy)]
+/// A child's requests the retry did not answer, written `, `-separated in the order the child asked.
 struct Missing<'a> {
     child: &'a ChildLeg,
     retry: Retry<'a>,
+    /// Set when one was written.
+    any: std::cell::Cell<bool>,
 }
 
-impl<'a> Missing<'a> {
-    /// Their keys, in the order the child asked.
-    fn keys(self) -> impl Iterator<Item = &'a str> + Clone {
-        self.child
-            .asks
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .filter(move |key| !answered(self.retry, key))
+impl std::fmt::Display for Missing<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (key, _) in &self.child.asks {
+            if answered(self.retry, key) {
+                continue;
+            }
+            if self.any.replace(true) {
+                f.write_str(", ")?;
+            }
+            f.write_str(key)?;
+        }
+        Ok(())
     }
 }
 

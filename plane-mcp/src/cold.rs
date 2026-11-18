@@ -274,3 +274,26 @@ pub(crate) fn ask_no_declared_capability(
         required,
     }
 }
+
+/// An ask's parts as the exchange holds them: the entry's key and method as owned text, its `params` as
+/// the bytes the operator's value is written as (`{}` when it wrote none). Made once per ask of a
+/// round, on the path that is already asking the caller.
+#[cold]
+#[inline(never)]
+pub(crate) fn ask_entry(
+    key: &str,
+    cfg: &crate::tools_config::AskEntryCfg,
+) -> (String, String, crate::raw::Raw) {
+    let params = match &cfg.params {
+        Some(params) => crate::raw::Raw::of(params),
+        None => crate::raw::Raw::empty_object(),
+    };
+    (text(key), text(&cfg.method), params)
+}
+
+/// An empty buffer with room for `n` items, for a collection the asking path builds once per round.
+#[cold]
+#[inline(never)]
+pub(crate) fn vec_with_capacity<T>(n: usize) -> Vec<T> {
+    Vec::with_capacity(n)
+}
