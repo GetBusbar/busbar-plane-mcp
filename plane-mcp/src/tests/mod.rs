@@ -26,3 +26,5 @@ mod projection_tests;
 mod roots_tests;
 /// The sanitiser's complexity guards (`tests/sanitize_complexity.rs`).
 mod sanitize_complexity_tests;
+/// Authored registration policy metadata stays separate from lifecycle settings.
+mod settings_schema;
