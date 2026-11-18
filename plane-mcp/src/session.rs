@@ -489,7 +489,7 @@ impl Call {
     /// or is owed the task: it ends `failed`, in the refusal's words.
     pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
         if self.task.as_ref().is_some_and(|t| t.runner) {
-            let end = crate::tool_tasks::End::Failed(refusal.message.clone().into_owned());
+            let end = crate::tool_tasks::End::Failed(refusal.message.clone());
             return crate::task_flow::end_task(self, out, end);
         }
         self.answer(out, refusal.status, &refusal.body())
@@ -3057,7 +3057,7 @@ impl Mcp {
             return self.task_respond(h, s, out);
         }
         if flags & plane::P_ERROR != 0 && s.task.as_ref().is_some_and(|t| t.runner) && s.responded {
-            let end = crate::tool_tasks::End::Failed(crate::cold::text(
+            let end = crate::tool_tasks::End::Failed(std::borrow::Cow::Borrowed(
                 "the exchange with the member failed",
             ));
             return crate::task_flow::end_task(s, out, end);
@@ -3105,8 +3105,9 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if flags & plane::P_ERROR != 0 && s.task.as_ref().is_some_and(|t| t.runner) && s.responded {
-            let end =
-                crate::tool_tasks::End::Failed(crate::cold::text("the member's channel failed"));
+            let end = crate::tool_tasks::End::Failed(std::borrow::Cow::Borrowed(
+                "the member's channel failed",
+            ));
             return crate::task_flow::end_task(s, out, end);
         }
         if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) && flags & plane::P_ERROR != 0 {

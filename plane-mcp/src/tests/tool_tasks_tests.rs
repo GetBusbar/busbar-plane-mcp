@@ -328,7 +328,7 @@ fn a_cancel_committed_first_wins_over_a_late_result() {
         "a cancelled task never completes"
     );
     assert!(
-        !finish(&mut store, &task, End::Failed(String::new())),
+        !finish(&mut store, &task, End::Failed(String::new().into())),
         "nor fails"
     );
     let task = store.read(ID).expect("task");

@@ -730,21 +730,21 @@ impl Serialize for Pairs<'_> {
 
 /// What a read of task `id`'s records found, before it is judged.
 #[derive(Clone, Debug, Default)]
-pub struct Rows {
-    state_raw: Vec<u8>,
+pub struct Rows<'a> {
+    state_raw: &'a [u8],
     state: Option<State>,
     meta: Option<Meta>,
     leased: bool,
-    result: BTreeMap<String, Vec<u8>>,
-    park: BTreeMap<String, Vec<u8>>,
+    result: BTreeMap<&'a str, &'a [u8]>,
+    park: BTreeMap<&'a str, &'a [u8]>,
     own: BTreeMap<String, Raw>,
     relayed: BTreeMap<String, Raw>,
 }
 
-impl Rows {
-    /// The records one prefix `LOOKUP` of `task/<id>` answered, `(key, value)` each.
+impl<'a> Rows<'a> {
+    /// The records one prefix `LOOKUP` of `task/<id>` answered, `(key, value)` each; the rows borrow them.
     #[must_use]
-    pub fn read<'a>(id: &str, hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Self {
+    pub fn read(id: &str, hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Self {
         let mut rows = Rows::default();
         for (key, value) in hits {
             let Some(rest) = std::str::from_utf8(key)
@@ -757,7 +757,7 @@ impl Rows {
             match rest {
                 "" => {
                     rows.state = State::read(value);
-                    rows.state_raw = value.to_vec();
+                    rows.state_raw = value;
                 }
                 "/meta" => rows.meta = Meta::read(value),
                 "/lease" => rows.leased = true,
@@ -768,10 +768,10 @@ impl Rows {
                     let (kind, tail) = rest.split_once('/').unwrap_or((rest, ""));
                     match kind {
                         "r" => {
-                            rows.result.insert(tail.to_owned(), value.to_vec());
+                            rows.result.insert(tail, value);
                         }
                         "q" => {
-                            rows.park.insert(tail.to_owned(), value.to_vec());
+                            rows.park.insert(tail, value);
                         }
                         "a" | "x" => {
                             if let Some((k, v)) = elements(value).and_then(|mut pair| {
@@ -804,7 +804,7 @@ impl Rows {
                 .result
                 .values()
                 .take(usize::try_from(state.chunks).unwrap_or(usize::MAX))
-                .map(Vec::as_slice);
+                .copied();
             read_document(chunks)
         } else {
             None
@@ -818,7 +818,7 @@ impl Rows {
                             .and_then(|(gen, _)| gen.parse::<u64>().ok())
                             == Some(state.gen)
                     })
-                    .map(|(_, v)| v.as_slice()),
+                    .map(|(_, v)| *v),
             );
             busbar_contract::spans::value_end(&chunks, 0)
                 .and_then(|end| chunks.get(..end))
@@ -829,7 +829,7 @@ impl Rows {
         Some(Task {
             id: id.to_owned(),
             state,
-            raw: self.state_raw,
+            raw: Vec::from(self.state_raw),
             meta,
             leased: self.leased,
             terminal,
@@ -1058,7 +1058,7 @@ pub enum End {
     /// The tool RAN. `result` is its own answer, `isError` and all, as written.
     Completed(Raw),
     /// A PROTOCOL-level failure.
-    Failed(String),
+    Failed(std::borrow::Cow<'static, str>),
 }
 
 /// `{"result": ...}`.
@@ -1089,7 +1089,7 @@ impl End {
             End::Failed(message) => Raw::of(&ErrorTerminal {
                 error: ErrorBody {
                     code: TASK_PROTOCOL_ERROR_CODE,
-                    message,
+                    message: message.as_ref(),
                 },
             }),
         }
@@ -1111,16 +1111,23 @@ impl End {
         match document(&self.terminal()) {
             Ok(_) => self,
             Err(bytes) => match self {
-                End::Completed(_) => End::Failed(not_kept("result", bytes)),
+                End::Completed(_) => End::Failed(not_kept("result", bytes).into()),
                 // A char is at most 4 UTF-8 bytes and 6 once JSON-escaped (`\u001f`): an eighth of the kept
                 // bytes in chars leaves room for the escaping and the error's envelope.
-                End::Failed(mut message) => {
+                End::Failed(message) => {
                     let cut = message
                         .char_indices()
                         .nth(kept_bytes() / 8)
                         .map_or(message.len(), |(at, _)| at);
-                    message.truncate(cut);
-                    End::Failed(message)
+                    End::Failed(match message {
+                        std::borrow::Cow::Borrowed(text) => {
+                            std::borrow::Cow::Borrowed(&text[..cut])
+                        }
+                        std::borrow::Cow::Owned(mut text) => {
+                            text.truncate(cut);
+                            std::borrow::Cow::Owned(text)
+                        }
+                    })
                 }
             },
         }
@@ -1454,14 +1461,14 @@ impl Serialize for Overlay<'_> {
         }
         let mut map = serializer.serialize_map(None)?;
         let mut held = self.held.iter().peekable();
-        let mut added = self
-            .added
-            .iter()
-            .filter(|m| !self.held.iter().any(|h| h.key == m.key))
-            .peekable();
+        let mut added = self.added.iter().peekable();
         loop {
             let (bytes, member) = match (held.peek(), added.peek()) {
                 (Some(h), Some(a)) if a.key < h.key => (self.extra, added.next()),
+                (Some(h), Some(a)) if a.key == h.key => {
+                    added.next();
+                    (self.base, held.next())
+                }
                 (Some(_), _) => (self.base, held.next()),
                 (None, Some(_)) => (self.extra, added.next()),
                 (None, None) => break,

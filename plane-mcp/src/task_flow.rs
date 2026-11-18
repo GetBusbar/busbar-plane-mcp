@@ -300,7 +300,7 @@ pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<
     let bytes = match park.kept() {
         Ok(bytes) => bytes,
         Err(bytes) => {
-            let end = End::Failed(tasks::not_kept("ask", bytes));
+            let end = End::Failed(tasks::not_kept("ask", bytes).into());
             return end_task(s, out, end);
         }
     };
@@ -406,7 +406,7 @@ impl Mcp {
                     return s.answer(out, 200, &body);
                 }
                 // A working task whose lease is gone: its runner's process is gone.
-                let end = End::Failed("the process running this task is gone".to_owned()).kept();
+                let end = End::Failed("the process running this task is gone".into()).kept();
                 let bytes = tasks::document(&end.terminal()).unwrap_or_default();
                 let chunks = tasks::store_result(out, &id, &bytes)?;
                 let next = State {
@@ -812,9 +812,9 @@ impl Mcp {
                         self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
                         End::Completed(result)
                     }
-                    call::Leg::Failed(words) => End::Failed(words),
+                    call::Leg::Failed(words) => End::Failed(words.into()),
                     call::Leg::Asked => {
-                        End::Failed("the member asked for input this task cannot relay".to_owned())
+                        End::Failed("the member asked for input this task cannot relay".into())
                     }
                 };
                 end_task(s, out, end)
@@ -834,7 +834,9 @@ impl Mcp {
                     );
                     park_task(s, out, &park)
                 }
-                Err(refusal) => end_task(s, out, End::Failed(refusal.to_string())),
+                Err(refusal) => {
+                    end_task(s, out, End::Failed(crate::cold::owned!("{refusal}").into()))
+                }
             },
         }
     }
