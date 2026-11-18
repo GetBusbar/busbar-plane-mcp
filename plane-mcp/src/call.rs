@@ -1931,6 +1931,10 @@ fn result_of(body: &[u8]) -> Option<Raw> {
 
 /// The caller's answer carrying the upstream's `result` as the upstream wrote it: its own bytes,
 /// under the caller's id.
+///
+/// ONE ALLOCATION, NEEDED: the one build of the answer busbar sends. What keeps it: the `Settled`
+/// answer of the call, until the call writes it to the caller; it is released with the call
+/// (`tests/allocation_release.rs`).
 fn relayed(id: &Raw, body: &[u8]) -> Vec<u8> {
     let Some(sent) = result_bytes(body) else {
         // The upstream named its `result` twice: the answer is the one the facade reads (the last).
@@ -2012,3 +2016,9 @@ fn result_bytes(body: &[u8]) -> Option<&str> {
 #[cfg(test)]
 #[path = "tests/call.rs"]
 mod tests;
+
+/// [`relayed`], for the release test.
+#[cfg(test)]
+pub(crate) fn relayed_for_test(id: &Raw, body: &[u8]) -> Vec<u8> {
+    relayed(id, body)
+}

@@ -14,6 +14,10 @@ pub const RESULT_TYPE_COMPLETE: &str = "complete";
 
 /// `value`'s compact JSON bytes, the members a [`busbar_contract::jsonrpc`] `*_bytes` envelope
 /// splices in.
+///
+/// ONE ALLOCATION, NEEDED: the one build of a value's bytes. What keeps it: the value's owner (a
+/// `Raw` held by the call, a record being written, an envelope being sent) for as long as that owner
+/// lives; it is released when the owner is dropped (`tests/allocation_release.rs`).
 #[must_use]
 pub fn json(value: &impl serde::Serialize) -> Vec<u8> {
     busbar_contract::json::to_vec(value).unwrap_or_default()
@@ -151,3 +155,7 @@ mod codec_tests;
 #[cfg(test)]
 #[path = "tests/wire_json.rs"]
 mod wire_json_tests;
+
+#[cfg(test)]
+#[path = "tests/allocation_release.rs"]
+mod allocation_release;

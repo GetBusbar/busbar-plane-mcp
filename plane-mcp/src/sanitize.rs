@@ -9,6 +9,10 @@
 /// optional `/`, then an ASCII letter, `!` or `?`, up to `>`) is removed and its inner text kept;
 /// an unterminated `<` is ordinary text. A deletion can join a tag across the seam, so the output's
 /// tail is re-examined after each one: no tag survives in the OUTPUT. Linear in the input.
+///
+/// ONE ALLOCATION, NEEDED: the one build of the stripped text. What keeps it: the catalogue entry or
+/// answer that stores the text, for the catalogue's generation (or the request, for a section-answered
+/// read); it is released with that owner (`tests/allocation_release.rs`).
 pub fn normalise(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
