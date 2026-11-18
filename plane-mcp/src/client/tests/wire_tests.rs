@@ -3,9 +3,27 @@
 
 //! The `2026-07-28` outbound wire: the mirrored headers, `params._meta`, and the un-namespacing.
 
-use crate::client::jsonrpc::{parse_response, tools_list, RpcOutcome};
+use crate::client::jsonrpc::{parse_response, RpcOutcome};
 use crate::codec::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION};
 use busbar_contract::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+
+fn tools_list(
+    url: &str,
+    request_id: u64,
+    authorization: Option<&str>,
+) -> crate::client::jsonrpc::OutboundRequest {
+    let mut out = crate::client::jsonrpc::OutboundRequest::default();
+    crate::client::jsonrpc::tools_list(&mut out, url, request_id, authorization);
+    out
+}
+
+fn tools_call_id(
+    call: &crate::client::jsonrpc::ToolsCall<'_>,
+) -> crate::client::jsonrpc::OutboundRequest {
+    let mut out = crate::client::jsonrpc::OutboundRequest::default();
+    crate::client::jsonrpc::tools_call_id(&mut out, call);
+    out
+}
 
 fn tools_call(
     url: &str,
@@ -16,15 +34,15 @@ fn tools_call(
     advertise: crate::client::jsonrpc::AdvertisedCaps,
     continuation: Option<&busbar_contract::json::Value>,
 ) -> crate::client::jsonrpc::OutboundRequest {
-    crate::client::jsonrpc::tools_call_id(
+    tools_call_id(&crate::client::jsonrpc::ToolsCall {
         url,
         key,
-        &crate::raw::Raw::of(arguments),
-        &crate::raw::Raw::of(&busbar_contract::json::Value::from(request_id)),
+        arguments: &crate::raw::Raw::of(arguments),
+        request_id: &crate::raw::Raw::of(&busbar_contract::json::Value::from(request_id)),
         authorization,
         advertise,
-        continuation.map(crate::raw::Raw::of).as_ref(),
-    )
+        continuation: continuation.map(crate::raw::Raw::of).as_ref(),
+    })
 }
 
 #[test]
@@ -266,15 +284,15 @@ fn audit_continuation_state_without_responses_is_preserved() {
     let key = crate::identity::ToolKey::new(crate::identity::ServerId::new("s").unwrap(), "echo")
         .unwrap();
     let state = busbar_contract::json::json!({"requestState":"opaque"});
-    let request = super::tools_call_id(
-        "https://up.test/mcp",
-        &key,
-        &crate::raw::Raw::of(&busbar_contract::json::json!({})),
-        &crate::raw::Raw::of(&busbar_contract::json::json!(1)),
-        None,
-        super::AdvertisedCaps::default(),
-        Some(&crate::raw::Raw::of(&state)),
-    );
+    let request = tools_call_id(&super::ToolsCall {
+        url: "https://up.test/mcp",
+        key: &key,
+        arguments: &crate::raw::Raw::of(&busbar_contract::json::json!({})),
+        request_id: &crate::raw::Raw::of(&busbar_contract::json::json!(1)),
+        authorization: None,
+        advertise: super::AdvertisedCaps::default(),
+        continuation: Some(&crate::raw::Raw::of(&state)),
+    });
     let body: busbar_contract::json::Value = busbar_contract::json::parse(&request.body).unwrap();
     assert_eq!(body["params"]["requestState"], "opaque");
     assert!(body["params"].get("inputResponses").is_none());
@@ -287,7 +305,7 @@ fn audit_continuation_state_without_responses_is_preserved() {
 /// ids and arguments with escapes and exact numbers.
 #[test]
 fn the_written_params_are_the_json_trees_bytes() {
-    use crate::client::jsonrpc::{tools_call_id, AdvertisedCaps, ProgressToken};
+    use crate::client::jsonrpc::{AdvertisedCaps, ProgressToken};
     use crate::codec::{json, PROTOCOL_VERSION};
     use busbar_contract::json::{json as tree, Value};
     fn oracle(
@@ -365,15 +383,15 @@ fn the_written_params_are_the_json_trees_bytes() {
                     progress: bits & 8 != 0,
                 };
                 for id in [Value::from(0), Value::from("t-1"), Value::from(u64::MAX)] {
-                    let ours = tools_call_id(
-                        "https://mcp.example/fs",
-                        &key,
-                        &crate::raw::Raw::of(arguments),
-                        &crate::raw::Raw::of(&id),
-                        None,
+                    let ours = tools_call_id(&crate::client::jsonrpc::ToolsCall {
+                        url: "https://mcp.example/fs",
+                        key: &key,
+                        arguments: &crate::raw::Raw::of(arguments),
+                        request_id: &crate::raw::Raw::of(&id),
+                        authorization: None,
                         advertise,
-                        continuation.as_ref().map(crate::raw::Raw::of).as_ref(),
-                    );
+                        continuation: continuation.as_ref().map(crate::raw::Raw::of).as_ref(),
+                    });
                     assert_eq!(
                         String::from_utf8_lossy(&ours.body),
                         String::from_utf8_lossy(&oracle(

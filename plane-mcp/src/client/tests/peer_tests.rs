@@ -83,9 +83,8 @@ fn a_true_notification_with_id_absent_is_still_unanswered() {
 /// AN UNKNOWN REQUEST IS ANSWERED `-32601`. AN UNKNOWN NOTIFICATION IS NOT ANSWERED AT ALL.
 #[test]
 fn an_unknown_request_is_answered_and_an_unknown_notification_is_not() {
-    let Some(ServerMessage::UnknownRequest { id, method }) = classify(&line(
-        r#"{"jsonrpc":"2.0","id":5,"method":"totally/unknown","params":{}}"#,
-    )) else {
+    let unknown = line(r#"{"jsonrpc":"2.0","id":5,"method":"totally/unknown","params":{}}"#);
+    let Some(ServerMessage::UnknownRequest { id, method }) = classify(&unknown) else {
         panic!("an unrecognised request must be classified as one");
     };
     assert_eq!(method, "totally/unknown");

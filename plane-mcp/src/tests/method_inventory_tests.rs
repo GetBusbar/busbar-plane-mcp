@@ -126,12 +126,14 @@ fn every_server_originated_method_in_the_inventory_is_classified() {
         owed.len()
     );
     for method in &owed {
-        let as_notification = classify(&line(&format!(
+        let notification_line = line(&format!(
             r#"{{"jsonrpc":"2.0","method":"{method}","params":{{}}}}"#
-        )));
-        let as_request = classify(&line(&format!(
+        ));
+        let request_line = line(&format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{{}}}}"#
-        )));
+        ));
+        let as_notification = classify(&notification_line);
+        let as_request = classify(&request_line);
         let known_notification = matches!(as_notification, Some(ServerMessage::Notification(_)));
         let known_request = matches!(as_request, Some(ServerMessage::Request { .. }));
         assert!(

@@ -2,8 +2,53 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use crate::client::jsonrpc::envelope;
 use busbar_contract::json::json;
+
+fn envelope(
+    url: &str,
+    method: &str,
+    name: Option<&str>,
+    body: Vec<u8>,
+    authorization: Option<&str>,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    crate::client::jsonrpc::envelope(&mut out, url, method, name, body, authorization);
+    out
+}
+
+fn initialize_request(
+    template: &OutboundRequest,
+    url: &str,
+    asked: Revision,
+    client_version: &str,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    super::initialize_request(&mut out, template, url, asked, client_version);
+    out
+}
+
+fn initialized_notification(
+    template: &OutboundRequest,
+    url: &str,
+    revision: Revision,
+    session: Option<&str>,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    super::initialized_notification(&mut out, template, url, revision, session);
+    out
+}
+
+fn lower_request(
+    req: &OutboundRequest,
+    url: &str,
+    revision: Revision,
+    session: Option<&str>,
+    id: Option<u64>,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    super::lower_request(&mut out, req, url, revision, session, id);
+    out
+}
 use busbar_contract::json::{JsonValueTrait as _, Value};
 
 #[test]
@@ -395,9 +440,7 @@ fn the_handshake_request_carries_its_id_and_the_notification_none() {
 #[test]
 fn the_handshake_mirrors_none_of_the_calls_head_fields() {
     let mut template = stateless_call();
-    template
-        .headers
-        .push(("mcp-param-region".to_string(), "eu".to_string()));
+    template.headers.push("mcp-param-region", "eu");
     assert!(header(&template, H_MCP_METHOD).is_some() && header(&template, H_MCP_NAME).is_some());
     let init = initialize_request(
         &template,

@@ -16,6 +16,8 @@
 //!
 //! Notification payloads are never read for a routing or trust decision.
 
+use std::borrow::Cow;
+
 use super::jsonrpc::{ServerAsk, ServerRequestGrants};
 use crate::codec::wire_json::{text, valid};
 use crate::codec::CODE_METHOD_NOT_FOUND;
@@ -28,11 +30,11 @@ const ASK_REFUSED: i64 = -32001;
 
 /// ONE MESSAGE A CHILD SENT, classified. A response is not an arm: [`classify`] answers `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ServerMessage {
+pub enum ServerMessage<'a> {
     /// A notification busbar recognises. No reply, ever.
     Notification(ServerNotification),
     /// A notification busbar does not recognise. Still no reply.
-    UnknownNotification(String),
+    UnknownNotification(Cow<'a, str>),
     /// A request busbar recognises. MUST be answered.
     Request {
         /// The request's JSON-RPC id, echoed on the reply.
@@ -46,7 +48,7 @@ pub enum ServerMessage {
         /// The request's JSON-RPC id, echoed on the `-32601` reply.
         id: Raw,
         /// The method name as the peer sent it.
-        method: String,
+        method: Cow<'a, str>,
     },
 }
 
@@ -136,7 +138,7 @@ impl ServerNotification {
 /// exactly when the `id` MEMBER is present (a `null` id is still a request, and is answered). The
 /// line is read where it lies (the last of a duplicate member counts); the id it carries is kept as
 /// the bytes it is written as.
-pub fn classify(line: &[u8]) -> Option<ServerMessage> {
+pub fn classify(line: &[u8]) -> Option<ServerMessage<'_>> {
     if !valid(line) {
         return None;
     }
@@ -158,16 +160,12 @@ pub fn classify(line: &[u8]) -> Option<ServerMessage> {
         return Some(ServerMessage::Notification(n));
     }
     let Some(id) = id else {
-        let method: String = crate::cold::text(&method);
         return Some(ServerMessage::UnknownNotification(method));
     };
     let id = crate::codec::wire_json::raw_at(line, id)?;
     Some(match request_of(&method) {
         Some(verb) => ServerMessage::Request { id, verb },
-        None => {
-            let method: String = crate::cold::text(&method);
-            ServerMessage::UnknownRequest { id, method }
-        }
+        None => ServerMessage::UnknownRequest { id, method },
     })
 }
 

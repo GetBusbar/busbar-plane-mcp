@@ -399,14 +399,10 @@ fn trim_zeros(digits: &[u8]) -> &[u8] {
 
 /// The value at `span` of the accepted document `doc`, as [`Raw`](crate::raw::Raw) holds it.
 pub(crate) fn raw_at(doc: &[u8], span: Span) -> Option<crate::raw::Raw> {
-    let mut out = Vec::new();
-    canonical_at(doc, span, &mut out).ok()?;
-    Some(crate::raw::Raw::from_written(out))
+    crate::raw::Raw::built(|out| canonical_at(doc, span, out)).ok()
 }
 
 /// The document `doc` as [`Raw`](crate::raw::Raw) holds a value; `None` when [`valid`] refuses it.
 pub(crate) fn raw_of(doc: &[u8]) -> Option<crate::raw::Raw> {
-    let mut out = Vec::new();
-    canonical(doc, &mut out).ok()?;
-    Some(crate::raw::Raw::from_written(out))
+    crate::raw::Raw::built(|out| canonical(doc, out)).ok()
 }

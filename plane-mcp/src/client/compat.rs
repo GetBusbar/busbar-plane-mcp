@@ -155,13 +155,13 @@ pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
 
 /// The `initialize` request (id [`INITIALIZE_ID`]), sent to `url` with the credential `template`
 /// carries. `client_version` is the caller's own version string.
-#[must_use]
 pub fn initialize_request(
+    out: &mut OutboundRequest,
     template: &OutboundRequest,
     url: &str,
     asked: Revision,
     client_version: &str,
-) -> OutboundRequest {
+) {
     let body = &template.body;
     let capabilities = valid(body)
         .then(|| {
@@ -178,19 +178,19 @@ pub fn initialize_request(
         crate::adapt::METHOD_INITIALIZE,
         Some(&params),
     );
-    session_envelope(template, url, body, None, None)
+    session_envelope(out, template, url, body, None, None);
 }
 
 /// `notifications/initialized`, completing the opening of `revision`'s session.
-#[must_use]
 pub fn initialized_notification(
+    out: &mut OutboundRequest,
     template: &OutboundRequest,
     url: &str,
     revision: Revision,
     session: Option<&str>,
-) -> OutboundRequest {
+) {
     let body = busbar_contract::jsonrpc::notification_bytes(crate::adapt::METHOD_INITIALIZED, None);
-    session_envelope(template, url, body, Some(revision), session)
+    session_envelope(out, template, url, body, Some(revision), session);
 }
 
 /// The revision an `initialize` answer names, when this plane can carry it. `None` is an upstream
@@ -212,14 +212,14 @@ pub fn offered_revision(body: &[u8]) -> Option<Revision> {
 /// The URL is `url` (the endpoint, or a `2024-11-05` message address). The credential and every
 /// other header `req` carries are kept. `id`, when given, replaces the request's own (a session's
 /// own next id: a session revision forbids reusing one).
-#[must_use]
 pub fn lower_request(
+    out: &mut OutboundRequest,
     req: &OutboundRequest,
     url: &str,
     revision: Revision,
     session: Option<&str>,
     id: Option<u64>,
-) -> OutboundRequest {
+) {
     // The body as the facade writes it (a body that is not JSON is `null`), cut and spliced where
     // it lies, then written once more so a member put in is in key order.
     let mut body: Vec<u8> = raw_of(&req.body).unwrap_or_default().into_bytes();
@@ -258,7 +258,7 @@ pub fn lower_request(
         }
     }
     let body = raw_of(&body).unwrap_or_default().into_bytes();
-    session_envelope(req, url, body, Some(revision), session)
+    session_envelope(out, req, url, body, Some(revision), session);
 }
 
 fn is_null_at(doc: &[u8], span: Span) -> bool {
@@ -284,37 +284,32 @@ fn edit_top(doc: Vec<u8>, edits: &[Edit<'_>]) -> Vec<u8> {
 /// The shared session-revision envelope: `template`'s headers without the stateless mirror, plus
 /// the version and session headers `revision` and `session` call for.
 fn session_envelope(
+    out: &mut OutboundRequest,
     template: &OutboundRequest,
     url: &str,
     body: Vec<u8>,
     revision: Option<Revision>,
     session: Option<&str>,
-) -> OutboundRequest {
-    let mut headers: Vec<(String, String)> = Vec::with_capacity(template.headers.len() + 2);
-    for header in &template.headers {
-        let k = &header.0;
-        if k != H_PROTOCOL_VERSION
-            && k != H_MCP_METHOD
-            && k != H_MCP_NAME
-            && k != H_SESSION_ID
-            && !k.starts_with("mcp-param-")
+) {
+    out.url.clear();
+    out.url.push_str(url);
+    out.body = body;
+    out.headers.clear();
+    for (name, value) in &template.headers {
+        if name != H_PROTOCOL_VERSION
+            && name != H_MCP_METHOD
+            && name != H_MCP_NAME
+            && name != H_SESSION_ID
+            && !name.starts_with("mcp-param-")
         {
-            headers.push(header.clone());
+            out.headers.push(name, value);
         }
     }
     if let Some(r) = revision.filter(|r| r.requires_version_header()) {
-        headers.push((
-            crate::cold::text(H_PROTOCOL_VERSION),
-            crate::cold::text(r.wire()),
-        ));
+        out.headers.push(H_PROTOCOL_VERSION, r.wire());
     }
     if let Some(s) = session {
-        headers.push((crate::cold::text(H_SESSION_ID), crate::cold::text(s)));
-    }
-    OutboundRequest {
-        url: crate::cold::text(url),
-        headers,
-        body,
+        out.headers.push(H_SESSION_ID, s);
     }
 }
 
@@ -420,12 +415,11 @@ impl EventReader {
         self.overflowed
     }
 
-    /// Feeds `chunk` and returns every event it completed, in order. Comment lines and events with
-    /// neither a name nor data are skipped.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<StreamEvent> {
-        let mut out = Vec::new();
+    /// Feeds `chunk` and appends every event it completed to `out`, in order. Comment lines and
+    /// events with neither a name nor data are skipped.
+    pub fn feed_into(&mut self, chunk: &[u8], out: &mut Vec<StreamEvent>) {
         if self.overflowed {
-            return out;
+            return;
         }
         for &b in chunk {
             if std::mem::take(&mut self.after_cr) && b == b'\n' {
@@ -444,12 +438,19 @@ impl EventReader {
             match b {
                 b'\r' => {
                     self.after_cr = true;
-                    self.end_line(&mut out);
+                    self.end_line(out);
                 }
-                b'\n' => self.end_line(&mut out),
+                b'\n' => self.end_line(out),
                 _ => self.line.push(b),
             }
         }
+    }
+
+    /// [`Self::feed_into`] into a fresh list.
+    #[cfg(test)]
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        self.feed_into(chunk, &mut out);
         out
     }
 
@@ -479,7 +480,12 @@ impl EventReader {
             let (field, value) = line.split_once(':').unwrap_or((&line, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
-                "event" => self.event = (!value.is_empty()).then(|| crate::cold::text(value)),
+                "event" if value.is_empty() => self.event = None,
+                "event" => {
+                    let name = self.event.get_or_insert_with(String::new);
+                    name.clear();
+                    name.push_str(value);
+                }
                 "data" => {
                     self.data.push_str(value);
                     self.data.push('\n');

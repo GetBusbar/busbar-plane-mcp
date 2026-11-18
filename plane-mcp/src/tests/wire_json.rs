@@ -255,26 +255,30 @@ fn documents(mut same: impl FnMut(&[u8])) {
 /// clone) answered, over the envelope's edge cases.
 #[test]
 fn the_moved_result_is_the_outcome_the_contract_reader_answers() {
-    fn oracle(body: &[u8], sent_id: &Value) -> RpcOutcome {
+    fn oracle(body: &[u8], sent_id: &Value) -> RpcOutcome<'static> {
         use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply};
         let Ok(value) = parse(body) else {
-            return RpcOutcome::Malformed("upstream response is not valid JSON".to_string());
+            return RpcOutcome::Malformed("upstream response is not valid JSON".into());
         };
         let reply = match read_response(&value, sent_id) {
             Ok(reply) => reply,
             Err(e) => {
                 return match e.kind {
-                    NotAnAnswerKind::Uncorrelated => RpcOutcome::Uncorrelated(e.reason),
-                    NotAnAnswerKind::NotAResponse => RpcOutcome::Malformed(e.reason),
+                    NotAnAnswerKind::Uncorrelated => RpcOutcome::Uncorrelated(e.reason.into()),
+                    NotAnAnswerKind::NotAResponse => RpcOutcome::Malformed(e.reason.into()),
                 };
             }
         };
         match reply {
             Reply::Error { code, message } => match code.as_ref().and_then(Value::as_i64) {
-                Some(code) => RpcOutcome::Error { code, message },
-                None => RpcOutcome::Malformed(format!(
-                    "upstream error object has no integer `code` (message: {message})"
-                )),
+                Some(code) => RpcOutcome::Error {
+                    code,
+                    message: message.into(),
+                },
+                None => RpcOutcome::Malformed(
+                    format!("upstream error object has no integer `code` (message: {message})")
+                        .into(),
+                ),
             },
             Reply::Result(result) => match crate::client::jsonrpc::input_required_kind(
                 &busbar_contract::json::to_vec(&result).unwrap(),

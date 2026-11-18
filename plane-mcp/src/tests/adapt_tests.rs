@@ -97,12 +97,19 @@ fn red_no_stateless_only_method_reaches_a_session_client() {
     }
 }
 
+/// The fields a body implies, as rows.
+fn fields_of(body: &busbar_contract::json::Value) -> Vec<(String, String)> {
+    let mut out = crate::client::jsonrpc::Headers::default();
+    crate::codec::mirrored(&crate::codec::json(body), &mut out);
+    out.into_rows()
+}
+
 #[test]
 fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
     let mut m = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"echo","arguments":{},"_meta":{"progressToken":7}}});
     assert_eq!(raise(&mut m), Some(()));
-    let mirror = crate::codec::mirrored(&crate::codec::json(&m));
+    let mirror = fields_of(&m);
     let get = |n: &str| mirror.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     assert_eq!(get("mcp-protocol-version"), Some("2026-07-28"));
     assert_eq!(get("mcp-method"), Some("tools/call"));
@@ -114,9 +121,7 @@ fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
 
     let mut bare = json!({"jsonrpc":"2.0","id":4,"method":"tools/list"});
     assert_eq!(raise(&mut bare), Some(()));
-    assert!(crate::codec::mirrored(&crate::codec::json(&bare))
-        .iter()
-        .all(|(k, _)| k != "mcp-name"));
+    assert!(fields_of(&bare).iter().all(|(k, _)| k != "mcp-name"));
     assert!(bare["params"]["_meta"].is_object());
 
     let mut bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":[1]});

@@ -8,10 +8,7 @@
 //! swap; a replacement that changes one byte fails here. Only the small adapters at the top know
 //! the signatures, so a type change edits them and never an expected value.
 
-use crate::client::compat::{
-    initialize_request, initialized_notification, lower_request, offered_revision, probe_outcome,
-    stateless_outcome,
-};
+use crate::client::compat::{offered_revision, probe_outcome, stateless_outcome};
 use crate::client::jsonrpc::{
     parse_response_id, tools_list, tools_list_id, tools_list_page, AdvertisedCaps, OutboundRequest,
     RpcOutcome,
@@ -23,6 +20,28 @@ use crate::revision::Revision;
 use busbar_contract::json::Value;
 
 // ---- adapters: the only lines that name a signature ------------------------------------------
+
+fn initialize_request(
+    template: &OutboundRequest,
+    url: &str,
+    asked: Revision,
+    client_version: &str,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    crate::client::compat::initialize_request(&mut out, template, url, asked, client_version);
+    out
+}
+
+fn initialized_notification(
+    template: &OutboundRequest,
+    url: &str,
+    revision: Revision,
+    session: Option<&str>,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    crate::client::compat::initialized_notification(&mut out, template, url, revision, session);
+    out
+}
 
 fn raw(text: &str) -> Raw {
     Raw::of(&crate::codec::wire_json::parse(text.as_bytes()).expect("the fixture is JSON"))
@@ -40,15 +59,20 @@ fn call(
     continuation: Option<&str>,
 ) -> OutboundRequest {
     let continuation = continuation.map(raw);
+    let mut out = OutboundRequest::default();
     crate::client::jsonrpc::tools_call_id(
-        "https://mcp.example/fs",
-        &key("read_file"),
-        &raw(arguments),
-        &raw(id),
-        Some("tok"),
-        advertise,
-        continuation.as_ref(),
-    )
+        &mut out,
+        &crate::client::jsonrpc::ToolsCall {
+            url: "https://mcp.example/fs",
+            key: &key("read_file"),
+            arguments: &raw(arguments),
+            request_id: &raw(id),
+            authorization: Some("tok"),
+            advertise,
+            continuation: continuation.as_ref(),
+        },
+    );
+    out
 }
 
 fn id_value(id: &str) -> Value {
@@ -56,11 +80,26 @@ fn id_value(id: &str) -> Value {
 }
 
 fn list(id: &str) -> OutboundRequest {
-    tools_list_id("https://mcp.example/fs", &id_value(id), Some("tok"))
+    let mut out = OutboundRequest::default();
+    tools_list_id(
+        &mut out,
+        "https://mcp.example/fs",
+        &id_value(id),
+        Some("tok"),
+    );
+    out
+}
+
+fn numbered_list(id: u64) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    tools_list(&mut out, "https://mcp.example/fs", id, Some("tok"));
+    out
 }
 
 fn page(id: &str, cursor: &str) -> OutboundRequest {
-    tools_list_page("https://mcp.example/fs", &id_value(id), cursor)
+    let mut out = OutboundRequest::default();
+    tools_list_page(&mut out, "https://mcp.example/fs", &id_value(id), cursor);
+    out
 }
 
 fn response(body: &str, sent: &str) -> String {
@@ -105,7 +144,8 @@ fn unknown(id: &str) -> String {
 }
 
 fn mirror(body: &str) -> String {
-    let fields = crate::codec::mirrored(body.as_bytes());
+    let mut fields = crate::client::jsonrpc::Headers::default();
+    crate::codec::mirrored(body.as_bytes(), &mut fields);
     fields
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -114,11 +154,19 @@ fn mirror(body: &str) -> String {
 }
 
 fn lowered(request: &OutboundRequest, id: Option<u64>, revision: Revision) -> String {
-    let out = lower_request(request, "https://mcp.example/m", revision, Some("sid"), id);
+    let mut out = OutboundRequest::default();
+    crate::client::compat::lower_request(
+        &mut out,
+        request,
+        "https://mcp.example/m",
+        revision,
+        Some("sid"),
+        id,
+    );
     format!(
         "{} {:?} {}",
         out.url,
-        out.headers,
+        out.headers.iter().collect::<Vec<_>>(),
         String::from_utf8_lossy(&out.body)
     )
 }
@@ -127,13 +175,15 @@ fn shown(request: &OutboundRequest) -> String {
     format!(
         "{} {:?} {}",
         request.url,
-        request.headers,
+        request.headers.iter().collect::<Vec<_>>(),
         String::from_utf8_lossy(&request.body)
     )
 }
 
 fn stateless(body: &str) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
     crate::client::jsonrpc::envelope(
+        &mut out,
         "https://mcp.example/fs",
         "tools/call",
         Some("read_file"),
@@ -141,7 +191,8 @@ fn stateless(body: &str) -> OutboundRequest {
             .map(|v| crate::codec::json(&v))
             .unwrap_or_else(|_| body.as_bytes().to_vec()),
         Some("tok"),
-    )
+    );
+    out
 }
 
 const GOLDEN: &str = include_str!("wire_bytes_pins.golden");
@@ -236,10 +287,7 @@ fn pin_tools_call_bytes() {
 #[test]
 fn pin_tools_list_bytes() {
     let mut p = Pins::default();
-    p.check(
-        "a number id",
-        &shown(&tools_list("https://mcp.example/fs", 3, Some("tok"))),
-    );
+    p.check("a number id", &shown(&numbered_list(3)));
     p.check("a string id", &shown(&list(r#""a\"b""#)));
     p.check(
         "a page after the first",

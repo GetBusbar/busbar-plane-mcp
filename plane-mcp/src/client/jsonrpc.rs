@@ -14,6 +14,8 @@
 //! (the order the facade writes an object in) around the bytes of the caller's arguments; an answer
 //! is read where it lies and its `result` is kept as the bytes [`Raw`] holds.
 
+use std::borrow::Cow;
+
 use crate::codec::wire_json::{int, member, raw_at, same_id, text, valid};
 use crate::codec::{H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::identity::ToolKey;
@@ -23,15 +25,141 @@ use busbar_contract::spans::{self, Span};
 use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 
+/// The header rows of a request, name and value, in the order they are written. Rows keep their
+/// text across [`Headers::clear`], so a request built into the same [`OutboundRequest`] again
+/// writes into the rows it already has.
+#[derive(Clone, Debug, Default)]
+pub struct Headers {
+    rows: Vec<(String, String)>,
+    live: usize,
+}
+
+impl Headers {
+    /// Header rows holding `rows`.
+    #[must_use]
+    pub fn from_rows(rows: Vec<(String, String)>) -> Self {
+        let live = rows.len();
+        Self { rows, live }
+    }
+
+    /// The rows, moved out.
+    #[must_use]
+    pub fn into_rows(mut self) -> Vec<(String, String)> {
+        self.rows.truncate(self.live);
+        self.rows
+    }
+
+    /// No rows (their text is kept for the next write).
+    pub fn clear(&mut self) {
+        self.live = 0;
+    }
+
+    /// The rows written, in order.
+    pub fn iter(&self) -> std::slice::Iter<'_, (String, String)> {
+        self.rows.get(..self.live).unwrap_or_default().iter()
+    }
+
+    /// Whether no row is written.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    /// Write one row at the end: `write` fills its name and value, which arrive empty.
+    fn row(&mut self, write: impl FnOnce(&mut String, &mut String)) {
+        if self.rows.len() == self.live {
+            self.rows.push((String::new(), String::new()));
+        }
+        if let Some((name, value)) = self.rows.get_mut(self.live) {
+            name.clear();
+            value.clear();
+            write(name, value);
+            self.live += 1;
+        }
+    }
+
+    /// One row, `name` and `value` as they are.
+    pub fn push(&mut self, name: &str, value: &str) {
+        self.row(|n, v| {
+            n.push_str(name);
+            v.push_str(value);
+        });
+    }
+
+    /// One row whose value is written from `value`.
+    fn push_fmt(&mut self, name: &str, value: std::fmt::Arguments<'_>) {
+        self.row(|n, v| {
+            n.push_str(name);
+            std::fmt::Write::write_fmt(v, value).ok();
+        });
+    }
+
+    /// One row whose value is `text` as a mirror header carries it ([`write_sentinel`]).
+    pub fn push_sentinel(&mut self, name: &str, text: &str) {
+        self.row(|n, v| {
+            n.push_str(name);
+            write_sentinel(v, text);
+        });
+    }
+
+    /// Every row named `name` removed (rows after it move up).
+    pub fn remove(&mut self, name: &str) {
+        let mut at = 0;
+        while at < self.live {
+            if self.rows.get(at).is_some_and(|(row, _)| row == name) {
+                if let Some(rest) = self.rows.get_mut(at..self.live) {
+                    rest.rotate_left(1);
+                }
+                self.live -= 1;
+            } else {
+                at += 1;
+            }
+        }
+    }
+}
+
+impl PartialEq for Headers {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Headers {}
+
+impl<'a> IntoIterator for &'a Headers {
+    type Item = &'a (String, String);
+    type IntoIter = std::slice::Iter<'a, (String, String)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// A request busbar is about to send: everything, serialized, in one value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutboundRequest {
     /// The upstream endpoint the request is sent to.
     pub url: String,
     /// Header name/value pairs, lower-cased names, in the order they will be written.
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     /// The serialized JSON-RPC body.
     pub body: Vec<u8>,
+}
+
+/// Write `text` as a mirror header's value into `out`: itself when it is plain visible ASCII (and
+/// holds no `=` or `?`), else this revision's `=?base64?…?=` sentinel.
+pub fn write_sentinel(out: &mut String, text: &str) {
+    use base64::Engine as _;
+    if text
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'=' && b != b'?')
+    {
+        out.push_str(text);
+        return;
+    }
+    out.push_str("=?base64?");
+    base64::engine::general_purpose::STANDARD.encode_string(text, out);
+    out.push_str("?=");
 }
 
 /// WHICH client capabilities the outbound `_meta` declares: one flag per capability busbar can
@@ -122,41 +250,57 @@ impl Serialize for Written<'_> {
     }
 }
 
-/// Build a `tools/call` for `key` against `url`.
-///
-/// `authorization` is the already-planned credential header value: this builder never sees the
-/// caller's busbar key. `continuation` is the caller's answer to a relayed `InputRequiredResult`
-/// (its `inputResponses` and the upstream's `requestState`), echoed onto the retry; `None` is every
-/// first round. `advertise` declares the client capabilities in `_meta`.
-/// A call whose complete stdio identity may be a JSON-RPC string instead of a legacy number.
-pub fn tools_call_id(
-    url: &str,
-    key: &ToolKey<'_>,
-    arguments: &Raw,
-    request_id: &Raw,
-    authorization: Option<&str>,
-    advertise: AdvertisedCaps,
-    continuation: Option<&Raw>,
-) -> OutboundRequest {
-    let name = key.tool();
-    let held = continuation.map(Raw::as_bytes);
+/// What a `tools/call` is built from.
+#[derive(Clone, Copy)]
+pub struct ToolsCall<'a> {
+    /// The upstream endpoint.
+    pub url: &'a str,
+    /// The tool, as the upstream names it.
+    pub key: &'a ToolKey<'a>,
+    /// The caller's arguments, as written.
+    pub arguments: &'a Raw,
+    /// The JSON-RPC id the request is sent under.
+    pub request_id: &'a Raw,
+    /// The already-planned credential header value: this builder never sees the caller's busbar key.
+    pub authorization: Option<&'a str>,
+    /// The client capabilities `_meta` declares.
+    pub advertise: AdvertisedCaps,
+    /// The caller's answer to a relayed `InputRequiredResult` (its `inputResponses` and the
+    /// upstream's `requestState`), echoed onto the retry; `None` is every first round.
+    pub continuation: Option<&'a Raw>,
+}
+
+/// Build the `tools/call` of `call` into `out`. A call whose complete stdio identity may be a
+/// JSON-RPC string instead of a legacy number.
+pub fn tools_call_id(out: &mut OutboundRequest, call: &ToolsCall<'_>) {
+    let name = call.key.tool();
+    let held = call.continuation.map(Raw::as_bytes);
     let of = |member_name: &str| {
         held.and_then(|doc| member(doc, 0, member_name).map(|span| Written(span.of(doc))))
     };
     let params = CallParams {
-        meta: Meta::of(advertise, request_id),
-        arguments,
+        meta: Meta::of(call.advertise, call.request_id),
+        arguments: call.arguments,
         input_responses: of("inputResponses"),
         name,
         request_state: of("requestState"),
     };
     // As `json(&params)`: a document that cannot be written is written as nothing.
+    out.body.clear();
+    json::to_writer(&mut out.body, &params).ok();
     let body = busbar_contract::jsonrpc::request_bytes(
-        request_id.as_bytes(),
+        call.request_id.as_bytes(),
         "tools/call",
-        Some(&crate::codec::json(&params)),
+        Some(&out.body),
     );
-    envelope(url, "tools/call", Some(name), body, authorization)
+    envelope(
+        out,
+        call.url,
+        "tools/call",
+        Some(name),
+        body,
+        call.authorization,
+    );
 }
 
 /// The progress token corresponding to the exact typed id sent to a child: `busbar-` and the id
@@ -180,101 +324,82 @@ impl Serialize for ProgressToken<'_> {
     }
 }
 
-/// Build a `tools/list` for one server: the request an operator `connect` and a call's
+/// Build a `tools/list` for one server into `out`: the request an operator `connect` and a call's
 /// verify-on-call fetch send a member over HTTP (`crate::plane_door`), and the one a stdio child is
 /// asked over its pipe (`crate::plane_door`'s program leg).
-pub fn tools_list(url: &str, request_id: u64, authorization: Option<&str>) -> OutboundRequest {
-    tools_list_id(url, &Raw::of(&request_id), authorization)
+pub fn tools_list(
+    out: &mut OutboundRequest,
+    url: &str,
+    request_id: u64,
+    authorization: Option<&str>,
+) {
+    tools_list_id(out, url, &Raw::of(&request_id), authorization);
 }
 
 /// A `tools/list` whose correlation id may be a full ticket's JSON-RPC string id.
 pub fn tools_list_id(
+    out: &mut OutboundRequest,
     url: &str,
     request_id: &impl Serialize,
     authorization: Option<&str>,
-) -> OutboundRequest {
-    let body = list_body(&Raw::of(request_id), None);
-    envelope(url, "tools/list", None, body, authorization)
+) {
+    let body = list_body(out, &Raw::of(request_id), None);
+    envelope(out, url, "tools/list", None, body, authorization);
 }
 
 /// The next page of a `tools/list`: the same request, asked from the member's own `cursor`.
-pub fn tools_list_page(url: &str, request_id: &impl Serialize, cursor: &str) -> OutboundRequest {
-    let body = list_body(&Raw::of(request_id), Some(cursor));
-    envelope(url, "tools/list", None, body, None)
+pub fn tools_list_page(
+    out: &mut OutboundRequest,
+    url: &str,
+    request_id: &impl Serialize,
+    cursor: &str,
+) {
+    let body = list_body(out, &Raw::of(request_id), Some(cursor));
+    envelope(out, url, "tools/list", None, body, None);
 }
 
-fn list_body(request_id: &Raw, cursor: Option<&str>) -> Vec<u8> {
+/// The body of a `tools/list`; `out.body` holds its `params` meanwhile.
+fn list_body(out: &mut OutboundRequest, request_id: &Raw, cursor: Option<&str>) -> Vec<u8> {
     let params = ListParams {
         meta: Meta::of(AdvertisedCaps::default(), request_id),
         cursor,
     };
-    busbar_contract::jsonrpc::request_bytes(
-        request_id.as_bytes(),
-        "tools/list",
-        Some(&crate::codec::json(&params)),
-    )
+    out.body.clear();
+    json::to_writer(&mut out.body, &params).ok();
+    busbar_contract::jsonrpc::request_bytes(request_id.as_bytes(), "tools/list", Some(&out.body))
 }
 
 /// The shared envelope: the mirrored headers this revision REQUIRES, written from the same values
 /// that went into the body so they cannot disagree.
 pub fn envelope(
+    out: &mut OutboundRequest,
     url: &str,
     method: &str,
     name: Option<&str>,
     body: Vec<u8>,
     authorization: Option<&str>,
-) -> OutboundRequest {
-    let mut headers = vec![
-        (
-            crate::cold::text("content-type"),
-            crate::cold::text("application/json"),
-        ),
-        // An event stream is a permitted content type for the RESPONSE to a POST.
-        (
-            crate::cold::text("accept"),
-            crate::cold::text("application/json, text/event-stream"),
-        ),
-        (
-            crate::cold::text(H_PROTOCOL_VERSION),
-            crate::cold::text(PROTOCOL_VERSION),
-        ),
-        (crate::cold::text(H_MCP_METHOD), crate::cold::text(method)),
-    ];
+) {
+    out.url.clear();
+    out.url.push_str(url);
+    out.body = body;
+    let headers = &mut out.headers;
+    headers.clear();
+    headers.push("content-type", "application/json");
+    // An event stream is a permitted content type for the RESPONSE to a POST.
+    headers.push("accept", "application/json, text/event-stream");
+    headers.push(H_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    headers.push(H_MCP_METHOD, method);
     if let Some(name) = name {
-        headers.push((crate::cold::text(H_MCP_NAME), encode_sentinel(name)));
+        headers.push_sentinel(H_MCP_NAME, name);
     }
     if let Some(auth) = authorization {
-        headers.push((
-            crate::cold::text("authorization"),
-            crate::cold::fmt(format_args!("Bearer {auth}")),
-        ));
+        headers.push_fmt("authorization", format_args!("Bearer {auth}"));
     }
-    OutboundRequest {
-        url: crate::cold::text(url),
-        headers,
-        body,
-    }
-}
-
-/// Encode a name for a mirror header using this revision's `=?base64?…?=` sentinel when the value
-/// is not plain visible ASCII (or holds `=` or `?`).
-pub fn encode_sentinel(name: &str) -> String {
-    use base64::Engine as _;
-    if name
-        .bytes()
-        .all(|b| b.is_ascii_graphic() && b != b'=' && b != b'?')
-    {
-        return crate::cold::text(name);
-    }
-    crate::cold::fmt(format_args!(
-        "=?base64?{}?=",
-        base64::engine::general_purpose::STANDARD.encode(name)
-    ))
 }
 
 /// The parsed shape of a JSON-RPC response, reduced to the outcomes dispatch cares about.
 #[derive(Clone, Debug, PartialEq)]
-pub enum RpcOutcome {
+pub enum RpcOutcome<'a> {
     /// A normal result, as the bytes [`Raw`] holds.
     Result(Raw),
     /// A JSON-RPC error object with an integer `code`.
@@ -282,7 +407,7 @@ pub enum RpcOutcome {
         /// The error's `code`.
         code: i64,
         /// The error's `message`.
-        message: String,
+        message: Cow<'a, str>,
     },
     /// An `InputRequiredResult`: the upstream asks busbar's caller for something.
     InputRequired {
@@ -290,9 +415,9 @@ pub enum RpcOutcome {
         kind: ServerAsk,
     },
     /// The body was not a JSON-RPC response at all.
-    Malformed(String),
+    Malformed(Cow<'a, str>),
     /// A JSON-RPC response to something else: a mismatched, `null` or absent `id`.
-    Uncorrelated(String),
+    Uncorrelated(Cow<'a, str>),
 }
 
 /// The three things an upstream may ask for, in ORDER OF DANGER (what answering costs the caller):
@@ -343,7 +468,7 @@ const _: () = assert!(HANDSHAKE_REQUEST_ID > dispatch_request_id(u32::MAX));
 /// (the `jsonrpc` member, the `id` cases, exactly one of `result`/`error`) are
 /// [`busbar_contract::jsonrpc::read_response`]'s, read over the bytes.
 #[cfg(test)]
-pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome {
+pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome<'_> {
     parse_response_id(body, &sent_id)
 }
 
@@ -360,10 +485,10 @@ pub(crate) enum Answer {
 /// Read `body` as the JSON-RPC 2.0 response to the request whose id was `sent_id`, without
 /// building a tree: [`busbar_contract::jsonrpc::read_response`]'s judgement, its reasons in its
 /// words. `Err` is the outcome of a body that is no answer.
-pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutcome> {
+pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutcome<'static>> {
     use crate::cold::fmt;
     if !valid(body) {
-        return Err(RpcOutcome::Malformed(crate::cold::text(
+        return Err(RpcOutcome::Malformed(Cow::Borrowed(
             "upstream response is not valid JSON",
         )));
     }
@@ -380,8 +505,8 @@ pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutco
         }
     })
     .is_some();
-    let malformed = |reason: &str| Err(RpcOutcome::Malformed(crate::cold::text(reason)));
-    let uncorrelated = |reason: &str| Err(RpcOutcome::Uncorrelated(crate::cold::text(reason)));
+    let malformed = |reason: &'static str| Err(RpcOutcome::Malformed(Cow::Borrowed(reason)));
+    let uncorrelated = |reason: &'static str| Err(RpcOutcome::Uncorrelated(Cow::Borrowed(reason)));
     if !is_object {
         return malformed("the response is not a single JSON-RPC message object");
     }
@@ -410,10 +535,10 @@ pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutco
                 .is_some_and(|got| same_id(got.as_bytes(), sent_id.as_bytes()));
             if !same {
                 let got = got.as_ref().map_or("null", Raw::as_text);
-                return Err(RpcOutcome::Uncorrelated(fmt(format_args!(
+                return Err(RpcOutcome::Uncorrelated(Cow::Owned(fmt(format_args!(
                     "the response is correlated to `id` {got}, but this dispatch sent `id` {sent_id}; \
                      it is the answer to a different request and is refused rather than served"
-                ))));
+                )))));
             }
         }
     }
@@ -434,7 +559,7 @@ pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutco
 }
 
 /// Parse the response under the exact JSON-RPC id sent, including its string/number type.
-pub fn parse_response_id(body: &[u8], sent_id: &impl Serialize) -> RpcOutcome {
+pub fn parse_response_id<'a>(body: &'a [u8], sent_id: &impl Serialize) -> RpcOutcome<'a> {
     let answer = match read_answer(body, &Raw::of(sent_id)) {
         Ok(answer) => answer,
         Err(outcome) => return outcome,
@@ -443,16 +568,18 @@ pub fn parse_response_id(body: &[u8], sent_id: &impl Serialize) -> RpcOutcome {
         Answer::Error(error) => {
             let code = member(body, error.start, "code").and_then(|code| int(body, code));
             let message = match member(body, error.start, "message").and_then(|m| text(body, m)) {
-                Some(message) => crate::cold::text(&message),
+                Some(message) => message,
                 // Non-conforming upstream: keep its text (bounded) rather than dropping it.
                 None => {
                     let written = raw_at(body, error).unwrap_or_default();
-                    let text = written.as_text();
-                    let end = text
+                    let end = written
+                        .as_text()
                         .char_indices()
                         .nth(512)
-                        .map_or(text.len(), |(at, _)| at);
-                    crate::cold::text(text.get(..end).unwrap_or_default())
+                        .map_or(written.as_bytes().len(), |(at, _)| at);
+                    let mut kept = written.into_bytes();
+                    kept.truncate(end);
+                    Cow::Owned(String::from_utf8(kept).unwrap_or_default())
                 }
             };
             match code {
@@ -461,15 +588,13 @@ pub fn parse_response_id(body: &[u8], sent_id: &impl Serialize) -> RpcOutcome {
                     let reason: String = crate::cold::fmt(format_args!(
                         "upstream error object has no integer `code` (message: {message})"
                     ));
-                    RpcOutcome::Malformed(reason)
+                    RpcOutcome::Malformed(Cow::Owned(reason))
                 }
             }
         }
         Answer::Result(result) => {
             let Some(result) = raw_at(body, result) else {
-                return RpcOutcome::Malformed(crate::cold::text(
-                    "upstream response is not valid JSON",
-                ));
+                return RpcOutcome::Malformed(Cow::Borrowed("upstream response is not valid JSON"));
             };
             match input_required_kind(result.as_bytes()) {
                 Some(ask) => RpcOutcome::InputRequired { kind: ask },

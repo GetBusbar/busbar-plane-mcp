@@ -6,6 +6,7 @@
 #[path = "wire_json.rs"]
 pub(crate) mod wire_json;
 
+use crate::client::jsonrpc::Headers;
 use wire_json::{at, is_null, member, text};
 
 /// The discriminator on a result this node is handing over as finished.
@@ -109,36 +110,29 @@ pub fn name_source_of(method: &str) -> Option<&'static str> {
 ///
 /// Read where the body lies: the last of a duplicate key, a member that is not a string stating
 /// nothing.
-#[must_use]
-pub fn mirrored(body: &[u8]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+pub fn mirrored(body: &[u8], out: &mut Headers) {
+    out.clear();
     let params = at(body, "/params");
     let meta = params.and_then(|p| member(body, p.start, "_meta"));
     let wants_stream = meta.is_some_and(|m| {
         member(body, m.start, META_LOGGING_LEVEL).is_some()
             || member(body, m.start, "progressToken").is_some_and(|t| !is_null(body, t))
     });
-    out.push((
-        crate::cold::text("accept"),
-        crate::cold::text(if wants_stream {
+    out.push(
+        "accept",
+        if wants_stream {
             "text/event-stream, application/json"
         } else {
             "application/json, text/event-stream"
-        }),
-    ));
+        },
+    );
     if let Some(method) = at(body, "/method").and_then(|s| text(body, s)) {
-        out.push((
-            crate::cold::text(H_MCP_METHOD),
-            crate::client::jsonrpc::encode_sentinel(&method),
-        ));
+        out.push_sentinel(H_MCP_METHOD, &method);
         if let Some(name) = name_source_of(&method)
             .and_then(|source| params.and_then(|p| member(body, p.start, source)))
             .and_then(|s| text(body, s))
         {
-            out.push((
-                crate::cold::text(H_MCP_NAME),
-                crate::client::jsonrpc::encode_sentinel(&name),
-            ));
+            out.push_sentinel(H_MCP_NAME, &name);
         }
     }
     if let Some(version) = meta
@@ -146,12 +140,8 @@ pub fn mirrored(body: &[u8]) -> Vec<(String, String)> {
         .and_then(|s| text(body, s))
         .filter(|v| !v.is_empty())
     {
-        out.push((
-            crate::cold::text(H_PROTOCOL_VERSION),
-            crate::cold::text(&version),
-        ));
+        out.push(H_PROTOCOL_VERSION, &version);
     }
-    out
 }
 
 #[cfg(test)]
