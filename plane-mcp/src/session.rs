@@ -3210,7 +3210,15 @@ impl Mcp {
                 // The initialize answer: acknowledge it, open the channel to the others, then ask.
                 let ready = crate::cold::channel_initialized(crate::adapt::METHOD_INITIALIZED);
                 self.channel_send(out, &ready, plane::MSG_TEXT)?;
-                out.put(tag::CH_READY, bytes)?;
+                // CH_READY is a U32Rec naming the exchange, then the nested TEXT later attachers are handed:
+                // the initialize answer.
+                let mut handed = busbar_plugin_abi::records::Reply::new();
+                handed.put(generic::TEXT, bytes)?;
+                out.put_pod_tail(
+                    tag::CH_READY,
+                    &U32Rec { value: 1, _r: 0 },
+                    handed.as_bytes(),
+                )?;
                 self.channel_call(h, s, out)
             }
             Channel::Calling if s.listing_member().is_some() => {

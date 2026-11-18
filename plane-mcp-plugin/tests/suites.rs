@@ -153,11 +153,11 @@ fn an_older_token_exchange_registration_hands_its_exchange_to_core() {
         &busbar_plane_mcp::PLUGIN,
         br#"{"fs": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"},
             "aud": "https://mcp.example.com",
-            "token_exchange": {"token_url": "https://as.example.com/token", "subject_token": "env:BUSBAR_TOKEN"}}}"#,
+            "token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}}}}"#,
         FakeNeeds::new(),
         MigrateExpect::Settled {
             config: Some(
-                br#"{"format": 2, "servers": {"fs": {"core_upstream": true, "exchanges_token": true, "pin": {"mechanism": "unpinned"}, "url": "https://mcp.example.com/mcp", "auth": {"token_exchange": {"token_url": "https://as.example.com/token", "subject_token": "env:BUSBAR_TOKEN", "resource": "https://mcp.example.com"}}}}}"#,
+                br#"{"format": 2, "servers": {"fs": {"core_upstream": true, "exchanges_token": true, "pin": {"mechanism": "unpinned"}, "url": "https://mcp.example.com/mcp", "auth": {"token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}, "resource": "https://mcp.example.com"}}}}}"#,
             ),
             core_cfg: &[],
         },
