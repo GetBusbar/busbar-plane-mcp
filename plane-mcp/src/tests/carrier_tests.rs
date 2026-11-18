@@ -5,7 +5,7 @@
 //! lines, busbar's own asks as live requests with the retry at the end, an ask nobody answers lapsed by the
 //! tick, a subscription stepped by the tick, and everything dropped when the carrier ends.
 
-use busbar_contract::json::{json, Value};
+use busbar_contract::json::{json, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::line::ASK_TIMEOUT_NS;
@@ -66,7 +66,12 @@ fn line_of(bytes: &[u8]) -> Value {
 fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     let carriers = Carriers::default();
     let first = carriers
-        .liven(7, (original(), fallback(), 0), &input_required(), 100)
+        .liven(
+            7,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            100,
+        )
         .expect("a round busbar can write");
     let first = line_of(&first);
     assert_eq!(first["method"], "elicitation/create");
@@ -107,7 +112,12 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
 fn a_failed_ask_hands_the_caller_the_result_itself() {
     let carriers = Carriers::default();
     let first = carriers
-        .liven(1, (original(), fallback(), 0), &input_required(), 0)
+        .liven(
+            1,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            0,
+        )
         .expect("a round");
     let n = line_of(&first)["id"].as_str().expect("an id").to_owned();
     let failed = line::reply(&json!({
@@ -122,7 +132,12 @@ fn a_failed_ask_hands_the_caller_the_result_itself() {
 fn an_ask_left_unanswered_is_lapsed_by_the_tick() {
     let carriers = Carriers::default();
     carriers
-        .liven(2, (original(), fallback(), 0), &input_required(), 1_000)
+        .liven(
+            2,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            1_000,
+        )
         .expect("a round");
     let cat = catalogue(1, SECTION);
     assert!(carriers
@@ -143,23 +158,42 @@ fn a_carrier_drives_a_bounded_number_of_asks() {
     assert!(carriers
         .liven(
             3,
-            (original(), fallback(), line::MAX_LIVE_ASK_ROUNDS),
+            (
+                crate::raw::Raw::of(&original()),
+                fallback(),
+                line::MAX_LIVE_ASK_ROUNDS,
+            ),
             &input_required(),
             0
         )
         .is_none());
     for _ in 0..MAX_LIVE_ASKS {
         assert!(carriers
-            .liven(3, (original(), fallback(), 0), &input_required(), 0)
+            .liven(
+                3,
+                (crate::raw::Raw::of(&original()), fallback(), 0),
+                &input_required(),
+                0
+            )
             .is_some());
     }
     assert!(carriers
-        .liven(3, (original(), fallback(), 0), &input_required(), 0)
+        .liven(
+            3,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            0
+        )
         .is_none());
     let no_state =
         json!({ "resultType": "input_required", "inputRequests": { "a": { "method": "m" } } });
     assert!(Carriers::default()
-        .liven(4, (original(), fallback(), 0), &no_state, 0)
+        .liven(
+            4,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &no_state,
+            0
+        )
         .is_none());
 }
 
@@ -168,12 +202,22 @@ fn a_carrier_drives_a_bounded_number_of_asks() {
 fn a_cancel_drops_the_asks_of_its_request() {
     let carriers = Carriers::default();
     assert!(carriers
-        .liven(5, (original(), fallback(), 0), &input_required(), 0)
+        .liven(
+            5,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            0
+        )
         .is_some());
     let mut other = original();
     other["id"] = json!("call-1");
     assert!(carriers
-        .liven(5, (other, fallback(), 0), &input_required(), 0)
+        .liven(
+            5,
+            (crate::raw::Raw::of(&other), fallback(), 0),
+            &input_required(),
+            0
+        )
         .is_some());
     assert!(carriers.cancel(5, &json!("call-0")));
     assert!(!carriers.cancel(5, &json!("call-0")), "once");
@@ -296,7 +340,12 @@ fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
         "past the bound a carrier is given no state"
     );
     assert!(carriers
-        .liven(1_000_000, (original(), fallback(), 0), &input_required(), 0)
+        .liven(
+            1_000_000,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            0
+        )
         .is_none());
     carriers.end(100);
     carriers.set_revision(1_000_000, Revision::R2025_06_18);

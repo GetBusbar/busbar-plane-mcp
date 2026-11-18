@@ -330,8 +330,8 @@ pub struct Call {
     pub(crate) carrier: u64,
     /// The host's monotonic clock when the line arrived.
     pub(crate) now_ns: u64,
-    /// The request as the line carried it (after being raised), which a livened ask retries.
-    pub(crate) original: Option<Value>,
+    /// The request as the line carried it (after being raised), as written: what a livened ask retries.
+    pub(crate) original: Option<crate::raw::Raw>,
     /// The live ask round this request is the retry of.
     pub(crate) live_round: u32,
     /// The session revision the carrier negotiated, which this request's answer is lowered into.

@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use busbar_contract::json::{json, JsonValueTrait as _, Value};
+use busbar_contract::json::{json, Value};
 
 use crate::catalogue::Catalogue;
 use crate::line::{self, LiveAsk, Reply};
@@ -127,7 +127,7 @@ impl Carriers {
     pub fn liven(
         &self,
         id: u64,
-        (original, fallback, round): (Value, Vec<u8>, u32),
+        (original, fallback, round): (crate::raw::Raw, Vec<u8>, u32),
         result: &Value,
         now_ns: u64,
     ) -> Option<Vec<u8>> {
@@ -185,11 +185,8 @@ impl Carriers {
         let key = line::id_key(request);
         self.peek(id, |c| {
             let before = c.asks.len();
-            c.asks.retain(|_, ask| {
-                ask.original
-                    .get("id")
-                    .is_none_or(|i| line::id_key(i) != key)
-            });
+            c.asks
+                .retain(|_, ask| ask.request.as_ref().is_none_or(|k| *k != key));
             c.asks.len() != before
         })
         .unwrap_or(false)

@@ -91,7 +91,7 @@ impl Mcp {
                 Live::Retry(retry, round) => {
                     call.live_round = round;
                     call.revision = self.carriers.revision(carrier);
-                    call.original = Some(retry.clone());
+                    call.original = Some(crate::raw::Raw::of(&retry));
                     *message = retry;
                     Ok(false)
                 }
@@ -118,7 +118,7 @@ impl Mcp {
                 call.revision = Some(revision);
             }
         }
-        call.original = Some(message.clone());
+        call.original = Some(crate::raw::Raw::of(message));
         Ok(false)
     }
 

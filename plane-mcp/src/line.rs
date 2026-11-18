@@ -260,8 +260,10 @@ pub fn id_key(id: &Value) -> String {
 /// answers so far, the sealed state the retry echoes, and the unit holding the caller's answer.
 #[derive(Debug, Clone)]
 pub struct LiveAsk {
-    /// The request as the caller sent it (its id is the caller's).
-    pub original: Value,
+    /// The request as the caller sent it (its id is the caller's), as written.
+    pub original: crate::raw::Raw,
+    /// The request's id as [`id_key`] names it, `None` when it has none: what a cancel names it by.
+    pub request: Option<String>,
     /// The `input_required` result itself: what the caller is handed when it does not answer.
     pub fallback: Vec<u8>,
     /// The asks not yet issued, in order: `(key, method, params)`.
@@ -282,7 +284,12 @@ impl LiveAsk {
     /// The round an `input_required` `result` asks of `original`; `None` when the result names no
     /// asks or no state (it is then handed to the caller as it is).
     #[must_use]
-    pub fn of(original: Value, fallback: Vec<u8>, result: &Value, round: u32) -> Option<Self> {
+    pub fn of(
+        original: crate::raw::Raw,
+        fallback: Vec<u8>,
+        result: &Value,
+        round: u32,
+    ) -> Option<Self> {
         let requests = result.get("inputRequests")?.as_object()?;
         let state = result.get("requestState")?.as_str()?.to_string();
         let mut queued: Vec<(String, String, Option<Value>)> = requests
@@ -299,8 +306,18 @@ impl LiveAsk {
             return None;
         }
         queued.reverse();
+        // The id alone is read out of the written request: the rest stays bytes until a retry.
+        let request = match busbar_contract::spans::resolve_pointer(original.as_bytes(), "/id") {
+            busbar_contract::spans::Resolved::Found(span) => {
+                crate::codec::wire_json::parse(span.of(original.as_bytes()))
+                    .ok()
+                    .map(|id| id_key(&id))
+            }
+            _ => None,
+        };
         Some(LiveAsk {
             original,
+            request,
             fallback,
             queued,
             current: String::new(),
@@ -353,7 +370,7 @@ impl LiveAsk {
     /// state. Its id stays the caller's, so its answer is the caller's answer.
     #[must_use]
     pub fn retry(&self) -> Option<Value> {
-        let mut retry = self.original.clone();
+        let mut retry = crate::codec::wire_json::parse(self.original.as_bytes()).ok()?;
         let params = retry.get_mut("params")?.as_object_mut()?;
         params.insert("inputResponses", Value::from(self.responses.clone()));
         params.insert("requestState", self.state.as_str());
