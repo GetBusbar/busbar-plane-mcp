@@ -109,3 +109,18 @@ fn the_quota_sentence_names_the_quota() {
         )
     );
 }
+
+/// The owner's name the table keeps (copied once, when its first stream is held) is released with its last
+/// stream: no entry outlives the streams it counts (RULING-allocation: we allocate, we use it, we release it).
+#[test]
+fn an_owners_kept_name_is_released_with_its_last_stream() {
+    let streams = std::sync::Arc::new(super::Streams::with_cap(8));
+    let first = streams.hold("erin").expect("held");
+    let second = streams.hold("erin").expect("held");
+    assert_eq!(streams.owners(), 1);
+    drop(first);
+    assert_eq!(streams.owners(), 1, "one stream still held");
+    drop(second);
+    assert_eq!(streams.owners(), 0, "the name goes with the last stream");
+    assert_eq!(streams.held(), 0);
+}

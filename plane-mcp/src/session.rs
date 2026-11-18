@@ -300,6 +300,9 @@ pub struct Call {
     pub(crate) trusts: Vec<(String, String)>,
     /// (server, tool) -> the trust book's verdict, shared as `entitled` is.
     pub(crate) trusted: std::sync::Arc<BTreeMap<(String, String), u64>>,
+    /// One buffer the call's record writers reuse (a record's key and value joined for the host, a COMMIT's
+    /// tail): made with the call, cleared by each writer, kept across its pieces, released with it.
+    pub(crate) scratch: Vec<u8>,
     /// The ask state a presented `requestState` names, once looked up.
     pub(crate) loaded: Option<(String, AskState)>,
     /// What the seal minted or redeemed deciding this call.
@@ -392,6 +395,7 @@ impl Call {
             entitled: std::sync::Arc::default(),
             trusts: Vec::new(),
             trusted: std::sync::Arc::default(),
+            scratch: Vec::new(),
             loaded: None,
             minted: Vec::new(),
             redeemed: None,
@@ -467,7 +471,7 @@ impl Call {
                 _ => wire::respond_line(out, &body),
             }
         } else if let Some(ses) = self.ses.as_mut().filter(|s| s.serving()) {
-            ses.deliver(out, status, body)
+            ses.deliver(out, &mut self.scratch, status, body)
         } else {
             wire::respond(out, status, "application/json", body)
         }
@@ -897,7 +901,7 @@ impl Plane for Mcp {
         }
     }
 
-    fn end(&self, _h: &Host, s: Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn end(&self, _h: &Host, mut s: Call, out: &mut Out<'_>) -> Result<(), Fail> {
         // The call log, the audit row and the usage were written as the call settled. A probe's answer is
         // its listing: it served when the listing is a tool list, and a sighting tells the trust book.
         let Some(probe) = s.probe else {
@@ -907,6 +911,7 @@ impl Plane for Mcp {
         match &outcome {
             Sighting::Failed(reason) => wire::store_shared(
                 out,
+                &mut s.scratch,
                 &admin::contact_key(&probe.name),
                 &admin::contact_value(reason),
                 admin::CONTACT_TTL_S,
@@ -1223,7 +1228,13 @@ impl Mcp {
                     // The caller's roots moved: a fresh epoch, so every ask sealed under the old one is stale.
                     let epoch =
                         crate::roots::moved(h.random::<8>().map_err(|_| Fail::unsupported())?);
-                    wire::store_caller(out, crate::roots::KEY, &epoch, crate::roots::TTL_S)?;
+                    wire::store_caller(
+                        out,
+                        &mut call.scratch,
+                        crate::roots::KEY,
+                        &epoch,
+                        crate::roots::TTL_S,
+                    )?;
                 }
                 if line {
                     wire::respond_line(out, &[])?;
@@ -1275,7 +1286,13 @@ impl Mcp {
                  busbar will not substitute its own"
             );
             call.answer_plain(out, 400, &text)?;
-            wire::audit(out, plane::AUDIT_REJECTED, CONNECT_ACTION, &name)?;
+            wire::audit(
+                out,
+                &mut call.scratch,
+                plane::AUDIT_REJECTED,
+                CONNECT_ACTION,
+                &name,
+            )?;
             return Ok(call);
         }
         if verb == Verb::Connect {
@@ -1304,9 +1321,9 @@ impl Mcp {
             return Ok(());
         };
         let connect = job.verb == Verb::Connect;
-        let audit = |out: &mut Out<'_>, verdict| {
+        let audit = |out: &mut Out<'_>, buf: &mut Vec<u8>, verdict| {
             if connect {
-                wire::audit(out, verdict, CONNECT_ACTION, &job.name)
+                wire::audit(out, buf, verdict, CONNECT_ACTION, &job.name)
             } else {
                 Ok(())
             }
@@ -1315,7 +1332,7 @@ impl Mcp {
         else {
             let text = "the kernel could not read this server's trust state";
             s.answer_plain(out, 503, text)?;
-            return audit(out, plane::AUDIT_REJECTED);
+            return audit(out, &mut s.scratch, plane::AUDIT_REJECTED);
         };
         let sighting = if connect {
             job.sighting.clone()
@@ -1324,7 +1341,7 @@ impl Mcp {
         };
         let body = admin::view(job.verb, &job.name, def, &sighting, &state.items);
         s.answer(out, 200, &body)?;
-        audit(out, plane::AUDIT_APPLIED)
+        audit(out, &mut s.scratch, plane::AUDIT_APPLIED)
     }
 
     /// Exchange 0 of a `tools/list` fetch (an operator `connect`, or a probe) for `member`: the member's
@@ -1534,6 +1551,7 @@ impl Mcp {
         match &sighting {
             Sighting::Failed(reason) => wire::store_shared(
                 out,
+                &mut s.scratch,
                 &admin::contact_key(&job.name),
                 &admin::contact_value(reason),
                 admin::CONTACT_TTL_S,
@@ -2127,11 +2145,12 @@ impl Mcp {
     /// Write the mapping records a rewritten document needs, in the caller's scope.
     fn apps_records(
         out: &mut Out<'_>,
+        buf: &mut Vec<u8>,
         mappings: &[(String, crate::apps_flow::Mapping)],
     ) -> Result<(), Fail> {
         for (key, mapping) in mappings {
             let value = json::to_vec(mapping).map_err(|_| Fail::unsupported())?;
-            wire::store_caller(out, key, &value, crate::apps_flow::RECORD_TTL_S)?;
+            wire::store_caller(out, buf, key, &value, crate::apps_flow::RECORD_TTL_S)?;
         }
         Ok(())
     }
@@ -2165,7 +2184,7 @@ impl Mcp {
         );
         match projected {
             Ok(done) => {
-                Self::apps_records(out, &done.mappings)?;
+                Self::apps_records(out, &mut s.scratch, &done.mappings)?;
                 s.answer(out, 200, &done.body)
             }
             Err(why) => Self::apps_refused(s, out, &why),
@@ -2175,7 +2194,7 @@ impl Mcp {
     /// A `tools/call` answer of an Apps member: its UI references published for this caller, or the call refused.
     fn apps_reply(
         &self,
-        s: &Call,
+        s: &mut Call,
         admitted: &AdmittedCall,
         out: &mut Out<'_>,
         status: u32,
@@ -2203,7 +2222,7 @@ impl Mcp {
             self.catalogue.generation(),
         ) {
             Ok(done) => {
-                Self::apps_records(out, &done.mappings)?;
+                Self::apps_records(out, &mut s.scratch, &done.mappings)?;
                 Ok((200, done.body))
             }
             Err(why) => {
@@ -2443,13 +2462,13 @@ impl Mcp {
         match admission {
             Admission::Refused(refusal, line) => {
                 if let Some(line) = line {
-                    self.record_line(out, &line)?;
+                    self.record_line(out, &mut s.scratch, &line)?;
                 }
                 s.refuse(out, &refusal)
             }
             Admission::Asked(body, line) => {
                 self.write_minted(s, out)?;
-                self.record_line(out, &line)?;
+                self.record_line(out, &mut s.scratch, &line)?;
                 self.answer_input_required(s, out, &body)
             }
             go @ Admission::Go(_) => {
@@ -2473,7 +2492,13 @@ impl Mcp {
             } else {
                 ASK_TTL_S
             };
-            wire::store_caller(out, &ask_key(&id), &value, ttl.min(ceiling).max(1))?;
+            wire::store_caller(
+                out,
+                &mut s.scratch,
+                &ask_key(&id),
+                &value,
+                ttl.min(ceiling).max(1),
+            )?;
         }
         Ok(())
     }
@@ -2619,6 +2644,7 @@ impl Mcp {
             AskDecision::Refuse(refusal) => {
                 wire::audit(
                     out,
+                    &mut s.scratch,
                     plane::AUDIT_REJECTED,
                     crate::call::ACTION_CALLER_ASK,
                     &resource,
@@ -2628,6 +2654,7 @@ impl Mcp {
             AskDecision::Relayed(_) => {
                 wire::audit(
                     out,
+                    &mut s.scratch,
                     plane::AUDIT_REJECTED,
                     crate::call::ACTION_CALLER_ASK,
                     &resource,
@@ -2643,6 +2670,7 @@ impl Mcp {
                 self.write_minted(s, out)?;
                 wire::audit(
                     out,
+                    &mut s.scratch,
                     plane::AUDIT_APPLIED,
                     crate::call::ACTION_CALLER_ASK,
                     &resource,
@@ -2719,7 +2747,7 @@ impl Mcp {
         match verdict {
             Admission::Refused(refusal, line) => {
                 if let Some(line) = line {
-                    self.record_line(out, &line)?;
+                    self.record_line(out, &mut s.scratch, &line)?;
                 }
                 s.refuse(out, &refusal)
             }
@@ -2739,6 +2767,7 @@ impl Mcp {
                 wire::forward(out, &admitted.entry.server, false)?;
                 wire::audit(
                     out,
+                    &mut s.scratch,
                     plane::AUDIT_APPLIED,
                     "mcp_tool.call",
                     &crate::cold::owned!("mcp_tool:{}", admitted.entry.namespaced),
@@ -2760,7 +2789,12 @@ impl Mcp {
     }
 
     /// One call-log line, appended to the host chain `call` (read back with LK_CHAIN).
-    pub(crate) fn record_line(&self, out: &mut Out<'_>, line: &CallLine) -> Result<(), Fail> {
+    pub(crate) fn record_line(
+        &self,
+        out: &mut Out<'_>,
+        buf: &mut Vec<u8>,
+        line: &CallLine,
+    ) -> Result<(), Fail> {
         let text = crate::cold::owned!(
             "{} {} {} {}",
             line.server,
@@ -2784,6 +2818,7 @@ impl Mcp {
         if let Some(row) = &line.audit {
             wire::audit(
                 out,
+                buf,
                 if row.applied {
                     plane::AUDIT_APPLIED
                 } else {
@@ -3347,7 +3382,13 @@ impl Mcp {
         };
         parked.waiter = false;
         let key = out_key(&parked.exchange, &parked.state);
-        wire::store_caller(out, &key, &out_pack(status, body), ASK_TTL_S)?;
+        wire::store_caller(
+            out,
+            &mut s.scratch,
+            &key,
+            &out_pack(status, body),
+            ASK_TTL_S,
+        )?;
         wire::signal_caller(out, &waiter_key(&parked.exchange))
     }
 
@@ -3414,7 +3455,7 @@ impl Mcp {
     ) -> Result<(), Fail> {
         match settled {
             Settled::Answer { status, body, line } => {
-                self.record_line(out, &line)?;
+                self.record_line(out, &mut s.scratch, &line)?;
                 let (status, body) = self.apps_reply(s, admitted, out, status, body)?;
                 if s.awaiting.take().is_some() {
                     // The caller's retry could not be carried to the child: its answer is this refusal.

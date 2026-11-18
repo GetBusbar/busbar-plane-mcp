@@ -16,21 +16,6 @@ fn len32(n: usize) -> Result<u32, Fail> {
     u32::try_from(n).map_err(|_| Fail::unsupported())
 }
 
-thread_local! {
-    /// The bytes a record's variable part is joined in (a key and its value), kept between calls on
-    /// this thread: taken while in use and handed back after.
-    static BODIES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// `f` over one of this thread's cleared record-body buffers.
-fn with_body<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    let mut body = BODIES.with_borrow_mut(Vec::pop).unwrap_or_default();
-    body.clear();
-    let out = f(&mut body);
-    BODIES.with_borrow_mut(|pool| pool.push(body));
-    out
-}
-
 /// Answer the client locally: RESPOND, its content type, one BODY, END.
 pub(crate) fn respond(
     out: &mut Out<'_>,
@@ -80,6 +65,7 @@ pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(
 /// One AUDIT row: action, then the resource it was done to.
 pub(crate) fn audit(
     out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
     verdict: u32,
     action: &str,
     resource: &str,
@@ -88,11 +74,10 @@ pub(crate) fn audit(
         verdict,
         action_len: len32(action.len())?,
     };
-    with_body(|tail| {
-        tail.extend_from_slice(action.as_bytes());
-        tail.extend_from_slice(resource.as_bytes());
-        out.put_pod_tail(tag::AUDIT, &record, tail)
-    })?;
+    buf.clear();
+    buf.extend_from_slice(action.as_bytes());
+    buf.extend_from_slice(resource.as_bytes());
+    out.put_pod_tail(tag::AUDIT, &record, buf)?;
     Ok(())
 }
 
@@ -180,21 +165,21 @@ pub(crate) fn lookup_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
 /// STORE of one record in the caller's scope, expiring after `ttl_s`.
 pub(crate) fn store_caller(
     out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
     key: &str,
     value: &[u8],
     ttl_s: u64,
 ) -> Result<(), Fail> {
-    with_body(|body| {
-        body.extend_from_slice(key.as_bytes());
-        let record = StoreRec {
-            flags: plane::LK_CALLER,
-            key_len: len32(body.len())?,
-            ttl_s,
-        };
-        body.extend_from_slice(value);
-        out.put_pod_tail(tag::STORE, &record, body)?;
-        Ok(())
-    })
+    buf.clear();
+    buf.extend_from_slice(key.as_bytes());
+    let record = StoreRec {
+        flags: plane::LK_CALLER,
+        key_len: len32(buf.len())?,
+        ttl_s,
+    };
+    buf.extend_from_slice(value);
+    out.put_pod_tail(tag::STORE, &record, buf)?;
+    Ok(())
 }
 
 /// COMMIT: redeem `key` once, in the caller's scope: the record must be present, and is deleted with it.
@@ -312,6 +297,7 @@ pub(crate) fn lookup_shared(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
 /// STORE of one record shared by the whole instance, expiring after `ttl_s`.
 pub(crate) fn store_shared(
     out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
     key: &str,
     value: &[u8],
     ttl_s: u64,
@@ -321,11 +307,10 @@ pub(crate) fn store_shared(
         key_len: len32(key.len())?,
         ttl_s,
     };
-    with_body(|tail| {
-        tail.extend_from_slice(key.as_bytes());
-        tail.extend_from_slice(value);
-        out.put_pod_tail(tag::STORE, &record, tail)
-    })?;
+    buf.clear();
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(value);
+    out.put_pod_tail(tag::STORE, &record, buf)?;
     Ok(())
 }
 

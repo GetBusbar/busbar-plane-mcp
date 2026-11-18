@@ -90,6 +90,16 @@ impl Streams {
     }
 
     /// How many streams the instance holds now.
+    /// How many owners the table keeps an entry for (each entry holds the owner's name).
+    #[cfg(test)]
+    pub(crate) fn owners(&self) -> usize {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_owner
+            .len()
+    }
+
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).total

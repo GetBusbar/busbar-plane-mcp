@@ -96,6 +96,7 @@ impl Ses {
     pub(super) fn deliver(
         &mut self,
         out: &mut Out<'_>,
+        buf: &mut Vec<u8>,
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
@@ -106,7 +107,7 @@ impl Ses {
         let key = sessions::mailbox_key(&self.id, self.now_ns, &self.salt, self.seq);
         self.seq = self.seq.saturating_add(1);
         sessions::message_event(&body, |event| {
-            wire::store_caller(out, &key, event, sessions::MAILBOX_TTL_S)
+            wire::store_caller(out, buf, &key, event, sessions::MAILBOX_TTL_S)
         })?;
         out.put_pod_tail(
             tag::SIGNAL,
@@ -300,6 +301,7 @@ impl Mcp {
         rec.caps = opening.caps;
         wire::store_caller(
             out,
+            &mut s.scratch,
             &sessions::session_key(&id),
             &rec.encode(),
             sessions::SESSION_TTL_S,
@@ -363,6 +365,7 @@ impl Mcp {
         let rec = SessionRec::new(Revision::R2024_11_05, true);
         wire::store_caller(
             out,
+            &mut call.scratch,
             &sessions::session_key(&id),
             &rec.encode(),
             sessions::SESSION_TTL_S,
@@ -495,6 +498,7 @@ impl Mcp {
         let legacy = rec.legacy;
         wire::store_caller(
             out,
+            &mut s.scratch,
             &sessions::session_key(&id),
             &rec.encode(),
             sessions::SESSION_TTL_S,
@@ -522,9 +526,11 @@ impl Mcp {
                 let mut rec = rec;
                 match sessions::state_verb(&mut rec, &id, &method, params.as_ref()) {
                     Ok(body) => {
+                        let key = sessions::session_key(&ses_id(s));
                         wire::store_caller(
                             out,
-                            &sessions::session_key(&ses_id(s)),
+                            &mut s.scratch,
+                            &key,
                             &rec.encode(),
                             sessions::SESSION_TTL_S,
                         )?;
