@@ -17,7 +17,8 @@ use crate::client::jsonrpc::ServerAsk;
 /// The section read by the grammar alone, as the door reads its settings (no rule spanning
 /// registrations): what one server's well-formedness is judged by.
 fn grammar(section: Value) -> Result<ToolsCfg, String> {
-    busbar_contract::json::from_value::<ToolsCfg>(&section).map_err(|e| e.to_string())
+    let text = busbar_contract::json::to_vec(&section).map_err(|e| e.to_string())?;
+    busbar_contract::json::parse_foreign::<ToolsCfg>(&text).map_err(|e| e.to_string())
 }
 
 /// The door's own `validate` over the whole section (what boot runs through the folded row).

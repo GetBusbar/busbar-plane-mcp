@@ -70,7 +70,9 @@ pub mod test_support {
         if settings.is_empty() {
             return Ok(ToolsCfg::default());
         }
-        let cfg = busbar_contract::json::parse::<ToolsCfg>(settings).map_err(|e| e.to_string())?;
+        // Through `parse_foreign`: the section split reads each registration as a foreign YAML value.
+        let cfg = busbar_contract::json::parse_foreign::<ToolsCfg>(settings)
+            .map_err(|e| e.to_string())?;
         crate::tools_config::validate_published_names(&cfg)?;
         Ok(cfg)
     }

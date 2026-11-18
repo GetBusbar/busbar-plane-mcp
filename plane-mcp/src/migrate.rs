@@ -160,8 +160,10 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
 
 /// The section's text for `ToolsCfg`: reserved keys and the servers, one object.
 fn parse_section(section: Map) -> Result<ToolsCfg, Fail> {
-    let cfg = json::from_value::<ToolsCfg>(&Value::from(section))
-        .map_err(|e| config_error(e.to_string()))?;
+    // ToolsCfg reads each registration through the section split (a foreign YAML value): numbers reach
+    // it through `parse_foreign`, in binary64, never as the facade's exact-number token map.
+    let text = json::to_vec(&Value::from(section)).map_err(|e| config_error(e.to_string()))?;
+    let cfg = json::parse_foreign::<ToolsCfg>(&text).map_err(|e| config_error(e.to_string()))?;
     crate::tools_config::validate_published_names(&cfg).map_err(config_error)?;
     Ok(cfg)
 }
