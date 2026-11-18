@@ -129,3 +129,25 @@ fn a_refusal_echoes_the_id_and_writes_its_data_in_key_order() {
         )
     );
 }
+
+/// The SESSION RECORD FORMAT (`session/<id>`, `SessionRec::encode`, read back by `decode` on every
+/// message of the session): a stored format. Members in declaration order; the client's declared
+/// capabilities in key order; empty members not written.
+#[test]
+fn the_session_record_is_written_as_these_bytes_and_reads_back_unchanged() {
+    use crate::sessions::SessionRec;
+    let mut rec = SessionRec::new(crate::revision::Revision::R2025_11_25, true);
+    rec.log = Some("debug".to_string());
+    rec.subs = vec!["file:///a".to_string()];
+    rec.caps = Some(json!({"sampling": {}, "elicitation": {"form": {}}}));
+    const FULL: &str = r#"{"v":"2025-11-25","legacy":true,"log":"debug","subs":["file:///a"],"caps":{"elicitation":{"form":{}},"sampling":{}}}"#;
+    assert_eq!(String::from_utf8(rec.encode()).unwrap(), FULL);
+    let read = SessionRec::decode(FULL.as_bytes()).expect("the record reads");
+    assert_eq!(read, rec);
+    assert_eq!(String::from_utf8(read.encode()).unwrap(), FULL);
+    let fresh = SessionRec::new(crate::revision::Revision::R2025_11_25, false);
+    assert_eq!(
+        String::from_utf8(fresh.encode()).unwrap(),
+        r#"{"v":"2025-11-25","legacy":false}"#
+    );
+}
