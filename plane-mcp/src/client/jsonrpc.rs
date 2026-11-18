@@ -51,7 +51,7 @@ pub struct AdvertisedCaps {
 pub fn tools_call_id(
     url: &str,
     key: &ToolKey<'_>,
-    arguments: &Value,
+    arguments: &crate::raw::Raw,
     request_id: &Value,
     authorization: Option<&str>,
     advertise: AdvertisedCaps,
@@ -78,16 +78,16 @@ pub fn tools_call_id(
     // members inserted after them, written as the facade writes that object (keys in byte order)
     // without first copying the caller's arguments into a second value tree.
     let name_value = crate::cold::string(name);
-    let mut members: [(&str, Option<&Value>); 5] = [
-        ("name", Some(&name_value)),
-        ("arguments", Some(arguments)),
-        ("_meta", Some(&meta)),
+    let mut members: [(&str, Option<Member<'_>>); 5] = [
+        ("name", Some(Member::Tree(&name_value))),
+        ("arguments", Some(Member::Written(arguments.as_bytes()))),
+        ("_meta", Some(Member::Tree(&meta))),
         ("inputResponses", None),
         ("requestState", None),
     ];
     if let Some(continuation) = continuation {
-        members[3].1 = continuation.get("inputResponses");
-        members[4].1 = continuation.get("requestState");
+        members[3].1 = continuation.get("inputResponses").map(Member::Tree);
+        members[4].1 = continuation.get("requestState").map(Member::Tree);
     }
     // The five keys in byte order (`_meta`, `arguments`, `inputResponses`, `name`,
     // `requestState`), as the facade writes an object: a fixed permutation, so nothing is sorted
@@ -102,9 +102,17 @@ pub fn tools_call_id(
     envelope(url, "tools/call", Some(name), body, authorization)
 }
 
+/// One member's value of an object [`object_bytes`] writes: a tree, or bytes already written (a
+/// [`crate::raw::Raw`]'s, copied as they are).
+#[derive(Clone, Copy)]
+enum Member<'a> {
+    Tree(&'a Value),
+    Written(&'a [u8]),
+}
+
 /// The JSON object of `members` (keys that need no escaping; absent values skipped), in the order
 /// given: what `json::to_vec` writes for an object holding them (its keys in byte order).
-fn object_bytes(members: &[(&str, Option<&Value>)]) -> Vec<u8> {
+fn object_bytes(members: &[(&str, Option<Member<'_>>)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
     let mut first = true;
@@ -117,9 +125,14 @@ fn object_bytes(members: &[(&str, Option<&Value>)]) -> Vec<u8> {
         out.push(b'"');
         out.extend_from_slice(key.as_bytes());
         out.extend_from_slice(b"\":");
-        if json::to_writer(&mut out, value).is_err() {
-            // As `json(&params)`: a document that cannot be written is written as nothing.
-            return Vec::new();
+        match value {
+            Member::Tree(value) => {
+                if json::to_writer(&mut out, value).is_err() {
+                    // As `json(&params)`: a document that cannot be written is written as nothing.
+                    return Vec::new();
+                }
+            }
+            Member::Written(bytes) => out.extend_from_slice(bytes),
         }
     }
     out.push(b'}');

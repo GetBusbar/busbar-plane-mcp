@@ -114,8 +114,10 @@ fn a_refusal_echoes_the_id_and_writes_its_data_in_key_order() {
     let Err(mut refusal) = crate::tool_arrival::request(&value) else {
         panic!("an array `params` is refused");
     };
-    assert_eq!(refusal.id, Some(json!("rA")));
-    refusal.data = Some(json!({"reason": "x", "allowed": ["a"]}));
+    assert_eq!(refusal.id, Some(crate::raw::Raw::of(&json!("rA"))));
+    refusal.data = Some(crate::raw::Raw::of(
+        &json!({"reason": "x", "allowed": ["a"]}),
+    ));
     assert_eq!(
         refusal.body(),
         busbar_contract::jsonrpc::error_bytes(

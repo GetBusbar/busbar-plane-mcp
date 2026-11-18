@@ -105,6 +105,7 @@ impl Mcp {
         let Some(Disposition::Request { id, .. }) = s.disposition.clone() else {
             return Ok(());
         };
+        let id = id.to_value();
         let grants = s.entitled.clone();
         let admit = |kind: &str, name: &str| {
             grants
@@ -136,7 +137,7 @@ impl Mcp {
             else {
                 let refusal = Refusal {
                     status: 429,
-                    id: Some(id),
+                    id: Some(crate::raw::Raw::of(&id)),
                     code: crate::codec::CODE_REFUSED,
                     message: "this carrier holds the most subscriptions it may".to_owned(),
                     data: None,

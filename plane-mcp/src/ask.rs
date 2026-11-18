@@ -409,10 +409,10 @@ impl AskRefusal {
         let message: String = crate::cold::fmt(format_args!("{self}"));
         crate::tool_arrival::Refusal {
             status,
-            id,
+            id: id.as_ref().map(crate::raw::Raw::of),
             code,
             message,
-            data: Some(data),
+            data: Some(crate::raw::Raw::of(&data)),
         }
     }
 }

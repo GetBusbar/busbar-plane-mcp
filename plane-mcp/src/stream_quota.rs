@@ -120,13 +120,13 @@ impl Drop for Slot {
 pub(crate) fn refusal(id: Option<Value>) -> Refusal {
     Refusal {
         status: 429,
-        id,
+        id: id.as_ref().map(crate::raw::Raw::of),
         code: crate::codec::CODE_REFUSED,
         message: format!(
             "this caller holds {MAX_STREAMS_PER_OWNER} open streams, the most one caller may hold; \
              close one and open again"
         ),
-        data: Some(json!({ "reason": "stream_quota" })),
+        data: Some(crate::raw::Raw::of(&json!({ "reason": "stream_quota" }))),
     }
 }
 
@@ -135,10 +135,10 @@ pub(crate) fn refusal(id: Option<Value>) -> Refusal {
 pub(crate) fn instance_refusal(id: Option<Value>) -> Refusal {
     Refusal {
         status: 503,
-        id,
+        id: id.as_ref().map(crate::raw::Raw::of),
         code: crate::codec::CODE_REFUSED,
         message: "this deployment holds the most open streams it keeps; try again later".to_owned(),
-        data: Some(json!({ "reason": "stream_cap" })),
+        data: Some(crate::raw::Raw::of(&json!({ "reason": "stream_cap" }))),
     }
 }
 

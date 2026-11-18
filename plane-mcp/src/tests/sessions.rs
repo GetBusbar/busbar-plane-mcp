@@ -400,7 +400,7 @@ fn a_result_no_session_revision_can_carry_becomes_an_error() {
 fn a_malformed_message_keeps_its_refusal_status_and_other_answers_are_200() {
     let malformed = crate::tool_arrival::Refusal {
         status: 400,
-        id: Some(json!(3)),
+        id: Some(crate::raw::Raw::of(&json!(3))),
         code: crate::codec::CODE_INVALID_REQUEST,
         message: "bad".to_owned(),
         data: None,

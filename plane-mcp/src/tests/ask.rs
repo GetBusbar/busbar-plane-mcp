@@ -112,7 +112,7 @@ fn an_undeclared_capability_is_refused_before_the_seal_is_asked() {
         (400, crate::codec::CODE_MISSING_CLIENT_CAPABILITY)
     );
     assert_eq!(
-        refusal.data.expect("data")["requiredCapabilities"],
+        refusal.data.expect("data").to_value()["requiredCapabilities"],
         json!({ "elicitation": {} })
     );
 }

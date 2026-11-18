@@ -180,7 +180,7 @@ fn wall_ms(s: &Call) -> u64 {
 fn invalid(id: &Value, message: String) -> Refusal {
     Refusal {
         status: 400,
-        id: Some(id.clone()),
+        id: Some(crate::raw::Raw::of(&id)),
         code: crate::codec::CODE_INVALID_PARAMS,
         message,
         data: None,
@@ -191,7 +191,7 @@ fn invalid(id: &Value, message: String) -> Refusal {
 fn busy(id: &Value) -> Refusal {
     Refusal {
         status: 503,
-        id: Some(id.clone()),
+        id: Some(crate::raw::Raw::of(&id)),
         code: tasks::TASK_PROTOCOL_ERROR_CODE,
         message: "this task is being moved by another request; retry".to_owned(),
         data: None,
@@ -465,10 +465,12 @@ impl Mcp {
                         out,
                         &Refusal {
                             status: 503,
-                            id: Some(rpc_id),
+                            id: Some(crate::raw::Raw::of(&rpc_id)),
                             code: crate::codec::CODE_REFUSED,
                             message: "this task could not be started".to_owned(),
-                            data: Some(json!({ "reason": "task_unavailable" })),
+                            data: Some(crate::raw::Raw::of(
+                                &json!({ "reason": "task_unavailable" }),
+                            )),
                         },
                     )
                 }
@@ -557,7 +559,10 @@ impl Mcp {
         };
         // The continued call goes through the whole admission again.
         s.params = Some(params);
-        s.disposition = Some(Disposition::Request { row, id: rpc_id });
+        s.disposition = Some(Disposition::Request {
+            row,
+            id: crate::raw::Raw::of(&rpc_id),
+        });
         s.reset_for_admission();
         self.gather(h, s, out)
     }
@@ -577,15 +582,19 @@ impl Mcp {
                 id: Some(admitted.id.clone()),
                 code: crate::codec::CODE_REFUSED,
                 message: "this task could not be started".to_owned(),
-                data: Some(json!({ "reason": "task_unavailable" })),
+                data: Some(crate::raw::Raw::of(
+                    &json!({ "reason": "task_unavailable" }),
+                )),
             };
             return s.refuse(out, &refusal);
         };
         let id = URL_SAFE_NO_PAD.encode(random);
         let now = wall_ms(s);
         let run = run_params(&admitted, s.params.as_ref());
-        let rounds =
-            tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
+        let rounds = tasks::task_ask_rounds(
+            &admitted.entry.task_ask_caller,
+            &admitted.capabilities.to_value(),
+        );
         let first = tasks::next_round(&rounds, 0, &Map::new());
         let meta = Meta {
             created_ms: now,
@@ -607,14 +616,16 @@ impl Mcp {
                         id: Some(admitted.id.clone()),
                         code: crate::codec::CODE_REFUSED,
                         message: tasks::not_kept("ask", bytes),
-                        data: Some(json!({ "reason": "task_unavailable" })),
+                        data: Some(crate::raw::Raw::of(
+                            &json!({ "reason": "task_unavailable" }),
+                        )),
                     };
                     return s.refuse(out, &refusal);
                 }
             }
         }
         wire::commit_ops(out, 1, &tasks::start_ops(&id, &state, &meta, !parked))?;
-        let mut t = TaskCall::new(id.clone(), None, admitted.id.clone(), Ack::Created);
+        let mut t = TaskCall::new(id.clone(), None, admitted.id.to_value(), Ack::Created);
         t.runner = !parked;
         t.own = state.bytes();
         t.local = Some(Task::new(&id, state, meta));
@@ -718,8 +729,10 @@ impl Mcp {
                 .as_ref()
                 .map(|t| t.answers.clone())
                 .unwrap_or_default();
-            let rounds =
-                tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
+            let rounds = tasks::task_ask_rounds(
+                &admitted.entry.task_ask_caller,
+                &admitted.capabilities.to_value(),
+            );
             if let Some((round, asks)) = tasks::next_round(&rounds, 0, &answers) {
                 let park = Park::asks(round, asks, run_params(&admitted, s.params.as_ref()));
                 s.admitted = Some(admitted);
@@ -878,9 +891,9 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
 pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Value>) -> Value {
     let mut out = Map::new();
     out.insert("name", admitted.entry.namespaced.as_str());
-    out.insert("arguments", admitted.arguments.clone());
+    out.insert("arguments", admitted.arguments.to_value());
     if let Some(responses) = &admitted.initial_input_responses {
-        out.insert("inputResponses", responses.clone());
+        out.insert("inputResponses", responses.to_value());
     }
     if let Some(mut meta) = params.and_then(|p| p.get("_meta")).cloned() {
         if let Some(m) = meta.as_object_mut() {

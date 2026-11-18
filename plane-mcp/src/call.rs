@@ -250,21 +250,21 @@ impl CallLine {
 pub struct AdmittedCall {
     /// The catalogue entry.
     pub entry: ToolEntry,
-    /// The arguments, with any declared answers merged in.
-    pub arguments: Value,
-    /// The caller's request id.
-    pub id: Value,
-    /// The caller's own `progressToken`, when it asked for progress.
-    pub progress_token: Option<Value>,
+    /// The arguments, with any declared answers merged in, as written.
+    pub arguments: crate::raw::Raw,
+    /// The caller's request id, as written.
+    pub id: crate::raw::Raw,
+    /// The caller's own `progressToken`, as written, when it asked for progress.
+    pub progress_token: Option<crate::raw::Raw>,
     /// The client capabilities the caller declared (`_meta`): what an upstream's ask may be relayed
-    /// to it for.
-    pub capabilities: Value,
+    /// to it for. As written.
+    pub capabilities: crate::raw::Raw,
     /// The digest of the arguments AS THE CALLER SENT THEM (before any answer of busbar's own asks
     /// was merged): what a relayed ask's state is bound to.
     pub sent_digest: String,
     /// Untrusted initial upstream input, only without operator asks or presented state.
-    /// It is never merged into arguments or treated as a redeemed continuation.
-    pub initial_input_responses: Option<Value>,
+    /// It is never merged into arguments or treated as a redeemed continuation. As written.
+    pub initial_input_responses: Option<crate::raw::Raw>,
     /// THE RETRY OF A RELAYED UPSTREAM ASK: the member that asked (the call goes back to it and no
     /// other) and the continuation it is sent (the caller's `inputResponses` and the upstream's own
     /// `requestState`, verbatim). `None` for every other call.
@@ -278,8 +278,8 @@ pub struct RelayedRetry {
     pub member: String,
     /// The upstream round it answers.
     pub round: u32,
-    /// `{inputResponses, requestState}`, the caller's answers and the upstream's state verbatim.
-    pub continuation: Value,
+    /// `{inputResponses, requestState}`, the caller's answers and the upstream's state verbatim, as written.
+    pub continuation: crate::raw::Raw,
     /// A stdio child's own requests the caller answered: each answer goes back to the child under
     /// its request id, and the call the child still owes is read on ([`crate::ask::ChildLeg`]).
     pub child: Option<crate::ask::ChildLeg>,
@@ -302,12 +302,11 @@ pub(crate) fn error(
     id: &Value,
     code: i64,
     message: String,
-    data: Option<Value>,
+    data: Option<crate::raw::Raw>,
 ) -> Refusal {
-    let id = Some(id.clone());
     Refusal {
         status,
-        id,
+        id: Some(crate::raw::Raw::of(id)),
         code,
         message,
         data,
@@ -321,7 +320,10 @@ fn catalogue_refusal(status: u32, id: &Value, message: String, reason: &str) -> 
         id,
         CODE_REFUSED,
         message,
-        Some(crate::cold::object1("reason", crate::cold::string(reason))),
+        Some(crate::raw::Raw::of(&crate::cold::object1(
+            "reason",
+            crate::cold::string(reason),
+        ))),
     )
 }
 
@@ -342,10 +344,10 @@ pub fn not_granted(id: &Value, name: &str) -> Refusal {
         id,
         CODE_INVALID_PARAMS,
         not_exposed(name),
-        Some(crate::cold::object1(
+        Some(crate::raw::Raw::of(&crate::cold::object1(
             "reason",
             crate::cold::string(vocab::REASON_NOT_GRANTED),
-        )),
+        ))),
     )
 }
 
@@ -382,7 +384,9 @@ pub fn missing_tasks_capability(id: &Value) -> Refusal {
         id,
         CODE_MISSING_CLIENT_CAPABILITY,
         message,
-        Some(crate::cold::tasks_not_declared(TASKS_EXTENSION_ID)),
+        Some(crate::raw::Raw::of(&crate::cold::tasks_not_declared(
+            TASKS_EXTENSION_ID,
+        ))),
     )
 }
 
@@ -654,7 +658,7 @@ pub fn admit_trusted(
             relay = Some(Box::new(RelayedRetry {
                 member: leg.member,
                 round: leg.round,
-                continuation: Value::from(continuation),
+                continuation: crate::raw::Raw::of(&Value::from(continuation)),
                 child: leg.child,
             }));
         }
@@ -722,20 +726,20 @@ pub fn admit_trusted(
                     line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
                 );
             }
-            value => value.cloned(),
+            value => value.map(crate::raw::Raw::of),
         }
     } else {
         None
     };
     Admission::Go(AdmittedCall {
         entry: entry.clone(),
-        arguments,
-        id: id.clone(),
+        arguments: crate::raw::Raw::of(&arguments),
+        id: crate::raw::Raw::of(id),
         progress_token: meta
             .and_then(|m| m.get("progressToken"))
             .filter(|v| !v.is_null())
-            .cloned(),
-        capabilities,
+            .map(crate::raw::Raw::of),
+        capabilities: crate::raw::Raw::of(&capabilities),
         sent_digest,
         initial_input_responses,
         relay,
@@ -746,7 +750,9 @@ pub fn admit_trusted(
 /// `ask_caller` rounds declare, as merged.
 #[must_use]
 pub fn own_answers(admitted: &AdmittedCall) -> Option<Map> {
-    let arguments = admitted.arguments.as_object()?;
+    // F: transitional tree (the swap's call lane reads the written arguments).
+    let arguments = admitted.arguments.to_value();
+    let arguments = arguments.as_object()?;
     let mut own = Map::new();
     for round in &admitted.entry.ask_caller {
         for key in round.keys() {
@@ -774,15 +780,20 @@ pub fn judge_arguments(
     let checked = crate::argguard::guard_planned(
         entry.schema_plan(),
         entry.guarded_schema(),
-        &admitted.arguments,
+        &admitted.arguments.to_value(),
         |dest| judge(entry, dest),
     )
     .and_then(|scan| {
-        if let Some(responses) = admitted
-            .relay
+        // F: transitional trees.
+        let continuation = admitted.relay.as_ref().map(|r| r.continuation.to_value());
+        let initial = admitted
+            .initial_input_responses
             .as_ref()
-            .and_then(|r| r.continuation.get("inputResponses"))
-            .or(admitted.initial_input_responses.as_ref())
+            .map(crate::raw::Raw::to_value);
+        if let Some(responses) = continuation
+            .as_ref()
+            .and_then(|c| c.get("inputResponses"))
+            .or(initial.as_ref())
         {
             crate::argguard::guard(&Value::new(), responses, |dest| judge(entry, dest))?;
         }
@@ -795,7 +806,7 @@ pub fn judge_arguments(
             Admission::Refused(
                 catalogue_refusal(
                     STATUS_FORBIDDEN,
-                    &admitted.id,
+                    &admitted.id.to_value(),
                     message,
                     REASON_TOOL_ARGUMENT_REFUSED,
                 ),
@@ -812,7 +823,9 @@ pub fn judge_arguments(
 /// What busbar declares to `def`'s server for `admitted`'s call: each ask kind the operator lets the
 /// server put to callers AND the caller declared it can answer (the ask is relayed, Law 11).
 fn advertised(admitted: &AdmittedCall, def: &McpServerDefCfg) -> AdvertisedCaps {
-    let declares = |k: &str| admitted.capabilities.get(k).is_some_and(|v| !v.is_null());
+    // F: transitional tree.
+    let capabilities = admitted.capabilities.to_value();
+    let declares = |k: &str| capabilities.get(k).is_some_and(|v| !v.is_null());
     AdvertisedCaps {
         roots: def.grants.roots && declares("roots"),
         sampling: def.grants.sampling && declares("sampling"),
@@ -914,7 +927,7 @@ pub fn outbound(
 
     for (name, value) in crate::adapt::param_mirror(
         admitted.entry.input_schema.as_ref(),
-        Some(&admitted.arguments),
+        Some(&admitted.arguments.to_value()),
     ) {
         let mut name = name;
         name.make_ascii_lowercase();
@@ -966,7 +979,7 @@ fn call_request(
     let initial = admitted
         .initial_input_responses
         .as_ref()
-        .map(|responses| crate::cold::object1("inputResponses", crate::cold::value_of(responses)));
+        .map(|responses| crate::cold::object1("inputResponses", responses.to_value()));
     Some(wire::tools_call_id(
         url,
         &key,
@@ -1001,7 +1014,7 @@ fn failure_answer(
     Settled::Answer {
         status: STATUS_OK,
         body: complete(
-            &admitted.id,
+            &admitted.id.to_value(),
             upstream_failure_result(&admitted.entry.server, reason),
         ),
         line: CallLine::resolved(&admitted.entry, outcome, why),
@@ -1656,7 +1669,7 @@ pub fn ask_refused(admitted: &AdmittedCall, refusal: &AskRefusal) -> Settled {
 fn forbidden(admitted: &AdmittedCall, message: String, reason: &'static str) -> Settled {
     Settled::Answer {
         status: STATUS_FORBIDDEN,
-        body: catalogue_refusal(STATUS_FORBIDDEN, &admitted.id, message, reason).body(),
+        body: catalogue_refusal(STATUS_FORBIDDEN, &admitted.id.to_value(), message, reason).body(),
         line: CallLine::resolved(&admitted.entry, vocab::OUTCOME_REFUSED, reason),
     }
 }
@@ -1682,14 +1695,19 @@ fn completed(admitted: &AdmittedCall, value: &Value, body: &[u8]) -> Settled {
         line.audit = Some(AuditRow::tool(&admitted.entry.namespaced, true));
         return Settled::Answer {
             status: STATUS_FORBIDDEN,
-            body: catalogue_refusal(STATUS_FORBIDDEN, &admitted.id, message, "ask_not_proxied")
-                .body(),
+            body: catalogue_refusal(
+                STATUS_FORBIDDEN,
+                &admitted.id.to_value(),
+                message,
+                "ask_not_proxied",
+            )
+            .body(),
             line,
         };
     }
     Settled::Answer {
         status: STATUS_OK,
-        body: relayed(&admitted.id, value, body),
+        body: relayed(&admitted.id.to_value(), value, body),
         line: CallLine::resolved(&admitted.entry, vocab::OUTCOME_DISPATCHED, ""),
     }
 }

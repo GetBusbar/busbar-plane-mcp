@@ -277,6 +277,7 @@ pub fn answer(
             body: Vec::new(),
         },
         Disposition::Request { row, id, .. } => {
+            let id = &id.to_value();
             let op = row.op;
             if op == OP_TOOLS_LIST {
                 Answer::ok(catalogue.tools_list(id, admit, hidden))

@@ -348,7 +348,7 @@ pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
             if adapt::raise(&mut value).is_none() {
                 return Step::Refuse(Refusal {
                     status: STATUS_BAD_REQUEST,
-                    id: Some(id),
+                    id: Some(crate::raw::Raw::of(&id)),
                     code: crate::codec::CODE_INVALID_PARAMS,
                     message: "`params` must be an object when present.".to_owned(),
                     data: None,
@@ -362,7 +362,7 @@ pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
         }
         SessionMethod::NotFound => Step::Refuse(Refusal {
             status: 200,
-            id: Some(id),
+            id: Some(crate::raw::Raw::of(&id)),
             code: crate::codec::CODE_METHOD_NOT_FOUND,
             message: format!("Method `{method}` is not implemented by this server."),
             data: None,
@@ -379,7 +379,7 @@ pub(crate) fn state_verb(
 ) -> Result<Vec<u8>, Refusal> {
     let invalid = |message: &str| Refusal {
         status: 200,
-        id: Some(id.clone()),
+        id: Some(crate::raw::Raw::of(&id)),
         code: crate::codec::CODE_INVALID_PARAMS,
         message: message.to_owned(),
         data: None,

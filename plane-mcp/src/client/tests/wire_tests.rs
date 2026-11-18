@@ -19,7 +19,7 @@ fn tools_call(
     crate::client::jsonrpc::tools_call_id(
         url,
         key,
-        arguments,
+        &crate::raw::Raw::of(arguments),
         &busbar_contract::json::Value::from(request_id),
         authorization,
         advertise,
@@ -267,7 +267,7 @@ fn audit_continuation_state_without_responses_is_preserved() {
     let request = super::tools_call_id(
         "https://up.test/mcp",
         &key,
-        &busbar_contract::json::json!({}),
+        &crate::raw::Raw::of(&busbar_contract::json::json!({})),
         &busbar_contract::json::json!(1),
         None,
         super::AdvertisedCaps::default(),
@@ -364,7 +364,7 @@ fn the_written_params_are_the_json_trees_bytes() {
                     let ours = tools_call_id(
                         "https://mcp.example/fs",
                         &key,
-                        arguments,
+                        &crate::raw::Raw::of(arguments),
                         &id,
                         None,
                         advertise,

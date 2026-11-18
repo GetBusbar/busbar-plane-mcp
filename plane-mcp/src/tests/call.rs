@@ -251,7 +251,11 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             Some((status, reason)) => {
                 let (r, line) = refused(admission);
                 assert_eq!(r.status, status, "{trust:?}");
-                assert_eq!(r.data, Some(json!({ "reason": reason })), "{trust:?}");
+                assert_eq!(
+                    r.data,
+                    Some(crate::raw::Raw::of(&json!({ "reason": reason }))),
+                    "{trust:?}"
+                );
                 assert_eq!(line.expect("logged").reason, reason, "{trust:?}");
             }
         }
@@ -325,7 +329,7 @@ fn a_mirrored_parameter_must_agree_with_the_body() {
         &everyone,
         &mut proceed,
     ));
-    assert_eq!(a.arguments, json!({ "path": "/a" }));
+    assert_eq!(a.arguments.to_value(), json!({ "path": "/a" }));
     assert_eq!(a.progress_token, None);
 }
 
@@ -370,7 +374,7 @@ fn an_answer_binds_only_what_was_asked_and_never_a_sent_argument() {
         &everyone,
         &mut answering(&answered),
     ));
-    assert_eq!(a.arguments, json!({ "ok": true }));
+    assert_eq!(a.arguments.to_value(), json!({ "ok": true }));
     let smuggled = json!({ "name": "fs_confirm", "arguments": {}, "inputResponses": { "amount": 1 }, "_meta": {} });
     let (r, line) = refused(admit_call(
         &cat,
@@ -421,7 +425,8 @@ fn the_hosts_verdict_decides_an_argument_url() {
         Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
     }));
     assert_eq!(
-        a.arguments, arguments,
+        a.arguments.to_value(),
+        arguments,
         "admitted, the arguments are sent as they came"
     );
     asked.sort();
@@ -442,7 +447,12 @@ fn the_hosts_verdict_decides_an_argument_url() {
         })
     }));
     assert_eq!((r.status, r.code), (403, crate::codec::CODE_REFUSED));
-    assert_eq!(r.data, Some(json!({ "reason": "tool_argument_refused" })));
+    assert_eq!(
+        r.data,
+        Some(crate::raw::Raw::of(
+            &json!({ "reason": "tool_argument_refused" })
+        ))
+    );
     assert!(
         r.message.starts_with("tool argument /fetch carries a URL"),
         "{}",
@@ -502,7 +512,7 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
         "nothing is advertised the caller could not answer"
     );
     let mut declaring = admitted();
-    declaring.capabilities = json!({ "roots": {}, "sampling": {} });
+    declaring.capabilities = crate::raw::Raw::of(&json!({ "roots": {}, "sampling": {} }));
     let o = outbound(&declaring, "fs", def, 0, None).expect("reachable");
     let body: Value = busbar_contract::json::parse(&o.body).expect("json");
     assert_eq!(
@@ -1257,7 +1267,7 @@ fn a_two_round_exchange_goes_out_with_every_rounds_answers() {
     last["requestState"] = json!(s1);
     let a = go(admit_asking(&cat, &mut seal, &last));
     assert_eq!(
-        a.arguments,
+        a.arguments.to_value(),
         json!({
             "amount": 5,
             "confirm": { "action": "accept" },
@@ -1288,13 +1298,13 @@ fn a_relayed_asks_retry_goes_out_with_busbars_own_answers_merged_again() {
         &mut relayed,
     ));
     assert_eq!(
-        a.arguments,
+        a.arguments.to_value(),
         json!({ "n": 1, "ok": true }),
         "the retry must be the same request as the first call: busbar's own answer is merged again"
     );
     let relay = a.relay.expect("the relayed retry");
     assert_eq!(
-        relay.continuation["inputResponses"],
+        relay.continuation.to_value()["inputResponses"],
         json!({ "u": { "action": "accept" } }),
         "the caller's answers go to the upstream, not into the arguments"
     );
@@ -1351,7 +1361,7 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
         &everyone,
         &mut answering(&first),
     ));
-    assert_eq!(sent.arguments, json!({ "n": 1, "ok": true }));
+    assert_eq!(sent.arguments.to_value(), json!({ "n": 1, "ok": true }));
     let answers = own_answers(&sent);
     assert_eq!(answers, json!({ "ok": true }).as_object().cloned());
     let leg = crate::ask::UpstreamLeg {
@@ -1633,7 +1643,9 @@ fn relayed_input_responses_are_destination_judged() {
         member: call.entry.server.clone(),
         round: 1,
         child: None,
-        continuation: json!({"inputResponses":{"answer":"http://169.254.169.254/"}}),
+        continuation: crate::raw::Raw::of(
+            &json!({"inputResponses":{"answer":"http://169.254.169.254/"}}),
+        ),
     }));
     let mut seen = false;
     let checked = judge_arguments(Admission::Go(call), &mut |_, host| {
@@ -1699,7 +1711,11 @@ fn initial_upstream_input_responses_remain_untrusted_data() {
             call.relay.is_none(),
             "initial data creates no relay authority"
         );
-        assert_eq!(call.arguments, json!({}), "answers are never arguments");
+        assert_eq!(
+            call.arguments.to_value(),
+            json!({}),
+            "answers are never arguments"
+        );
         let wire = outbound(&call, "fs", &section().servers["fs"], 0, None).unwrap();
         let body: Value = busbar_contract::json::parse(&wire.body).unwrap();
         assert_eq!(body["params"]["inputResponses"], responses);
@@ -1749,8 +1765,8 @@ fn initial_upstream_input_responses_refuse_malformed_maps_and_nested_destination
 #[test]
 fn invalid_initial_upstream_answer_is_reasked_without_a_completed_tool_error() {
     let mut admitted = admitted();
-    admitted.initial_input_responses = Some(json!({"user_name":12345}));
-    admitted.capabilities = json!({"elicitation":{"form":{}}});
+    admitted.initial_input_responses = Some(crate::raw::Raw::of(&json!({"user_name":12345})));
+    admitted.capabilities = crate::raw::Raw::of(&json!({"elicitation":{"form":{}}}));
     let mut def = section().servers["fs"].clone();
     def.grants.elicitation = true;
     let far = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"user_name":{"method":"elicitation/create","params":{"mode":"form","message":"What is your name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}"#;
@@ -1844,7 +1860,7 @@ fn schema_plan_built_once_per_generation() {
     let call = |entry: &ToolEntry| {
         let mut call = admitted();
         call.entry = entry.clone();
-        call.arguments = json!({"x-a": "v", "y-b": "w"});
+        call.arguments = crate::raw::Raw::of(&json!({"x-a": "v", "y-b": "w"}));
         let judged = judge_arguments(Admission::Go(call), &mut |_, _| {
             Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
         });

@@ -442,7 +442,7 @@ impl Call {
             match self.revision {
                 Some(revision) if !body.is_empty() => {
                     let id = match &self.disposition {
-                        Some(Disposition::Request { id, .. }) => id.clone(),
+                        Some(Disposition::Request { id, .. }) => id.to_value(),
                         _ => Value::new(),
                     };
                     let lowered = crate::line_flow::lowered(&body, revision, &id);
@@ -810,7 +810,7 @@ impl Plane for Mcp {
         let Some(def) = member_def(self, member, target.base_path.get()) else {
             return wire::attempt(out, plane::ATT_DECLINE, plane::FC_NONE, 0, "no such member");
         };
-        let continuation = admitted.relay.as_ref().map(|r| r.continuation.clone());
+        let continuation = admitted.relay.as_ref().map(|r| r.continuation.to_value());
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
@@ -925,6 +925,7 @@ impl Plane for Mcp {
         else {
             return Err(refuse("this request holds no call to rewrite"));
         };
+        let id = &id.to_value();
         if admitted.relay.is_some() || !admitted.entry.ask_caller.is_empty() {
             return Err(refuse("a call in an ask exchange is not rewritten"));
         }
@@ -1586,6 +1587,7 @@ impl Mcp {
         let Some(Disposition::Request { row, id }) = call.disposition.clone() else {
             return Ok(());
         };
+        let id = id.to_value();
         if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
             return self.task_gather(call, out, row.op, &id);
         }
@@ -1894,7 +1896,7 @@ impl Mcp {
     /// The `ui://` read refused (`403`).
     fn apps_refused(s: &mut Call, out: &mut Out<'_>, why: &str) -> Result<(), Fail> {
         let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
+            Some(Disposition::Request { id, .. }) => id.to_value(),
             _ => Value::new(),
         };
         s.apps = None;
@@ -2006,7 +2008,7 @@ impl Mcp {
             return Err(Fail::unsupported());
         }
         let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
+            Some(Disposition::Request { id, .. }) => id.to_value(),
             _ => Value::new(),
         };
         let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(&def.apps);
@@ -2058,7 +2060,7 @@ impl Mcp {
         }
         let raw = std::mem::take(&mut s.raw);
         let sent = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
+            Some(Disposition::Request { id, .. }) => id.to_value(),
             _ => Value::new(),
         };
         self.apps_finish(s, &raw, &sent, out)
@@ -2096,7 +2098,7 @@ impl Mcp {
             return Self::apps_refused(s, out, FAILED);
         };
         let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
+            Some(Disposition::Request { id, .. }) => id.to_value(),
             _ => Value::new(),
         };
         let Some(cfg) = self.section.servers.get(&mapping.server).map(|d| &d.apps) else {
@@ -2193,8 +2195,13 @@ impl Mcp {
                 Ok((200, done.body))
             }
             Err(why) => {
-                let refusal =
-                    crate::call::error(403, &admitted.id, crate::codec::CODE_REFUSED, why, None);
+                let refusal = crate::call::error(
+                    403,
+                    &admitted.id.to_value(),
+                    crate::codec::CODE_REFUSED,
+                    why,
+                    None,
+                );
                 Ok((refusal.status, refusal.body()))
             }
         }
@@ -2270,7 +2277,7 @@ impl Mcp {
             return Ok(());
         };
         let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
+            Some(Disposition::Request { id, .. }) => id.to_value(),
             _ => Value::new(),
         };
         let Some(answered) = crate::connect::read_answer(bytes, 0) else {
@@ -2310,6 +2317,7 @@ impl Mcp {
         let Disposition::Request { row, id } = &disposition else {
             return Ok(());
         };
+        let id = &id.to_value();
         if row.op == OP_SUBSCRIPTIONS_LISTEN {
             return self.listen_open(h, s, out);
         }
@@ -2354,7 +2362,7 @@ impl Mcp {
                 Answer::Far => {
                     let refusal = Refusal {
                         status: 501,
-                        id: Some(id.clone()),
+                        id: Some(crate::raw::Raw::of(&id)),
                         code: crate::codec::CODE_METHOD_NOT_FOUND,
                         message: crate::cold::owned!(
                             "Method `{}` is not served by this build of the MCP plane.",
@@ -2553,6 +2561,7 @@ impl Mcp {
         let Some(Disposition::Request { id, .. }) = s.disposition.clone() else {
             return Ok(());
         };
+        let id = id.to_value();
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| {
             crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
@@ -2645,6 +2654,7 @@ impl Mcp {
         let Some(Disposition::Request { id, .. }) = s.disposition.clone() else {
             return Ok(());
         };
+        let id = id.to_value();
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| {
             crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
@@ -2711,10 +2721,9 @@ impl Mcp {
             }
             Admission::Go(admitted) => {
                 let creates = s.task.is_none()
-                    && admitted
-                        .entry
-                        .task_support
-                        .creates_task(crate::call::client_declares_tasks(&admitted.capabilities));
+                    && admitted.entry.task_support.creates_task(
+                        crate::call::client_declares_tasks(&admitted.capabilities.to_value()),
+                    );
                 if creates {
                     return self.task_create(h, s, admitted, out);
                 }
@@ -2880,8 +2889,7 @@ impl Mcp {
         let responses = admitted
             .relay
             .as_ref()
-            .and_then(|r| r.continuation.get("inputResponses"))
-            .cloned();
+            .and_then(|r| r.continuation.to_value().get("inputResponses").cloned());
         let replies = child_replies(child, responses.as_ref());
         if let Err(refusal) = judge_replies(&member, def, &replies) {
             let settled = crate::call::ask_refused(&admitted, &refusal);
@@ -2972,7 +2980,7 @@ impl Mcp {
             return Ok(());
         };
         let id = Value::from(crate::cold::owned!("{}.{}", s.slot, s.round).as_str());
-        let continuation = admitted.relay.as_ref().map(|r| r.continuation.clone());
+        let continuation = admitted.relay.as_ref().map(|r| r.continuation.to_value());
         let Some(call) = outbound_program(&admitted, &member, &def, continuation.as_ref(), id)
         else {
             return wire::attempt(
@@ -3297,7 +3305,7 @@ impl Mcp {
             }
         };
         self.write_minted(s, out)?;
-        let body = crate::ask::relayed_result(&admitted.id, &result, &state);
+        let body = crate::ask::relayed_result(&admitted.id.to_value(), &result, &state);
         if s.parked.is_some() {
             self.hand_over(s, out, 200, &body)?;
             if let Some(parked) = s.parked.as_mut() {
@@ -3422,7 +3430,8 @@ impl Mcp {
                 match self.relay_state(h, s, admitted, &result, round, child) {
                     Ok(state) => {
                         self.write_minted(s, out)?;
-                        let body = crate::ask::relayed_result(&admitted.id, &result, &state);
+                        let body =
+                            crate::ask::relayed_result(&admitted.id.to_value(), &result, &state);
                         if s.parked.is_some() {
                             self.deliver(s, out, 200, &body)?;
                             if let Some(parked) = s.parked.as_mut() {
@@ -3530,7 +3539,7 @@ fn placeholder_state() -> AskState {
 
 fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
     let id = match &s.disposition {
-        Some(Disposition::Request { id, .. }) => id.clone(),
+        Some(Disposition::Request { id, .. }) => id.to_value(),
         _ => Value::new(),
     };
     crate::ask::AskRefusal::StateRejected(why).refusal(&id)

@@ -155,11 +155,11 @@ impl Call {
 }
 
 /// The refusal of a session that cannot serve this request.
-fn session_refusal(status: u32, id: Option<Value>) -> Refusal {
+fn session_refusal(status: u32, id: Option<&Value>) -> Refusal {
     if status == sessions::STATUS_BAD_REQUEST {
         Refusal {
             status,
-            id,
+            id: id.map(crate::raw::Raw::of),
             code: crate::codec::CODE_HEADER_MISMATCH,
             message: crate::cold::text(
                 "The `MCP-Protocol-Version` header does not name this session's revision.",
@@ -169,7 +169,7 @@ fn session_refusal(status: u32, id: Option<Value>) -> Refusal {
     } else {
         Refusal {
             status: sessions::STATUS_NOT_FOUND,
-            id,
+            id: id.map(crate::raw::Raw::of),
             code: crate::codec::CODE_INVALID_REQUEST,
             message: crate::cold::text("No such session: it is unknown, ended or expired."),
             data: None,
@@ -214,7 +214,7 @@ impl Mcp {
                 call.direct(
                     out,
                     sessions::STATUS_NOT_FOUND,
-                    &session_refusal(sessions::STATUS_NOT_FOUND, id).body(),
+                    &session_refusal(sessions::STATUS_NOT_FOUND, id.as_ref()).body(),
                 )?;
             }
             Arrival::Rejected(refusal) => call.refuse(out, &refusal)?,
@@ -288,13 +288,13 @@ impl Mcp {
         let discovery = crate::answer::discover(&self.catalogue, &Value::new(), &admit);
         let Some(body) = sessions::initialize_answer(&opening.id, &discovery, opening.revision)
         else {
-            return Self::unavailable(s, out, Some(opening.id));
+            return Self::unavailable(s, out, Some(&opening.id));
         };
         if !opening.mint {
             return s.answer(out, 200, &body);
         }
         let Ok(raw) = h.random::<16>() else {
-            return Self::unavailable(s, out, Some(opening.id));
+            return Self::unavailable(s, out, Some(&opening.id));
         };
         let id = sessions::hex(&raw);
         let mut rec = SessionRec::new(opening.revision, false);
@@ -322,10 +322,10 @@ impl Mcp {
     }
 
     /// A session that could not be opened.
-    fn unavailable(s: &mut Call, out: &mut Out<'_>, id: Option<Value>) -> Result<(), Fail> {
+    fn unavailable(s: &mut Call, out: &mut Out<'_>, id: Option<&Value>) -> Result<(), Fail> {
         let refusal = Refusal {
             status: 503,
-            id,
+            id: id.map(crate::raw::Raw::of),
             code: crate::codec::CODE_INTERNAL,
             message: crate::cold::text("A session could not be opened."),
             data: None,
@@ -473,7 +473,7 @@ impl Mcp {
 
     /// A session that cannot serve this request answers it plainly (never through the session's shape).
     fn session_refused(&self, s: &mut Call, status: u32, out: &mut Out<'_>) -> Result<(), Fail> {
-        let refusal = session_refusal(status, s.message_id());
+        let refusal = session_refusal(status, s.message_id().as_ref());
         s.direct(out, status, &refusal.body())
     }
 

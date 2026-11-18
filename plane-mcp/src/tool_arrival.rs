@@ -17,6 +17,7 @@ use busbar_contract::json::{JsonValueTrait as _, Value};
 
 use crate::checks::{check_request, STATUS};
 use crate::codec::CODE_METHOD_NOT_FOUND;
+use crate::raw::Raw;
 use crate::tool_ops::{self as ops, RpcMethodRow, Sender};
 
 /// The message a body that is not JSON is refused with.
@@ -30,26 +31,25 @@ pub const STATUS_NOT_FOUND: u32 = 404;
 pub struct Refusal {
     /// The status.
     pub status: u32,
-    /// The request id the body echoes, `None` = `null`.
-    pub id: Option<Value>,
+    /// The request id the body echoes, as written; `None` = `null`.
+    pub id: Option<Raw>,
     /// The JSON-RPC error code.
     pub code: i64,
     /// The sentence.
     pub message: String,
-    /// The `data` member, where it carries one.
-    pub data: Option<Value>,
+    /// The `data` member, as written, where it carries one.
+    pub data: Option<Raw>,
 }
 
 impl Refusal {
     /// The refusal as the wire carries it: the one JSON-RPC error envelope.
     #[must_use]
     pub fn body(&self) -> Vec<u8> {
-        let id = self.id.as_ref().map(crate::codec::json);
         busbar_contract::jsonrpc::error_bytes(
-            id.as_deref().unwrap_or(b"null"),
+            self.id.as_ref().map_or(&b"null"[..], Raw::as_bytes),
             self.code,
             &self.message,
-            self.data.as_ref().map(crate::codec::json).as_deref(),
+            self.data.as_ref().map(Raw::as_bytes),
         )
     }
 }
@@ -61,8 +61,8 @@ pub enum Disposition {
     Request {
         /// Its row in the vocabulary.
         row: &'static RpcMethodRow,
-        /// The request id.
-        id: Value,
+        /// The request id, as written.
+        id: Raw,
     },
     /// A notification: acknowledged, never answered.
     Notice {
@@ -79,7 +79,7 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
     use busbar_contract::jsonrpc::Envelope;
     let envelope = busbar_contract::jsonrpc::read(value).map_err(|invalid| Refusal {
         status: STATUS,
-        id: (!invalid.id.is_null()).then_some(invalid.id),
+        id: (!invalid.id.is_null()).then(|| crate::raw::Raw::of(&invalid.id)),
         code: invalid.code,
         message: crate::cold::fmt(format_args!("{}", invalid.message)),
         data: None,
@@ -87,7 +87,7 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
     if let Envelope::Request { id, method } = &envelope {
         let invalid = |message: &str| Refusal {
             status: STATUS,
-            id: Some(id.clone()),
+            id: Some(crate::raw::Raw::of(&id)),
             code: crate::codec::CODE_INVALID_PARAMS,
             message: crate::cold::text(message),
             data: None,
@@ -153,10 +153,10 @@ pub fn decide<'a>(value: Option<&Value>, field: impl Fn(&str) -> Option<&'a str>
     if let Err(refused) = check_request(value, &method, field) {
         return Disposition::Refused(Refusal {
             status: STATUS,
-            id: Some(id),
+            id: Some(crate::raw::Raw::of(&id)),
             code: refused.code,
             message: crate::cold::fmt(format_args!("{}", refused.message)),
-            data: refused.data,
+            data: refused.data.as_ref().map(crate::raw::Raw::of),
         });
     }
     let Some(row) = ops::method_row_for(&method).filter(|row| row.sender == Sender::Client) else {
@@ -165,13 +165,16 @@ pub fn decide<'a>(value: Option<&Value>, field: impl Fn(&str) -> Option<&'a str>
         ));
         return Disposition::Refused(Refusal {
             status: STATUS_NOT_FOUND,
-            id: Some(id),
+            id: Some(crate::raw::Raw::of(&id)),
             code: CODE_METHOD_NOT_FOUND,
             message,
             data: None,
         });
     };
-    Disposition::Request { row, id }
+    Disposition::Request {
+        row,
+        id: Raw::of(&id),
+    }
 }
 
 #[cfg(test)]

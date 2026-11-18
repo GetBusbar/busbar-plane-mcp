@@ -377,7 +377,13 @@ fn ambiguous(id: &Value, uri: &str, candidates: &[String]) -> Refusal {
         "candidates",
         crate::cold::value_of(candidates),
     );
-    error(409, id, CODE_REFUSED, message, Some(data))
+    error(
+        409,
+        id,
+        CODE_REFUSED,
+        message,
+        Some(crate::raw::Raw::of(&data)),
+    )
 }
 
 /// `resources/read`'s result. Members in byte order.
@@ -433,7 +439,7 @@ pub fn resources_read(
                     id,
                     CODE_INVALID_PARAMS,
                     message,
-                    Some(data),
+                    Some(crate::raw::Raw::of(&data)),
                 ));
             }
         },

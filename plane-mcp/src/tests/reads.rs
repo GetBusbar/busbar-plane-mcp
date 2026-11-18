@@ -117,7 +117,9 @@ fn a_resource_is_read_by_its_own_uri_and_two_reachable_approvals_are_named() {
     assert_eq!((both.status, both.code), (409, -32000));
     assert_eq!(
         both.data,
-        Some(json!({"reason": "resource_ambiguous", "candidates": ["db", "fs"]}))
+        Some(crate::raw::Raw::of(
+            &json!({"reason": "resource_ambiguous", "candidates": ["db", "fs"]})
+        ))
     );
 }
 
@@ -133,7 +135,7 @@ fn a_template_answers_after_the_concrete_approvals_and_contends_like_one() {
     let both = resources_read(&c, &json!(1), Some(&params), &everyone).expect_err("two");
     assert_eq!(both.status, 409);
     assert_eq!(
-        both.data.expect("data")["candidates"],
+        both.data.expect("data").to_value()["candidates"],
         json!(["db_file:///logs/{day}", "fs_file:///logs/{date}"])
     );
 }
@@ -167,16 +169,36 @@ fn nothing_reachable_is_not_found_and_a_missing_uri_is_invalid() {
         absent.message
     );
     assert_eq!(
-        r.data.as_ref().and_then(|d| d.get("uri")),
-        Some(&json!("file:///shared"))
+        r.data
+            .as_ref()
+            .map(crate::raw::Raw::to_value)
+            .and_then(|d| d.get("uri").cloned()),
+        Some(json!("file:///shared"))
     );
     assert_eq!(
-        absent.data.as_ref().and_then(|d| d.get("uri")),
-        Some(&json!("file:///absent"))
+        absent
+            .data
+            .as_ref()
+            .map(crate::raw::Raw::to_value)
+            .and_then(|d| d.get("uri").cloned()),
+        Some(json!("file:///absent"))
     );
     assert_eq!(
-        r.data.as_ref().unwrap().as_object().unwrap().len(),
-        absent.data.as_ref().unwrap().as_object().unwrap().len()
+        r.data
+            .as_ref()
+            .unwrap()
+            .to_value()
+            .as_object()
+            .unwrap()
+            .len(),
+        absent
+            .data
+            .as_ref()
+            .unwrap()
+            .to_value()
+            .as_object()
+            .unwrap()
+            .len()
     );
     let r = resources_read(&c, &json!(1), None, &everyone).expect_err("missing");
     assert_eq!((r.status, r.code), (400, -32602));
@@ -244,7 +266,10 @@ fn absent_and_ungranted_resources_use_current_invalid_params_and_echo_only_reque
         let refused = resources_read(&c, &json!(7), Some(&json!({"uri": uri})), &|_, _| false)
             .expect_err("not exposed");
         assert_eq!((refused.status, refused.code), (404, -32602));
-        assert_eq!(refused.data, Some(json!({"uri": uri})));
+        assert_eq!(
+            refused.data,
+            Some(crate::raw::Raw::of(&json!({"uri": uri})))
+        );
 
         assert_eq!(
             crate::adapt::lower_answer(&refused.body()),

@@ -47,7 +47,10 @@ fn a_streams_place_is_released_when_it_ends() {
 fn the_refusal_is_a_429_that_names_the_quota() {
     let refusal = refusal(Some(busbar_contract::json::json!(7)));
     assert_eq!(refusal.status, 429);
-    assert_eq!(refusal.data.as_ref().unwrap()["reason"], "stream_quota");
+    assert_eq!(
+        refusal.data.as_ref().unwrap().to_value()["reason"],
+        "stream_quota"
+    );
 }
 
 /// The instance-wide cap: once the instance holds its most, every owner's next stream is refused (503, the
@@ -67,7 +70,10 @@ fn the_instance_holds_at_most_its_cap_across_owners() {
     );
     let refused = streams.refusal_for("dave", Some(busbar_contract::json::json!(1)));
     assert_eq!(refused.status, 503);
-    assert_eq!(refused.data.as_ref().unwrap()["reason"], "stream_cap");
+    assert_eq!(
+        refused.data.as_ref().unwrap().to_value()["reason"],
+        "stream_cap"
+    );
     assert_eq!(streams.held(), 3, "none was ended for it");
     drop(a);
     assert_eq!(streams.held(), 2);
@@ -83,5 +89,8 @@ fn an_owner_at_its_quota_is_refused_in_the_quotas_words() {
         .collect();
     let refused = streams.refusal_for("alice", None);
     assert_eq!(refused.status, 429);
-    assert_eq!(refused.data.as_ref().unwrap()["reason"], "stream_quota");
+    assert_eq!(
+        refused.data.as_ref().unwrap().to_value()["reason"],
+        "stream_quota"
+    );
 }

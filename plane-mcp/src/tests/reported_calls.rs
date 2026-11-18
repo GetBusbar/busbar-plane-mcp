@@ -40,7 +40,7 @@ fn a_present_arguments_member_must_be_an_object_before_any_ask() {
         &everyone,
         &mut proceed,
     );
-    assert_eq!(go(admission).arguments, json!({}));
+    assert_eq!(go(admission).arguments.to_value(), json!({}));
 }
 
 #[test]
