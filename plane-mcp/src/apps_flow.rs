@@ -15,8 +15,28 @@
 use busbar_contract::json::{self, json, JsonValueMutTrait as _, JsonValueTrait as _, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::apps::{self, AppsCfg, Profile};
+use crate::apps::{self, AppsCfg, Profile, Written};
 use crate::client::jsonrpc::{parse_response_id, OutboundRequest, RpcOutcome};
+
+/// A tree is a document written out, for the `apps` readers that take the bytes: a caller that holds a tree
+/// is read through its bytes until it holds the bytes.
+impl Written for Value {
+    fn written(&self) -> std::borrow::Cow<'_, [u8]> {
+        std::borrow::Cow::Owned(crate::codec::json(self))
+    }
+}
+
+/// A policy's `_meta.ui` as the configuration reader hands it (whatever tree the reader builds), kept as
+/// the bytes a served document of the same members is written as: compact, keys in order.
+pub(crate) fn normalized_ui<'de, D>(deserializer: D) -> Result<crate::raw::Raw, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tree = Value::deserialize(deserializer)?;
+    let written = crate::codec::json(&tree);
+    let tree = crate::codec::wire_json::parse(&written).map_err(serde::de::Error::custom)?;
+    Ok(crate::raw::Raw::of(&tree))
+}
 
 /// What every published URI starts with.
 const PUBLIC_PREFIX: &str = "ui://busbar/";
@@ -132,16 +152,15 @@ pub(crate) fn project_list<'x>(
                 meta.remove(&"ui/resourceUri");
                 continue;
             }
-            let Some(mut ui) =
-                apps::tool_meta(listed.meta, listed.apps.allow_legacy_resource_meta)?
+            let Some(ui) = apps::tool_meta(listed.meta, listed.apps.allow_legacy_resource_meta)?
             else {
                 continue;
             };
-            if let Some(original) = ui
-                .get("resourceUri")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-            {
+            let original = apps::resource_uri(&ui).map(std::borrow::Cow::into_owned);
+            // The normalized `_meta.ui` joins the listing's tree here (the listing is a tree until the
+            // catalogue's answers are bytes).
+            let mut ui = crate::codec::wire_json::parse(ui.as_bytes()).unwrap_or_default();
+            if let Some(original) = original {
                 let uri = mapping_for(
                     &mut mappings,
                     principal,
@@ -236,6 +255,14 @@ pub(crate) fn rewrite_reply(
     })
 }
 
+/// The params of the `resources/read` (members in key order).
+#[derive(Serialize)]
+struct ReadParams<'a> {
+    #[serde(rename = "_meta")]
+    meta: std::collections::BTreeMap<&'static str, &'a crate::raw::Raw>,
+    uri: &'a str,
+}
+
 /// The `resources/read` of the member's own URI, stating the effective capability (`effective` = the caller's
 /// profile intersected with the member's configuration).
 pub(crate) fn read_request(
@@ -244,17 +271,19 @@ pub(crate) fn read_request(
     mapping: &Mapping,
     effective: &Profile,
 ) -> OutboundRequest {
-    let params = json!({
-        "uri": mapping.original,
-        "_meta": {
-            crate::codec::META_PROTOCOL_VERSION: crate::codec::PROTOCOL_VERSION,
-            crate::codec::META_CLIENT_CAPABILITIES: effective.capabilities(),
-        },
+    let version = crate::raw::Raw::of(&crate::codec::PROTOCOL_VERSION);
+    let capabilities = effective.capabilities();
+    let mut meta = std::collections::BTreeMap::new();
+    meta.insert(crate::codec::META_PROTOCOL_VERSION, &version);
+    meta.insert(crate::codec::META_CLIENT_CAPABILITIES, &capabilities);
+    let params = crate::codec::json(&ReadParams {
+        meta,
+        uri: &mapping.original,
     });
     let body = busbar_contract::jsonrpc::request_bytes(
         &crate::codec::json(id),
         "resources/read",
-        Some(&crate::codec::json(&params)),
+        Some(&params),
     );
     let mut request = OutboundRequest::default();
     crate::client::jsonrpc::envelope(
@@ -296,8 +325,9 @@ pub(crate) fn finish_read_as(
     let RpcOutcome::Result(result) = parse_response_id(&body, sent) else {
         return Err("UI resource returned an invalid result.".into());
     };
-    let mut result = result.to_value();
-    apps::resource_result(&mut result, &mapping.original, published, cfg)?;
+    let result = apps::resource_result(&result, &mapping.original, published, cfg)?;
+    // The catalogue's answers are trees: the judged result joins one here.
+    let result = crate::codec::wire_json::parse(result.as_bytes()).unwrap_or_default();
     Ok(crate::catalogue::complete(
         id,
         crate::catalogue::cache_hints(result),

@@ -3,19 +3,53 @@
 
 //! MCP Apps 2026-01-26 gateway policy. Rendering and app/model origin enforcement belong to
 //! the authenticated downstream host. Nothing in this module treats visibility as identity.
+//!
+//! No JSON tree is built here: a document is read as the bytes it is written as (`ask::read`) and
+//! what is answered is written once, its members in key order, each kept member as its bytes.
 use base64::Engine as _;
 #[cfg(test)]
-use busbar_contract::json::json;
 use busbar_contract::json::{
-    JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
+    json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ask::read::{
+    canonical, elements, is_empty_object, is_object, map_of, member, members, owned_text, text,
+    Verbatim,
+};
+use crate::raw::Raw;
+
 pub(crate) const EXTENSION: &str = "io.modelcontextprotocol/ui";
 pub(crate) const MIME: &str = "text/html;profile=mcp-app";
 pub(crate) const SPEC: &str = "2026-01-26";
+
+/// A JSON document a caller holds, read here as the bytes the facade writes for it: a [`Raw`] is
+/// those bytes, a tree is written out (the caller's tree goes when the caller holds bytes).
+pub(crate) trait Written {
+    /// The document's written bytes.
+    fn written(&self) -> Cow<'_, [u8]>;
+}
+
+impl Written for [u8] {
+    fn written(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl Written for Raw {
+    fn written(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(self.as_bytes())
+    }
+}
+
+/// `{}`.
+#[derive(Serialize)]
+struct EmptyObject {}
+
+/// The one UI type a member supports unless its configuration names others.
+static DEFAULT_MIME_TYPES: [Cow<'static, str>; 1] = [Cow::Borrowed(MIME)];
 
 /// Per-member Apps opt-in. The gateway implements HTTP relay, not a browser sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -26,7 +60,7 @@ pub struct AppsCfg {
     /// Pinned extension version.
     pub spec_version: Cow<'static, str>,
     /// Supported UI types; intersected with the downstream session's advertised types.
-    pub mime_types: Vec<String>,
+    pub mime_types: Cow<'static, [Cow<'static, str>]>,
     /// Maximum decoded HTML bytes per resource response.
     pub max_resource_bytes: usize,
     /// Explicit compatibility adapter for deprecated `_meta["ui/resourceUri"]`.
@@ -39,7 +73,7 @@ impl Default for AppsCfg {
         Self {
             enabled: false,
             spec_version: Cow::Borrowed(SPEC),
-            mime_types: vec![MIME.into()],
+            mime_types: Cow::Borrowed(&DEFAULT_MIME_TYPES),
             max_resource_bytes: 1_048_576,
             allow_legacy_resource_meta: false,
             resources: BTreeMap::new(),
@@ -54,17 +88,23 @@ pub struct ResourcePolicy {
     #[serde(default)]
     pub digest: Option<String>,
     /// Exact `_meta.ui` security metadata approved by the operator; absent means `{}`.
-    #[serde(default = "empty_object")]
-    pub ui: Value,
+    #[serde(
+        default = "empty_object",
+        deserialize_with = "crate::apps_flow::normalized_ui"
+    )]
+    pub ui: Raw,
 }
-fn empty_object() -> Value {
-    crate::cold::empty_object()
+fn empty_object() -> Raw {
+    Raw::of(&EmptyObject {})
 }
 impl AppsCfg {
     pub(crate) fn validate(&self) -> Result<(), String> {
+        let mut mime_types_ok = !self.mime_types.is_empty();
+        for mime in &*self.mime_types {
+            mime_types_ok &= *mime == MIME;
+        }
         if self.spec_version != SPEC
-            || self.mime_types.is_empty()
-            || self.mime_types.iter().any(|m| m != MIME)
+            || !mime_types_ok
             || !(1..=8 * 1024 * 1024).contains(&self.max_resource_bytes)
         {
             return Err("apps: unsupported version, MIME type or resource byte bound".into());
@@ -74,7 +114,7 @@ impl AppsCfg {
         }
         for (uri, policy) in &self.resources {
             validate_uri(uri)?;
-            security_metadata(&policy.ui)?;
+            security_metadata(policy.ui.as_bytes())?;
             if policy.digest.as_ref().is_some_and(|d| {
                 !d.strip_prefix("sha256:")
                     .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -87,29 +127,63 @@ impl AppsCfg {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub(crate) struct Profile(pub BTreeSet<String>);
+pub(crate) struct Profile(pub BTreeSet<Cow<'static, str>>);
+
+/// `{"extensions": {EXTENSION: {"mimeTypes": [..]}}}` (members in key order).
+#[derive(Serialize)]
+struct Capabilities<'a> {
+    extensions: BTreeMap<&'static str, MimeTypes<'a>>,
+}
+
+/// An extension's declaration.
+#[derive(Serialize)]
+struct MimeTypes<'a> {
+    #[serde(rename = "mimeTypes")]
+    mime_types: &'a BTreeSet<Cow<'static, str>>,
+}
+
 impl Profile {
-    pub(crate) fn parse(capabilities: Option<&Value>) -> Result<Self, String> {
-        let Some(extension) = capabilities
-            .and_then(|v| v.get("extensions"))
-            .and_then(|v| v.get(EXTENSION))
+    pub(crate) fn parse(capabilities: Option<&(impl Written + ?Sized)>) -> Result<Self, String> {
+        let Some(capabilities) = capabilities else {
+            return Ok(Self::default());
+        };
+        let capabilities = capabilities.written();
+        let Some(extension) =
+            member(&capabilities, "extensions").and_then(|e| member(e, EXTENSION))
         else {
             return Ok(Self::default());
         };
-        let types = extension
-            .get("mimeTypes")
-            .and_then(Value::as_array)
-            .ok_or("Apps capability requires a mimeTypes array")?;
-        if types.len() > 16 {
+        let types = member(extension, "mimeTypes");
+        let count = types.and_then(|t| elements(t, |_| {}));
+        let Some(count) = count else {
+            return Err("Apps capability requires a mimeTypes array".into());
+        };
+        if count > 16 {
             return Err("Too many Apps MIME types".into());
         }
         let mut result = BTreeSet::new();
-        for mime in types {
-            let mime = mime
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 128)
-                .ok_or("Invalid Apps MIME type")?;
-            result.insert(mime.into());
+        let mut valid = true;
+        elements(types.unwrap_or_default(), |element| {
+            match text(element).filter(|s| !s.is_empty() && s.len() <= 128) {
+                Some(mime) => {
+                    // The supported type is the static one; any other is read out as owned text.
+                    result.insert(if mime == MIME {
+                        Cow::Borrowed(MIME)
+                    } else {
+                        match owned_text(element) {
+                            Some(owned) => owned,
+                            None => {
+                                valid = false;
+                                return;
+                            }
+                        }
+                    });
+                }
+                None => valid = false,
+            }
+        });
+        if !valid {
+            return Err("Invalid Apps MIME type".into());
         }
         Ok(Self(result))
     }
@@ -127,12 +201,18 @@ impl Profile {
     pub(crate) fn enabled(&self) -> bool {
         self.0.contains(MIME)
     }
-    pub(crate) fn capabilities(&self) -> Value {
+    pub(crate) fn capabilities(&self) -> Raw {
         if self.0.is_empty() {
-            crate::cold::empty_object()
-        } else {
-            crate::cold::apps_capabilities(&self.0)
+            return empty_object();
         }
+        let mut extensions = BTreeMap::new();
+        extensions.insert(
+            EXTENSION,
+            MimeTypes {
+                mime_types: &self.0,
+            },
+        );
+        Raw::of(&Capabilities { extensions })
     }
 }
 
@@ -154,206 +234,310 @@ pub(crate) fn validate_uri(uri: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `resourceUri` of a normalized `_meta.ui`, when it has one.
+pub(crate) fn resource_uri(ui: &Raw) -> Option<Cow<'_, str>> {
+    member(ui.as_bytes(), "resourceUri").and_then(text)
+}
+
 /// Validate and normalize only the declared metadata location; arbitrary strings are never rewritten.
-pub(crate) fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Value>, String> {
+/// The normalized `_meta.ui`: its members in key order, `resourceUri` the deprecated flat key's when
+/// the object names none, `visibility` the sorted set of what it names (both when it names none).
+pub(crate) fn tool_meta(meta: Option<&impl Written>, legacy: bool) -> Result<Option<Raw>, String> {
     let Some(meta) = meta else {
         return Ok(None);
     };
-    let obj = meta.as_object().ok_or("Tool _meta must be an object")?;
-    let flat = obj.get(&"ui/resourceUri");
+    let meta = meta.written();
+    if !is_object(&meta) {
+        return Err("Tool _meta must be an object".into());
+    }
+    let flat = member(&meta, "ui/resourceUri");
     if flat.is_some() && !legacy {
         return Err("Deprecated UI metadata requires explicit compatibility opt-in".into());
     }
-    let mut ui = obj.get(&"ui").cloned();
-    if ui.as_ref().is_some_and(|v| !v.is_object()) {
+    let ui = member(&meta, "ui");
+    if ui.is_some_and(|v| !is_object(v)) {
         return Err("Tool _meta.ui must be an object".into());
     }
-    if let Some(flat) = flat {
-        let uri = flat
-            .as_str()
-            .ok_or("Deprecated UI resourceUri must be a string")?;
-        if let Some(current) = ui.as_ref().and_then(|u| u.get("resourceUri")) {
-            if current != flat {
-                return Err("Conflicting UI resource URIs".into());
-            }
-        } else {
-            ui.get_or_insert_with(empty_object)["resourceUri"] = Value::from(uri);
-        }
-    }
-    let Some(mut ui) = ui else {
-        return Ok(None);
+    let flat_text = match flat {
+        Some(flat) => Some(text(flat).ok_or("Deprecated UI resourceUri must be a string")?),
+        None => None,
     };
-    let obj = ui
-        .as_object_mut()
-        .ok_or("Tool _meta.ui must be an object")?;
-    if let Some(uri) = obj.get(&"resourceUri") {
-        validate_uri(uri.as_str().ok_or("UI resourceUri must be a string")?)?;
-    }
-    let visibility = obj
-        .entry("visibility")
-        .or_insert_with(crate::cold::default_visibility);
-    let values = visibility
-        .as_array()
-        .ok_or("UI visibility must be an array")?;
-    let mut normalized: BTreeSet<&'static str> = BTreeSet::new();
-    for value in values {
-        let v = match value.as_str() {
-            Some("model") => "model",
-            Some("app") => "app",
-            _ => return Err("Invalid UI visibility".into()),
-        };
-        if !normalized.insert(v) {
-            return Err("Duplicate UI visibility".into());
+    let own_uri = ui.and_then(|u| member(u, "resourceUri"));
+    if let (Some(flat), Some(current)) = (&flat_text, own_uri) {
+        if text(current).as_deref() != Some(&**flat) {
+            return Err("Conflicting UI resource URIs".into());
         }
     }
-    *visibility = crate::cold::value_of(&normalized);
-    Ok(Some(ui))
+    let flat_raw = flat_text.as_deref().map(|t| Raw::of(&t));
+    if ui.is_none() && flat_raw.is_none() {
+        return Ok(None);
+    }
+    let uri = own_uri.or_else(|| flat_raw.as_ref().map(Raw::as_bytes));
+    if let Some(uri) = uri {
+        validate_uri(&text(uri).ok_or("UI resourceUri must be a string")?)?;
+    }
+    let mut normalized: BTreeSet<&'static str> = BTreeSet::new();
+    match ui.and_then(|u| member(u, "visibility")) {
+        Some(values) => {
+            let mut verdict = Ok(());
+            let array = elements(values, |value| {
+                if verdict.is_err() {
+                    return;
+                }
+                let kept = match text(value).as_deref() {
+                    Some("model") => "model",
+                    Some("app") => "app",
+                    _ => {
+                        verdict = Err("Invalid UI visibility");
+                        return;
+                    }
+                };
+                if !normalized.insert(kept) {
+                    verdict = Err("Duplicate UI visibility");
+                }
+            });
+            if array.is_none() {
+                return Err("UI visibility must be an array".into());
+            }
+            verdict?;
+        }
+        None => {
+            normalized.extend(["model", "app"]);
+        }
+    }
+    let visibility = Raw::of(&normalized);
+    let mut members = ui.map(map_of).unwrap_or_default();
+    if own_uri.is_none() {
+        if let Some(flat) = &flat_raw {
+            members.insert(Cow::Borrowed("resourceUri"), Verbatim(flat.as_bytes()));
+        }
+    }
+    members.insert(Cow::Borrowed("visibility"), Verbatim(visibility.as_bytes()));
+    Ok(Some(Raw::of(&members)))
 }
-/// Whether a tool's UI metadata makes it visible to the app that renders it (`visibility` names `app`); a tool
-/// with no UI metadata, or malformed metadata, is not an app's.
-pub(crate) fn app_visible(meta: Option<&Value>) -> bool {
-    tool_meta(meta, true).is_ok_and(|ui| {
-        ui.is_some_and(|ui| {
-            ui["visibility"]
-                .as_array()
-                .is_some_and(|v| v.iter().any(|v| v == "app"))
-        })
+
+/// Whether a normalized `_meta.ui` lists `who` in its `visibility`.
+fn lists(ui: &Raw, who: &str) -> bool {
+    member(ui.as_bytes(), "visibility").is_some_and(|values| {
+        let mut listed = false;
+        elements(values, |value| {
+            listed |= text(value).as_deref() == Some(who)
+        });
+        listed
     })
 }
 
-pub(crate) fn model_visible(meta: Option<&Value>, legacy: bool) -> bool {
-    tool_meta(meta, legacy).is_ok_and(|ui| {
-        ui.is_none_or(|ui| {
-            ui["visibility"]
-                .as_array()
-                .is_some_and(|v| v.iter().any(|v| v == "model"))
-        })
-    })
+/// Whether a tool's UI metadata makes it visible to the app that renders it (`visibility` names `app`); a tool
+/// with no UI metadata, or malformed metadata, is not an app's.
+pub(crate) fn app_visible(meta: Option<&impl Written>) -> bool {
+    tool_meta(meta, true).is_ok_and(|ui| ui.is_some_and(|ui| lists(&ui, "app")))
+}
+
+pub(crate) fn model_visible(meta: Option<&impl Written>, legacy: bool) -> bool {
+    tool_meta(meta, legacy).is_ok_and(|ui| ui.is_none_or(|ui| lists(&ui, "model")))
+}
+
+/// What an Apps approval digest is taken over (members in key order; the digest is taken over the
+/// canonical form, so the order is not part of it).
+#[derive(Serialize)]
+struct ApprovalBody<'a> {
+    description: &'a str,
+    #[serde(rename = "inputSchema")]
+    input_schema: Verbatim<'a>,
+    meta: Verbatim<'a>,
+    name: &'a str,
+    ui: Verbatim<'a>,
+    version: &'static str,
 }
 
 /// Apps approvals have a domain-separated digest. Legacy tools retain their existing digest.
 pub(crate) fn digest(
     name: &str,
     description: &str,
-    schema: &Value,
-    meta: Option<&Value>,
+    schema: &impl Written,
+    meta: Option<&impl Written>,
     legacy: bool,
 ) -> Result<String, String> {
+    let schema = schema.written();
     let Some(ui) = tool_meta(meta, legacy)? else {
-        return Ok(crate::trust::tool_digest(name, description, schema));
+        // `trust::tool_digest`: the name, the description and the canonical schema, each
+        // length-framed, hashed as they are written.
+        let mut canon_len = 0;
+        canonical(&schema, &mut |part| canon_len += part.len());
+        let mut context = busbar_contract::crypto::Sha256::new();
+        for part in [name.as_bytes(), description.as_bytes()] {
+            context.update(&(part.len() as u64).to_be_bytes());
+            context.update(part);
+        }
+        context.update(&(canon_len as u64).to_be_bytes());
+        canonical(&schema, &mut |part| context.update(part));
+        return Ok(crate::cold::fmt(format_args!(
+            "sha256:{}",
+            crate::ask::Hex(&context.finish())
+        )));
     };
-    let mut normalized = meta.cloned().unwrap_or_else(empty_object);
-    normalized
-        .as_object_mut()
-        .expect("validated metadata")
-        .remove(&"ui/resourceUri");
-    normalized["ui"] = ui.clone();
-    let body = crate::cold::apps_digest_body(name, description, schema, &ui, &normalized);
+    let meta = meta.map(Written::written);
+    let mut normalized = meta.as_deref().map(map_of).unwrap_or_default();
+    normalized.remove("ui/resourceUri");
+    normalized.insert(Cow::Borrowed("ui"), Verbatim(ui.as_bytes()));
+    let normalized = Raw::of(&normalized);
+    let body = Raw::of(&ApprovalBody {
+        description,
+        input_schema: Verbatim(&schema),
+        meta: Verbatim(normalized.as_bytes()),
+        name,
+        ui: Verbatim(ui.as_bytes()),
+        version: "busbar-mcp-apps-v1",
+    });
+    let mut context = busbar_contract::crypto::Sha256::new();
+    canonical(body.as_bytes(), &mut |part| context.update(part));
     Ok(crate::cold::fmt(format_args!(
         "sha256:{}",
-        busbar_contract::redacted::sha256_hex(crate::trust::canonical_json(&body).as_bytes())
+        crate::ask::Hex(&context.finish())
     )))
 }
 
-pub(crate) fn security_metadata(ui: &Value) -> Result<(), String> {
-    let obj = ui
-        .as_object()
-        .ok_or("Resource _meta.ui must be an object")?;
-    for (key, value) in obj {
-        match key {
-            "csp" => {
-                let csp = value.as_object().ok_or("UI CSP must be an object")?;
-                for (key, domains) in csp {
-                    if !matches!(
-                        key,
-                        "connectDomains" | "resourceDomains" | "frameDomains" | "baseUriDomains"
-                    ) {
-                        return Err("Unknown CSP directive".into());
-                    }
-                    let domains = domains
-                        .as_array()
-                        .filter(|v| v.len() <= 64)
-                        .ok_or("CSP domains must be a bounded array")?;
-                    for domain in domains {
-                        let domain = domain.as_str().ok_or("CSP origin must be a string")?;
-                        let parsed = url::Url::parse(domain).map_err(|_| "Invalid CSP origin")?;
-                        if !matches!(parsed.scheme(), "https" | "wss")
-                            || parsed.host_str().is_none()
-                            || !parsed.username().is_empty()
-                            || parsed.password().is_some()
-                            || parsed.query().is_some()
-                            || parsed.fragment().is_some()
-                            || parsed.path() != "/"
-                            || domain.contains(['*', '\'', ';'])
-                            || domain.chars().any(char::is_whitespace)
-                        {
-                            return Err("CSP domains must be exact HTTPS/WSS origins".into());
-                        }
-                    }
-                }
-            }
-            "permissions" => {
-                for (key, value) in value
-                    .as_object()
-                    .ok_or("UI permissions must be an object")?
-                {
-                    if !matches!(
-                        key,
-                        "camera" | "microphone" | "geolocation" | "clipboardWrite"
-                    ) || value.as_object().is_none_or(|v| !v.is_empty())
-                    {
-                        return Err("Invalid UI permission".into());
-                    }
-                }
-            }
-            "domain" => {
-                let domain = value.as_str().ok_or("UI domain must be a string")?;
-                let u = url::Url::parse(domain).map_err(|_| "Invalid UI domain")?;
-                if u.scheme() != "https"
-                    || u.host_str().is_none()
-                    || !u.username().is_empty()
-                    || u.password().is_some()
-                    || u.query().is_some()
-                    || u.fragment().is_some()
-                    || u.path() != "/"
-                {
-                    return Err("Invalid UI domain".into());
-                }
-            }
-            "prefersBorder" if value.is_boolean() => {}
-            _ => return Err("Unknown or malformed UI security metadata".into()),
-        }
+/// Whether `url` is an exact origin of `schemes`: no userinfo, query, fragment or path.
+fn exact_origin(parsed: &url::Url) -> bool {
+    parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.path() == "/"
+}
+
+/// One origin of a CSP directive.
+fn csp_origin(domain: &[u8]) -> Result<(), &'static str> {
+    let domain = text(domain).ok_or("CSP origin must be a string")?;
+    let parsed = url::Url::parse(&domain).map_err(|_| "Invalid CSP origin")?;
+    if !matches!(parsed.scheme(), "https" | "wss")
+        || !exact_origin(&parsed)
+        || domain.contains(['*', '\'', ';'])
+        || domain.chars().any(char::is_whitespace)
+    {
+        return Err("CSP domains must be exact HTTPS/WSS origins");
     }
     Ok(())
 }
 
+/// One directive of `csp`.
+fn csp_directive(key: &str, domains: &[u8]) -> Result<(), &'static str> {
+    if !matches!(
+        key,
+        "connectDomains" | "resourceDomains" | "frameDomains" | "baseUriDomains"
+    ) {
+        return Err("Unknown CSP directive");
+    }
+    if !elements(domains, |_| {}).is_some_and(|n| n <= 64) {
+        return Err("CSP domains must be a bounded array");
+    }
+    let mut verdict = Ok(());
+    elements(domains, |domain| {
+        if verdict.is_ok() {
+            verdict = csp_origin(domain);
+        }
+    });
+    verdict
+}
+
+/// `csp`: an object of directives, each a bounded array of exact origins.
+fn csp(value: &[u8]) -> Result<(), &'static str> {
+    if !is_object(value) {
+        return Err("UI CSP must be an object");
+    }
+    let mut verdict = Ok(());
+    members(value, |key, domains| {
+        if verdict.is_ok() {
+            verdict = csp_directive(&key, domains);
+        }
+    });
+    verdict
+}
+
+/// `permissions`: an object of the four known names, each `{}`.
+fn permissions(value: &[u8]) -> Result<(), &'static str> {
+    if !is_object(value) {
+        return Err("UI permissions must be an object");
+    }
+    let mut verdict = Ok(());
+    members(value, |key, granted| {
+        if verdict.is_ok()
+            && (!matches!(
+                &*key,
+                "camera" | "microphone" | "geolocation" | "clipboardWrite"
+            ) || !is_empty_object(granted))
+        {
+            verdict = Err("Invalid UI permission");
+        }
+    });
+    verdict
+}
+
+/// `domain`: an exact HTTPS origin.
+fn domain(value: &[u8]) -> Result<(), &'static str> {
+    let domain = text(value).ok_or("UI domain must be a string")?;
+    let parsed = url::Url::parse(&domain).map_err(|_| "Invalid UI domain")?;
+    if parsed.scheme() != "https" || !exact_origin(&parsed) {
+        return Err("Invalid UI domain");
+    }
+    Ok(())
+}
+
+pub(crate) fn security_metadata(ui: &[u8]) -> Result<(), String> {
+    if !is_object(ui) {
+        return Err("Resource _meta.ui must be an object".into());
+    }
+    let mut verdict = Ok(());
+    members(ui, |key, value| {
+        if verdict.is_err() {
+            return;
+        }
+        verdict = match &*key {
+            "csp" => csp(value),
+            "permissions" => permissions(value),
+            "domain" => domain(value),
+            "prefersBorder" if value == b"true" || value == b"false" => Ok(()),
+            _ => Err("Unknown or malformed UI security metadata"),
+        };
+    });
+    verdict.map_err(crate::cold::text)
+}
+
+/// The served `result` of a `resources/read`, judged against the approved policy and rewritten: the
+/// one resource's `uri` the published one, its `_meta` marked mutable or not. Members of the objects
+/// it rewrites are written in key order, every other member as it came.
 pub(crate) fn resource_result(
-    result: &mut Value,
+    result: &Raw,
     original: &str,
     published: &str,
     cfg: &AppsCfg,
-) -> Result<(), String> {
+) -> Result<Raw, String> {
     let policy = cfg
         .resources
         .get(original)
         .ok_or("UI resource is not approved")?;
-    let contents = result
-        .get_mut("contents")
-        .and_then(Value::as_array_mut)
-        .filter(|v| v.len() == 1)
+    let mut only = None;
+    let count = member(result.as_bytes(), "contents").and_then(|c| elements(c, |e| only = Some(e)));
+    let content = only
+        .filter(|_| count == Some(1))
         .ok_or("UI read must return exactly one resource")?;
-    let content = &mut contents[0];
-    if content.get("uri").and_then(Value::as_str) != Some(original)
-        || content.get("mimeType").and_then(Value::as_str) != Some(MIME)
-    {
+    let uri_ok = member(content, "uri")
+        .and_then(text)
+        .is_some_and(|u| u == original);
+    let mime_ok = member(content, "mimeType")
+        .and_then(text)
+        .is_some_and(|m| m == MIME);
+    if !(uri_ok && mime_ok) {
         return Err("UI read returned an unexpected URI or MIME type".into());
     }
-    let text = content.get("text").map(Value::as_str);
-    let blob = content.get("blob").map(Value::as_str);
-    let bytes: std::borrow::Cow<'_, [u8]> = match (text, blob) {
-        (Some(Some(text)), None) if text.len() <= cfg.max_resource_bytes => {
-            std::borrow::Cow::Borrowed(text.as_bytes())
-        }
+    let html = member(content, "text").map(text);
+    let blob = member(content, "blob").map(text);
+    let bytes: Cow<'_, [u8]> = match (html, blob) {
+        (Some(Some(html)), None) if html.len() <= cfg.max_resource_bytes => match html {
+            Cow::Borrowed(html) => Cow::Borrowed(html.as_bytes()),
+            Cow::Owned(html) => Cow::Owned(html.into_bytes()),
+        },
         (None, Some(Some(blob)))
             if blob.len()
                 <= cfg
@@ -362,9 +546,9 @@ pub(crate) fn resource_result(
                     .div_ceil(3)
                     .saturating_add(4) =>
         {
-            std::borrow::Cow::Owned(
+            Cow::Owned(
                 base64::engine::general_purpose::STANDARD
-                    .decode(blob)
+                    .decode(&*blob)
                     .map_err(|_| "Invalid UI base64")?,
             )
         }
@@ -374,13 +558,13 @@ pub(crate) fn resource_result(
         return Err("UI HTML is oversized or not UTF-8".into());
     }
     // The served metadata is judged in place; an absent `_meta.ui` is `{}`.
-    let ui = content.get("_meta").and_then(|m| m.get("ui"));
-    let drifted = match ui {
+    let served = member(content, "_meta");
+    let drifted = match served.and_then(|m| member(m, "ui")) {
         Some(ui) => {
             security_metadata(ui)?;
-            *ui != policy.ui
+            ui != policy.ui.as_bytes()
         }
-        None => policy.ui.as_object().is_none_or(|o| !o.is_empty()),
+        None => !is_empty_object(policy.ui.as_bytes()),
     };
     if drifted {
         return Err("UI security metadata drifted from its approved policy".into());
@@ -392,15 +576,24 @@ pub(crate) fn resource_result(
     {
         return Err("UI resource content digest drifted".into());
     }
-    content["uri"] = published.into();
-    if content.get("_meta").is_some_and(|m| !m.is_object()) {
+    if served.is_some_and(|m| !is_object(m)) {
         return Err("UI resource metadata must be an object".into());
     }
-    if content.get("_meta").is_none() {
-        content["_meta"] = crate::cold::empty_object();
-    }
-    content["_meta"]["io.busbar/mutable"] = policy.digest.is_none().into();
-    Ok(())
+    let published = Raw::of(&published);
+    let mutable = Raw::of(&policy.digest.is_none());
+    let mut meta = served.map(map_of).unwrap_or_default();
+    meta.insert(
+        Cow::Borrowed("io.busbar/mutable"),
+        Verbatim(mutable.as_bytes()),
+    );
+    let meta = Raw::of(&meta);
+    let mut kept = map_of(content);
+    kept.insert(Cow::Borrowed("uri"), Verbatim(published.as_bytes()));
+    kept.insert(Cow::Borrowed("_meta"), Verbatim(meta.as_bytes()));
+    let contents = Raw::of(&[Verbatim(Raw::of(&kept).as_bytes())]);
+    let mut rewritten = map_of(result.as_bytes());
+    rewritten.insert(Cow::Borrowed("contents"), Verbatim(contents.as_bytes()));
+    Ok(Raw::of(&rewritten))
 }
 
 /// Whether `expected` is `sha256:` then the lower-case hex SHA-256 of `bytes`, compared in place.

@@ -6,7 +6,7 @@
 //! `upstream_credentials` are reserved at the section level as on every plane. A published wire
 //! name resolves to exactly one `(server, tool)`, enforced by [`validate_published_names`].
 
-use busbar_contract::json::{json, JsonValueTrait as _, Value};
+use busbar_contract::json::{json, Value};
 use busbar_contract::{config::UpstreamCreds, section::split_section};
 
 use serde::{Deserialize, Serialize};
@@ -1197,8 +1197,8 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
             {
                 return Err(format!("{at}: Apps approval requires the versioned definition and metadata digest {expected}"));
             }
-            if let Some(uri) = ui.get("resourceUri").and_then(Value::as_str) {
-                if !def.apps.resources.contains_key(uri) {
+            if let Some(uri) = crate::apps::resource_uri(&ui) {
+                if !def.apps.resources.contains_key(&*uri) {
                     return Err(format!(
                         "{at}: UI resource requires an apps.resources policy"
                     ));

@@ -65,42 +65,6 @@ pub(crate) fn object2(k1: &str, v1: Value, k2: &str, v2: Value) -> Value {
     Value::from(map)
 }
 
-/// The Apps capability a session advertises: `{"extensions": {EXTENSION: {"mimeTypes": [...]}}}`.
-#[cold]
-#[inline(never)]
-pub(crate) fn apps_capabilities(mime_types: &std::collections::BTreeSet<String>) -> Value {
-    let types = object1("mimeTypes", value_of(mime_types));
-    let extension = object1(crate::apps::EXTENSION, types);
-    object1("extensions", extension)
-}
-
-/// `["model", "app"]`: a tool UI's visibility when its metadata names none.
-#[cold]
-#[inline(never)]
-pub(crate) fn default_visibility() -> Value {
-    value_of(&["model", "app"])
-}
-
-/// The body an Apps tool approval digest is taken over.
-#[cold]
-#[inline(never)]
-pub(crate) fn apps_digest_body(
-    name: &str,
-    description: &str,
-    schema: &Value,
-    ui: &Value,
-    meta: &Value,
-) -> Value {
-    let mut map = Map::new();
-    map.insert("version", string("busbar-mcp-apps-v1"));
-    map.insert("name", string(name));
-    map.insert("description", string(description));
-    map.insert("inputSchema", schema.clone());
-    map.insert("ui", ui.clone());
-    map.insert("meta", meta.clone());
-    Value::from(map)
-}
-
 /// The `notifications/resources/updated` frame for `uri`.
 #[cold]
 #[inline(never)]
@@ -110,6 +74,23 @@ pub(crate) fn resource_updated(uri: &str) -> Value {
     map.insert("method", string("notifications/resources/updated"));
     map.insert("params", object1("uri", string(uri)));
     Value::from(map)
+}
+
+/// The params of an `initialize` request (members in key order).
+#[derive(Serialize)]
+struct InitializeParams<'a> {
+    capabilities: &'a crate::raw::Raw,
+    #[serde(rename = "clientInfo")]
+    client_info: ClientInfo<'a>,
+    #[serde(rename = "protocolVersion")]
+    protocol_version: &'a str,
+}
+
+/// The sender of an `initialize` request.
+#[derive(Serialize)]
+struct ClientInfo<'a> {
+    name: &'static str,
+    version: &'a str,
 }
 
 /// The params of an `initialize` request, as the bytes written: the capabilities this side declares
@@ -122,16 +103,16 @@ pub(crate) fn initialize_params(
     declared: Option<&[u8]>,
     client_version: &str,
 ) -> Vec<u8> {
-    let declared = declared.and_then(|bytes| crate::codec::wire_json::parse(bytes).ok());
-    let apps = crate::apps::Profile::parse(declared.as_ref()).unwrap_or_default();
-    let mut info = Map::new();
-    info.insert("name", string("busbar"));
-    info.insert("version", string(client_version));
-    let mut map = Map::new();
-    map.insert("protocolVersion", string(protocol_version));
-    map.insert("capabilities", apps.capabilities());
-    map.insert("clientInfo", Value::from(info));
-    json::to_vec(&Value::from(map)).unwrap_or_default()
+    let apps = crate::apps::Profile::parse(declared).unwrap_or_default();
+    json::to_vec(&InitializeParams {
+        capabilities: &apps.capabilities(),
+        client_info: ClientInfo {
+            name: "busbar",
+            version: client_version,
+        },
+        protocol_version,
+    })
+    .unwrap_or_default()
 }
 
 /// `format!`, routed through [`fmt`]: the text is built in this module's cold fn from `format_args!`, so
@@ -212,4 +193,84 @@ pub(crate) fn channel_initialize(id: String, protocol_version: &str, version: &s
 #[inline(never)]
 pub(crate) fn channel_initialized(method: &str) -> Value {
     object2("jsonrpc", string("2.0"), "method", string(method))
+}
+
+/// A fresh ask state for `bind`'s request over `args_digest`, round `round`, standing `ttl_secs`
+/// (the bound request's names are copied in here: once per round of an exchange).
+#[cold]
+#[inline(never)]
+pub(crate) fn ask_state(
+    bind: crate::ask::Bind<'_>,
+    args_digest: &str,
+    round: u32,
+    nonce: String,
+    ttl_secs: u64,
+) -> crate::ask::AskState {
+    crate::ask::AskState {
+        principal: text(bind.principal),
+        method: text(bind.method),
+        capability: text(bind.capability),
+        args_digest: text(args_digest),
+        generation: bind.generation,
+        round,
+        nonce,
+        issued_at: bind.now,
+        ttl_secs,
+        roots_epoch: None,
+        upstream: None,
+        answers: None,
+    }
+}
+
+/// Request state or answers presented where `capability` asked nothing.
+#[cold]
+#[inline(never)]
+pub(crate) fn ask_unsolicited(capability: &str) -> crate::ask::AskRefusal {
+    crate::ask::AskRefusal::Unsolicited {
+        capability: text(capability),
+    }
+}
+
+/// `capability` asks for input and the deployment has no seal for its state.
+#[cold]
+#[inline(never)]
+pub(crate) fn ask_no_sealer(capability: &str) -> crate::ask::AskRefusal {
+    crate::ask::AskRefusal::NoSealer {
+        capability: text(capability),
+    }
+}
+
+/// The exchange with `capability` used its `cap` rounds.
+#[cold]
+#[inline(never)]
+pub(crate) fn ask_round_cap(capability: &str, cap: u32) -> crate::ask::AskRefusal {
+    crate::ask::AskRefusal::RoundCapExceeded {
+        capability: text(capability),
+        cap,
+    }
+}
+
+/// A retry of `capability` answered none of what was asked (`missing`).
+#[cold]
+#[inline(never)]
+pub(crate) fn ask_unanswered(capability: &str, missing: String) -> crate::ask::AskRefusal {
+    crate::ask::AskRefusal::Unanswered {
+        capability: text(capability),
+        missing,
+    }
+}
+
+/// The caller declares none of the capabilities round `round` of `capability`'s exchange needs.
+#[cold]
+#[inline(never)]
+pub(crate) fn ask_no_declared_capability(
+    capability: &str,
+    round: u32,
+    required: [Option<&'static str>; 3],
+) -> crate::ask::AskRefusal {
+    crate::ask::AskRefusal::NoDeclaredCapability {
+        capability: text(capability),
+        round,
+        required,
+    }
 }

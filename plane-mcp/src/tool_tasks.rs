@@ -374,6 +374,8 @@ impl Park {
             .into_iter()
             .map(|a| {
                 let (key, method, ask_params) = a.into_parts();
+                // The operator's params, as the ask holds them: read in the order they are written.
+                let ask_params: Value = json::parse(ask_params.as_bytes()).unwrap_or_default();
                 (key, json!({ "method": method, "params": ask_params }))
             })
             .collect();
