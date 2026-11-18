@@ -651,6 +651,16 @@ impl Flight {
 
     /// Core's walk reached the member the plane named: `upstream` for attempt 0.
     fn upstream(&mut self, core: &mut Core) {
+        self.reach(core, false);
+    }
+
+    /// Core's walk reached a stdio member the plane named: its channel is prepared by the plane's
+    /// `channel` callback (slot 10, M_CHANNEL), never by `upstream` (#22).
+    fn channel(&mut self, core: &mut Core) {
+        self.reach(core, true);
+    }
+
+    fn reach(&mut self, core: &mut Core, channel: bool) {
         let member = self.told.member.clone().expect("FORWARD named a member");
         let target = TargetIn {
             attempt: 0,
@@ -666,8 +676,15 @@ impl Flight {
         };
         let port = Arc::clone(&self.port);
         let mut told = Told::default();
-        port.upstream(self.session(), &target, &mut |out| told.take(out))
-            .unwrap_or_else(|error| panic!("flows: upstream: {}", why(&error)));
+        let reached = if channel {
+            port.channel(self.session(), &target, &mut |out| told.take(out))
+        } else {
+            port.upstream(self.session(), &target, &mut |out| told.take(out))
+        };
+        reached.unwrap_or_else(|error| {
+            let call = if channel { "channel" } else { "upstream" };
+            panic!("flows: {call}: {}", why(&error))
+        });
         let subject = self.subject.clone();
         core.settle(&*port, self.session(), &subject, &mut told);
         self.told.absorb(told);
@@ -1029,7 +1046,7 @@ fn stdio_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
     let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling": {}}));
     let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
     assert_eq!(flight.told.member.as_deref(), Some("kid"));
-    flight.upstream(core);
+    flight.channel(core);
     assert!(
         flight.told.channel.is_some(),
         "a stdio member is reached on its channel"
