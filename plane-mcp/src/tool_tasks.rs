@@ -30,9 +30,12 @@
 //! cancel committed first always wins and a late result never overwrites it.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::records::Out;
 use serde::{ser::SerializeMap as _, Serialize};
 
 use crate::ask::CallerAsk;
@@ -153,6 +156,19 @@ pub struct State {
     pub chunks: u32,
 }
 
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.{}.{}.{}",
+            self.status.token(),
+            self.gen,
+            self.at_ms,
+            self.chunks
+        )
+    }
+}
+
 impl State {
     /// A working state at `gen`, moved at `at_ms`.
     #[must_use]
@@ -175,17 +191,11 @@ impl State {
         }
     }
 
-    /// The record's bytes: `<status>.<gen>.<at>.<chunks>`.
+    /// The record's bytes ([`State`]'s `Display`): `<status>.<gen>.<at>.<chunks>`; what a session keeps of the
+    /// state it last wrote.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
-        format!(
-            "{}.{}.{}.{}",
-            self.status.token(),
-            self.gen,
-            self.at_ms,
-            self.chunks
-        )
-        .into_bytes()
+        format!("{self}").into_bytes()
     }
 
     /// A state read back; `None` for bytes that are not one.
@@ -222,11 +232,17 @@ pub struct Meta {
     pub digest: String,
 }
 
+impl fmt::Display for Meta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "m1|{}|{}", self.created_ms, self.digest)
+    }
+}
+
 impl Meta {
-    /// The record's bytes: `m1|<created>|<digest>`.
+    /// The record's bytes ([`Meta`]'s `Display`): `m1|<created>|<digest>`.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
-        format!("m1|{}|{}", self.created_ms, self.digest).into_bytes()
+        format!("{self}").into_bytes()
     }
 
     /// A meta read back; `None` for bytes that are not one.
@@ -251,52 +267,86 @@ pub fn run_digest(params: &Raw) -> String {
     busbar_contract::redacted::sha256_hex(params.as_bytes())
 }
 
-/// The prefix every record of task `id` is keyed under (and the key of its state).
+/// The key of task `id`'s state and the prefix every record of the task is keyed under, as a `String`
+/// (what a test's store holds); the plane hands the key over as format arguments.
+#[cfg(test)]
 #[must_use]
 pub fn prefix(id: &str) -> String {
     format!("task/{id}")
 }
 
-/// The key of task `id`'s meta.
-#[must_use]
-fn meta_key(id: &str) -> String {
-    format!("task/{id}/meta")
-}
-
 /// The key of task `id`'s lease.
+#[cfg(test)]
 #[must_use]
 pub fn lease_key(id: &str) -> String {
     format!("task/{id}/lease")
 }
 
 /// The key of the run claim of generation `gen` of task `id`.
+#[cfg(test)]
 #[must_use]
 pub fn run_key(id: &str, gen: u64) -> String {
     format!("task/{id}/run/{gen}")
 }
 
 /// The key of chunk `n` of task `id`'s terminal value: ordered, so a listing reads them back in order.
-#[must_use]
-fn chunk_key(id: &str, n: u32) -> String {
-    format!("task/{id}/r/{n:04}")
+struct ChunkKey<'a>(&'a str, u32);
+
+impl fmt::Display for ChunkKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "task/{}/r/{:04}", self.0, self.1)
+    }
 }
 
 /// The key of chunk `n` of the park document of generation `gen`.
-#[must_use]
-fn park_key(id: &str, gen: u64, n: u32) -> String {
-    format!("task/{id}/q/{gen}/{n:04}")
+struct ParkKey<'a>(&'a str, u64, u32);
+
+impl fmt::Display for ParkKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "task/{}/q/{}/{:04}", self.0, self.1, self.2)
+    }
 }
 
 /// The key one answer to `key` is kept under: `relay` answers belong to the task's upstream's ask, the others
 /// to its own.
+struct AnswerKey<'a> {
+    id: &'a str,
+    relay: bool,
+    key: &'a str,
+}
+
+impl fmt::Display for AnswerKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let digest = busbar_contract::redacted::sha256_hex(self.key.as_bytes());
+        write!(
+            f,
+            "task/{}/{}/{}",
+            self.id,
+            if self.relay { 'x' } else { 'a' },
+            &digest[..16]
+        )
+    }
+}
+
+/// [`ChunkKey`] as a `String`.
+#[cfg(test)]
+#[must_use]
+fn chunk_key(id: &str, n: u32) -> String {
+    format!("{}", ChunkKey(id, n))
+}
+
+/// [`ParkKey`] as a `String`.
+#[cfg(test)]
+#[must_use]
+fn park_key(id: &str, gen: u64, n: u32) -> String {
+    format!("{}", ParkKey(id, gen, n))
+}
+
+/// [`AnswerKey`] as a `String`.
+#[cfg(test)]
 #[must_use]
 fn answer_key(id: &str, relay: bool, key: &str) -> String {
-    let digest = busbar_contract::redacted::sha256_hex(key.as_bytes());
-    format!(
-        "task/{id}/{}/{}",
-        if relay { 'x' } else { 'a' },
-        &digest[..16]
-    )
+    format!("{}", AnswerKey { id, relay, key })
 }
 
 /// The record one answer is kept in: `[key, value]`, written by the facade.
@@ -305,20 +355,96 @@ fn answer_record(key: &str, value: &impl serde::Serialize) -> Vec<u8> {
     json::to_vec(&(key, value)).unwrap_or_default()
 }
 
+/// Run `f` over the key of task `id`, which is the prefix every record of the task is keyed under.
+pub(crate) fn with_prefix<R>(id: &str, f: impl FnOnce(&str) -> R) -> R {
+    crate::keybuf::with(format_args!("task/{id}"), f)
+}
+
+/// STORE the lease of task `id`: a runner holds the task while it stands.
+///
+/// # Errors
+///
+/// A record the host's buffer cannot take.
+pub(crate) fn store_lease(out: &mut Out<'_>, id: &str) -> Result<(), Fail> {
+    crate::commit_writer::with_buf(|buf| {
+        crate::commit_writer::store_caller_key(
+            out,
+            buf,
+            format_args!("task/{id}/lease"),
+            &[],
+            RUN_LEASE_MS / 1000,
+        )
+    })
+}
+
 /// One record: key and value.
+#[cfg(test)]
 pub type Records = Vec<(String, Vec<u8>)>;
 
-/// `value`'s bytes cut into records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`; `Err` its length in
-/// bytes when it would take more than [`MAX_RESULT_CHUNKS`].
+/// `value` as the bytes a task keeps it in (cut into records of [`RESULT_CHUNK_BYTES`] by the store
+/// calls); `Err` its length in bytes when it would take more than [`MAX_RESULT_CHUNKS`] records.
 ///
 /// # Errors
 ///
 /// The value's length, when the records do not keep it.
-pub fn chunked(key: impl Fn(u32) -> String, value: &impl Serialize) -> Result<Records, usize> {
+pub fn document(value: &impl Serialize) -> Result<Vec<u8>, usize> {
     let bytes = json::to_vec(value).unwrap_or_default();
     if bytes.len() > kept_bytes() {
         return Err(bytes.len());
     }
+    Ok(bytes)
+}
+
+/// STORE the terminal document `bytes` of task `id` in chunks, in the caller's scope: the number of records.
+///
+/// # Errors
+///
+/// A record the host's buffer cannot take.
+pub(crate) fn store_result(out: &mut Out<'_>, id: &str, bytes: &[u8]) -> Result<u32, Fail> {
+    store_chunks(out, bytes, |n| ChunkKey(id, n), TASK_TTL_MS / 1000)
+}
+
+/// STORE the park document `bytes` of generation `gen` of task `id` in chunks, in the caller's scope.
+///
+/// # Errors
+///
+/// A record the host's buffer cannot take.
+pub(crate) fn store_park(out: &mut Out<'_>, id: &str, gen: u64, bytes: &[u8]) -> Result<(), Fail> {
+    store_chunks(
+        out,
+        bytes,
+        |n| ParkKey(id, gen, n),
+        ACTIVE_TASK_ABANDON_MS / 1000,
+    )
+    .map(|_| ())
+}
+
+/// `bytes` stored in records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`: how many.
+fn store_chunks<K: fmt::Display>(
+    out: &mut Out<'_>,
+    bytes: &[u8],
+    key: impl Fn(u32) -> K,
+    ttl_s: u64,
+) -> Result<u32, Fail> {
+    crate::commit_writer::with_buf(|buf| {
+        let mut count = 0u32;
+        for chunk in bytes.chunks(RESULT_CHUNK_BYTES) {
+            let key = key(count);
+            crate::commit_writer::store_caller_key(out, buf, format_args!("{key}"), chunk, ttl_s)?;
+            count += 1;
+        }
+        Ok(count)
+    })
+}
+
+/// `value`'s bytes cut into records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`.
+///
+/// # Errors
+///
+/// The value's length, when the records do not keep it.
+#[cfg(test)]
+pub fn chunked(key: impl Fn(u32) -> String, value: &impl Serialize) -> Result<Records, usize> {
+    let bytes = document(value)?;
     Ok(bytes
         .chunks(RESULT_CHUNK_BYTES)
         .enumerate()
@@ -331,6 +457,7 @@ pub fn chunked(key: impl Fn(u32) -> String, value: &impl Serialize) -> Result<Re
 /// # Errors
 ///
 /// The value's length, when the records do not keep it.
+#[cfg(test)]
 pub fn result_chunks(id: &str, terminal: &impl Serialize) -> Result<Records, usize> {
     chunked(|n| chunk_key(id, n), terminal)
 }
@@ -427,10 +554,9 @@ impl Park {
         }
     }
 
-    /// The document.
-    #[must_use]
-    pub fn document(&self) -> Raw {
-        Raw::of(&ParkDoc {
+    /// The document, as it is written.
+    fn doc(&self) -> ParkDoc<'_> {
+        ParkDoc {
             digest: &self.digest,
             params: &self.params,
             relay: self.relay.as_ref().map(|r| RelayDoc {
@@ -439,7 +565,16 @@ impl Park {
             }),
             requests: self.requests.iter().map(|(k, v)| (k.as_str(), v)).collect(),
             round: self.round,
-        })
+        }
+    }
+
+    /// The document's bytes, which a park keeps in chunks ([`store_park`]).
+    ///
+    /// # Errors
+    ///
+    /// The document's length, when the records do not keep it.
+    pub fn kept(&self) -> Result<Vec<u8>, usize> {
+        document(&self.doc())
     }
 
     /// A park read back from its document; `None` for a document that is not one.
@@ -480,8 +615,9 @@ impl Park {
     /// # Errors
     ///
     /// The document's length, when the records do not keep it.
+    #[cfg(test)]
     pub fn records(&self, id: &str, gen: u64) -> Result<Records, usize> {
-        chunked(|n| park_key(id, gen, n), &self.document())
+        chunked(|n| park_key(id, gen, n), &self.doc())
     }
 }
 
@@ -539,12 +675,12 @@ impl Rows {
     /// The records one prefix `LOOKUP` of `task/<id>` answered, `(key, value)` each.
     #[must_use]
     pub fn read<'a>(id: &str, hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Self {
-        let base = prefix(id);
         let mut rows = Rows::default();
         for (key, value) in hits {
             let Some(rest) = std::str::from_utf8(key)
                 .ok()
-                .and_then(|k| k.strip_prefix(base.as_str()))
+                .and_then(|k| k.strip_prefix("task/"))
+                .and_then(|k| k.strip_prefix(id))
             else {
                 continue;
             };
@@ -899,8 +1035,8 @@ impl End {
     /// The end as the records keep it: a result longer than they keep settles the task `failed` in words, the
     /// same on every node; a failure's words longer than they keep are cut to what they keep.
     #[must_use]
-    pub fn kept(self, id: &str) -> End {
-        match result_chunks(id, &self.terminal()) {
+    pub fn kept(self) -> End {
+        match document(&self.terminal()) {
             Ok(_) => self,
             Err(bytes) => match self {
                 End::Completed(_) => End::Failed(not_kept("result", bytes)),
@@ -932,7 +1068,8 @@ pub enum Pred {
     Equals(Vec<u8>),
 }
 
-/// One operation of a `COMMIT`, every key in the caller's scope. Predicates come first.
+/// One operation of a `COMMIT`, every key in the caller's scope. Predicates come first. (What `Ops` writers
+/// are held to: `wire::commit_ops`' input, until the lane that owns `wire.rs` deletes it.)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     /// Hold only if the key satisfies the predicate.
@@ -943,46 +1080,84 @@ pub enum Op {
     Del(String),
 }
 
-fn put_state(id: &str, state: &State) -> Op {
-    Op::Put(prefix(id), state.bytes(), state.ttl_s())
+/// WHERE A COMMIT'S OPERATIONS ARE WRITTEN: each key (and a formatted value) is handed over as format
+/// arguments, so a writer formats it straight into the record it is building
+/// ([`crate::commit_writer::CommitWriter`]) and no key is a `String` of its own.
+pub(crate) trait Ops {
+    /// The key must hold nothing.
+    fn pred_absent(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail>;
+    /// The key must hold exactly `expected`.
+    fn pred_equals(&mut self, key: fmt::Arguments<'_>, expected: &[u8]) -> Result<(), Fail>;
+    /// Write `value` under the key, expiring after `ttl_s` seconds.
+    fn put(&mut self, key: fmt::Arguments<'_>, value: &[u8], ttl_s: u64) -> Result<(), Fail>;
+    /// Write the formatted `value` under the key, expiring after `ttl_s` seconds.
+    fn put_args(
+        &mut self,
+        key: fmt::Arguments<'_>,
+        value: fmt::Arguments<'_>,
+        ttl_s: u64,
+    ) -> Result<(), Fail>;
+    /// Delete the key.
+    fn del(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail>;
+}
+
+fn put_state(o: &mut impl Ops, id: &str, state: &State) -> Result<(), Fail> {
+    o.put_args(
+        format_args!("task/{id}"),
+        format_args!("{state}"),
+        state.ttl_s(),
+    )
 }
 
 /// START: claim the id, write the state, the meta and (for a task that runs) generation 1's run claim and the
 /// lease.
-#[must_use]
-pub fn start_ops(id: &str, state: &State, meta: &Meta, runs: bool) -> Vec<Op> {
-    let mut ops = vec![
-        Op::Pred(prefix(id), Pred::Absent),
-        put_state(id, state),
-        Op::Put(meta_key(id), meta.bytes(), ACTIVE_TASK_ABANDON_MS / 1000),
-    ];
+pub(crate) fn start_ops(
+    o: &mut impl Ops,
+    id: &str,
+    state: &State,
+    meta: &Meta,
+    runs: bool,
+) -> Result<(), Fail> {
+    o.pred_absent(format_args!("task/{id}"))?;
+    put_state(o, id, state)?;
+    o.put_args(
+        format_args!("task/{id}/meta"),
+        format_args!("{meta}"),
+        ACTIVE_TASK_ABANDON_MS / 1000,
+    )?;
     if runs {
-        ops.push(Op::Put(
-            run_key(id, state.gen),
-            Vec::new(),
+        o.put(
+            format_args!("task/{id}/run/{}", state.gen),
+            &[],
             RUN_CLAIM_TTL_MS / 1000,
-        ));
-        ops.push(Op::Put(lease_key(id), Vec::new(), RUN_LEASE_MS / 1000));
+        )?;
+        o.put(format_args!("task/{id}/lease"), &[], RUN_LEASE_MS / 1000)?;
     }
-    ops
+    Ok(())
 }
 
 /// CANCEL a task read as `seen`: only if it still is, to `cancelled`, its lease dropped.
-#[must_use]
-pub fn cancel_ops(id: &str, seen: &Task, now_ms: u64) -> Vec<Op> {
-    transition_ops(id, &seen.raw, seen.state.moved(Status::Cancelled, now_ms))
+pub(crate) fn cancel_ops(o: &mut impl Ops, id: &str, seen: &Task, now_ms: u64) -> Result<(), Fail> {
+    transition_ops(
+        o,
+        id,
+        &seen.raw,
+        seen.state.moved(Status::Cancelled, now_ms),
+    )
 }
 
 /// Move a task whose state record holds exactly `seen` to `next`, dropping its lease: a settle, a cancel or a
 /// park, whichever `next` says. The runner's own writes all go through here, so a cancel committed first
 /// always wins.
-#[must_use]
-pub fn transition_ops(id: &str, seen: &[u8], next: State) -> Vec<Op> {
-    vec![
-        Op::Pred(prefix(id), Pred::Equals(seen.to_vec())),
-        put_state(id, &next),
-        Op::Del(lease_key(id)),
-    ]
+pub(crate) fn transition_ops(
+    o: &mut impl Ops,
+    id: &str,
+    seen: &[u8],
+    next: State,
+) -> Result<(), Fail> {
+    o.pred_equals(format_args!("task/{id}"), seen)?;
+    put_state(o, id, &next)?;
+    o.del(format_args!("task/{id}/lease"))
 }
 
 /// What a `tasks/update` came to.
@@ -992,10 +1167,8 @@ pub enum Update {
     Refused(String),
     /// Nothing to change: the task is terminal, or not parked, or no answer names an ask it holds.
     Ack,
-    /// The records to commit, and what the node does when they land.
+    /// The operations were written, and this is what the node does when they land.
     Commit {
-        /// The commit.
-        ops: Vec<Op>,
         /// The task after it.
         next: Next,
     },
@@ -1020,94 +1193,94 @@ pub enum Next {
 /// PLAN `tasks/update` over a task read as `task`: the answers `responses` give, kept only for the asks it
 /// holds; refused whole past [`MAX_TASK_ANSWERS`] distinct keys or an answer a record cannot hold; and, once
 /// every ask is answered, the commit that resumes the task under the next generation's one-time claim.
-#[must_use]
-pub fn plan_update(task: &Task, responses: &Raw, now_ms: u64) -> Update {
+/// The operations are written to `o` only when the update commits.
+///
+/// # Errors
+///
+/// A writer that cannot take an operation.
+pub(crate) fn plan_update(
+    o: &mut impl Ops,
+    task: &Task,
+    responses: &Raw,
+    now_ms: u64,
+) -> Result<Update, Fail> {
     if task.status() != Status::InputRequired {
-        return Update::Ack;
+        return Ok(Update::Ack);
     }
     let Some(park) = &task.park else {
-        return Update::Ack;
+        return Ok(Update::Ack);
     };
     let relay = park.relay.is_some();
-    let remaining = task.remaining();
+    let held = if relay { &task.relayed } else { &task.own };
+    let open = |key: &str| {
+        park.requests
+            .iter()
+            .any(|(k, _)| k == key && !held.contains_key(key))
+    };
     let given = busbar_contract::spans::members(responses.as_bytes(), 0);
     let given: &[busbar_contract::spans::Member] = given.as_ref().map_or(&[], |o| &o.members);
-    let accepted: Vec<(&str, Raw)> = given
-        .iter()
-        .filter(|m| remaining.iter().any(|(r, _)| *r == m.key))
-        .filter_map(|m| {
+    let accepted = || {
+        given.iter().filter(|m| open(&m.key)).filter_map(|m| {
             let value = responses.as_bytes().get(m.value_start..m.value_end)?;
-            Some((m.key.as_str(), Raw::from_written(value)))
+            Some((m.key.as_str(), value))
         })
-        .collect();
-    let held = if relay { &task.relayed } else { &task.own };
-    let new_keys = accepted
-        .iter()
-        .filter(|(k, _)| !held.contains_key(*k))
-        .count();
+    };
+    let new_keys = accepted().filter(|(k, _)| !held.contains_key(*k)).count();
     if held.len() + new_keys > MAX_TASK_ANSWERS {
-        return Update::Refused(format!(
+        return Ok(Update::Refused(crate::cold::owned!(
             "this task already holds {} answer keys, the most one task retains. `inputResponses` may \
              still update any of its existing keys, but adding a new one past that ceiling is refused.",
             held.len()
-        ));
+        )));
     }
-    let mut ops = vec![Op::Pred(prefix(&task.id), Pred::Equals(task.raw.clone()))];
-    let mut puts = Vec::new();
-    for (key, value) in &accepted {
-        let bytes = answer_record(key, value);
-        if bytes.len() > RESULT_CHUNK_BYTES {
-            return Update::Refused(format!(
-                "the answer to `{key}` is {} bytes, more than the {RESULT_CHUNK_BYTES} bytes one answer keeps",
-                bytes.len()
-            ));
+    for (key, value) in accepted() {
+        let size = answer_record(key, &Raw::from_written(value)).len();
+        if size > RESULT_CHUNK_BYTES {
+            return Ok(Update::Refused(crate::cold::owned!(
+                "the answer to `{key}` is {size} bytes, more than the {RESULT_CHUNK_BYTES} bytes one answer keeps"
+            )));
         }
-        puts.push(Op::Put(
-            answer_key(&task.id, relay, key),
-            bytes,
-            ACTIVE_TASK_ABANDON_MS / 1000,
-        ));
     }
-    if accepted.is_empty() {
-        return Update::Ack;
+    if accepted().next().is_none() {
+        return Ok(Update::Ack);
     }
-    let complete = remaining
+    let id = task.id.as_str();
+    let complete = park
+        .requests
         .iter()
+        .filter(|(k, _)| !held.contains_key(k.as_str()))
         .all(|(k, _)| given.iter().any(|m| m.key == *k));
+    o.pred_equals(format_args!("task/{id}"), &task.raw)?;
+    let puts = |o: &mut dyn FnMut(fmt::Arguments<'_>, &[u8]) -> Result<(), Fail>| {
+        for (key, value) in accepted() {
+            let record = answer_record(key, &Raw::from_written(value));
+            o(format_args!("{}", AnswerKey { id, relay, key }), &record)?;
+        }
+        Ok::<(), Fail>(())
+    };
     if complete {
         let gen = task.state.gen + 1;
         let state = State::working(gen, now_ms);
-        ops.push(Op::Pred(run_key(&task.id, gen), Pred::Absent));
-        ops.extend(puts);
-        ops.push(put_state(&task.id, &state));
-        ops.push(Op::Put(
-            run_key(&task.id, gen),
-            Vec::new(),
+        o.pred_absent(format_args!("task/{id}/run/{gen}"))?;
+        puts(&mut |key, record| o.put(key, record, ACTIVE_TASK_ABANDON_MS / 1000))?;
+        put_state(o, id, &state)?;
+        o.put(
+            format_args!("task/{id}/run/{gen}"),
+            &[],
             RUN_CLAIM_TTL_MS / 1000,
-        ));
-        ops.push(Op::Put(
-            lease_key(&task.id),
-            Vec::new(),
-            RUN_LEASE_MS / 1000,
-        ));
-        Update::Commit {
-            ops,
+        )?;
+        o.put(format_args!("task/{id}/lease"), &[], RUN_LEASE_MS / 1000)?;
+        Ok(Update::Commit {
             next: Next::Continue {
                 gen,
                 park: park.clone(),
                 state,
             },
-        }
+        })
     } else {
-        ops.extend(puts);
-        ops.push(put_state(
-            &task.id,
-            &task.state.moved(Status::InputRequired, now_ms),
-        ));
-        Update::Commit {
-            ops,
-            next: Next::Parked,
-        }
+        puts(&mut |key, record| o.put(key, record, ACTIVE_TASK_ABANDON_MS / 1000))?;
+        put_state(o, id, &task.state.moved(Status::InputRequired, now_ms))?;
+        Ok(Update::Commit { next: Next::Parked })
     }
 }
 

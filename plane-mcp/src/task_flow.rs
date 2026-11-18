@@ -248,12 +248,15 @@ fn busy(id: &impl serde::Serialize) -> Refusal {
     }
 }
 
-/// STORE every chunk of a value, in the caller's scope.
-fn store_chunks(out: &mut Out<'_>, records: &tasks::Records, ttl_s: u64) -> Result<(), Fail> {
-    for (key, value) in records {
-        wire::store_caller(out, key, value, ttl_s)?;
-    }
-    Ok(())
+/// A COMMIT of the operations `ops` writes, on this thread's reused buffer.
+fn commit(
+    out: &mut Out<'_>,
+    ops: impl FnOnce(&mut crate::commit_writer::CommitWriter<'_>) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    crate::commit_writer::with_writer(|w| {
+        ops(w)?;
+        w.finish(out, 1)
+    })
 }
 
 /// SETTLE the task this session runs: the terminal value's chunks, then the commit predicated on the state it
@@ -268,17 +271,17 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
         return Ok(());
     }
     t.settling = true;
-    let end = end.kept(&t.id);
-    let chunks = tasks::result_chunks(&t.id, &end.terminal()).unwrap_or_default();
-    store_chunks(out, &chunks, tasks::TASK_TTL_MS / 1000)?;
+    let end = end.kept();
+    let bytes = tasks::document(&end.terminal()).unwrap_or_default();
+    let chunks = tasks::store_result(out, &t.id, &bytes)?;
     let Some(local) = t.local.as_ref() else {
         return Ok(());
     };
     let next = State {
-        chunks: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
+        chunks,
         ..local.state.moved(end.status(), at)
     };
-    wire::commit_ops(out, 1, &tasks::transition_ops(&t.id, &t.own, next))?;
+    commit(out, |w| tasks::transition_ops(w, &t.id, &t.own, next))?;
     t.local = Some(local.moved(next, Some(end.terminal())));
     answered_by_stage(s);
     respond_ack(s, out)
@@ -294,17 +297,17 @@ pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<
     let Some(local) = t.local.as_ref() else {
         return Ok(());
     };
-    let records = match park.records(&t.id, local.state.gen) {
-        Ok(records) => records,
+    let bytes = match park.kept() {
+        Ok(bytes) => bytes,
         Err(bytes) => {
             let end = End::Failed(tasks::not_kept("ask", bytes));
             return end_task(s, out, end);
         }
     };
     t.settling = true;
-    store_chunks(out, &records, tasks::ACTIVE_TASK_ABANDON_MS / 1000)?;
+    tasks::store_park(out, &t.id, local.state.gen, &bytes)?;
     let next = local.state.moved(Status::InputRequired, at);
-    wire::commit_ops(out, 1, &tasks::transition_ops(&t.id, &t.own, next))?;
+    commit(out, |w| tasks::transition_ops(w, &t.id, &t.own, next))?;
     t.local = Some(local.moved(next, None));
     answered_by_stage(s);
     respond_ack(s, out)
@@ -373,7 +376,9 @@ impl Mcp {
             return Ok(());
         };
         t.hits.clear();
-        wire::lookup_prefix_caller(out, &tasks::prefix(&t.id), tasks::READ_LIMIT)?;
+        tasks::with_prefix(&t.id, |prefix| {
+            wire::lookup_prefix_caller(out, prefix, tasks::READ_LIMIT)
+        })?;
         call.stage = Stage::TaskRead;
         call.waiting |= wait::LOOKUP;
         Ok(())
@@ -401,16 +406,16 @@ impl Mcp {
                     return s.answer(out, 200, &body);
                 }
                 // A working task whose lease is gone: its runner's process is gone.
-                let end = End::Failed("the process running this task is gone".to_owned()).kept(&id);
-                let chunks = tasks::result_chunks(&id, &end.terminal()).unwrap_or_default();
-                store_chunks(out, &chunks, tasks::TASK_TTL_MS / 1000)?;
+                let end = End::Failed("the process running this task is gone".to_owned()).kept();
+                let bytes = tasks::document(&end.terminal()).unwrap_or_default();
+                let chunks = tasks::store_result(out, &id, &bytes)?;
                 let next = State {
-                    chunks: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
+                    chunks,
                     ..task.state.moved(Status::Failed, now)
                 };
                 let after = task.moved(next, Some(end.terminal()));
                 let body = crate::answer::complete_typed(&rpc_id, &after.detailed().complete());
-                wire::commit_ops(out, 1, &tasks::transition_ops(&id, &task.raw, next))?;
+                commit(out, |w| tasks::transition_ops(w, &id, &task.raw, next))?;
                 self.task_commit(s, Then::Answer(body), Some(task));
                 Ok(())
             }
@@ -418,7 +423,7 @@ impl Mcp {
                 if task.status().is_terminal() {
                     return self.task_ack(s, out, true);
                 }
-                wire::commit_ops(out, 1, &tasks::cancel_ops(&id, &task, now))?;
+                commit(out, |w| tasks::cancel_ops(w, &id, &task, now))?;
                 self.task_commit(s, Then::Cancelled, Some(task));
                 Ok(())
             }
@@ -430,11 +435,17 @@ impl Mcp {
                     .and_then(|p| crate::checks::member(p.as_bytes(), "inputResponses"))
                     .filter(|r| r.first() == Some(&b'{'))
                     .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
-                match tasks::plan_update(&task, &responses, now) {
+                let update = crate::commit_writer::with_writer(|w| {
+                    let update = tasks::plan_update(w, &task, &responses, now)?;
+                    if matches!(update, Update::Commit { .. }) {
+                        w.finish(out, 1)?;
+                    }
+                    Ok::<_, Fail>(update)
+                })?;
+                match update {
                     Update::Ack => self.task_ack(s, out, false),
                     Update::Refused(words) => s.refuse(out, &invalid(&rpc_id, words)),
-                    Update::Commit { ops, next } => {
-                        wire::commit_ops(out, 1, &ops)?;
+                    Update::Commit { next } => {
                         let relay = task.park.as_ref().is_some_and(|p| p.relay.is_some());
                         let answers = task.answered(false, &responses);
                         let relayed = task.answered(true, &responses);
@@ -652,8 +663,8 @@ impl Mcp {
         };
         if let Some((round, asks)) = first {
             let park = Park::asks(round, asks, run);
-            match park.records(&id, 1) {
-                Ok(records) => store_chunks(out, &records, tasks::ACTIVE_TASK_ABANDON_MS / 1000)?,
+            match park.kept() {
+                Ok(bytes) => tasks::store_park(out, &id, 1, &bytes)?,
                 Err(bytes) => {
                     let refusal = Refusal {
                         status: 503,
@@ -666,7 +677,7 @@ impl Mcp {
                 }
             }
         }
-        wire::commit_ops(out, 1, &tasks::start_ops(&id, &state, &meta, !parked))?;
+        commit(out, |w| tasks::start_ops(w, &id, &state, &meta, !parked))?;
         let mut t = TaskCall::new(id.clone(), None, admitted.id.clone(), Ack::Created);
         t.runner = !parked;
         t.own = state.bytes();
@@ -744,7 +755,7 @@ impl Mcp {
             return Ok(());
         };
         let ttl_s = timeout.saturating_add(tasks::RUN_LEASE_MS) / 1000;
-        wire::detach(out, ttl_s, &tasks::prefix(&t.id))?;
+        tasks::with_prefix(&t.id, |prefix| wire::detach(out, ttl_s, prefix))?;
         let now = h.mono_ns();
         t.lease_due_ns = now.saturating_add(tasks::RUN_LEASE_MS * 1_000_000 / 3);
         wire::wake_at(out, now.saturating_add(RUNNER_TICK_NS))
@@ -835,15 +846,10 @@ impl Mcp {
             return Ok(());
         }
         t.hits.clear();
-        wire::lookup_caller(out, &tasks::prefix(&t.id))?;
+        tasks::with_prefix(&t.id, |prefix| wire::lookup_caller(out, prefix))?;
         let now = h.mono_ns();
         if now >= t.lease_due_ns {
-            wire::store_caller(
-                out,
-                &tasks::lease_key(&t.id),
-                &[],
-                tasks::RUN_LEASE_MS / 1000,
-            )?;
+            tasks::store_lease(out, &t.id)?;
             t.lease_due_ns = now.saturating_add(tasks::RUN_LEASE_MS * 1_000_000 / 3);
         }
         Ok(())
@@ -866,7 +872,7 @@ impl Mcp {
         let held = t
             .hits
             .drain(..)
-            .find(|(k, _)| k.as_slice() == tasks::prefix(&t.id).as_bytes())
+            .find(|(k, _)| tasks::with_prefix(&t.id, |prefix| k.as_slice() == prefix.as_bytes()))
             .map(|(_, v)| v);
         if held.as_deref() == Some(t.own.as_slice()) {
             return wire::wake_at(out, h.mono_ns().saturating_add(RUNNER_TICK_NS));

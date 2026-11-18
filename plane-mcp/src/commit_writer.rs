@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE COMMIT WRITER: a COMMIT (or one STORE) written operation by operation, each key formatted
-//! straight into the record body, in the buffer the caller reuses. It writes the bytes
+//! straight into the record body, in a buffer the thread reuses. It writes the bytes
 //! `wire::commit_ops` and `wire::store_caller` write from owned `String` keys and `Vec<Op>`; a test
 //! holds it to them. `wire::commit_ops` goes when its last caller does.
 
+use std::cell::Cell;
 use std::fmt::{self, Write as _};
 
 use busbar_plugin_abi::fail::Fail;
@@ -13,6 +14,26 @@ use busbar_plugin_abi::plane::{self, tag, CommitRec, StoreRec};
 use busbar_plugin_abi::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
+
+use crate::tool_tasks::Ops;
+
+thread_local! {
+    static BUF: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// Run `f` over this thread's reused record buffer: taken for the call and put back after it, so a nested
+/// call simply starts from an empty one (as `keybuf::with`).
+pub(crate) fn with_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    let mut buf = BUF.with(Cell::take);
+    let out = f(&mut buf);
+    BUF.with(|slot| slot.set(buf));
+    out
+}
+
+/// Run `f` over a commit writer on this thread's reused buffer.
+pub(crate) fn with_writer<R>(f: impl FnOnce(&mut CommitWriter<'_>) -> R) -> R {
+    with_buf(|buf| f(&mut CommitWriter::new(buf)))
+}
 
 /// A byte buffer that formatted text is written into.
 struct Bytes<'a>(&'a mut Vec<u8>);
@@ -24,15 +45,33 @@ impl fmt::Write for Bytes<'_> {
     }
 }
 
-/// `key` formatted into `body` (cleared first), then `value` appended: one record body, and the key's
-/// length.
-fn body_of(body: &mut Vec<u8>, key: fmt::Arguments<'_>, value: &[u8]) -> Result<u32, Fail> {
+/// `key` formatted into `body` (cleared first); the key's length.
+fn key_into(body: &mut Vec<u8>, key: fmt::Arguments<'_>) -> Result<u32, Fail> {
     body.clear();
     Bytes(body)
         .write_fmt(key)
         .map_err(|_| Fail::unsupported())?;
-    let key_len = u32::try_from(body.len()).map_err(|_| Fail::unsupported())?;
+    u32::try_from(body.len()).map_err(|_| Fail::unsupported())
+}
+
+/// `key` formatted into `body` (cleared first), then `value` appended: one record body, and the key's
+/// length.
+fn body_of(body: &mut Vec<u8>, key: fmt::Arguments<'_>, value: &[u8]) -> Result<u32, Fail> {
+    let key_len = key_into(body, key)?;
     body.extend_from_slice(value);
+    Ok(key_len)
+}
+
+/// [`body_of`] with the value given as format arguments, formatted after the key.
+fn body_of_args(
+    body: &mut Vec<u8>,
+    key: fmt::Arguments<'_>,
+    value: fmt::Arguments<'_>,
+) -> Result<u32, Fail> {
+    let key_len = key_into(body, key)?;
+    Bytes(body)
+        .write_fmt(value)
+        .map_err(|_| Fail::unsupported())?;
     Ok(key_len)
 }
 
@@ -52,8 +91,29 @@ impl<'b> CommitWriter<'b> {
         }
     }
 
-    /// The key must hold nothing.
-    pub(crate) fn pred_absent(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail> {
+    /// The operations written so far, as the COMMIT record's tail.
+    #[cfg(test)]
+    pub(crate) fn tail(&self) -> &[u8] {
+        self.tail.as_bytes()
+    }
+
+    /// The COMMIT record, `check` being the plane's own check word.
+    ///
+    /// # Errors
+    ///
+    /// A record the host's buffer cannot take.
+    pub(crate) fn finish(&self, out: &mut Out<'_>, check: u32) -> Result<(), Fail> {
+        out.put_pod_tail(
+            tag::COMMIT,
+            &CommitRec { check, _r: 0 },
+            self.tail.as_bytes(),
+        )?;
+        Ok(())
+    }
+}
+
+impl Ops for CommitWriter<'_> {
+    fn pred_absent(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail> {
         let key_len = body_of(self.body, key, &[])?;
         self.tail.put_pod_tail(
             generic::REC_PRED,
@@ -66,12 +126,7 @@ impl<'b> CommitWriter<'b> {
         Ok(())
     }
 
-    /// The key must hold exactly `expected`.
-    pub(crate) fn pred_equals(
-        &mut self,
-        key: fmt::Arguments<'_>,
-        expected: &[u8],
-    ) -> Result<(), Fail> {
+    fn pred_equals(&mut self, key: fmt::Arguments<'_>, expected: &[u8]) -> Result<(), Fail> {
         let key_len = body_of(self.body, key, expected)?;
         self.tail.put_pod_tail(
             generic::REC_PRED,
@@ -84,13 +139,7 @@ impl<'b> CommitWriter<'b> {
         Ok(())
     }
 
-    /// Write `value` under the key, expiring after `ttl_s` seconds.
-    pub(crate) fn put(
-        &mut self,
-        key: fmt::Arguments<'_>,
-        value: &[u8],
-        ttl_s: u64,
-    ) -> Result<(), Fail> {
+    fn put(&mut self, key: fmt::Arguments<'_>, value: &[u8], ttl_s: u64) -> Result<(), Fail> {
         let key_len = body_of(self.body, key, value)?;
         self.tail.put_pod_tail(
             generic::REC_PUT,
@@ -104,9 +153,27 @@ impl<'b> CommitWriter<'b> {
         Ok(())
     }
 
-    /// Delete the key.
-    pub(crate) fn del(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail> {
-        body_of(self.body, key, &[])?;
+    fn put_args(
+        &mut self,
+        key: fmt::Arguments<'_>,
+        value: fmt::Arguments<'_>,
+        ttl_s: u64,
+    ) -> Result<(), Fail> {
+        let key_len = body_of_args(self.body, key, value)?;
+        self.tail.put_pod_tail(
+            generic::REC_PUT,
+            &RecPutRec {
+                flags: commit::REC_CALLER,
+                key_len,
+                ttl_s,
+            },
+            self.body,
+        )?;
+        Ok(())
+    }
+
+    fn del(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail> {
+        key_into(self.body, key)?;
         self.tail.put_pod_tail(
             generic::REC_DEL,
             &RecDelRec {
@@ -117,26 +184,14 @@ impl<'b> CommitWriter<'b> {
         )?;
         Ok(())
     }
-
-    /// The operations written so far, as the COMMIT record's tail.
-    #[cfg(test)]
-    pub(crate) fn tail(&self) -> &[u8] {
-        self.tail.as_bytes()
-    }
-
-    /// The COMMIT record, `check` being the plane's own check word.
-    pub(crate) fn finish(self, out: &mut Out<'_>, check: u32) -> Result<(), Fail> {
-        out.put_pod_tail(
-            tag::COMMIT,
-            &CommitRec { check, _r: 0 },
-            self.tail.as_bytes(),
-        )?;
-        Ok(())
-    }
 }
 
 /// STORE of one record in the caller's scope, its key formatted into `buf` (cleared first), expiring after
 /// `ttl_s`.
+///
+/// # Errors
+///
+/// A record the host's buffer cannot take.
 pub(crate) fn store_caller_key(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,

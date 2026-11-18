@@ -12,7 +12,7 @@ use busbar_plugin_abi::records::{
 };
 
 use super::CommitWriter;
-use crate::tool_tasks::{Op, Pred};
+use crate::tool_tasks::{Op, Ops, Pred};
 
 fn len32(n: usize) -> Result<u32, Fail> {
     u32::try_from(n).map_err(|_| Fail::unsupported())
@@ -159,4 +159,20 @@ fn the_buffer_is_reused_and_cleared_by_each_writer() {
         feed(&mut w, &ops);
         assert_eq!(w.tail(), oracle(&ops).as_slice());
     }
+}
+
+#[test]
+fn a_value_given_as_format_arguments_is_the_value_given_as_bytes() {
+    let mut by_args = Vec::new();
+    let mut w = CommitWriter::new(&mut by_args);
+    w.put_args(
+        format_args!("task/{}", "a"),
+        format_args!("m1|{}|{}", 7, "d"),
+        9,
+    )
+    .unwrap();
+    assert_eq!(
+        w.tail(),
+        oracle(&[Op::Put("task/a".to_owned(), b"m1|7|d".to_vec(), 9)]).as_slice()
+    );
 }

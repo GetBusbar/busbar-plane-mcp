@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use busbar_contract::json::{json, Map, Value};
+use busbar_plugin_abi::fail::Fail;
 use serde::Serialize;
 
 use super::*;
@@ -59,8 +60,80 @@ fn run_digest(params: &Value) -> String {
     super::run_digest(&raw(params.clone()))
 }
 
-fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Update {
-    super::plan_update(task, &Raw::of(responses), now_ms)
+/// The operations of a plan, as a list.
+#[derive(Debug, PartialEq)]
+enum Planned {
+    Refused(String),
+    Ack,
+    Commit { ops: Vec<Op>, next: Next },
+}
+
+/// The operations as the owned list a test's store applies.
+#[derive(Default)]
+struct Recorder(Vec<Op>);
+
+impl Ops for Recorder {
+    fn pred_absent(&mut self, key: std::fmt::Arguments<'_>) -> Result<(), Fail> {
+        self.0.push(Op::Pred(key.to_string(), Pred::Absent));
+        Ok(())
+    }
+
+    fn pred_equals(&mut self, key: std::fmt::Arguments<'_>, expected: &[u8]) -> Result<(), Fail> {
+        self.0
+            .push(Op::Pred(key.to_string(), Pred::Equals(expected.to_vec())));
+        Ok(())
+    }
+
+    fn put(&mut self, key: std::fmt::Arguments<'_>, value: &[u8], ttl_s: u64) -> Result<(), Fail> {
+        self.0.push(Op::Put(key.to_string(), value.to_vec(), ttl_s));
+        Ok(())
+    }
+
+    fn put_args(
+        &mut self,
+        key: std::fmt::Arguments<'_>,
+        value: std::fmt::Arguments<'_>,
+        ttl_s: u64,
+    ) -> Result<(), Fail> {
+        self.0.push(Op::Put(
+            key.to_string(),
+            value.to_string().into_bytes(),
+            ttl_s,
+        ));
+        Ok(())
+    }
+
+    fn del(&mut self, key: std::fmt::Arguments<'_>) -> Result<(), Fail> {
+        self.0.push(Op::Del(key.to_string()));
+        Ok(())
+    }
+}
+
+fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Planned {
+    let mut rec = Recorder::default();
+    match super::plan_update(&mut rec, task, &Raw::of(responses), now_ms).expect("a recorder") {
+        Update::Refused(words) => Planned::Refused(words),
+        Update::Ack => Planned::Ack,
+        Update::Commit { next } => Planned::Commit { ops: rec.0, next },
+    }
+}
+
+fn start_ops(id: &str, state: &State, meta: &Meta, runs: bool) -> Vec<Op> {
+    let mut rec = Recorder::default();
+    super::start_ops(&mut rec, id, state, meta, runs).expect("a recorder");
+    rec.0
+}
+
+fn transition_ops(id: &str, seen: &[u8], next: State) -> Vec<Op> {
+    let mut rec = Recorder::default();
+    super::transition_ops(&mut rec, id, seen, next).expect("a recorder");
+    rec.0
+}
+
+fn cancel_ops(id: &str, seen: &Task, now_ms: u64) -> Vec<Op> {
+    let mut rec = Recorder::default();
+    super::cancel_ops(&mut rec, id, seen, now_ms).expect("a recorder");
+    rec.0
 }
 
 fn merge_answers(arguments: &Value, answers: &Map) -> Value {
@@ -162,7 +235,7 @@ fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
 }
 
 fn finish(store: &mut Store, task: &Task, end: End) -> bool {
-    let end = end.kept(ID);
+    let end = end.kept();
     let chunks = result_chunks(ID, &end.terminal()).expect("kept");
     let count = u32::try_from(chunks.len()).expect("a count");
     store.put_all(chunks);
@@ -265,7 +338,7 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
     let answered: Map =
         busbar_contract::json::from_value(&json!({ "first": { "action": "accept" } }))
             .expect("map");
-    let Update::Commit { ops, next } = plan_update(&task, &answered, T0 + 2) else {
+    let Planned::Commit { ops, next } = plan_update(&task, &answered, T0 + 2) else {
         panic!("an answer to a held ask commits");
     };
     assert_eq!(next, Next::Parked);
@@ -285,7 +358,7 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
 
     let rest: Map = busbar_contract::json::from_value(&json!({ "second": { "action": "accept" } }))
         .expect("map");
-    let Update::Commit { ops, next } = plan_update(&task, &rest, T0 + 3) else {
+    let Planned::Commit { ops, next } = plan_update(&task, &rest, T0 + 3) else {
         panic!("the last answer commits");
     };
     let Next::Continue { gen, .. } = next else {
@@ -313,7 +386,7 @@ fn two_updates_that_both_complete_a_park_resume_the_task_once() {
     let answer: Map = busbar_contract::json::from_value(&json!({ "only": 1 })).expect("map");
     let a = plan_update(&task, &answer, T0 + 2);
     let b = plan_update(&task, &answer, T0 + 2);
-    let (Update::Commit { ops: a, .. }, Update::Commit { ops: b, .. }) = (a, b) else {
+    let (Planned::Commit { ops: a, .. }, Planned::Commit { ops: b, .. }) = (a, b) else {
         panic!("both read the same park");
     };
     assert!(store.commit(&a), "the first lands and is the continuation");
@@ -330,17 +403,17 @@ fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
     let mut store = Store::default();
     let working = started(&mut store, true);
     let any: Map = busbar_contract::json::from_value(&json!({ "a": 1 })).expect("map");
-    assert_eq!(plan_update(&working, &any, T0 + 1), Update::Ack);
+    assert_eq!(plan_update(&working, &any, T0 + 1), Planned::Ack);
     let parked = park(&mut store, &working, vec![elicitation("held")]);
     assert_eq!(
         plan_update(&parked, &any, T0 + 1),
-        Update::Ack,
+        Planned::Ack,
         "keys the task is not waiting on are IGNORED rather than refused"
     );
     let held: Map = busbar_contract::json::from_value(&json!({ "held": 1 })).expect("map");
     assert!(finish(&mut store, &parked, completed(json!({}))));
     let done = store.read(ID).expect("task");
-    assert_eq!(plan_update(&done, &held, T0 + 1), Update::Ack);
+    assert_eq!(plan_update(&done, &held, T0 + 1), Planned::Ack);
 }
 
 /// THE ANSWER CEILING: a batch that would hold more than `MAX_TASK_ANSWERS` distinct keys is refused WHOLE,
@@ -356,7 +429,7 @@ fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() 
     for i in 0..MAX_TASK_ANSWERS {
         let mut one = Map::new();
         one.insert(&format!("k{i}"), i);
-        let Update::Commit { ops, .. } = plan_update(&task, &one, T0 + 2) else {
+        let Planned::Commit { ops, .. } = plan_update(&task, &one, T0 + 2) else {
             panic!("key {i} must be accepted");
         };
         assert!(store.commit(&ops));
@@ -366,14 +439,14 @@ fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() 
     let repeat: Map = busbar_contract::json::from_value(&json!({ "k0": "again" })).expect("map");
     assert_eq!(
         plan_update(&task, &repeat, T0 + 3),
-        Update::Ack,
+        Planned::Ack,
         "a repeat of an answered key changes nothing"
     );
     let mut over = Map::new();
     over.insert("k0", "again");
     over.insert(&format!("k{MAX_TASK_ANSWERS}"), "no");
     assert!(
-        matches!(plan_update(&task, &over, T0 + 3), Update::Refused(_)),
+        matches!(plan_update(&task, &over, T0 + 3), Planned::Refused(_)),
         "the key past the ceiling refuses the whole batch"
     );
     assert_eq!(task.answers().len(), MAX_TASK_ANSWERS);
@@ -401,7 +474,7 @@ fn the_largest_update_fits_one_commit() {
     for i in 0..MAX_TASK_ANSWERS {
         all.insert(&format!("k{i}"), i);
     }
-    let Update::Commit { ops, .. } = plan_update(&task, &all, T0 + 2) else {
+    let Planned::Commit { ops, .. } = plan_update(&task, &all, T0 + 2) else {
         panic!("a full set of answers commits");
     };
     assert!(ops.len() <= busbar_plugin_abi::records::commit::MAX_OPS as usize);
@@ -535,7 +608,7 @@ fn a_result_is_written_in_ordered_chunks_and_read_back_whole() {
 
     let end =
         completed(json!({ "content": [{ "type": "text", "text": "y".repeat(kept_bytes()) }] }))
-            .kept(ID);
+            .kept();
     let End::Failed(words) = end else {
         panic!("a result the records do not keep settles failed");
     };
@@ -634,7 +707,7 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
 
     let first: Map =
         busbar_contract::json::from_value(&json!({ "draft": { "x": 1 } })).expect("map");
-    let Update::Commit { ops, next } = plan_update(&task, &first, T0 + 6) else {
+    let Planned::Commit { ops, next } = plan_update(&task, &first, T0 + 6) else {
         panic!("an answer to a held ask commits");
     };
     assert_eq!(next, Next::Parked, "one key is still unanswered");
@@ -643,7 +716,7 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
     assert_eq!(task.status(), Status::InputRequired);
     let second: Map =
         busbar_contract::json::from_value(&json!({ "ok": { "action": "accept" } })).expect("map");
-    let Update::Commit {
+    let Planned::Commit {
         ops,
         next: Next::Continue { park, .. },
     } = plan_update(&task, &second, T0 + 7)
