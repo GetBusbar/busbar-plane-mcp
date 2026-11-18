@@ -642,7 +642,13 @@ pub fn admit_trusted(
     match ask(entry, &sent_digest) {
         crate::ask::AskDecision::Proceed => {}
 
-        crate::ask::AskDecision::Answered(answers) => answered = Some(answers),
+        crate::ask::AskDecision::Answered(answers) => {
+            // seam (lane C): the decision hands the answers as written bytes; lane A reads them
+            // from the bytes where they are merged below.
+            answered = crate::codec::wire_json::parse(answers.as_bytes())
+                .ok()
+                .and_then(Value::into_object);
+        }
 
         crate::ask::AskDecision::Relayed(leg) => {
             if let (Some(mut own), Some(merged)) = (

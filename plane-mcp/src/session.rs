@@ -2518,15 +2518,20 @@ impl Mcp {
             .and_then(|p| p.get("_meta"))
             .and_then(|m| m.get(crate::codec::META_CLIENT_CAPABILITIES))
             .unwrap_or(&null);
+        // seam (lane C): the ask decision reads written bytes; lane B hands them from the body.
+        let capabilities = crate::raw::Raw::of(capabilities);
         // With no local ask and no presented state, inputResponses is ordinary upstream data.
         let initial_upstream =
             asked.rounds.is_empty() && params.and_then(|p| p.get("requestState")).is_none();
+        let responses = if initial_upstream {
+            None
+        } else {
+            params
+                .and_then(|p| p.get("inputResponses"))
+                .map(crate::raw::Raw::of)
+        };
         let retry = Retry {
-            responses: if initial_upstream {
-                None
-            } else {
-                params.and_then(|p| p.get("inputResponses"))
-            },
+            responses: responses.as_ref(),
             state: params
                 .and_then(|p| p.get("requestState"))
                 .and_then(Value::as_str),
@@ -2547,7 +2552,7 @@ impl Mcp {
         crate::ask::decide_digesting(
             asked.rounds,
             cap,
-            capabilities,
+            &capabilities,
             retry,
             bind,
             &|| std::borrow::Cow::Borrowed(args_digest),
@@ -3305,7 +3310,7 @@ impl Mcp {
             }
         };
         self.write_minted(s, out)?;
-        let body = crate::ask::relayed_result(&admitted.id.to_value(), &result, &state);
+        let body = crate::ask::relayed_result(&admitted.id, &crate::raw::Raw::of(&result), &state);
         if s.parked.is_some() {
             self.hand_over(s, out, 200, &body)?;
             if let Some(parked) = s.parked.as_mut() {
@@ -3430,8 +3435,11 @@ impl Mcp {
                 match self.relay_state(h, s, admitted, &result, round, child) {
                     Ok(state) => {
                         self.write_minted(s, out)?;
-                        let body =
-                            crate::ask::relayed_result(&admitted.id.to_value(), &result, &state);
+                        let body = crate::ask::relayed_result(
+                            &admitted.id,
+                            &crate::raw::Raw::of(&result),
+                            &state,
+                        );
                         if s.parked.is_some() {
                             self.deliver(s, out, 200, &body)?;
                             if let Some(parked) = s.parked.as_mut() {

@@ -5,27 +5,106 @@
 //! configuration, filtered by the caller's declared capabilities and sealed in a `requestState`
 //! busbar mints.
 
-use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use busbar_contract::json::{self, LazyValue};
 use busbar_contract::jsonrpc::result_bytes;
+use busbar_contract::spans;
 
 use crate::codec::json;
+use crate::raw::Raw;
+use serde::Serialize as _;
 
 use crate::tools_config::{AskRoundCfg, ASK_ELICITATION, ASK_ROOTS, ASK_SAMPLING};
 
 pub use authored::CallerAsk;
 
+/// `{}`: what an operator's ask without `params` sends.
+#[derive(serde::Serialize)]
+struct EmptyObject {}
+
+/// `{"reason": ..}`: the data of a refused request state (members in key order, as the facade wrote a
+/// built object).
+#[derive(serde::Serialize)]
+struct Reason {
+    reason: &'static str,
+}
+
+/// The data of a refusal naming the capabilities a round needs (members in key order).
+#[derive(serde::Serialize)]
+struct MissingCapability<'a> {
+    reason: &'static str,
+    #[serde(rename = "requiredCapabilities")]
+    required_capabilities: BTreeMap<&'a str, EmptyObject>,
+}
+
+/// One member's value, as its written bytes, in a map the facade writes in key order.
+struct Verbatim<'a>(&'a [u8]);
+
+impl serde::Serialize for Verbatim<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let lazy: LazyValue<'_> = json::parse(self.0).map_err(serde::ser::Error::custom)?;
+        lazy.serialize(serializer)
+    }
+}
+
+/// The members of the object `bytes` holds, each key unescaped and each value as written; `false`
+/// when `bytes` is not an object. Nothing is built: the keys borrow from `bytes` unless escaped.
+fn members<'a>(bytes: &'a [u8], mut each: impl FnMut(Cow<'a, str>, &'a [u8])) -> bool {
+    spans::scan(bytes, 0, |member| {
+        let inner = member
+            .raw_key
+            .get(1..member.raw_key.len().saturating_sub(1))
+            .unwrap_or_default();
+        let key = match std::str::from_utf8(inner) {
+            Ok(text) if !inner.contains(&b'\\') => Cow::Borrowed(text),
+            _ => match json::parse::<String>(member.raw_key) {
+                Ok(text) => Cow::Owned(text),
+                Err(_) => return,
+            },
+        };
+        if let Some(value) = bytes.get(member.value_start..member.value_end) {
+            each(key, value);
+        }
+    })
+    .is_some()
+}
+
+/// The value of member `key` of the object `bytes` holds, as written; the last such member.
+fn member<'a>(bytes: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    let mut found = None;
+    spans::scan(bytes, 0, |m| {
+        if m.is(key) {
+            found = bytes.get(m.value_start..m.value_end);
+        }
+    })?;
+    found
+}
+
+/// Whether `value` is a JSON object that has a member `key`.
+fn has_member(value: &Raw, key: &str) -> bool {
+    member(value.as_bytes(), key).is_some()
+}
+
+/// Whether `value` is a JSON object.
+fn is_object(value: &Raw) -> bool {
+    spans::scan(value.as_bytes(), 0, |_| {}).is_some()
+}
+
 /// THE PRIVACY BOUNDARY: outside this module a [`CallerAsk`]'s fields do not exist, so the one way
 /// to make one is [`CallerAsk::from_config`].
 mod authored {
+    use super::EmptyObject;
+    use crate::raw::Raw;
     use crate::tools_config::AskEntryCfg;
-    use busbar_contract::json::Value;
 
     /// One ask busbar makes of its caller: an entry of the `inputRequests` map.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct CallerAsk {
         key: String,
         method: String,
-        params: Value,
+        params: Raw,
     }
 
     impl CallerAsk {
@@ -35,7 +114,10 @@ mod authored {
             CallerAsk {
                 key: crate::cold::text(key),
                 method: cfg.method.clone(),
-                params: cfg.params.clone().unwrap_or_else(crate::cold::empty_object),
+                params: cfg
+                    .params
+                    .as_ref()
+                    .map_or_else(|| Raw::of(&EmptyObject {}), Raw::of),
             }
         }
 
@@ -53,14 +135,14 @@ mod authored {
 
         /// The request `params`, verbatim.
         #[must_use]
-        pub fn params(&self) -> &Value {
+        pub fn params(&self) -> &Raw {
             &self.params
         }
 
         /// The ask taken apart, its key, method and `params` moved out: what a parked task
         /// keeps of it.
         #[must_use]
-        pub fn into_parts(self) -> (String, String, Value) {
+        pub fn into_parts(self) -> (String, String, Raw) {
             (self.key, self.method, self.params)
         }
     }
@@ -310,7 +392,7 @@ pub enum AskDecision {
     Proceed,
     /// THE EXCHANGE COMPLETED: busbar's own asks were answered, every round's answers here (the
     /// sealed earlier rounds' and the last retry's), to be merged into the arguments.
-    Answered(Map),
+    Answered(Raw),
     /// Ask the caller.
     Ask {
         /// The round's asks the caller can answer.
@@ -383,36 +465,35 @@ impl AskRefusal {
     /// The refusal as the caller is answered: `400` `-32602` for refused state, `400` `-32021`
     /// naming the capabilities for an undeclared one, `403` `-32000` otherwise.
     #[must_use]
-    pub fn refusal(&self, id: &Value) -> crate::tool_arrival::Refusal {
-        let reason = crate::cold::object1("reason", crate::cold::string(self.audit_reason()));
+    pub fn refusal(&self, id: &impl serde::Serialize) -> crate::tool_arrival::Refusal {
+        let reason = Raw::of(&Reason {
+            reason: self.audit_reason(),
+        });
         let (status, code, data) = match self {
             AskRefusal::StateRejected(_) => (400, crate::codec::CODE_INVALID_PARAMS, reason),
             AskRefusal::NoDeclaredCapability { required, .. } => {
-                let mut caps = Map::new();
+                let mut caps: BTreeMap<&str, EmptyObject> = BTreeMap::new();
                 for k in required {
-                    caps.insert(k, crate::cold::empty_object());
+                    caps.insert(k, EmptyObject {});
                 }
                 (
                     400,
                     crate::codec::CODE_MISSING_CLIENT_CAPABILITY,
-                    crate::cold::object2(
-                        "reason",
-                        crate::cold::string(self.audit_reason()),
-                        "requiredCapabilities",
-                        Value::from(caps),
-                    ),
+                    Raw::of(&MissingCapability {
+                        reason: self.audit_reason(),
+                        required_capabilities: caps,
+                    }),
                 )
             }
             _ => (403, crate::codec::CODE_REFUSED, reason),
         };
-        let id = Some(id.clone());
         let message: String = crate::cold::fmt(format_args!("{self}"));
         crate::tool_arrival::Refusal {
             status,
-            id: id.as_ref().map(crate::raw::Raw::of),
+            id: Some(Raw::of(id)),
             code,
             message,
-            data: Some(crate::raw::Raw::of(&data)),
+            data: Some(data),
         }
     }
 }
@@ -465,7 +546,7 @@ impl std::fmt::Display for AskRefusal {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Retry<'a> {
     /// `params.inputResponses`.
-    pub responses: Option<&'a Value>,
+    pub responses: Option<&'a Raw>,
     /// `params.requestState`.
     pub state: Option<&'a str>,
 }
@@ -493,7 +574,7 @@ pub struct Bind<'a> {
 /// is built), and the hash uses the swappable crypto facade; the bytes hashed
 /// and the hex answered are `sha256_hex(&json::to_vec(arguments).unwrap_or_default())`'s.
 #[must_use]
-pub fn digest_arguments(arguments: &Value) -> String {
+pub fn digest_arguments(arguments: &(impl serde::Serialize + ?Sized)) -> String {
     let mut hashing = Hashing {
         context: busbar_contract::crypto::Sha256::new(),
         buf: [0; HASHING_CHUNK],
@@ -559,13 +640,13 @@ fn lower_hex(bytes: &[u8]) -> String {
 /// the caller declared (the served engine's `asks_for_round`): an ask whose capability the caller
 /// did not declare is not made.
 #[must_use]
-pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Value) -> Vec<CallerAsk> {
+pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Raw) -> Vec<CallerAsk> {
     let mut asks = Vec::with_capacity(round.len());
     for (key, cfg) in round {
         let ask = CallerAsk::from_config(key, cfg);
         if ask
             .capability_key()
-            .is_some_and(|k| capabilities.get(k).is_some_and(|v| !v.is_null()))
+            .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
         {
             asks.push(ask);
         }
@@ -580,7 +661,7 @@ pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Value) -> Vec<CallerAs
 pub fn decide(
     rounds: &[AskRoundCfg],
     cap: u32,
-    caller_capabilities: &Value,
+    caller_capabilities: &Raw,
     retry: Retry<'_>,
     bind: Bind<'_>,
     args_digest: &str,
@@ -602,7 +683,7 @@ pub fn decide(
 pub fn decide_digesting<'d>(
     rounds: &[AskRoundCfg],
     cap: u32,
-    caller_capabilities: &Value,
+    caller_capabilities: &Raw,
     retry: Retry<'_>,
     bind: Bind<'_>,
     args_digest: &dyn Fn() -> std::borrow::Cow<'d, str>,
@@ -654,7 +735,10 @@ pub fn decide_digesting<'d>(
         })
     };
     let mut presented: Option<(String, u64)> = None;
-    let mut answers: Map = Map::new();
+    // BUSBAR'S OWN ANSWERS SO FAR, in key order, each value as written: the sealed earlier rounds'
+    // (held in `sealed`, which the map borrows from) then the answers this retry gives.
+    let mut sealed: Option<Raw> = None;
+    let mut answers: BTreeMap<Cow<'_, str>, Verbatim<'_>> = BTreeMap::new();
     let next_round = match retry.state {
         None => 0u32,
         Some(_) => {
@@ -671,11 +755,12 @@ pub fn decide_digesting<'d>(
                 return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::StaleRoots));
             }
             let expires_at = opened.expires_at();
-            // F: transitional tree (the ask lane merges the written answers).
-            answers = opened
-                .answers
-                .and_then(|a| a.to_value().into_object())
-                .unwrap_or_default();
+            sealed = opened.answers;
+            if let Some(earlier) = &sealed {
+                members(earlier.as_bytes(), |key, value| {
+                    answers.insert(key, Verbatim(value));
+                });
+            }
             presented = Some((opened.nonce, expires_at));
             opened.round.saturating_add(1)
         }
@@ -692,10 +777,9 @@ pub fn decide_digesting<'d>(
             return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::WrongRequest));
         };
         let shown_previous = asks_for_round(previous_round, caller_capabilities);
-        let answered = retry
-            .responses
-            .and_then(Value::as_object)
-            .is_some_and(|m| shown_previous.iter().all(|ask| m.contains_key(&ask.key())));
+        let answered = retry.responses.is_some_and(|m| {
+            is_object(m) && shown_previous.iter().all(|ask| has_member(m, ask.key()))
+        });
         if !answered {
             let mut previous = String::new();
             for key in previous_round.keys() {
@@ -710,13 +794,12 @@ pub fn decide_digesting<'d>(
             });
         }
 
-        if let Some(given) = retry.responses.and_then(Value::as_object) {
-            for (key, value) in given {
-                if !previous_round.contains_key(key) {
-                    continue;
+        if let Some(given) = retry.responses {
+            members(given.as_bytes(), |key, value| {
+                if previous_round.contains_key(&*key) {
+                    answers.entry(key).or_insert(Verbatim(value));
                 }
-                answers.entry(key).or_insert_with(|| value.clone());
-            }
+            });
         }
     }
     let Some(this_round) = this_round else {
@@ -726,7 +809,7 @@ pub fn decide_digesting<'d>(
         if !seal.redeem(&nonce, expires_at, bind.now) {
             return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent));
         }
-        return AskDecision::Answered(answers);
+        return AskDecision::Answered(Raw::of(&answers));
     };
     let asks = asks_for_round(this_round, caller_capabilities);
     if asks.is_empty() {
@@ -756,7 +839,7 @@ pub fn decide_digesting<'d>(
         .any(|cfg| cfg.method == ASK_ROOTS);
     let Some(request_state) = seal.mint(&AskState {
         roots_epoch: exchange_asks_roots.then_some(bind.roots_epoch),
-        answers: (!answers.is_empty()).then(|| crate::raw::Raw::of(&answers)),
+        answers: (!answers.is_empty()).then(|| Raw::of(&answers)),
         ..AskState::minted(bind, args_digest(), next_round, nonce, DEFAULT_TTL_SECS)
     }) else {
         return no_sealer();
@@ -767,32 +850,58 @@ pub fn decide_digesting<'d>(
     }
 }
 
+/// An `input_required` result (members in key order): the asks keyed as the operator keyed them, and
+/// the sealed state.
+#[derive(serde::Serialize)]
+struct InputRequired<'a> {
+    #[serde(rename = "inputRequests")]
+    input_requests: BTreeMap<&'a str, AskRequest<'a>>,
+    #[serde(rename = "requestState")]
+    request_state: &'a str,
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+}
+
+/// One ask of an `inputRequests` map.
+#[derive(serde::Serialize)]
+struct AskRequest<'a> {
+    method: &'a str,
+    params: &'a Raw,
+}
+
 /// The `input_required` result busbar composes from its own asks: `200`, the asks keyed as the
 /// operator keyed them, and the sealed state.
 #[must_use]
-pub fn input_required_result(id: &Value, asks: &[CallerAsk], request_state: &str) -> Vec<u8> {
-    let mut requests = Map::new();
+pub fn input_required_result(
+    id: &impl serde::Serialize,
+    asks: &[CallerAsk],
+    request_state: &str,
+) -> Vec<u8> {
+    let mut input_requests: BTreeMap<&str, AskRequest<'_>> = BTreeMap::new();
     for ask in asks {
-        let request = crate::cold::object2(
-            "method",
-            crate::cold::string(ask.method()),
-            "params",
-            ask.params().clone(),
+        input_requests.insert(
+            ask.key(),
+            AskRequest {
+                method: ask.method(),
+                params: ask.params(),
+            },
         );
-        requests.insert(ask.key(), request);
     }
-    let result = crate::cold::input_required_doc(requests, request_state);
+    let result = InputRequired {
+        input_requests,
+        request_state,
+        result_type: crate::codec::RESULT_TYPE_INPUT_REQUIRED,
+    };
     result_bytes(&json(id), &json(&result))
 }
 
 /// The keys of a child's requests the retry did not answer, joined; `None` when it answered all.
 fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
-    let answered = retry.responses.and_then(Value::as_object);
     let mut missing = child
         .asks
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| !answered.is_some_and(|m| m.contains_key(key)));
+        .filter(|key| !retry.responses.is_some_and(|m| has_member(m, key)));
     let first = missing.next()?;
     let mut joined: String = crate::cold::text(first);
     for key in missing {
@@ -823,9 +932,13 @@ pub fn relay_state_for(
 /// THE UPSTREAM'S `InputRequiredResult`, RELAYED: its result as it came (`inputRequests` verbatim),
 /// its own `requestState` replaced by busbar's sealed `state`.
 #[must_use]
-pub fn relayed_result(id: &Value, upstream: &Value, state: &str) -> Vec<u8> {
-    let mut result = upstream.as_object().cloned().unwrap_or_default();
-    result.insert("requestState", state);
+pub fn relayed_result(id: &impl serde::Serialize, upstream: &Raw, state: &str) -> Vec<u8> {
+    let state = Raw::of(&state);
+    let mut result: BTreeMap<Cow<'_, str>, Verbatim<'_>> = BTreeMap::new();
+    members(upstream.as_bytes(), |key, value| {
+        result.insert(key, Verbatim(value));
+    });
+    result.insert(Cow::Borrowed("requestState"), Verbatim(state.as_bytes()));
     result_bytes(&json(id), &json(&result))
 }
 

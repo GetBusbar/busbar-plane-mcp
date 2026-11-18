@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::raw::Raw;
 use busbar_contract::json::{json, Value};
 
 use super::*;
@@ -73,15 +74,15 @@ fn bind(principal: &str) -> Bind<'_> {
     }
 }
 
-fn caps() -> Value {
-    json!({ "elicitation": {} })
+fn caps() -> Raw {
+    Raw::of(&json!({ "elicitation": {} }))
 }
 
 #[test]
 fn no_rounds_proceed_and_unasked_state_is_refused() {
     let d = decide(&[], 3, &caps(), Retry::default(), bind("k"), "d", None);
     assert_eq!(d, AskDecision::Proceed);
-    let answers = json!({ "ok": true, "unasked": "must not be carried" });
+    let answers = Raw::of(&json!({ "ok": true, "unasked": "must not be carried" }));
     let retry = Retry {
         responses: Some(&answers),
         state: None,
@@ -98,7 +99,7 @@ fn an_undeclared_capability_is_refused_before_the_seal_is_asked() {
     let AskDecision::Refuse(r) = decide(
         &confirm(),
         3,
-        &json!({}),
+        &Raw::of(&json!({})),
         Retry::default(),
         bind("k"),
         "d",
@@ -161,7 +162,7 @@ fn the_exchange_asks_then_proceeds_once() {
         body["result"]["inputRequests"]["ok"]["method"],
         json!("elicitation/create")
     );
-    let answers = json!({ "ok": true });
+    let answers = Raw::of(&json!({ "ok": true }));
     let retry = Retry {
         responses: Some(&answers),
         state: Some(&request_state),
@@ -175,10 +176,7 @@ fn the_exchange_asks_then_proceeds_once() {
         "d",
         Some(&mut seal),
     );
-    assert_eq!(
-        d,
-        AskDecision::Answered(json!({"ok": true}).as_object().cloned().unwrap_or_default())
-    );
+    assert_eq!(d, AskDecision::Answered(Raw::of(&json!({"ok": true}))));
     let AskDecision::Refuse(r) = decide(
         &confirm(),
         3,
@@ -207,7 +205,7 @@ fn state_for_another_caller_or_request_is_refused_as_tampered() {
     ) else {
         panic!("asks");
     };
-    let answers = json!({ "ok": true });
+    let answers = Raw::of(&json!({ "ok": true }));
     let retry = Retry {
         responses: Some(&answers),
         state: Some(&request_state),
@@ -284,7 +282,7 @@ fn a_retry_that_answers_nothing_is_refused() {
         1,
         &caps(),
         Retry {
-            responses: Some(&json!({ "ok": true })),
+            responses: Some(&Raw::of(&json!({ "ok": true }))),
             state: Some(&request_state),
         },
         bind("k"),
@@ -300,7 +298,7 @@ fn a_retry_that_answers_nothing_is_refused() {
 fn a_roots_answer_goes_stale_when_the_caller_moves_its_roots() {
     let mut seal = Plain::default();
     let roots = vec![round(&[("r", crate::tools_config::ASK_ROOTS)])];
-    let caps = json!({ "roots": {} });
+    let caps = Raw::of(&json!({ "roots": {} }));
     let AskDecision::Ask { request_state, .. } = decide(
         &roots,
         3,
@@ -312,7 +310,7 @@ fn a_roots_answer_goes_stale_when_the_caller_moves_its_roots() {
     ) else {
         panic!("asks");
     };
-    let answers = json!({ "r": {} });
+    let answers = Raw::of(&json!({ "r": {} }));
     let retry = Retry {
         responses: Some(&answers),
         state: Some(&request_state),
@@ -365,7 +363,7 @@ fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
     else {
         panic!("asks");
     };
-    assert_eq!(asks[0].params(), &params);
+    assert_eq!(asks[0].params(), &Raw::of(&params));
     let body: Value =
         busbar_contract::json::parse(&input_required_result(&json!(1), &asks, &request_state))
             .expect("json");
@@ -387,7 +385,7 @@ fn a_relayed_asks_retry_is_pinned_spent_once_and_bound_to_its_caller() {
         answers: None,
     };
     let state = relay_state(bind("k"), "d", leg.clone(), &mut seal).expect("sealed");
-    let answers = json!({ "r": { "roots": [] } });
+    let answers = Raw::of(&json!({ "r": { "roots": [] } }));
     let retry = Retry {
         responses: Some(&answers),
         state: Some(&state),
@@ -447,7 +445,8 @@ fn the_relayed_result_keeps_the_upstreams_requests_verbatim() {
         "requestState": "theirs",
     });
     let body: Value =
-        busbar_contract::json::parse(&relayed_result(&json!(7), &upstream, "ours")).expect("json");
+        busbar_contract::json::parse(&relayed_result(&json!(7), &Raw::of(&upstream), "ours"))
+            .expect("json");
     assert_eq!(body["id"], json!(7));
     assert_eq!(body["result"]["inputRequests"], upstream["inputRequests"]);
     assert_eq!(body["result"]["requestState"], json!("ours"));
@@ -482,7 +481,7 @@ fn a_childs_relayed_ask_is_answered_whole_by_the_caller_and_spent_once() {
     let mut seal = Plain::default();
     let leg = child_leg();
     let state = relay_state(bind("k"), "d", leg.clone(), &mut seal).expect("sealed");
-    let partial = json!({ "srv-1": { "action": "accept" } });
+    let partial = Raw::of(&json!({ "srv-1": { "action": "accept" } }));
     let retry = Retry {
         responses: Some(&partial),
         state: Some(&state),
@@ -495,7 +494,7 @@ fn a_childs_relayed_ask_is_answered_whole_by_the_caller_and_spent_once() {
     assert_eq!(refused.audit_reason(), "ask_unanswered");
     assert!(matches!(&refused, AskRefusal::Unanswered { missing, .. } if missing == "9"));
 
-    let whole = json!({ "srv-1": { "action": "accept" }, "9": { "roots": [] } });
+    let whole = Raw::of(&json!({ "srv-1": { "action": "accept" }, "9": { "roots": [] } }));
     let retry = Retry {
         responses: Some(&whole),
         state: Some(&state),
@@ -526,7 +525,7 @@ fn a_childs_relayed_ask_is_answered_whole_by_the_caller_and_spent_once() {
 /// proceed; the same state with its answer proceeds once.
 #[test]
 fn the_final_rounds_state_re_sent_without_answers_does_not_proceed() {
-    for answers in [None, Some(json!({}))] {
+    for answers in [None, Some(Raw::of(&json!({})))] {
         let mut seal = Plain::default();
         let AskDecision::Ask { request_state, .. } = decide(
             &confirm(),
@@ -557,7 +556,7 @@ fn the_final_rounds_state_re_sent_without_answers_does_not_proceed() {
         };
         assert_eq!(r.audit_reason(), "ask_unanswered");
 
-        let answered = json!({ "ok": true });
+        let answered = Raw::of(&json!({ "ok": true }));
         let retry = Retry {
             responses: Some(&answered),
             state: Some(&request_state),
@@ -571,10 +570,7 @@ fn the_final_rounds_state_re_sent_without_answers_does_not_proceed() {
             "d",
             Some(&mut seal),
         );
-        assert_eq!(
-            d,
-            AskDecision::Answered(answered.as_object().cloned().unwrap_or_default())
-        );
+        assert_eq!(d, AskDecision::Answered(answered));
     }
 }
 
