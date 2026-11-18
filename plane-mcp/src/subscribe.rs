@@ -17,12 +17,16 @@
 //!   `SubscriptionsListenResult`, correlated to the request that opened it.
 //! - QUIET IS NOT NOTHING: an idle stream says it is alive every [`KEEPALIVE_NS`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
-use busbar_contract::jsonrpc::{error_body, INVALID_REQUEST};
+use busbar_contract::jsonrpc::{error_bytes, INVALID_REQUEST};
+use serde::Serialize;
 
 use crate::catalogue::Catalogue;
+use crate::codec::wire_json::{each_element, is_bool, is_object, member, text};
+use crate::raw::Raw;
+use busbar_contract::spans::Span;
 
 /// How long one subscription is held before it is closed with a graceful result. LOAD-BEARING FOR
 /// AUTHORISATION as well as liveness: it bounds everything a frame cannot re-derive.
@@ -68,62 +72,100 @@ struct Filter {
     resources: Option<Vec<String>>,
 }
 
+/// The filter as the wire carries it: the categories that are on, `resourceSubscriptions`, all in
+/// key order.
+#[derive(Serialize)]
+struct Accepted<'a> {
+    #[serde(rename = "promptsListChanged", skip_serializing_if = "Option::is_none")]
+    prompts: Option<bool>,
+    #[serde(
+        rename = "resourceSubscriptions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    subscriptions: Option<&'a [String]>,
+    #[serde(
+        rename = "resourcesListChanged",
+        skip_serializing_if = "Option::is_none"
+    )]
+    resources: Option<bool>,
+    #[serde(rename = "toolsListChanged", skip_serializing_if = "Option::is_none")]
+    tools: Option<bool>,
+}
+
 impl Filter {
     /// The filter as the wire carries it.
-    #[must_use]
-    fn render(&self) -> Value {
-        let mut out = Map::new();
-        for (on, (key, _)) in self.lists.iter().zip(KINDS) {
-            if *on {
-                out.insert(key, true);
-            }
+    fn render(&self) -> Accepted<'_> {
+        let on = |slot: usize| self.lists[slot].then_some(true);
+        Accepted {
+            prompts: on(1),
+            subscriptions: self.resources.as_deref(),
+            resources: on(2),
+            tools: on(0),
         }
-        if let Some(uris) = &self.resources {
-            out.insert("resourceSubscriptions", json!(uris));
-        }
-        Value::from(out)
     }
 
-    /// Read a requested filter; a shape the protocol does not define reads as no category. Its
-    /// `resourceSubscriptions` keeps only the uris `entitled` reaches; the count beside it is the
-    /// request's own distinct uris, before that narrowing (read until it passes the ceiling).
-    fn read(notifications: Option<&Value>, entitled: impl Fn(&str) -> bool) -> (Self, usize) {
-        let Some(n) = notifications.and_then(Value::as_object) else {
+    /// Read a requested filter from the `notifications` member (where it lies in `doc`; a shape the
+    /// protocol does not define reads as no category). Its `resourceSubscriptions` keeps only the
+    /// uris `entitled` reaches; the count beside it is the request's own distinct uris, before that
+    /// narrowing (read until it passes the ceiling).
+    fn read(
+        doc: &[u8],
+        notifications: Option<Span>,
+        entitled: impl Fn(&str) -> bool,
+    ) -> (Self, usize) {
+        let Some(n) = notifications.filter(|n| is_object(doc, *n)) else {
             return (Filter::default(), 0);
         };
-        let mut lists = [false; 3];
-        for (slot, (key, _)) in lists.iter_mut().zip(KINDS) {
-            match n.get(&key).map(Value::as_bool) {
+        let mut filter = Filter::default();
+        for (slot, (key, _)) in filter.lists.iter_mut().zip(KINDS) {
+            match member(doc, n.start, key) {
                 None => {}
-                Some(Some(b)) => *slot = b,
-                Some(None) => return (Filter::default(), 0),
+                Some(value) if is_bool(doc, value) => *slot = value.of(doc) == b"true",
+                Some(_) => return (Filter::default(), 0),
             }
         }
         let mut distinct = 0;
-        let resources = match n.get(&"resourceSubscriptions").map(Value::as_array) {
-            None => None,
-            Some(Some(a)) => {
-                let mut seen = BTreeSet::new();
-                let mut uris = Vec::new();
-                for u in a {
-                    let Some(u) = u.as_str() else {
-                        return (Filter::default(), 0);
-                    };
-                    if seen.insert(u) {
-                        distinct += 1;
-                        if distinct > MAX_SUBSCRIBED_URIS {
-                            break;
-                        }
-                        if entitled(u) {
-                            uris.push(u.to_string());
-                        }
-                    }
+        if let Some(array) = member(doc, n.start, "resourceSubscriptions") {
+            let mut seen: BTreeSet<Cow<'_, str>> = BTreeSet::new();
+            filter.watch_resources();
+            let mut readable = true;
+            let listed = each_element(doc, array, |element| {
+                if !readable || distinct > MAX_SUBSCRIBED_URIS {
+                    return;
                 }
-                Some(uris)
+                let Some(u) = text(doc, element) else {
+                    readable = false;
+                    return;
+                };
+                if seen.contains(&u) {
+                    return;
+                }
+                distinct += 1;
+                if distinct > MAX_SUBSCRIBED_URIS {
+                    return;
+                }
+                if entitled(&u) {
+                    filter.accept(&u);
+                }
+                seen.insert(u);
+            });
+            if listed.is_none() || !readable {
+                return (Filter::default(), 0);
             }
-            Some(None) => return (Filter::default(), 0),
-        };
-        (Filter { lists, resources }, distinct)
+        }
+        (filter, distinct)
+    }
+
+    /// The category `resourceSubscriptions` is in the filter (with no uri yet).
+    fn watch_resources(&mut self) {
+        self.resources.get_or_insert_with(Vec::new);
+    }
+
+    /// One more uri the caller is entitled to watch.
+    fn accept(&mut self, uri: &str) {
+        self.resources
+            .get_or_insert_with(Vec::new)
+            .push(crate::cold::owned!("{uri}"));
     }
 }
 
@@ -154,17 +196,90 @@ enum Phase {
     Ended,
 }
 
+thread_local! {
+    /// The frame lists a step builds, kept between calls on this thread: taken while a [`Frames`]
+    /// holds one, handed back when it drops.
+    static FRAME_LISTS: std::cell::RefCell<Vec<Vec<Raw>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The frames one step writes, each as the bytes it is written as, in order. The list itself is
+/// one of this thread's, and goes back to them when this is dropped.
+#[derive(Debug)]
+pub struct Frames(Vec<Raw>);
+
+impl Frames {
+    /// The frames of `items`, for the tests.
+    #[cfg(test)]
+    pub(crate) fn of(items: impl IntoIterator<Item = Raw>) -> Self {
+        let mut frames = Frames::take();
+        for item in items {
+            frames.push(item);
+        }
+        frames
+    }
+
+    fn take() -> Self {
+        let mut list = FRAME_LISTS.with_borrow_mut(Vec::pop).unwrap_or_default();
+        list.clear();
+        Frames(list)
+    }
+
+    fn push(&mut self, frame: Raw) {
+        self.0.push(frame);
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        let list = std::mem::take(&mut self.0);
+        FRAME_LISTS.with_borrow_mut(|pool| pool.push(list));
+    }
+}
+
+impl std::ops::Deref for Frames {
+    type Target = [Raw];
+
+    fn deref(&self) -> &[Raw] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Frames {
+    type Item = &'a Raw;
+    type IntoIter = std::slice::Iter<'a, Raw>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Clone for Frames {
+    fn clone(&self) -> Self {
+        let mut frames = Frames::take();
+        for frame in &self.0 {
+            frames.push(frame.clone());
+        }
+        frames
+    }
+}
+
+impl PartialEq for Frames {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
 /// What one step came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     /// Frames to write, in order; the stream goes on.
-    Frames(Vec<Value>),
+    Frames(Frames),
     /// Nothing happened for a keepalive's while: say it is alive.
     Keepalive,
     /// Nothing to say yet.
     Quiet,
     /// The last frames to write; the stream ends after them.
-    End(Vec<Value>),
+    End(Frames),
     /// The stream is over.
     Closed,
 }
@@ -172,20 +287,77 @@ pub enum Step {
 /// ONE SUBSCRIPTION.
 #[derive(Debug, Clone)]
 pub struct Listen {
-    /// The listen request's own id: the subscription's only durable name.
-    pub id: Value,
+    /// The listen request's own id, as written: the subscription's only durable name.
+    pub id: Raw,
     accepted: Filter,
     /// Whether any list-changed category was accepted (read once, at open).
     watches_lists: bool,
-    meta: Value,
     phase: Phase,
     opened_ns: u64,
     last_write_ns: u64,
 }
 
 /// A refusal envelope for an invalid listen request.
-fn invalid(id: Value, message: &str) -> Value {
-    error_body(id, crate::codec::CODE_INVALID_PARAMS, message, None)
+fn invalid(id: &Raw, message: &str) -> Raw {
+    Raw::from_written(&error_bytes(
+        id.as_bytes(),
+        crate::codec::CODE_INVALID_PARAMS,
+        message,
+        None,
+    ))
+}
+
+/// The `_meta` every frame of the subscription carries.
+struct Meta<'a> {
+    subscription_id: &'a Raw,
+}
+
+impl Serialize for Meta<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map([(SUBSCRIPTION_ID, self.subscription_id)])
+    }
+}
+
+/// A notification's `params`: its `_meta`, then what it says.
+#[derive(Serialize)]
+struct Params<'a> {
+    #[serde(rename = "_meta")]
+    meta: Meta<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notifications: Option<Accepted<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uri: Option<&'a str>,
+}
+
+/// One notification tagged with its subscription.
+#[derive(Serialize)]
+struct Notification<'a> {
+    jsonrpc: &'static str,
+    method: &'a str,
+    params: Params<'a>,
+}
+
+/// The `result` of the graceful end.
+#[derive(Serialize)]
+struct Complete<'a> {
+    #[serde(rename = "_meta")]
+    meta: Meta<'a>,
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+}
+
+/// The revision's own graceful end, correlated to the request that opened the stream.
+#[derive(Serialize)]
+struct Ended<'a> {
+    id: &'a Raw,
+    jsonrpc: &'static str,
+    result: Complete<'a>,
+}
+
+/// The `data` of an end with a reason.
+#[derive(Serialize)]
+struct Reason<'a> {
+    reason: &'a str,
 }
 
 impl Listen {
@@ -209,30 +381,27 @@ impl Listen {
     ///
     /// Too many uris, or nothing deliverable for this caller.
     pub fn open(
-        params: Option<&crate::raw::Raw>,
-        id: Value,
+        params: Option<&Raw>,
+        id: &Raw,
         now_ns: u64,
         entitled: impl Fn(&str) -> bool,
-    ) -> Result<Self, Value> {
-        // seam (lane C): params as written; lane C reads `notifications` without a tree.
-        let params = params.map(crate::raw::Raw::to_value);
-        let params = params.as_ref();
-        if let Some(notifications) = params.and_then(|p| p.get("notifications")) {
-            let valid = notifications.as_object().is_some_and(|fields| {
-                KINDS
-                    .iter()
-                    .all(|(name, _)| fields.get(name).is_none_or(Value::is_boolean))
-                    && fields.get(&"resourceSubscriptions").is_none_or(|uris| {
-                        uris.as_array()
-                            .is_some_and(|uris| uris.iter().all(Value::is_str))
-                    })
-            });
+    ) -> Result<Self, Raw> {
+        let doc = params.map_or(&b"null"[..], Raw::as_bytes);
+        let notifications = member(doc, 0, "notifications");
+        if let Some(notifications) = notifications {
+            let valid = is_object(doc, notifications)
+                && KINDS.iter().all(|(name, _)| {
+                    member(doc, notifications.start, name).is_none_or(|v| is_bool(doc, v))
+                })
+                && member(doc, notifications.start, "resourceSubscriptions").is_none_or(|uris| {
+                    let mut all = true;
+                    each_element(doc, uris, |u| all &= text(doc, u).is_some()).is_some() && all
+                });
             if !valid {
                 return Err(invalid(id, "`params.notifications` must be an object with boolean list categories and an array of string resource subscriptions"));
             }
         }
-        let (requested, distinct) =
-            Filter::read(params.and_then(|p| p.get("notifications")), &entitled);
+        let (requested, distinct) = Filter::read(doc, notifications, &entitled);
         if requested.resources.is_some() && distinct > MAX_SUBSCRIBED_URIS {
             return Err(invalid(id, TOO_MANY_URIS));
         }
@@ -251,12 +420,10 @@ impl Listen {
                  to say.",
             ));
         }
-        let meta = json!({ SUBSCRIPTION_ID: id });
         Ok(Listen {
-            id,
+            id: id.clone(),
             accepted,
             watches_lists,
-            meta,
             phase: Phase::Acknowledge,
             opened_ns: now_ns,
             last_write_ns: now_ns,
@@ -264,19 +431,50 @@ impl Listen {
     }
 
     /// One notification tagged with this subscription.
-    fn notification(&self, method: &str, extra: Value) -> Value {
-        let mut params = extra.into_object().unwrap_or_default();
-        params.insert("_meta", self.meta.clone());
-        json!({ "jsonrpc": "2.0", "method": method, "params": params })
+    fn notification(
+        &self,
+        method: &str,
+        notifications: Option<Accepted<'_>>,
+        uri: Option<&str>,
+    ) -> Raw {
+        Raw::of(&Notification {
+            jsonrpc: "2.0",
+            method,
+            params: Params {
+                meta: Meta {
+                    subscription_id: &self.id,
+                },
+                notifications,
+                uri,
+            },
+        })
     }
 
     /// The revision's own graceful end, correlated to the request that opened the stream.
-    fn complete(&self) -> Value {
-        json!({
-            "jsonrpc": "2.0",
-            "id": self.id,
-            "result": { "resultType": "complete", "_meta": self.meta },
+    fn complete(&self) -> Raw {
+        Raw::of(&Ended {
+            id: &self.id,
+            jsonrpc: "2.0",
+            result: Complete {
+                meta: Meta {
+                    subscription_id: &self.id,
+                },
+                result_type: "complete",
+            },
         })
+    }
+
+    /// An end with a code, its sentence and its machine reason.
+    fn failure(&self, code: i64, message: &str, reason: &str) -> Step {
+        let data = crate::codec::json(&Reason { reason });
+        let mut frames = Frames::take();
+        frames.push(Raw::from_written(&error_bytes(
+            self.id.as_bytes(),
+            code,
+            message,
+            Some(&data),
+        )));
+        Step::End(frames)
     }
 
     /// THE NEXT STEP at `now_ns`, over the live `catalogue` under the caller's grants `admit`,
@@ -309,27 +507,21 @@ impl Listen {
         }
         if *standing == Standing::Unavailable {
             self.phase = Phase::Ended;
-            return Step::End(vec![error_body(
-                self.id.clone(),
+            return self.failure(
                 crate::codec::CODE_INTERNAL,
                 "the host could not re-confirm this subscription's permission",
-                Some(json!({"reason":"standing_unavailable"})),
-            )]);
+                "standing_unavailable",
+            );
         }
         if let Standing::Lapsed { message, reason } = standing {
             self.phase = Phase::Ended;
-
-            let data = Some(json!({ "reason": reason }));
-            return Step::End(vec![error_body(
-                self.id.clone(),
-                INVALID_REQUEST,
-                message,
-                data,
-            )]);
+            return self.failure(INVALID_REQUEST, message, reason);
         }
         if now_ns.saturating_sub(self.opened_ns) >= MAX_LIFETIME_NS {
             self.phase = Phase::Ended;
-            return Step::End(vec![self.complete()]);
+            let mut frames = Frames::take();
+            frames.push(self.complete());
+            return Step::End(frames);
         }
         let generation = catalogue.generation();
         match &mut self.phase {
@@ -337,11 +529,9 @@ impl Listen {
                 let seen = change_keys_visible(catalogue, admit, hidden);
                 self.phase = Phase::Watch { generation, seen };
                 self.last_write_ns = now_ns;
-                let ack = self.notification(
-                    ACKNOWLEDGED,
-                    json!({ "notifications": self.accepted.render() }),
-                );
-                Step::Frames(vec![ack])
+                let mut frames = Frames::take();
+                frames.push(self.notification(ACKNOWLEDGED, Some(self.accepted.render()), None));
+                Step::Frames(frames)
             }
             Phase::Watch {
                 generation: at,
@@ -360,10 +550,10 @@ impl Listen {
                     }
                     *seen = fresh;
                 }
-                let mut out: Vec<Value> = Vec::new();
+                let mut out = Frames::take();
                 for (on, (_, method)) in changed.into_iter().zip(KINDS) {
                     if on {
-                        out.push(self.notification(method, Value::new()));
+                        out.push(self.notification(method, None, None));
                     }
                 }
 
@@ -386,7 +576,8 @@ impl Listen {
                         if entitled {
                             out.push(self.notification(
                                 "notifications/resources/updated",
-                                json!({ "uri": uri }),
+                                None,
+                                Some(uri),
                             ));
                         }
                     }
@@ -424,7 +615,7 @@ fn change_keys_visible(
     admit: &impl Fn(&str, &str) -> bool,
     hidden: &impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> [u64; 3] {
-    let id = Value::new();
+    let id = ();
     [
         change_key(&[catalogue.tools_list(&id, admit, hidden)]),
         change_key(&[catalogue.prompts_list(&id, admit)]),

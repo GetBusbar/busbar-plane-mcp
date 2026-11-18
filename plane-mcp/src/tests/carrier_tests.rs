@@ -257,9 +257,12 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
     };
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let mut listen = Box::new(
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!("sub"), 0, |_| {
-            false
-        })
+        Listen::open(
+            Some(&crate::raw::Raw::of(&params)),
+            &crate::raw::Raw::of(&json!("sub")),
+            0,
+            |_| false,
+        )
         .expect("opens"),
     );
     let Step::Frames(ack) =
@@ -267,7 +270,7 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
     else {
         panic!("the acknowledgement is first");
     };
-    assert_eq!(ack[0]["method"], crate::subscribe::ACKNOWLEDGED);
+    assert_eq!(ack[0].to_value()["method"], crate::subscribe::ACKNOWLEDGED);
     assert!(carriers
         .subscribe_watched(
             1,
@@ -319,8 +322,13 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     let params = json!({ "notifications": { "toolsListChanged": true } });
     for n in 0..MAX_SUBSCRIPTIONS {
         let listen = Box::new(
-            Listen::open(Some(&crate::raw::Raw::of(&params)), json!(n), 0, |_| false)
-                .expect("opens"),
+            Listen::open(
+                Some(&crate::raw::Raw::of(&params)),
+                &crate::raw::Raw::of(&json!(n)),
+                0,
+                |_| false,
+            )
+            .expect("opens"),
         );
         assert!(carriers
             .subscribe_watched(1, listen, Default::default(), Default::default())
@@ -329,7 +337,7 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     let listen = Box::new(
         Listen::open(
             Some(&crate::raw::Raw::of(&params)),
-            json!("late"),
+            &crate::raw::Raw::of(&json!("late")),
             0,
             |_| false,
         )
@@ -392,9 +400,12 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let open = |hidden: &dyn Fn(&crate::catalogue::ToolEntry) -> bool| {
         let mut listen = Box::new(
-            Listen::open(Some(&crate::raw::Raw::of(&params)), json!("sub"), 0, |_| {
-                false
-            })
+            Listen::open(
+                Some(&crate::raw::Raw::of(&params)),
+                &crate::raw::Raw::of(&json!("sub")),
+                0,
+                |_| false,
+            )
             .expect("opens"),
         );
         listen.step_visible(&cat, &admit, &hidden, &Standing::Live, &[], 0);
@@ -451,9 +462,12 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     };
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let mut listen = Box::new(
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!("sub"), 0, |_| {
-            false
-        })
+        Listen::open(
+            Some(&crate::raw::Raw::of(&params)),
+            &crate::raw::Raw::of(&json!("sub")),
+            0,
+            |_| false,
+        )
         .expect("opens"),
     );
     listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
@@ -533,9 +547,12 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
     };
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let mut listen = Box::new(
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!("sub"), 0, |_| {
-            false
-        })
+        Listen::open(
+            Some(&crate::raw::Raw::of(&params)),
+            &crate::raw::Raw::of(&json!("sub")),
+            0,
+            |_| false,
+        )
         .expect("opens"),
     );
     listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
