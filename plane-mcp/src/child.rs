@@ -97,9 +97,13 @@ pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>
 /// ask has no caller to go to and is refused rather than put to another caller; `ping`, an ungranted ask and an
 /// unknown request are answered as ever. Empty (no fallback: core drops and counts) for what is not a request
 /// and for an answer over the 4,096-byte bound.
-pub(crate) fn unowned(message: &Value, member: &str, def: Option<&McpServerDefCfg>) -> Vec<u8> {
+pub(crate) fn unowned(
+    message: &crate::raw::Raw,
+    member: &str,
+    def: Option<&McpServerDefCfg>,
+) -> Vec<u8> {
     let grants = def.map(|d| d.grants).unwrap_or_default();
-    let reply = match peer::classify(&crate::codec::json(message)) {
+    let reply = match peer::classify(message.as_bytes()) {
         Some(ServerMessage::Request { id, verb }) => match verb.ask() {
             Some(ask) if grants.allows(ask) => {
                 let kind = ask.key();

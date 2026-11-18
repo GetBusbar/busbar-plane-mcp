@@ -214,44 +214,52 @@ fn a_callers_answer_to_a_stdio_childs_ask_over_the_cap_is_refused() {
 #[test]
 fn the_fallback_for_a_child_with_no_call_outstanding() {
     let def = def(r#"{"sampling": true}"#);
-    let refused = reply(&unowned(&sampling(json!("c-1"), 1), "kid", Some(&def)));
+    let refused = reply(&unowned(
+        &crate::raw::Raw::of(&sampling(json!("c-1"), 1)),
+        "kid",
+        Some(&def),
+    ));
     assert_eq!(refused["id"], json!("c-1"));
     assert_eq!(
         refused["error"]["data"]["reason"],
         json!("ask_unattributed")
     );
     let pong = reply(&unowned(
-        &json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}),
+        &crate::raw::Raw::of(&json!({"jsonrpc": "2.0", "id": "p", "method": "ping"})),
         "kid",
         Some(&def),
     ));
     assert_eq!(pong, json!({"jsonrpc": "2.0", "id": "p", "result": {}}));
     let ungranted = reply(&unowned(
-        &json!({"jsonrpc": "2.0", "id": 4, "method": "elicitation/create"}),
+        &crate::raw::Raw::of(&json!({"jsonrpc": "2.0", "id": 4, "method": "elicitation/create"})),
         "kid",
         Some(&def),
     ));
     assert_eq!(ungranted["error"]["data"]["reason"], json!("ask_ungranted"));
     let unknown = reply(&unowned(
-        &json!({"jsonrpc": "2.0", "id": 5, "method": "x/y"}),
+        &crate::raw::Raw::of(&json!({"jsonrpc": "2.0", "id": 5, "method": "x/y"})),
         "kid",
         Some(&def),
     ));
     assert_eq!(unknown["error"]["code"], json!(-32601));
     assert!(unowned(
-        &json!({"jsonrpc": "2.0", "id": "1.1", "result": {}}),
+        &crate::raw::Raw::of(&json!({"jsonrpc": "2.0", "id": "1.1", "result": {}})),
         "kid",
         Some(&def)
     )
     .is_empty());
     assert!(unowned(
-        &json!({"jsonrpc": "2.0", "method": "notifications/x"}),
+        &crate::raw::Raw::of(&json!({"jsonrpc": "2.0", "method": "notifications/x"})),
         "kid",
         None
     )
     .is_empty());
     // A member the plane has no registration for grants nothing.
-    let none = reply(&unowned(&sampling(json!(1), 1), "gone", None));
+    let none = reply(&unowned(
+        &crate::raw::Raw::of(&sampling(json!(1), 1)),
+        "gone",
+        None,
+    ));
     assert_eq!(none["error"]["data"]["reason"], json!("ask_ungranted"));
 }
 
@@ -261,7 +269,7 @@ fn a_fallback_over_the_bound_is_no_fallback() {
     let def = def("{}");
     let id = Value::from("i".repeat(5_000).as_str());
     let big = json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
-    assert!(unowned(&big, "kid", Some(&def)).is_empty());
+    assert!(unowned(&crate::raw::Raw::of(&big), "kid", Some(&def)).is_empty());
 }
 
 /// What a call that asked leaves for the call that continues it: a status and a body in one record under the

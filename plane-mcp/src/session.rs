@@ -1071,18 +1071,21 @@ impl Plane for Mcp {
         message: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let Some(value) = crate::codec::wire_json::parse(message.get()).ok() else {
+        // The message as the facade writes it (what a reply to it echoes), read in place.
+        let Some(message) = crate::codec::wire_json::raw_of(message.get()) else {
             return Ok(());
         };
-        let method = value.get("method").and_then(Value::as_str);
-        let id = value.get("id").filter(|v| !v.is_null());
-        match (method, id) {
+        let method = message.text_at("/method");
+        let doc = message.as_bytes();
+        let id = crate::codec::wire_json::at(doc, "/id")
+            .filter(|id| !crate::codec::wire_json::is_null(doc, *id));
+        match (method.as_deref(), id) {
             // A server's request (sampling, elicitation, roots): its id is the server's, so it carries no
             // slot. It belongs to the call now asking; the fallback is the protocol's own refusal.
             (Some(_), Some(_)) => {
                 // With no call outstanding core writes this to the child: the refusal the call would have
                 // written, or none (core drops it and counts) when it is too large to be one.
-                let fallback = unowned(&value, key.get(), self.section.servers.get(key.get()));
+                let fallback = unowned(&message, key.get(), self.section.servers.get(key.get()));
                 out.put_pod_tail(
                     tag::DEMUX,
                     &DemuxRec {
@@ -1096,8 +1099,8 @@ impl Plane for Mcp {
             // A resource of a member changed: every subscription watching that uri of that member (each is
             // registered under its `<server>\n<uri>`) hears it.
             (Some("notifications/resources/updated"), None) => {
-                let uri = json::pointer(&value, "/params/uri").and_then(Value::as_str);
-                let key = uri.map(|uri| crate::held::signal_key(key.get(), uri));
+                let uri = message.text_at("/params/uri");
+                let key = uri.map(|uri| crate::held::signal_key(key.get(), &uri));
                 if let Some(key) = key.filter(|k| (1..=128).contains(&k.len())) {
                     out.put_pod_tail(
                         tag::DEMUX,
@@ -1122,8 +1125,8 @@ impl Plane for Mcp {
             }
             // A reply: its id is `<slot>.<n>`, the slot core numbered this attachment with.
             (None, Some(id)) => {
-                if let Some(slot) = id
-                    .as_str()
+                if let Some(slot) = crate::codec::wire_json::text(doc, id)
+                    .as_deref()
                     .and_then(|s| s.split_once('.'))
                     .and_then(|(slot, _)| slot.parse::<u64>().ok())
                     .filter(|slot| *slot != 0)
@@ -2837,7 +2840,7 @@ impl Mcp {
     pub(crate) fn channel_send(
         &self,
         out: &mut Out<'_>,
-        message: &Value,
+        message: &impl serde::Serialize,
         flags: u32,
     ) -> Result<(), Fail> {
         self.channel_write(out, &crate::codec::json(message), flags)
@@ -3280,6 +3283,7 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let (result, keys) = relayed_asks(asks);
+        let result = Raw::of(&result);
         let exchange = match s.parked.as_ref() {
             Some(parked) => parked.exchange.clone(),
             None => URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?),
@@ -3302,7 +3306,7 @@ impl Mcp {
             }
         };
         self.write_minted(s, out)?;
-        let body = crate::ask::relayed_result(&admitted.id, &crate::raw::Raw::of(&result), &state);
+        let body = crate::ask::relayed_result(&admitted.id, &result, &state);
         if s.parked.is_some() {
             self.hand_over(s, out, 200, &body)?;
             if let Some(parked) = s.parked.as_mut() {
@@ -3424,15 +3428,10 @@ impl Mcp {
                 child,
             } => {
                 // The member asks busbar's caller: its state is a record in the caller's scope.
-                let result = result.to_value();
                 match self.relay_state(h, s, admitted, &result, round, child) {
                     Ok(state) => {
                         self.write_minted(s, out)?;
-                        let body = crate::ask::relayed_result(
-                            &admitted.id,
-                            &crate::raw::Raw::of(&result),
-                            &state,
-                        );
+                        let body = crate::ask::relayed_result(&admitted.id, &result, &state);
                         if s.parked.is_some() {
                             self.deliver(s, out, 200, &body)?;
                             if let Some(parked) = s.parked.as_mut() {
@@ -3458,7 +3457,7 @@ impl Mcp {
         h: &Host,
         s: &mut Call,
         admitted: &AdmittedCall,
-        result: &Value,
+        result: &Raw,
         round: u32,
         child: Option<crate::ask::ChildLeg>,
     ) -> Result<String, crate::call::AskRefusal> {
@@ -3466,10 +3465,10 @@ impl Mcp {
         let task_mode = s.task.is_some();
         let leg = crate::ask::UpstreamLeg {
             member: server.clone(),
-            state: result.get("requestState").map(crate::raw::Raw::of),
+            state: result.at("/requestState"),
             round: round.saturating_add(1),
             child,
-            answers: crate::call::own_answers(admitted).map(|own| crate::raw::Raw::of(&own)),
+            answers: crate::call::own_answers(admitted),
         };
         let mut seal = RecordSeal {
             h,

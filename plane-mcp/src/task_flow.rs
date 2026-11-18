@@ -775,11 +775,12 @@ impl Mcp {
                 round,
                 child,
             } => {
-                let result = result.to_value();
                 match self.relay_state(h, s, admitted, &result, round, child) {
                     Ok(state) => {
                         self.write_minted(s, out)?;
+                        // seam (lane C): the relayed result is written bytes; lane C reads its requests in place.
                         let requests = result
+                            .to_value()
                             .get("inputRequests")
                             .and_then(Value::as_object)
                             .cloned()
