@@ -1590,8 +1590,7 @@ impl Mcp {
             return Ok(());
         };
         if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
-            // seam (lane C): task_gather takes the id as a tree until lane C converts it.
-            return self.task_gather(call, out, row.op, &id.to_value());
+            return self.task_gather(call, out, row.op, &id);
         }
         if let Some(verb) = crate::connect::verb_of(row.op) {
             return self.connect_gather(call, out, verb, &id);

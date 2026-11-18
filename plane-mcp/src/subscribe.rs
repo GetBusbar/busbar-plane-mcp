@@ -19,10 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
-use busbar_contract::jsonrpc::{error_body, INVALID_REQUEST};
+use busbar_contract::json::{json, Map, Value};
+use busbar_contract::jsonrpc::INVALID_REQUEST;
 
 use crate::catalogue::Catalogue;
+use crate::checks::{elements, member, text_of};
+use crate::raw::Raw;
 
 /// How long one subscription is held before it is closed with a graceful result. LOAD-BEARING FOR
 /// AUTHORISATION as well as liveness: it bounds everything a frame cannot re-derive.
@@ -87,35 +89,36 @@ impl Filter {
     /// Read a requested filter; a shape the protocol does not define reads as no category. Its
     /// `resourceSubscriptions` keeps only the uris `entitled` reaches; the count beside it is the
     /// request's own distinct uris, before that narrowing (read until it passes the ceiling).
-    fn read(notifications: Option<&Value>, entitled: impl Fn(&str) -> bool) -> (Self, usize) {
-        let Some(n) = notifications.and_then(Value::as_object) else {
+    fn read(notifications: Option<&[u8]>, entitled: impl Fn(&str) -> bool) -> (Self, usize) {
+        let Some(n) = notifications.filter(|n| n.first() == Some(&b'{')) else {
             return (Filter::default(), 0);
         };
         let mut lists = [false; 3];
         for (slot, (key, _)) in lists.iter_mut().zip(KINDS) {
-            match n.get(&key).map(Value::as_bool) {
+            match member(n, key) {
                 None => {}
-                Some(Some(b)) => *slot = b,
-                Some(None) => return (Filter::default(), 0),
+                Some(b"true") => *slot = true,
+                Some(b"false") => *slot = false,
+                Some(_) => return (Filter::default(), 0),
             }
         }
         let mut distinct = 0;
-        let resources = match n.get(&"resourceSubscriptions").map(Value::as_array) {
+        let resources = match member(n, "resourceSubscriptions").map(elements) {
             None => None,
             Some(Some(a)) => {
                 let mut seen = BTreeSet::new();
                 let mut uris = Vec::new();
                 for u in a {
-                    let Some(u) = u.as_str() else {
+                    let Some(u) = text_of(u) else {
                         return (Filter::default(), 0);
                     };
-                    if seen.insert(u) {
+                    if seen.insert(u.clone()) {
                         distinct += 1;
                         if distinct > MAX_SUBSCRIBED_URIS {
                             break;
                         }
-                        if entitled(u) {
-                            uris.push(u.to_string());
+                        if entitled(&u) {
+                            uris.push(u.into_owned());
                         }
                     }
                 }
@@ -173,6 +176,7 @@ pub enum Step {
 #[derive(Debug, Clone)]
 pub struct Listen {
     /// The listen request's own id: the subscription's only durable name.
+    /// (The tree of the id the frames, shared with the carrier, embed; read once at open.)
     pub id: Value,
     accepted: Filter,
     /// Whether any list-changed category was accepted (read once, at open).
@@ -184,8 +188,34 @@ pub struct Listen {
 }
 
 /// A refusal envelope for an invalid listen request.
-fn invalid(id: Value, message: &str) -> Value {
-    error_body(id, crate::codec::CODE_INVALID_PARAMS, message, None)
+fn invalid(id: &Raw, message: &str) -> Value {
+    error_frame(
+        &tree_of(id),
+        crate::codec::CODE_INVALID_PARAMS,
+        message,
+        None,
+    )
+}
+
+/// The tree of an id written by the facade: the frames this stream shares with the carrier are trees.
+fn tree_of(id: &Raw) -> Value {
+    crate::codec::wire_json::parse(id.as_bytes()).unwrap_or_default()
+}
+
+/// The JSON-RPC error envelope for the request `id`, as a frame.
+fn error_frame(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value {
+    match data {
+        Some(data) => json!({
+            "error": { "code": code, "data": data, "message": message },
+            "id": id,
+            "jsonrpc": "2.0",
+        }),
+        None => json!({
+            "error": { "code": code, "message": message },
+            "id": id,
+            "jsonrpc": "2.0",
+        }),
+    }
 }
 
 impl Listen {
@@ -210,31 +240,26 @@ impl Listen {
     /// Too many uris, or nothing deliverable for this caller.
     pub fn open(
         params: Option<&crate::raw::Raw>,
-        id: Value,
+        id: Raw,
         now_ns: u64,
         entitled: impl Fn(&str) -> bool,
     ) -> Result<Self, Value> {
-        // seam (lane C): params as written; lane C reads `notifications` without a tree.
-        let params = params.map(crate::raw::Raw::to_value);
-        let params = params.as_ref();
-        if let Some(notifications) = params.and_then(|p| p.get("notifications")) {
-            let valid = notifications.as_object().is_some_and(|fields| {
-                KINDS
-                    .iter()
-                    .all(|(name, _)| fields.get(name).is_none_or(Value::is_boolean))
-                    && fields.get(&"resourceSubscriptions").is_none_or(|uris| {
-                        uris.as_array()
-                            .is_some_and(|uris| uris.iter().all(Value::is_str))
-                    })
-            });
+        let notifications = params.and_then(|p| member(p.as_bytes(), "notifications"));
+        if let Some(notifications) = notifications {
+            let valid = notifications.first() == Some(&b'{')
+                && KINDS.iter().all(|(name, _)| {
+                    member(notifications, name).is_none_or(|v| v == b"true" || v == b"false")
+                })
+                && member(notifications, "resourceSubscriptions").is_none_or(|uris| {
+                    elements(uris).is_some_and(|mut uris| uris.all(|u| u.first() == Some(&b'"')))
+                });
             if !valid {
-                return Err(invalid(id, "`params.notifications` must be an object with boolean list categories and an array of string resource subscriptions"));
+                return Err(invalid(&id, "`params.notifications` must be an object with boolean list categories and an array of string resource subscriptions"));
             }
         }
-        let (requested, distinct) =
-            Filter::read(params.and_then(|p| p.get("notifications")), &entitled);
+        let (requested, distinct) = Filter::read(notifications, &entitled);
         if requested.resources.is_some() && distinct > MAX_SUBSCRIBED_URIS {
-            return Err(invalid(id, TOO_MANY_URIS));
+            return Err(invalid(&id, TOO_MANY_URIS));
         }
         let accepted = Filter {
             lists: requested.lists,
@@ -243,7 +268,7 @@ impl Listen {
         let watches_lists = accepted.lists.iter().any(|on| *on);
         if !watches_lists && accepted.resources.is_none() {
             return Err(invalid(
-                id,
+                &id,
                 "`params.notifications` opts in to no category this server delivers for you. \
                  busbar delivers `toolsListChanged`, `promptsListChanged`, \
                  `resourcesListChanged`, and `resourceSubscriptions` for uris your grant reaches \
@@ -251,6 +276,7 @@ impl Listen {
                  to say.",
             ));
         }
+        let id = tree_of(&id);
         let meta = json!({ SUBSCRIPTION_ID: id });
         Ok(Listen {
             id,
@@ -309,8 +335,8 @@ impl Listen {
         }
         if *standing == Standing::Unavailable {
             self.phase = Phase::Ended;
-            return Step::End(vec![error_body(
-                self.id.clone(),
+            return Step::End(vec![error_frame(
+                &self.id,
                 crate::codec::CODE_INTERNAL,
                 "the host could not re-confirm this subscription's permission",
                 Some(json!({"reason":"standing_unavailable"})),
@@ -320,12 +346,7 @@ impl Listen {
             self.phase = Phase::Ended;
 
             let data = Some(json!({ "reason": reason }));
-            return Step::End(vec![error_body(
-                self.id.clone(),
-                INVALID_REQUEST,
-                message,
-                data,
-            )]);
+            return Step::End(vec![error_frame(&self.id, INVALID_REQUEST, message, data)]);
         }
         if now_ns.saturating_sub(self.opened_ns) >= MAX_LIFETIME_NS {
             self.phase = Phase::Ended;

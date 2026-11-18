@@ -8,6 +8,7 @@ use busbar_contract::json::json;
 use busbar_contract::json::JsonValueMutTrait as _;
 
 use super::*;
+use busbar_contract::json::JsonValueTrait as _;
 
 const SECTION: &[u8] = br#"{
   "fs": {
@@ -65,8 +66,13 @@ fn content_only_changes_use_full_visible_lists_and_ignore_unlisted_content() {
             .unwrap();
         entry["description"] = json!("new");
         let params = json!({"notifications":{"toolsListChanged":true,"promptsListChanged":true,"resourcesListChanged":true}});
-        let mut listen =
-            Listen::open(Some(&crate::raw::Raw::of(&params)), json!(1), 0, |_| false).unwrap();
+        let mut listen = Listen::open(
+            Some(&crate::raw::Raw::of(&params)),
+            crate::raw::Raw::of(&json!(1)),
+            0,
+            |_| false,
+        )
+        .unwrap();
         listen.step(&build(1, &first), &everything, &Standing::Live, &[], 1);
         let Step::Frames(frames) =
             listen.step(&build(2, &changed), &everything, &Standing::Live, &[], 2)
@@ -88,8 +94,13 @@ fn content_only_changes_use_full_visible_lists_and_ignore_unlisted_content() {
 fn a_hidden_tools_content_does_not_notify_but_visibility_changes_do() {
     let cat = catalogue(1, SECTION);
     let params = json!({"notifications":{"toolsListChanged":true}});
-    let mut listen =
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!(1), 0, |_| false).unwrap();
+    let mut listen = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!(1)),
+        0,
+        |_| false,
+    )
+    .unwrap();
     listen.step_visible(&cat, &everything, &|_| true, &Standing::Live, &[], 1);
     assert_eq!(
         listen.step_visible(
@@ -116,9 +127,12 @@ fn the_acknowledgement_is_first_and_carries_the_accepted_subset() {
         "toolsListChanged": true,
         "resourceSubscriptions": ["file:///readme", "file:///hidden", "file:///readme"]
     }});
-    let mut l = Listen::open(Some(&crate::raw::Raw::of(&params)), json!("sub"), 0, |u| {
-        u == "file:///readme"
-    })
+    let mut l = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!("sub")),
+        0,
+        |u| u == "file:///readme",
+    )
     .expect("opened");
     assert_eq!(
         l.accepted.resources,
@@ -139,21 +153,37 @@ fn the_acknowledgement_is_first_and_carries_the_accepted_subset() {
 #[test]
 fn a_subscription_that_can_deliver_nothing_is_refused_and_too_many_uris_are_refused() {
     let nothing = json!({ "notifications": { "resourceSubscriptions": ["file:///hidden"] } });
-    assert!(Listen::open(Some(&crate::raw::Raw::of(&nothing)), json!(1), 0, |_| false).is_err());
+    assert!(Listen::open(
+        Some(&crate::raw::Raw::of(&nothing)),
+        crate::raw::Raw::of(&json!(1)),
+        0,
+        |_| false
+    )
+    .is_err());
     let uris: Vec<String> = (0..=MAX_SUBSCRIBED_URIS)
         .map(|i| format!("file:///{i}"))
         .collect();
     let many = json!({ "notifications": { "resourceSubscriptions": uris } });
-    let refused = Listen::open(Some(&crate::raw::Raw::of(&many)), json!(1), 0, |_| true)
-        .expect_err("too many");
+    let refused = Listen::open(
+        Some(&crate::raw::Raw::of(&many)),
+        crate::raw::Raw::of(&json!(1)),
+        0,
+        |_| true,
+    )
+    .expect_err("too many");
     assert_eq!(refused["error"]["code"], crate::codec::CODE_INVALID_PARAMS);
 }
 
 #[test]
 fn a_change_the_caller_can_see_notifies_and_one_it_cannot_does_not() {
     let params = json!({ "notifications": { "toolsListChanged": true } });
-    let mut l =
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!(1), 0, |_| false).expect("opened");
+    let mut l = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!(1)),
+        0,
+        |_| false,
+    )
+    .expect("opened");
     let _ack = l.step(&catalogue(1, SECTION), &everything, &Standing::Live, &[], 1);
 
     let Step::Frames(frames) = l.step(
@@ -170,8 +200,13 @@ fn a_change_the_caller_can_see_notifies_and_one_it_cannot_does_not() {
     let only_read = |kind: &str, name: &str| {
         kind != crate::statement::SCOPE_TOOL || name.ends_with("read_file")
     };
-    let mut l =
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!(1), 0, |_| false).expect("opened");
+    let mut l = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!(1)),
+        0,
+        |_| false,
+    )
+    .expect("opened");
     let _ack = l.step(&catalogue(1, SECTION), &only_read, &Standing::Live, &[], 1);
     assert_eq!(
         l.step(
@@ -188,8 +223,13 @@ fn a_change_the_caller_can_see_notifies_and_one_it_cannot_does_not() {
 #[test]
 fn a_lapsed_permission_ends_the_stream_on_that_frame_and_the_bound_ends_it_gracefully() {
     let params = json!({ "notifications": { "toolsListChanged": true } });
-    let mut l =
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!(1), 0, |_| false).expect("opened");
+    let mut l = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!(1)),
+        0,
+        |_| false,
+    )
+    .expect("opened");
     let _ack = l.step(&catalogue(1, SECTION), &everything, &Standing::Live, &[], 1);
     let lapsed = Standing::Lapsed {
         message: "the key was revoked".to_string(),
@@ -203,8 +243,13 @@ fn a_lapsed_permission_ends_the_stream_on_that_frame_and_the_bound_ends_it_grace
         l.step(&catalogue(1, SECTION), &everything, &Standing::Live, &[], 3),
         Step::Closed
     );
-    let mut l =
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!(1), 0, |_| false).expect("opened");
+    let mut l = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!(1)),
+        0,
+        |_| false,
+    )
+    .expect("opened");
     let _ack = l.step(&catalogue(1, SECTION), &everything, &Standing::Live, &[], 1);
     assert_eq!(
         l.step(
@@ -232,8 +277,13 @@ fn a_lapsed_permission_ends_the_stream_on_that_frame_and_the_bound_ends_it_grace
 fn an_upstream_announcement_reaches_only_a_subscriber_entitled_to_the_announcing_servers_resource()
 {
     let params = json!({ "notifications": { "resourceSubscriptions": ["file:///readme"] } });
-    let mut l =
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!(1), 0, |_| true).expect("opened");
+    let mut l = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!(1)),
+        0,
+        |_| true,
+    )
+    .expect("opened");
     let cat = catalogue(1, SECTION);
     let _ack = l.step(&cat, &everything, &Standing::Live, &[], 1);
     let other = [("db".to_string(), "file:///readme".to_string())];
@@ -257,9 +307,12 @@ fn an_upstream_announcement_reaches_only_a_subscriber_entitled_to_the_announcing
 #[test]
 fn the_long_lived_response_holds_no_principal_it_resolved_at_open() {
     let params = json!({ "notifications": { "toolsListChanged": true } });
-    let mut l = Listen::open(Some(&crate::raw::Raw::of(&params)), json!("sub"), 0, |_| {
-        false
-    })
+    let mut l = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!("sub")),
+        0,
+        |_| false,
+    )
     .expect("opened");
     let cat = catalogue(1, SECTION);
     assert!(matches!(
@@ -311,9 +364,12 @@ fn the_long_lived_response_holds_no_principal_it_resolved_at_open() {
 fn the_distinct_uris_are_counted_through_a_set_and_the_ceiling_refuses_at_once() {
     let many: Vec<String> = (0..200).map(|n| format!("file:///r{n}")).collect();
     let params = json!({ "notifications": { "resourceSubscriptions": many } });
-    let refused = Listen::open(Some(&crate::raw::Raw::of(&params)), json!("sub"), 0, |_| {
-        true
-    })
+    let refused = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!("sub")),
+        0,
+        |_| true,
+    )
     .expect_err("over the cap");
     let message = refused["error"]["message"].as_str().expect("a sentence");
     assert!(
@@ -326,9 +382,12 @@ fn the_distinct_uris_are_counted_through_a_set_and_the_ceiling_refuses_at_once()
         .map(|n| ["file:///a", "file:///b", "file:///c"][n % 3])
         .collect();
     let params = json!({ "notifications": { "resourceSubscriptions": copies } });
-    let l = Listen::open(Some(&crate::raw::Raw::of(&params)), json!("sub"), 0, |_| {
-        true
-    })
+    let l = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!("sub")),
+        0,
+        |_| true,
+    )
     .expect("duplicates fold");
     assert_eq!(l.accepted.resources.as_ref().map(Vec::len), Some(3));
 }
@@ -339,7 +398,7 @@ fn a_grant_change_notifies_without_a_catalogue_reload() {
     let params = json!({"notifications":{"toolsListChanged":true}});
     let mut listen = Listen::open(
         Some(&crate::raw::Raw::of(&params)),
-        json!("role-change"),
+        crate::raw::Raw::of(&json!("role-change")),
         0,
         |_| false,
     )
@@ -373,8 +432,13 @@ fn a_tool_change_key_keeps_each_name_paired_with_its_schema() {
 #[test]
 fn malformed_notification_filter_reports_its_shape() {
     let params = json!({"notifications":{"toolsListChanged":true,"resourceSubscriptions":[3]}});
-    let error =
-        Listen::open(Some(&crate::raw::Raw::of(&params)), json!(1), 0, |_| true).unwrap_err();
+    let error = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        crate::raw::Raw::of(&json!(1)),
+        0,
+        |_| true,
+    )
+    .unwrap_err();
     assert!(error["error"]["message"]
         .as_str()
         .unwrap()

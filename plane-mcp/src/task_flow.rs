@@ -26,15 +26,14 @@
 //! It drives the `session` module's [`Call`] and sits beside it, outside the request-path module tree.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_contract::json::{
-    json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
+use busbar_contract::json::json;
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, LookupHit};
 use busbar_plugin_abi::records::Out;
 
 use crate::call::{self, AdmittedCall};
+use crate::raw::Raw;
 use crate::session::{wait, Call, Channel, Stage};
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{method_row_for, OP_TASK_GET, OP_TASK_UPDATE};
@@ -82,8 +81,8 @@ enum Then {
     /// An update: stay parked, or continue the task here.
     Update {
         next: Next,
-        answers: Map,
-        relayed: Map,
+        answers: Raw,
+        relayed: Raw,
         local: Box<Task>,
     },
     /// Parked again before the call went out: acknowledge and end.
@@ -96,8 +95,8 @@ struct Continue {
     park: Park,
     state: State,
     local: Task,
-    answers: Map,
-    relayed: Map,
+    answers: Raw,
+    relayed: Raw,
 }
 
 /// What a session that is, or acts on, a task keeps.
@@ -108,7 +107,7 @@ pub(crate) struct TaskCall {
     /// The verb, when this session started as one.
     pub verb: Option<Verb>,
     /// The JSON-RPC id of the request that began this session.
-    pub rpc_id: Value,
+    pub rpc_id: Raw,
     /// The records of the read in flight, `(key, value)`.
     hits: Vec<(Vec<u8>, Vec<u8>)>,
     retried: bool,
@@ -122,7 +121,7 @@ pub(crate) struct TaskCall {
     /// How a continued call is admitted again.
     pub resume: Option<Resume>,
     /// The answers to the task's own asks, which a continued call's arguments carry.
-    pub answers: Map,
+    pub answers: Raw,
     /// What the client is owed.
     pub ack: Ack,
     /// The call went out: ticks and the settle go through the runner's paths.
@@ -134,7 +133,7 @@ pub(crate) struct TaskCall {
 }
 
 impl TaskCall {
-    fn new(id: String, verb: Option<Verb>, rpc_id: Value, ack: Ack) -> Self {
+    fn new(id: String, verb: Option<Verb>, rpc_id: Raw, ack: Ack) -> Self {
         TaskCall {
             id,
             verb,
@@ -146,7 +145,7 @@ impl TaskCall {
             own: Vec::new(),
             runner: false,
             resume: None,
-            answers: Map::new(),
+            answers: Raw::from_written(b"{}"),
             ack,
             live: false,
             settling: false,
@@ -158,9 +157,26 @@ impl TaskCall {
     fn ack_body(&self) -> Vec<u8> {
         match (&self.ack, &self.local) {
             (Ack::Created, Some(task)) => tasks::task_result(&self.rpc_id, task.created()),
-            _ => crate::catalogue::complete(&self.rpc_id, json!({})),
+            _ => done(&self.rpc_id),
         }
     }
+}
+
+/// The empty successful result, `{"resultType":"complete"}`.
+#[derive(serde::Serialize)]
+struct Done {
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+}
+
+/// The answer to `id` that carries nothing but its `resultType`.
+fn done(id: &impl serde::Serialize) -> Vec<u8> {
+    crate::answer::complete_typed(
+        id,
+        &Done {
+            result_type: crate::codec::RESULT_TYPE_COMPLETE,
+        },
+    )
 }
 
 /// Whether `id` is shaped like a task id this plane minted.
@@ -177,7 +193,7 @@ fn wall_ms(s: &Call) -> u64 {
 }
 
 /// A `-32602` refusal.
-fn invalid(id: &Value, message: String) -> Refusal {
+fn invalid(id: &impl serde::Serialize, message: String) -> Refusal {
     Refusal {
         status: 400,
         id: Some(crate::raw::Raw::of(&id)),
@@ -188,7 +204,7 @@ fn invalid(id: &Value, message: String) -> Refusal {
 }
 
 /// The task could not be moved right now.
-fn busy(id: &Value) -> Refusal {
+fn busy(id: &impl serde::Serialize) -> Refusal {
     Refusal {
         status: 503,
         id: Some(crate::raw::Raw::of(&id)),
@@ -292,7 +308,7 @@ impl Mcp {
         call: &mut Call,
         out: &mut Out<'_>,
         op: busbar_contract::ids::OpClassId,
-        id: &Value,
+        id: &Raw,
     ) -> Result<(), Fail> {
         if !call::client_declares_tasks(&call::client_capabilities(call.params.as_ref())) {
             return call.refuse(out, &call::missing_tasks_capability(id));
@@ -347,7 +363,7 @@ impl Mcp {
         match verb {
             Some(Verb::Get) => {
                 if task.status() != Status::Working || task.leased() {
-                    let body = crate::catalogue::complete(&rpc_id, task.detailed());
+                    let body = crate::answer::complete_typed(&rpc_id, &task.detailed().complete());
                     return s.answer(out, 200, &body);
                 }
                 // A working task whose lease is gone: its runner's process is gone.
@@ -359,7 +375,7 @@ impl Mcp {
                     ..task.state.moved(Status::Failed, now)
                 };
                 let after = task.moved(next, Some(end.terminal()));
-                let body = crate::catalogue::complete(&rpc_id, after.detailed());
+                let body = crate::answer::complete_typed(&rpc_id, &after.detailed().complete());
                 wire::commit_ops(out, 1, &tasks::transition_ops(&id, &task.raw, next))?;
                 self.task_commit(s, Then::Answer(body), Some(task));
                 Ok(())
@@ -378,24 +394,21 @@ impl Mcp {
                     .params
                     .as_ref()
                     .and_then(|p| crate::checks::member(p.as_bytes(), "inputResponses"))
-                    .and_then(|r| crate::codec::wire_json::parse(r).ok())
-                    .and_then(Value::into_object)
-                    .unwrap_or_default();
+                    .filter(|r| r.first() == Some(&b'{'))
+                    .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
                 match tasks::plan_update(&task, &responses, now) {
                     Update::Ack => self.task_ack(s, out, false),
                     Update::Refused(words) => s.refuse(out, &invalid(&rpc_id, words)),
                     Update::Commit { ops, next } => {
                         wire::commit_ops(out, 1, &ops)?;
-                        let remaining = task.remaining();
-                        let mut answers = task.answers();
-                        let mut relayed = task.relay_answers();
                         let relay = task.park.as_ref().is_some_and(|p| p.relay.is_some());
-                        for (key, value) in &responses {
-                            if remaining.iter().any(|(k, _)| k == key) {
-                                let held = if relay { &mut relayed } else { &mut answers };
-                                held.insert(key, value.clone());
-                            }
-                        }
+                        let answers = task.answered(false, &responses);
+                        let relayed = task.answered(true, &responses);
+                        let (answers, relayed) = if relay {
+                            (task.answers(), relayed)
+                        } else {
+                            (answers, task.relay_answers())
+                        };
                         let state = task.state.moved(Status::InputRequired, now);
                         let local = Box::new(task.moved(state, None));
                         let then = Then::Update {
@@ -433,7 +446,7 @@ impl Mcp {
             let row = call::AuditRow::task_cancel(&id);
             wire::audit(out, plane::AUDIT_APPLIED, row.action, &row.resource)?;
         }
-        s.answer(out, 200, &crate::catalogue::complete(&rpc_id, json!({})))
+        s.answer(out, 200, &done(&rpc_id))
     }
 
     /// The commit a verb or a start wrote was answered (`committed` = APPLIED).
@@ -461,7 +474,7 @@ impl Mcp {
                         out,
                         &Refusal {
                             status: 503,
-                            id: Some(crate::raw::Raw::of(&rpc_id)),
+                            id: Some(rpc_id.clone()),
                             code: crate::codec::CODE_REFUSED,
                             message: "this task could not be started".into(),
                             data: Some(crate::raw::Raw::of(
@@ -521,24 +534,34 @@ impl Mcp {
             answers,
             relayed,
         } = parts;
-        let mut params = park.params.clone();
-        let resume = if let Some(relay) = &park.relay {
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert("inputResponses", Value::from(relayed));
-                obj.insert("requestState", relay.state.as_str());
-            }
-            Resume::Relay(park.digest.clone())
+        use busbar_contract::spans::Edit;
+        use std::borrow::Cow;
+        let params = &park.params;
+        let params = if let Some(relay) = &park.relay {
+            let state = crate::codec::json(&relay.state);
+            edited(
+                params,
+                &[
+                    Edit::Set("inputResponses", Cow::Borrowed(relayed.as_bytes())),
+                    Edit::Set("requestState", Cow::Owned(state)),
+                ],
+            )
         } else {
-            if let Some(obj) = params.as_object_mut() {
-                obj.remove(&"inputResponses");
-                obj.remove(&"requestState");
-                let arguments = obj
-                    .get(&"arguments")
-                    .cloned()
-                    .unwrap_or_else(Value::new_object);
-                obj.insert("arguments", tasks::merge_answers(&arguments, &answers));
-            }
-            Resume::Own
+            let held = crate::checks::member(params.as_bytes(), "arguments")
+                .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
+            let merged = tasks::merge_answers(&held, &answers);
+            edited(
+                params,
+                &[
+                    Edit::Remove("inputResponses"),
+                    Edit::Remove("requestState"),
+                    Edit::Set("arguments", Cow::Borrowed(merged.as_bytes())),
+                ],
+            )
+        };
+        let resume = match &park.relay {
+            Some(_) => Resume::Relay(park.digest.clone()),
+            None => Resume::Own,
         };
         let Some(t) = s.task.as_mut() else {
             return Ok(());
@@ -554,11 +577,8 @@ impl Mcp {
             return Ok(());
         };
         // The continued call goes through the whole admission again.
-        s.params = Some(crate::raw::Raw::of(&params));
-        s.disposition = Some(Disposition::Request {
-            row,
-            id: crate::raw::Raw::of(&rpc_id),
-        });
+        s.params = Some(params);
+        s.disposition = Some(Disposition::Request { row, id: rpc_id });
         s.reset_for_admission();
         self.gather(h, s, out)
     }
@@ -589,7 +609,7 @@ impl Mcp {
         let run = run_params(&admitted, s.params.as_ref());
         let rounds =
             tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
-        let first = tasks::next_round(&rounds, 0, &Map::new());
+        let first = tasks::next_round(&rounds, 0, &Raw::from_written(b"{}"));
         let meta = Meta {
             created_ms: now,
             digest: tasks::run_digest(&run),
@@ -619,7 +639,7 @@ impl Mcp {
             }
         }
         wire::commit_ops(out, 1, &tasks::start_ops(&id, &state, &meta, !parked))?;
-        let mut t = TaskCall::new(id.clone(), None, admitted.id.to_value(), Ack::Created);
+        let mut t = TaskCall::new(id.clone(), None, admitted.id.clone(), Ack::Created);
         t.runner = !parked;
         t.own = state.bytes();
         t.local = Some(Task::new(&id, state, meta));
@@ -722,7 +742,7 @@ impl Mcp {
                 .task
                 .as_ref()
                 .map(|t| t.answers.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| Raw::from_written(b"{}"));
             let rounds =
                 tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
             if let Some((round, asks)) = tasks::next_round(&rounds, 0, &answers) {
@@ -751,7 +771,7 @@ impl Mcp {
                 let end = match leg {
                     call::Leg::Done(result) => {
                         self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
-                        End::Completed(result.to_value())
+                        End::Completed(result)
                     }
                     call::Leg::Failed(words) => End::Failed(words),
                     call::Leg::Asked => {
@@ -764,28 +784,19 @@ impl Mcp {
                 result,
                 round,
                 child,
-            } => {
-                match self.relay_state(h, s, admitted, &result, round, child) {
-                    Ok(state) => {
-                        self.write_minted(s, out)?;
-                        // seam (lane C): the relayed result is written bytes; lane C reads its requests in place.
-                        let requests = result
-                            .to_value()
-                            .get("inputRequests")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        let park = Park::relayed(
-                            &requests,
-                            state,
-                            run_params(admitted, s.params.as_ref()),
-                            admitted.sent_digest.clone(),
-                        );
-                        park_task(s, out, &park)
-                    }
-                    Err(refusal) => end_task(s, out, End::Failed(refusal.to_string())),
+            } => match self.relay_state(h, s, admitted, &result, round, child) {
+                Ok(state) => {
+                    self.write_minted(s, out)?;
+                    let park = Park::relayed(
+                        &result,
+                        state,
+                        run_params(admitted, s.params.as_ref()),
+                        admitted.sent_digest.clone(),
+                    );
+                    park_task(s, out, &park)
                 }
-            }
+                Err(refusal) => end_task(s, out, End::Failed(refusal.to_string())),
+            },
         }
     }
 
@@ -881,25 +892,43 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
     true
 }
 
+/// `params` (an object as written) with `edits` made, written once by the facade (an edit inserts at the
+/// front, the facade puts every member in byte order); `params` as it is where nothing changes or it is not
+/// an object.
+fn edited(params: &Raw, edits: &[busbar_contract::spans::Edit<'_>]) -> Raw {
+    busbar_contract::spans::apply_top(params.as_bytes(), edits)
+        .and_then(|bytes| busbar_contract::json::parse::<Raw>(&bytes).ok())
+        .unwrap_or_else(|| params.clone())
+}
+
+/// The call a continuation runs. Members in byte order.
+#[derive(serde::Serialize)]
+struct RunParams<'a> {
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    meta: Option<Raw>,
+    arguments: &'a Raw,
+    #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+    input_responses: Option<&'a Raw>,
+    name: &'a str,
+}
+
 /// The call a continuation runs: the published name, the arguments as admitted (the answers to busbar's own
 /// asks merged in), and the caller's `_meta` (its capabilities), its progress token cut (nobody is listening
 /// for the continuation's progress).
-pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&crate::raw::Raw>) -> Value {
-    let mut out = Map::new();
-    out.insert("name", admitted.entry.namespaced.as_str());
-    out.insert("arguments", admitted.arguments.to_value());
-    if let Some(responses) = &admitted.initial_input_responses {
-        out.insert("inputResponses", responses.to_value());
-    }
-    // `_meta` is read in place; only that member becomes the document `Park` keeps (tool_tasks, lane C).
+pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Raw>) -> Raw {
     let meta = params
         .and_then(|p| crate::checks::member(p.as_bytes(), "_meta"))
-        .and_then(|m| crate::codec::wire_json::parse(m).ok());
-    if let Some(mut meta) = meta {
-        if let Some(m) = meta.as_object_mut() {
-            m.remove(&"progressToken");
-        }
-        out.insert("_meta", meta);
-    }
-    Value::from(out)
+        .map(|meta| {
+            let cut = [busbar_contract::spans::Edit::Remove("progressToken")];
+            busbar_contract::spans::apply_top(meta, &cut).map_or_else(
+                || Raw::from_written(meta),
+                |edited| Raw::from_written(&edited),
+            )
+        });
+    Raw::of(&RunParams {
+        meta,
+        arguments: &admitted.arguments,
+        input_responses: admitted.initial_input_responses.as_ref(),
+        name: &admitted.entry.namespaced,
+    })
 }

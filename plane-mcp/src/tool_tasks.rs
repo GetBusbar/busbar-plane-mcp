@@ -31,11 +31,13 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{
-    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
+use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
+
+use serde::{ser::SerializeMap as _, Serialize};
 
 use crate::ask::CallerAsk;
+use crate::checks::member;
+use crate::raw::Raw;
 
 /// How long a terminal task's records stand, and the `ttlMs` its wire shape states.
 pub const TASK_TTL_MS: u64 = 300_000;
@@ -245,8 +247,8 @@ impl Meta {
 /// THE DIGEST of the call a task runs (the published name, the arguments as admitted and the caller's
 /// `_meta`), written in the task's meta by the creating call.
 #[must_use]
-pub fn run_digest(params: &Value) -> String {
-    busbar_contract::redacted::sha256_hex(&json::to_vec(params).unwrap_or_default())
+pub fn run_digest(params: &Raw) -> String {
+    busbar_contract::redacted::sha256_hex(params.as_bytes())
 }
 
 /// The prefix every record of task `id` is keyed under (and the key of its state).
@@ -312,7 +314,7 @@ pub type Records = Vec<(String, Vec<u8>)>;
 /// # Errors
 ///
 /// The value's length, when the records do not keep it.
-pub fn chunked(key: impl Fn(u32) -> String, value: &Value) -> Result<Records, usize> {
+pub fn chunked(key: impl Fn(u32) -> String, value: &impl Serialize) -> Result<Records, usize> {
     let bytes = json::to_vec(value).unwrap_or_default();
     if bytes.len() > kept_bytes() {
         return Err(bytes.len());
@@ -329,7 +331,7 @@ pub fn chunked(key: impl Fn(u32) -> String, value: &Value) -> Result<Records, us
 /// # Errors
 ///
 /// The value's length, when the records do not keep it.
-pub fn result_chunks(id: &str, terminal: &Value) -> Result<Records, usize> {
+pub fn result_chunks(id: &str, terminal: &impl Serialize) -> Result<Records, usize> {
     chunked(|n| chunk_key(id, n), terminal)
 }
 
@@ -361,13 +363,13 @@ pub struct Relay {
 pub struct Park {
     /// The asks of the round, in the operator's (or the upstream's) own order, as `inputRequests` carries
     /// them.
-    pub requests: Vec<(String, Value)>,
+    pub requests: Vec<(String, Raw)>,
     /// Set when the asks are the upstream's, relayed.
     pub relay: Option<Relay>,
     /// The round of the task's own asks it is parked on (0 for a relayed park).
     pub round: usize,
-    /// The call the resume runs.
-    pub params: Value,
+    /// The call the resume runs, as written.
+    pub params: Raw,
     /// The digest of the arguments as the caller sent them, which a relayed state is bound to.
     pub digest: String,
 }
@@ -375,14 +377,20 @@ pub struct Park {
 impl Park {
     /// A park on a round of the task's own asks.
     #[must_use]
-    pub fn asks(round: usize, asks: Vec<CallerAsk>, params: Value) -> Self {
+    pub fn asks(round: usize, asks: Vec<CallerAsk>, params: Raw) -> Self {
         let requests = asks
             .into_iter()
             .map(|a| {
                 let (key, method, ask_params) = a.into_parts();
                 // The operator's params, as the ask holds them: read in the order they are written.
-                let ask_params: Value = json::parse(ask_params.as_bytes()).unwrap_or_default();
-                (key, json!({ "method": method, "params": ask_params }))
+                let ask_params: Raw = json::parse(ask_params.as_bytes()).unwrap_or_default();
+                (
+                    key,
+                    Raw::of(&AskRequest {
+                        method,
+                        params: ask_params,
+                    }),
+                )
             })
             .collect();
         Park {
@@ -397,16 +405,22 @@ impl Park {
     /// A park on the upstream's ask, relayed: its `inputRequests` verbatim and in its order, under busbar's
     /// sealed `state`; the retry runs `params`.
     #[must_use]
-    pub fn relayed(requests: &Map, state: String, params: Value, digest: String) -> Self {
+    pub fn relayed(result: &Raw, state: String, params: Raw, digest: String) -> Self {
+        let bytes = member(result.as_bytes(), "inputRequests").unwrap_or_default();
+        let requests: Vec<(String, Raw)> = busbar_contract::spans::members(bytes, 0)
+            .into_iter()
+            .flat_map(|object| object.members)
+            .filter_map(|m| {
+                let value = bytes.get(m.value_start..m.value_end)?;
+                Some((m.key, Raw::from_written(value)))
+            })
+            .collect();
         Park {
-            requests: requests
-                .iter()
-                .map(|(k, v)| (k.to_owned(), v.clone()))
-                .collect(),
             relay: Some(Relay {
                 state,
-                keys: requests.iter().map(|(k, _)| k.to_owned()).collect(),
+                keys: requests.iter().map(|(k, _)| k.clone()).collect(),
             }),
+            requests,
             round: 0,
             params,
             digest,
@@ -415,13 +429,16 @@ impl Park {
 
     /// The document.
     #[must_use]
-    pub fn document(&self) -> Value {
-        json!({
-            "requests": self.requests.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
-            "relay": self.relay.as_ref().map(|r| json!({ "state": r.state, "keys": r.keys })),
-            "round": self.round,
-            "params": self.params,
-            "digest": self.digest,
+    pub fn document(&self) -> Raw {
+        Raw::of(&ParkDoc {
+            digest: &self.digest,
+            params: &self.params,
+            relay: self.relay.as_ref().map(|r| RelayDoc {
+                keys: &r.keys,
+                state: &r.state,
+            }),
+            requests: self.requests.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+            round: self.round,
         })
     }
 
@@ -434,7 +451,7 @@ impl Park {
             .iter()
             .filter_map(|p| {
                 let pair = p.as_array()?;
-                Some((pair.first()?.as_str()?.to_owned(), pair.get(1)?.clone()))
+                Some((pair.first()?.as_str()?.to_owned(), Raw::of(pair.get(1)?)))
             })
             .collect();
         let relay = match document.get("relay").filter(|r| r.is_object()) {
@@ -453,7 +470,7 @@ impl Park {
             requests,
             relay,
             round: usize::try_from(document.get("round")?.as_u64()?).ok()?,
-            params: document.get("params")?.clone(),
+            params: Raw::of(document.get("params")?),
             digest: document.get("digest")?.as_str()?.to_owned(),
         })
     }
@@ -468,6 +485,43 @@ impl Park {
     }
 }
 
+/// One ask of a park, as its document keeps it. Members in byte order.
+#[derive(Serialize)]
+struct AskRequest {
+    method: String,
+    params: Raw,
+}
+
+/// The park document as it is written. Members in byte order.
+#[derive(Serialize)]
+struct ParkDoc<'a> {
+    digest: &'a str,
+    params: &'a Raw,
+    relay: Option<RelayDoc<'a>>,
+    requests: Vec<(&'a str, &'a Raw)>,
+    round: usize,
+}
+
+/// The relay member of a park document. Members in byte order.
+#[derive(Serialize)]
+struct RelayDoc<'a> {
+    keys: &'a [String],
+    state: &'a str,
+}
+
+/// Members under their keys, written as one object in the order given (the callers give byte order).
+struct Members<'a>(Vec<(&'a str, &'a Raw)>);
+
+impl Serialize for Members<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
 /// What a read of task `id`'s records found, before it is judged.
 #[derive(Clone, Debug, Default)]
 pub struct Rows {
@@ -477,8 +531,8 @@ pub struct Rows {
     leased: bool,
     result: BTreeMap<String, Vec<u8>>,
     park: BTreeMap<String, Vec<u8>>,
-    own: BTreeMap<String, Value>,
-    relayed: BTreeMap<String, Value>,
+    own: BTreeMap<String, Raw>,
+    relayed: BTreeMap<String, Raw>,
 }
 
 impl Rows {
@@ -515,7 +569,7 @@ impl Rows {
                         }
                         "a" | "x" => {
                             if let Some((k, v)) = json::parse_value(value).ok().and_then(|d| {
-                                Some((d.get(0)?.as_str()?.to_owned(), d.get(1)?.clone()))
+                                Some((d.get(0)?.as_str()?.to_owned(), Raw::of(d.get(1)?)))
                             }) {
                                 let held = if kind == "x" {
                                     &mut rows.relayed
@@ -544,7 +598,7 @@ impl Rows {
                 .values()
                 .take(usize::try_from(state.chunks).unwrap_or(usize::MAX))
                 .map(Vec::as_slice);
-            read_document(chunks)
+            read_document(chunks).map(|d| Raw::of(&d))
         } else {
             None
         };
@@ -587,13 +641,13 @@ pub struct Task {
     pub meta: Meta,
     leased: bool,
     /// The terminal value, `{"result": ...}` or `{"error": ...}`; `None` for a task with neither.
-    terminal: Option<Value>,
+    terminal: Option<Raw>,
     /// What it is parked on, when it is `input_required`.
     pub park: Option<Park>,
     /// The answers to its own asks, by key.
-    own: BTreeMap<String, Value>,
+    own: BTreeMap<String, Raw>,
     /// The answers to its upstream's ask, by key.
-    relayed: BTreeMap<String, Value>,
+    relayed: BTreeMap<String, Raw>,
 }
 
 impl Task {
@@ -615,7 +669,7 @@ impl Task {
 
     /// The task as it stands once `state` is written, with `terminal` the value a terminal state carries.
     #[must_use]
-    pub fn moved(&self, state: State, terminal: Option<Value>) -> Self {
+    pub fn moved(&self, state: State, terminal: Option<Raw>) -> Self {
         Task {
             raw: state.bytes(),
             state,
@@ -640,7 +694,7 @@ impl Task {
 
     /// The asks of the park not yet answered, in order.
     #[must_use]
-    pub fn remaining(&self) -> Vec<(String, Value)> {
+    pub fn remaining(&self) -> Vec<(String, Raw)> {
         let Some(park) = &self.park else {
             return Vec::new();
         };
@@ -656,86 +710,180 @@ impl Task {
             .collect()
     }
 
-    /// The answers to its own asks, to merge into the tool arguments.
+    /// The answers to its own asks, to merge into the tool arguments, as one written object.
     #[must_use]
-    pub fn answers(&self) -> Map {
-        self.own.iter().collect()
+    pub fn answers(&self) -> Raw {
+        Raw::of(&Members(
+            self.own.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+        ))
     }
 
-    /// The answers to its upstream's ask, to carry back to the member that asked.
+    /// The answers to its upstream's ask, to carry back to the member that asked, as one written object.
     #[must_use]
-    pub fn relay_answers(&self) -> Map {
-        self.relayed.iter().collect()
+    pub fn relay_answers(&self) -> Raw {
+        Raw::of(&Members(
+            self.relayed.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+        ))
     }
 
-    /// The `DetailedTask` a `tasks/get` answers with, minus the `resultType` the response builder stamps.
-    /// `requestState` is ABSENT and its absence is load-bearing: SEP-2663 removed it from the v2 wire.
+    /// The answers held on one side (`relay`: the upstream's, else its own) with those of `responses` (an
+    /// object as written) that name an ask still open added, an answer to a held key replacing it.
     #[must_use]
-    pub fn detailed(&self) -> Value {
-        let mut obj = self.shape();
-        if let Some(terminal) = &self.terminal {
-            if let Some(result) = terminal.get("result") {
-                obj.insert("result", result.clone());
-            }
-            if let Some(error) = terminal.get("error") {
-                obj.insert("error", error.clone());
-            }
-        }
+    pub fn answered(&self, relay: bool, responses: &Raw) -> Raw {
+        let held = if relay { &self.relayed } else { &self.own };
         let remaining = self.remaining();
-        if !remaining.is_empty() {
-            obj.insert(
-                "inputRequests",
-                remaining.iter().map(|(k, v)| (k, v)).collect::<Map>(),
-            );
+        let given = busbar_contract::spans::members(responses.as_bytes(), 0);
+        let mut all: BTreeMap<&str, Raw> =
+            held.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        for m in given.iter().flat_map(|o| &o.members) {
+            if remaining.iter().any(|(k, _)| *k == m.key) {
+                if let Some(value) = responses.as_bytes().get(m.value_start..m.value_end) {
+                    all.insert(&m.key, Raw::from_written(value));
+                }
+            }
         }
-        Value::from(obj)
+        Raw::of(&Members(all.iter().map(|(k, v)| (*k, v)).collect()))
+    }
+
+    /// The `DetailedTask` a `tasks/get` answers with, minus the `resultType` the response builder stamps
+    /// ([`Detailed::complete`]). `requestState` is ABSENT and its absence is load-bearing: SEP-2663 removed
+    /// it from the v2 wire.
+    #[must_use]
+    pub fn detailed(&self) -> Detailed {
+        let terminal = self.terminal.as_ref().map(Raw::as_bytes);
+        let remaining = self.remaining();
+        Detailed {
+            created_at: iso8601_ms(self.meta.created_ms),
+            error: terminal
+                .and_then(|t| member(t, "error"))
+                .map(Raw::from_written),
+            input_requests: (!remaining.is_empty()).then(|| {
+                Raw::of(&Members(
+                    remaining.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+                ))
+            }),
+            last_updated_at: iso8601_ms(self.state.at_ms),
+            poll_interval_ms: TASK_POLL_INTERVAL_MS,
+            result: terminal
+                .and_then(|t| member(t, "result"))
+                .map(Raw::from_written),
+            result_type: None,
+            status: self.state.status.token(),
+            task_id: self.id.clone(),
+            ttl_ms: TASK_TTL_MS,
+        }
     }
 
     /// The `CreateTaskResult` a `tools/call` answers with: a FLAT `Result & Task` intersection, carrying none
     /// of `result`, `error` or `inputRequests` (those are `tasks/get`'s), and an EMPTY `content`: the base
     /// revision's `CallToolResult` makes `content` required.
     #[must_use]
-    pub fn created(&self) -> Value {
-        let mut obj = self.shape();
-        obj.insert("content", Value::new_array());
-        Value::from(obj)
-    }
-
-    /// The fields both task shapes carry.
-    fn shape(&self) -> Map {
-        let mut shape = Map::new();
-        for (k, v) in [
-            ("taskId", json!(self.id)),
-            ("status", json!(self.state.status.token())),
-            ("createdAt", json!(iso8601_ms(self.meta.created_ms))),
-            ("lastUpdatedAt", json!(iso8601_ms(self.state.at_ms))),
-            ("ttlMs", json!(TASK_TTL_MS)),
-            ("pollIntervalMs", json!(TASK_POLL_INTERVAL_MS)),
-        ] {
-            shape.insert(k, v);
+    pub fn created(&self) -> Created {
+        Created {
+            content: [],
+            created_at: iso8601_ms(self.meta.created_ms),
+            last_updated_at: iso8601_ms(self.state.at_ms),
+            poll_interval_ms: TASK_POLL_INTERVAL_MS,
+            result_type: None,
+            status: self.state.status.token(),
+            task_id: self.id.clone(),
+            ttl_ms: TASK_TTL_MS,
         }
-        shape
     }
+}
+
+/// A `tasks/get` answer's result. Members in byte order.
+#[derive(Serialize)]
+pub struct Detailed {
+    #[serde(rename = "createdAt")]
+    created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Raw>,
+    #[serde(rename = "inputRequests", skip_serializing_if = "Option::is_none")]
+    input_requests: Option<Raw>,
+    #[serde(rename = "lastUpdatedAt")]
+    last_updated_at: String,
+    #[serde(rename = "pollIntervalMs")]
+    poll_interval_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Raw>,
+    #[serde(rename = "resultType", skip_serializing_if = "Option::is_none")]
+    result_type: Option<&'static str>,
+    status: &'static str,
+    #[serde(rename = "taskId")]
+    task_id: String,
+    #[serde(rename = "ttlMs")]
+    ttl_ms: u64,
+}
+
+impl Detailed {
+    /// With the `resultType` a successful answer carries.
+    #[must_use]
+    pub fn complete(mut self) -> Self {
+        self.result_type = Some(crate::codec::RESULT_TYPE_COMPLETE);
+        self
+    }
+}
+
+/// A `CreateTaskResult`. Members in byte order.
+#[derive(Serialize)]
+pub struct Created {
+    content: [u8; 0],
+    #[serde(rename = "createdAt")]
+    created_at: String,
+    #[serde(rename = "lastUpdatedAt")]
+    last_updated_at: String,
+    #[serde(rename = "pollIntervalMs")]
+    poll_interval_ms: u64,
+    #[serde(rename = "resultType", skip_serializing_if = "Option::is_none")]
+    result_type: Option<&'static str>,
+    status: &'static str,
+    #[serde(rename = "taskId")]
+    task_id: String,
+    #[serde(rename = "ttlMs")]
+    ttl_ms: u64,
 }
 
 /// How a task ended: the tool's own result, or a protocol failure in words.
 #[derive(Clone, Debug, PartialEq)]
 pub enum End {
-    /// The tool RAN. `result` is its own answer, `isError` and all.
-    Completed(Value),
+    /// The tool RAN. `result` is its own answer, `isError` and all, as written.
+    Completed(Raw),
     /// A PROTOCOL-level failure.
     Failed(String),
+}
+
+/// `{"result": ...}`.
+#[derive(Serialize)]
+struct ResultTerminal<'a> {
+    result: &'a Raw,
+}
+
+/// `{"error": {"code", "message"}}`. Members in byte order.
+#[derive(Serialize)]
+struct ErrorTerminal<'a> {
+    error: ErrorBody<'a>,
+}
+
+/// The body of a failure terminal.
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: i64,
+    message: &'a str,
 }
 
 impl End {
     /// The terminal value its chunks carry: `{"result": ...}` or `{"error": ...}`.
     #[must_use]
-    pub fn terminal(&self) -> Value {
+    pub fn terminal(&self) -> Raw {
         match self {
-            End::Completed(result) => json!({ "result": result }),
-            End::Failed(message) => {
-                json!({ "error": { "code": TASK_PROTOCOL_ERROR_CODE, "message": message } })
-            }
+            End::Completed(result) => Raw::of(&ResultTerminal { result }),
+            End::Failed(message) => Raw::of(&ErrorTerminal {
+                error: ErrorBody {
+                    code: TASK_PROTOCOL_ERROR_CODE,
+                    message,
+                },
+            }),
         }
     }
 
@@ -873,7 +1021,7 @@ pub enum Next {
 /// holds; refused whole past [`MAX_TASK_ANSWERS`] distinct keys or an answer a record cannot hold; and, once
 /// every ask is answered, the commit that resumes the task under the next generation's one-time claim.
 #[must_use]
-pub fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Update {
+pub fn plan_update(task: &Task, responses: &Raw, now_ms: u64) -> Update {
     if task.status() != Status::InputRequired {
         return Update::Ack;
     }
@@ -882,9 +1030,15 @@ pub fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Update {
     };
     let relay = park.relay.is_some();
     let remaining = task.remaining();
-    let accepted: Vec<(&str, &Value)> = responses
+    let given = busbar_contract::spans::members(responses.as_bytes(), 0);
+    let given: &[busbar_contract::spans::Member] = given.as_ref().map_or(&[], |o| &o.members);
+    let accepted: Vec<(&str, Raw)> = given
         .iter()
-        .filter(|(k, _)| remaining.iter().any(|(r, _)| r == *k))
+        .filter(|m| remaining.iter().any(|(r, _)| *r == m.key))
+        .filter_map(|m| {
+            let value = responses.as_bytes().get(m.value_start..m.value_end)?;
+            Some((m.key.as_str(), Raw::from_written(value)))
+        })
         .collect();
     let held = if relay { &task.relayed } else { &task.own };
     let new_keys = accepted
@@ -917,7 +1071,9 @@ pub fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Update {
     if accepted.is_empty() {
         return Update::Ack;
     }
-    let complete = remaining.iter().all(|(k, _)| responses.contains_key(k));
+    let complete = remaining
+        .iter()
+        .all(|(k, _)| given.iter().any(|m| m.key == *k));
     if complete {
         let gen = task.state.gen + 1;
         let state = State::working(gen, now_ms);
@@ -960,17 +1116,38 @@ pub fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Update {
 /// and the argument guard judged the admitted arguments; an answer may never rewrite one). A clone, never a
 /// mutation.
 #[must_use]
-pub fn merge_answers(arguments: &Value, answers: &Map) -> Value {
-    if answers.is_empty() {
+pub fn merge_answers(arguments: &Raw, answers: &Raw) -> Raw {
+    let Some(answered) = busbar_contract::spans::members(answers.as_bytes(), 0) else {
+        return arguments.clone();
+    };
+    if answered.members.is_empty() {
         return arguments.clone();
     }
-    let mut merged = arguments.as_object().cloned().unwrap_or_default();
-    for (key, value) in answers {
-        if !merged.contains_key(&key) {
-            merged.insert(key, value.clone());
-        }
-    }
-    Value::from(merged)
+    let empty = Raw::from_written(b"{}");
+    let base = if arguments.as_bytes().first() == Some(&b'{') {
+        arguments
+    } else {
+        &empty
+    };
+    let held = busbar_contract::spans::members(base.as_bytes(), 0);
+    let edits: Vec<busbar_contract::spans::Edit<'_>> = answered
+        .members
+        .iter()
+        .filter(|m| {
+            !held
+                .iter()
+                .any(|h| h.members.iter().any(|x| x.key == m.key))
+        })
+        .filter_map(|m| {
+            Some(busbar_contract::spans::Edit::Set(
+                &m.key,
+                std::borrow::Cow::Borrowed(answers.as_bytes().get(m.value_start..m.value_end)?),
+            ))
+        })
+        .collect();
+    busbar_contract::spans::apply_top(base.as_bytes(), &edits)
+        .and_then(|edited| json::parse::<Raw>(&edited).ok())
+        .unwrap_or_else(|| base.clone())
 }
 
 /// The task-scoped ask rounds for a tool, filtered to what this caller declared it can answer. A round left
@@ -993,7 +1170,7 @@ pub fn task_ask_rounds(
 pub fn next_round(
     rounds: &[Vec<CallerAsk>],
     from: usize,
-    answers: &Map,
+    answers: &Raw,
 ) -> Option<(usize, Vec<CallerAsk>)> {
     rounds
         .iter()
@@ -1002,7 +1179,7 @@ pub fn next_round(
         .map(|(i, asks)| {
             let open: Vec<CallerAsk> = asks
                 .iter()
-                .filter(|a| !answers.contains_key(&a.key()))
+                .filter(|a| member(answers.as_bytes(), a.key()).is_none())
                 .cloned()
                 .collect();
             (i, open)
@@ -1012,10 +1189,8 @@ pub fn next_round(
 
 /// The `CreateTaskResult` envelope: the flat task shape with `resultType: task`, under the caller's id.
 #[must_use]
-pub fn task_result(id: &Value, mut created: Value) -> Vec<u8> {
-    if let Some(obj) = created.as_object_mut() {
-        obj.insert("resultType", "task");
-    }
+pub fn task_result(id: &impl Serialize, mut created: Created) -> Vec<u8> {
+    created.result_type = Some("task");
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&created))
 }
 
