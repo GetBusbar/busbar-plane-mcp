@@ -18,6 +18,7 @@ pub use authored::CallerAsk;
 /// to make one is [`CallerAsk::from_config`].
 mod authored {
     use crate::tools_config::AskEntryCfg;
+    use busbar_contract::json::Value;
 
     /// One ask busbar makes of its caller: an entry of the `inputRequests` map.
     #[derive(Clone, Debug, PartialEq, Eq)]

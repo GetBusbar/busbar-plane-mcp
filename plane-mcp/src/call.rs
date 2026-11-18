@@ -1651,7 +1651,7 @@ pub fn judge_sampling_bounds<'a>(
             let stops = stops
                 .as_array()
                 .ok_or_else(|| malformed("sampling stopSequences is not an array"))?;
-            if stops.iter().any(|stop| !stop.is_string()) {
+            if stops.iter().any(|stop| !stop.is_str()) {
                 return Err(malformed("a sampling stop sequence is not a string"));
             }
             if stops.len() as u64 > u64::from(bounds.max_stop_sequences) {

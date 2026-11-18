@@ -103,7 +103,7 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
                 for name in ["protocolVersion", "capabilities", "clientInfo"] {
                     if let Some(member) = params.get(name) {
                         let valid = match name {
-                            "protocolVersion" => member.is_string(),
+                            "protocolVersion" => member.is_str(),
                             _ => member.is_object(),
                         };
                         if !valid {
@@ -115,7 +115,7 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
                 }
                 if let Some(info) = params.get("clientInfo") {
                     for name in ["name", "version"] {
-                        if info.get(name).is_some_and(|member| !member.is_string()) {
+                        if info.get(name).is_some_and(|member| !member.is_str()) {
                             return Err(invalid(&crate::cold::fmt(format_args!(
                                 "`params.clientInfo.{name}` must be a string when present."
                             ))));

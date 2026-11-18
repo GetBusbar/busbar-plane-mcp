@@ -293,8 +293,8 @@ fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() 
         .collect();
     let mut task = park(&mut store, &task, asks);
     for i in 0..MAX_TASK_ANSWERS {
-        let one: Map =
-            busbar_contract::json::from_value(&json!({ format!("k{i}"): i })).expect("map");
+        let mut one = Map::new();
+        one.insert(&format!("k{i}"), i);
         let Update::Commit { ops, .. } = plan_update(&task, &one, T0 + 2) else {
             panic!("key {i} must be accepted");
         };
@@ -308,10 +308,9 @@ fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() 
         Update::Ack,
         "a repeat of an answered key changes nothing"
     );
-    let over: Map = busbar_contract::json::from_value(
-        &json!({ "k0": "again", format!("k{MAX_TASK_ANSWERS}"): "no" }),
-    )
-    .expect("map");
+    let mut over = Map::new();
+    over.insert("k0", "again");
+    over.insert(&format!("k{MAX_TASK_ANSWERS}"), "no");
     assert!(
         matches!(plan_update(&task, &over, T0 + 3), Update::Refused(_)),
         "the key past the ceiling refuses the whole batch"

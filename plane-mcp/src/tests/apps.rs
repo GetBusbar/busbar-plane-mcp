@@ -271,8 +271,9 @@ fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy(
         busbar_contract::json::from_value::<crate::tools_config::ToolsCfg>(&cfg.clone()).is_ok()
     );
     let mut legacy_hash = cfg.clone();
-    legacy_hash["s"]["tools_allow"]["refresh"]["schema_hash"] =
-        crate::trust::tool_digest("refresh", "", &schema).into();
+    legacy_hash["s"]["tools_allow"]["refresh"]["schema_hash"] = busbar_contract::json::Value::from(
+        crate::trust::tool_digest("refresh", "", &schema).as_str(),
+    );
     assert!(
         busbar_contract::json::from_value::<crate::tools_config::ToolsCfg>(&legacy_hash).is_err()
     );

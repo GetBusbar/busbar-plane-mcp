@@ -469,8 +469,8 @@ pub struct Rows {
     leased: bool,
     result: BTreeMap<String, Vec<u8>>,
     park: BTreeMap<String, Vec<u8>>,
-    own: BTreeMap,
-    relayed: BTreeMap,
+    own: BTreeMap<String, Value>,
+    relayed: BTreeMap<String, Value>,
 }
 
 impl Rows {
@@ -583,9 +583,9 @@ pub struct Task {
     /// What it is parked on, when it is `input_required`.
     pub park: Option<Park>,
     /// The answers to its own asks, by key.
-    own: BTreeMap,
+    own: BTreeMap<String, Value>,
     /// The answers to its upstream's ask, by key.
-    relayed: BTreeMap,
+    relayed: BTreeMap<String, Value>,
 }
 
 impl Task {

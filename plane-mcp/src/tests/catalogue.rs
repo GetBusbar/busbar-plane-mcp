@@ -256,7 +256,8 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
         false,
     )
     .unwrap();
-    apps["fs"]["tools_allow"]["dash"]["schema_hash"] = hash.into();
+    apps["fs"]["tools_allow"]["dash"]["schema_hash"] =
+        busbar_contract::json::Value::from(hash.as_str());
     let c = catalogue(1, &busbar_contract::json::to_vec(&apps).unwrap());
     let listed = |app_sees: bool, hide_dash: bool| {
         names(

@@ -76,7 +76,7 @@ fn a_missing_meta_or_member_is_a_400_invalid_params_in_the_served_words() {
     v["params"]["_meta"]
         .as_object_mut()
         .unwrap()
-        .remove(META_PROTOCOL_VERSION);
+        .remove(&META_PROTOCOL_VERSION);
     let r = check(&v, "tools/list", &f).unwrap_err();
     assert_eq!(r.code, -32602);
     assert!(r
@@ -87,7 +87,7 @@ fn a_missing_meta_or_member_is_a_400_invalid_params_in_the_served_words() {
     v["params"]["_meta"]
         .as_object_mut()
         .unwrap()
-        .remove(META_CLIENT_CAPABILITIES);
+        .remove(&META_CLIENT_CAPABILITIES);
     let r = check(&v, "tools/list", &f).unwrap_err();
     assert_eq!(r.code, -32602);
     assert!(r
