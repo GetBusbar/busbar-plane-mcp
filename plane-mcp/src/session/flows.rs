@@ -287,7 +287,7 @@ impl Mcp {
                 entitled.get(key).copied().unwrap_or(false)
             })
         };
-        let discovery = crate::answer::discover(&self.catalogue, &Value::new(), &admit);
+        let discovery = crate::answer::discover(&self.catalogue, &Raw::null(), &admit);
         let Some(body) = sessions::initialize_answer(&opening.id, &discovery, opening.revision)
         else {
             return Self::unavailable(s, out, Some(opening.id));
