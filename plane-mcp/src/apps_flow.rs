@@ -281,9 +281,10 @@ pub(crate) fn finish_read_as(
     cfg: &AppsCfg,
 ) -> Result<Vec<u8>, String> {
     let body = crate::call::answer_body(raw, sse, sent);
-    let RpcOutcome::Result(mut result) = parse_response_id(&body, sent) else {
+    let RpcOutcome::Result(result) = parse_response_id(&body, sent) else {
         return Err("UI resource returned an invalid result.".into());
     };
+    let mut result = result.to_value();
     apps::resource_result(&mut result, &mapping.original, published, cfg)?;
     Ok(crate::catalogue::complete(
         id,

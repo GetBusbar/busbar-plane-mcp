@@ -22,7 +22,7 @@
 //! answered its client, so it stays DETACHed under the exchange's key and hands what it settles to the call that
 //! continues through one record ([`out_pack`]).
 
-use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
 
 use crate::ask::ChildLeg;
 use crate::call::AskRefusal;
@@ -56,15 +56,11 @@ pub(crate) enum Reaction {
     Pass,
 }
 
-fn encode(value: &Value) -> Vec<u8> {
-    json::to_vec(value).unwrap_or_default()
-}
-
 /// The reaction to `message`, a message member `member`'s child sent, under that registration's grants and bounds.
 pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>) -> Reaction {
     let grants = def.map(|d| d.grants).unwrap_or_default();
     let bounds = def.map(|d| d.sampling_bounds).unwrap_or_default();
-    match peer::classify(message) {
+    match peer::classify(&crate::codec::json(message)) {
         None | Some(ServerMessage::Notification(_) | ServerMessage::UnknownNotification(_)) => {
             Reaction::Pass
         }
@@ -72,25 +68,24 @@ pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>
             Some(ask) if grants.allows(ask) => {
                 if let Err(refusal) = crate::call::judge_sampling_bounds(member, &bounds, [message])
                 {
-                    return Reaction::Reply(encode(&peer::refused(
+                    return Reaction::Reply(peer::refused(
                         &id,
                         refusal.audit_reason(),
                         &refusal.to_string(),
-                    )));
+                    ));
                 }
                 let mut request = message.as_object().cloned().unwrap_or_default();
                 request.remove(&"jsonrpc");
                 request.remove(&"id");
                 Reaction::Relay(ChildAsk {
-                    id,
+                    id: id.to_value(),
                     request: Value::from(request),
                 })
             }
-            _ => peer::answer(&id, verb, &grants, member)
-                .map_or(Reaction::Pass, |reply| Reaction::Reply(encode(&reply))),
+            _ => peer::answer(&id, verb, &grants, member).map_or(Reaction::Pass, Reaction::Reply),
         },
         Some(ServerMessage::UnknownRequest { id, method }) => {
-            Reaction::Reply(encode(&peer::method_not_found(&id, &method)))
+            Reaction::Reply(peer::method_not_found(&id, &method))
         }
     }
 }
@@ -101,7 +96,7 @@ pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>
 /// and for an answer over the 4,096-byte bound.
 pub(crate) fn unowned(message: &Value, member: &str, def: Option<&McpServerDefCfg>) -> Vec<u8> {
     let grants = def.map(|d| d.grants).unwrap_or_default();
-    let reply = match peer::classify(message) {
+    let reply = match peer::classify(&crate::codec::json(message)) {
         Some(ServerMessage::Request { id, verb }) => match verb.ask() {
             Some(ask) if grants.allows(ask) => {
                 let kind = ask.key();
@@ -120,7 +115,6 @@ pub(crate) fn unowned(message: &Value, member: &str, def: Option<&McpServerDefCf
         _ => None,
     };
     reply
-        .map(|reply| encode(&reply))
         .filter(|bytes| bytes.len() <= FALLBACK_MAX)
         .unwrap_or_default()
 }

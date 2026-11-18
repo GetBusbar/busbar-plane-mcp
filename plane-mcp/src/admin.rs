@@ -232,13 +232,13 @@ pub(crate) fn listing_sighting(status: u32, raw: &[u8], sse: bool, sent_id: &Val
     }
     let body = crate::call::answer_body(raw, sse, sent_id);
     match parse_response_id(&body, sent_id) {
-        RpcOutcome::Result(value) if value.get("nextCursor").is_some_and(|c| !c.is_null()) => {
+        RpcOutcome::Result(value) if value.to_value().get("nextCursor").is_some_and(|c| !c.is_null()) => {
             Sighting::Failed(
                 "the tool list is paginated (it names a nextCursor); this build reads one page, and a first page is not the whole catalogue"
                     .to_owned(),
             )
         }
-        RpcOutcome::Result(value) => match trust::observe(&value) {
+        RpcOutcome::Result(value) => match trust::observe(&value.to_value()) {
             Ok(observation) => Sighting::Seen(observation),
             Err(reason) => Sighting::Failed(reason),
         },
@@ -341,6 +341,7 @@ impl Pages {
         let RpcOutcome::Result(value) = parse_response_id(&body, sent_id) else {
             return Page::Done(listing_sighting(status, raw, sse, sent_id));
         };
+        let value = value.to_value();
         self.pages = self.pages.saturating_add(1);
         match value.get("tools").and_then(Value::as_array) {
             Some(tools) => self.tools.extend(tools.iter().cloned()),

@@ -984,14 +984,16 @@ fn call_request(
         .initial_input_responses
         .as_ref()
         .map(|responses| crate::cold::object1("inputResponses", responses.to_value()));
+    let continuation = continuation.or(initial.as_ref()).map(crate::raw::Raw::of);
+    let id: Value = id.into();
     Some(wire::tools_call_id(
         url,
         &key,
         &admitted.arguments,
-        &id.into(),
+        &crate::raw::Raw::of(&id),
         None,
         advertised(admitted, def),
-        continuation.or(initial.as_ref()),
+        continuation.as_ref(),
     ))
 }
 
@@ -1119,7 +1121,7 @@ pub(crate) fn progress_frames_bounded(raw: &[u8], limit: usize) -> Vec<Value> {
             continue;
         };
         if matches!(
-            crate::client::peer::classify(&frame),
+            crate::client::peer::classify(data.trim().as_bytes()),
             Some(ServerMessage::Notification(n)) if n.effect() == NotificationEffect::RelayProgress
         ) {
             frames.push(frame);
@@ -1326,7 +1328,7 @@ pub fn settle_call_as(
         std::borrow::Cow::Borrowed(raw)
     };
     match wire::parse_response_id(&body, &sent_id) {
-        RpcOutcome::Result(value) => completed(admitted, &value, &body),
+        RpcOutcome::Result(value) => completed(admitted, &value.to_value(), &body),
         failure @ (RpcOutcome::Error { .. }
         | RpcOutcome::Malformed(_)
         | RpcOutcome::Uncorrelated(_)) => upstream_failed(

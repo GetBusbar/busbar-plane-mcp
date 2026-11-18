@@ -1179,7 +1179,7 @@ impl Mcp {
         // The headers a message's own fields imply are decided under, ahead of the caller's.
         let mirrored = value
             .as_ref()
-            .map(crate::codec::mirrored)
+            .map(|v| crate::codec::mirrored(&crate::codec::json(v)))
             .unwrap_or_default();
         let field = |name: &str| {
             call.field(name).or_else(|| {
@@ -3192,7 +3192,8 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let message = crate::codec::wire_json::parse(bytes).ok();
-        let Some(message) = message.filter(|m| crate::client::peer::classify(m).is_some()) else {
+        let Some(message) = message.filter(|_| crate::client::peer::classify(bytes).is_some())
+        else {
             return self.settle(h, s, 200, bytes, false, out);
         };
         let Some(admitted) = s.admitted.clone() else {
@@ -3236,18 +3237,18 @@ impl Mcp {
                     cap,
                 };
                 crate::client::peer::refused(
-                    &ask.id,
+                    &crate::raw::Raw::of(&ask.id),
                     why.audit_reason(),
                     &crate::cold::owned!("{}", why),
                 )
             } else {
                 crate::client::peer::refused(
-                    &ask.id,
+                    &crate::raw::Raw::of(&ask.id),
                     crate::child::UNATTRIBUTED,
                     "the child has more asks waiting for its caller than are held",
                 )
             };
-            return self.channel_write(out, &crate::codec::json(&refusal), plane::MSG_TEXT);
+            return self.channel_write(out, &refusal, plane::MSG_TEXT);
         }
         if let Some(parked) = s.parked.as_mut() {
             parked.pending.push(ask);
