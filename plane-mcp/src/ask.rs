@@ -701,7 +701,10 @@ pub fn digest_arguments(arguments: &(impl serde::Serialize + ?Sized)) -> String 
 /// taken straight over those bytes.
 #[must_use]
 pub fn digest_written(arguments: &crate::raw::Raw) -> String {
-    lower_hex(busbar_contract::crypto::sha256(arguments.as_bytes()).as_ref())
+    crate::cold::fmt(format_args!(
+        "{}",
+        Hex(busbar_contract::crypto::sha256(arguments.as_bytes()).as_ref())
+    ))
 }
 
 /// The bytes [`Hashing`] gathers before it hands them to the hash.
