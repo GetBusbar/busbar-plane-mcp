@@ -138,6 +138,15 @@ struct Standing<'a> {
 /// Where a request's `params` carry the client's declared capabilities (RFC 6901: the key's `/` is `~1`).
 const CLIENT_CAPABILITIES_POINTER: &str = "/_meta/io.modelcontextprotocol~1clientCapabilities";
 
+/// Empty `map` for the next round: in place when this call holds the only reference, else a new empty map (a reader
+/// still holds the old one).
+pub(crate) fn cleared<K: Ord, V>(map: &mut std::sync::Arc<BTreeMap<K, V>>) {
+    match std::sync::Arc::get_mut(map) {
+        Some(map) => map.clear(),
+        None => *map = std::sync::Arc::default(),
+    }
+}
+
 /// The record key of one ask state.
 fn ask_key(id: &str) -> String {
     crate::cold::owned!("ask/{id}")
@@ -285,10 +294,12 @@ pub struct Call {
     pub(crate) waiting: u8,
     /// `ENTITLE` check number -> grant text.
     pub(crate) grants: Vec<String>,
-    pub(crate) entitled: BTreeMap<String, bool>,
+    /// Grant text -> granted, shared (a copy handed to a reader is a reference count, not the map).
+    pub(crate) entitled: std::sync::Arc<BTreeMap<String, bool>>,
     /// `TRUST` check number -> (server, tool).
     pub(crate) trusts: Vec<(String, String)>,
-    pub(crate) trusted: BTreeMap<(String, String), u64>,
+    /// (server, tool) -> the trust book's verdict, shared as `entitled` is.
+    pub(crate) trusted: std::sync::Arc<BTreeMap<(String, String), u64>>,
     /// The ask state a presented `requestState` names, once looked up.
     pub(crate) loaded: Option<(String, AskState)>,
     /// What the seal minted or redeemed deciding this call.
@@ -378,9 +389,9 @@ impl Call {
             params: None,
             waiting: 0,
             grants: Vec::new(),
-            entitled: BTreeMap::new(),
+            entitled: std::sync::Arc::default(),
             trusts: Vec::new(),
-            trusted: BTreeMap::new(),
+            trusted: std::sync::Arc::default(),
             loaded: None,
             minted: Vec::new(),
             redeemed: None,
@@ -499,9 +510,9 @@ impl Call {
     pub(crate) fn reset_for_admission(&mut self) {
         self.waiting = 0;
         self.grants.clear();
-        self.entitled.clear();
+        cleared(&mut self.entitled);
         self.trusts.clear();
-        self.trusted.clear();
+        cleared(&mut self.trusted);
         self.loaded = None;
         self.minted.clear();
         self.redeemed = None;

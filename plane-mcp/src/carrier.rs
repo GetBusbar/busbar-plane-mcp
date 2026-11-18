@@ -23,7 +23,7 @@
 //! it is, never evicting another's.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use busbar_contract::json::{json, Value};
 
@@ -48,7 +48,7 @@ struct Subscription {
     id: u64,
     listen: Box<Listen>,
     /// The grants it watches under, `kind:name` -> granted: its opening's, then each round its watcher read.
-    grants: BTreeMap<String, bool>,
+    grants: Arc<BTreeMap<String, bool>>,
     /// The tools the trust book held quarantined or changed when its watcher last asked.
     hidden: BTreeSet<(String, String)>,
     /// Whether its caller's permission still stood when its watcher last asked.
@@ -199,7 +199,7 @@ impl Carriers {
         &self,
         id: u64,
         listen: Box<Listen>,
-        grants: BTreeMap<String, bool>,
+        grants: Arc<BTreeMap<String, bool>>,
         hidden: BTreeSet<(String, String)>,
     ) -> Option<u64> {
         self.make(id, |c| {
@@ -226,7 +226,7 @@ impl Carriers {
         &self,
         id: u64,
         sub: u64,
-        grants: BTreeMap<String, bool>,
+        grants: Arc<BTreeMap<String, bool>>,
         hidden: BTreeSet<(String, String)>,
         standing: Standing,
     ) -> bool {

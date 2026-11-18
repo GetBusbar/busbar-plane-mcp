@@ -269,7 +269,12 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
     };
     assert_eq!(ack[0]["method"], crate::subscribe::ACKNOWLEDGED);
     assert!(carriers
-        .subscribe_watched(1, listen, everything.clone(), Default::default())
+        .subscribe_watched(
+            1,
+            listen,
+            std::sync::Arc::new(everything.clone()),
+            Default::default()
+        )
         .is_some());
 
     assert!(
@@ -399,14 +404,24 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
     // Hidden when it opened and hidden on the tick: nothing changed.
     let carriers = Carriers::default();
     assert!(carriers
-        .subscribe_watched(1, open(&hide_stat), everything.clone(), Default::default())
+        .subscribe_watched(
+            1,
+            open(&hide_stat),
+            std::sync::Arc::new(everything.clone()),
+            Default::default()
+        )
         .is_some());
     assert!(carriers.tick(1, &cat, &hide_stat).is_empty());
 
     // Listed when it opened and hidden on the tick: the list the caller can read changed.
     let carriers = Carriers::default();
     assert!(carriers
-        .subscribe_watched(1, open(&|_| false), everything.clone(), Default::default())
+        .subscribe_watched(
+            1,
+            open(&|_| false),
+            std::sync::Arc::new(everything.clone()),
+            Default::default()
+        )
         .is_some());
     let owed = carriers.tick(1, &cat, &hide_stat);
     assert_eq!(owed.len(), 1);
@@ -444,7 +459,12 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
     let carriers = Carriers::default();
     let sub = carriers
-        .subscribe_watched(1, listen, everything.clone(), Default::default())
+        .subscribe_watched(
+            1,
+            listen,
+            std::sync::Arc::new(everything.clone()),
+            Default::default(),
+        )
         .expect("held");
     assert!(
         carriers.tick(1, &cat, &|_| false).is_empty(),
@@ -453,7 +473,13 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
 
     // The watcher's round: the trust book now quarantines `stat`.
     let hidden = std::collections::BTreeSet::from([("fs".to_owned(), "stat".to_owned())]);
-    assert!(carriers.regrant(1, sub, everything.clone(), hidden, Standing::Live));
+    assert!(carriers.regrant(
+        1,
+        sub,
+        std::sync::Arc::new(everything.clone()),
+        hidden,
+        Standing::Live
+    ));
     let owed = carriers.tick(2, &cat, &|_| false);
     assert_eq!(owed.len(), 1, "hiding a listed tool is a change");
     assert_eq!(
@@ -465,20 +491,26 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     assert!(!carriers.regrant(
         2,
         sub,
-        everything.clone(),
+        std::sync::Arc::new(everything.clone()),
         Default::default(),
         Standing::Live
     ));
     assert!(!carriers.regrant(
         1,
         sub + 100,
-        everything.clone(),
+        std::sync::Arc::new(everything.clone()),
         Default::default(),
         Standing::Live
     ));
     carriers.end(1);
     assert!(
-        !carriers.regrant(1, sub, everything, Default::default(), Standing::Live),
+        !carriers.regrant(
+            1,
+            sub,
+            std::sync::Arc::new(everything),
+            Default::default(),
+            Standing::Live
+        ),
         "the carrier ended: the watcher stops"
     );
 }
@@ -509,7 +541,12 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
     listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
     let carriers = Carriers::default();
     let sub = carriers
-        .subscribe_watched(1, listen, everything.clone(), Default::default())
+        .subscribe_watched(
+            1,
+            listen,
+            std::sync::Arc::new(everything.clone()),
+            Default::default(),
+        )
         .expect("held");
     let lapsed = crate::held::standing(true, "alice", &std::collections::BTreeMap::new());
     assert_ne!(lapsed, Standing::Live);
@@ -518,5 +555,11 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
     assert_eq!(owed.len(), 1, "it says why it ends");
     assert_eq!(line_of(&owed[0].1)["id"], "sub");
     assert!(carriers.tick(2, &cat, &|_| false).is_empty(), "ended once");
-    assert!(!carriers.regrant(1, sub, everything, Default::default(), Standing::Live));
+    assert!(!carriers.regrant(
+        1,
+        sub,
+        std::sync::Arc::new(everything),
+        Default::default(),
+        Standing::Live
+    ));
 }

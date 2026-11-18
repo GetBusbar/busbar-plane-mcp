@@ -68,7 +68,8 @@ pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
                         .ok()
                         .and_then(|i| s.grants.get(i))
                     {
-                        s.entitled.insert(grant.clone(), ans.granted == 1);
+                        std::sync::Arc::make_mut(&mut s.entitled)
+                            .insert(grant.clone(), ans.granted == 1);
                     }
                 }
             }
@@ -78,7 +79,8 @@ pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
                         .ok()
                         .and_then(|i| s.trusts.get(i))
                     {
-                        s.trusted.insert(pair.clone(), u64::from(ans.verdict));
+                        std::sync::Arc::make_mut(&mut s.trusted)
+                            .insert(pair.clone(), u64::from(ans.verdict));
                     }
                 }
             }
@@ -113,9 +115,9 @@ impl Mcp {
     /// resolution of its principal) and, with `trust`, the trust book's verdict on every tool.
     pub(crate) fn reask(&self, s: &mut Call, out: &mut Out<'_>, trust: bool) -> Result<(), Fail> {
         s.grants.clear();
-        s.entitled.clear();
+        super::cleared(&mut s.entitled);
         s.trusts.clear();
-        s.trusted.clear();
+        super::cleared(&mut s.trusted);
         for (kind, name) in self.catalogue.grants() {
             s.ask_grant(out, kind, name)?;
         }
