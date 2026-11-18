@@ -1912,3 +1912,204 @@ fn schema_plan_built_once_per_generation() {
     );
     assert_eq!(get(&PATTERN_COMPILES) - compiles, 4);
 }
+
+// ---- the progress relay (DESIGN-mcp-progress.md 4.3) ------------------------------------------
+
+/// A relay whose member was sent the token `busbar-1`.
+fn relay_sent_busbar_1() -> ProgressRelay {
+    let mut relay = ProgressRelay::default();
+    relay.sent(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":"busbar-1"},"name":"t"}}"#);
+    relay
+}
+
+/// The member's message of the conformance fixture, and what the caller `tok-1` is written.
+const MEMBER_MESSAGE: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":50,"total":100,"message":"Completed step 50 of 100"}}"#;
+const CALLER_MESSAGE: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"Completed step 50 of 100","progress":50,"progressToken":"tok-1","total":100}}"#;
+
+fn tok() -> Raw {
+    Raw::of(&"tok-1")
+}
+
+#[test]
+fn a_progress_message_is_written_with_the_callers_token_in_key_order() {
+    let same = [
+        MEMBER_MESSAGE,
+        r#"{"method":"notifications/progress","jsonrpc":"2.0","params":{"message":"Completed step 50 of 100","total":100,"progress":50,"progressToken":"busbar-1"}}"#,
+        r#"{ "jsonrpc" : "2.0" , "method" : "notifications/progress" , "params" : { "progressToken" : "busbar-1" , "progress" : 50 , "total" : 100 , "message" : "Completed step 50 of 100" } }"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":1,"progress":50,"total":100,"message":"Completed step 50 of 100"}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":50,"total":100,"message":"Completed step 50 of 100","extra":{"x":1}}}"#,
+    ];
+    for message in same {
+        let mut relay = relay_sent_busbar_1();
+        assert_eq!(
+            relay.frame(message.as_bytes(), &tok(), ProgressTo::Line(1)),
+            Some(CALLER_MESSAGE.as_bytes()),
+            "{message}"
+        );
+        let mut relay = relay_sent_busbar_1();
+        let expected = format!("event: message\ndata: {CALLER_MESSAGE}\n\n");
+        assert_eq!(
+            relay.frame(message.as_bytes(), &tok(), ProgressTo::Stream),
+            Some(expected.as_bytes()),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn only_this_calls_token_is_relayed() {
+    let mut relay = relay_sent_busbar_1();
+    for message in [
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-2","progress":1}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":[1]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"progressToken":"busbar-1"}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"progressToken":"busbar-1"}}"#,
+        "not json",
+    ] {
+        assert_eq!(
+            relay.frame(message.as_bytes(), &tok(), ProgressTo::Line(1)),
+            None,
+            "{message}"
+        );
+    }
+    assert_eq!(relay.relayed, 0, "nothing counted");
+    assert!(relay
+        .frame(MEMBER_MESSAGE.as_bytes(), &tok(), ProgressTo::Line(1))
+        .is_some());
+    assert_eq!(relay.relayed, 1);
+}
+
+#[test]
+fn the_bound_is_256() {
+    let mut relay = relay_sent_busbar_1();
+    let given = (0..300)
+        .filter(|_| {
+            relay
+                .frame(MEMBER_MESSAGE.as_bytes(), &tok(), ProgressTo::Line(1))
+                .is_some()
+        })
+        .count();
+    assert_eq!(given, 256);
+}
+
+/// Three progress events and a result, in the framings a member's stream may use.
+fn stream_variants() -> Vec<Vec<u8>> {
+    let p = |n: u32| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"busbar-0","progress":{n}}}}}"#
+        )
+    };
+    let result = r#"{"jsonrpc":"2.0","id":0,"result":{}}"#;
+    let plain = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {result}\n\n",
+        p(0),
+        p(50),
+        p(100)
+    );
+    let mut out = vec![plain.clone().into_bytes()];
+    out.push(plain.replace('\n', "\r\n").into_bytes());
+    out.push(plain.replace('\n', "\r").into_bytes());
+    out.push([b"\xef\xbb\xbf".as_slice(), plain.as_bytes()].concat());
+    out.push(
+        format!(": a comment\nevent: message\ndata: {}\n\n", p(0))
+            .into_bytes()
+            .into_iter()
+            .chain(
+                format!("data: {}\n\ndata: {}\n\ndata: {result}\n\n", p(50), p(100)).into_bytes(),
+            )
+            .collect(),
+    );
+    let split = |n: u32| {
+        let text = p(n);
+        let first = text.find(',').unwrap() + 1;
+        let (a, rest) = text.split_at(first);
+        let second = rest.find(',').unwrap() + 1;
+        let (b, c) = rest.split_at(second);
+        format!("data: {a}\ndata: {b}\ndata: {c}\n\n")
+    };
+    out.push(format!("{}{}{}data: {result}\n\n", split(0), split(50), split(100)).into_bytes());
+    out
+}
+
+#[test]
+fn a_stream_read_piece_by_piece_gives_the_same_frames() {
+    for body in stream_variants() {
+        let whole = progress_frames(&body);
+        assert_eq!(whole.len(), 3, "{}", String::from_utf8_lossy(&body));
+        let mut relay = ProgressRelay::default();
+        relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-0"}}}"#);
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        for end in 1..=body.len() {
+            let _: Result<(), ()> = progress_frames_bounded(
+                &body[..end],
+                &mut relay,
+                &Raw::of(&0),
+                ProgressTo::Line(1),
+                &mut |frame| {
+                    pieces.push(frame.to_vec());
+                    Ok(())
+                },
+            );
+        }
+        assert_eq!(pieces, whole, "{}", String::from_utf8_lossy(&body));
+    }
+}
+
+#[test]
+fn an_event_over_the_size_limit_is_not_read_and_later_ones_are() {
+    let p = |n: u32| {
+        format!(
+            r#"data: {{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"busbar-0","progress":{n}}}}}"#
+        )
+    };
+    let big = format!("data: {}\n\n", "x".repeat(70_000));
+    let body = format!("{}\n\n{big}{}\n\n", p(1), p(2));
+    assert_eq!(progress_frames(body.as_bytes()).len(), 2);
+}
+
+#[test]
+fn a_token_is_remembered_from_the_request_sent() {
+    let mut relay = ProgressRelay::default();
+    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#);
+    assert_eq!(
+        relay.token.as_ref().map(Raw::as_text),
+        Some(r#""busbar-1""#)
+    );
+    relay.sent(br#"{"params":{"name":"t"}}"#);
+    assert!(relay.token.is_none());
+    relay.sent(br#"{"params":{"_meta":{"progressToken":null}}}"#);
+    assert!(relay.token.is_none());
+    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-2"}}}"#);
+    relay.sent(b"");
+    assert!(relay.token.is_none());
+}
+
+#[test]
+fn the_answer_is_one_event_whatever_its_line_breaks() {
+    let mut relay = ProgressRelay::default();
+    assert_eq!(
+        relay.last_event(b"{\"a\":1}"),
+        b"event: message\ndata: {\"a\":1}\n\n"
+    );
+    for body in ["a\nb", "a\r\nb", "a\rb"] {
+        assert_eq!(
+            relay.last_event(body.as_bytes()),
+            b"event: message\ndata: a\ndata: b\n\n",
+            "{body:?}"
+        );
+    }
+    assert!(relay.last_event(b"").is_empty());
+}
+
+#[test]
+fn a_slot_is_read_from_busbars_own_token_only() {
+    assert_eq!(progress_slot("busbar-3.1"), Some(3));
+    for token in ["busbar-0.1", "busbar-3", "tok", "busbar-x.1"] {
+        assert_eq!(progress_slot(token), None, "{token}");
+    }
+    assert!(crate::client::jsonrpc::ProgressToken(&Raw::of(&"3.1"))
+        .to_string()
+        .starts_with(PROGRESS_TOKEN_PREFIX));
+}

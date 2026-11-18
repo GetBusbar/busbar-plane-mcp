@@ -1287,33 +1287,223 @@ fn event_stream_lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Every `notifications/progress` frame in an event-stream body, in arrival order: the one
-/// server-originated frame busbar relays to its own caller.
-#[must_use]
-#[cfg(test)]
-pub fn progress_frames(raw: &[u8]) -> Vec<Raw> {
-    let mut frames = Vec::new();
-    progress_frames_bounded(raw, usize::MAX, &mut frames);
-    frames
+/// The most `notifications/progress` messages relayed to the caller of one call.
+pub(crate) const PROGRESS_MAX: u32 = 256;
+
+/// The longest member message (stdio) or event (HTTP event stream), in bytes as the member wrote
+/// it, that is read as a progress message.
+pub(crate) const PROGRESS_FRAME_MAX: usize = 65_536;
+
+/// What busbar's own progress tokens begin with (`client::jsonrpc::ProgressToken` writes
+/// `busbar-<id>`).
+pub(crate) const PROGRESS_TOKEN_PREFIX: &str = "busbar-";
+
+/// How a call's caller is reached while the call runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProgressTo {
+    /// A stateless HTTP caller: its answer becomes an event stream, begun by the first message.
+    Stream,
+    /// One line on this line carrier, written with EMIT.
+    Line(u64),
 }
 
-/// [`progress_frames`], at most `limit`, appended to `frames` (the caller's reused list).
-pub(crate) fn progress_frames_bounded(raw: &[u8], limit: usize, frames: &mut Vec<Raw>) {
-    use crate::client::peer::{NotificationEffect, ServerMessage};
-    for data in event_stream_events(&String::from_utf8_lossy(raw)) {
-        if frames.len() >= limit {
-            break;
+/// THE PROGRESS RELAY of one call: the token busbar sent the member, how many messages went to the
+/// caller, whether they began the caller's answer as an event stream, where the reading of the
+/// member's event stream stands, and the one buffer a relayed message is written in.
+#[derive(Debug, Default)]
+pub(crate) struct ProgressRelay {
+    /// `params._meta.progressToken` of the request now out to the member, as written.
+    token: Option<Raw>,
+    /// Messages relayed so far (never more than [`PROGRESS_MAX`]).
+    relayed: u32,
+    /// The caller's HTTP response was begun as an event stream.
+    streaming: bool,
+    /// Offsets into the member's answer bytes: the start of the event being read, the start of the
+    /// line being read, the first byte not yet looked at.
+    event: usize,
+    line: usize,
+    seen: usize,
+    /// The message as the caller is written it; cleared per use.
+    out: Vec<u8>,
+}
+
+impl ProgressRelay {
+    /// The request `body` is going out to the member: the token it carries is the one a progress
+    /// message must name, and the reading of the member's answer starts again.
+    pub(crate) fn sent(&mut self, body: &[u8]) {
+        (self.event, self.line, self.seen) = (0, 0, 0);
+        self.token = None;
+        if body.first() != Some(&b'{') {
+            return;
         }
-        let Some(frame) = crate::codec::wire_json::raw_of(data.trim().as_bytes()) else {
-            continue;
-        };
-        if matches!(
-            crate::client::peer::classify(data.trim().as_bytes()),
-            Some(ServerMessage::Notification(n)) if n.effect() == NotificationEffect::RelayProgress
-        ) {
-            frames.push(frame);
-        }
+        self.token = member(body, "params")
+            .and_then(|params| member(params, "_meta"))
+            .and_then(|meta| member(meta, "progressToken"))
+            .filter(|token| *token != b"null")
+            .and_then(crate::codec::wire_json::raw_of);
     }
+
+    /// Whether the caller's response was begun as an event stream.
+    pub(crate) fn streaming(&self) -> bool {
+        self.streaming
+    }
+
+    /// The first message was written to an HTTP caller: its response is an event stream from here on.
+    pub(crate) fn begin_stream(&mut self) {
+        self.streaming = true;
+    }
+
+    /// ONE MESSAGE OF THE MEMBER, as the caller is written it, or `None` when it is not relayed: not a
+    /// `notifications/progress`, not carrying the token busbar sent, over the size limit, or past the
+    /// bound. `caller` is the caller's own token, as written. For a line the bytes are the JSON
+    /// document; for a stream they are one `message` event.
+    pub(crate) fn frame(&mut self, message: &[u8], caller: &Raw, to: ProgressTo) -> Option<&[u8]> {
+        use crate::client::peer::{classify, NotificationEffect, ServerMessage};
+        use crate::codec::wire_json::{canonical, same_id};
+        let message = message.trim_ascii();
+        if self.relayed >= PROGRESS_MAX || message.len() > PROGRESS_FRAME_MAX {
+            return None;
+        }
+        let sent = self.token.as_ref()?;
+        let Some(ServerMessage::Notification(notification)) = classify(message) else {
+            return None;
+        };
+        if notification.effect() != NotificationEffect::RelayProgress {
+            return None;
+        }
+        let params = member(message, "params")?;
+        if !same_id(member(params, "progressToken")?, sent.as_bytes()) {
+            return None;
+        }
+        self.out.clear();
+        if to == ProgressTo::Stream {
+            self.out.extend_from_slice(b"event: message\ndata: ");
+        }
+        self.out
+            .extend_from_slice(br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"#);
+        for key in ["_meta", "message", "progress"] {
+            if let Some(value) = member(params, key).filter(|value| *value != b"null") {
+                self.out.push(b'"');
+                self.out.extend_from_slice(key.as_bytes());
+                self.out.extend_from_slice(b"\":");
+                canonical(value, &mut self.out).ok()?;
+                self.out.push(b',');
+            }
+        }
+        self.out.extend_from_slice(b"\"progressToken\":");
+        self.out.extend_from_slice(caller.as_bytes());
+        if let Some(total) = member(params, "total").filter(|value| *value != b"null") {
+            self.out.extend_from_slice(b",\"total\":");
+            canonical(total, &mut self.out).ok()?;
+        }
+        self.out.extend_from_slice(b"}}");
+        if to == ProgressTo::Stream {
+            self.out.extend_from_slice(b"\n\n");
+        }
+        self.relayed += 1;
+        Some(&self.out)
+    }
+
+    /// THE ANSWER AS THE LAST EVENT of a response that began as an event stream: one `message` event,
+    /// one `data:` line per line of `body`. Empty for an empty body.
+    pub(crate) fn last_event(&mut self, body: &[u8]) -> &[u8] {
+        self.out.clear();
+        if body.is_empty() {
+            return &self.out;
+        }
+        self.out.extend_from_slice(b"event: message\n");
+        let mut rest = body;
+        loop {
+            let end = rest.iter().position(|byte| matches!(byte, b'\r' | b'\n'));
+            let line = end.map_or(rest, |at| &rest[..at]);
+            self.out.extend_from_slice(b"data: ");
+            self.out.extend_from_slice(line);
+            self.out.push(b'\n');
+            let Some(at) = end else { break };
+            let skip = if rest[at..].starts_with(b"\r\n") {
+                2
+            } else {
+                1
+            };
+            rest = &rest[at + skip..];
+        }
+        self.out.push(b'\n');
+        &self.out
+    }
+}
+
+/// The channel slot a progress token of busbar's own names (`busbar-<slot>.<round>`); `None` for
+/// any other token.
+pub(crate) fn progress_slot(token: &str) -> Option<u64> {
+    let (slot, _) = token.strip_prefix(PROGRESS_TOKEN_PREFIX)?.split_once('.')?;
+    slot.parse::<u64>().ok().filter(|slot| *slot != 0)
+}
+
+/// EVERY PROGRESS MESSAGE the member's event-stream answer `raw` has completed since the last call,
+/// in arrival order, handed to `each` as the caller is written it; at most the relay's bound.
+/// `raw` is the whole answer held so far (`session::Call::raw`); only the bytes not yet looked at
+/// are read, and an event is read once, when its blank line arrives.
+pub(crate) fn progress_frames_bounded<E>(
+    raw: &[u8],
+    relay: &mut ProgressRelay,
+    caller: &Raw,
+    to: ProgressTo,
+    each: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    if relay.seen > raw.len() {
+        (relay.event, relay.line, relay.seen) = (0, 0, 0);
+    }
+    let mut at = relay.seen;
+    while relay.relayed < PROGRESS_MAX {
+        let Some(&byte) = raw.get(at) else { break };
+        if byte == b'\n' && at == relay.line && at > 0 && raw.get(at - 1) == Some(&b'\r') {
+            // The LF of a CRLF whose CR already ended the line.
+            relay.line = at + 1;
+            if relay.event == at {
+                relay.event = at + 1;
+            }
+        } else if byte == b'\r' || byte == b'\n' {
+            let blank = at == relay.line;
+            relay.line = at + 1;
+            if blank {
+                // The event, from its first line through the terminator of its blank line.
+                let block = raw.get(relay.event..=at).unwrap_or_default();
+                relay.event = at + 1;
+                let data = (block.len() <= PROGRESS_FRAME_MAX)
+                    .then(|| std::str::from_utf8(block).ok())
+                    .flatten()
+                    .and_then(|text| event_stream_events(text).next());
+                if let Some(data) = data {
+                    if let Some(frame) = relay.frame(data.as_bytes(), caller, to) {
+                        each(frame)?;
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    relay.seen = at;
+    Ok(())
+}
+
+/// Every `notifications/progress` frame in an event-stream body, in arrival order, as a line
+/// carrier's caller whose token is `0` is written them; the member was sent `busbar-0`.
+#[cfg(test)]
+pub fn progress_frames(raw: &[u8]) -> Vec<Vec<u8>> {
+    let mut relay = ProgressRelay::default();
+    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-0"}}}"#);
+    let mut frames = Vec::new();
+    let _: Result<(), ()> = progress_frames_bounded(
+        raw,
+        &mut relay,
+        &Raw::of(&0),
+        ProgressTo::Line(1),
+        &mut |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    );
+    frames
 }
 
 /// Which MRTR ask field, if any, a supposedly complete result still carries: the discriminator, or
