@@ -8,9 +8,8 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{self, LazyValue};
+use busbar_contract::json;
 use busbar_contract::jsonrpc::result_bytes;
-use busbar_contract::spans;
 
 use crate::codec::json;
 use crate::raw::Raw;
@@ -38,58 +37,162 @@ struct MissingCapability<'a> {
     required_capabilities: BTreeMap<&'a str, EmptyObject>,
 }
 
-/// One member's value, as its written bytes, in a map the facade writes in key order.
-struct Verbatim<'a>(&'a [u8]);
+/// READING WRITTEN JSON WITHOUT A TREE: the member, element and string readers over the bytes a
+/// [`Raw`] holds (compact, as the facade writes them), and [`Verbatim`](read::Verbatim), a member
+/// kept as its bytes in a map the facade writes in key order.
+pub(crate) mod read {
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
 
-impl serde::Serialize for Verbatim<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let lazy: LazyValue<'_> = json::parse(self.0).map_err(serde::ser::Error::custom)?;
-        lazy.serialize(serializer)
+    use busbar_contract::json::{self, LazyValue};
+    use busbar_contract::spans;
+    /// One member's value, as its written bytes, in a map the facade writes in key order.
+    pub(crate) struct Verbatim<'a>(pub(crate) &'a [u8]);
+
+    impl serde::Serialize for Verbatim<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let lazy: LazyValue<'_> = json::parse(self.0).map_err(serde::ser::Error::custom)?;
+            lazy.serialize(serializer)
+        }
+    }
+
+    /// The members of an object, by key (unescaped): each value as written.
+    pub(crate) type Members<'a> = BTreeMap<Cow<'a, str>, Verbatim<'a>>;
+
+    /// The text of the JSON string `bytes` holds, unescaped; `None` when it is not a string.
+    pub(crate) fn text(bytes: &[u8]) -> Option<Cow<'_, str>> {
+        let inner = bytes.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+        if inner.contains(&b'\\') {
+            json::parse::<String>(bytes).ok().map(Cow::Owned)
+        } else {
+            std::str::from_utf8(inner).ok().map(Cow::Borrowed)
+        }
+    }
+
+    /// The members of the object `bytes` holds, each key unescaped and each value as written;
+    /// `false` when `bytes` is not an object. Nothing is built: the keys borrow from `bytes`
+    /// unless escaped.
+    pub(crate) fn members<'a>(
+        bytes: &'a [u8],
+        mut each: impl FnMut(Cow<'a, str>, &'a [u8]),
+    ) -> bool {
+        spans::scan(bytes, 0, |member| {
+            let Some(key) = text(member.raw_key) else {
+                return;
+            };
+            if let Some(value) = bytes.get(member.value_start..member.value_end) {
+                each(key, value);
+            }
+        })
+        .is_some()
+    }
+
+    /// The members of the object `bytes` holds, in key order (the last of a repeated key); an empty
+    /// map when `bytes` is not an object.
+    pub(crate) fn map_of(bytes: &[u8]) -> Members<'_> {
+        let mut map = BTreeMap::new();
+        members(bytes, |key, value| {
+            map.insert(key, Verbatim(value));
+        });
+        map
+    }
+
+    /// The value of member `key` of the object `bytes` holds, as written; the last such member.
+    pub(crate) fn member<'a>(bytes: &'a [u8], key: &str) -> Option<&'a [u8]> {
+        let mut found = None;
+        spans::scan(bytes, 0, |m| {
+            if m.is(key) {
+                found = bytes.get(m.value_start..m.value_end);
+            }
+        })?;
+        found
+    }
+
+    /// Whether `bytes` is a JSON object that has a member `key`.
+    pub(crate) fn has_member(bytes: &[u8], key: &str) -> bool {
+        member(bytes, key).is_some()
+    }
+
+    /// Whether `bytes` is a JSON object.
+    pub(crate) fn is_object(bytes: &[u8]) -> bool {
+        spans::scan(bytes, 0, |_| {}).is_some()
+    }
+
+    /// Whether `bytes` is a JSON object with no member.
+    pub(crate) fn is_empty_object(bytes: &[u8]) -> bool {
+        let mut any = false;
+        spans::scan(bytes, 0, |_| any = true).is_some() && !any
+    }
+
+    /// `at` moved past the JSON whitespace at it.
+    fn past_ws(bytes: &[u8], mut at: usize) -> usize {
+        while matches!(bytes.get(at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            at += 1;
+        }
+        at
+    }
+
+    /// The elements of the array `bytes` holds, each as written, and how many there were; `None`
+    /// when `bytes` is not an array.
+    pub(crate) fn elements<'a>(bytes: &'a [u8], mut each: impl FnMut(&'a [u8])) -> Option<usize> {
+        let mut at = past_ws(bytes, 0);
+        if bytes.get(at) != Some(&b'[') {
+            return None;
+        }
+        at = past_ws(bytes, at + 1);
+        if bytes.get(at) == Some(&b']') {
+            return Some(0);
+        }
+        let mut count = 0;
+        loop {
+            let end = spans::value_end(bytes, at)?;
+            each(bytes.get(at..end)?);
+            count += 1;
+            at = past_ws(bytes, end);
+            match bytes.get(at) {
+                Some(b',') => at = past_ws(bytes, at + 1),
+                Some(b']') => return Some(count),
+                _ => return None,
+            }
+        }
+    }
+
+    /// `bytes` written with every object's members in key order, recursively, into `out`: key order
+    /// is not part of what a digest binds, any change of key, value or shape is.
+    pub(crate) fn canonical(bytes: &[u8], out: &mut Vec<u8>) {
+        match bytes.first() {
+            Some(b'{') => {
+                out.push(b'{');
+                let mut first = true;
+                for (key, value) in &map_of(bytes) {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    out.extend_from_slice(&crate::codec::json(key));
+                    out.push(b':');
+                    canonical(value.0, out);
+                }
+                out.push(b'}');
+            }
+            Some(b'[') => {
+                out.push(b'[');
+                let mut first = true;
+                elements(bytes, |element| {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    canonical(element, out);
+                });
+                out.push(b']');
+            }
+            _ => out.extend_from_slice(bytes),
+        }
     }
 }
 
-/// The members of the object `bytes` holds, each key unescaped and each value as written; `false`
-/// when `bytes` is not an object. Nothing is built: the keys borrow from `bytes` unless escaped.
-fn members<'a>(bytes: &'a [u8], mut each: impl FnMut(Cow<'a, str>, &'a [u8])) -> bool {
-    spans::scan(bytes, 0, |member| {
-        let inner = member
-            .raw_key
-            .get(1..member.raw_key.len().saturating_sub(1))
-            .unwrap_or_default();
-        let key = match std::str::from_utf8(inner) {
-            Ok(text) if !inner.contains(&b'\\') => Cow::Borrowed(text),
-            _ => match json::parse::<String>(member.raw_key) {
-                Ok(text) => Cow::Owned(text),
-                Err(_) => return,
-            },
-        };
-        if let Some(value) = bytes.get(member.value_start..member.value_end) {
-            each(key, value);
-        }
-    })
-    .is_some()
-}
-
-/// The value of member `key` of the object `bytes` holds, as written; the last such member.
-fn member<'a>(bytes: &'a [u8], key: &str) -> Option<&'a [u8]> {
-    let mut found = None;
-    spans::scan(bytes, 0, |m| {
-        if m.is(key) {
-            found = bytes.get(m.value_start..m.value_end);
-        }
-    })?;
-    found
-}
-
-/// Whether `value` is a JSON object that has a member `key`.
-fn has_member(value: &Raw, key: &str) -> bool {
-    member(value.as_bytes(), key).is_some()
-}
-
-/// Whether `value` is a JSON object.
-fn is_object(value: &Raw) -> bool {
-    spans::scan(value.as_bytes(), 0, |_| {}).is_some()
-}
+use read::{has_member, is_object, member, members, Verbatim};
 
 /// THE PRIVACY BOUNDARY: outside this module a [`CallerAsk`]'s fields do not exist, so the one way
 /// to make one is [`CallerAsk::from_config`].
@@ -743,7 +846,7 @@ pub fn decide_digesting<'d>(
     let mut presented: Option<(String, u64)> = None;
     // BUSBAR'S OWN ANSWERS SO FAR, in key order, each value as written: the sealed earlier rounds'
     // (held in `sealed`, which the map borrows from) then the answers this retry gives.
-    let mut sealed: Option<Raw> = None;
+    let sealed: Option<Raw>;
     let mut answers: BTreeMap<Cow<'_, str>, Verbatim<'_>> = BTreeMap::new();
     let next_round = match retry.state {
         None => 0u32,
@@ -784,7 +887,10 @@ pub fn decide_digesting<'d>(
         };
         let shown_previous = asks_for_round(previous_round, caller_capabilities);
         let answered = retry.responses.is_some_and(|m| {
-            is_object(m) && shown_previous.iter().all(|ask| has_member(m, ask.key()))
+            is_object(m.as_bytes())
+                && shown_previous
+                    .iter()
+                    .all(|ask| has_member(m.as_bytes(), ask.key()))
         });
         if !answered {
             let mut previous = String::new();
@@ -907,7 +1013,11 @@ fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
         .asks
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| !retry.responses.is_some_and(|m| has_member(m, key)));
+        .filter(|key| {
+            !retry
+                .responses
+                .is_some_and(|m| has_member(m.as_bytes(), key))
+        });
     let first = missing.next()?;
     let mut joined: String = crate::cold::text(first);
     for key in missing {

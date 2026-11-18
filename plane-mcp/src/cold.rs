@@ -112,6 +112,23 @@ pub(crate) fn resource_updated(uri: &str) -> Value {
     Value::from(map)
 }
 
+/// The params of an `initialize` request (members in key order).
+#[derive(Serialize)]
+struct InitializeParams<'a> {
+    capabilities: &'a crate::raw::Raw,
+    #[serde(rename = "clientInfo")]
+    client_info: ClientInfo<'a>,
+    #[serde(rename = "protocolVersion")]
+    protocol_version: &'a str,
+}
+
+/// The sender of an `initialize` request.
+#[derive(Serialize)]
+struct ClientInfo<'a> {
+    name: &'static str,
+    version: &'a str,
+}
+
 /// The params of an `initialize` request, as the bytes written: the capabilities this side declares
 /// are the Apps extension the stateless request (`declared`, its `clientCapabilities` as written)
 /// carried, when it carried one this plane can carry.
@@ -122,16 +139,16 @@ pub(crate) fn initialize_params(
     declared: Option<&[u8]>,
     client_version: &str,
 ) -> Vec<u8> {
-    let declared = declared.and_then(|bytes| crate::codec::wire_json::parse(bytes).ok());
-    let apps = crate::apps::Profile::parse(declared.as_ref()).unwrap_or_default();
-    let mut info = Map::new();
-    info.insert("name", string("busbar"));
-    info.insert("version", string(client_version));
-    let mut map = Map::new();
-    map.insert("protocolVersion", string(protocol_version));
-    map.insert("capabilities", apps.capabilities());
-    map.insert("clientInfo", Value::from(info));
-    json::to_vec(&Value::from(map)).unwrap_or_default()
+    let apps = crate::apps::Profile::parse(declared).unwrap_or_default();
+    json::to_vec(&InitializeParams {
+        capabilities: &apps.capabilities(),
+        client_info: ClientInfo {
+            name: "busbar",
+            version: client_version,
+        },
+        protocol_version,
+    })
+    .unwrap_or_default()
 }
 
 /// `format!`, routed through [`fmt`]: the text is built in this module's cold fn from `format_args!`, so

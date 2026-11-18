@@ -24,7 +24,7 @@ fn enabled_cfg() -> AppsCfg {
             ORIGINAL.to_owned(),
             ResourcePolicy {
                 digest: None,
-                ui: json!({}),
+                ui: crate::raw::Raw::of(&json!({})),
             },
         )]
         .into_iter()
