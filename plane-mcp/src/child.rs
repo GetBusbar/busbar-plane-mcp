@@ -66,8 +66,11 @@ pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>
         }
         Some(ServerMessage::Request { id, verb }) => match verb.ask() {
             Some(ask) if grants.allows(ask) => {
-                if let Err(refusal) = crate::call::judge_sampling_bounds(member, &bounds, [message])
-                {
+                if let Err(refusal) = crate::call::judge_sampling_bounds(
+                    member,
+                    &bounds,
+                    [crate::raw::Raw::of(message).as_bytes()],
+                ) {
                     return Reaction::Reply(peer::refused(
                         &id,
                         refusal.audit_reason(),

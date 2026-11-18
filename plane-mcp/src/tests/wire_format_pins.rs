@@ -112,7 +112,7 @@ fn a_passed_on_value_and_a_built_one_are_both_written_compact_in_key_order() {
 fn a_refusal_echoes_the_id_and_writes_its_data_in_key_order() {
     let body = br#"{"jsonrpc":"2.0","id":"rA","method":"tools/call","params":[]}"#;
     let value = crate::codec::wire_json::parse(body).expect("JSON");
-    let Err(mut refusal) = crate::tool_arrival::request(&value) else {
+    let Err(mut refusal) = crate::tool_arrival::request(&crate::raw::Raw::of(&value)) else {
         panic!("an array `params` is refused");
     };
     assert_eq!(refusal.id, Some(crate::raw::Raw::of(&json!("rA"))));

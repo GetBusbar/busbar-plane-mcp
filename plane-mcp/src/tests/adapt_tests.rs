@@ -208,7 +208,7 @@ fn the_param_mirror_names_every_annotated_string_integer_and_boolean_argument() 
     }});
     let args = json!({"region":"eu-west","count":3,"dry":false,"ratio":0.5,"note":"n",
         "opts":{"zone":"b"}});
-    let mut mirror = param_mirror(Some(&schema), Some(&args));
+    let mut mirror = param_mirror(Some(&schema), Some(&crate::raw::Raw::of(&args)));
     mirror.sort();
     assert_eq!(
         mirror,
@@ -219,7 +219,7 @@ fn the_param_mirror_names_every_annotated_string_integer_and_boolean_argument() 
             ("mcp-param-zone".to_string(), "b".to_string()),
         ]
     );
-    assert!(param_mirror(None, Some(&args)).is_empty());
+    assert!(param_mirror(None, Some(&crate::raw::Raw::of(&args))).is_empty());
     assert!(param_mirror(Some(&schema), None).is_empty());
 }
 

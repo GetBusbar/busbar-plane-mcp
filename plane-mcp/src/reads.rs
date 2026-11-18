@@ -17,7 +17,6 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 use serde::ser::{SerializeSeq, Serializer};
 use serde::Serialize;
 
@@ -26,7 +25,9 @@ use crate::call::error;
 use crate::catalogue::{
     Catalogue, Lookup, PromptEntry, ResourceEntry, ResourceTemplateEntry, CACHE_SCOPE, CACHE_TTL_MS,
 };
+use crate::checks::{member, text_member};
 use crate::codec::{CODE_INVALID_PARAMS, CODE_REFUSED, RESULT_TYPE_COMPLETE};
+use crate::raw::Raw;
 use crate::sanitize::normalise;
 use crate::tool_arrival::Refusal;
 use crate::tools_config::PromptContentCfg;
@@ -36,22 +37,22 @@ const STATUS_NOT_FOUND: u32 = 404;
 const MAX_RENDER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_READ_SELECTOR_BYTES: usize = 8192;
 
-fn render_refusal(id: &Value) -> Refusal {
+fn render_refusal(id: &impl Serialize) -> Refusal {
     error(
         crate::checks::STATUS,
         id,
         CODE_INVALID_PARAMS,
-        "The requested content exceeds the rendering byte limit.".into(),
+        "The requested content exceeds the rendering byte limit.",
         None,
     )
 }
-pub(crate) fn check_selector(id: &Value, selector: &str) -> Result<(), Refusal> {
+pub(crate) fn check_selector(id: &impl Serialize, selector: &str) -> Result<(), Refusal> {
     if selector.len() > MAX_READ_SELECTOR_BYTES {
         Err(error(
             crate::checks::STATUS,
             id,
             CODE_INVALID_PARAMS,
-            "The requested name or URI exceeds the byte limit.".into(),
+            "The requested name or URI exceeds the byte limit.",
             None,
         ))
     } else {
@@ -59,23 +60,23 @@ pub(crate) fn check_selector(id: &Value, selector: &str) -> Result<(), Refusal> 
     }
 }
 
-fn string_param<'a>(params: Option<&'a Value>, key: &str) -> Option<&'a str> {
-    params.and_then(|p| p.get(key)).and_then(Value::as_str)
+fn string_param<'a>(params: Option<&'a Raw>, key: &str) -> Option<Cow<'a, str>> {
+    params.and_then(|p| text_member(p.as_bytes(), key))
 }
 
 /// Substitute `{arg}` placeholders from `params.arguments`, in ONE pass over the template: an
 /// argument's value is never read for placeholders, and an unknown placeholder is left as written.
 /// Only string arguments substitute; with no arguments the template is the text, borrowed.
-fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result<Cow<'t, str>, ()> {
+fn substitute_arguments<'t>(template: &'t str, params: Option<&Raw>) -> Result<Cow<'t, str>, ()> {
     let Some(args) = params
-        .and_then(|p| p.get("arguments"))
-        .and_then(Value::as_object)
+        .and_then(|p| member(p.as_bytes(), "arguments"))
+        .filter(|args| args.first() == Some(&b'{'))
     else {
         return (template.len() <= MAX_RENDER_BYTES)
             .then_some(Cow::Borrowed(template))
             .ok_or(());
     };
-    substitute_with(template, |name| args.get(&name).and_then(Value::as_str)).map(Cow::Owned)
+    substitute_with(template, |name| text_member(args, name)).map(Cow::Owned)
 }
 
 /// The `messages` a prompt renders, in whichever form the operator declared: substituted first,
@@ -83,7 +84,7 @@ fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result
 /// and marks `failed`, which the answer reads as its refusal.
 struct Messages<'a> {
     prompt: &'a PromptEntry,
-    params: Option<&'a Value>,
+    params: Option<&'a Raw>,
     remaining: Cell<usize>,
     failed: Cell<bool>,
 }
@@ -217,8 +218,8 @@ impl Serialize for Messages<'_> {
 /// exist or is not the caller's, in one sentence.
 pub fn prompt_named<'c>(
     catalogue: &'c Catalogue,
-    id: &Value,
-    params: Option<&Value>,
+    id: &impl Serialize,
+    params: Option<&Raw>,
     admit: &impl Fn(&str, &str) -> bool,
 ) -> Result<&'c PromptEntry, Refusal> {
     let Some(name) = string_param(params, "name") else {
@@ -230,8 +231,8 @@ pub fn prompt_named<'c>(
             None,
         ));
     };
-    check_selector(id, name)?;
-    catalogue.prompt_for(admit, name).ok_or_else(|| {
+    check_selector(id, &name)?;
+    catalogue.prompt_for(admit, &name).ok_or_else(|| {
         let message = crate::cold::fmt(format_args!(
             "`{name}` is not a prompt this server exposes."
         ));
@@ -252,8 +253,8 @@ struct PromptResult<'a> {
 /// `prompts_get`'s answer for a prompt [`prompt_named`] found.
 pub fn prompts_get(
     prompt: &PromptEntry,
-    id: &Value,
-    params: Option<&Value>,
+    id: &impl Serialize,
+    params: Option<&Raw>,
 ) -> Result<Vec<u8>, Refusal> {
     let result = PromptResult {
         description: prompt.description.as_deref().map(normalise),
@@ -303,11 +304,15 @@ fn content<'a>(
 /// template: a bound value is copied as it is, so a value that itself spells `{other}` is never
 /// substituted again.
 fn substitute(template: &str, bindings: &BTreeMap<String, String>) -> Result<String, ()> {
-    substitute_with(template, |name| bindings.get(name).map(String::as_str))
+    substitute_with(template, |name| {
+        bindings
+            .get(name)
+            .map(|value| Cow::Borrowed(value.as_str()))
+    })
 }
 fn substitute_with<'a>(
     template: &str,
-    binding: impl Fn(&str) -> Option<&'a str>,
+    binding: impl Fn(&str) -> Option<Cow<'a, str>>,
 ) -> Result<String, ()> {
     if template.len() > MAX_RENDER_BYTES {
         return Err(());
@@ -330,7 +335,7 @@ fn substitute_with<'a>(
                             return Err(());
                         }
                         out.push_str(&template[copied..start]);
-                        out.push_str(value);
+                        out.push_str(&value);
                         copied = at + 1;
                     }
                 }
@@ -359,7 +364,7 @@ fn templated_content<'a>(
     Ok(content(requested, template.mime_type.as_ref(), None, &text))
 }
 
-fn ambiguous(id: &Value, uri: &str, candidates: &[String]) -> Refusal {
+fn ambiguous(id: &impl Serialize, uri: &str, candidates: &[String]) -> Refusal {
     let mut listed = String::new();
     for candidate in candidates {
         if !listed.is_empty() {
@@ -407,8 +412,8 @@ struct ReadResult<'a> {
 /// which retires `-32002`; legacy session adaptation preserves the standard Invalid params code.
 pub fn resources_read(
     catalogue: &Catalogue,
-    id: &Value,
-    params: Option<&Value>,
+    id: &impl Serialize,
+    params: Option<&Raw>,
     admit: &impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<u8>, Refusal> {
     let Some(uri) = string_param(params, "uri") else {
@@ -420,20 +425,20 @@ pub fn resources_read(
             None,
         ));
     };
-    check_selector(id, uri)?;
-    let content = match catalogue.resource_by_uri(admit, uri) {
+    check_selector(id, &uri)?;
+    let content = match catalogue.resource_by_uri(admit, &uri) {
         Lookup::One(res) => concrete_content(res),
-        Lookup::Ambiguous(candidates) => return Err(ambiguous(id, uri, &candidates)),
-        Lookup::NotFound => match catalogue.resource_template_for(admit, uri) {
+        Lookup::Ambiguous(candidates) => return Err(ambiguous(id, &uri, &candidates)),
+        Lookup::NotFound => match catalogue.resource_template_for(admit, &uri) {
             Lookup::One((template, bindings)) => {
-                templated_content(uri, template, &bindings).map_err(|()| render_refusal(id))?
+                templated_content(&uri, template, &bindings).map_err(|()| render_refusal(id))?
             }
-            Lookup::Ambiguous(candidates) => return Err(ambiguous(id, uri, &candidates)),
+            Lookup::Ambiguous(candidates) => return Err(ambiguous(id, &uri, &candidates)),
             Lookup::NotFound => {
                 let message = crate::cold::fmt(format_args!(
                     "`{uri}` is not a resource this server exposes."
                 ));
-                let data = crate::cold::object1("uri", crate::cold::string(uri));
+                let data = crate::cold::object1("uri", crate::cold::string(&uri));
                 return Err(error(
                     STATUS_NOT_FOUND,
                     id,

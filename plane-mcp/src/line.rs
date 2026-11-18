@@ -152,9 +152,9 @@ pub fn era(value: &Value) -> Era {
     ) {
         return Era::Dispatch;
     }
-    let id = match crate::tool_arrival::request(value) {
-        Ok(busbar_contract::jsonrpc::Envelope::Request { id, .. }) => id,
-        Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => return Era::Dispatch,
+    let id = match crate::tool_arrival::request(&crate::raw::Raw::of(value)) {
+        Ok(crate::tool_arrival::Envelope::Request { id, .. }) => id.to_value(),
+        Ok(crate::tool_arrival::Envelope::Notification { .. }) => return Era::Dispatch,
         Err(refusal) => {
             return Era::Answer(json::parse_value(&refusal.body()).expect("a refusal is JSON"))
         }
@@ -222,8 +222,8 @@ pub fn reply(value: &Value) -> Option<Reply> {
         }
         Some("notifications/elicitation/response") => {
             if !matches!(
-                crate::tool_arrival::request(value),
-                Ok(busbar_contract::jsonrpc::Envelope::Notification { .. })
+                crate::tool_arrival::request(&crate::raw::Raw::of(value)),
+                Ok(crate::tool_arrival::Envelope::Notification { .. })
             ) {
                 return None;
             }

@@ -182,7 +182,7 @@ fn invalid(id: &Value, message: String) -> Refusal {
         status: 400,
         id: Some(crate::raw::Raw::of(&id)),
         code: crate::codec::CODE_INVALID_PARAMS,
-        message,
+        message: message.into(),
         data: None,
     }
 }
@@ -193,7 +193,7 @@ fn busy(id: &Value) -> Refusal {
         status: 503,
         id: Some(crate::raw::Raw::of(&id)),
         code: tasks::TASK_PROTOCOL_ERROR_CODE,
-        message: "this task is being moved by another request; retry".to_owned(),
+        message: "this task is being moved by another request; retry".into(),
         data: None,
     }
 }
@@ -295,7 +295,8 @@ impl Mcp {
         id: &Value,
     ) -> Result<(), Fail> {
         let params = call.params.clone();
-        if !call::client_declares_tasks(&call::client_capabilities(params.as_ref())) {
+        let written = params.as_ref().map(crate::raw::Raw::of);
+        if !call::client_declares_tasks(&call::client_capabilities(written.as_ref())) {
             return call.refuse(out, &call::missing_tasks_capability(id));
         }
         let task_id = params
@@ -304,7 +305,7 @@ impl Mcp {
             .and_then(Value::as_str)
             .filter(|t| well_formed(t));
         let Some(task_id) = task_id else {
-            return call.refuse(out, &call::task_verb(id, params.as_ref()));
+            return call.refuse(out, &call::task_verb(id, written.as_ref()));
         };
         let verb = if op == OP_TASK_GET {
             Verb::Get
@@ -348,7 +349,10 @@ impl Mcp {
         );
         let (id, rpc_id, verb) = (t.id.clone(), t.rpc_id.clone(), t.verb);
         let Some(task) = rows.task(&id) else {
-            return s.refuse(out, &call::task_verb(&rpc_id, params.as_ref()));
+            return s.refuse(
+                out,
+                &call::task_verb(&rpc_id, params.as_ref().map(crate::raw::Raw::of).as_ref()),
+            );
         };
         match verb {
             Some(Verb::Get) => {
@@ -467,7 +471,7 @@ impl Mcp {
                             status: 503,
                             id: Some(crate::raw::Raw::of(&rpc_id)),
                             code: crate::codec::CODE_REFUSED,
-                            message: "this task could not be started".to_owned(),
+                            message: "this task could not be started".into(),
                             data: Some(crate::raw::Raw::of(
                                 &json!({ "reason": "task_unavailable" }),
                             )),
@@ -581,7 +585,7 @@ impl Mcp {
                 status: 503,
                 id: Some(admitted.id.clone()),
                 code: crate::codec::CODE_REFUSED,
-                message: "this task could not be started".to_owned(),
+                message: "this task could not be started".into(),
                 data: Some(crate::raw::Raw::of(
                     &json!({ "reason": "task_unavailable" }),
                 )),
@@ -615,7 +619,7 @@ impl Mcp {
                         status: 503,
                         id: Some(admitted.id.clone()),
                         code: crate::codec::CODE_REFUSED,
-                        message: tasks::not_kept("ask", bytes),
+                        message: tasks::not_kept("ask", bytes).into(),
                         data: Some(crate::raw::Raw::of(
                             &json!({ "reason": "task_unavailable" }),
                         )),
@@ -759,7 +763,7 @@ impl Mcp {
                 let end = match leg {
                     call::Leg::Done(result) => {
                         self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
-                        End::Completed(result)
+                        End::Completed(result.to_value())
                     }
                     call::Leg::Failed(words) => End::Failed(words),
                     call::Leg::Asked => {
@@ -772,24 +776,27 @@ impl Mcp {
                 result,
                 round,
                 child,
-            } => match self.relay_state(h, s, admitted, &result, round, child) {
-                Ok(state) => {
-                    self.write_minted(s, out)?;
-                    let requests = result
-                        .get("inputRequests")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    let park = Park::relayed(
-                        &requests,
-                        state,
-                        run_params(admitted, s.params.as_ref()),
-                        admitted.sent_digest.clone(),
-                    );
-                    park_task(s, out, &park)
+            } => {
+                let result = result.to_value();
+                match self.relay_state(h, s, admitted, &result, round, child) {
+                    Ok(state) => {
+                        self.write_minted(s, out)?;
+                        let requests = result
+                            .get("inputRequests")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        let park = Park::relayed(
+                            &requests,
+                            state,
+                            run_params(admitted, s.params.as_ref()),
+                            admitted.sent_digest.clone(),
+                        );
+                        park_task(s, out, &park)
+                    }
+                    Err(refusal) => end_task(s, out, End::Failed(refusal.to_string())),
                 }
-                Err(refusal) => end_task(s, out, End::Failed(refusal.to_string())),
-            },
+            }
         }
     }
 

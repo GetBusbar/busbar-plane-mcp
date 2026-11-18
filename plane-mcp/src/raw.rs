@@ -37,6 +37,14 @@ impl Raw {
         Ok(Self(bytes))
     }
 
+    /// A value held as bytes the caller knows the facade wrote: a member's span copied out of
+    /// another `Raw`'s own bytes (read in place with `busbar_contract::spans`). Nothing is parsed or
+    /// written again; bytes that are not facade-written do not belong here ([`Raw::of`] writes them).
+    #[must_use]
+    pub fn from_written(bytes: &[u8]) -> Self {
+        Self(Vec::from(bytes))
+    }
+
     /// JSON `null`.
     #[must_use]
     pub fn null() -> Self {

@@ -402,7 +402,7 @@ fn a_malformed_message_keeps_its_refusal_status_and_other_answers_are_200() {
         status: 400,
         id: Some(crate::raw::Raw::of(&json!(3))),
         code: crate::codec::CODE_INVALID_REQUEST,
-        message: "bad".to_owned(),
+        message: "bad".into(),
         data: None,
     };
     assert_eq!(lowered(400, &malformed.body()).0, 400);

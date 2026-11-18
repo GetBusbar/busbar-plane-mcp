@@ -239,7 +239,7 @@ impl Ladder {
         let body = if answer.sse {
             last_sse_data(&answer.raw)
         } else {
-            answer.raw.clone()
+            std::borrow::Cow::Borrowed(answer.raw.as_slice())
         };
         let offered = (200..300)
             .contains(&answer.status)

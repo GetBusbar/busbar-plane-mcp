@@ -48,8 +48,8 @@ fn anything_that_is_not_a_named_call_has_no_projection() {
 fn the_projection_is_what_a_rewrite_is_read_back_from() {
     let arguments = json!({ "path": "/tmp/a", "n": [1, 2] });
     let projection = project(&call(arguments.clone())).unwrap();
-    let mut request = json!({ "method": "tools/call", "params": call(json!({})) });
-    crate::call::rewritten(&mut request, &projection.conversation)
+    let params = crate::raw::Raw::of(&call(json!({})));
+    let rewritten = crate::call::rewritten(&params, &projection.conversation)
         .expect("the projection reads back");
-    assert_eq!(request["params"]["arguments"], arguments);
+    assert_eq!(rewritten.to_value()["arguments"], arguments);
 }

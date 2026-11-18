@@ -4,12 +4,12 @@
 //! THE ANSWERS THE PLANE GIVES FROM WHAT IT HOLDS: every request whose answer is the generation's
 //! catalogue or the section's own content, and that reaches no far end.
 
-use busbar_contract::json::{JsonValueTrait as _, Value};
 use serde::Serialize;
 
 use crate::catalogue::{Catalogue, CACHE_SCOPE, CACHE_TTL_MS};
-use crate::checks::SUPPORTED_PROTOCOL_VERSIONS;
+use crate::checks::{member, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::codec::{IMPLEMENTED_METHODS, PROTOCOL_VERSION, RESULT_TYPE_COMPLETE};
+use crate::raw::Raw;
 use crate::reads;
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{
@@ -53,13 +53,17 @@ impl Answer {
 
 /// `server/discover`: the capabilities, and the catalogue this caller reaches, counted.
 #[must_use]
-pub fn discover(catalogue: &Catalogue, id: &Value, admit: &impl Fn(&str, &str) -> bool) -> Vec<u8> {
+pub fn discover(
+    catalogue: &Catalogue,
+    id: &impl Serialize,
+    admit: &impl Fn(&str, &str) -> bool,
+) -> Vec<u8> {
     discover_visible(catalogue, id, admit, |_| false)
 }
 
 fn discover_visible(
     catalogue: &Catalogue,
-    id: &Value,
+    id: &impl Serialize,
     admit: &impl Fn(&str, &str) -> bool,
     hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> Vec<u8> {
@@ -116,7 +120,7 @@ fn discover_visible(
 
 /// A successful answer whose result is already a typed shape carrying its own `resultType`: its
 /// members are declared in the byte order the DOM form sorted them in, so the bytes are the same.
-pub(crate) fn complete_typed(id: &Value, result: &impl Serialize) -> Vec<u8> {
+pub(crate) fn complete_typed(id: &impl Serialize, result: &impl Serialize) -> Vec<u8> {
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(result))
 }
 
@@ -167,7 +171,7 @@ const SERVER_INFO: ServerInfo = ServerInfo {
 
 /// An empty JSON object, `{}`.
 #[derive(Serialize)]
-struct Empty {}
+pub(crate) struct Empty {}
 
 /// The advertised capabilities. Members in byte order.
 #[derive(Serialize)]
@@ -265,7 +269,7 @@ const NO_COMPLETION: CompletionResult = CompletionResult {
 /// `hidden` is the kernel's trust verdict for a listed tool: `true` hides it.
 pub fn answer(
     disposition: &Disposition,
-    params: Option<&Value>,
+    params: Option<&Raw>,
     catalogue: &Catalogue,
     admit: &impl Fn(&str, &str) -> bool,
     hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
@@ -277,7 +281,6 @@ pub fn answer(
             body: Vec::new(),
         },
         Disposition::Request { row, id, .. } => {
-            let id = &id.to_value();
             let op = row.op;
             if op == OP_TOOLS_LIST {
                 Answer::ok(catalogue.tools_list(id, admit, hidden))
@@ -294,7 +297,8 @@ pub fn answer(
                 }
             } else if op == OP_PROMPT_GET {
                 let retried = params.is_some_and(|p| {
-                    p.get("inputResponses").is_some() || p.get("requestState").is_some()
+                    let p = p.as_bytes();
+                    member(p, "inputResponses").is_some() || member(p, "requestState").is_some()
                 });
                 match reads::prompt_named(catalogue, id, params, admit) {
                     Err(refusal) => Answer::refused(&refusal),

@@ -6,6 +6,9 @@
 //! about every host they carry.
 
 use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
+
+use crate::checks::{elements, text_of};
+use crate::raw::Raw;
 use busbar_contract::net::{extract_normalized_host, url_host_to_ascii};
 use busbar_plugin_abi::plane;
 use std::collections::BTreeMap;
@@ -207,12 +210,27 @@ pub struct ArgScan {
 /// Fails on the first refusal rather than collecting all of them, because the call is refused
 /// either way and the operator's question is "why was this refused", which one named field answers.
 /// Every host found is asked of `judge` ([`Judge`]).
+#[cfg(test)]
 pub fn guard(
     schema: &Value,
     arguments: &Value,
     judge: impl FnMut(&str) -> Option<u64>,
 ) -> Result<ArgScan, ArgRefusal> {
-    guard_planned(&SchemaPlan::new(schema), schema, arguments, judge)
+    guard_planned(&SchemaPlan::new(schema), schema, &Raw::of(arguments), judge)
+}
+
+/// THE GUARD ON A CALLER'S `inputResponses` (the bytes they are written as): every string they carry
+/// is judged as the guard judges an argument against a schema that declares nothing.
+///
+/// # Errors
+///
+/// As [`guard_planned`].
+pub fn guard_responses(
+    responses: &[u8],
+    judge: impl FnMut(&str) -> Option<u64>,
+) -> Result<ArgScan, ArgRefusal> {
+    let nothing = Value::new();
+    guard_written(&SchemaPlan::new(&nothing), &nothing, responses, judge)
 }
 
 /// THE SCHEMA HALF OF THE GUARD, built once per pinned schema: its inspection weight and the
@@ -257,7 +275,17 @@ type Compiled = Option<std::sync::Arc<jsonschema::Validator>>;
 pub fn guard_planned(
     plan: &SchemaPlan,
     schema: &Value,
-    arguments: &Value,
+    arguments: &Raw,
+    judge: impl FnMut(&str) -> Option<u64>,
+) -> Result<ArgScan, ArgRefusal> {
+    guard_written(plan, schema, arguments.as_bytes(), judge)
+}
+
+/// [`guard_planned`] over arguments given as the bytes they are written as.
+fn guard_written(
+    plan: &SchemaPlan,
+    schema: &Value,
+    arguments: &[u8],
     mut judge: impl FnMut(&str) -> Option<u64>,
 ) -> Result<ArgScan, ArgRefusal> {
     match &plan.weight {
@@ -362,9 +390,49 @@ fn weigh(value: &Value) -> Result<Weight, ArgWhy> {
     Ok(w)
 }
 
+/// The node weight of `value` (the bytes it is written as), counted as [`weigh`] counts a tree's:
+/// each node, a string by its length, an object's keys by theirs.
+fn weigh_written(value: &[u8], depth: usize, nodes: &mut usize) -> Result<(), ArgWhy> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ArgWhy::DepthExceeded);
+    }
+    let text = if value.first() == Some(&b'"') {
+        text_of(value).map_or(0, |text| text.len())
+    } else {
+        0
+    };
+    *nodes = nodes.saturating_add(1 + text);
+    if *nodes > MAX_INSPECTION_WORK {
+        return Err(ArgWhy::WorkExceeded);
+    }
+    match value.first() {
+        Some(b'{') => {
+            let object = busbar_contract::spans::members(value, 0).ok_or(ArgWhy::WorkExceeded)?;
+            for member in &object.members {
+                *nodes = nodes.saturating_add(member.key.len());
+                if *nodes > MAX_INSPECTION_WORK {
+                    return Err(ArgWhy::WorkExceeded);
+                }
+                let child = value
+                    .get(member.value_start..member.value_end)
+                    .ok_or(ArgWhy::WorkExceeded)?;
+                weigh_written(child, depth + 1, nodes)?;
+            }
+        }
+        Some(b'[') => {
+            for child in elements(value).into_iter().flatten() {
+                weigh_written(child, depth + 1, nodes)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Whether `arguments` may be walked against a schema of weight `schema`.
-fn inspection_budget(schema: Weight, arguments: &Value) -> Result<(), ArgWhy> {
-    let values = weigh(arguments)?.nodes;
+fn inspection_budget(schema: Weight, arguments: &[u8]) -> Result<(), ArgWhy> {
+    let mut values = 0;
+    weigh_written(arguments, 0, &mut values)?;
     let work = schema
         .nodes
         .saturating_mul(schema.refs + 1)
@@ -415,7 +483,7 @@ struct Inspect<'a> {
 /// construction, visit a field the schema omits.
 fn walk<'a>(
     schemas: &[&'a Value],
-    value: &Value,
+    value: &[u8],
     pointer: &mut String,
     depth: usize,
     judge: &mut Judge<'_>,
@@ -435,8 +503,19 @@ fn walk<'a>(
         declared_format: None,
         why,
     })?;
-    if let Some(map) = value.as_object() {
-        for (k, v) in map {
+    let unreadable = |pointer: &str| ArgRefusal {
+        pointer: excerpt(pointer),
+        declared_format: None,
+        why: ArgWhy::WorkExceeded,
+    };
+    if value.first() == Some(&b'{') {
+        let object =
+            busbar_contract::spans::members(value, 0).ok_or_else(|| unreadable(pointer))?;
+        for member in &object.members {
+            let k = member.key.as_str();
+            let v = value
+                .get(member.value_start..member.value_end)
+                .ok_or_else(|| unreadable(pointer))?;
             let mark = pointer.len();
             pointer.push('/');
             push_token(pointer, k);
@@ -450,8 +529,8 @@ fn walk<'a>(
             pointer.truncate(mark);
         }
         Ok(())
-    } else if let Some(items) = value.as_array() {
-        for (i, v) in items.iter().enumerate() {
+    } else if let Some(items) = elements(value) {
+        for (i, v) in items.enumerate() {
             let mark = pointer.len();
             pointer.push('/');
             let _ = write!(pointer, "{i}");
@@ -467,8 +546,9 @@ fn walk<'a>(
             pointer.truncate(mark);
         }
         Ok(())
-    } else if let Some(s) = value.as_str() {
-        judge_string(&nodes, s, pointer, judge, scan)
+    } else if value.first() == Some(&b'"') {
+        let s = text_of(value).ok_or_else(|| unreadable(pointer))?;
+        judge_string(&nodes, &s, pointer, judge, scan)
     } else {
         Ok(())
     }

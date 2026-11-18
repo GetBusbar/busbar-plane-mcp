@@ -161,9 +161,8 @@ fn session_refusal(status: u32, id: Option<&Value>) -> Refusal {
             status,
             id: id.map(crate::raw::Raw::of),
             code: crate::codec::CODE_HEADER_MISMATCH,
-            message: crate::cold::text(
-                "The `MCP-Protocol-Version` header does not name this session's revision.",
-            ),
+            message: "The `MCP-Protocol-Version` header does not name this session's revision."
+                .into(),
             data: None,
         }
     } else {
@@ -171,7 +170,7 @@ fn session_refusal(status: u32, id: Option<&Value>) -> Refusal {
             status: sessions::STATUS_NOT_FOUND,
             id: id.map(crate::raw::Raw::of),
             code: crate::codec::CODE_INVALID_REQUEST,
-            message: crate::cold::text("No such session: it is unknown, ended or expired."),
+            message: "No such session: it is unknown, ended or expired.".into(),
             data: None,
         }
     }
@@ -202,7 +201,7 @@ impl Mcp {
                 call.direct(
                     out,
                     sessions::STATUS_METHOD_NOT_ALLOWED,
-                    &crate::statement::method_not_allowed_body(),
+                    crate::statement::method_not_allowed_body(),
                 )?;
             }
             Arrival::Unknown => {
@@ -327,7 +326,7 @@ impl Mcp {
             status: 503,
             id: id.map(crate::raw::Raw::of),
             code: crate::codec::CODE_INTERNAL,
-            message: crate::cold::text("A session could not be opened."),
+            message: "A session could not be opened.".into(),
             data: None,
         };
         s.refuse(out, &refusal)
@@ -566,7 +565,9 @@ impl Mcp {
                 .and_then(|entry| entry.input_schema.clone());
             for (name, text) in crate::adapt::param_mirror(
                 schema.as_ref(),
-                json::pointer(&value, "/params/arguments"),
+                json::pointer(&value, "/params/arguments")
+                    .map(crate::raw::Raw::of)
+                    .as_ref(),
             ) {
                 s.fields.push((crate::cold::lower(&name), text));
             }
