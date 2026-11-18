@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, LookupHit};
@@ -355,11 +354,12 @@ impl Mcp {
 
 /// The uri an upstream's `notifications/resources/updated` names (`params.uri`), when the message is one
 /// document the contract's reader accepts and that member is a string.
-pub(super) fn heard_uri(bytes: &[u8]) -> Option<String> {
-    let heard = crate::codec::wire_json::parse(bytes).ok()?;
-    json::pointer(&heard, "/params/uri")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+pub(super) fn heard_uri(bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    if !crate::codec::wire_json::valid(bytes) {
+        return None;
+    }
+    let uri = crate::codec::wire_json::at(bytes, "/params/uri")?;
+    crate::codec::wire_json::text(bytes, uri)
 }
 
 /// The stream is over: its response ends and its session with it.
