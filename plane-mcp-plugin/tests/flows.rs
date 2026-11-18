@@ -459,6 +459,8 @@ impl Core {
                         .and_then(|item| self.distrust.get(&(party.clone(), item.clone())))
                         .copied()
                         .unwrap_or(p::DISTRUST_NONE),
+                    // A verdict-only answer: this core keeps no catalogue digest beside it.
+                    catalog: None,
                     items: &[],
                     named: "",
                 })
