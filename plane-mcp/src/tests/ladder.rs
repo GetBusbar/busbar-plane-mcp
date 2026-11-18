@@ -20,7 +20,7 @@ fn template() -> OutboundCall {
     });
     OutboundCall {
         verb: "POST",
-        target: "/fs".to_owned(),
+        target: "/fs".into(),
         fields: vec![
             ("content-type".to_owned(), "application/json".to_owned()),
             (

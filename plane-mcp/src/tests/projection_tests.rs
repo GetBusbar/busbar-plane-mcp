@@ -6,7 +6,24 @@
 
 use busbar_contract::json::{json, Value};
 
-use crate::projection::project;
+/// A projection with its conversation, for the assertions.
+struct Projected {
+    total_chars: u64,
+    messages: u64,
+    tools: u64,
+    system_chars: u64,
+    conversation: Vec<u8>,
+}
+
+fn project(params: &crate::raw::Raw) -> Option<Projected> {
+    crate::projection::project(params, |p, conversation| Projected {
+        total_chars: p.total_chars,
+        messages: p.messages,
+        tools: p.tools,
+        system_chars: p.system_chars,
+        conversation: conversation.to_vec(),
+    })
+}
 
 fn call(arguments: Value) -> Value {
     json!({ "name": "files_read", "arguments": arguments })

@@ -10,9 +10,7 @@ use busbar_contract::json::JsonValueTrait as _;
 use busbar_plugin_abi::plane::{self, tag, ConnectAns};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
-use crate::connect::{
-    after_grant, outcome, precheck, read_answer, request_tail, verb_of, Denied, Verb,
-};
+use crate::connect::{after_grant, precheck, read_answer, request_tail, verb_of, Denied, Verb};
 use crate::tool_ops::{
     OP_CONNECTION_AUTHORIZE, OP_CONNECTION_CALLBACK, OP_CONNECTION_DISCOVER, OP_CONNECTION_REFRESH,
     OP_CONNECTION_REVOKE, OP_TOOL_CALL,
@@ -126,7 +124,7 @@ fn authorizing_needs_the_grant_and_explicit_consent_the_other_verbs_only_the_gra
 fn the_request_names_only_the_configured_upstream() {
     // A caller-supplied client_id or user never reaches core: the tail is the server name alone.
     let tail = request_tail("fs").unwrap();
-    let recs: Vec<_> = Records::new(&tail).flatten().collect();
+    let recs: Vec<_> = Records::new(tail.as_bytes()).flatten().collect();
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].tag, tag::CN_UPSTREAM);
     assert_eq!(recs[0].text().unwrap(), "fs");
@@ -141,17 +139,25 @@ fn core_s_answer_reads_back_by_its_check() {
     );
     let read = read_answer(&bytes, 3).expect("an answer to check 3");
     assert_eq!(read.state, plane::CONN_PENDING);
-    assert_eq!(
-        read.url.as_deref(),
-        Some("https://auth.example/authorize?state=s")
-    );
+    assert_eq!(read.url, Some("https://auth.example/authorize?state=s"));
     assert!(read_answer(&bytes, 4).is_none());
-    let bare = read_answer(&answer_record(0, plane::CONN_READY, ""), 0).unwrap();
+    let ready = answer_record(0, plane::CONN_READY, "");
+    let bare = read_answer(&ready, 0).unwrap();
     assert_eq!(bare.url, None);
 }
 
-fn read(state: u32, url: &str) -> crate::connect::Answered {
-    read_answer(&answer_record(0, state, url), 0).unwrap()
+fn read(state: u32, url: &str) -> crate::connect::Answered<'static> {
+    let bytes: &'static [u8] = Box::leak(answer_record(0, state, url).into_boxed_slice());
+    read_answer(bytes, 0).unwrap()
+}
+
+/// A verb's result as a tree, for the assertions.
+fn outcome(
+    verb: Verb,
+    answered: &crate::connect::Answered<'_>,
+    oauth: Option<&crate::tools_config::McpOAuthCfg>,
+) -> Result<busbar_contract::json::Value, Denied> {
+    crate::connect::outcome(verb, answered, oauth).map(|result| result.to_value())
 }
 
 #[test]
@@ -230,7 +236,7 @@ fn the_callback_and_the_refresh_are_core_custody_read_back_as_status() {
     );
     // The caller's code and state never reach core: the tail is the server name alone, whatever was sent.
     let tail = request_tail("fs").unwrap();
-    let recs: Vec<_> = Records::new(&tail).flatten().collect();
+    let recs: Vec<_> = Records::new(tail.as_bytes()).flatten().collect();
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].text().unwrap(), "fs");
 }

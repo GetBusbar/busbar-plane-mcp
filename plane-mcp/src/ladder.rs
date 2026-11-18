@@ -133,7 +133,7 @@ pub(crate) fn begins(status: u32, raw: &[u8]) -> bool {
 
 fn request_of(call: &OutboundCall) -> OutboundRequest {
     OutboundRequest {
-        url: call.target.clone(),
+        url: call.target.clone().into_owned(),
         headers: crate::client::jsonrpc::Headers::from_rows(call.fields.clone()),
         body: call.body.clone(),
     }
@@ -142,7 +142,7 @@ fn request_of(call: &OutboundCall) -> OutboundRequest {
 fn call_of(verb: &'static str, request: OutboundRequest) -> OutboundCall {
     OutboundCall {
         verb,
-        target: request.url,
+        target: std::borrow::Cow::Owned(request.url),
         fields: request.headers.into_rows(),
         body: request.body,
     }

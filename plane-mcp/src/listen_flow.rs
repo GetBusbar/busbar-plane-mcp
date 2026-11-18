@@ -71,7 +71,7 @@ pub(crate) struct LineWatch {
 }
 
 /// One frame of the stream: a `message` event.
-pub(crate) fn sse(frame: &Value) -> Vec<u8> {
+pub(crate) fn sse(frame: &impl serde::Serialize) -> Vec<u8> {
     let mut out = b"event: message\ndata: ".to_vec();
     out.extend_from_slice(&crate::codec::json(frame));
     out.extend_from_slice(b"\n\n");
@@ -105,7 +105,6 @@ impl Mcp {
         let Some(Disposition::Request { id, .. }) = s.disposition.clone() else {
             return Ok(());
         };
-        let id = id.to_value();
         let grants = s.entitled.clone();
         let admit = |kind: &str, name: &str| {
             grants
@@ -118,9 +117,9 @@ impl Mcp {
         let now = h.mono_ns();
         let servers = self.watchable(&grants);
         let entitled = |uri: &str| servers.get(uri).is_some_and(Option::is_some);
-        let mut listen = match Listen::open(s.params.as_ref(), id.clone(), now, entitled) {
+        let mut listen = match Listen::open(s.params.as_ref(), &id, now, entitled) {
             Ok(listen) => Box::new(listen),
-            Err(refusal) => return s.answer(out, 400, &crate::codec::json(&refusal)),
+            Err(refusal) => return s.answer(out, 400, refusal.as_bytes()),
         };
         let Step::Frames(frames) =
             listen.step_visible(&self.catalogue, &admit, &hidden, &Standing::Live, &[], now)
@@ -137,14 +136,14 @@ impl Mcp {
             else {
                 let refusal = Refusal {
                     status: 429,
-                    id: Some(crate::raw::Raw::of(&id)),
+                    id: Some(id),
                     code: crate::codec::CODE_REFUSED,
                     message: "this carrier holds the most subscriptions it may".into(),
                     data: None,
                 };
                 return s.refuse(out, &refusal);
             };
-            s.answer(out, 200, &crate::codec::json(&acknowledgement))?;
+            s.answer(out, 200, acknowledgement.as_bytes())?;
             // The line's session stays as the subscription's watcher, for as long as the subscription can live.
             wire::detach(out, MAX_LIFETIME_NS / 1_000_000_000 + 5, "")?;
             wire::wake_at(out, now.saturating_add(POLL_NS))?;
@@ -158,10 +157,7 @@ impl Mcp {
         }
         // A held stream like any other: past its owner's quota it is refused, and no other is ended for it.
         let Some(slot) = self.streams.hold(&s.principal) else {
-            // seam (o1b, stream_quota): the refusal takes the id as written.
-            let refusal = self
-                .streams
-                .refusal_for(&s.principal, Some(crate::raw::Raw::of(&id)));
+            let refusal = self.streams.refusal_for(&s.principal, Some(id.clone()));
             return s.refuse(out, &refusal);
         };
         // On HTTP the session is the subscription: its response is the stream, its keys the uris it watches.

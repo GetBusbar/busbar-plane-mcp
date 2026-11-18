@@ -1584,18 +1584,21 @@ impl Mcp {
         if row.op != OP_TOOL_CALL {
             return Ok(());
         }
-        let Some(p) = call.params.as_ref().and_then(projection::project) else {
+        let Some(params) = call.params.as_ref() else {
             return Ok(());
         };
-        out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
-        out.put_fact(fact::PJ_MESSAGE_COUNT, p.messages)?;
-        out.put_fact(fact::PJ_TOOL_COUNT, p.tools)?;
-        out.put_fact(fact::PJ_SYSTEM_CHARS, p.system_chars)?;
-        out.put_fact(fact::PJ_STREAM, 0)?;
-        // The arguments as JSON text read back whole by `call::rewritten`: the conversation is lossless.
-        out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
-        out.put(generic::CONVERSATION, &p.conversation)?;
-        Ok(())
+        projection::project(params, |p, conversation| -> Result<(), Fail> {
+            out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
+            out.put_fact(fact::PJ_MESSAGE_COUNT, p.messages)?;
+            out.put_fact(fact::PJ_TOOL_COUNT, p.tools)?;
+            out.put_fact(fact::PJ_SYSTEM_CHARS, p.system_chars)?;
+            out.put_fact(fact::PJ_STREAM, 0)?;
+            // The arguments as JSON text read back whole by `call::rewritten`: the conversation is lossless.
+            out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
+            out.put(generic::CONVERSATION, conversation)?;
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
     }
 
     /// State what core must answer before the request can be: grants, trust, a presented ask state.
@@ -2269,7 +2272,8 @@ impl Mcp {
             s.connect = None;
             return Self::connect_refused(s, out, id, why);
         }
-        wire::connect(out, 0, verb.op(), &crate::connect::request_tail(&server)?)?;
+        let tail = crate::connect::request_tail(&server)?;
+        wire::connect(out, 0, verb.op(), tail.as_bytes())?;
         s.waiting |= wait::CONNECT;
         s.stage = Stage::Connecting;
         Ok(())
@@ -2294,10 +2298,7 @@ impl Mcp {
             .and_then(|d| d.oauth.as_ref());
         match crate::connect::outcome(job.verb, &answered, oauth) {
             Ok(result) => {
-                let body = busbar_contract::jsonrpc::result_bytes(
-                    &crate::codec::json(&id),
-                    &crate::codec::json(&result),
-                );
+                let body = busbar_contract::jsonrpc::result_bytes(id.as_bytes(), result.as_bytes());
                 s.answer(out, 200, &body)
             }
             Err(why) => Self::connect_refused(s, out, &id, why),
