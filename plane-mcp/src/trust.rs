@@ -11,7 +11,7 @@
 //!   it. A tool allowed with no digest is absent from the approval, which is `pending`; a
 //!   registration with no root approves nothing.
 //! * **The observation** is a live `tools/list`, each tool re-hashed here from the definition the
-//!   upstream sent ([`tool_digest`]: name, description and input schema, length-framed, the schema in
+//!   upstream sent (name, description and input schema, length-framed, the schema in
 //!   canonical JSON), never a digest the upstream supplied.
 //! * **The verdicts are the kernel's**: the plane sights the catalogue
 //!   (`trust.sight`) and each tool (`trust.sight_item`), the kernel's Approve answers every call
@@ -38,6 +38,7 @@ use crate::tools_config::McpServerDefCfg;
 
 /// One tool's identity, as `sha256:<hex>` over its name, description and input schema: one digest,
 /// because the operator's question is "is this the same tool I approved".
+#[cfg(test)]
 #[must_use]
 pub fn tool_digest(name: &str, description: &str, input_schema: &Value) -> String {
     let mut framed = Vec::new();

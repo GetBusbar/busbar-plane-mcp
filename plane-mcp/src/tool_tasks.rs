@@ -297,6 +297,12 @@ fn answer_key(id: &str, relay: bool, key: &str) -> String {
     )
 }
 
+/// The record one answer is kept in: `[key, value]`, written by the facade.
+#[must_use]
+fn answer_record(key: &str, value: &impl serde::Serialize) -> Vec<u8> {
+    json::to_vec(&(key, value)).unwrap_or_default()
+}
+
 /// One record: key and value.
 pub type Records = Vec<(String, Vec<u8>)>;
 
@@ -895,7 +901,7 @@ pub fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Update {
     let mut ops = vec![Op::Pred(prefix(&task.id), Pred::Equals(task.raw.clone()))];
     let mut puts = Vec::new();
     for (key, value) in &accepted {
-        let bytes = json::to_vec(&json!([key, value])).unwrap_or_default();
+        let bytes = answer_record(key, value);
         if bytes.len() > RESULT_CHUNK_BYTES {
             return Update::Refused(format!(
                 "the answer to `{key}` is {} bytes, more than the {RESULT_CHUNK_BYTES} bytes one answer keeps",
@@ -1029,3 +1035,7 @@ pub fn iso8601_ms(ms: u64) -> String {
 #[cfg(test)]
 #[path = "tests/tool_tasks_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/tool_tasks_pins.rs"]
+mod pins;
