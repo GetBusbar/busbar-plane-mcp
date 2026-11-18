@@ -11,7 +11,6 @@
 
 use super::{guard, ArgRefusal, ArgWhy};
 use super::{DEST_ALLOWED, DEST_INTERNAL, DEST_METADATA, DEST_OBFUSCATED};
-use busbar_contract::json::JsonValueTrait as _;
 use busbar_contract::json::{json, Value};
 use busbar_contract::net::{
     dns_name_is_internal, host_ip, host_is_cloud_metadata, ip_is_internal,
@@ -1865,7 +1864,7 @@ fn schema_scope_index_shares_inherited_bases_and_bounds_expanded_identifiers() {
     let mut schema =
         json!({"$id": format!("https://schemas.example/{}", "a".repeat(2000)), "$defs": {}});
     for i in 0..600 {
-        schema["$defs"][format!("s{i}")] = json!({});
+        schema["$defs"][&format!("s{i}")] = json!({});
     }
     let index = super::SchemaReferences::new(&schema).unwrap_or_else(|_| panic!("bounded schema"));
     let mut bases = index.bases.values();
@@ -1873,7 +1872,7 @@ fn schema_scope_index_shares_inherited_bases_and_bounds_expanded_identifiers() {
     assert!(bases.all(|base| std::sync::Arc::ptr_eq(first, base)));
     drop(index);
     for i in 0..600 {
-        schema["$defs"][format!("s{i}")] = json!({"$anchor": format!("s{i}")});
+        schema["$defs"][&format!("s{i}")] = json!({"$anchor": format!("s{i}")});
     }
     let err = guard(&schema, &json!({}), public()).expect_err("expanded anchor names are bounded");
     assert_eq!(err.why, ArgWhy::WorkExceeded);

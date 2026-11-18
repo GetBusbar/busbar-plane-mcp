@@ -5,7 +5,6 @@
 //! and `a_stateless_upstream_sees_the_stateless_request_unchanged` assert it: a refused stateless attempt
 //! opens a session (`initialize`, `initialized`), the call rides it lowered, and the session is closed.
 
-use busbar_contract::json::JsonValueTrait as _;
 use busbar_contract::json::{json, Value};
 
 use super::*;

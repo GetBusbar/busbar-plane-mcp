@@ -221,7 +221,7 @@ impl Listen {
                     .all(|(name, _)| fields.get(name).is_none_or(Value::is_boolean))
                     && fields.get(&"resourceSubscriptions").is_none_or(|uris| {
                         uris.as_array()
-                            .is_some_and(|uris| uris.iter().all(Value::is_string))
+                            .is_some_and(|uris| uris.iter().all(Value::is_str))
                     })
             });
             if !valid {

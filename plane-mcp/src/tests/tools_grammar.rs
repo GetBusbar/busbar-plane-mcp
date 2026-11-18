@@ -178,7 +178,7 @@ fn sampling_bounds_grammar_defaults_round_trips_and_refuses() {
         "an unwritten key keeps its default"
     );
     let again: super::SamplingBoundsCfg = busbar_contract::json::from_value(
-        &busbar_contract::json::to_value(b).expect("public bounds serialize"),
+        &busbar_contract::json::to_value(&b).expect("public bounds serialize"),
     )
     .expect("public bounds round trip");
     assert_eq!(again, b);
@@ -1068,7 +1068,7 @@ fn program_paths_are_validated_with_the_exact_bytes_the_child_will_receive() {
         };
         for padded in [format!(" {value}"), format!("{value} ")] {
             let mut entry = json!({"transport": "stdio", "command": ABS_PROGRAM, "pin": {"mechanism": "unpinned"}});
-            entry[field] = padded.into();
+            entry[field] = busbar_contract::json::Value::from(padded.as_str());
             let error = door_validate(&json!({"fs": entry})).expect_err("padded exec path");
             assert!(error.contains(field), "{error}");
         }

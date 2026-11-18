@@ -59,8 +59,9 @@ fn content_only_changes_use_full_visible_lists_and_ignore_unlisted_content() {
         let entry = changed["fs"][field]
             .as_object_mut()
             .unwrap()
-            .values_mut()
+            .iter_mut()
             .next()
+            .map(|(_, entry)| entry)
             .unwrap();
         entry["description"] = json!("new");
         let params = json!({"notifications":{"toolsListChanged":true,"promptsListChanged":true,"resourcesListChanged":true}});

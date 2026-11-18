@@ -8,7 +8,6 @@
 
 use super::*;
 use crate::catalogue::Catalogue;
-use busbar_contract::json::JsonValueTrait as _;
 
 /// Two servers, three approved tools on `fs` (one awaiting approval), one on `git`.
 const SECTION: &str = r#"{

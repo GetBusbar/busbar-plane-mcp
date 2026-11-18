@@ -243,7 +243,7 @@ pub fn cancelled(value: &Value) -> Option<Value> {
     (value.get("method").and_then(Value::as_str) == Some("notifications/cancelled"))
         .then(|| json::pointer(value, "/params/requestId").cloned())
         .flatten()
-        .filter(|i| i.is_string() || i.is_number())
+        .filter(|i| i.is_str() || i.is_number())
 }
 
 /// A stable key for a JSON-RPC id: type-tagged, so the string `"1"` and the number `1` (which never
