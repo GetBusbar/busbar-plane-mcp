@@ -186,14 +186,15 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
             ));
         }
     }
-    let normalized = to_bytes(&Value::from(top.clone()))?;
-    top.remove(&"format");
-    // Written by core at D_PUBLIC_URL_PATH; the plane reads it from the public URL, never from here.
+    // Written by core at D_PUBLIC_URL_PATH and D_CALLER_UPSTREAMS_PATH before every open; the plane reads them,
+    // never writes them back: core refuses an operator config that already holds either position.
     let public_url = top
         .remove(&"public_url")
         .and_then(|v| v.as_str().map(str::to_owned));
     let caller_upstreams =
         string_list(top.remove(&"caller_upstreams").as_ref(), "caller_upstreams")?;
+    let normalized = to_bytes(&Value::from(top.clone()))?;
+    top.remove(&"format");
     let resource = resource_of(top.remove(&"resource").as_ref())?;
     let servers = match top.remove(&"servers") {
         None => Map::new(),

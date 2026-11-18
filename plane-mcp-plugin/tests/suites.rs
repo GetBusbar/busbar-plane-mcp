@@ -14,9 +14,10 @@ use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::{self, MigrateExpect, Pair, PlaneCase, PlaneIn};
 
-/// The canonical bag: one registration, in the current shape, as core hands it: core writes `public_url` at
-/// D_PUBLIC_URL_PATH and its caller-connection list (here none) at D_CALLER_UPSTREAMS_PATH.
-const CANONICAL: &[u8] = br#"{"format": 2, "public_url": null, "caller_upstreams": [], "servers": {"files": {"pin": {"mechanism": "cert_spki"}, "core_upstream": true}}}"#;
+/// The canonical bag: one registration, in the current shape, as an operator writes it. Core writes its own
+/// values (`public_url`, the caller-connection list) at the plane's declared paths before every open and
+/// refuses a config that already holds them, so the plane's CONFIG never carries them back.
+const CANONICAL: &[u8] = br#"{"format": 2, "servers": {"files": {"pin": {"mechanism": "cert_spki"}, "core_upstream": true}}}"#;
 
 /// What an operator wrote in 1.5.x: the `tools:` section, a registration carrying url and pin.
 const OLDER: &[u8] = br#"{"files": {"url": "https://mcp.example.com/mcp",
