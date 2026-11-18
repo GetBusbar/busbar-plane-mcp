@@ -9,3 +9,7 @@
 pub mod compat;
 pub mod jsonrpc;
 pub mod peer;
+
+#[cfg(test)]
+#[path = "tests/wire_bytes_pins.rs"]
+mod wire_bytes_pins;
