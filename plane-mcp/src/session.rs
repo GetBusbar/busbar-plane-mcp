@@ -2101,16 +2101,7 @@ impl Mcp {
             return Self::apps_refused(s, out, FAILED);
         };
         let read =
-            // seam (lane C): finish_read_as takes both ids as trees until lane C converts it.
-            crate::apps_flow::finish_read_as(
-                raw,
-                s.sse,
-                &sent.to_value(),
-                &id.to_value(),
-                &mapping,
-                &job.published,
-                cfg,
-            );
+            crate::apps_flow::finish_read_as(raw, s.sse, &sent, &id, &mapping, &job.published, cfg);
         match read {
             Ok(body) => s.answer(out, 200, &body),
             Err(why) => Self::apps_refused(s, out, &why),

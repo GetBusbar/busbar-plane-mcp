@@ -12,11 +12,15 @@
 //! Rendering and app/model origin enforcement belong to the downstream host (`apps`); nothing here treats
 //! visibility as identity. The `Plane` impl (`session`) drives these between its intents.
 
-use busbar_contract::json::{self, json, JsonValueMutTrait as _, JsonValueTrait as _, Value};
+use std::borrow::Cow;
+
+use busbar_contract::json::Value;
 use serde::{Deserialize, Serialize};
 
 use crate::apps::{self, AppsCfg, Profile, Written};
+use crate::ask::read::{elements, is_object, map_of, member, text, Verbatim};
 use crate::client::jsonrpc::{parse_response_id, OutboundRequest, RpcOutcome};
+use crate::raw::Raw;
 
 /// A tree is a document written out, for the `apps` readers that take the bytes: a caller that holds a tree
 /// is read through its bytes until it holds the bytes.
@@ -59,11 +63,12 @@ pub(crate) struct Mapping {
 
 /// The URI published for `original` of `server`, to `principal`, under `generation`.
 pub(crate) fn published(principal: &str, generation: u64, server: &str, original: &str) -> String {
-    let tuple = json!(["mcp-apps-uri-v2", principal, generation, server, original]);
-    format!(
+    // The tuple as a compact array: what a canonical tree of it was written as.
+    let tuple = crate::codec::json(&("mcp-apps-uri-v2", principal, generation, server, original));
+    crate::cold::fmt(format_args!(
         "{PUBLIC_PREFIX}{}",
-        busbar_contract::redacted::sha256_hex(crate::trust::canonical_json(&tuple).as_bytes())
-    )
+        busbar_contract::redacted::sha256_hex(&tuple)
+    ))
 }
 
 /// The record key of a published URI; any other `ui://` URI (or malformed hash) names none.
@@ -74,13 +79,10 @@ pub(crate) fn record_key(uri: &str) -> Option<String> {
 }
 
 /// What the caller declared in this request's `_meta`; absent or malformed is the empty profile (off).
-pub(crate) fn profile_of(params: Option<&crate::raw::Raw>) -> Profile {
-    // seam (lane C): params as written; Profile::parse still reads a tree.
-    let params = params.map(crate::raw::Raw::to_value);
+pub(crate) fn profile_of(params: Option<&Raw>) -> Profile {
     let capabilities = params
-        .as_ref()
-        .and_then(|p| p.get("_meta"))
-        .and_then(|m| m.get(crate::codec::META_CLIENT_CAPABILITIES));
+        .and_then(|p| member(p.as_bytes(), "_meta"))
+        .and_then(|m| member(m, crate::codec::META_CLIENT_CAPABILITIES));
     Profile::parse(capabilities).unwrap_or_default()
 }
 
@@ -99,7 +101,7 @@ pub(crate) struct Rewritten {
     pub mappings: Vec<(String, Mapping)>,
 }
 
-fn mapping_for(
+pub(crate) fn mapping_for(
     mappings: &mut Vec<(String, Mapping)>,
     principal: &str,
     generation: u64,
@@ -122,6 +124,41 @@ fn mapping_for(
     }
     Some(uri)
 }
+/// `bytes` (an object) with the named members set (`Some`: the value as written) or removed (`None`),
+/// every member written in key order, each kept one as its bytes.
+fn with(bytes: &[u8], edits: &[(&str, Option<&[u8]>)]) -> Raw {
+    let mut members = map_of(bytes);
+    for (key, value) in edits {
+        match value {
+            Some(value) => {
+                members.insert(Cow::Borrowed(*key), Verbatim(value));
+            }
+            None => {
+                members.remove(*key);
+            }
+        }
+    }
+    Raw::of(&members)
+}
+
+/// `bytes` (an array) with each element that has a replacement in `replaced` (by position) replaced.
+fn with_element(bytes: &[u8], replaced: &[Option<Raw>]) -> Raw {
+    let mut kept: Vec<Verbatim<'_>> = Vec::with_capacity(replaced.len());
+    let mut at = 0;
+    elements(bytes, |element| {
+        kept.push(Verbatim(match replaced.get(at) {
+            Some(Some(new)) => new.as_bytes(),
+            _ => element,
+        }));
+        at += 1;
+    });
+    Raw::of(&kept)
+}
+
+/// `body` as the facade writes the document it holds (keys in order, the last of a repeated key kept).
+fn document(body: &[u8], what: &'static str) -> Result<Raw, String> {
+    crate::codec::wire_json::raw_of(body).ok_or_else(|| crate::cold::text(what))
+}
 
 /// A `tools/list` answer with each Apps tool's `_meta.ui` stated for this caller: its `resourceUri` published
 /// (and a mapping made) when the member is enabled and the caller declared the extension, the UI metadata
@@ -133,53 +170,130 @@ pub(crate) fn project_list<'x>(
     generation: u64,
     tool_of: impl Fn(&str) -> Option<Listed<'x>>,
 ) -> Result<Rewritten, String> {
-    let mut wire = json::parse_value(body).map_err(|_| "Invalid Apps tool list")?;
+    let wire = document(body, "Invalid Apps tool list")?;
     let mut mappings = Vec::new();
-    if let Some(tools) = json::pointer_mut(&mut wire, "/result/tools").and_then(Value::as_array_mut)
-    {
-        for tool in tools {
-            let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_owned) else {
-                continue;
-            };
-            let Some(listed) = tool_of(&name).filter(|l| l.apps.enabled) else {
-                continue;
-            };
-            let Some(meta) = tool.get_mut("_meta").and_then(Value::as_object_mut) else {
-                continue;
-            };
-            if !profile.effective(listed.apps).enabled() {
-                meta.remove(&"ui");
-                meta.remove(&"ui/resourceUri");
-                continue;
+    let tools = member(wire.as_bytes(), "result").and_then(|r| member(r, "tools"));
+    let mut replaced: Vec<Option<Raw>> = Vec::new();
+    let mut failed = None;
+    let listed = tools.and_then(|tools| {
+        elements(tools, |tool| {
+            if failed.is_some() {
+                replaced.push(None);
+                return;
             }
-            let Some(ui) = apps::tool_meta(listed.meta, listed.apps.allow_legacy_resource_meta)?
-            else {
-                continue;
-            };
-            let original = apps::resource_uri(&ui).map(std::borrow::Cow::into_owned);
-            // The normalized `_meta.ui` joins the listing's tree here (the listing is a tree until the
-            // catalogue's answers are bytes).
-            let mut ui = crate::codec::wire_json::parse(ui.as_bytes()).unwrap_or_default();
-            if let Some(original) = original {
-                let uri = mapping_for(
-                    &mut mappings,
-                    principal,
-                    generation,
-                    listed.server,
-                    &name,
-                    &original,
-                )
-                .ok_or("The Apps resource could not be published.")?;
-                ui["resourceUri"] = Value::from(uri.as_str());
+            match project_tool(
+                tool,
+                profile,
+                principal,
+                generation,
+                &tool_of,
+                &mut mappings,
+            ) {
+                Ok(new) => replaced.push(new),
+                Err(why) => {
+                    failed = Some(why);
+                    replaced.push(None);
+                }
             }
-            meta.insert("ui", ui);
-            meta.remove(&"ui/resourceUri");
-        }
+        })
+    });
+    if let Some(why) = failed {
+        return Err(why);
     }
+    let (Some(tools), Some(_), Some(result)) = (tools, listed, member(wire.as_bytes(), "result"))
+    else {
+        return Ok(Rewritten {
+            body: wire.into_bytes(),
+            mappings,
+        });
+    };
+    let tools = with_element(tools, &replaced);
+    let result = with(result, &[("tools", Some(tools.as_bytes()))]);
+    let wire = with(wire.as_bytes(), &[("result", Some(result.as_bytes()))]);
     Ok(Rewritten {
-        body: crate::codec::json(&wire),
+        body: wire.into_bytes(),
         mappings,
     })
+}
+
+/// One listed tool, rewritten: `None` when it is left as it is.
+fn project_tool<'x>(
+    tool: &[u8],
+    profile: &Profile,
+    principal: &str,
+    generation: u64,
+    tool_of: &impl Fn(&str) -> Option<Listed<'x>>,
+    mappings: &mut Vec<(String, Mapping)>,
+) -> Result<Option<Raw>, String> {
+    let Some(name) = member(tool, "name").and_then(text) else {
+        return Ok(None);
+    };
+    let Some(listed) = tool_of(&name).filter(|l| l.apps.enabled) else {
+        return Ok(None);
+    };
+    let Some(meta) = member(tool, "_meta").filter(|m| is_object(m)) else {
+        return Ok(None);
+    };
+    if !profile.effective(listed.apps).enabled() {
+        let meta = with(meta, &[("ui", None), ("ui/resourceUri", None)]);
+        return Ok(Some(with(tool, &[("_meta", Some(meta.as_bytes()))])));
+    }
+    let Some(ui) = apps::tool_meta(listed.meta, listed.apps.allow_legacy_resource_meta)? else {
+        return Ok(None);
+    };
+    let ui = match apps::resource_uri(&ui) {
+        Some(original) => {
+            let uri = mapping_for(
+                mappings,
+                principal,
+                generation,
+                listed.server,
+                &name,
+                &original,
+            )
+            .ok_or("The Apps resource could not be published.")?;
+            with(
+                ui.as_bytes(),
+                &[("resourceUri", Some(Raw::of(&uri).as_bytes()))],
+            )
+        }
+        None => ui,
+    };
+    let meta = with(
+        meta,
+        &[("ui", Some(ui.as_bytes())), ("ui/resourceUri", None)],
+    );
+    Ok(Some(with(tool, &[("_meta", Some(meta.as_bytes()))])))
+}
+
+/// The reference `uri` (a JSON string) of a reply, published when it is a `ui://` one the operator
+/// approved: `None` when it is left as it is.
+fn publish_reference(
+    uri: &[u8],
+    server: &str,
+    tool: &str,
+    cfg: &AppsCfg,
+    principal: &str,
+    generation: u64,
+    mappings: &mut Vec<(String, Mapping)>,
+) -> Result<Option<Raw>, String> {
+    let Some(original) = text(uri).filter(|u| u.starts_with("ui://")) else {
+        return Ok(None);
+    };
+    if !cfg.resources.contains_key(&*original) {
+        return Err("Unmapped UI reference in tool reply".into());
+    }
+    let published = mapping_for(mappings, principal, generation, server, tool, &original)
+        .ok_or("The Apps resource could not be published.")?;
+    Ok(Some(Raw::of(&published)))
+}
+
+/// Whether a content item names a `ui://` resource (`uri`, else `resource.uri`).
+fn names_ui(item: &[u8]) -> bool {
+    member(item, "uri")
+        .or_else(|| member(item, "resource").and_then(|r| member(r, "uri")))
+        .and_then(text)
+        .is_some_and(|u| u.starts_with("ui://"))
 }
 
 /// Rewrite only the protocol-defined resource references of a `tools/call` answer (`_meta.ui.resourceUri`, a
@@ -194,63 +308,106 @@ pub(crate) fn rewrite_reply(
     principal: &str,
     generation: u64,
 ) -> Result<Rewritten, String> {
-    let mut wire = json::parse_value(body).map_err(|_| "Invalid Apps tool reply")?;
+    let wire = document(body, "Invalid Apps tool reply")?;
     let mut mappings = Vec::new();
-    let mut rewrite = |uri: &mut Value| -> Result<(), String> {
-        let Some(original) = uri.as_str().filter(|u| u.starts_with("ui://")) else {
-            return Ok(());
-        };
-        if !cfg.resources.contains_key(original) {
-            return Err("Unmapped UI reference in tool reply".into());
-        }
-        let published = mapping_for(&mut mappings, principal, generation, server, tool, original)
-            .ok_or("The Apps resource could not be published.")?;
-        *uri = Value::from(published.as_str());
-        Ok(())
+    let Some(result) = member(wire.as_bytes(), "result").filter(|r| is_object(r)) else {
+        return Ok(Rewritten {
+            body: wire.into_bytes(),
+            mappings,
+        });
     };
-    if let Some(result) = wire.get_mut("result") {
-        if let Some(meta) = result.get_mut("_meta").and_then(Value::as_object_mut) {
-            if !enabled {
-                meta.remove(&"ui");
-                meta.remove(&"ui/resourceUri");
-            } else {
-                if meta.contains_key(&"ui/resourceUri") {
-                    return Err("Flat result UI metadata is unsupported".into());
-                }
-                if let Some(uri) = meta.get_mut(&"ui").and_then(|u| u.get_mut("resourceUri")) {
-                    rewrite(uri)?;
-                }
+    let mut result_edits: Vec<(&str, Option<Raw>)> = Vec::new();
+    if let Some(meta) = member(result, "_meta").filter(|m| is_object(m)) {
+        if !enabled {
+            let meta = with(meta, &[("ui", None), ("ui/resourceUri", None)]);
+            result_edits.push(("_meta", Some(meta)));
+        } else {
+            if member(meta, "ui/resourceUri").is_some() {
+                return Err("Flat result UI metadata is unsupported".into());
             }
-        }
-        if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
-            if !enabled {
-                content.retain(|c| {
-                    !c.get("uri")
-                        .or_else(|| json::pointer(c, "/resource/uri"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|u| u.starts_with("ui://"))
-                });
-            } else {
-                for item in content {
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("resource_link") => {
-                            if let Some(uri) = item.get_mut("uri") {
-                                rewrite(uri)?;
-                            }
-                        }
-                        Some("resource") => {
-                            if let Some(uri) = json::pointer_mut(item, "/resource/uri") {
-                                rewrite(uri)?;
-                            }
-                        }
-                        _ => {}
-                    }
+            let uri = member(meta, "ui").and_then(|ui| member(ui, "resourceUri").map(|u| (ui, u)));
+            if let Some((ui, uri)) = uri {
+                let published = publish_reference(
+                    uri,
+                    server,
+                    tool,
+                    cfg,
+                    principal,
+                    generation,
+                    &mut mappings,
+                )?;
+                if let Some(published) = published {
+                    let ui = with(ui, &[("resourceUri", Some(published.as_bytes()))]);
+                    let meta = with(meta, &[("ui", Some(ui.as_bytes()))]);
+                    result_edits.push(("_meta", Some(meta)));
                 }
             }
         }
     }
+    if let Some(content) = member(result, "content").filter(|c| elements(c, |_| {}).is_some()) {
+        let mut items: Vec<Raw> = Vec::new();
+        let mut failed = None;
+        elements(content, |item| {
+            if failed.is_some() {
+                return;
+            }
+            if !enabled {
+                if !names_ui(item) {
+                    items.push(Raw::from_written(item));
+                }
+                return;
+            }
+            let rewritten = match member(item, "type").and_then(text).as_deref() {
+                Some("resource_link") => member(item, "uri").map(|uri| {
+                    publish_reference(uri, server, tool, cfg, principal, generation, &mut mappings)
+                        .map(|new| new.map(|new| with(item, &[("uri", Some(new.as_bytes()))])))
+                }),
+                Some("resource") => member(item, "resource")
+                    .and_then(|r| member(r, "uri").map(|uri| (r, uri)))
+                    .map(|(resource, uri)| {
+                        publish_reference(
+                            uri,
+                            server,
+                            tool,
+                            cfg,
+                            principal,
+                            generation,
+                            &mut mappings,
+                        )
+                        .map(|new| {
+                            new.map(|new| {
+                                let resource = with(resource, &[("uri", Some(new.as_bytes()))]);
+                                with(item, &[("resource", Some(resource.as_bytes()))])
+                            })
+                        })
+                    }),
+                _ => None,
+            };
+            match rewritten {
+                Some(Err(why)) => failed = Some(why),
+                Some(Ok(Some(new))) => items.push(new),
+                _ => items.push(Raw::from_written(item)),
+            }
+        });
+        if let Some(why) = failed {
+            return Err(why);
+        }
+        let content = Raw::of(
+            &items
+                .iter()
+                .map(|i| Verbatim(i.as_bytes()))
+                .collect::<Vec<_>>(),
+        );
+        result_edits.push(("content", Some(content)));
+    }
+    let edits: Vec<(&str, Option<&[u8]>)> = result_edits
+        .iter()
+        .map(|(key, value)| (*key, value.as_ref().map(Raw::as_bytes)))
+        .collect();
+    let result = with(result, &edits);
+    let wire = with(wire.as_bytes(), &[("result", Some(result.as_bytes()))]);
     Ok(Rewritten {
-        body: crate::codec::json(&wire),
+        body: wire.into_bytes(),
         mappings,
     })
 }
@@ -302,7 +459,7 @@ pub(crate) fn read_request(
 pub(crate) fn finish_read(
     raw: &[u8],
     sse: bool,
-    id: &Value,
+    id: &impl Serialize,
     mapping: &Mapping,
     published: &str,
     cfg: &AppsCfg,
@@ -315,8 +472,8 @@ pub(crate) fn finish_read(
 pub(crate) fn finish_read_as(
     raw: &[u8],
     sse: bool,
-    sent: &Value,
-    id: &Value,
+    sent: &impl Serialize,
+    id: &impl Serialize,
     mapping: &Mapping,
     published: &str,
     cfg: &AppsCfg,
@@ -326,10 +483,20 @@ pub(crate) fn finish_read_as(
         return Err("UI resource returned an invalid result.".into());
     };
     let result = apps::resource_result(&result, &mapping.original, published, cfg)?;
-    // The catalogue's answers are trees: the judged result joins one here.
-    let result = crate::codec::wire_json::parse(result.as_bytes()).unwrap_or_default();
-    Ok(crate::catalogue::complete(
-        id,
-        crate::catalogue::cache_hints(result),
+    // The cacheable result: its two hints and `resultType`, the members in key order.
+    let scope = Raw::of(&crate::catalogue::CACHE_SCOPE);
+    let ttl = Raw::of(&crate::catalogue::CACHE_TTL_MS);
+    let kind = Raw::of(&crate::codec::RESULT_TYPE_COMPLETE);
+    let result = with(
+        result.as_bytes(),
+        &[
+            ("cacheScope", Some(scope.as_bytes())),
+            ("resultType", Some(kind.as_bytes())),
+            ("ttlMs", Some(ttl.as_bytes())),
+        ],
+    );
+    Ok(busbar_contract::jsonrpc::result_bytes(
+        &crate::codec::json(id),
+        result.as_bytes(),
     ))
 }
