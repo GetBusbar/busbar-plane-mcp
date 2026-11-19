@@ -19,11 +19,11 @@
 #![deny(missing_docs)]
 mod adapt;
 mod admin;
-mod route_record;
 /// The cold text and document builders the request path calls when it refuses or answers a handshake.
 mod cold;
 /// A reused per-thread buffer for map lookup keys composed from parts.
 mod keybuf;
+mod route_record;
 // busbar:request-path
 #[cfg_attr(
     not(test),
