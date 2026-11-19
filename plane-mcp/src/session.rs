@@ -789,10 +789,10 @@ impl Plane for Mcp {
         // The origin first: a browser origin neither loopback nor on the operator's list is refused (the
         // DNS-rebinding defence). A request with no `Origin` is not a browser's.
         let mut origins = call.fields.iter().filter(|(n, _)| n == "origin");
-        let origin = origins.next().map(|(_, v)| v.clone());
+        let origin = origins.next().map(|(_, v)| v.as_str());
         let repeated = origins.next().is_some();
         if repeated
-            || origin.as_deref().is_some_and(|o| {
+            || origin.is_some_and(|o| {
                 !busbar_contract::jsonrpc::origin_admitted(o, &self.resource.allowed_origins)
             })
         {
@@ -3386,23 +3386,28 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // The message is classified once. The member's answer (the usual message) is settled from its bytes:
+        // only a request or notice of the child's own is read as a tree.
+        let class = crate::client::peer::classify(bytes);
         if matches!(
-            crate::client::peer::classify(bytes),
+            &class,
             Some(crate::client::peer::ServerMessage::Notification(n))
                 if n.effect() == crate::client::peer::NotificationEffect::RelayProgress
         ) {
             return relay_message(s, bytes, out);
         }
-        let message = crate::codec::wire_json::parse(bytes).ok();
-        let Some(message) = message.filter(|_| crate::client::peer::classify(bytes).is_some())
-        else {
+        let message = match class {
+            Some(_) => crate::codec::wire_json::parse(bytes).ok(),
+            None => None,
+        };
+        let Some(message) = message else {
             return self.settle(h, s, 200, bytes, false, out);
         };
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
-        let member = admitted.entry.server.to_string();
-        match react(&message, &member, self.section.servers.get(&member)) {
+        let member = &*admitted.entry.server;
+        match react(&message, member, self.section.servers.get(member)) {
             Reaction::Pass => Ok(()),
             Reaction::Reply(reply) => self.channel_write(out, &reply, plane::MSG_TEXT),
             Reaction::Relay(ask) => self.child_asked(h, s, &admitted, ask, out),
