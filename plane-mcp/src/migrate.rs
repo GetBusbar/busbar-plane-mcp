@@ -510,6 +510,74 @@ mod registration_policy_tests {
     }
 }
 
+/// The documented `mcp:` block (docs/mcp.md, "The `mcp:` block") is the plane instance's own section, so core
+/// hands it to the plane flat, with `canonical_uri` lifted off (core's audience word) and its own values
+/// (`public_url`, `caller_upstreams`) written in.
+#[cfg(test)]
+mod documented_block_tests {
+    use super::*;
+
+    #[test]
+    fn the_documented_block_handed_flat_is_the_resource_block_not_registrations() {
+        let settled = settle(
+            br#"{"public_url":"https://gateway.example.com","caller_upstreams":[],"authorization_servers":["https://login.example.com"],"scopes_supported":["mcp.tools.read","mcp.tools.call"],"allowed_origins":[]}"#,
+        )
+        .expect("the documented mcp: block");
+        assert_eq!(
+            settled.resource.authorization_servers,
+            vec!["https://login.example.com".to_owned()]
+        );
+        assert_eq!(
+            settled.resource.scopes_supported,
+            vec!["mcp.tools.read".to_owned(), "mcp.tools.call".to_owned()]
+        );
+        assert!(settled.resource.allowed_origins.is_empty());
+        assert!(settled.section.servers.is_empty(), "no key of the block is a server");
+        let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
+        assert_eq!(
+            config["resource"]["authorization_servers"],
+            json!(["https://login.example.com"])
+        );
+    }
+
+    #[test]
+    fn each_documented_key_is_read_alone() {
+        let s = settle(br#"{"authorization_servers":["http://127.0.0.1:9100"]}"#).expect("issuers");
+        assert_eq!(s.resource.authorization_servers, vec!["http://127.0.0.1:9100".to_owned()]);
+        let s = settle(br#"{"scopes_supported":["mcp:tools:list"]}"#).expect("scopes");
+        assert_eq!(s.resource.scopes_supported, vec!["mcp:tools:list".to_owned()]);
+        let s = settle(br#"{"allowed_origins":["https://app.example.com"]}"#).expect("origins");
+        assert_eq!(s.resource.allowed_origins, vec!["https://app.example.com".to_owned()]);
+        // Core lifts `canonical_uri`; a bag that still carries it is read, the word left to core.
+        let s = settle(br#"{"canonical_uri":"https://gateway.example.com/mcp","authorization_servers":["https://login.example.com"]}"#)
+            .expect("canonical_uri");
+        assert!(s.section.servers.is_empty());
+    }
+
+    #[test]
+    fn the_block_beside_registrations_keeps_both() {
+        let s = settle(br#"{"authorization_servers":["https://login.example.com"],"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}"#)
+            .expect("block and a registration");
+        assert_eq!(s.resource.authorization_servers.len(), 1);
+        assert!(s.section.servers.contains_key("files"));
+    }
+
+    #[test]
+    fn a_block_key_written_wrong_is_refused_by_name() {
+        for bag in [
+            &br#"{"authorization_servers":"https://login.example.com"}"#[..],
+            br#"{"authorization_servers":[7]}"#,
+            br#"{"authorization_servers":["login.example.com"]}"#,
+            br#"{"authorization_servers":["https://"]}"#,
+            br#"{"scopes_supported":"mcp.tools.read"}"#,
+            br#"{"allowed_origins":true}"#,
+        ] {
+            let error = settle(bag).expect_err(std::str::from_utf8(bag).unwrap());
+            assert!(error.text().contains("mcp."), "{}", error.text());
+        }
+    }
+}
+
 #[cfg(test)]
 mod injected_conversion_tests {
     #[test]
