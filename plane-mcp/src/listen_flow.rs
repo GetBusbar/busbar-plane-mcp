@@ -207,7 +207,7 @@ impl Mcp {
             return wire::finish(out);
         }
         if flags & plane::P_SIGNAL != 0 && flags & plane::P_TEXT != 0 {
-            let uri = busbar_contract::abi::sdk::body::read_raw(bytes, "/params/uri")
+            let uri = crate::codec::wire_json::read_raw(bytes, "/params/uri")
                 .and_then(crate::checks::text_of);
             if let Some((uri, server)) = uri.and_then(|u| {
                 let server = l.servers.get(&*u)?;

@@ -23,12 +23,11 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 
-use busbar_contract::abi::sdk::body::read_raw;
-
 use crate::answer::{complete_typed, TASKS_EXTENSION_ID};
 use crate::catalogue::{granted, Catalogue, ToolEntry};
 use crate::checks::{decode_sentinel, elements, member, text_member, text_of};
 use crate::client::jsonrpc::{self as wire, AdvertisedCaps, RpcOutcome};
+use crate::codec::wire_json::read_raw;
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::codec::{
     CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_MISSING_CLIENT_CAPABILITY, CODE_REFUSED,

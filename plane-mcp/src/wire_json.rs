@@ -96,6 +96,14 @@ pub(crate) fn at(doc: &[u8], pointer: &str) -> Option<Span> {
     }
 }
 
+/// The raw bytes at one pointer of a body (moved from the contract's old plane SDK, `abi::sdk::body`).
+pub(crate) fn read_raw<'u>(body: &'u [u8], pointer: &str) -> Option<&'u [u8]> {
+    match spans::resolve_pointer(body, pointer) {
+        Resolved::Found(span) => body.get(span.start..span.end),
+        _ => None,
+    }
+}
+
 /// The JSON string at `span` of `doc`, escapes decoded (borrowed when it has none); `None` when the
 /// value there is not a string.
 pub(crate) fn text(doc: &[u8], span: Span) -> Option<Cow<'_, str>> {

@@ -3,12 +3,11 @@
 
 //! THE HOOK PROJECTION OF A `tools/call` (IF 8.6, `RQ_PROJECT`): a call is one conversation turn, its
 //! author `user` and its text the arguments as JSON (the invocation family's own walk,
-//! `busbar_contract::ir::invoke`), with the size facts a hook screens on. A hook's REWRITE of that
+//! `crate::sdk::invoke`), with the size facts a hook screens on. A hook's REWRITE of that
 //! conversation is read back by `call::rewritten` as the call's arguments.
 
-use busbar_contract::ir::facts::IrFacts;
-use busbar_contract::ir::invoke::InvokeReq;
-use busbar_contract::secret_json::SecretJson;
+use crate::sdk::invoke::InvokeReq;
+use crate::sdk::secret_json::SecretJson;
 use serde::ser::SerializeSeq as _;
 use serde::{Serialize, Serializer};
 
@@ -73,7 +72,6 @@ pub(crate) fn project<R>(
     let invocation = InvokeReq {
         tool: crate::cold::owned!("{}", params.text_at("/name")?),
         arguments: SecretJson::from_secure(custody).ok()?,
-        extra: Default::default(),
     };
     let shape = invocation.shape();
     let projection = Projection {
