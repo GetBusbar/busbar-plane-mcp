@@ -158,4 +158,4 @@ mod wire_json_tests;
 
 #[cfg(test)]
 #[path = "tests/allocation_release.rs"]
-mod allocation_release;
+pub(crate) mod allocation_release;

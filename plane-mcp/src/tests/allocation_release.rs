@@ -14,7 +14,7 @@ static ALLOCATOR: Watch = Watch::new();
 
 /// Run `owner` (which builds, keeps and then drops what it owns) and assert nothing it allocated is
 /// still held.
-fn released(what: &str, owner: impl FnOnce()) {
+pub(crate) fn released(what: &str, owner: impl FnOnce()) {
     let freed = ALLOCATOR.armed_here(b"", owner);
     assert!(
         freed.allocs > 0,

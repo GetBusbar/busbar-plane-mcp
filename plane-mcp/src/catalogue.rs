@@ -26,12 +26,12 @@ pub const CACHE_TTL_MS: i64 = 0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEntry {
     pub(crate) meta: Option<Value>,
-    /// The registered server id.
-    pub server: String,
+    /// The registered server id (shared: a call line copies the count, not the text).
+    pub server: std::sync::Arc<str>,
     /// The tool's name as the upstream spells it.
     pub tool: String,
-    /// The published name: `publish_as`, else `{server}_{tool}`.
-    pub namespaced: String,
+    /// The published name: `publish_as`, else `{server}_{tool}` (shared as `server` is).
+    pub namespaced: std::sync::Arc<str>,
     /// The approved schema hash; a blank one is none.
     pub schema_hash: Option<String>,
     description: Option<String>,
@@ -229,7 +229,7 @@ pub(crate) fn granted(admit: &impl Fn(&str, &str) -> bool, server: &str, namespa
 fn visible<'a, T>(
     entries: &'a BTreeMap<String, T>,
     admit: &impl Fn(&str, &str) -> bool,
-    names: impl Fn(&T) -> (&String, &String),
+    names: impl Fn(&T) -> (&str, &str),
 ) -> Vec<&'a T> {
     let seen = |e: &&T| {
         let (server, published) = names(e);
@@ -284,9 +284,9 @@ impl Catalogue {
                     published.clone(),
                     ToolEntry {
                         meta: allow.meta.clone(),
-                        server: id.clone(),
+                        server: std::sync::Arc::from(id.as_str()),
                         tool: tool.clone(),
-                        namespaced: published,
+                        namespaced: std::sync::Arc::from(published),
                         schema_hash: approved_hash(allow.schema_hash.as_deref()),
                         description: allow.description.clone(),
                         input_schema: allow.input_schema.clone(),
@@ -390,12 +390,12 @@ impl Catalogue {
     /// Every tool registration `server` publishes, whoever asks, in published-name order: the items
     /// a live re-fetch of that server sights on the kernel's trust book.
     pub fn tools_of<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a ToolEntry> + 'a {
-        self.tools.values().filter(move |t| t.server == server)
+        self.tools.values().filter(move |t| &*t.server == server)
     }
 
     /// The tools this caller may see, in published-name order.
     pub fn tools_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&ToolEntry> {
-        visible(&self.tools, admit, |t| (&t.server, &t.namespaced))
+        visible(&self.tools, admit, |t| (&*t.server, &*t.namespaced))
     }
 
     /// The prompts this caller may see.
@@ -544,7 +544,7 @@ impl ToolEntry {
     #[must_use]
     pub fn render(&self) -> Value {
         let mut obj = Map::new();
-        obj.insert("name", self.namespaced.as_str());
+        obj.insert("name", &*self.namespaced);
         if let Some(d) = self.description.as_deref().map(normalise) {
             obj.insert("description", d.as_str());
         }

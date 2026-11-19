@@ -123,7 +123,7 @@ fn a_resolved_distrust_keeps_its_server_and_digest_in_the_call_log() {
             &mut proceed,
         ));
         let line = line.expect("the refusal is logged");
-        assert_eq!(line.server, "fs");
+        assert_eq!(&*line.server, "fs");
         assert_eq!(line.tool_digest, "sha256:aa");
     }
 }

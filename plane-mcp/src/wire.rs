@@ -360,17 +360,17 @@ pub(crate) fn body(out: &mut impl Writer, bytes: &[u8]) -> Result<(), Fail> {
 
 /// SIGHT: this plane observed `party` offering `items` (name, SHA-256 digest of the definition it sent), the
 /// whole listing hashing to `catalogue`. The trust book records it; a drift from the approval quarantines.
-pub(crate) fn sight(
+pub(crate) fn sight<'a>(
     out: &mut Out<'_>,
     party: &str,
     catalogue: &[u8; 32],
-    items: &[(String, [u8; 32])],
+    items: impl IntoIterator<Item = (&'a str, [u8; 32])>,
 ) -> Result<(), Fail> {
     let mut tail = Reply::new();
     tail.put_text(tag::TR_PARTY, party)?;
     tail.put(tag::TR_CATALOG, catalogue)?;
     for (name, digest) in items {
-        tail.put_pair(tag::TR_ITEM, name, digest)?;
+        tail.put_pair(tag::TR_ITEM, name, &digest)?;
     }
     out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
     Ok(())

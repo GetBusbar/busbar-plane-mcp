@@ -31,6 +31,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fmt::Write as _;
 
 use serde::{Serialize, Serializer};
@@ -202,8 +203,18 @@ fn visit_tool<'a>(
 
 /// The hash a sighting reports to the kernel's trust book (`trust.sight`): the observed capability
 /// set, `name` and digest per line in name order.
+#[cfg(test)]
 #[must_use]
 pub fn catalogue_hash(observation: &Observation) -> String {
+    let mut out = String::from("sha256:");
+    // Writing to a String cannot fail.
+    let _ = write!(out, "{}", crate::ask::Hex(&catalogue_digest(observation)));
+    out
+}
+
+/// The 32 bytes [`catalogue_hash`] writes as hex.
+#[must_use]
+pub fn catalogue_digest(observation: &Observation) -> [u8; 32] {
     let mut context = busbar_contract::crypto::Sha256::new();
     for (name, digest) in &observation.capabilities {
         context.update(name.as_bytes());
@@ -211,10 +222,7 @@ pub fn catalogue_hash(observation: &Observation) -> String {
         context.update(digest.as_bytes());
         context.update(b"\n");
     }
-    let mut out = String::from("sha256:");
-    // Writing to a String cannot fail.
-    let _ = write!(out, "{}", crate::ask::Hex(&context.finish()));
-    out
+    context.finish()
 }
 
 /// The last contact with a server, over what it offered. `Never` is not a failure: a declaratively
@@ -270,18 +278,19 @@ impl State {
 }
 
 /// One item of the kernel's trust state (`trust.state`): the kernel owns every
-/// approval and every verdict; the plane's views read them, they derive none.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct KernelItem {
+/// approval and every verdict; the plane's views read them, they derive none. It borrows from the
+/// record the kernel answered with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelItem<'a> {
     /// The item (the tool, as `tools_allow` names it).
-    pub item: String,
+    pub item: &'a str,
     /// Its state word: `new`, `same`, `drifted`, `quarantined` or `approved`.
-    pub word: String,
-    /// The digest the kernel holds it approved at; `None` = none.
-    pub approved: Option<String>,
+    pub word: &'static str,
+    /// The 32 bytes of the digest the kernel holds it approved at; `None` = none.
+    pub approved: Option<&'a [u8]>,
 }
 
-impl KernelItem {
+impl KernelItem<'_> {
     /// The kernel serves it: its word is `approved` or `same` and it holds an approved digest. A
     /// digest beside any other word (`new` for a revoked counterparty or an unapproved pin) is the
     /// configured approval the kernel is not honouring now.
@@ -293,6 +302,52 @@ impl KernelItem {
     /// after a restart included), whatever the plane last sighted.
     fn demoted(&self) -> bool {
         self.word == "drifted" || self.word == "quarantined"
+    }
+}
+
+/// The kernel's items, read in the order it answered them.
+pub trait Items<'a> {
+    /// A fresh pass over them.
+    fn items(&self) -> impl Iterator<Item = KernelItem<'a>>;
+}
+
+impl<'a> Items<'a> for [KernelItem<'a>] {
+    fn items(&self) -> impl Iterator<Item = KernelItem<'a>> {
+        self.iter().copied()
+    }
+}
+
+impl<'a> Items<'a> for Vec<KernelItem<'a>> {
+    fn items(&self) -> impl Iterator<Item = KernelItem<'a>> {
+        self.iter().copied()
+    }
+}
+
+impl<'a, const N: usize> Items<'a> for [KernelItem<'a>; N] {
+    fn items(&self) -> impl Iterator<Item = KernelItem<'a>> {
+        self.iter().copied()
+    }
+}
+
+/// What a sighting offered: the tool names, in name order.
+pub trait Offers {
+    /// The names, in name order.
+    fn names(&self) -> impl Iterator<Item = &str>;
+    /// How many.
+    fn len(&self) -> usize;
+    /// Whether `name` is offered.
+    fn has(&self, name: &str) -> bool;
+}
+
+impl Offers for Observation {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.capabilities.keys().map(String::as_str)
+    }
+    fn len(&self) -> usize {
+        self.capabilities.len()
+    }
+    fn has(&self, name: &str) -> bool {
+        self.capabilities.contains_key(name)
     }
 }
 
@@ -309,52 +364,58 @@ pub struct Drift {
 }
 
 /// The kernel's item for `name`: the last of a repeated name.
-fn held<'a>(items: &'a [KernelItem], name: &str) -> Option<&'a KernelItem> {
-    items.iter().rev().find(|i| i.item == name)
+fn held<'k>(items: &impl Items<'k>, name: &str) -> Option<KernelItem<'k>> {
+    items.items().filter(|i| i.item == name).last()
 }
 
 /// The tools a sighting offers (none unless it succeeded), in name order.
-fn offered(sighting: &Sighting) -> impl Iterator<Item = &str> {
-    sighting
-        .seen()
-        .into_iter()
-        .flat_map(|o| o.capabilities.keys().map(String::as_str))
+fn offered<O: Offers>(sighting: &Sighting<O>) -> impl Iterator<Item = &str> {
+    sighting.seen().into_iter().flat_map(Offers::names)
 }
 
 /// Offered now, approved at nothing (and not held demoted).
-fn added<'a>(items: &'a [KernelItem], sighting: &'a Sighting) -> impl Iterator<Item = &'a str> {
+fn added<'a, 'k: 'a, I: Items<'k>, O: Offers>(
+    items: &'a I,
+    sighting: &'a Sighting<O>,
+) -> impl Iterator<Item = &'a str> + use<'a, 'k, I, O> {
     offered(sighting).filter(|name| !held(items, name).is_some_and(|i| i.demoted() || i.serves()))
 }
 
 /// The verdict on a tool offered at another digest is the kernel's word, never a comparison here, so
 /// a tool the kernel holds demoted is `changed` with or without a successful sighting (after a
 /// restart the plane has sighted nothing while the kernel replayed the demotion).
-fn changed<'a>(items: &'a [KernelItem], sighting: &'a Sighting) -> impl Iterator<Item = &'a str> {
+fn changed<'a, 'k: 'a, I: Items<'k>, O: Offers>(
+    items: &'a I,
+    sighting: &'a Sighting<O>,
+) -> impl Iterator<Item = &'a str> + use<'a, 'k, I, O> {
     let unsighted = sighting.seen().is_none();
     items
-        .iter()
+        .items()
         .filter(move |i| unsighted && i.demoted())
-        .map(|i| i.item.as_str())
+        .map(|i| i.item)
         .chain(offered(sighting).filter(|name| held(items, name).is_some_and(|i| i.demoted())))
 }
 
 /// Approved, and no longer offered; this needs a sighting.
-fn removed<'a>(items: &'a [KernelItem], sighting: &'a Sighting) -> impl Iterator<Item = &'a str> {
+fn removed<'a, 'k: 'a, I: Items<'k>, O: Offers>(
+    items: &'a I,
+    sighting: &'a Sighting<O>,
+) -> impl Iterator<Item = &'a str> + use<'a, 'k, I, O> {
     items
-        .iter()
+        .items()
         .filter(move |i| {
             sighting
                 .seen()
-                .is_some_and(|o| i.serves() && !o.capabilities.contains_key(&i.item))
+                .is_some_and(|o| i.serves() && !o.has(i.item))
         })
-        .map(|i| i.item.as_str())
+        .map(|i| i.item)
 }
 
 /// The changes queue of `sighting` against the kernel's `items`: `added` and `removed` need a
 /// sighting.
 #[cfg(test)]
 #[must_use]
-pub fn drift(items: &[KernelItem], sighting: &Sighting) -> Drift {
+pub fn drift<'k, O: Offers>(items: &impl Items<'k>, sighting: &Sighting<O>) -> Drift {
     let own = |names: &mut dyn Iterator<Item = &str>| names.map(String::from).collect();
     Drift {
         added: own(&mut added(items, sighting)),
@@ -367,14 +428,14 @@ pub fn drift(items: &[KernelItem], sighting: &Sighting) -> Drift {
 /// contact is never reported as trust; a tool the kernel holds demoted is quarantine; nothing the
 /// kernel serves is pending; drift is quarantine.
 #[must_use]
-pub fn state(items: &[KernelItem], sighting: &Sighting) -> State {
+pub fn state<'k, O: Offers>(items: &impl Items<'k>, sighting: &Sighting<O>) -> State {
     if matches!(sighting, Sighting::Failed(_)) {
         return State::Error;
     }
-    if items.iter().any(KernelItem::demoted) {
+    if items.items().any(|i| i.demoted()) {
         return State::Quarantined;
     }
-    if !items.iter().any(KernelItem::serves) {
+    if !items.items().any(|i| i.serves()) {
         return State::Pending;
     }
     if added(items, sighting).next().is_none()
@@ -388,18 +449,24 @@ pub fn state(items: &[KernelItem], sighting: &Sighting) -> State {
 }
 
 /// How many tools the last successful sighting carried.
-fn observed(sighting: &Sighting) -> usize {
-    match sighting {
-        Sighting::Seen(o) => o.capabilities.len(),
-        _ => 0,
-    }
+fn observed<O: Offers>(sighting: &Sighting<O>) -> usize {
+    sighting.seen().map_or(0, Offers::len)
 }
 
 /// Why the last contact failed, when it did.
-fn failure(sighting: &Sighting) -> Option<&str> {
+fn failure<O>(sighting: &Sighting<O>) -> Option<&str> {
     match sighting {
         Sighting::Failed(reason) => Some(reason),
         _ => None,
+    }
+}
+
+/// A digest as `sha256:` and its lowercase hex, written as one string.
+struct DigestText<'a>(&'a [u8]);
+
+impl Serialize for DigestText<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("sha256:{}", crate::ask::Hex(self.0)))
     }
 }
 
@@ -408,7 +475,7 @@ fn failure(sighting: &Sighting) -> Option<&str> {
 struct CapabilityView<'a> {
     tool: &'a str,
     status: &'static str,
-    approved_digest: Option<&'a str>,
+    approved_digest: Option<DigestText<'a>>,
 }
 
 /// A list written from an iterator made when it is written: nothing is collected.
@@ -465,21 +532,21 @@ struct HealthView<'a> {
 /// The trust view of registration `name` (`def`) under `sighting` and the kernel's trust state of
 /// it (`items`), written in declaration order.
 #[must_use]
-pub fn trust_view(
+pub fn trust_view<'k, O: Offers>(
     name: &str,
     def: &McpServerDefCfg,
-    sighting: &Sighting,
-    items: &[KernelItem],
+    sighting: &Sighting<O>,
+    items: &impl Items<'k>,
 ) -> Vec<u8> {
     let mut capabilities: BTreeMap<&str, CapabilityView<'_>> = BTreeMap::new();
-    for i in items {
-        let Some(digest) = i.approved.as_deref() else {
+    for i in items.items() {
+        let Some(digest) = i.approved else {
             continue;
         };
         capabilities.insert(
-            i.item.as_str(),
+            i.item,
             CapabilityView {
-                tool: &i.item,
+                tool: i.item,
                 status: if i.serves() {
                     "approved"
                 } else if i.demoted() {
@@ -487,11 +554,11 @@ pub fn trust_view(
                 } else {
                     "pending"
                 },
-                approved_digest: Some(digest),
+                approved_digest: Some(DigestText(digest)),
             },
         );
     }
-    let others = items.iter().map(|i| i.item.as_str());
+    let others = items.items().map(|i| i.item);
     for tool in others.chain(def.tools_allow.keys().map(String::as_str)) {
         capabilities.entry(tool).or_insert(CapabilityView {
             tool,
@@ -517,7 +584,11 @@ pub fn trust_view(
 /// The health view of registration `name` under `sighting` and the kernel's trust state of it
 /// (`items`), written in declaration order.
 #[must_use]
-pub fn health_view(name: &str, sighting: &Sighting, items: &[KernelItem]) -> Vec<u8> {
+pub fn health_view<'k, O: Offers>(
+    name: &str,
+    sighting: &Sighting<O>,
+    items: &impl Items<'k>,
+) -> Vec<u8> {
     let derived = state(items, sighting);
     crate::codec::json(&HealthView {
         name,

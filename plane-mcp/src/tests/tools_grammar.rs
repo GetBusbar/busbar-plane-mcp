@@ -249,7 +249,7 @@ fn published_names(cfg: &ToolsCfg) -> Vec<String> {
     let mut names: Vec<String> = cat
         .tools_for(&|_, _| true)
         .into_iter()
-        .map(|t| t.namespaced.clone())
+        .map(|t| t.namespaced.to_string())
         .collect();
     names.sort();
     names
@@ -296,8 +296,8 @@ fn publish_as_is_the_published_name_and_the_namespaced_default_is_then_gone() {
         1,
         "the override replaces the default; it does not alias it"
     );
-    assert_eq!(all[0].namespaced, "greet");
-    assert_eq!(all[0].server, "github");
+    assert_eq!(&*all[0].namespaced, "greet");
+    assert_eq!(&*all[0].server, "github");
     assert_eq!(all[0].tool, "greet");
 }
 

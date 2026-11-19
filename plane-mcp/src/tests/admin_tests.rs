@@ -12,10 +12,10 @@ use busbar_plugin_abi::records::{Reply, Writer};
 
 use crate::admin::{
     contact_failure, contact_key, contact_value, digest_bytes, hides, listing_sighting,
-    read_contact, read_state, sight_payload, subject, verb_of, view, Verb,
+    read_contact, sight_catalogue, sight_items, subject, verb_of, view, StateRead, Verb,
 };
 use crate::describe::id;
-use crate::trust::{observe, Sighting};
+use crate::trust::{observe, Items, Sighting};
 
 fn def() -> crate::tools_config::McpServerDefCfg {
     busbar_contract::json::from_value(&json!({
@@ -29,6 +29,11 @@ fn def() -> crate::tools_config::McpServerDefCfg {
 type StateItem<'a> = (&'a str, u32, Option<[u8; 32]>, Option<[u8; 32]>);
 
 /// One TRUST_ANS record for TRUST_STATE: its items as core writes them.
+/// The trust answer for `check` read in place, as the session reads it.
+fn read_state(bytes: &[u8], check: u32) -> Option<StateRead<'_>> {
+    crate::admin::read_state(bytes, check).map(|(verdict, tail)| StateRead::new(verdict, tail))
+}
+
 fn state_answer(verdict: u32, items: &[StateItem<'_>]) -> Vec<u8> {
     let mut nested = Reply::new();
     for (name, item_verdict, approved, sighted) in items {
@@ -113,9 +118,11 @@ fn the_kernels_state_reads_back_as_items_and_the_last_sighting() {
     );
     let state = read_state(&bytes, 0).expect("an answer to check 0");
     let words: Vec<(&str, &str, Option<String>)> = state
-        .items
-        .iter()
-        .map(|i| (i.item.as_str(), i.word.as_str(), i.approved.clone()))
+        .items()
+        .map(|i| {
+            let hex = i.approved.map(|d| format!("sha256:{}", hex_of(d)));
+            (i.item, i.word, hex)
+        })
         .collect();
     let first = format!("sha256:{}", "01".repeat(32));
     assert_eq!(
@@ -130,11 +137,9 @@ fn the_kernels_state_reads_back_as_items_and_the_last_sighting() {
     let Sighting::Seen(obs) = state.sighting() else {
         panic!("three items carry a sighted digest");
     };
-    assert_eq!(obs.capabilities.len(), 3);
-    assert_eq!(
-        obs.capabilities["extra"],
-        format!("sha256:{}", "02".repeat(32))
-    );
+    use crate::trust::Offers as _;
+    assert_eq!(obs.len(), 3);
+    assert!(obs.has("extra") && !obs.has("idle"));
     assert!(
         read_state(&bytes, 1).is_none(),
         "another check's answer is not ours"
@@ -149,7 +154,7 @@ fn a_quarantined_counterparty_demotes_every_approved_item() {
         &[("read", plane::DISTRUST_NONE, Some(d), Some(d))],
     );
     let state = read_state(&bytes, 0).unwrap();
-    assert_eq!(state.items[0].word, "quarantined");
+    assert_eq!(state.items().next().expect("an item").word, "quarantined");
 }
 
 #[test]
@@ -204,8 +209,9 @@ fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
 #[test]
 fn a_sighting_reaches_the_trust_book_as_32_byte_digests_and_a_catalogue_hash() {
     let obs = observe(&json!({ "tools": [ { "name": "read" }, { "name": "write" } ] })).unwrap();
-    let (catalogue, items) = sight_payload(&obs).expect("every digest is sha256:<64 hex>");
-    let names: Vec<&str> = items.iter().map(|(n, _)| n.as_str()).collect();
+    let catalogue = sight_catalogue(&obs).expect("every digest is sha256:<64 hex>");
+    let items: Vec<(&str, [u8; 32])> = sight_items(&obs).collect();
+    let names: Vec<&str> = items.iter().map(|(n, _)| *n).collect();
     assert_eq!(names, vec!["read", "write"]);
     assert_eq!(
         format!("sha256:{}", hex_of(&items[0].1)),
@@ -232,14 +238,19 @@ fn the_views_are_the_served_engines() {
     let state = read_state(&bytes, 0).unwrap();
     let sighting = state.sighting();
     let trust: Value =
-        busbar_contract::json::parse(&view(Verb::Changes, "fs", &def(), &sighting, &state.items))
+        busbar_contract::json::parse(&view(Verb::Changes, "fs", &def(), &sighting, &state))
             .unwrap();
     assert_eq!(trust["state"], "approved");
     assert_eq!(trust["observed_tools"], 1);
     assert_eq!(trust["capabilities"][0]["approved_digest"], json!(digest));
-    let health: Value =
-        busbar_contract::json::parse(&view(Verb::Health, "fs", &def(), &Sighting::Never, &[]))
-            .unwrap();
+    let health: Value = busbar_contract::json::parse(&view(
+        Verb::Health,
+        "fs",
+        &def(),
+        &Sighting::<crate::trust::Observation>::Never,
+        &Vec::<crate::trust::KernelItem<'_>>::new(),
+    ))
+    .unwrap();
     assert_eq!(health["contacted"], false);
     assert_eq!(health["serving"], false);
     assert!(
@@ -290,14 +301,11 @@ fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
     assert_eq!(contact_key("fs"), "contact/fs");
     let reason = "the upstream answered HTTP 302, a redirect";
     let record = contact_value(reason);
-    assert_eq!(contact_failure(&record).as_deref(), Some(reason));
+    assert_eq!(contact_failure(record), Some(reason));
     assert_eq!(contact_failure(b""), None, "an empty record is no failure");
 
     let hit = contact_hit(&contact_key("fs"), &record);
-    assert_eq!(
-        read_contact(&hit, &contact_key("fs")).as_deref(),
-        Some(reason)
-    );
+    assert_eq!(read_contact(&hit, &contact_key("fs")), Some(reason));
     assert_eq!(
         read_contact(&hit, &contact_key("other")),
         None,
@@ -327,7 +335,7 @@ fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
             "fs",
             &def(),
             &state.sighting_after(Some(reason.to_owned())),
-            &state.items,
+            &state,
         ))
         .unwrap();
         assert_eq!(body["state"], "error", "{verb:?}: {body}");
@@ -341,7 +349,7 @@ fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
 #[test]
 fn a_failure_record_is_bounded_on_a_character_boundary() {
     let long = "é".repeat(4_000);
-    let record = contact_value(&long);
+    let record = contact_value(&long).to_vec();
     assert!(record.len() <= 2_048);
     assert!(std::str::from_utf8(&record).is_ok());
 }

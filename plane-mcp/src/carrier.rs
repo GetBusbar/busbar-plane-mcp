@@ -274,7 +274,7 @@ impl Carriers {
                 let held_hidden = sub.hidden.clone();
                 let hides = |entry: &crate::catalogue::ToolEntry| {
                     hidden(entry)
-                        || held_hidden.contains(&(entry.server.clone(), entry.tool.clone()))
+                        || held_hidden.contains(&(entry.server.to_string(), entry.tool.clone()))
                 };
                 let standing = sub.standing.clone();
                 match sub

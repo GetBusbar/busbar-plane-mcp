@@ -79,7 +79,7 @@ fn discover_visible(
     let templates = catalogue.resource_templates_for(admit);
     let servers = SortedDistinct(|| {
         tools()
-            .map(|t| t.server.as_str())
+            .map(|t| &*t.server)
             .chain(prompts.iter().map(|p| p.server.as_str()))
             .chain(resources.iter().map(|r| r.server.as_str()))
             .chain(templates.iter().map(|r| r.server.as_str()))

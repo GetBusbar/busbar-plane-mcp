@@ -43,7 +43,7 @@ pub fn caller_downscope(
                 granted(name)
             }
         }) {
-            scopes.insert(tool.namespaced.as_str());
+            scopes.insert(&*tool.namespaced);
         }
     }
     out.clear();
