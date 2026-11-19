@@ -588,12 +588,18 @@ mod documented_block_tests {
             s.resource.authorization_servers,
             vec!["http://127.0.0.1:9100".to_owned()]
         );
-        let s = settle(br#"{"scopes_supported":["mcp:tools:list"]}"#).expect("scopes");
+        let s = settle(
+            br#"{"authorization_servers":["https://login.example.com"],"scopes_supported":["mcp:tools:list"]}"#,
+        )
+        .expect("scopes");
         assert_eq!(
             s.resource.scopes_supported,
             vec!["mcp:tools:list".to_owned()]
         );
-        let s = settle(br#"{"allowed_origins":["https://app.example.com"]}"#).expect("origins");
+        let s = settle(
+            br#"{"authorization_servers":["https://login.example.com"],"allowed_origins":["https://app.example.com"]}"#,
+        )
+        .expect("origins");
         assert_eq!(
             s.resource.allowed_origins,
             vec!["https://app.example.com".to_owned()]
@@ -610,6 +616,35 @@ mod documented_block_tests {
             .expect("block and a registration");
         assert_eq!(s.resource.authorization_servers.len(), 1);
         assert!(s.section.servers.contains_key("files"));
+    }
+
+    /// docs/mcp.md: `mcp.authorization_servers must list at least one issuer` (the MCP authorization spec has the
+    /// protected resource metadata name its authorization server). Every shape the block arrives in is held to it;
+    /// a bag with no block at all is the closed door, not a refusal.
+    #[test]
+    fn a_block_that_names_no_issuer_is_refused() {
+        for bag in [
+            &br#"{"authorization_servers":[]}"#[..],
+            br#"{"scopes_supported":["mcp.tools.read"]}"#,
+            br#"{"allowed_origins":[]}"#,
+            br#"{"canonical_uri":"https://gateway.example.com/mcp"}"#,
+            br#"{"tools":{},"mcp":{"canonical_uri":"https://gateway.example.com/mcp"}}"#,
+            br#"{"tools":{},"mcp":{"authorization_servers":null}}"#,
+            br#"{"format":2,"resource":{},"servers":{}}"#,
+        ] {
+            let error = settle(bag).expect_err(std::str::from_utf8(bag).unwrap());
+            assert!(
+                error
+                    .text()
+                    .contains("mcp.authorization_servers must list at least one issuer"),
+                "{}",
+                error.text()
+            );
+        }
+        for closed in [&b"{}"[..], br#"{"public_url":"https://gateway.example.com"}"#] {
+            let settled = settle(closed).expect("no block: the door is closed, not refused");
+            assert_eq!(settled.resource, Resource::default());
+        }
     }
 
     #[test]
