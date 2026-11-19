@@ -142,3 +142,31 @@ fn the_plane_declares_admin_and_its_tick() {
     assert_eq!(METHODS & plane::M_ADMIN, plane::M_ADMIN);
     assert_eq!(crate::describe::TICK_S, 1);
 }
+
+/// EVERY ROUTE STATES ITS RECORD and it fits the route: the metadata document and the admin verbs
+/// state scope none and money none; a caller's MCP traffic walks `mcp_server` with a unit, keeps
+/// state per caller, and answers a 401 with the challenge the authorization specification
+/// requires (RFC 9728 `resource_metadata`, at this instance's public URL).
+#[test]
+fn every_route_states_a_record_that_fits_it() {
+    use crate::describe::{CHALLENGE, KIND_SERVER, ROUTES};
+    use crate::route_record::{Callers, Money, Scope};
+    use busbar_plugin_abi::plane;
+    for route in ROUTES {
+        let admission = route.admission;
+        if route.auth == plane::AUTH_PRINCIPAL {
+            assert_eq!(admission.scope, Scope::Walk(KIND_SERVER), "{}", route.path);
+            assert_eq!(admission.money, Money::Unit, "{}", route.path);
+            assert_eq!(admission.callers, Callers::Distinct, "{}", route.path);
+            assert_eq!(admission.challenge, Some(CHALLENGE), "{}", route.path);
+        } else {
+            assert_eq!(admission.scope, Scope::None, "{}", route.path);
+            assert_eq!(admission.money, Money::None, "{}", route.path);
+            assert_eq!(admission.callers, Callers::Shared, "{}", route.path);
+            assert_eq!(admission.challenge, None, "{}", route.path);
+        }
+    }
+    assert!(CHALLENGE.starts_with("Bearer resource_metadata=\"{public_url}"));
+    assert!(CHALLENGE.ends_with(&format!("{}\"", crate::tool_claims::DEFAULT_METADATA)));
+    assert!(CHALLENGE.bytes().all(|byte| (0x20..0x7f).contains(&byte)));
+}
