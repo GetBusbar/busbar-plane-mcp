@@ -45,7 +45,7 @@
                 "type": "string",
                 "pattern": "^\\s*https?://[^?#]+\\s*$"
               },
-              "minItems": 1
+              "default": []
             },
             "scopes_supported": {
               "type": "array",
@@ -64,8 +64,7 @@
           },
           "additionalProperties": false,
           "required": [
-            "canonical_uri",
-            "authorization_servers"
+            "canonical_uri"
           ]
         }
       },
@@ -1678,7 +1677,7 @@
                     "type": "string",
                     "pattern": "^\\s*https?://[^?#]+\\s*$"
                   },
-                  "minItems": 1
+                  "default": []
                 },
                 "scopes_supported": {
                   "type": "array",
@@ -1697,8 +1696,7 @@
               },
               "additionalProperties": false,
               "required": [
-                "canonical_uri",
-                "authorization_servers"
+                "canonical_uri"
               ]
             },
             {
