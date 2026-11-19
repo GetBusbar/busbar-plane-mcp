@@ -103,6 +103,23 @@ fn string_list(value: Option<&Value>, at: &str) -> Result<Vec<String>, Fail> {
         .collect()
 }
 
+/// The keys of the documented `mcp:` block (docs/mcp.md). `canonical_uri` is core's audience word: core lifts
+/// it before the bag reaches the plane, and one still written is accepted and left to core.
+const BLOCK_KEYS: [&str; 4] = [
+    "canonical_uri",
+    "authorization_servers",
+    "scopes_supported",
+    "allowed_origins",
+];
+
+/// An RFC 9728 issuer identifier as docs/mcp.md admits one: an absolute http(s) URI naming an authority.
+fn issuer(uri: &str) -> bool {
+    uri.strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|authority| !authority.is_empty())
+}
+
 fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
     let Some(block) = block.filter(|b| !b.is_null()) else {
         return Ok(Resource::default());
@@ -111,18 +128,21 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
         return Err(config_error("mcp: must be a mapping"));
     };
     for (key, _) in map {
-        if !matches!(
-            key,
-            "canonical_uri" | "authorization_servers" | "scopes_supported" | "allowed_origins"
-        ) {
+        if !BLOCK_KEYS.contains(&key) {
             return Err(config_error(format!("mcp: unknown key `{key}`")));
         }
     }
+    let authorization_servers = string_list(
+        map.get(&"authorization_servers"),
+        "mcp.authorization_servers",
+    )?;
+    if let Some(entry) = authorization_servers.iter().find(|entry| !issuer(entry)) {
+        return Err(config_error(format!(
+            "mcp.authorization_servers: the entry `{entry}` is not an absolute http(s) URI"
+        )));
+    }
     Ok(Resource {
-        authorization_servers: string_list(
-            map.get(&"authorization_servers"),
-            "mcp.authorization_servers",
-        )?,
+        authorization_servers,
         scopes_supported: string_list(map.get(&"scopes_supported"), "mcp.scopes_supported")?,
         allowed_origins: string_list(map.get(&"allowed_origins"), "mcp.allowed_origins")?,
     })
@@ -240,6 +260,17 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
         .as_ref()
         .map(|value| string_list(Some(value), "caller_upstreams"))
         .transpose()?;
+    // The documented `mcp:` block is this instance's own section, so core hands it over flat. A key of the block
+    // whose value is not a mapping is the block's; a registration is always a mapping, so a server that happens
+    // to bear one of these names keeps its meaning.
+    let mut flat = Map::new();
+    for key in BLOCK_KEYS {
+        if top.get(&key).is_some_and(|value| !value.is_object()) {
+            if let Some(value) = top.remove(&key) {
+                flat.insert(key, value);
+            }
+        }
+    }
     // The 1.5.x bag is the section itself; a host that wrapped it as `{tools: <section>, mcp: <block>}` is read
     // the same way. A server named `tools` is told apart by its `pin`.
     let wrapped = !top.is_empty()
@@ -288,6 +319,15 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
     }
     let legacy = parse_section(legacy_section)?;
 
+    let block = match (block, flat.is_empty()) {
+        (block, true) => block,
+        (None, false) => Some(Value::from(flat)),
+        (Some(_), false) => {
+            return Err(config_error(
+                "mcp: the block is written both wrapped and flat; write it once",
+            ))
+        }
+    };
     let resource = resource_of(block.as_ref())?;
 
     let mut authored_servers = Map::new();
@@ -542,12 +582,22 @@ mod documented_block_tests {
 
     #[test]
     fn each_documented_key_is_read_alone() {
-        let s = settle(br#"{"authorization_servers":["http://127.0.0.1:9100"]}"#).expect("issuers");
-        assert_eq!(s.resource.authorization_servers, vec!["http://127.0.0.1:9100".to_owned()]);
+        let s =
+            settle(br#"{"authorization_servers":["http://127.0.0.1:9100"]}"#).expect("issuers");
+        assert_eq!(
+            s.resource.authorization_servers,
+            vec!["http://127.0.0.1:9100".to_owned()]
+        );
         let s = settle(br#"{"scopes_supported":["mcp:tools:list"]}"#).expect("scopes");
-        assert_eq!(s.resource.scopes_supported, vec!["mcp:tools:list".to_owned()]);
+        assert_eq!(
+            s.resource.scopes_supported,
+            vec!["mcp:tools:list".to_owned()]
+        );
         let s = settle(br#"{"allowed_origins":["https://app.example.com"]}"#).expect("origins");
-        assert_eq!(s.resource.allowed_origins, vec!["https://app.example.com".to_owned()]);
+        assert_eq!(
+            s.resource.allowed_origins,
+            vec!["https://app.example.com".to_owned()]
+        );
         // Core lifts `canonical_uri`; a bag that still carries it is read, the word left to core.
         let s = settle(br#"{"canonical_uri":"https://gateway.example.com/mcp","authorization_servers":["https://login.example.com"]}"#)
             .expect("canonical_uri");

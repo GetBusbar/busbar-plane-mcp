@@ -198,7 +198,7 @@ fn the_image_declares_only_its_own_registration_maps() {
     let paths: Vec<&str> = described
         .items
         .iter()
-        .filter(|(tag, _)| *tag == 0x004D)
+        .filter(|(tag, _)| *tag == busbar_plugin_abi::plane::tag::D_UPSTREAM_PATH)
         .map(|(_, bytes)| std::str::from_utf8(bytes).expect("pointer text"))
         .collect();
     assert_eq!(paths, ["/servers/*"]);
