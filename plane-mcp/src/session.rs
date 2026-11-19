@@ -337,7 +337,9 @@ pub struct Call {
     pub(crate) admission: Option<Admission>,
     pub(crate) dests: Vec<String>,
     pub(crate) judged: BTreeMap<String, u64>,
-    pub(crate) admitted: Option<AdmittedCall>,
+    /// The admitted call, shared: a step that needs it beside the call's own state takes a reference
+    /// count, never a copy of its arguments.
+    pub(crate) admitted: Option<std::sync::Arc<AdmittedCall>>,
     pub(crate) round: u32,
     // The upstream answer.
     /// The session this request is in, or opens.
@@ -707,17 +709,24 @@ fn called_entry<'a>(mcp: &'a Mcp, params: Option<&Raw>) -> Option<&'a ToolEntry>
     params
         .and_then(|p| p.text_at("/name"))
         .and_then(|name| mcp.catalogue.tool(&name))
+        .map(|entry| &**entry)
 }
 
-/// The registration `member`, with the synthetic address its path rides on: the url is core's, so the plane
-/// states only the path core joins onto it (`Target.base_path`).
-fn member_def(mcp: &Mcp, member: &str, base_path: &str) -> Option<McpServerDefCfg> {
-    let mut def = mcp.section.servers.get(member)?.clone();
-    if def.transport != Some(ServerTransport::Stdio) {
+/// The registration `member` and the synthetic address its path rides on (none for a stdio member): the url
+/// is core's, so the plane states only the path core joins onto it (`Target.base_path`).
+fn member_def<'a>(
+    mcp: &'a Mcp,
+    member: &str,
+    base_path: &str,
+) -> Option<(&'a McpServerDefCfg, String)> {
+    let def = mcp.section.servers.get(member)?;
+    let url = if def.transport == Some(ServerTransport::Stdio) {
+        String::new()
+    } else {
         let path = if base_path.is_empty() { "/" } else { base_path };
-        def.url = crate::cold::owned!("https://upstream.invalid{path}");
-    }
-    Some(def)
+        crate::cold::owned!("https://upstream.invalid{path}")
+    };
+    Some((def, url))
 }
 
 impl Plane for Mcp {
@@ -868,14 +877,14 @@ impl Plane for Mcp {
                 "not the member this call names",
             );
         }
-        let Some(def) = member_def(self, member, target.base_path.get()) else {
+        let Some((def, url)) = member_def(self, member, target.base_path.get()) else {
             return wire::attempt(out, plane::ATT_DECLINE, plane::FC_NONE, 0, "no such member");
         };
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
-        let Some(template) = outbound(&admitted, member, &def, s.round, continuation) else {
+        let Some(template) = outbound(&admitted, member, def, &url, s.round, continuation) else {
             return wire::attempt(
                 out,
                 plane::ATT_DECLINE,
@@ -885,19 +894,22 @@ impl Plane for Mcp {
             );
         };
         // A session this caller's last call to the member opened and kept: the call goes out in it at once.
+        // Otherwise the template itself is what is sent: it is read here, not copied.
+        let lowered;
         let call = match s.kept.clone().filter(|_| continuation.is_none()) {
             Some((revision, session)) => {
-                let (climb, lowered) =
+                let (climb, resumed) =
                     crate::ladder::Ladder::resume(template.clone(), revision, session);
                 s.ladder = Some(climb);
-                lowered
+                lowered = resumed;
+                &lowered
             }
-            None => template.clone(),
+            None => &template,
         };
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
         // The scope this call asks the member's token for (round 22): derived, never configured.
-        if crate::tool_scope::exchanges(&def, self.section.effective_upstream_credentials(member)) {
+        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
             let mut scope = s.up_scope.take().unwrap_or_default();
             crate::tool_scope::caller_downscope(
                 &self.catalogue,
@@ -993,21 +1005,19 @@ impl Plane for Mcp {
         if admitted.relay.is_some() || !admitted.entry.ask_caller.is_empty() {
             return Err(refuse("a call in an ask exchange is not rewritten"));
         }
-        let Some(rewritten) =
-            crate::call::rewritten(&crate::raw::Raw::of(params), conversation.get())
-        else {
+        let Some(rewritten) = crate::call::rewritten(params, conversation.get()) else {
             return Err(refuse("the rewrite does not fit a tool call"));
         };
-        let entitled = s.entitled.clone();
-        let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
-        let fields = s.fields.clone();
-        let header = move |name: &str| {
+        let entitled = &s.entitled;
+        let admit = |kind: &str, name: &str| granted(entitled, kind, name);
+        let fields = &s.fields;
+        let header = |name: &str| {
             fields
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|(_, v)| v.clone())
         };
-        let trusted = s.trusted.clone();
+        let trusted = &s.trusted;
         let mut trust = |entry: &ToolEntry| {
             Trust::Verdict(
                 trusted
@@ -1026,7 +1036,7 @@ impl Plane for Mcp {
             &mut trust,
             &mut proceed,
         );
-        let judged = s.judged.clone();
+        let judged = &s.judged;
         let Admission::Go(go) =
             judge_arguments(admission, &mut |_, dest| judged.get(dest).copied())
         else {
@@ -1036,7 +1046,7 @@ impl Plane for Mcp {
             return Err(refuse("a rewrite does not change the tool a call names"));
         }
         s.params = Some(rewritten);
-        s.admitted = Some(go);
+        s.admitted = Some(std::sync::Arc::new(go));
         Ok(())
     }
 
@@ -1491,22 +1501,22 @@ impl Mcp {
                 "not the member this request names",
             );
         }
-        let Some(def) = member_def(self, member, target.base_path.get()) else {
+        let Some((def, url)) = member_def(self, member, target.base_path.get()) else {
             return wire::attempt(out, plane::ATT_DECLINE, plane::FC_NONE, 0, "no such member");
         };
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut list, &def.url, admin::LISTING_ID, None);
+        crate::client::jsonrpc::tools_list(&mut list, &url, admin::LISTING_ID, None);
         out.put_text(generic::H_METHOD, "POST")?;
         out.put_text(generic::H_PATH, &crate::call::into_path(list.url))?;
         s.pages = admin::Pages::default();
-        s.listing_url.clone_from(&def.url);
+        s.listing_url = url;
         s.listing_scope = None;
-        if crate::tool_scope::exchanges(&def, self.section.effective_upstream_credentials(member)) {
+        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
             let mut scope = String::new();
-            crate::tool_scope::registration_scope(member, &def, &mut scope);
+            crate::tool_scope::registration_scope(member, def, &mut scope);
             out.put_text(tag::UP_SCOPE, &scope)?;
             s.listing_scope = Some(scope);
         }
@@ -1773,8 +1783,7 @@ impl Mcp {
         }
         call.stage = Stage::Gathering;
         if row.op == OP_TOOL_CALL {
-            let params = call.params.clone();
-            if let Some(entry) = called_entry(self, params.as_ref()) {
+            if let Some(entry) = called_entry(self, call.params.as_ref()) {
                 call.ask_grant(out, SCOPE, &entry.server)?;
                 call.ask_grant(out, SCOPE_TOOL, &entry.namespaced)?;
                 // A member bound to the token exchange states the scope its caller may reach: every tool
@@ -1802,7 +1811,11 @@ impl Mcp {
             // The epoch an ask state is sealed under, and a presented one is judged against.
             wire::lookup_caller(out, crate::roots::KEY)?;
             call.waiting |= wait::LOOKUP;
-            if let Some(state) = params.as_ref().and_then(|p| p.text_at("/requestState")) {
+            if let Some(state) = call
+                .params
+                .as_ref()
+                .and_then(|p| p.text_at("/requestState"))
+            {
                 wire::lookup_caller(out, &ask_key(&state))?;
                 call.loaded = Some((crate::cold::text(&state), placeholder_state()));
                 call.waiting |= wait::LOOKUP;
@@ -2154,7 +2167,7 @@ impl Mcp {
         };
         let member = target.upstream.get();
         let def = member_def(self, member, target.base_path.get());
-        let Some(def) = def.filter(|_| mapping.server == member) else {
+        let Some((def, url)) = def.filter(|_| mapping.server == member) else {
             return wire::attempt(
                 out,
                 plane::ATT_DECLINE,
@@ -2172,7 +2185,7 @@ impl Mcp {
             _ => Raw::null(),
         };
         let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(&def.apps);
-        let request = crate::apps_flow::read_request(&def.url, &id, &mapping, &effective);
+        let request = crate::apps_flow::read_request(&url, &id, &mapping, &effective);
         out.put_text(generic::H_METHOD, "POST")?;
         out.put_text(generic::H_PATH, &crate::call::into_path(request.url))?;
         for (name, value) in &request.headers {
@@ -2491,7 +2504,7 @@ impl Mcp {
             }
             let answered = answer(
                 &disposition,
-                s.params.as_ref().map(crate::raw::Raw::of).as_ref(),
+                s.params.as_ref(),
                 &self.catalogue,
                 &admit,
                 hidden,
@@ -2521,14 +2534,16 @@ impl Mcp {
                 }
             };
         }
-        let fields = s.fields.clone();
-        let header = move |name: &str| {
+        // The admission reads the call's own head fields, params, presented state and principal where they
+        // are: nothing of the call is copied to decide it.
+        let fields = &s.fields;
+        let header = |name: &str| {
             fields
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|(_, v)| v.clone())
         };
-        let trusted = s.trusted.clone();
+        let trusted = &s.trusted;
         let mut trust = |entry: &ToolEntry| {
             Trust::Verdict(
                 trusted
@@ -2537,11 +2552,11 @@ impl Mcp {
                     .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN)),
             )
         };
-        let params = s.params.clone();
-        let loaded = s.loaded.clone();
-        let principal = s.principal.clone();
+        let params = s.params.as_ref();
+        let loaded = s.loaded.as_ref();
+        let principal = s.principal.as_str();
         let now = s.now;
-        let resume = s.task.as_ref().and_then(|t| t.resume.clone());
+        let resume = s.task.as_ref().and_then(|t| t.resume.as_ref());
         let task_mode = s.task.is_some();
         let roots_epoch = s.roots_epoch;
         let mut seal_state = (Vec::new(), None);
@@ -2549,32 +2564,31 @@ impl Mcp {
             let mut ask = |entry: &ToolEntry, digest: &str| {
                 // A task continued after its own rounds were answered asks nothing of its caller again; one
                 // continued after its upstream's ask presents the state bound to the call as first sent.
-                let digest = match &resume {
+                let digest = match resume {
                     Some(crate::task_flow::Resume::Own) => return AskDecision::Proceed,
                     Some(crate::task_flow::Resume::Relay(sent)) => sent.as_str(),
                     None => digest,
                 };
                 let mut seal = RecordSeal {
                     h,
-                    loaded: loaded.as_ref(),
+                    loaded,
                     minted: Vec::new(),
                     redeemed: None,
                 };
                 let standing = Standing {
-                    principal: &principal,
+                    principal,
                     now,
                     task_mode,
                     roots_epoch,
                 };
-                let decision =
-                    self.decide_ask(entry, params.as_ref(), digest, &standing, &mut seal);
+                let decision = self.decide_ask(entry, params, digest, &standing, &mut seal);
                 seal_state = (seal.minted, seal.redeemed);
                 decision
             };
             admit_trusted(
                 &self.catalogue,
                 id,
-                params.as_ref().map(crate::raw::Raw::of).as_ref(),
+                params,
                 &header,
                 &admit,
                 &mut trust,
@@ -2714,15 +2728,11 @@ impl Mcp {
         };
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
-        let prompt = match crate::reads::prompt_named(
-            &self.catalogue,
-            &id,
-            s.params.as_ref().map(crate::raw::Raw::of).as_ref(),
-            &admit,
-        ) {
-            Ok(prompt) => prompt,
-            Err(refusal) => return s.refuse(out, &refusal),
-        };
+        let prompt =
+            match crate::reads::prompt_named(&self.catalogue, &id, s.params.as_ref(), &admit) {
+                Ok(prompt) => prompt,
+                Err(refusal) => return s.refuse(out, &refusal),
+            };
         let arguments = s
             .params
             .as_ref()
@@ -2818,9 +2828,9 @@ impl Mcp {
         };
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
-        let written = s.params.as_ref().map(crate::raw::Raw::of);
-        let rendered = crate::reads::prompt_named(&self.catalogue, &id, written.as_ref(), &admit)
-            .and_then(|prompt| crate::reads::prompts_get(prompt, &id, written.as_ref()));
+        let written = s.params.as_ref();
+        let rendered = crate::reads::prompt_named(&self.catalogue, &id, written, &admit)
+            .and_then(|prompt| crate::reads::prompts_get(prompt, &id, written));
         match rendered {
             Ok(body) => s.answer(out, 200, &body),
             Err(refusal) => s.refuse(out, &refusal),
@@ -2902,7 +2912,7 @@ impl Mcp {
                 if let Some(relay) = &admitted.relay {
                     s.round = relay.round;
                 }
-                s.admitted = Some(admitted);
+                s.admitted = Some(std::sync::Arc::new(admitted));
                 s.stage = Stage::Forwarded;
                 Ok(())
             }
@@ -3141,13 +3151,13 @@ impl Mcp {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
-        let member = admitted.entry.server.to_string();
-        let Some(def) = member_def(self, &member, "") else {
+        let member = &*admitted.entry.server;
+        let Some(def) = self.section.servers.get(member) else {
             return Ok(());
         };
         let id = crate::cold::owned!("{}.{}", s.slot, s.round);
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
-        let Some(call) = outbound_program(&admitted, &member, &def, continuation, &id) else {
+        let Some(call) = outbound_program(&admitted, member, def, continuation, &id) else {
             return wire::attempt(
                 out,
                 plane::ATT_DECLINE,
@@ -3597,8 +3607,7 @@ impl Mcp {
     /// already answered its client with a relayed child ask, the call that continues (`deliver`). A parked
     /// call is over once it has delivered a final answer.
     /// The member failed after this call's answer began as an event stream: the failure is the
-    /// stream's last event, the call's own failure answer. The call is taken out and put back so
-    /// it is not copied; `conclude` reads it only through its parameter for a `Settled::Answer`.
+    /// stream's last event, the call's own failure answer.
     fn fail_streaming(
         &self,
         h: &Host,
@@ -3607,13 +3616,11 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         s.failed = true;
-        let Some(admitted) = s.admitted.take() else {
+        let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
         let settled = crate::call::upstream_failed(&admitted, reason);
-        let done = self.conclude(h, s, &admitted, settled, 0, out);
-        s.admitted = Some(admitted);
-        done
+        self.conclude(h, s, &admitted, settled, 0, out)
     }
 
     fn conclude(

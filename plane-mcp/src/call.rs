@@ -248,8 +248,8 @@ impl CallLine {
 /// A call admitted: the entry it resolved to and the arguments that go upstream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdmittedCall {
-    /// The catalogue entry.
-    pub entry: ToolEntry,
+    /// The catalogue entry, shared with the catalogue (its schemas are never copied for a call).
+    pub entry: std::sync::Arc<ToolEntry>,
     /// The arguments, with any declared answers merged in, as written.
     pub arguments: crate::raw::Raw,
     /// The caller's request id, as written.
@@ -1048,24 +1048,25 @@ pub(crate) fn into_path(mut url: String) -> String {
     url
 }
 
-/// THE REQUEST FOR ONE ROUND to `member`'s registration `def`, with the continuation that answers
-/// the previous round's ask.
+/// THE REQUEST FOR ONE ROUND to `member`'s registration `def` at `url`, with the continuation that
+/// answers the previous round's ask.
 #[must_use]
 pub fn outbound(
     admitted: &AdmittedCall,
     member: &str,
     def: &McpServerDefCfg,
+    url: &str,
     round: u32,
     continuation: Option<&Raw>,
 ) -> Option<OutboundCall> {
-    if def.url.is_empty() {
+    if url.is_empty() {
         return None;
     }
     let mut request = call_request(
         admitted,
         member,
         def,
-        &def.url,
+        url,
         &wire::dispatch_request_id(round),
         continuation,
     )?;

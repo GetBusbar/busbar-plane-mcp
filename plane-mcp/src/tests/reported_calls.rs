@@ -146,7 +146,7 @@ fn mirror_of(entry: &ToolEntry, arguments: &Value) -> Vec<(String, String)> {
 
 #[test]
 fn invalid_custom_header_suffixes_are_refused_before_any_header_is_emitted() {
-    let mut entry = catalogue().tool("fs_read_file").unwrap().clone();
+    let mut entry = ToolEntry::clone(catalogue().tool("fs_read_file").unwrap());
     for suffix in ["", "bad name", "bad:header", "a\r\nX-Injected: 1"] {
         entry.input_raw = Some(Raw::of(
             &json!({"properties":{"value":{"x-mcp-header":suffix}}}),

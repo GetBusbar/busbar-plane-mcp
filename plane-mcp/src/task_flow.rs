@@ -705,7 +705,7 @@ impl Mcp {
         t.local = Some(Task::new(&id, state, meta));
         t.then = Some(Then::Start { parked });
         s.task = Some(t);
-        s.admitted = Some(admitted);
+        s.admitted = Some(std::sync::Arc::new(admitted));
         s.waiting |= wait::COMMIT;
         s.stage = Stage::TaskCommit;
         Ok(())
@@ -730,15 +730,15 @@ impl Mcp {
         if parked {
             return respond_and_finish(s, out);
         }
-        self.task_forward(h, s, &admitted, out)
+        self.task_forward(h, s, admitted, out)
     }
 
-    /// FORWARD the call of a task that runs here.
+    /// FORWARD the call of a task that runs here; the session keeps `admitted` (no copy of it is made).
     pub(crate) fn task_forward(
         &self,
         _h: &Host,
         s: &mut Call,
-        admitted: &AdmittedCall,
+        admitted: std::sync::Arc<AdmittedCall>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         self.write_minted(s, out)?;
@@ -750,7 +750,7 @@ impl Mcp {
             "mcp_tool.call",
             format_args!("mcp_tool:{}", admitted.entry.namespaced),
         )?;
-        s.admitted = Some(admitted.clone());
+        s.admitted = Some(admitted);
         s.stage = Stage::Forwarded;
         if let Some(t) = s.task.as_mut() {
             t.live = true;
@@ -809,11 +809,11 @@ impl Mcp {
                 tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
             if let Some((round, asks)) = tasks::next_round(rounds, 0, &answers) {
                 let park = Park::asks(round, asks, run_params(&admitted, s.params.as_ref()));
-                s.admitted = Some(admitted);
+                s.admitted = Some(std::sync::Arc::new(admitted));
                 return park_task(s, out, &park);
             }
         }
-        self.task_forward(h, s, &admitted, out)
+        self.task_forward(h, s, std::sync::Arc::new(admitted), out)
     }
 
     /// The member answered the call a task runs: the tool's own result settles it `completed` (`isError` and all),

@@ -492,11 +492,39 @@ fn admitted() -> AdmittedCall {
     ))
 }
 
+/// A call is admitted onto the catalogue's own entry: the tool's schemas are held once, by the
+/// catalogue, however many calls are in flight and however often a call hands its admission on.
+#[test]
+fn an_admitted_call_shares_the_catalogues_entry_and_copies_no_schema() {
+    let catalogue = catalogue();
+    let right = |name: &str| (name == "mcp-param-path").then(|| "/a".to_string());
+    let call = go(admit_call(
+        &catalogue,
+        &json!(7),
+        Some(&params("fs_read_file", json!({ "path": "/a" }))),
+        &right,
+        &everyone,
+        &mut proceed,
+    ));
+    let listed = catalogue.tool("fs_read_file").expect("approved");
+    assert!(
+        std::sync::Arc::ptr_eq(&call.entry, listed),
+        "the call's entry is the catalogue's allocation, not a copy of it"
+    );
+    let handed_on = std::sync::Arc::new(call);
+    let kept = handed_on.clone();
+    assert!(
+        std::sync::Arc::ptr_eq(&handed_on, &kept)
+            && std::ptr::eq(kept.arguments.as_bytes(), handed_on.arguments.as_bytes()),
+        "a step that takes the admission takes a count of it: the arguments stay one buffer"
+    );
+}
+
 #[test]
 fn the_request_is_the_dialect_builders_at_the_members_path() {
     let section = section();
     let def = section.servers.get("fs").expect("registered");
-    let o = outbound(&admitted(), "fs", def, 0, None).expect("reachable");
+    let o = outbound(&admitted(), "fs", def, &def.url, 0, None).expect("reachable");
     assert_eq!((o.verb, &*o.target), ("POST", "/fs"));
     let body: Value = busbar_contract::json::parse(&o.body).expect("json");
     assert_eq!(
@@ -513,7 +541,7 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
     );
     let mut declaring = admitted();
     declaring.capabilities = crate::raw::Raw::of(&json!({ "roots": {}, "sampling": {} }));
-    let o = outbound(&declaring, "fs", def, 0, None).expect("reachable");
+    let o = outbound(&declaring, "fs", def, &def.url, 0, None).expect("reachable");
     let body: Value = busbar_contract::json::parse(&o.body).expect("json");
     assert_eq!(
         body["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
@@ -1480,10 +1508,7 @@ fn entry_with_schema(schema: &Value) -> ToolEntry {
     let section =
         crate::statement::test_support::read_tools_section(section.to_string().as_bytes())
             .expect("the section reads");
-    Catalogue::build(1, &section)
-        .tool("s_t")
-        .expect("approved")
-        .clone()
+    ToolEntry::clone(Catalogue::build(1, &section).tool("s_t").expect("approved"))
 }
 
 /// M1-7: an `x-mcp-header` may annotate an integer or a boolean. The body's value is rendered as
@@ -1547,7 +1572,7 @@ fn a_nested_annotated_argument_is_compared_with_its_header() {
 fn the_relayed_request_mirrors_its_annotated_arguments() {
     let section = section();
     let def = section.servers.get("fs").expect("registered");
-    let o = outbound(&admitted(), "fs", def, 0, None).expect("reachable");
+    let o = outbound(&admitted(), "fs", def, &def.url, 0, None).expect("reachable");
     assert!(
         o.fields
             .contains(&("mcp-param-path".to_string(), "/a".to_string())),
@@ -1730,19 +1755,14 @@ fn initial_upstream_input_responses_remain_untrusted_data() {
             json!({}),
             "answers are never arguments"
         );
-        let wire = outbound(&call, "fs", &section().servers["fs"], 0, None).unwrap();
+        let section = section();
+        let fs = &section.servers["fs"];
+        let wire = outbound(&call, "fs", fs, &fs.url, 0, None).unwrap();
         let body: Value = busbar_contract::json::parse(&wire.body).unwrap();
         assert_eq!(body["params"]["inputResponses"], responses);
         assert!(body["params"].get("requestState").is_none());
         let retry = json!({"inputResponses":{"other":true},"requestState":"upstream-state"});
-        let wire = outbound(
-            &call,
-            "fs",
-            &section().servers["fs"],
-            1,
-            Some(&Raw::of(&retry)),
-        )
-        .unwrap();
+        let wire = outbound(&call, "fs", fs, &fs.url, 1, Some(&Raw::of(&retry))).unwrap();
         let body: Value = busbar_contract::json::parse(&wire.body).unwrap();
         assert_eq!(body["params"]["inputResponses"], retry["inputResponses"]);
         assert_eq!(body["params"]["requestState"], retry["requestState"]);
@@ -1881,7 +1901,7 @@ fn schema_plan_built_once_per_generation() {
     }});
     let call = |entry: &ToolEntry| {
         let mut call = admitted();
-        call.entry = entry.clone();
+        call.entry = std::sync::Arc::new(entry.clone());
         call.arguments = crate::raw::Raw::of(&json!({"x-a": "v", "y-b": "w"}));
         let judged = judge_arguments(Admission::Go(call), &mut |_, _| {
             Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))

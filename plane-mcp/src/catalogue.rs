@@ -128,7 +128,8 @@ pub struct ResourceTemplateEntry {
 pub struct Catalogue {
     generation: u64,
     servers: Vec<String>,
-    tools: BTreeMap<String, ToolEntry>,
+    /// Each entry is shared: a call admitted on a tool holds the entry, never a copy of its schemas.
+    tools: BTreeMap<String, std::sync::Arc<ToolEntry>>,
     prompts: BTreeMap<String, PromptEntry>,
     resources: BTreeMap<String, ResourceEntry>,
     resource_templates: BTreeMap<String, ResourceTemplateEntry>,
@@ -282,7 +283,7 @@ impl Catalogue {
                     .unwrap_or_else(|| namespaced(id, tool));
                 catalogue.tools.insert(
                     published.clone(),
-                    ToolEntry {
+                    std::sync::Arc::new(ToolEntry {
                         meta: allow.meta.clone(),
                         server: std::sync::Arc::from(id.as_str()),
                         tool: tool.clone(),
@@ -296,7 +297,7 @@ impl Catalogue {
                         task_support: allow.task_support,
                         task_ask_caller: allow.task_ask_caller.clone(),
                         plan: PlanCell::default(),
-                    },
+                    }),
                 );
             }
             for (name, allow) in &def.prompts_allow {
@@ -383,19 +384,26 @@ impl Catalogue {
 
     /// The entry a published tool name names, whoever asks.
     #[must_use]
-    pub fn tool(&self, published: &str) -> Option<&ToolEntry> {
+    pub fn tool(&self, published: &str) -> Option<&std::sync::Arc<ToolEntry>> {
         self.tools.get(published)
     }
 
     /// Every tool registration `server` publishes, whoever asks, in published-name order: the items
     /// a live re-fetch of that server sights on the kernel's trust book.
     pub fn tools_of<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a ToolEntry> + 'a {
-        self.tools.values().filter(move |t| &*t.server == server)
+        self.tools
+            .values()
+            .map(|t| &**t)
+            .filter(move |t| &*t.server == server)
     }
 
     /// The tools this caller may see, in published-name order.
     pub fn tools_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&ToolEntry> {
-        visible(&self.tools, admit, |t| (&*t.server, &*t.namespaced))
+        self.tools
+            .values()
+            .map(|t| &**t)
+            .filter(|t| granted(admit, &t.server, &t.namespaced))
+            .collect()
     }
 
     /// The prompts this caller may see.
