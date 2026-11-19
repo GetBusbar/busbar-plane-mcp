@@ -72,9 +72,8 @@ impl std::fmt::Debug for PlanCell {
     }
 }
 
-/// The schema an undeclared tool's arguments are guarded against.
-static UNDECLARED_SCHEMA: std::sync::LazyLock<crate::raw::Raw> =
-    std::sync::LazyLock::new(|| crate::raw::Raw::of(&json!({ "type": "object" })));
+/// The schema an undeclared tool's arguments are guarded against, as written.
+const UNDECLARED_SCHEMA: &[u8] = br#"{"type":"object"}"#;
 
 /// One listed prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -533,11 +532,13 @@ impl Catalogue {
 }
 
 impl ToolEntry {
-    /// The pinned schema the argument guard walks a call's arguments against: the approved input
-    /// schema, else an undeclared tool's `{"type":"object"}`.
+    /// The pinned schema the argument guard walks a call's arguments against, as written: the
+    /// approved input schema, else an undeclared tool's `{"type":"object"}`.
     #[must_use]
-    pub(crate) fn guarded_schema(&self) -> &crate::raw::Raw {
-        self.input_raw.as_ref().unwrap_or(&UNDECLARED_SCHEMA)
+    pub(crate) fn guarded_schema(&self) -> &[u8] {
+        self.input_raw
+            .as_ref()
+            .map_or(UNDECLARED_SCHEMA, crate::raw::Raw::as_bytes)
     }
 
     /// The argument guard's plan of [`Self::guarded_schema`], built once for the generation.

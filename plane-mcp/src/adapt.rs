@@ -639,21 +639,6 @@ pub fn initialize_result(discovery: &[u8], revision: Revision) -> Raw {
     })
 }
 
-thread_local! {
-    /// The buffers an event is framed into, kept between calls on this thread (one per nesting
-    /// level, taken while in use and handed back after).
-    static FRAMES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// `f` over one of this thread's cleared byte buffers.
-fn with_buffer<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    let mut buffer = FRAMES.with_borrow_mut(Vec::pop).unwrap_or_default();
-    buffer.clear();
-    let out = f(&mut buffer);
-    FRAMES.with_borrow_mut(|pool| pool.push(buffer));
-    out
-}
-
 /// One event-stream event, written into `out`. `data` is written one `data:` line per line it
 /// holds, so a multi-line payload survives framing.
 fn frame_into(out: &mut Vec<u8>, id: Option<&str>, event: Option<&str>, data: &str) {
@@ -684,17 +669,17 @@ fn frame_into(out: &mut Vec<u8>, id: Option<&str>, event: Option<&str>, data: &s
     out.push(b'\n');
 }
 
-/// `f` over the event [`frame_into`] writes, in one of this thread's buffers.
+/// `f` over the event [`frame_into`] writes, in a buffer made for the event and released after it.
 pub fn with_frame<R>(
     id: Option<&str>,
     event: Option<&str>,
     data: &str,
     f: impl FnOnce(&[u8]) -> R,
 ) -> R {
-    with_buffer(|out| {
-        frame_into(out, id, event, data);
-        f(out)
-    })
+    // One allocation for the usual event: its data on one line, a short event name and id.
+    let mut out = Vec::with_capacity(data.len() + 64);
+    frame_into(&mut out, id, event, data);
+    f(&out)
 }
 
 /// One event as text, for the tests.
@@ -709,15 +694,14 @@ pub fn frame(id: Option<&str>, event: Option<&str>, data: &str) -> String {
 /// `f` over the `2024-11-05` stream's first event: the address, relative to the endpoint's own
 /// origin, that messages for this session are POSTed to.
 pub fn with_endpoint_event<R>(mount_path: &str, session: &str, f: impl FnOnce(&[u8]) -> R) -> R {
-    with_buffer(|data| {
-        data.extend_from_slice(mount_path.as_bytes());
-        data.push(b'?');
-        data.extend_from_slice(QUERY_SESSION_ID.as_bytes());
-        data.push(b'=');
-        data.extend_from_slice(session.as_bytes());
-        let address = std::str::from_utf8(data).unwrap_or_default();
-        with_frame(None, Some("endpoint"), address, f)
-    })
+    let mut address =
+        String::with_capacity(mount_path.len() + QUERY_SESSION_ID.len() + session.len() + 2);
+    address.push_str(mount_path);
+    address.push('?');
+    address.push_str(QUERY_SESSION_ID);
+    address.push('=');
+    address.push_str(session);
+    with_frame(None, Some("endpoint"), &address, f)
 }
 
 /// The `2024-11-05` stream's first event as text, for the tests.

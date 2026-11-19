@@ -25,11 +25,6 @@ pub(crate) struct Projection {
     pub system_chars: u64,
 }
 
-thread_local! {
-    /// The conversation bytes, written into this thread's buffer and kept between calls.
-    static CONVERSATION: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// One turn of the conversation: its text, then its author (key order).
 #[derive(Serialize)]
 struct Turn<'a> {
@@ -60,8 +55,9 @@ struct Conversation<'a> {
     messages: Turns<'a>,
 }
 
-/// `f` over the projection of a `tools/call`'s `params` and its conversation JSON (written into this
-/// thread's buffer); `None` when they name no tool.
+/// `f` over the projection of a `tools/call`'s `params` and its conversation JSON; `None` when they
+/// name no tool. The conversation is the call's arguments as text: it is written into a wiping
+/// buffer made for this projection, wiped and released when `f` returns.
 pub(crate) fn project<R>(
     params: &crate::raw::Raw,
     f: impl FnOnce(&Projection, &[u8]) -> R,
@@ -86,15 +82,13 @@ pub(crate) fn project<R>(
         tools: u64::try_from(shape.tool_count).unwrap_or(u64::MAX),
         system_chars: u64::try_from(shape.system_chars).unwrap_or(u64::MAX),
     };
-    CONVERSATION.with_borrow_mut(|bytes| {
-        bytes.clear();
-        busbar_contract::json::to_writer(
-            &mut *bytes,
-            &Conversation {
-                messages: Turns(&invocation),
-            },
-        )
-        .ok()?;
-        Some(f(&projection, bytes))
-    })
+    let mut conversation = busbar_contract::secure::SecureVec::default();
+    busbar_contract::json::to_writer(
+        &mut conversation,
+        &Conversation {
+            messages: Turns(&invocation),
+        },
+    )
+    .ok()?;
+    Some(f(&projection, &conversation))
 }

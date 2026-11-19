@@ -224,8 +224,8 @@ pub fn guard(
 ) -> Result<ArgScan, ArgRefusal> {
     let schema = Raw::of(schema);
     guard_planned(
-        &SchemaPlan::new(&schema),
-        &schema,
+        &SchemaPlan::new(schema.as_bytes()),
+        schema.as_bytes(),
         &Raw::of(arguments),
         judge,
     )
@@ -241,13 +241,8 @@ pub fn guard_responses(
     responses: &[u8],
     judge: impl FnMut(&str) -> Option<u64>,
 ) -> Result<ArgScan, ArgRefusal> {
-    let nothing = Raw::null();
-    guard_written(
-        &SchemaPlan::new(&nothing),
-        nothing.as_bytes(),
-        responses,
-        judge,
-    )
+    const NOTHING: &[u8] = b"null";
+    guard_written(&SchemaPlan::new(NOTHING), NOTHING, responses, judge)
 }
 
 /// THE SCHEMA HALF OF THE GUARD, built once per pinned schema: its inspection weight, its resource
@@ -267,12 +262,11 @@ pub struct SchemaPlan {
 }
 
 impl SchemaPlan {
-    /// The plan of `schema` (the bytes it is written as).
+    /// The plan of the schema written as `doc`.
     #[must_use]
-    pub fn new(schema: &Raw) -> Self {
+    pub fn new(doc: &[u8]) -> Self {
         #[cfg(test)]
         counts::bump(&counts::SCHEMA_WEIGHS);
-        let doc = schema.as_bytes();
         let weight = weigh(doc);
         let references = match &weight {
             Ok(_) => SchemaReferences::new(doc),
@@ -302,11 +296,11 @@ type Compiled = Option<std::sync::Arc<jsonschema::Validator>>;
 /// As [`guard`].
 pub fn guard_planned(
     plan: &SchemaPlan,
-    schema: &Raw,
+    schema: &[u8],
     arguments: &Raw,
     judge: impl FnMut(&str) -> Option<u64>,
 ) -> Result<ArgScan, ArgRefusal> {
-    guard_written(plan, schema.as_bytes(), arguments.as_bytes(), judge)
+    guard_written(plan, schema, arguments.as_bytes(), judge)
 }
 
 /// The refusal that names no argument: a schema-side or work-bound defect.
@@ -350,9 +344,8 @@ fn guard_written(
         work: Work::default(),
     };
     let root = [Span::new(0, schema.len())];
-    // The pointer buffer is this thread's, reused call to call (a nested walk takes an empty one).
-    let mut pointer = POINTER.take();
-    pointer.clear();
+    // The pointer the walk builds as it descends: this guard call's, released with it.
+    let mut pointer = String::new();
     let walked = walk(
         &root,
         arguments,
@@ -362,14 +355,8 @@ fn guard_written(
         &mut scan,
         &inspect,
     );
-    POINTER.set(pointer);
     walked?;
     Ok(scan)
-}
-
-thread_local! {
-    /// The JSON Pointer the walk builds as it descends, kept between calls on this thread.
-    static POINTER: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
 }
 
 /// The working buffers of ONE guard call: made with it, reused down the walk's levels, released
@@ -847,21 +834,14 @@ fn starts_with_http(v: &str) -> bool {
 /// The WHATWG URL parser's first step, as a connecting stack applies it: leading and trailing C0
 /// controls and spaces trimmed, then every tab, LF and CR removed (`ht\ttp://` is `http://`).
 /// Borrowed unless a tab or newline sits inside the trimmed value.
-fn whatwg_cleaned(v: &str) -> Cleaned<'_> {
+fn whatwg_cleaned(v: &str) -> std::borrow::Cow<'_, str> {
     let trimmed = v.trim_matches(|c: char| c <= '\u{1f}' || c == ' ');
     if !trimmed.contains(['\t', '\n', '\r']) {
-        return Cleaned {
-            text: trimmed,
-            owned: None,
-        };
+        return std::borrow::Cow::Borrowed(trimmed);
     }
-    let mut buffer = SCRATCH.with_borrow_mut(Vec::pop).unwrap_or_default();
-    buffer.clear();
-    without_breaks(&mut buffer, trimmed);
-    Cleaned {
-        text: trimmed,
-        owned: Some(buffer),
-    }
+    let mut cleaned = String::with_capacity(trimmed.len());
+    without_breaks(&mut cleaned, trimmed);
+    std::borrow::Cow::Owned(cleaned)
 }
 
 /// `text` written into `into` without its tabs, LFs and CRs.
@@ -869,29 +849,6 @@ fn without_breaks(into: &mut String, text: &str) {
     for c in text.chars() {
         if !matches!(c, '\t' | '\n' | '\r') {
             into.push(c);
-        }
-    }
-}
-
-/// [`whatwg_cleaned`]'s result: the trimmed value itself, or this thread's text buffer holding it
-/// without its line breaks (handed back to the pool when dropped).
-struct Cleaned<'a> {
-    text: &'a str,
-    owned: Option<String>,
-}
-
-impl std::ops::Deref for Cleaned<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.owned.as_deref().unwrap_or(self.text)
-    }
-}
-
-impl Drop for Cleaned<'_> {
-    fn drop(&mut self) {
-        if let Some(buffer) = self.owned.take() {
-            SCRATCH.with_borrow_mut(|pool| pool.push(buffer));
         }
     }
 }
@@ -988,42 +945,25 @@ fn judge_dest(host: &str, dest: &str, judge: &mut Judge<'_>) -> Result<(), ArgWh
         let named = crate::cold::owned!("{host}");
         return Err(ArgWhy::NoHost(named));
     };
-    scratch(|dialled| {
-        let _ = write!(dialled, "{parsed}");
-        if dialled.as_str() != dest {
-            let bare = dialled
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .unwrap_or(dialled);
-            ask(bare, dialled, judge)?;
-        }
-        Ok(())
-    })
+    let mut dialled = String::new();
+    let _ = write!(dialled, "{parsed}");
+    if dialled != dest {
+        let bare = dialled
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&dialled);
+        ask(bare, &dialled, judge)?;
+    }
+    Ok(())
 }
 
-thread_local! {
-    /// The text buffers the URL readings are written into, kept between calls on this thread: one
-    /// per nesting level, taken while in use and handed back after.
-    static SCRATCH: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// `f` over one of this thread's cleared text buffers.
-fn scratch<R>(f: impl FnOnce(&mut String) -> R) -> R {
-    let mut buffer = SCRATCH.with_borrow_mut(Vec::pop).unwrap_or_default();
-    buffer.clear();
-    let out = f(&mut buffer);
-    SCRATCH.with_borrow_mut(|pool| pool.push(buffer));
-    out
-}
-
-/// `f` over `parts`, written end to end into one of this thread's text buffers.
+/// `f` over `parts`, written end to end into one text made for this reading and released after it.
 fn joined<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R {
-    scratch(|buffer| {
-        for part in parts {
-            buffer.push_str(part);
-        }
-        f(buffer)
-    })
+    let mut text = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        text.push_str(part);
+    }
+    f(&text)
 }
 
 /// One host asked of the judge, its verdict rendered as the refusal.
@@ -1273,17 +1213,10 @@ impl SchemaReferences {
             recursive: Vec::new(),
             identifier_bytes: 0,
         };
-        // The pinned base is a constant: read once per process, shared by every walk.
-        static BASE: std::sync::OnceLock<Option<std::sync::Arc<url::Url>>> =
-            std::sync::OnceLock::new();
-        let base = BASE
-            .get_or_init(|| {
-                url::Url::parse("https://schema.invalid/__pinned__/")
-                    .ok()
-                    .map(std::sync::Arc::new)
-            })
-            .clone()
-            .ok_or_else(|| ArgWhy::SchemaRef(crate::cold::owned!("schema base")))?;
+        // The pinned base, read for this index (one per tool's plan) and released with it.
+        let base = url::Url::parse("https://schema.invalid/__pinned__/")
+            .map(std::sync::Arc::new)
+            .map_err(|_| ArgWhy::SchemaRef(crate::cold::owned!("schema base")))?;
         index
             .resources
             .insert(crate::cold::owned!("{}", base.as_str()), root);

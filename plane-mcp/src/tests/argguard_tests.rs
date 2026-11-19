@@ -2026,18 +2026,19 @@ fn guard_answers_identical_with_plan() {
     ];
     for (schema, arguments) in cases {
         let schema_raw = crate::raw::Raw::of(&schema);
-        let plan = super::SchemaPlan::new(&schema_raw);
+        let schema_raw = schema_raw.as_bytes();
+        let plan = super::SchemaPlan::new(schema_raw);
         for _ in 0..3 {
             for args in &arguments {
                 assert_eq!(
-                    super::guard_planned(&plan, &schema_raw, &crate::raw::Raw::of(args), public()),
+                    super::guard_planned(&plan, schema_raw, &crate::raw::Raw::of(args), public()),
                     guard(&schema, args, public()),
                     "{schema} / {args}"
                 );
                 assert_eq!(
                     super::guard_planned(
                         &plan,
-                        &schema_raw,
+                        schema_raw,
                         &crate::raw::Raw::of(args),
                         private_ok()
                     ),
