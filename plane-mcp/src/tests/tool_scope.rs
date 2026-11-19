@@ -36,7 +36,7 @@ fn the_down_scope_is_the_callers_grants_on_the_server_and_a_wildcard_is_the_one_
     let catalogue = Catalogue::build(1, &section());
     let granted = |names: &'static [&'static str]| move |n: &str| names.contains(&n);
     assert_eq!(
-        caller_downscope(
+        caller_downscope_text(
             &catalogue,
             "fs",
             "fs_read_file",
@@ -46,12 +46,12 @@ fn the_down_scope_is_the_callers_grants_on_the_server_and_a_wildcard_is_the_one_
         "fs_read_file fs_write_file"
     );
     assert_eq!(
-        caller_downscope(&catalogue, "fs", "fs_read_file", true, &|_: &str| true),
+        caller_downscope_text(&catalogue, "fs", "fs_read_file", true, &|_: &str| true),
         "fs_read_file",
         "a wildcard narrows to the tool called"
     );
     assert_eq!(
-        caller_downscope(
+        caller_downscope_text(
             &catalogue,
             "fs",
             "fs_read_file",
@@ -69,7 +69,7 @@ fn the_registrations_scope_is_its_approved_tools() {
     let section = section();
     let fs = section.servers.get("fs").expect("fs");
     assert_eq!(
-        registration_scope("fs", fs),
+        registration_scope_text("fs", fs),
         "fs_read_file fs_stat fs_write_file"
     );
 }

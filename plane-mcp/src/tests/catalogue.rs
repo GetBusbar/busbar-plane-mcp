@@ -164,7 +164,7 @@ fn a_quarantined_tool_is_hidden_and_only_granted_tools_are_asked() {
     let fs = holding(&["mcp_server:fs", "mcp_tool:fs_read_file"]);
     let v = read(c.tools_list(&json!(1), &fs, |t| {
         assert_eq!(
-            t.namespaced, "fs_read_file",
+            &*t.namespaced, "fs_read_file",
             "an ungranted tool is never asked"
         );
         true

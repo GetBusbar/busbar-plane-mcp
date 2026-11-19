@@ -4,6 +4,7 @@
 //! Each arrival is answered here or sent on, and what is answered here is the served engine's.
 
 use busbar_contract::json::JsonContainerTrait as _;
+use busbar_contract::json::JsonValueTrait as _;
 use busbar_contract::json::{json, Value};
 
 use super::*;
@@ -44,7 +45,7 @@ fn request(method: &str, params: Value) -> (Disposition, Value) {
         .and_then(Value::as_str)
         .map(str::to_string);
     let method_owned = method.to_string();
-    let d = decide(Some(&body), |f| match f {
+    let d = decide(Some(&Raw::of(&body)), |f| match f {
         "mcp-protocol-version" => Some(PROTOCOL_VERSION),
         "mcp-method" => Some(method_owned.as_str()),
         "mcp-name" => name.as_deref(),
@@ -55,7 +56,9 @@ fn request(method: &str, params: Value) -> (Disposition, Value) {
 
 fn run(method: &str, params: Value) -> Answer {
     let (d, params) = request(method, params);
-    answer(&d, Some(&params), &catalogue(), &everyone, |_| false)
+    answer(&d, Some(&Raw::of(&params)), &catalogue(), &everyone, |_| {
+        false
+    })
 }
 
 fn body(a: &Answer) -> Value {
@@ -108,7 +111,7 @@ fn discover_counts_what_the_caller_reaches_and_names_the_revisions() {
     let (d, params) = request("server/discover", json!({}));
     let none = answer(
         &d,
-        Some(&params),
+        Some(&Raw::of(&params)),
         &catalogue(),
         &|_: &str, _: &str| false,
         |_| false,
@@ -124,7 +127,7 @@ fn discover_hides_the_same_quarantined_tools_as_tools_list() {
     .unwrap();
     let cat = Catalogue::build(1, &cfg);
     let (d, params) = request("server/discover", json!({}));
-    let a = answer(&d, Some(&params), &cat, &everyone, |_| true);
+    let a = answer(&d, Some(&Raw::of(&params)), &cat, &everyone, |_| true);
     assert_eq!(body(&a)["result"]["counts"]["tools"], 0);
     assert_eq!(body(&a)["result"]["servers"], json!([]));
 }
@@ -185,7 +188,7 @@ fn a_local_refusal_answers_its_own_status() {
 #[test]
 fn a_notice_is_acknowledged_and_a_refusal_answered() {
     let notice = json!({"jsonrpc": "2.0", "method": "notifications/x"});
-    let d = decide(Some(&notice), |_| None);
+    let d = decide(Some(&Raw::of(&notice)), |_| None);
     let a = answer(&d, None, &catalogue(), &everyone, |_| false);
     assert_eq!(
         a,
@@ -206,12 +209,24 @@ fn a_notice_is_acknowledged_and_a_refusal_answered() {
 fn discover_counts_no_tool_the_verdict_hides() {
     let hide_all = |_: &crate::catalogue::ToolEntry| true;
     let (d, params) = request("tools/list", json!({}));
-    let listed = answer(&d, Some(&params), &catalogue(), &everyone, hide_all);
+    let listed = answer(
+        &d,
+        Some(&Raw::of(&params)),
+        &catalogue(),
+        &everyone,
+        hide_all,
+    );
     let listed = body(&listed)["result"]["tools"]
         .as_array()
         .map_or(0, |tools| tools.len());
     let (d, params) = request("server/discover", json!({}));
-    let discovered = answer(&d, Some(&params), &catalogue(), &everyone, hide_all);
+    let discovered = answer(
+        &d,
+        Some(&Raw::of(&params)),
+        &catalogue(),
+        &everyone,
+        hide_all,
+    );
     assert_eq!(body(&discovered)["result"]["counts"]["tools"], listed);
 }
 

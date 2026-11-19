@@ -65,56 +65,6 @@ pub(crate) fn object2(k1: &str, v1: Value, k2: &str, v2: Value) -> Value {
     Value::from(map)
 }
 
-/// The Apps capability a session advertises: `{"extensions": {EXTENSION: {"mimeTypes": [...]}}}`.
-#[cold]
-#[inline(never)]
-pub(crate) fn apps_capabilities(mime_types: &std::collections::BTreeSet<String>) -> Value {
-    let types = object1("mimeTypes", value_of(mime_types));
-    let extension = object1(crate::apps::EXTENSION, types);
-    object1("extensions", extension)
-}
-
-/// `["model", "app"]`: a tool UI's visibility when its metadata names none.
-#[cold]
-#[inline(never)]
-pub(crate) fn default_visibility() -> Value {
-    value_of(&["model", "app"])
-}
-
-/// The body an Apps tool approval digest is taken over.
-#[cold]
-#[inline(never)]
-pub(crate) fn apps_digest_body(
-    name: &str,
-    description: &str,
-    schema: &Value,
-    ui: &Value,
-    meta: &Value,
-) -> Value {
-    let mut map = Map::new();
-    map.insert("version", string("busbar-mcp-apps-v1"));
-    map.insert("name", string(name));
-    map.insert("description", string(description));
-    map.insert("inputSchema", schema.clone());
-    map.insert("ui", ui.clone());
-    map.insert("meta", meta.clone());
-    Value::from(map)
-}
-
-/// An `input_required` result document: the asks keyed as the operator keyed them and the sealed state.
-#[cold]
-#[inline(never)]
-pub(crate) fn input_required_doc(requests: Map, request_state: &str) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "resultType",
-        string(crate::codec::RESULT_TYPE_INPUT_REQUIRED),
-    );
-    map.insert("inputRequests", Value::from(requests));
-    map.insert("requestState", string(request_state));
-    Value::from(map)
-}
-
 /// The `notifications/resources/updated` frame for `uri`.
 #[cold]
 #[inline(never)]
@@ -126,58 +76,47 @@ pub(crate) fn resource_updated(uri: &str) -> Value {
     Value::from(map)
 }
 
-/// A request's `_meta`: the protocol version and the capabilities this side declares.
-#[cold]
-#[inline(never)]
-pub(crate) fn request_meta(capabilities: Value) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        crate::codec::META_PROTOCOL_VERSION,
-        string(crate::codec::PROTOCOL_VERSION),
-    );
-    map.insert(crate::codec::META_CLIENT_CAPABILITIES, capabilities);
-    Value::from(map)
+/// The params of an `initialize` request (members in key order).
+#[derive(Serialize)]
+struct InitializeParams<'a> {
+    capabilities: &'a crate::raw::Raw,
+    #[serde(rename = "clientInfo")]
+    client_info: ClientInfo<'a>,
+    #[serde(rename = "protocolVersion")]
+    protocol_version: &'a str,
 }
 
-/// The params of a `tools/list` page: its `_meta`, and the member's own `cursor` for a page after the first.
-#[cold]
-#[inline(never)]
-pub(crate) fn list_params(cursor: Option<&str>) -> Value {
-    let mut map = Map::new();
-    if let Some(cursor) = cursor {
-        map.insert("cursor", string(cursor));
-    }
-    map.insert("_meta", request_meta(empty_object()));
-    Value::from(map)
+/// The sender of an `initialize` request.
+#[derive(Serialize)]
+struct ClientInfo<'a> {
+    name: &'static str,
+    version: &'a str,
 }
 
-/// The params of an `initialize` request.
+/// The params of an `initialize` request, as the bytes written: the capabilities this side declares
+/// are the Apps extension the stateless request (`declared`, its `clientCapabilities` as written)
+/// carried, when it carried one this plane can carry.
 #[cold]
 #[inline(never)]
 pub(crate) fn initialize_params(
+    out: &mut Vec<u8>,
     protocol_version: &str,
-    capabilities: Value,
+    declared: Option<&[u8]>,
     client_version: &str,
-) -> Value {
-    let mut info = Map::new();
-    info.insert("name", string("busbar"));
-    info.insert("version", string(client_version));
-    let mut map = Map::new();
-    map.insert("protocolVersion", string(protocol_version));
-    map.insert("capabilities", capabilities);
-    map.insert("clientInfo", Value::from(info));
-    Value::from(map)
-}
-
-/// The `{ "jsonrpc": "2.0", "id": id, "result": {} }` a child's ping is answered with.
-#[cold]
-#[inline(never)]
-pub(crate) fn empty_result(id: &Value) -> Value {
-    let mut map = Map::new();
-    map.insert("jsonrpc", string("2.0"));
-    map.insert("id", id.clone());
-    map.insert("result", empty_object());
-    Value::from(map)
+) {
+    let apps = crate::apps::Profile::parse(declared).unwrap_or_default();
+    json::to_writer(
+        out,
+        &InitializeParams {
+            capabilities: &apps.capabilities(),
+            client_info: ClientInfo {
+                name: "busbar",
+                version: client_version,
+            },
+            protocol_version,
+        },
+    )
+    .ok();
 }
 
 /// `format!`, routed through [`fmt`]: the text is built in this module's cold fn from `format_args!`, so
@@ -188,33 +127,6 @@ macro_rules! owned {
     };
 }
 pub(crate) use owned;
-
-/// The refusal data for a task verb whose caller did not declare the tasks extension.
-#[cold]
-#[inline(never)]
-pub(crate) fn tasks_not_declared(extension_id: &str) -> Value {
-    let required = object1("extensions", object1(extension_id, empty_object()));
-    object2(
-        "reason",
-        string("tasks_extension_not_declared"),
-        "requiredCapabilities",
-        required,
-    )
-}
-
-/// A tool-execution-error result: `isError: true` and one text block.
-#[cold]
-#[inline(never)]
-pub(crate) fn tool_failure_result(result_type: &str, text: &str) -> Value {
-    let mut block = Map::new();
-    block.insert("type", string("text"));
-    block.insert("text", string(text));
-    let mut map = Map::new();
-    map.insert("resultType", string(result_type));
-    map.insert("isError", Value::from(true));
-    map.insert("content", Value::from(vec![Value::from(block)]));
-    Value::from(map)
-}
 
 /// An ASCII-lower-cased owned copy (a stored header name or content type).
 #[cold]

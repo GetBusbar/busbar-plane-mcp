@@ -24,7 +24,7 @@ fn enabled_cfg() -> AppsCfg {
             ORIGINAL.to_owned(),
             ResourcePolicy {
                 digest: None,
-                ui: json!({}),
+                ui: crate::raw::Raw::of(&json!({})),
             },
         )]
         .into_iter()
@@ -81,13 +81,13 @@ fn only_a_published_uri_names_a_mapping_record() {
 fn the_capability_is_read_from_the_request_meta_and_absent_is_off() {
     let params = json!({"_meta": {crate::codec::META_CLIENT_CAPABILITIES:
         {"extensions": {EXTENSION: {"mimeTypes": [MIME]}}}}});
-    assert!(profile_of(Some(&params)).enabled());
-    assert!(!profile_of(Some(&json!({}))).enabled());
+    assert!(profile_of(Some(&crate::raw::Raw::of(&params))).enabled());
+    assert!(!profile_of(Some(&crate::raw::Raw::of(&json!({})))).enabled());
     assert!(!profile_of(None).enabled());
     let bad = json!({"_meta": {crate::codec::META_CLIENT_CAPABILITIES:
         {"extensions": {EXTENSION: {"mimeTypes": 5}}}}});
     assert!(
-        !profile_of(Some(&bad)).enabled(),
+        !profile_of(Some(&crate::raw::Raw::of(&bad))).enabled(),
         "a malformed capability is none"
     );
 }
@@ -139,7 +139,7 @@ fn a_caller_without_the_extension_sees_no_ui_metadata_and_no_mapping_is_made() {
     let cfg = enabled_cfg();
     let m = meta();
     let tool_of = |name: &str| {
-        (name == "dash").then(|| Listed {
+        (name == "dash").then_some(Listed {
             server: "files",
             apps: &cfg,
             meta: Some(&m),
@@ -299,4 +299,234 @@ fn a_stdio_members_ui_resource_is_read_under_the_channels_id_and_answered_under_
         finish_read_as(&line, false, &json!("5.1"), &json!(9), &mapping, &uri, &cfg).is_err(),
         "another attachment's answer is not this read's"
     );
+}
+
+/// THE TREE FUNCTIONS THESE REPLACED (54c40cb, verbatim but for their names): the byte functions are
+/// compared with them over bodies written as an upstream may write them (whitespace, key order,
+/// escapes, repeated keys), as bytes and error text.
+mod reference {
+    use crate::apps::{self, AppsCfg, Profile};
+    use crate::apps_flow::{mapping_for, Listed, Rewritten};
+    use busbar_contract::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
+
+    fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Value>, String> {
+        Ok(apps::tool_meta(meta, legacy)?
+            .map(|ui| crate::codec::wire_json::parse(ui.as_bytes()).expect("a document")))
+    }
+
+    /// A `tools/list` answer with each Apps tool's `_meta.ui` stated for this caller: its `resourceUri` published
+    /// (and a mapping made) when the member is enabled and the caller declared the extension, the UI metadata
+    /// stripped when it did not. A tool of a member that is not enabled is left as it is.
+    pub(crate) fn old_project_list<'x>(
+        body: &[u8],
+        profile: &Profile,
+        principal: &str,
+        generation: u64,
+        tool_of: impl Fn(&str) -> Option<Listed<'x>>,
+    ) -> Result<Rewritten, String> {
+        let mut wire = json::parse_value(body).map_err(|_| "Invalid Apps tool list")?;
+        let mut mappings = Vec::new();
+        if let Some(tools) =
+            json::pointer_mut(&mut wire, "/result/tools").and_then(Value::as_array_mut)
+        {
+            for tool in tools {
+                let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_owned) else {
+                    continue;
+                };
+                let Some(listed) = tool_of(&name).filter(|l| l.apps.enabled) else {
+                    continue;
+                };
+                let Some(meta) = tool.get_mut("_meta").and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                if !profile.effective(listed.apps).enabled() {
+                    meta.remove(&"ui");
+                    meta.remove(&"ui/resourceUri");
+                    continue;
+                }
+                let Some(mut ui) = tool_meta(listed.meta, listed.apps.allow_legacy_resource_meta)?
+                else {
+                    continue;
+                };
+                if let Some(original) = ui
+                    .get("resourceUri")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    let uri = mapping_for(
+                        &mut mappings,
+                        principal,
+                        generation,
+                        listed.server,
+                        &name,
+                        &original,
+                    )
+                    .ok_or("The Apps resource could not be published.")?;
+                    ui["resourceUri"] = Value::from(uri.as_str());
+                }
+                meta.insert("ui", ui);
+                meta.remove(&"ui/resourceUri");
+            }
+        }
+        Ok(Rewritten {
+            body: crate::codec::json(&wire),
+            mappings,
+        })
+    }
+
+    /// Rewrite only the protocol-defined resource references of a `tools/call` answer (`_meta.ui.resourceUri`, a
+    /// `resource_link` and an embedded `resource`), never text, HTML or arbitrary tool data. With the extension
+    /// off the references are removed; with it on each must be a resource the operator approved for the member.
+    pub(crate) fn old_rewrite_reply(
+        body: &[u8],
+        server: &str,
+        tool: &str,
+        cfg: &AppsCfg,
+        enabled: bool,
+        principal: &str,
+        generation: u64,
+    ) -> Result<Rewritten, String> {
+        let mut wire = json::parse_value(body).map_err(|_| "Invalid Apps tool reply")?;
+        let mut mappings = Vec::new();
+        let mut rewrite = |uri: &mut Value| -> Result<(), String> {
+            let Some(original) = uri.as_str().filter(|u| u.starts_with("ui://")) else {
+                return Ok(());
+            };
+            if !cfg.resources.contains_key(original) {
+                return Err("Unmapped UI reference in tool reply".into());
+            }
+            let published =
+                mapping_for(&mut mappings, principal, generation, server, tool, original)
+                    .ok_or("The Apps resource could not be published.")?;
+            *uri = Value::from(published.as_str());
+            Ok(())
+        };
+        if let Some(result) = wire.get_mut("result") {
+            if let Some(meta) = result.get_mut("_meta").and_then(Value::as_object_mut) {
+                if !enabled {
+                    meta.remove(&"ui");
+                    meta.remove(&"ui/resourceUri");
+                } else {
+                    if meta.contains_key(&"ui/resourceUri") {
+                        return Err("Flat result UI metadata is unsupported".into());
+                    }
+                    if let Some(uri) = meta.get_mut(&"ui").and_then(|u| u.get_mut("resourceUri")) {
+                        rewrite(uri)?;
+                    }
+                }
+            }
+            if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+                if !enabled {
+                    content.retain(|c| {
+                        !c.get("uri")
+                            .or_else(|| json::pointer(c, "/resource/uri"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| u.starts_with("ui://"))
+                    });
+                } else {
+                    for item in content {
+                        match item.get("type").and_then(Value::as_str) {
+                            Some("resource_link") => {
+                                if let Some(uri) = item.get_mut("uri") {
+                                    rewrite(uri)?;
+                                }
+                            }
+                            Some("resource") => {
+                                if let Some(uri) = json::pointer_mut(item, "/resource/uri") {
+                                    rewrite(uri)?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Rewritten {
+            body: crate::codec::json(&wire),
+            mappings,
+        })
+    }
+}
+
+#[test]
+fn the_byte_rewriters_answer_as_the_tree_rewriters_did() {
+    let cfg = enabled_cfg();
+    let off = AppsCfg::default();
+    let m = meta();
+    let flat = json!({"ui/resourceUri": ORIGINAL, "x": 1});
+    let bad_meta = json!({"ui": 5});
+    let tool_of = |name: &str| match name {
+        "dash" => Some(Listed {
+            server: "files",
+            apps: &cfg,
+            meta: Some(&m),
+        }),
+        "flat" => Some(Listed {
+            server: "files",
+            apps: &cfg,
+            meta: Some(&flat),
+        }),
+        "bad" => Some(Listed {
+            server: "files",
+            apps: &cfg,
+            meta: Some(&bad_meta),
+        }),
+        "off" => Some(Listed {
+            server: "legacy",
+            apps: &off,
+            meta: Some(&m),
+        }),
+        _ => None,
+    };
+    let lists = [
+        r#"{ "jsonrpc" : "2.0", "id":1, "result": { "tools": [ {"name":"dash","_meta":{"ui/resourceUri":"ui://dashboard/index.html","ui":{"visibility":["app"],"resourceUri":"ui://dashboard/index.html"},"z":1,"a":"é"}}, {"name":"plain","_meta":{"other":1}}, {"name":"off","_meta":{"ui":{}}} ], "nextCursor":"c", "tools": [ {"name":"dash","_meta":{"ui":{}}} ] } }"#,
+        r#"{"result":{"tools":[{"name":"dash","_meta":{"k":1.50}},{"name":"flat","_meta":{"ui/resourceUri":"ui://dashboard/index.html"}},{"name":"dash"},{"name":5,"_meta":{}},{"_meta":{}},{"name":"dash","_meta":[]}]}}"#,
+        r#"{"result":{"tools":[{"name":"bad","_meta":{"ui":5}}]}}"#,
+        r#"{"result":{"tools":{}}}"#,
+        r#"{"result":[]}"#,
+        r#"{"result":null}"#,
+        r#"{"error":{"code":1}}"#,
+        r#"[]"#,
+        r#"nope"#,
+        r#"{"result":{"tools":[{"name":"dash","_meta":{"ui":{"resourceUri":"https://x"}}}]}}"#,
+    ];
+    for profile in [offered(), Profile::default()] {
+        for body in lists {
+            let old = reference::old_project_list(body.as_bytes(), &profile, "bob", 7, tool_of)
+                .map(|r| (r.body, r.mappings));
+            let new = project_list(body.as_bytes(), &profile, "bob", 7, tool_of)
+                .map(|r| (r.body, r.mappings));
+            assert_eq!(old, new, "project_list {body}");
+        }
+    }
+    let replies = [
+        r#"{ "id":3, "result": { "content":[ {"type":"text","text":"ui://dashboard/index.html"}, {"type":"resource_link","uri":"ui://dashboard/index.html","name":"n"}, {"type":"resource","resource":{"uri":"ui://dashboard/index.html","text":"h"}}, {"type":"resource_link","uri":5}, {"type":"image","uri":"ui://dashboard/index.html"}, {"type":"resource","resource":5} ], "_meta":{"ui":{"resourceUri":"ui://dashboard/index.html"},"k":[1,2]}, "isError":false } }"#,
+        r#"{"result":{"_meta":{"ui/resourceUri":"ui://dashboard/index.html"}}}"#,
+        r#"{"result":{"_meta":{"ui":{"resourceUri":"ui://other/x"}}}}"#,
+        r#"{"result":{"content":[{"type":"resource_link","uri":"ui://other/x"}]}}"#,
+        r#"{"result":{"content":[{"uri":"ui://other/x"},{"resource":{"uri":"ui://dashboard/index.html"}},{"uri":3,"resource":{"uri":"ui://dashboard/index.html"}},{"type":"text"}]}}"#,
+        r#"{"result":{"content":"x","_meta":"y"}}"#,
+        r#"{"result":{"_meta":{"ui":5}}}"#,
+        r#"{"result":5}"#,
+        r#"{"id":1}"#,
+        r#"nope"#,
+    ];
+    for enabled in [true, false] {
+        for body in replies {
+            let old = reference::old_rewrite_reply(
+                body.as_bytes(),
+                "files",
+                "dash",
+                &cfg,
+                enabled,
+                "bob",
+                7,
+            )
+            .map(|r| (r.body, r.mappings));
+            let new = rewrite_reply(body.as_bytes(), "files", "dash", &cfg, enabled, "bob", 7)
+                .map(|r| (r.body, r.mappings));
+            assert_eq!(old, new, "rewrite_reply {body} enabled={enabled}");
+        }
+    }
 }

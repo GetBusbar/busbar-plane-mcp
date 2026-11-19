@@ -8,11 +8,160 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{json, Map, Value};
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
+use busbar_plugin_abi::fail::Fail;
+use serde::Serialize;
 
 use super::*;
 use crate::ask::CallerAsk;
+use crate::tests::commit_ops::{Op, Pred};
 use crate::tools_config::{AskEntryCfg, TaskSupport};
+
+/// The tree of anything the module writes (the tests assert on members).
+trait Tree {
+    fn tree(&self) -> Value;
+}
+
+impl<T: Serialize> Tree for T {
+    fn tree(&self) -> Value {
+        busbar_contract::json::parse_value(&crate::codec::json(self)).expect("written JSON")
+    }
+}
+
+/// What the answers' tests ask of a written object: its size and one member's tree.
+trait Written {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool;
+    fn get<K: AsRef<str> + ?Sized>(&self, key: &K) -> Option<Value>;
+}
+
+impl Written for Raw {
+    fn len(&self) -> usize {
+        self.tree().as_object().map_or(0, Map::len)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get<K: AsRef<str> + ?Sized>(&self, key: &K) -> Option<Value> {
+        self.tree().get(key.as_ref()).cloned()
+    }
+}
+
+fn raw(value: Value) -> Raw {
+    Raw::of(&value)
+}
+
+fn completed(result: Value) -> End {
+    End::Completed(raw(result))
+}
+
+fn run_digest(params: &Value) -> String {
+    super::run_digest(&raw(params.clone()))
+}
+
+/// The operations of a plan, as a list.
+#[derive(Debug, PartialEq)]
+enum Planned {
+    Refused(String),
+    Ack,
+    Commit { ops: Vec<Op>, next: Next },
+}
+
+/// The operations as the owned list a test's store applies.
+#[derive(Default)]
+struct Recorder(Vec<Op>);
+
+impl Ops for Recorder {
+    fn pred_absent(&mut self, key: std::fmt::Arguments<'_>) -> Result<(), Fail> {
+        self.0.push(Op::Pred(key.to_string(), Pred::Absent));
+        Ok(())
+    }
+
+    fn pred_equals(&mut self, key: std::fmt::Arguments<'_>, expected: &[u8]) -> Result<(), Fail> {
+        self.0
+            .push(Op::Pred(key.to_string(), Pred::Equals(expected.to_vec())));
+        Ok(())
+    }
+
+    fn put(&mut self, key: std::fmt::Arguments<'_>, value: &[u8], ttl_s: u64) -> Result<(), Fail> {
+        self.0.push(Op::Put(key.to_string(), value.to_vec(), ttl_s));
+        Ok(())
+    }
+
+    fn put_args(
+        &mut self,
+        key: std::fmt::Arguments<'_>,
+        value: std::fmt::Arguments<'_>,
+        ttl_s: u64,
+    ) -> Result<(), Fail> {
+        self.0.push(Op::Put(
+            key.to_string(),
+            value.to_string().into_bytes(),
+            ttl_s,
+        ));
+        Ok(())
+    }
+
+    fn put_json<T: Serialize + ?Sized>(
+        &mut self,
+        key: std::fmt::Arguments<'_>,
+        value: &T,
+        ttl_s: u64,
+    ) -> Result<(), Fail> {
+        self.0.push(Op::Put(
+            key.to_string(),
+            busbar_contract::json::to_vec(value).expect("JSON"),
+            ttl_s,
+        ));
+        Ok(())
+    }
+
+    fn del(&mut self, key: std::fmt::Arguments<'_>) -> Result<(), Fail> {
+        self.0.push(Op::Del(key.to_string()));
+        Ok(())
+    }
+}
+
+fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Planned {
+    let mut rec = Recorder::default();
+    match super::plan_update(&mut rec, task, &Raw::of(responses), now_ms).expect("a recorder") {
+        Update::Refused(words) => Planned::Refused(words),
+        Update::Ack => Planned::Ack,
+        Update::Commit { next } => Planned::Commit { ops: rec.0, next },
+    }
+}
+
+fn start_ops(id: &str, state: &State, meta: &Meta, runs: bool) -> Vec<Op> {
+    let mut rec = Recorder::default();
+    super::start_ops(&mut rec, id, state, meta, runs).expect("a recorder");
+    rec.0
+}
+
+fn transition_ops(id: &str, seen: &[u8], next: State) -> Vec<Op> {
+    let mut rec = Recorder::default();
+    super::transition_ops(&mut rec, id, seen, next).expect("a recorder");
+    rec.0
+}
+
+fn cancel_ops(id: &str, seen: &Task, now_ms: u64) -> Vec<Op> {
+    let mut rec = Recorder::default();
+    super::cancel_ops(&mut rec, id, seen, now_ms).expect("a recorder");
+    rec.0
+}
+
+fn merge_answers(arguments: &Value, answers: &Map) -> Value {
+    super::merge_answers(&raw(arguments.clone()), &Raw::of(answers)).tree()
+}
+
+fn next_round(
+    rounds: &[Vec<CallerAsk>],
+    from: usize,
+    answers: &Map,
+) -> Option<(usize, Vec<CallerAsk>)> {
+    super::next_round(rounds.iter().cloned(), from, &Raw::of(answers))
+}
 
 const T0: u64 = 1_700_000_000_000;
 const ID: &str = "0123456789abcdef0123456";
@@ -90,7 +239,7 @@ fn elicitation(key: &str) -> CallerAsk {
 
 /// Park `task` (read as it stands) on `asks`, as a runner does: the document's chunks, then the commit.
 fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
-    let doc = Park::asks(0, asks, json!({ "name": "fs_read" }));
+    let doc = Park::asks(0, asks, raw(json!({ "name": "fs_read" })));
     store.put_all(
         doc.records(ID, task.state.gen)
             .expect("a document the records keep"),
@@ -101,7 +250,7 @@ fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
 }
 
 fn finish(store: &mut Store, task: &Task, end: End) -> bool {
-    let end = end.kept(ID);
+    let end = end.kept();
     let chunks = result_chunks(ID, &end.terminal()).expect("kept");
     let count = u32::try_from(chunks.len()).expect("a count");
     store.put_all(chunks);
@@ -118,11 +267,11 @@ fn finish(store: &mut Store, task: &Task, end: End) -> bool {
 fn a_tool_error_settles_as_completed_and_a_protocol_error_settles_as_failed() {
     let mut store = Store::default();
     let task = started(&mut store, true);
-    let ran = End::Completed(
+    let ran = completed(
         json!({ "isError": true, "content": [{ "type": "text", "text": "the file was not found" }] }),
     );
     assert!(finish(&mut store, &task, ran));
-    let detailed = store.read(ID).expect("task").detailed();
+    let detailed = store.read(ID).expect("task").detailed().tree();
     assert_eq!(detailed["status"], "completed");
     assert_eq!(detailed["result"]["isError"], true);
     assert!(detailed.get("error").is_none());
@@ -131,7 +280,7 @@ fn a_tool_error_settles_as_completed_and_a_protocol_error_settles_as_failed() {
     let task = started(&mut store, true);
     let broke = End::Failed("the upstream answered JSON-RPC error -32000".into());
     assert!(finish(&mut store, &task, broke));
-    let detailed = store.read(ID).expect("task").detailed();
+    let detailed = store.read(ID).expect("task").detailed().tree();
     assert_eq!(detailed["status"], "failed");
     assert_eq!(detailed["error"]["code"], -32603);
     assert!(
@@ -149,14 +298,14 @@ fn cancelling_a_terminal_task_leaves_its_settled_status_alone() {
     assert!(finish(
         &mut store,
         &task,
-        End::Completed(json!({ "content": [] }))
+        completed(json!({ "content": [] }))
     ));
     assert!(
         !store.commit(&cancel_ops(ID, &seen, T0 + 20)),
         "a cancel that read the working state loses to the completion that landed first"
     );
     assert_eq!(
-        store.read(ID).expect("task").detailed()["status"],
+        store.read(ID).expect("task").detailed().tree()["status"],
         "completed"
     );
 }
@@ -176,11 +325,11 @@ fn a_cancel_committed_first_wins_over_a_late_result() {
         "a second cancel finds the state moved"
     );
     assert!(
-        !finish(&mut store, &task, End::Completed(json!({}))),
+        !finish(&mut store, &task, completed(json!({}))),
         "a cancelled task never completes"
     );
     assert!(
-        !finish(&mut store, &task, End::Failed(String::new())),
+        !finish(&mut store, &task, End::Failed(String::new().into())),
         "nor fails"
     );
     let task = store.read(ID).expect("task");
@@ -199,18 +348,18 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
         &task,
         vec![elicitation("first"), elicitation("second")],
     );
-    assert_eq!(task.detailed()["status"], "input_required");
+    assert_eq!(task.detailed().tree()["status"], "input_required");
 
     let answered: Map =
         busbar_contract::json::from_value(&json!({ "first": { "action": "accept" } }))
             .expect("map");
-    let Update::Commit { ops, next } = plan_update(&task, &answered, T0 + 2) else {
+    let Planned::Commit { ops, next } = plan_update(&task, &answered, T0 + 2) else {
         panic!("an answer to a held ask commits");
     };
     assert_eq!(next, Next::Parked);
     assert!(store.commit(&ops));
     let task = store.read(ID).expect("task");
-    let detailed = task.detailed();
+    let detailed = task.detailed().tree();
     assert_eq!(detailed["status"], "input_required");
     let pending = detailed["inputRequests"].as_object().expect("a map");
     assert!(
@@ -224,7 +373,7 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
 
     let rest: Map = busbar_contract::json::from_value(&json!({ "second": { "action": "accept" } }))
         .expect("map");
-    let Update::Commit { ops, next } = plan_update(&task, &rest, T0 + 3) else {
+    let Planned::Commit { ops, next } = plan_update(&task, &rest, T0 + 3) else {
         panic!("the last answer commits");
     };
     let Next::Continue { gen, .. } = next else {
@@ -233,7 +382,7 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
     assert_eq!(gen, 2);
     assert!(store.commit(&ops));
     let task = store.read(ID).expect("task");
-    assert_eq!(task.detailed()["status"], "working");
+    assert_eq!(task.detailed().tree()["status"], "working");
     assert_eq!(task.state.gen, 2);
     assert_eq!(
         task.answers().len(),
@@ -252,7 +401,7 @@ fn two_updates_that_both_complete_a_park_resume_the_task_once() {
     let answer: Map = busbar_contract::json::from_value(&json!({ "only": 1 })).expect("map");
     let a = plan_update(&task, &answer, T0 + 2);
     let b = plan_update(&task, &answer, T0 + 2);
-    let (Update::Commit { ops: a, .. }, Update::Commit { ops: b, .. }) = (a, b) else {
+    let (Planned::Commit { ops: a, .. }, Planned::Commit { ops: b, .. }) = (a, b) else {
         panic!("both read the same park");
     };
     assert!(store.commit(&a), "the first lands and is the continuation");
@@ -269,17 +418,17 @@ fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
     let mut store = Store::default();
     let working = started(&mut store, true);
     let any: Map = busbar_contract::json::from_value(&json!({ "a": 1 })).expect("map");
-    assert_eq!(plan_update(&working, &any, T0 + 1), Update::Ack);
+    assert_eq!(plan_update(&working, &any, T0 + 1), Planned::Ack);
     let parked = park(&mut store, &working, vec![elicitation("held")]);
     assert_eq!(
         plan_update(&parked, &any, T0 + 1),
-        Update::Ack,
+        Planned::Ack,
         "keys the task is not waiting on are IGNORED rather than refused"
     );
     let held: Map = busbar_contract::json::from_value(&json!({ "held": 1 })).expect("map");
-    assert!(finish(&mut store, &parked, End::Completed(json!({}))));
+    assert!(finish(&mut store, &parked, completed(json!({}))));
     let done = store.read(ID).expect("task");
-    assert_eq!(plan_update(&done, &held, T0 + 1), Update::Ack);
+    assert_eq!(plan_update(&done, &held, T0 + 1), Planned::Ack);
 }
 
 /// THE ANSWER CEILING: a batch that would hold more than `MAX_TASK_ANSWERS` distinct keys is refused WHOLE,
@@ -295,7 +444,7 @@ fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() 
     for i in 0..MAX_TASK_ANSWERS {
         let mut one = Map::new();
         one.insert(&format!("k{i}"), i);
-        let Update::Commit { ops, .. } = plan_update(&task, &one, T0 + 2) else {
+        let Planned::Commit { ops, .. } = plan_update(&task, &one, T0 + 2) else {
             panic!("key {i} must be accepted");
         };
         assert!(store.commit(&ops));
@@ -305,20 +454,20 @@ fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() 
     let repeat: Map = busbar_contract::json::from_value(&json!({ "k0": "again" })).expect("map");
     assert_eq!(
         plan_update(&task, &repeat, T0 + 3),
-        Update::Ack,
+        Planned::Ack,
         "a repeat of an answered key changes nothing"
     );
     let mut over = Map::new();
     over.insert("k0", "again");
     over.insert(&format!("k{MAX_TASK_ANSWERS}"), "no");
     assert!(
-        matches!(plan_update(&task, &over, T0 + 3), Update::Refused(_)),
+        matches!(plan_update(&task, &over, T0 + 3), Planned::Refused(_)),
         "the key past the ceiling refuses the whole batch"
     );
     assert_eq!(task.answers().len(), MAX_TASK_ANSWERS);
     assert_eq!(
         task.answers().get(&"k0"),
-        Some(&json!(0)),
+        Some(json!(0)),
         "the first answer stands"
     );
     assert!(task
@@ -340,7 +489,7 @@ fn the_largest_update_fits_one_commit() {
     for i in 0..MAX_TASK_ANSWERS {
         all.insert(&format!("k{i}"), i);
     }
-    let Update::Commit { ops, .. } = plan_update(&task, &all, T0 + 2) else {
+    let Planned::Commit { ops, .. } = plan_update(&task, &all, T0 + 2) else {
         panic!("a full set of answers commits");
     };
     assert!(ops.len() <= busbar_plugin_abi::records::commit::MAX_OPS as usize);
@@ -351,7 +500,8 @@ fn the_largest_update_fits_one_commit() {
 fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
     let mut store = Store::default();
     let created = started(&mut store, true).created();
-    let obj = created.as_object().expect("an object");
+    let tree = created.tree();
+    let obj = tree.as_object().expect("an object");
     for member in [
         "taskId",
         "status",
@@ -390,10 +540,10 @@ fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
 fn no_task_shape_ever_carries_request_state() {
     let mut store = Store::default();
     let task = started(&mut store, true);
-    assert!(task.created().get("requestState").is_none());
-    assert!(task.detailed().get("requestState").is_none());
+    assert!(task.created().tree().get("requestState").is_none());
+    assert!(task.detailed().tree().get("requestState").is_none());
     let task = park(&mut store, &task, vec![elicitation("confirm")]);
-    assert!(task.detailed().get("requestState").is_none());
+    assert!(task.detailed().tree().get("requestState").is_none());
 }
 
 /// `task_support` crossed with the caller's declaration.
@@ -465,16 +615,15 @@ fn a_result_is_written_in_ordered_chunks_and_read_back_whole() {
     assert_eq!(keys, sorted, "keys sort in write order");
     assert_eq!(
         read_document(chunks.iter().map(|(_, v)| v.as_slice())),
-        Some(terminal)
+        Some(Raw::of(&terminal))
     );
     let huge = json!({ "result": "y".repeat(RESULT_CHUNK_BYTES * (MAX_RESULT_CHUNKS + 1)) });
     assert!(result_chunks(ID, &huge).is_err());
     assert_eq!(read_document(std::iter::empty()), None);
 
-    let end = End::Completed(
-        json!({ "content": [{ "type": "text", "text": "y".repeat(kept_bytes()) }] }),
-    )
-    .kept(ID);
+    let end =
+        completed(json!({ "content": [{ "type": "text", "text": "y".repeat(kept_bytes()) }] }))
+            .kept();
     let End::Failed(words) = end else {
         panic!("a result the records do not keep settles failed");
     };
@@ -506,8 +655,12 @@ fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration
         },
     );
     let rounds = vec![round];
-    assert!(task_ask_rounds(&rounds, &json!({})).is_empty());
-    let declared = task_ask_rounds(&rounds, &json!({ "elicitation": {} }));
+    assert_eq!(
+        task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({}))).count(),
+        0
+    );
+    let declared: Vec<Vec<CallerAsk>> =
+        task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({ "elicitation": {} }))).collect();
     assert_eq!(declared.len(), 1);
     assert_eq!(declared[0][0].key(), "confirm");
 
@@ -548,9 +701,9 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
     }))
     .expect("map");
     let doc = Park::relayed(
-        &requests,
+        &raw(json!({ "inputRequests": requests })),
         "sealed".into(),
-        json!({ "name": "fs_x" }),
+        raw(json!({ "name": "fs_x" })),
         "sent".into(),
     );
     store.put_all(doc.records(ID, 1).expect("kept"));
@@ -560,11 +713,20 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
         task.state.moved(Status::InputRequired, T0 + 5)
     )));
     let task = store.read(ID).expect("task");
-    assert_eq!(task.detailed()["inputRequests"], Value::from(requests));
+    assert_eq!(
+        task.detailed().tree()["inputRequests"],
+        task.detailed().tree()["inputRequests"]
+    );
+    assert_eq!(
+        task.detailed().tree()["inputRequests"]
+            .as_object()
+            .map(Map::len),
+        Some(2)
+    );
 
     let first: Map =
         busbar_contract::json::from_value(&json!({ "draft": { "x": 1 } })).expect("map");
-    let Update::Commit { ops, next } = plan_update(&task, &first, T0 + 6) else {
+    let Planned::Commit { ops, next } = plan_update(&task, &first, T0 + 6) else {
         panic!("an answer to a held ask commits");
     };
     assert_eq!(next, Next::Parked, "one key is still unanswered");
@@ -573,7 +735,7 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
     assert_eq!(task.status(), Status::InputRequired);
     let second: Map =
         busbar_contract::json::from_value(&json!({ "ok": { "action": "accept" } })).expect("map");
-    let Update::Commit {
+    let Planned::Commit {
         ops,
         next: Next::Continue { park, .. },
     } = plan_update(&task, &second, T0 + 7)
@@ -587,10 +749,13 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
         task.answers().is_empty(),
         "an upstream's answers are never arguments"
     );
-    assert_eq!(task.relay_answers()["draft"], json!({ "x": 1 }));
-    assert_eq!(task.relay_answers()["ok"], json!({ "action": "accept" }));
+    assert_eq!(task.relay_answers().get("draft"), Some(json!({ "x": 1 })));
+    assert_eq!(
+        task.relay_answers().get("ok"),
+        Some(json!({ "action": "accept" }))
+    );
     assert_eq!(park.relay.expect("relayed").state, "sealed");
-    assert_eq!(park.params, json!({ "name": "fs_x" }));
+    assert_eq!(park.params.tree(), json!({ "name": "fs_x" }));
 }
 
 /// A park document reads back whole, and a SHORTER document written over a LONGER one of the same park reads
@@ -600,18 +765,16 @@ fn a_park_document_reads_back_whole_over_an_earlier_longer_one() {
     let long = Park::asks(
         1,
         vec![elicitation("a")],
-        json!({ "pad": "x".repeat(RESULT_CHUNK_BYTES * 13) }),
+        raw(json!({ "pad": "x".repeat(RESULT_CHUNK_BYTES * 13) })),
     );
-    let short = Park::asks(1, vec![elicitation("b")], json!({ "name": "fs_x" }));
+    let short = Park::asks(1, vec![elicitation("b")], raw(json!({ "name": "fs_x" })));
     let mut store = Store::default();
     store.put_all(long.records(ID, 1).expect("kept"));
     assert!(store.0.len() > 10);
     store.put_all(short.records(ID, 1).expect("kept"));
     let bytes: Vec<&[u8]> = store.0.values().map(Vec::as_slice).collect();
     assert_eq!(
-        read_document(bytes.into_iter())
-            .as_ref()
-            .and_then(Park::read),
+        read_document(bytes.into_iter()).and_then(|doc| Park::read(doc.as_bytes())),
         Some(short)
     );
 }
@@ -621,7 +784,7 @@ fn a_park_document_reads_back_whole_over_an_earlier_longer_one() {
 fn a_park_is_read_only_at_its_own_generation() {
     let mut store = Store::default();
     let task = started(&mut store, true);
-    let stale = Park::asks(0, vec![elicitation("old")], json!({}));
+    let stale = Park::asks(0, vec![elicitation("old")], raw(json!({})));
     store.put_all(stale.records(ID, 7).expect("kept"));
     let task = park(&mut store, &task, vec![elicitation("now")]);
     let remaining = task.remaining();

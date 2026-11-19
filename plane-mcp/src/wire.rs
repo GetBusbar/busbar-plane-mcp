@@ -9,7 +9,7 @@ use busbar_plugin_abi::plane::{
     Forward, JudgeRec, LookupRec, Respond, SightRec, SignalRec, StoreRec, TrustRec, WakeAt,
 };
 use busbar_plugin_abi::records::{
-    commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, U32Rec, Writer,
+    commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, U32Rec, Writer,
 };
 
 fn len32(n: usize) -> Result<u32, Fail> {
@@ -65,21 +65,19 @@ pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(
 /// One AUDIT row: action, then the resource it was done to.
 pub(crate) fn audit(
     out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
     verdict: u32,
     action: &str,
-    resource: &str,
+    resource: impl std::fmt::Display,
 ) -> Result<(), Fail> {
-    let mut tail = Vec::with_capacity(action.len() + resource.len());
-    tail.extend_from_slice(action.as_bytes());
-    tail.extend_from_slice(resource.as_bytes());
-    out.put_pod_tail(
-        tag::AUDIT,
-        &AuditRec {
-            verdict,
-            action_len: len32(action.len())?,
-        },
-        &tail,
-    )?;
+    let record = AuditRec {
+        verdict,
+        action_len: len32(action.len())?,
+    };
+    buf.clear();
+    buf.extend_from_slice(action.as_bytes());
+    std::io::Write::write_fmt(buf, format_args!("{resource}")).map_err(|_| Fail::unsupported())?;
+    out.put_pod_tail(tag::AUDIT, &record, buf)?;
     Ok(())
 }
 
@@ -167,22 +165,20 @@ pub(crate) fn lookup_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
 /// STORE of one record in the caller's scope, expiring after `ttl_s`.
 pub(crate) fn store_caller(
     out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
     key: &str,
     value: &[u8],
     ttl_s: u64,
 ) -> Result<(), Fail> {
-    let mut tail = Vec::with_capacity(key.len() + value.len());
-    tail.extend_from_slice(key.as_bytes());
-    tail.extend_from_slice(value);
-    out.put_pod_tail(
-        tag::STORE,
-        &StoreRec {
-            flags: plane::LK_CALLER,
-            key_len: len32(key.len())?,
-            ttl_s,
-        },
-        &tail,
-    )?;
+    buf.clear();
+    buf.extend_from_slice(key.as_bytes());
+    let record = StoreRec {
+        flags: plane::LK_CALLER,
+        key_len: len32(buf.len())?,
+        ttl_s,
+    };
+    buf.extend_from_slice(value);
+    out.put_pod_tail(tag::STORE, &record, buf)?;
     Ok(())
 }
 
@@ -223,63 +219,6 @@ pub(crate) fn lookup_prefix_caller(
         },
         prefix.as_bytes(),
     )?;
-    Ok(())
-}
-
-/// COMMIT: the task operations, every key in the caller's scope; predicates first, then the writes.
-pub(crate) fn commit_ops(
-    out: &mut Out<'_>,
-    check: u32,
-    ops: &[crate::tool_tasks::Op],
-) -> Result<(), Fail> {
-    use crate::tool_tasks::{Op, Pred};
-    let mut tail = Reply::new();
-    for op in ops {
-        match op {
-            Op::Pred(key, pred) => {
-                let (flags, expected): (u32, &[u8]) = match pred {
-                    Pred::Absent => (commit::PRED_ABSENT, &[]),
-                    Pred::Equals(bytes) => (commit::PRED_EQUALS, bytes),
-                };
-                let mut body = Vec::with_capacity(key.len() + expected.len());
-                body.extend_from_slice(key.as_bytes());
-                body.extend_from_slice(expected);
-                tail.put_pod_tail(
-                    generic::REC_PRED,
-                    &RecPredRec {
-                        flags: flags | commit::REC_CALLER,
-                        key_len: len32(key.len())?,
-                    },
-                    &body,
-                )?;
-            }
-            Op::Put(key, value, ttl_s) => {
-                let mut body = Vec::with_capacity(key.len() + value.len());
-                body.extend_from_slice(key.as_bytes());
-                body.extend_from_slice(value);
-                tail.put_pod_tail(
-                    generic::REC_PUT,
-                    &RecPutRec {
-                        flags: commit::REC_CALLER,
-                        key_len: len32(key.len())?,
-                        ttl_s: *ttl_s,
-                    },
-                    &body,
-                )?;
-            }
-            Op::Del(key) => {
-                tail.put_pod_tail(
-                    generic::REC_DEL,
-                    &RecDelRec {
-                        flags: commit::REC_CALLER,
-                        _r: 0,
-                    },
-                    key.as_bytes(),
-                )?;
-            }
-        }
-    }
-    out.put_pod_tail(tag::COMMIT, &CommitRec { check, _r: 0 }, tail.as_bytes())?;
     Ok(())
 }
 
@@ -358,22 +297,20 @@ pub(crate) fn lookup_shared(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
 /// STORE of one record shared by the whole instance, expiring after `ttl_s`.
 pub(crate) fn store_shared(
     out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
     key: &str,
     value: &[u8],
     ttl_s: u64,
 ) -> Result<(), Fail> {
-    let mut tail = Vec::with_capacity(key.len() + value.len());
-    tail.extend_from_slice(key.as_bytes());
-    tail.extend_from_slice(value);
-    out.put_pod_tail(
-        tag::STORE,
-        &StoreRec {
-            flags: 0,
-            key_len: len32(key.len())?,
-            ttl_s,
-        },
-        &tail,
-    )?;
+    let record = StoreRec {
+        flags: 0,
+        key_len: len32(key.len())?,
+        ttl_s,
+    };
+    buf.clear();
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(value);
+    out.put_pod_tail(tag::STORE, &record, buf)?;
     Ok(())
 }
 
@@ -423,17 +360,17 @@ pub(crate) fn body(out: &mut impl Writer, bytes: &[u8]) -> Result<(), Fail> {
 
 /// SIGHT: this plane observed `party` offering `items` (name, SHA-256 digest of the definition it sent), the
 /// whole listing hashing to `catalogue`. The trust book records it; a drift from the approval quarantines.
-pub(crate) fn sight(
+pub(crate) fn sight<'a>(
     out: &mut Out<'_>,
     party: &str,
     catalogue: &[u8; 32],
-    items: &[(String, [u8; 32])],
+    items: impl IntoIterator<Item = (&'a str, [u8; 32])>,
 ) -> Result<(), Fail> {
     let mut tail = Reply::new();
     tail.put_text(tag::TR_PARTY, party)?;
     tail.put(tag::TR_CATALOG, catalogue)?;
     for (name, digest) in items {
-        tail.put_pair(tag::TR_ITEM, name, digest)?;
+        tail.put_pair(tag::TR_ITEM, name, &digest)?;
     }
     out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
     Ok(())

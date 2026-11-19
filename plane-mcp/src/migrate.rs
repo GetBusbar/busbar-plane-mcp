@@ -160,8 +160,10 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
 
 /// The section's text for `ToolsCfg`: reserved keys and the servers, one object.
 fn parse_section(section: Map) -> Result<ToolsCfg, Fail> {
-    let cfg = json::from_value::<ToolsCfg>(&Value::from(section))
-        .map_err(|e| config_error(e.to_string()))?;
+    // ToolsCfg reads each registration through the section split (a foreign YAML value): numbers reach
+    // it through `parse_foreign`, in binary64, never as the facade's exact-number token map.
+    let text = json::to_vec(&Value::from(section)).map_err(|e| config_error(e.to_string()))?;
+    let cfg = json::parse_foreign::<ToolsCfg>(&text).map_err(|e| config_error(e.to_string()))?;
     crate::tools_config::validate_published_names(&cfg).map_err(config_error)?;
     Ok(cfg)
 }
@@ -184,14 +186,15 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
             ));
         }
     }
-    let normalized = to_bytes(&Value::from(top.clone()))?;
-    top.remove(&"format");
-    // Written by core at D_PUBLIC_URL_PATH; the plane reads it from the public URL, never from here.
+    // Written by core at D_PUBLIC_URL_PATH and D_CALLER_UPSTREAMS_PATH before every open; the plane reads them,
+    // never writes them back: core refuses an operator config that already holds either position.
     let public_url = top
         .remove(&"public_url")
         .and_then(|v| v.as_str().map(str::to_owned));
     let caller_upstreams =
         string_list(top.remove(&"caller_upstreams").as_ref(), "caller_upstreams")?;
+    let normalized = to_bytes(&Value::from(top.clone()))?;
+    top.remove(&"format");
     let resource = resource_of(top.remove(&"resource").as_ref())?;
     let servers = match top.remove(&"servers") {
         None => Map::new(),

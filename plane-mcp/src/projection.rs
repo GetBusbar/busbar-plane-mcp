@@ -8,8 +8,9 @@
 
 use busbar_contract::ir::facts::IrFacts;
 use busbar_contract::ir::invoke::InvokeReq;
-use busbar_contract::json::{self, json, JsonValueTrait as _, Value};
 use busbar_contract::secret_json::SecretJson;
+use serde::ser::SerializeSeq as _;
+use serde::{Serialize, Serializer};
 
 /// What a `request` answer carries for a hook: the facts and the conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,35 +23,72 @@ pub(crate) struct Projection {
     pub tools: u64,
     /// `PJ_SYSTEM_CHARS`: none, a call has no system prompt.
     pub system_chars: u64,
-    /// The `CONVERSATION` JSON: `{"messages": [{"role", "content"}]}`.
-    pub conversation: Vec<u8>,
 }
 
-/// The projection of a `tools/call`'s `params`; `None` when they name no tool.
-pub(crate) fn project(params: &Value) -> Option<Projection> {
-    let invocation = InvokeReq {
-        tool: params.get("name")?.as_str()?.to_owned(),
-        // The arguments enter custody from this plane's own plain tree (`{}` when absent): the
-        // guarantee starts at `InvokeReq` (DES-SONIC-WIPE r3 B-C1; plane-mcp#25 moves it to
-        // `from_secure`).
-        arguments: match params.get("arguments") {
-            Some(arguments) => SecretJson::from_public(arguments),
-            None => SecretJson::from_public(&Value::new_object()),
+/// One turn of the conversation: its text, then its author (key order).
+#[derive(Serialize)]
+struct Turn<'a> {
+    content: std::borrow::Cow<'a, str>,
+    role: &'static str,
+}
+
+/// The invocation's turns as a JSON array.
+struct Turns<'a>(&'a InvokeReq);
+
+impl Serialize for Turns<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let content = self.0.content();
+        let mut seq = serializer.serialize_seq(Some(content.len()))?;
+        for item in content.iter() {
+            seq.serialize_element(&Turn {
+                content: item.screenable_text(),
+                role: item.author(),
+            })?;
         }
-        .ok()?,
+        seq.end()
+    }
+}
+
+/// The `CONVERSATION` JSON: `{"messages": [{"content", "role"}]}`.
+#[derive(Serialize)]
+struct Conversation<'a> {
+    messages: Turns<'a>,
+}
+
+/// `f` over the projection of a `tools/call`'s `params` and its conversation JSON; `None` when they
+/// name no tool. The conversation is the call's arguments as text: it is written into a wiping
+/// buffer made for this projection, wiped and released when `f` returns.
+pub(crate) fn project<R>(
+    params: &crate::raw::Raw,
+    f: impl FnOnce(&Projection, &[u8]) -> R,
+) -> Option<R> {
+    // The arguments enter custody as the bytes the request's params hold them as (`{}` when absent),
+    // the bytes `from_public` wrote from the tree: the guarantee starts at `InvokeReq`
+    // (DES-SONIC-WIPE r3 B-C1; plane-mcp#25 moves the copy in the params under custody too).
+    let written = params.as_bytes();
+    let arguments: &[u8] =
+        crate::codec::wire_json::at(written, "/arguments").map_or(b"{}", |span| span.of(written));
+    let mut custody = busbar_contract::secure::SecureVec::default();
+    std::io::Write::write_all(&mut custody, arguments).ok()?;
+    let invocation = InvokeReq {
+        tool: crate::cold::owned!("{}", params.text_at("/name")?),
+        arguments: SecretJson::from_secure(custody).ok()?,
         extra: Default::default(),
     };
     let shape = invocation.shape();
-    let turns: Vec<Value> = invocation
-        .content()
-        .iter()
-        .map(|item| json!({ "role": item.author(), "content": item.screenable_text() }))
-        .collect();
-    Some(Projection {
+    let projection = Projection {
         total_chars: u64::try_from(shape.text_chars).unwrap_or(u64::MAX),
         messages: u64::try_from(shape.turn_count).unwrap_or(u64::MAX),
         tools: u64::try_from(shape.tool_count).unwrap_or(u64::MAX),
         system_chars: u64::try_from(shape.system_chars).unwrap_or(u64::MAX),
-        conversation: json::to_vec(&json!({ "messages": turns })).ok()?,
-    })
+    };
+    let mut conversation = busbar_contract::secure::SecureVec::default();
+    busbar_contract::json::to_writer(
+        &mut conversation,
+        &Conversation {
+            messages: Turns(&invocation),
+        },
+    )
+    .ok()?;
+    Some(f(&projection, &conversation))
 }

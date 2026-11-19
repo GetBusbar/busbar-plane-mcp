@@ -15,11 +15,12 @@
 //! The `Plane` impl (`session`) drives these between its intents.
 
 use busbar_contract::ids::OpClassId;
-use busbar_contract::json::{json, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, ConnectAns};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
+use serde::Serialize;
 
+use crate::raw::Raw;
 use crate::tool_ops::{
     OP_CONNECTION_AUTHORIZE, OP_CONNECTION_CALLBACK, OP_CONNECTION_DISCOVER, OP_CONNECTION_REFRESH,
     OP_CONNECTION_REVOKE,
@@ -115,13 +116,12 @@ impl Denied {
 /// The server a verb names, when it is one the plane holds as caller-mode (`connectable`) and the caller is
 /// authenticated. Checked before anything is asked of core.
 pub(crate) fn precheck<'a>(
-    params: Option<&'a Value>,
+    params: Option<&'a crate::raw::Raw>,
     connectable: bool,
     principal: &str,
-) -> Result<&'a str, Denied> {
+) -> Result<std::borrow::Cow<'a, str>, Denied> {
     let server = params
-        .and_then(|p| p.get("server"))
-        .and_then(Value::as_str)
+        .and_then(|p| p.text_at("/server"))
         .ok_or(Denied::NoServer)?;
     if !connectable {
         return Err(Denied::NotConnectable);
@@ -134,13 +134,15 @@ pub(crate) fn precheck<'a>(
 
 /// What the grant check and the request leave: the member must be granted to the caller, and authorizing needs
 /// the caller's explicit consent.
-pub(crate) fn after_grant(verb: Verb, params: Option<&Value>, granted: bool) -> Result<(), Denied> {
+pub(crate) fn after_grant(
+    verb: Verb,
+    params: Option<&crate::raw::Raw>,
+    granted: bool,
+) -> Result<(), Denied> {
     if !granted {
         return Err(Denied::NotGranted);
     }
-    let consent = params
-        .and_then(|p| p.get("consent"))
-        .and_then(Value::as_bool);
+    let consent = params.and_then(|p| p.bool_at("/consent"));
     if verb == Verb::Begin && consent != Some(true) {
         return Err(Denied::NoConsent);
     }
@@ -148,22 +150,22 @@ pub(crate) fn after_grant(verb: Verb, params: Option<&Value>, granted: bool) -> 
 }
 
 /// The `CONNECT` tail: the configured upstream's name, and nothing a caller wrote.
-pub(crate) fn request_tail(server: &str) -> Result<Vec<u8>, Fail> {
+pub(crate) fn request_tail(server: &str) -> Result<Reply, Fail> {
     let mut tail = Reply::new();
     tail.put_text(tag::CN_UPSTREAM, server)?;
-    Ok(tail.as_bytes().to_vec())
+    Ok(tail)
 }
 
 /// Core's answer to one `CONNECT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Answered {
+pub(crate) struct Answered<'a> {
     pub state: u32,
     /// BEGIN: where to send the caller.
-    pub url: Option<String>,
+    pub url: Option<&'a str>,
 }
 
 /// The answer to `check` in a `P_CONNECT` piece.
-pub(crate) fn read_answer(bytes: &[u8], check: u32) -> Option<Answered> {
+pub(crate) fn read_answer(bytes: &[u8], check: u32) -> Option<Answered<'_>> {
     Records::new(bytes).flatten().find_map(|rec| {
         if rec.tag != tag::CONNECT_ANS {
             return None;
@@ -172,10 +174,7 @@ pub(crate) fn read_answer(bytes: &[u8], check: u32) -> Option<Answered> {
         if head.check != check {
             return None;
         }
-        let url = std::str::from_utf8(tail)
-            .ok()
-            .filter(|u| !u.is_empty())
-            .map(str::to_owned);
+        let url = std::str::from_utf8(tail).ok().filter(|u| !u.is_empty());
         Some(Answered {
             state: head.state,
             url,
@@ -187,9 +186,9 @@ pub(crate) fn read_answer(bytes: &[u8], check: u32) -> Option<Answered> {
 /// registration, whose issuer, resource and scopes are what the redirect's consent names.
 pub(crate) fn outcome(
     verb: Verb,
-    answered: &Answered,
+    answered: &Answered<'_>,
     oauth: Option<&McpOAuthCfg>,
-) -> Result<Value, Denied> {
+) -> Result<Raw, Denied> {
     match verb {
         Verb::Begin => {
             if answered.state == plane::CONN_REFUSED {
@@ -198,20 +197,15 @@ pub(crate) fn outcome(
             if answered.state == plane::CONN_READY {
                 return Err(Denied::Connected);
             }
-            let url = answered.url.as_deref().ok_or(Denied::HostRefused)?;
-            Ok(match oauth {
-                Some(o) => json!({
-                    "authorization_url": url,
-                    "issuer": o.issuer,
-                    "resource": o.resource,
-                    "scopes": o.scopes,
-                }),
-                None => json!({ "authorization_url": url }),
-            })
+            let url = answered.url.ok_or(Denied::HostRefused)?;
+            Ok(Raw::of(&Authorization {
+                authorization_url: url,
+                consent: oauth.map(Consent::of),
+            }))
         }
         Verb::Status => {
             if answered.state == plane::CONN_READY {
-                Ok(json!({ "discovered": true }))
+                Ok(Raw::of(&Discovered { discovered: true }))
             } else {
                 Err(Denied::Absent)
             }
@@ -220,7 +214,7 @@ pub(crate) fn outcome(
             if answered.state == plane::CONN_REFUSED {
                 return Err(Denied::HostRefused);
             }
-            Ok(json!({ "revoked": true }))
+            Ok(Raw::of(&Revoked { revoked: true }))
         }
         Verb::Callback => match answered.state {
             plane::CONN_READY => Ok(active(oauth)),
@@ -239,14 +233,56 @@ pub(crate) fn outcome(
 
 /// The public view of a connection core holds live: its status and, when the member registered one, the
 /// consent it was granted under. No credential, expiry or revision: those are core's.
-fn active(oauth: Option<&McpOAuthCfg>) -> Value {
-    match oauth {
-        Some(o) => json!({
-            "status": "active",
-            "issuer": o.issuer,
-            "resource": o.resource,
-            "scopes": o.scopes,
-        }),
-        None => json!({ "status": "active" }),
+fn active(oauth: Option<&McpOAuthCfg>) -> Raw {
+    Raw::of(&Active {
+        consent: oauth.map(Consent::of),
+        status: "active",
+    })
+}
+
+/// The consent a connection was granted under: the member's registered issuer, resource and scopes.
+#[derive(Serialize)]
+struct Consent<'a> {
+    issuer: &'a str,
+    resource: &'a str,
+    scopes: &'a std::collections::BTreeSet<String>,
+}
+
+impl<'a> Consent<'a> {
+    fn of(oauth: &'a McpOAuthCfg) -> Self {
+        Self {
+            issuer: &oauth.issuer,
+            resource: &oauth.resource,
+            scopes: &oauth.scopes,
+        }
     }
+}
+
+/// `connections/authorize`'s result: the redirect, then the consent (its members flattened in, in
+/// key order: `authorization_url` sorts before `issuer`).
+#[derive(Serialize)]
+struct Authorization<'a> {
+    authorization_url: &'a str,
+    #[serde(flatten)]
+    consent: Option<Consent<'a>>,
+}
+
+/// `connections/discover`'s result.
+#[derive(Serialize)]
+struct Discovered {
+    discovered: bool,
+}
+
+/// `connections/revoke`'s result.
+#[derive(Serialize)]
+struct Revoked {
+    revoked: bool,
+}
+
+/// A live connection's public view: the consent members, then `status` (`status` sorts last).
+#[derive(Serialize)]
+struct Active<'a> {
+    #[serde(flatten)]
+    consent: Option<Consent<'a>>,
+    status: &'static str,
 }

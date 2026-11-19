@@ -2,7 +2,44 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_contract::json::json;
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+
+/// The tests keep their trees; these adapters hand the functions their bytes.
+fn classify_post(body: &Value, session: Option<&str>, at: Option<&str>) -> PostKind {
+    super::classify_post(&crate::codec::json(body), session, at)
+}
+
+fn initialize_result(discovery: &Value, revision: Revision) -> Value {
+    super::initialize_result(&crate::codec::json(discovery), revision).to_value()
+}
+
+fn validate_param_annotations(schema: Option<&Value>) -> Result<(), &'static str> {
+    super::validate_param_annotations(schema.map(Raw::of).as_ref())
+}
+
+fn param_mirror(schema: Option<&Value>, arguments: Option<&Raw>) -> Vec<(String, String)> {
+    let mut mirror = Vec::new();
+    super::param_mirror(schema.map(Raw::of).as_ref(), arguments, |suffix, text| {
+        let mut value = String::new();
+        crate::client::jsonrpc::write_sentinel(&mut value, text);
+        mirror.push((format!("mcp-param-{suffix}").to_ascii_lowercase(), value));
+    });
+    mirror
+}
+
+/// A result lowered as an answer is: whether it can be, and what it becomes.
+fn lower_result(result: &mut Value) -> bool {
+    let answer = crate::codec::json(&json!({"id": 1, "result": result.clone()}));
+    let mut out = Vec::new();
+    match super::lower_answer(&answer, &mut out) {
+        Some(Lowered::Inexpressible) => false,
+        Some(Lowered::Spliced) => {
+            *result = crate::codec::wire_json::parse(&out).unwrap()["result"].clone();
+            true
+        }
+        _ => true,
+    }
+}
 
 #[test]
 fn event_frames_normalize_each_sse_line_ending() {
@@ -97,12 +134,19 @@ fn red_no_stateless_only_method_reaches_a_session_client() {
     }
 }
 
+/// The fields a body implies, as rows.
+fn fields_of(body: &busbar_contract::json::Value) -> Vec<(String, String)> {
+    let mut out = crate::client::jsonrpc::Headers::default();
+    crate::codec::mirrored(&crate::codec::json(body), &mut out);
+    out.into_rows()
+}
+
 #[test]
 fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
-    let mut m = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+    let m = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"echo","arguments":{},"_meta":{"progressToken":7}}});
-    assert_eq!(raise(&mut m), Some(()));
-    let mirror = crate::codec::mirrored(&m);
+    let m = raise(&Raw::of(&m)).expect("raised").to_value();
+    let mirror = fields_of(&m);
     let get = |n: &str| mirror.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     assert_eq!(get("mcp-protocol-version"), Some("2026-07-28"));
     assert_eq!(get("mcp-method"), Some("tools/call"));
@@ -112,15 +156,13 @@ fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
     assert_eq!(meta[META_CLIENT_CAPABILITIES], json!({}));
     assert_eq!(meta["progressToken"], 7, "the client's own _meta survives");
 
-    let mut bare = json!({"jsonrpc":"2.0","id":4,"method":"tools/list"});
-    assert_eq!(raise(&mut bare), Some(()));
-    assert!(crate::codec::mirrored(&bare)
-        .iter()
-        .all(|(k, _)| k != "mcp-name"));
+    let bare = json!({"jsonrpc":"2.0","id":4,"method":"tools/list"});
+    let bare = raise(&Raw::of(&bare)).expect("raised").to_value();
+    assert!(fields_of(&bare).iter().all(|(k, _)| k != "mcp-name"));
     assert!(bare["params"]["_meta"].is_object());
 
-    let mut bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":[1]});
-    assert_eq!(raise(&mut bad), None);
+    let bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":[1]});
+    assert_eq!(raise(&Raw::of(&bad)), None);
 }
 
 #[test]
@@ -203,7 +245,7 @@ fn the_param_mirror_names_every_annotated_string_integer_and_boolean_argument() 
     }});
     let args = json!({"region":"eu-west","count":3,"dry":false,"ratio":0.5,"note":"n",
         "opts":{"zone":"b"}});
-    let mut mirror = param_mirror(Some(&schema), Some(&args));
+    let mut mirror = param_mirror(Some(&schema), Some(&crate::raw::Raw::of(&args)));
     mirror.sort();
     assert_eq!(
         mirror,
@@ -214,7 +256,7 @@ fn the_param_mirror_names_every_annotated_string_integer_and_boolean_argument() 
             ("mcp-param-zone".to_string(), "b".to_string()),
         ]
     );
-    assert!(param_mirror(None, Some(&args)).is_empty());
+    assert!(param_mirror(None, Some(&crate::raw::Raw::of(&args))).is_empty());
     assert!(param_mirror(Some(&schema), None).is_empty());
 }
 
@@ -224,7 +266,8 @@ fn the_param_mirror_names_every_annotated_string_integer_and_boolean_argument() 
 #[test]
 fn lowering_an_answer_splices_its_own_bytes() {
     let plain = br#"{"id":1,"result":{"z":1.0,"a":1e3}}"#;
-    assert_eq!(lower_answer(plain), Some(Lowered::Unchanged));
+    let mut out = Vec::new();
+    assert_eq!(lower_answer(plain, &mut out), Some(Lowered::Unchanged));
     let cases: &[(&str, &str)] = &[
         (
             r#"{"id":1,"result":{"resultType":"complete","z":1.0,"a":1e3}}"#,
@@ -249,16 +292,20 @@ fn lowering_an_answer_splices_its_own_bytes() {
     ];
     for (given, lowered) in cases {
         assert_eq!(
-            lower_answer(given.as_bytes()),
-            Some(Lowered::Spliced(lowered.as_bytes().to_vec())),
+            lower_answer(given.as_bytes(), &mut out),
+            Some(Lowered::Spliced),
             "{given}"
         );
+        assert_eq!(out, lowered.as_bytes(), "{given}");
     }
     assert_eq!(
-        lower_answer(br#"{"id":1,"result":{"resultType":"input_required"}}"#),
+        lower_answer(
+            br#"{"id":1,"result":{"resultType":"input_required"}}"#,
+            &mut out,
+        ),
         Some(Lowered::Inexpressible)
     );
-    assert_eq!(lower_answer(b"not json"), None);
+    assert_eq!(lower_answer(b"not json", &mut out), None);
 }
 /// M3-1: a bare CR is JSON whitespace, and every event-stream reader ends a line at one; a frame
 /// splits on CR, LF and CRLF alike, so no `data:` line carries a CR.

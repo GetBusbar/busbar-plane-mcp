@@ -241,16 +241,25 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
 #[test]
 fn a_notification_and_a_client_response_are_accepted_and_ping_is_empty() {
     let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    assert_eq!(step(Some(note), false), Step::Accepted);
+    assert_eq!(
+        step(Some(crate::raw::Raw::of(&note)), false),
+        Step::Accepted
+    );
     let response = json!({"jsonrpc": "2.0", "id": 9, "result": {}});
-    assert_eq!(step(Some(response), false), Step::Accepted);
+    assert_eq!(
+        step(Some(crate::raw::Raw::of(&response)), false),
+        Step::Accepted
+    );
     let ping = json!({"jsonrpc": "2.0", "id": 4, "method": "ping"});
-    assert_eq!(step(Some(ping), false), Step::Ping(json!(4)));
+    assert_eq!(
+        step(Some(crate::raw::Raw::of(&ping)), false),
+        Step::Ping(json!(4))
+    );
 }
 
 #[test]
 fn a_dispatched_message_is_raised_into_the_stateless_shape() {
-    let Step::Dispatch(raised) = step(Some(list()), false) else {
+    let Step::Dispatch(raised) = step(Some(crate::raw::Raw::of(&list())), false) else {
         panic!("tools/list is dispatched");
     };
     assert_eq!(
@@ -273,17 +282,17 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
 fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize_is_the_handshake()
 {
     let discover = json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover"});
-    let Step::Refuse(refusal) = step(Some(discover), false) else {
+    let Step::Refuse(refusal) = step(Some(crate::raw::Raw::of(&discover)), false) else {
         panic!("not a session method");
     };
     assert_eq!(refusal.code, crate::codec::CODE_METHOD_NOT_FOUND);
     // initialize inside an endpoint session is not the handshake again.
     assert!(matches!(
-        step(Some(init("2025-06-18")), false),
+        step(Some(crate::raw::Raw::of(&init("2025-06-18"))), false),
         Step::Refuse(_)
     ));
     assert_eq!(
-        step(Some(init("2024-11-05")), true),
+        step(Some(crate::raw::Raw::of(&init("2024-11-05"))), true),
         Step::Initialize { id: json!(1) }
     );
     assert!(matches!(step(None, false), Step::Refuse(r) if r.status == STATUS_BAD_REQUEST));
@@ -366,13 +375,23 @@ fn initialize_answers_the_revision_asked_for_in_the_session_shape() {
         &Value::new(),
         &crate::tests::everyone,
     );
-    let answer = initialize_answer(&json!(1), &discovery, Revision::R2025_06_18).expect("a result");
+    let answer = initialize_answer(
+        &crate::raw::Raw::of(&json!(1)),
+        &discovery,
+        Revision::R2025_06_18,
+    )
+    .expect("a result");
     let body: Value = busbar_contract::json::parse(&answer).expect("json");
     assert_eq!(body["id"], json!(1));
     assert_eq!(body["result"]["protocolVersion"], json!("2025-06-18"));
     assert!(body["result"]["capabilities"]["tools"].is_object());
     assert!(body["result"].get("resultType").is_none());
-    assert!(initialize_answer(&json!(1), b"{\"error\":{}}", Revision::R2025_06_18).is_none());
+    assert!(initialize_answer(
+        &crate::raw::Raw::of(&json!(1)),
+        b"{\"error\":{}}",
+        Revision::R2025_06_18
+    )
+    .is_none());
 }
 
 #[test]
@@ -400,9 +419,9 @@ fn a_result_no_session_revision_can_carry_becomes_an_error() {
 fn a_malformed_message_keeps_its_refusal_status_and_other_answers_are_200() {
     let malformed = crate::tool_arrival::Refusal {
         status: 400,
-        id: Some(json!(3)),
+        id: Some(crate::raw::Raw::of(&json!(3))),
         code: crate::codec::CODE_INVALID_REQUEST,
-        message: "bad".to_owned(),
+        message: "bad".into(),
         data: None,
     };
     assert_eq!(lowered(400, &malformed.body()).0, 400);
@@ -417,11 +436,11 @@ fn a_malformed_message_keeps_its_refusal_status_and_other_answers_are_200() {
 #[test]
 fn the_legacy_stream_opens_with_the_endpoint_event_and_carries_answers_as_message_events() {
     assert_eq!(
-        opening_event("/mcp", ID),
+        opening_event("/mcp", ID, |b| String::from_utf8_lossy(b).into_owned()),
         format!("event: endpoint\ndata: /mcp?sessionId={ID}\n\n")
     );
     assert_eq!(
-        message_event(br#"{"id":7}"#),
+        message_event(br#"{"id":7}"#, |b| String::from_utf8_lossy(b).into_owned()),
         "event: message\ndata: {\"id\":7}\n\n"
     );
 }
@@ -442,20 +461,20 @@ fn mailbox_keys_order_by_the_clock_then_the_sequence() {
 fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declared() {
     let caps = busbar_contract::json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
     let mut rec = SessionRec::new(Revision::R2025_11_25, false);
-    rec.caps = Some(caps.clone());
+    rec.caps = Some(crate::raw::Raw::of(&caps));
     assert_eq!(SessionRec::decode(&rec.encode()), Some(rec.clone()));
     let older = br#"{"v":"2025-11-25"}"#;
     assert_eq!(SessionRec::decode(older).and_then(|r| r.caps), None);
 
     let mut call = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
-    with_session_caps(&mut call, &caps);
+    with_session_caps(&mut call, &crate::raw::Raw::of(&caps));
     assert_eq!(
         call["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         caps
     );
     let mut bare =
         busbar_contract::json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
-    with_session_caps(&mut bare, &caps);
+    with_session_caps(&mut bare, &crate::raw::Raw::of(&caps));
     assert_eq!(
         bare["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         caps
@@ -466,13 +485,13 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
     let mut declared = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": {"name": "fs_read", "_meta": {}}});
     declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES] = own.clone();
-    with_session_caps(&mut declared, &caps);
+    with_session_caps(&mut declared, &crate::raw::Raw::of(&caps));
     assert_eq!(
         declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         own
     );
     // A response from the client carries no method and is left as it is.
     let mut reply = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
-    with_session_caps(&mut reply, &caps);
+    with_session_caps(&mut reply, &crate::raw::Raw::of(&caps));
     assert!(reply.get("params").is_none());
 }

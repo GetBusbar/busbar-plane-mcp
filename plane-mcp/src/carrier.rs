@@ -23,9 +23,9 @@
 //! it is, never evicting another's.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use busbar_contract::json::{json, JsonValueTrait as _, Value};
+use busbar_contract::json::{json, Value};
 
 use crate::catalogue::Catalogue;
 use crate::line::{self, LiveAsk, Reply};
@@ -48,7 +48,7 @@ struct Subscription {
     id: u64,
     listen: Box<Listen>,
     /// The grants it watches under, `kind:name` -> granted: its opening's, then each round its watcher read.
-    grants: BTreeMap<String, bool>,
+    grants: Arc<crate::session::Grants>,
     /// The tools the trust book held quarantined or changed when its watcher last asked.
     hidden: BTreeSet<(String, String)>,
     /// Whether its caller's permission still stood when its watcher last asked.
@@ -127,7 +127,7 @@ impl Carriers {
     pub fn liven(
         &self,
         id: u64,
-        (original, fallback, round): (Value, Vec<u8>, u32),
+        (original, fallback, round): (crate::raw::Raw, Vec<u8>, u32),
         result: &Value,
         now_ns: u64,
     ) -> Option<Vec<u8>> {
@@ -185,21 +185,11 @@ impl Carriers {
         let key = line::id_key(request);
         self.peek(id, |c| {
             let before = c.asks.len();
-            c.asks.retain(|_, ask| {
-                ask.original
-                    .get("id")
-                    .is_none_or(|i| line::id_key(i) != key)
-            });
+            c.asks
+                .retain(|_, ask| ask.request.as_ref().is_none_or(|k| *k != key));
             c.asks.len() != before
         })
         .unwrap_or(false)
-    }
-
-    /// Hold a subscription on carrier `id`, entitled under `grants`. Whether it was held.
-    #[must_use]
-    pub fn subscribe(&self, id: u64, listen: Box<Listen>, grants: BTreeMap<String, bool>) -> bool {
-        self.subscribe_watched(id, listen, grants, BTreeSet::new())
-            .is_some()
     }
 
     /// Hold a subscription on carrier `id`, entitled under `grants` and hiding `hidden` (the trust book's
@@ -209,7 +199,7 @@ impl Carriers {
         &self,
         id: u64,
         listen: Box<Listen>,
-        grants: BTreeMap<String, bool>,
+        grants: Arc<crate::session::Grants>,
         hidden: BTreeSet<(String, String)>,
     ) -> Option<u64> {
         self.make(id, |c| {
@@ -236,7 +226,7 @@ impl Carriers {
         &self,
         id: u64,
         sub: u64,
-        grants: BTreeMap<String, bool>,
+        grants: Arc<crate::session::Grants>,
         hidden: BTreeSet<(String, String)>,
         standing: Standing,
     ) -> bool {
@@ -279,32 +269,28 @@ impl Carriers {
             let mut pings = 0;
             carrier.subs.retain_mut(|sub| {
                 let grants = sub.grants.clone();
-                let admit = move |kind: &str, name: &str| {
-                    grants
-                        .get(&format!("{kind}:{name}"))
-                        .copied()
-                        .unwrap_or(false)
-                };
+                let admit =
+                    move |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
                 let held_hidden = sub.hidden.clone();
                 let hides = |entry: &crate::catalogue::ToolEntry| {
                     hidden(entry)
-                        || held_hidden.contains(&(entry.server.clone(), entry.tool.clone()))
+                        || held_hidden.contains(&(entry.server.to_string(), entry.tool.clone()))
                 };
                 let standing = sub.standing.clone();
                 match sub
                     .listen
                     .step_visible(catalogue, &admit, &hides, &standing, &[], now_ns)
                 {
-                    Step::Frames(frames) => {
-                        lines.extend(frames.iter().map(crate::codec::json));
+                    Step::Frames => {
+                        lines.extend(sub.listen.frames().iter().map(crate::codec::json));
                         true
                     }
                     Step::Keepalive => {
                         pings += 1;
                         true
                     }
-                    Step::End(frames) => {
-                        lines.extend(frames.iter().map(crate::codec::json));
+                    Step::End => {
+                        lines.extend(sub.listen.frames().iter().map(crate::codec::json));
                         false
                     }
                     Step::Quiet => true,

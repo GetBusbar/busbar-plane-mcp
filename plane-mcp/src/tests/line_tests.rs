@@ -86,7 +86,8 @@ fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_t
         },
         "requestState": "sealed"
     });
-    let mut ask = LiveAsk::of(original, b"{}".to_vec(), &result, 0).expect("a round");
+    let mut ask =
+        LiveAsk::of(crate::raw::Raw::of(&original), b"{}".to_vec(), &result, 0).expect("a round");
     let first: Value =
         busbar_contract::json::parse(&ask.issue(10).expect("the first ask")).unwrap();
     assert_eq!(first["id"], "busbar:10");
@@ -108,7 +109,7 @@ fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_t
 
     let no_state =
         json!({ "resultType": "input_required", "inputRequests": { "a": { "method": "m" } } });
-    assert!(LiveAsk::of(json!({}), Vec::new(), &no_state, 0).is_none());
+    assert!(LiveAsk::of(crate::raw::Raw::of(&json!({})), Vec::new(), &no_state, 0).is_none());
 }
 
 #[test]
@@ -126,7 +127,8 @@ fn a_live_ask_lapses_at_its_timeout() {
         "inputRequests": { "a": { "method": "roots/list", "params": {} } },
         "requestState": "sealed"
     });
-    let mut ask = LiveAsk::of(json!({}), b"{}".to_vec(), &result, 0).expect("a round");
+    let mut ask =
+        LiveAsk::of(crate::raw::Raw::of(&json!({})), b"{}".to_vec(), &result, 0).expect("a round");
     ask.issue(1).expect("the ask");
     assert!(!ask.lapsed(u64::MAX), "an ask never armed has no deadline");
     ask.arm(1_000);
@@ -152,7 +154,13 @@ fn initialize_negotiates_a_session_revision() {
 #[test]
 fn an_upstream_ask_without_params_remains_without_params() {
     let result = json!({"inputRequests":{"a":{"method":"roots/list"}},"requestState":"sealed"});
-    let mut live = LiveAsk::of(json!({"params":{}}), b"{}".to_vec(), &result, 0).unwrap();
+    let mut live = LiveAsk::of(
+        crate::raw::Raw::of(&json!({"params":{}})),
+        b"{}".to_vec(),
+        &result,
+        0,
+    )
+    .unwrap();
     let request: Value = busbar_contract::json::parse(&live.issue(1).unwrap()).unwrap();
     assert_eq!(request["method"], "roots/list");
     assert!(
@@ -160,7 +168,13 @@ fn an_upstream_ask_without_params_remains_without_params() {
         "absent params is not params:null: {request}"
     );
     let explicit = json!({"inputRequests":{"a":{"method":"roots/list","params":null}},"requestState":"sealed"});
-    let mut live = LiveAsk::of(json!({"params":{}}), Vec::new(), &explicit, 0).unwrap();
+    let mut live = LiveAsk::of(
+        crate::raw::Raw::of(&json!({"params":{}})),
+        Vec::new(),
+        &explicit,
+        0,
+    )
+    .unwrap();
     let request: Value = busbar_contract::json::parse(&live.issue(2).unwrap()).unwrap();
     assert_eq!(request.get("params"), Some(&Value::new()));
 }

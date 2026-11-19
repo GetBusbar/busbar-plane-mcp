@@ -23,7 +23,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane;
@@ -71,7 +70,7 @@ pub(crate) struct LineWatch {
 }
 
 /// One frame of the stream: a `message` event.
-pub(crate) fn sse(frame: &Value) -> Vec<u8> {
+pub(crate) fn sse(frame: &impl serde::Serialize) -> Vec<u8> {
     let mut out = b"event: message\ndata: ".to_vec();
     out.extend_from_slice(&crate::codec::json(frame));
     out.extend_from_slice(b"\n\n");
@@ -81,7 +80,7 @@ pub(crate) fn sse(frame: &Value) -> Vec<u8> {
 /// Whether the trust book's verdict on a tool, as `trusted` holds it, hides the tool from a listing.
 fn hides(trusted: &BTreeMap<(String, String), u64>, entry: &ToolEntry) -> bool {
     trusted
-        .get(&(entry.server.clone(), entry.tool.clone()))
+        .get(&(entry.server.to_string(), entry.tool.clone()))
         .is_some_and(|verdict| crate::admin::hides(*verdict))
 }
 
@@ -106,30 +105,25 @@ impl Mcp {
             return Ok(());
         };
         let grants = s.entitled.clone();
-        let admit = |kind: &str, name: &str| {
-            grants
-                .get(&format!("{kind}:{name}"))
-                .copied()
-                .unwrap_or(false)
-        };
+        let admit = |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
         let trusted = s.trusted.clone();
         let hidden = |entry: &ToolEntry| hides(&trusted, entry);
         let now = h.mono_ns();
         let servers = self.watchable(&grants);
         let entitled = |uri: &str| servers.get(uri).is_some_and(Option::is_some);
-        let mut listen = match Listen::open(s.params.as_ref(), id.clone(), now, entitled) {
+        let mut listen = match Listen::open(s.params.as_ref(), &id, now, entitled) {
             Ok(listen) => Box::new(listen),
-            Err(refusal) => return s.answer(out, 400, &crate::codec::json(&refusal)),
+            Err(refusal) => return s.answer(out, 400, refusal.as_bytes()),
         };
-        let Step::Frames(frames) =
+        let Step::Frames =
             listen.step_visible(&self.catalogue, &admit, &hidden, &Standing::Live, &[], now)
         else {
             return Ok(());
         };
-        let acknowledgement = frames.first().cloned().unwrap_or_default();
+        let acknowledgement = listen.frames().first().cloned().unwrap_or_default();
         if s.line {
             let watches_tools = listen.watches_tools();
-            let had_grants = grants.values().any(|granted| *granted);
+            let had_grants = crate::session::any_granted(&grants);
             let Some(sub) =
                 self.carriers
                     .subscribe_watched(s.carrier, listen, grants, hidden_set(&s.trusted))
@@ -138,12 +132,12 @@ impl Mcp {
                     status: 429,
                     id: Some(id),
                     code: crate::codec::CODE_REFUSED,
-                    message: "this carrier holds the most subscriptions it may".to_owned(),
+                    message: "this carrier holds the most subscriptions it may".into(),
                     data: None,
                 };
                 return s.refuse(out, &refusal);
             };
-            s.answer(out, 200, &crate::codec::json(&acknowledgement))?;
+            s.answer(out, 200, acknowledgement.as_bytes())?;
             // The line's session stays as the subscription's watcher, for as long as the subscription can live.
             wire::detach(out, MAX_LIFETIME_NS / 1_000_000_000 + 5, "")?;
             wire::wake_at(out, now.saturating_add(POLL_NS))?;
@@ -189,7 +183,7 @@ impl Mcp {
         s.listen = Some(ListenCall {
             listen,
             _slot: slot,
-            had_grants: grants.values().any(|granted| *granted),
+            had_grants: crate::session::any_granted(&grants),
             servers: watched,
             updates: Vec::new(),
         });
@@ -213,18 +207,21 @@ impl Mcp {
             return wire::finish(out);
         }
         if flags & plane::P_SIGNAL != 0 && flags & plane::P_TEXT != 0 {
-            let uri = crate::codec::wire_json::parse(bytes).ok().and_then(|m| {
-                json::pointer(&m, "/params/uri")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-            if let Some((uri, server)) =
-                uri.and_then(|u| l.servers.get(&u).cloned().map(|server| (u, server)))
-            {
+            let uri = busbar_contract::abi::sdk::body::read_raw(bytes, "/params/uri")
+                .and_then(crate::checks::text_of);
+            if let Some((uri, server)) = uri.and_then(|u| {
+                let server = l.servers.get(&*u)?;
+                Some((u, server))
+            }) {
+                let heard = (crate::cold::text(server), crate::cold::text(&uri));
                 if l.updates.len() >= MAX_HELD_UPDATES {
-                    l.updates.remove(0);
+                    l.updates.rotate_left(1);
+                    if let Some(oldest) = l.updates.last_mut() {
+                        *oldest = heard;
+                    }
+                } else {
+                    l.updates.push(heard);
                 }
-                l.updates.push((server, uri));
             }
         }
         if flags & plane::P_TIMER == 0 {
@@ -237,18 +234,13 @@ impl Mcp {
         }
         let grants = s.entitled.clone();
         let trusted = s.trusted.clone();
-        let admit = |kind: &str, name: &str| {
-            grants
-                .get(&format!("{kind}:{name}"))
-                .copied()
-                .unwrap_or(false)
-        };
+        let admit = |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
         let hidden = |entry: &ToolEntry| hides(&trusted, entry);
         let principal = s.principal.clone();
         let Some(l) = s.listen.as_mut() else {
             return Ok(());
         };
-        l.had_grants |= grants.values().any(|granted| *granted);
+        l.had_grants |= crate::session::any_granted(&grants);
         let standing = crate::held::standing(l.had_grants, &principal, &grants);
         let updates = std::mem::take(&mut l.updates);
         let step =
@@ -256,15 +248,15 @@ impl Mcp {
                 .step_visible(&self.catalogue, &admit, &hidden, &standing, &updates, now);
         let watches_tools = l.listen.watches_tools();
         match step {
-            Step::Frames(frames) => {
-                for frame in &frames {
+            Step::Frames => {
+                for frame in l.listen.frames() {
                     wire::body(out, &sse(frame))?;
                 }
             }
             Step::Keepalive => wire::body(out, b": keepalive\n\n")?,
             Step::Quiet => {}
-            Step::End(frames) => {
-                for frame in &frames {
+            Step::End => {
+                for frame in l.listen.frames() {
                     wire::body(out, &sse(frame))?;
                 }
                 return end_stream(out);
@@ -302,7 +294,7 @@ impl Mcp {
         let Some(w) = s.watch.as_mut() else {
             return Ok(());
         };
-        w.had_grants |= grants.values().any(|granted| *granted);
+        w.had_grants |= crate::session::any_granted(&grants);
         let standing = crate::held::standing(w.had_grants, &principal, &grants);
         let lapsed = standing != Standing::Live;
         let (carrier, sub, watches_tools) = (w.carrier, w.sub, w.watches_tools);

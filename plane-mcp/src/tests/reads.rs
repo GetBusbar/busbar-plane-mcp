@@ -3,7 +3,7 @@
 
 //! `prompts/get` and `resources/read` answer from the section as the served engine does.
 
-use busbar_contract::json::{json, Value};
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::tests::everyone;
@@ -39,6 +39,38 @@ fn catalogue() -> Catalogue {
 
 fn only_fs(kind: &str, name: &str) -> bool {
     (kind == "mcp_server" && name == "fs") || (kind == "mcp_tool" && name.starts_with("fs_"))
+}
+
+/// The three reads and the substitution take `params` as the bytes it is written as; these hand
+/// them a document built with `json!`, written once.
+fn prompt_named<'c>(
+    c: &'c Catalogue,
+    id: &Value,
+    params: Option<&Value>,
+    admit: &impl Fn(&str, &str) -> bool,
+) -> Result<&'c PromptEntry, Refusal> {
+    super::prompt_named(c, id, params.map(Raw::of).as_ref(), admit)
+}
+
+fn prompts_get(
+    prompt: &PromptEntry,
+    id: &Value,
+    params: Option<&Value>,
+) -> Result<Vec<u8>, Refusal> {
+    super::prompts_get(prompt, id, params.map(Raw::of).as_ref())
+}
+
+fn resources_read(
+    c: &Catalogue,
+    id: &Value,
+    params: Option<&Value>,
+    admit: &impl Fn(&str, &str) -> bool,
+) -> Result<Vec<u8>, Refusal> {
+    super::resources_read(c, id, params.map(Raw::of).as_ref(), admit)
+}
+
+fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result<Cow<'t, str>, ()> {
+    super::substitute_arguments(template, params.map(Raw::of).as_ref())
 }
 
 fn read(bytes: Vec<u8>) -> Value {
@@ -117,7 +149,9 @@ fn a_resource_is_read_by_its_own_uri_and_two_reachable_approvals_are_named() {
     assert_eq!((both.status, both.code), (409, -32000));
     assert_eq!(
         both.data,
-        Some(json!({"reason": "resource_ambiguous", "candidates": ["db", "fs"]}))
+        Some(crate::raw::Raw::of(
+            &json!({"reason": "resource_ambiguous", "candidates": ["db", "fs"]})
+        ))
     );
 }
 
@@ -133,7 +167,7 @@ fn a_template_answers_after_the_concrete_approvals_and_contends_like_one() {
     let both = resources_read(&c, &json!(1), Some(&params), &everyone).expect_err("two");
     assert_eq!(both.status, 409);
     assert_eq!(
-        both.data.expect("data")["candidates"],
+        both.data.expect("data").to_value()["candidates"],
         json!(["db_file:///logs/{day}", "fs_file:///logs/{date}"])
     );
 }
@@ -167,16 +201,36 @@ fn nothing_reachable_is_not_found_and_a_missing_uri_is_invalid() {
         absent.message
     );
     assert_eq!(
-        r.data.as_ref().and_then(|d| d.get("uri")),
-        Some(&json!("file:///shared"))
+        r.data
+            .as_ref()
+            .map(crate::raw::Raw::to_value)
+            .and_then(|d| d.get("uri").cloned()),
+        Some(json!("file:///shared"))
     );
     assert_eq!(
-        absent.data.as_ref().and_then(|d| d.get("uri")),
-        Some(&json!("file:///absent"))
+        absent
+            .data
+            .as_ref()
+            .map(crate::raw::Raw::to_value)
+            .and_then(|d| d.get("uri").cloned()),
+        Some(json!("file:///absent"))
     );
     assert_eq!(
-        r.data.as_ref().unwrap().as_object().unwrap().len(),
-        absent.data.as_ref().unwrap().as_object().unwrap().len()
+        r.data
+            .as_ref()
+            .unwrap()
+            .to_value()
+            .as_object()
+            .unwrap()
+            .len(),
+        absent
+            .data
+            .as_ref()
+            .unwrap()
+            .to_value()
+            .as_object()
+            .unwrap()
+            .len()
     );
     let r = resources_read(&c, &json!(1), None, &everyone).expect_err("missing");
     assert_eq!((r.status, r.code), (400, -32602));
@@ -244,10 +298,13 @@ fn absent_and_ungranted_resources_use_current_invalid_params_and_echo_only_reque
         let refused = resources_read(&c, &json!(7), Some(&json!({"uri": uri})), &|_, _| false)
             .expect_err("not exposed");
         assert_eq!((refused.status, refused.code), (404, -32602));
-        assert_eq!(refused.data, Some(json!({"uri": uri})));
+        assert_eq!(
+            refused.data,
+            Some(crate::raw::Raw::of(&json!({"uri": uri})))
+        );
 
         assert_eq!(
-            crate::adapt::lower_answer(&refused.body()),
+            crate::adapt::lower_answer(&refused.body(), &mut Vec::new()),
             Some(crate::adapt::Lowered::Unchanged),
         );
     }

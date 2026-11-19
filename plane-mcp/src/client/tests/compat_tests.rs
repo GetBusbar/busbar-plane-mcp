@@ -2,8 +2,54 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use crate::client::jsonrpc::envelope;
 use busbar_contract::json::json;
+
+fn envelope(
+    url: &str,
+    method: &str,
+    name: Option<&str>,
+    body: Vec<u8>,
+    authorization: Option<&str>,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    crate::client::jsonrpc::envelope(&mut out, url, method, name, body, authorization);
+    out
+}
+
+fn initialize_request(
+    template: &OutboundRequest,
+    url: &str,
+    asked: Revision,
+    client_version: &str,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    super::initialize_request(&mut out, template, url, asked, client_version);
+    out
+}
+
+fn initialized_notification(
+    template: &OutboundRequest,
+    url: &str,
+    revision: Revision,
+    session: Option<&str>,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    super::initialized_notification(&mut out, template, url, revision, session);
+    out
+}
+
+fn lower_request(
+    req: &OutboundRequest,
+    url: &str,
+    revision: Revision,
+    session: Option<&str>,
+    id: Option<u64>,
+) -> OutboundRequest {
+    let mut out = OutboundRequest::default();
+    super::lower_request(&mut out, req, url, revision, session, id);
+    out
+}
+use busbar_contract::json::{JsonValueTrait as _, Value};
 
 #[test]
 fn application_errors_mentioning_sessions_are_not_revision_refusals() {
@@ -361,4 +407,80 @@ fn audit_endpoint_relative_references_and_default_ports() {
 fn a_modern_http_error_without_an_id_still_identifies_the_protocol() {
     let body = br#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"header mismatch"}}"#;
     assert_eq!(stateless_outcome(400, body), StepOutcome::Answered);
+}
+
+/// The handshake busbar issues (an HTTP member's ladder, `initialize_request` then
+/// `initialized_notification`): the request carries its own id, the notification none, both
+/// JSON-RPC 2.0 under the method constants the method inventory counts.
+#[test]
+fn the_handshake_request_carries_its_id_and_the_notification_none() {
+    let init = initialize_request(
+        &stateless_call(),
+        "https://up.example/rpc",
+        Revision::R2025_11_25,
+        "1.6.0",
+    );
+    let body: Value = busbar_contract::json::parse(&init.body).unwrap();
+    assert_eq!(body["jsonrpc"], "2.0");
+    assert_eq!(body["method"], crate::adapt::METHOD_INITIALIZE);
+    assert_eq!(body["id"], INITIALIZE_ID);
+    let done =
+        initialized_notification(&init, "https://up.example/rpc", Revision::R2025_11_25, None);
+    let body: Value = busbar_contract::json::parse(&done.body).unwrap();
+    assert_eq!(body["jsonrpc"], "2.0");
+    assert_eq!(body["method"], crate::adapt::METHOD_INITIALIZED);
+    assert!(
+        body.get("id").is_none(),
+        "a notification carries no `id`: {body}"
+    );
+}
+
+/// The handshake mirrors none of the call's head fields: its template's `Mcp-Method`, `Mcp-Name` and
+/// `Mcp-Param-*` name the call, not the handshake.
+#[test]
+fn the_handshake_mirrors_none_of_the_calls_head_fields() {
+    let mut template = stateless_call();
+    template.headers.push("mcp-param-region", "eu");
+    assert!(header(&template, H_MCP_METHOD).is_some() && header(&template, H_MCP_NAME).is_some());
+    let init = initialize_request(
+        &template,
+        "https://up.example/rpc",
+        Revision::R2025_11_25,
+        "1.6.0",
+    );
+    let done =
+        initialized_notification(&init, "https://up.example/rpc", Revision::R2025_11_25, None);
+    for sent in [&init, &done] {
+        assert_eq!(header(sent, H_MCP_METHOD), None);
+        assert_eq!(header(sent, H_MCP_NAME), None);
+        assert!(!sent
+            .headers
+            .iter()
+            .any(|(k, _)| k.starts_with("mcp-param-")));
+    }
+}
+
+/// The handshake carries the credential the call was planned with, and none when it was planned none.
+#[test]
+fn the_handshake_carries_a_credential_only_when_one_was_planned() {
+    let bare = envelope(
+        "https://up.example/rpc",
+        "tools/call",
+        Some("echo"),
+        crate::codec::json(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{}})),
+        None,
+    );
+    for template in [&bare, &stateless_call()] {
+        let planned = header(template, "authorization").map(str::to_string);
+        let init = initialize_request(
+            template,
+            "https://up.example/rpc",
+            Revision::R2025_11_25,
+            "1.6.0",
+        );
+        let done =
+            initialized_notification(&init, "https://up.example/rpc", Revision::R2025_11_25, None);
+        assert_eq!(header(&init, "authorization").map(str::to_string), planned);
+        assert_eq!(header(&done, "authorization").map(str::to_string), planned);
+    }
 }

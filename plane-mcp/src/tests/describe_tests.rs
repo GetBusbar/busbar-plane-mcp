@@ -170,3 +170,34 @@ fn every_route_states_a_record_that_fits_it() {
     assert!(CHALLENGE.ends_with(&format!("{}\"", crate::tool_claims::DEFAULT_METADATA)));
     assert!(CHALLENGE.bytes().all(|byte| (0x20..0x7f).contains(&byte)));
 }
+
+/// THE TWO OAUTH-STYLE BODIES ARE STORED AS WRITTEN: each constant is exactly the bytes the facade
+/// writes for the `{"error", "error_description"}` object its own words make.
+#[test]
+fn the_stored_oauth_bodies_are_the_bytes_the_facade_writes() {
+    #[derive(serde::Deserialize)]
+    struct Words<'a> {
+        #[serde(borrow)]
+        error: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        error_description: std::borrow::Cow<'a, str>,
+    }
+    for (stored, error) in [
+        (
+            crate::statement::method_not_allowed_body(),
+            "method_not_allowed",
+        ),
+        (crate::statement::forbidden_origin_body(), "invalid_origin"),
+    ] {
+        let words: Words<'_> = busbar_contract::json::parse(stored).expect("a JSON object");
+        assert_eq!(words.error, error);
+        assert_eq!(
+            busbar_contract::json::to_vec(&crate::statement::OAuthError {
+                error: &words.error,
+                error_description: &words.error_description,
+            })
+            .expect("written"),
+            stored
+        );
+    }
+}

@@ -47,15 +47,20 @@ pub(crate) fn one_line(body: &[u8]) -> Cow<'_, [u8]> {
 /// An answer lowered into the revision the carrier negotiated: the answer's own bytes, or, for a result that
 /// revision cannot express, an error under the request's id.
 #[must_use]
-pub(crate) fn lowered<'a>(body: &'a [u8], revision: Revision, id: &Value) -> Cow<'a, [u8]> {
+pub(crate) fn lowered<'a>(
+    body: &'a [u8],
+    revision: Revision,
+    id: &crate::raw::Raw,
+) -> Cow<'a, [u8]> {
     if revision == Revision::R2026_07_28 {
         return Cow::Borrowed(body);
     }
-    match adapt::lower_answer(body) {
+    let mut spliced = Vec::new();
+    match adapt::lower_answer(body, &mut spliced) {
         Some(Lowered::Unchanged) | None => Cow::Borrowed(body),
-        Some(Lowered::Spliced(bytes)) => Cow::Owned(bytes),
+        Some(Lowered::Spliced) => Cow::Owned(spliced),
         Some(Lowered::Inexpressible) => Cow::Owned(busbar_contract::jsonrpc::error_bytes(
-            &crate::codec::json(id),
+            id.as_bytes(),
             crate::codec::CODE_INTERNAL,
             "this result cannot be expressed in the revision this session negotiated",
             None,
@@ -91,7 +96,7 @@ impl Mcp {
                 Live::Retry(retry, round) => {
                     call.live_round = round;
                     call.revision = self.carriers.revision(carrier);
-                    call.original = Some(retry.clone());
+                    call.original = Some(crate::raw::Raw::of(&retry));
                     *message = retry;
                     Ok(false)
                 }
@@ -114,11 +119,13 @@ impl Mcp {
             .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))
             .is_some();
         if let Some(revision) = self.carriers.revision(carrier).filter(|_| !stateless) {
-            if adapt::raise(message).is_some() {
+            if let Some(raised) = adapt::raise(&crate::raw::Raw::of(message)) {
+                // seam (lane D): the raised line as the tree the session lane still reads.
+                *message = raised.to_value();
                 call.revision = Some(revision);
             }
         }
-        call.original = Some(message.clone());
+        call.original = Some(crate::raw::Raw::of(message));
         Ok(false)
     }
 

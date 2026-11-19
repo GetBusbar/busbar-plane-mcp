@@ -21,14 +21,13 @@
 //! and rewrite, the outbound credential, the breaker and the pool walk, the budget and the meter.
 
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 
-use busbar_contract::json::{
-    self, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
+use busbar_contract::abi::sdk::body::read_raw;
 
-use crate::answer::TASKS_EXTENSION_ID;
-use crate::catalogue::{complete, granted, Catalogue, ToolEntry};
-use crate::checks::decode_sentinel;
+use crate::answer::{complete_typed, TASKS_EXTENSION_ID};
+use crate::catalogue::{granted, Catalogue, ToolEntry};
+use crate::checks::{decode_sentinel, elements, member, text_member, text_of};
 use crate::client::jsonrpc::{self as wire, AdvertisedCaps, RpcOutcome};
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::codec::{
@@ -36,6 +35,8 @@ use crate::codec::{
     META_CLIENT_CAPABILITIES,
 };
 use crate::identity::{ServerId, ToolKey};
+use crate::raw::Raw;
+use serde::Serialize;
 
 use crate::tool_arrival::Refusal;
 use crate::tools_config::{
@@ -101,9 +102,9 @@ pub const REASON_ANSWER_UNDECLARED: &str = "caller_ask_answer_undeclared";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallLine {
     /// The server the call resolved to.
-    pub server: String,
+    pub server: std::sync::Arc<str>,
     /// The published tool name, or the name the caller asked for before resolution.
-    pub tool: String,
+    pub tool: std::sync::Arc<str>,
     /// The approved digest the call rode.
     pub tool_digest: String,
     /// `dispatched` or `refused`.
@@ -201,10 +202,9 @@ impl AuditRow {
 impl CallLine {
     /// A refusal before the name resolved: audited as a rejected call of the name asked for.
     fn asked(name: &str, reason: &'static str) -> Self {
-        let tool: String = crate::cold::owned!("{}", name);
         CallLine {
-            server: String::new(),
-            tool,
+            server: std::sync::Arc::from(""),
+            tool: std::sync::Arc::from(name),
             tool_digest: String::new(),
             outcome: vocab::OUTCOME_REFUSED,
             reason: Reason(reason),
@@ -248,23 +248,23 @@ impl CallLine {
 /// A call admitted: the entry it resolved to and the arguments that go upstream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdmittedCall {
-    /// The catalogue entry.
-    pub entry: ToolEntry,
-    /// The arguments, with any declared answers merged in.
-    pub arguments: Value,
-    /// The caller's request id.
-    pub id: Value,
-    /// The caller's own `progressToken`, when it asked for progress.
-    pub progress_token: Option<Value>,
+    /// The catalogue entry, shared with the catalogue (its schemas are never copied for a call).
+    pub entry: std::sync::Arc<ToolEntry>,
+    /// The arguments, with any declared answers merged in, as written.
+    pub arguments: crate::raw::Raw,
+    /// The caller's request id, as written.
+    pub id: crate::raw::Raw,
+    /// The caller's own `progressToken`, as written, when it asked for progress.
+    pub progress_token: Option<crate::raw::Raw>,
     /// The client capabilities the caller declared (`_meta`): what an upstream's ask may be relayed
-    /// to it for.
-    pub capabilities: Value,
+    /// to it for. As written.
+    pub capabilities: crate::raw::Raw,
     /// The digest of the arguments AS THE CALLER SENT THEM (before any answer of busbar's own asks
     /// was merged): what a relayed ask's state is bound to.
     pub sent_digest: String,
     /// Untrusted initial upstream input, only without operator asks or presented state.
-    /// It is never merged into arguments or treated as a redeemed continuation.
-    pub initial_input_responses: Option<Value>,
+    /// It is never merged into arguments or treated as a redeemed continuation. As written.
+    pub initial_input_responses: Option<crate::raw::Raw>,
     /// THE RETRY OF A RELAYED UPSTREAM ASK: the member that asked (the call goes back to it and no
     /// other) and the continuation it is sent (the caller's `inputResponses` and the upstream's own
     /// `requestState`, verbatim). `None` for every other call.
@@ -278,8 +278,8 @@ pub struct RelayedRetry {
     pub member: String,
     /// The upstream round it answers.
     pub round: u32,
-    /// `{inputResponses, requestState}`, the caller's answers and the upstream's state verbatim.
-    pub continuation: Value,
+    /// `{inputResponses, requestState}`, the caller's answers and the upstream's state verbatim, as written.
+    pub continuation: crate::raw::Raw,
     /// A stdio child's own requests the caller answered: each answer goes back to the child under
     /// its request id, and the call the child still owes is read on ([`crate::ask::ChildLeg`]).
     pub child: Option<crate::ask::ChildLeg>,
@@ -294,37 +294,44 @@ pub enum Admission {
     Refused(Refusal, Option<CallLine>),
     /// Busbar asks its own caller first: the `input_required` answer and the call-log line.
     Asked(Vec<u8>, CallLine),
-    /// Answered here and never sent: the upstream-failure tool error of a call whose server the
-    /// door's live re-fetch could not reach, and the call-log line.
-    Unreached(Vec<u8>, CallLine),
 }
 
 /// A JSON-RPC error answer.
 pub(crate) fn error(
     status: u32,
-    id: &Value,
+    id: &impl Serialize,
     code: i64,
-    message: String,
-    data: Option<Value>,
+    message: impl Into<Cow<'static, str>>,
+    data: Option<crate::raw::Raw>,
 ) -> Refusal {
-    let id = Some(id.clone());
     Refusal {
         status,
-        id,
+        id: Some(crate::raw::Raw::of(id)),
         code,
-        message,
+        message: message.into(),
         data,
     }
 }
 
+/// A refusal's `data` when it carries only the audit reason.
+#[derive(Serialize)]
+struct ReasonData<'a> {
+    reason: &'a str,
+}
+
 /// A catalogue refusal: `-32000` with the audit reason in `data`.
-fn catalogue_refusal(status: u32, id: &Value, message: String, reason: &str) -> Refusal {
+fn catalogue_refusal(
+    status: u32,
+    id: &impl Serialize,
+    message: impl Into<Cow<'static, str>>,
+    reason: &str,
+) -> Refusal {
     error(
         status,
         id,
         CODE_REFUSED,
         message,
-        Some(crate::cold::object1("reason", crate::cold::string(reason))),
+        Some(Raw::of(&ReasonData { reason })),
     )
 }
 
@@ -339,42 +346,70 @@ fn not_exposed(name: &str) -> String {
 /// sentence an unknown tool gets (the catalogue does not leak what it hides), its audit reason
 /// `not_granted` in `data`.
 #[must_use]
-pub fn not_granted(id: &Value, name: &str) -> Refusal {
+pub fn not_granted(id: &impl Serialize, name: &str) -> Refusal {
     error(
         STATUS_NOT_FOUND,
         id,
         CODE_INVALID_PARAMS,
         not_exposed(name),
-        Some(crate::cold::object1(
-            "reason",
-            crate::cold::string(vocab::REASON_NOT_GRANTED),
-        )),
+        Some(Raw::of(&ReasonData {
+            reason: vocab::REASON_NOT_GRANTED,
+        })),
     )
 }
 
-/// The client capabilities the caller declared in `params._meta` (`null` when none).
-#[must_use]
-pub fn client_capabilities(params: Option<&Value>) -> Value {
-    params
-        .and_then(|p| p.get("_meta"))
-        .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
-        .cloned()
+/// The client capabilities `params` (the bytes of a request's `params`) declares in `_meta`, as written.
+fn capabilities_in(params: &[u8]) -> Raw {
+    member(params, "_meta")
+        .and_then(|m| member(m, META_CLIENT_CAPABILITIES))
+        .map(Raw::from_written)
         .unwrap_or_default()
+}
+
+/// The client capabilities the caller declared in `params._meta`, as written (`null` when none).
+#[must_use]
+pub fn client_capabilities(params: Option<&Raw>) -> Raw {
+    params.map_or_else(Raw::default, |p| capabilities_in(p.as_bytes()))
 }
 
 /// Whether the caller's `_meta` client capabilities declare the tasks extension.
 #[must_use]
-pub fn client_declares_tasks(capabilities: &Value) -> bool {
-    capabilities
-        .get("extensions")
-        .and_then(|e| e.get(TASKS_EXTENSION_ID))
-        .is_some_and(|v| !v.is_null())
+pub fn client_declares_tasks(capabilities: &Raw) -> bool {
+    member(capabilities.as_bytes(), "extensions")
+        .and_then(|e| member(e, TASKS_EXTENSION_ID))
+        .is_some_and(|v| v != b"null")
+}
+
+/// The `data` of the missing-tasks refusal. Members in byte order.
+#[derive(Serialize)]
+struct TasksNotDeclared {
+    reason: &'static str,
+    #[serde(rename = "requiredCapabilities")]
+    required_capabilities: RequiredCapabilities,
+}
+
+/// What the caller must add: the tasks extension.
+#[derive(Serialize)]
+struct RequiredCapabilities {
+    extensions: RequiredExtensions,
+}
+
+/// `{"io.modelcontextprotocol/tasks": {}}`, the extension named by [`TASKS_EXTENSION_ID`].
+struct RequiredExtensions;
+
+impl Serialize for RequiredExtensions {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(TASKS_EXTENSION_ID, &crate::answer::Empty {})?;
+        map.end()
+    }
 }
 
 /// The `-32021` refusal of a request that needs the tasks extension the caller did not declare:
 /// `400`, which `MissingRequiredClientCapabilityError` fixes, naming what to add.
 #[must_use]
-pub fn missing_tasks_capability(id: &Value) -> Refusal {
+pub fn missing_tasks_capability(id: &impl Serialize) -> Refusal {
     let message: String = crate::cold::owned!(
         "This request needs the `{TASKS_EXTENSION_ID}` extension, and it was not declared in \
          `params._meta.io.modelcontextprotocol/clientCapabilities.extensions`. Declare it — \
@@ -385,7 +420,12 @@ pub fn missing_tasks_capability(id: &Value) -> Refusal {
         id,
         CODE_MISSING_CLIENT_CAPABILITY,
         message,
-        Some(crate::cold::tasks_not_declared(TASKS_EXTENSION_ID)),
+        Some(Raw::of(&TasksNotDeclared {
+            reason: "tasks_extension_not_declared",
+            required_capabilities: RequiredCapabilities {
+                extensions: RequiredExtensions,
+            },
+        })),
     )
 }
 
@@ -393,15 +433,17 @@ pub fn missing_tasks_capability(id: &Value) -> Refusal {
 /// door routes task verbs through `door_tasks::verb` before this fallback, resolving the caller's
 /// task from the host's work and records.
 #[must_use]
-pub fn task_verb(id: &Value, params: Option<&Value>) -> Refusal {
+pub fn task_verb(id: &impl Serialize, params: Option<&Raw>) -> Refusal {
     if !client_declares_tasks(&client_capabilities(params)) {
         return missing_tasks_capability(id);
     }
-    let message = match params.and_then(|p| p.get("taskId")).and_then(Value::as_str) {
+    let message = match params
+        .and_then(|p| member(p.as_bytes(), "taskId"))
+        .and_then(text_of)
+    {
         None => "`params.taskId` is required and must be a string.",
         Some(_) => "No task with that `taskId` exists for this caller.",
     };
-    let message: String = crate::cold::owned!("{}", message);
     error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None)
 }
 
@@ -410,92 +452,70 @@ pub fn task_verb(id: &Value, params: Option<&Value>) -> Refusal {
 #[must_use]
 pub fn custom_param_mismatch(
     entry: &ToolEntry,
-    arguments: &Value,
+    arguments: &Raw,
     header: &impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    if let Err(error) = crate::adapt::validate_param_annotations(entry.input_schema.as_ref()) {
-        return Some(error);
+) -> Option<Cow<'static, str>> {
+    if let Err(error) = crate::adapt::validate_param_annotations(entry.input_raw.as_ref()) {
+        return Some(Cow::Borrowed(error));
     }
-    let annotated = crate::adapt::annotated_params(entry.input_schema.as_ref());
-    for (at, (path, suffix)) in annotated.iter().enumerate() {
-        if !crate::adapt::param_suffix_valid(suffix) {
-            let refusal: String = crate::cold::text(
-                "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token.",
-            );
-            return Some(refusal);
-        }
-        if annotated[..at]
-            .iter()
-            .any(|(_, seen)| seen.eq_ignore_ascii_case(suffix))
-        {
-            let refusal: String = crate::cold::text(
-                "The tool's `x-mcp-header` annotations repeat a header name after case folding.",
-            );
-            return Some(refusal);
-        }
-        let property = || dotted(path);
-
+    // The grammar and the repeats are judged above, so every annotation met here is a valid,
+    // distinct token.
+    let refused = crate::adapt::for_each_annotation(entry.input_raw.as_ref(), |path, suffix| {
+        let property = || path;
         let mut header_name = crate::cold::owned!("mcp-param-{suffix}");
         header_name.make_ascii_lowercase();
         let value = header(&header_name);
         let header_value = value.as_deref().map(str::trim);
-        let body = crate::adapt::argument_at(arguments, path).and_then(crate::adapt::param_text);
-        match (header_value, body.as_deref()) {
-            (None, None) => continue,
-            (None, Some(_)) => {
-                let refusal: String = crate::cold::owned!(
-                    "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
-                     sets it must also carry the `Mcp-Param-{suffix}` header. Without it an \
-                     intermediary routes on a parameter it cannot see.",
-                    property = property()
-                );
-                return Some(refusal);
-            }
-            (Some(_), None) => {
-                let refusal: String = crate::cold::owned!(
-                    "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
-                     is absent or is not a string, an integer or a boolean, so there is nothing \
-                     for it to mirror.",
-                    property = property()
-                );
-                return Some(refusal);
-            }
+        let body = path.argument_text(arguments.as_bytes());
+        let refusal = match (header_value, body.as_deref()) {
+            (None, None) => return ControlFlow::Continue(()),
+            (None, Some(_)) => crate::cold::owned!(
+                "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
+                 sets it must also carry the `Mcp-Param-{suffix}` header. Without it an \
+                 intermediary routes on a parameter it cannot see.",
+                property = property()
+            ),
+            (Some(_), None) => crate::cold::owned!(
+                "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
+                 is absent or is not a string, an integer or a boolean, so there is nothing \
+                 for it to mirror.",
+                property = property()
+            ),
             (Some(header_value), Some(body)) => {
                 let Some(decoded) = decode_sentinel(header_value) else {
-                    let refusal: String = crate::cold::owned!(
+                    return ControlFlow::Break(crate::cold::owned!(
                         "The `Mcp-Param-{suffix}` header carries a `=?base64?…?=` sentinel whose \
                          contents are not valid Base64. It is refused rather than decoded \
                          leniently: two intermediaries that disagree about the same bytes are two \
                          different requests."
-                    );
-                    return Some(refusal);
+                    ));
                 };
                 if decoded != body {
-                    let refusal: String = crate::cold::owned!(
+                    crate::cold::owned!(
                         "The `Mcp-Param-{suffix}` header does not match the body's \
                          `arguments.{property}`.",
                         property = property()
-                    );
-                    return Some(refusal);
+                    )
+                } else {
+                    return ControlFlow::Continue(());
                 }
             }
-        }
+        };
+        ControlFlow::Break(refusal)
+    });
+    match refused {
+        ControlFlow::Break(refusal) => Some(Cow::Owned(refusal)),
+        ControlFlow::Continue(()) => None,
     }
-    None
 }
 
-/// THE KERNEL'S TRUST VERDICT ON ONE TOOL, as the door read it on the route leg after its live
-/// re-fetch (route, re-fetch and sight, the kernel's Approve, serve). The door states
-/// facts and judges none: the verdict is `trust.serves`'s, and the only answer the door renders on
-/// its own is the fact that its re-fetch failed, which leaves nothing to sight.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// THE KERNEL'S TRUST VERDICT ON ONE TOOL, as the plane read it from the trust book core hands the
+/// request. The plane states facts and judges none: the verdict is `trust.serves`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trust {
     /// `trust.serves`'s answer for the tool's registration and trust key: [`DISTRUST_NONE`] (it
     /// serves) or the `DISTRUST_*` that refuses it.
     Verdict(u64),
-    /// The live re-fetch could not reach the server, with the reason: reported to the kernel as an
-    /// unreachable sighting (its last verdict stands), and the call fails as an upstream failure.
-    Unreached(String),
 }
 
 /// The refusal reason of a tool the server does not offer (the catalogue's own word).
@@ -504,7 +524,12 @@ pub(crate) const REASON_UNKNOWN_TOOL: &str = "unknown_tool";
 /// THE KERNEL'S VERDICT RENDERED in this dialect's words: `None` when it serves. An item the kernel
 /// never sighted is not found (`404`, as a name the catalogue does not carry); one it knows and the
 /// operator has not granted, and every other distrust, is refused (`403`).
-fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Option<Admission> {
+fn trust_answer(
+    id: &impl Serialize,
+    name: &str,
+    entry: &ToolEntry,
+    trust: Trust,
+) -> Option<Admission> {
     let server = &entry.server;
     let refused = |message: String, reason: &'static str| {
         Admission::Refused(
@@ -512,17 +537,7 @@ fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Opti
             Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason)),
         )
     };
-    let code = match trust {
-        Trust::Verdict(code) => code,
-        Trust::Unreached(reason) => {
-            let why: String =
-                crate::cold::owned!("busbar could not reach it to verify its tool list: {reason}");
-            return Some(Admission::Unreached(
-                complete(id, upstream_failure_result(server, &why)),
-                CallLine::resolved(entry, vocab::OUTCOME_REFUSED, vocab::REASON_UPSTREAM_FAILED),
-            ));
-        }
-    };
+    let Trust::Verdict(code) = trust;
     Some(match code {
         DISTRUST_NONE => return None,
         DISTRUST_UNKNOWN_ITEM => Admission::Refused(
@@ -571,23 +586,31 @@ fn trust_answer(id: &Value, name: &str, entry: &ToolEntry, trust: Trust) -> Opti
 
 /// [`admit`], with THE KERNEL'S TRUST VERDICT: `trust` answers, for the named tool, what the
 /// kernel's Approve said of it ([`Trust`], `trust.serves` over the tool's registration and trust
-/// key after the door's re-fetch sighted it), rendered by [`trust_answer`].
+/// key after the door's re-fetch sighted it), rendered by [`trust_answer`]. `params` is the
+/// request's `params` as the facade writes it, read in place.
 pub fn admit_trusted(
     catalogue: &Catalogue,
-    id: &Value,
-    params: Option<&Value>,
+    id: &impl Serialize,
+    params: Option<&Raw>,
     header: &impl Fn(&str) -> Option<String>,
     admit: &impl Fn(&str, &str) -> bool,
     trust: &mut dyn FnMut(&ToolEntry) -> Trust,
     ask: &mut dyn FnMut(&ToolEntry, &str) -> crate::ask::AskDecision,
 ) -> Admission {
-    let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
-        let message: String = crate::cold::text("`params.name` is required and must be a string.");
+    let params = params.map(Raw::as_bytes);
+    let Some(name) = params.and_then(|p| text_member(p, "name")) else {
         return Admission::Refused(
-            error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
+            error(
+                STATUS_BAD_REQUEST,
+                id,
+                CODE_INVALID_PARAMS,
+                "`params.name` is required and must be a string.",
+                None,
+            ),
             Some(CallLine::asked("", vocab::REASON_MALFORMED).unaudited()),
         );
     };
+    let name: &str = &name;
     if name.len() > MAX_TOOL_NAME_BYTES {
         let message: String = crate::cold::owned!(
             "`params.name` is {} bytes, longer than the {MAX_TOOL_NAME_BYTES} this \
@@ -604,10 +627,9 @@ pub fn admit_trusted(
         );
     }
     let mut arguments = params
-        .and_then(|p| p.get("arguments"))
-        .cloned()
-        .unwrap_or_else(crate::cold::empty_object);
-    let sent_digest = crate::ask::digest_arguments(&arguments);
+        .and_then(|p| member(p, "arguments"))
+        .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
+    let sent_digest = crate::ask::digest_written(&arguments);
 
     let Some(entry) = catalogue.tool(name) else {
         return Admission::Refused(
@@ -628,24 +650,29 @@ pub fn admit_trusted(
 
     let line =
         |reason: &'static str| Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason));
-    if !arguments.is_object() {
-        let message: String =
-            crate::cold::text("`params.arguments` must be an object when present.");
+    if arguments.as_bytes().first() != Some(&b'{') {
         return Admission::Refused(
-            error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
+            error(
+                STATUS_BAD_REQUEST,
+                id,
+                CODE_INVALID_PARAMS,
+                "`params.arguments` must be an object when present.",
+                None,
+            ),
             line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
         );
     }
-    let header_mismatch =
-        |message: String| error(STATUS_BAD_REQUEST, id, CODE_HEADER_MISMATCH, message, None);
+    let header_mismatch = |message: Cow<'static, str>| {
+        error(STATUS_BAD_REQUEST, id, CODE_HEADER_MISMATCH, message, None)
+    };
     if let Some(message) = custom_param_mismatch(entry, &arguments, header) {
         return Admission::Refused(
             header_mismatch(message),
             line(REASON_CUSTOM_PARAM_MISMATCH).map(CallLine::unaudited),
         );
     }
-    let meta = params.and_then(|p| p.get("_meta"));
-    let capabilities = client_capabilities(params);
+    let meta = params.and_then(|p| member(p, "_meta"));
+    let capabilities = params.map_or_else(Raw::default, capabilities_in);
     if entry.task_support == TaskSupport::Required && !client_declares_tasks(&capabilities) {
         return Admission::Refused(missing_tasks_capability(id), line(REASON_TASKS_UNDECLARED));
     }
@@ -659,35 +686,42 @@ pub fn admit_trusted(
         crate::ask::AskDecision::Answered(answers) => answered = Some(answers),
 
         crate::ask::AskDecision::Relayed(leg) => {
-            if let (Some(mut own), Some(merged)) = (leg.answers, arguments.as_object_mut()) {
-                merged.append(&mut own);
+            if let Some(own) = &leg.answers {
+                if let Some(merged) = merged(arguments.as_bytes(), own.as_bytes()) {
+                    arguments = merged;
+                }
             }
-            let mut continuation = Map::new();
-            if let Some(responses) = params.and_then(|p| p.get("inputResponses")) {
-                continuation.insert("inputResponses", responses.clone());
-            }
-            if let Some(state) = leg.state {
-                continuation.insert("requestState", state.as_str());
-            }
+            let continuation = Continuation {
+                input_responses: params
+                    .and_then(|p| member(p, "inputResponses"))
+                    .map(Raw::from_written),
+                request_state: leg.state.as_ref().and_then(|s| text_of(s.as_bytes())),
+            };
             relay = Some(Box::new(RelayedRetry {
                 member: leg.member,
                 round: leg.round,
-                continuation: Value::from(continuation),
+                continuation: Raw::of(&continuation),
                 child: leg.child,
             }));
         }
         crate::ask::AskDecision::Refuse(refusal) => {
             return Admission::Refused(
-                refusal.refusal(id),
+                refusal.refusal(&entry.namespaced, id),
                 line(refusal.audit_reason()).map(|l| l.asking(false)),
             );
         }
         crate::ask::AskDecision::Ask {
-            asks,
+            round,
             request_state,
         } => {
+            let body = entry
+                .ask_caller
+                .get(round as usize)
+                .map_or_else(Vec::new, |cfg| {
+                    crate::ask::input_required_result(id, cfg, &capabilities, &request_state)
+                });
             return Admission::Asked(
-                crate::ask::input_required_result(id, &asks, &request_state),
+                body,
                 CallLine::resolved(
                     entry,
                     vocab::OUTCOME_REFUSED,
@@ -699,11 +733,18 @@ pub fn admit_trusted(
     }
 
     if let Some(responses) = &answered {
-        let sealed = arguments.as_object();
-        if let Some(offending) = responses.iter().map(|(k, _)| k).find(|k| {
-            !entry.ask_caller.iter().any(|round| round.contains_key(*k))
-                || sealed.is_some_and(|o| o.contains_key(k))
+        let responses = busbar_contract::spans::members(responses.as_bytes(), 0);
+        let sealed = busbar_contract::spans::members(arguments.as_bytes(), 0);
+        if let Some(offending) = responses.iter().flat_map(|o| &o.members).find(|m| {
+            !entry
+                .ask_caller
+                .iter()
+                .any(|round| round.contains_key(m.key.as_str()))
+                || sealed
+                    .as_ref()
+                    .is_some_and(|o| o.members.iter().any(|s| s.key == m.key))
         }) {
+            let offending = &offending.key;
             let message: String = crate::cold::owned!(
                 "the answer named `{offending}`, which is not one of the inputs `{}` \
                  requested — an answer may only supply what was asked for, and may never \
@@ -715,9 +756,9 @@ pub fn admit_trusted(
                 line(REASON_ANSWER_UNDECLARED),
             );
         }
-        if let Some(merged) = arguments.as_object_mut() {
-            for (key, value) in responses {
-                merged.insert(key, value.clone());
+        if let Some(answers) = answered.as_ref() {
+            if let Some(merged) = merged(arguments.as_bytes(), answers.as_bytes()) {
+                arguments = merged;
             }
         }
         if let Some(message) = custom_param_mismatch(entry, &arguments, header) {
@@ -729,18 +770,22 @@ pub fn admit_trusted(
     }
     let initial_input_responses = if relay.is_none()
         && entry.ask_caller.is_empty()
-        && params.and_then(|p| p.get("requestState")).is_none()
+        && params.and_then(|p| member(p, "requestState")).is_none()
     {
-        match params.and_then(|p| p.get("inputResponses")) {
-            Some(value) if !value.is_object() => {
-                let message: String =
-                    crate::cold::text("`params.inputResponses` must be an object.");
+        match params.and_then(|p| member(p, "inputResponses")) {
+            Some(value) if value.first() != Some(&b'{') => {
                 return Admission::Refused(
-                    error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
+                    error(
+                        STATUS_BAD_REQUEST,
+                        id,
+                        CODE_INVALID_PARAMS,
+                        "`params.inputResponses` must be an object.",
+                        None,
+                    ),
                     line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
                 );
             }
-            value => value.cloned(),
+            value => value.map(Raw::from_written),
         }
     } else {
         None
@@ -748,11 +793,11 @@ pub fn admit_trusted(
     Admission::Go(AdmittedCall {
         entry: entry.clone(),
         arguments,
-        id: id.clone(),
+        id: Raw::of(id),
         progress_token: meta
-            .and_then(|m| m.get("progressToken"))
-            .filter(|v| !v.is_null())
-            .cloned(),
+            .and_then(|m| member(m, "progressToken"))
+            .filter(|v| *v != b"null")
+            .map(Raw::from_written),
         capabilities,
         sent_digest,
         initial_input_responses,
@@ -760,20 +805,107 @@ pub fn admit_trusted(
     })
 }
 
-/// BUSBAR'S OWN ANSWERS `admitted` goes out with: its arguments under the keys its tool's
-/// `ask_caller` rounds declare, as merged.
-#[must_use]
-pub fn own_answers(admitted: &AdmittedCall) -> Option<Map> {
-    let arguments = admitted.arguments.as_object()?;
-    let mut own = Map::new();
-    for round in &admitted.entry.ask_caller {
-        for key in round.keys() {
-            if let Some(answer) = arguments.get(key) {
-                own.insert(key, answer.clone());
+/// A relayed ask's retry carries, as `params` members: the caller's `inputResponses` as written and
+/// the upstream's own `requestState`. Members in byte order.
+#[derive(Serialize)]
+struct Continuation<'a> {
+    #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+    input_responses: Option<Raw>,
+    #[serde(rename = "requestState")]
+    request_state: Option<Cow<'a, str>>,
+}
+
+/// The object `base` with every member of the object `extra` set in it (an `extra` member replaces
+/// a `base` member of the same name), written once through the facade: both are objects the facade
+/// wrote, the result is one too. `None` when `extra` is not an object.
+fn merged(base: &[u8], extra: &[u8]) -> Option<Raw> {
+    let base_members = busbar_contract::spans::members(base, 0)?;
+    let extra_members = busbar_contract::spans::members(extra, 0)?;
+    Some(Raw::of(&Merged {
+        base,
+        base_members: &base_members,
+        extra,
+        extra_members: &extra_members,
+    }))
+}
+
+/// The members of two objects as one map, the second's winning; the facade writes it in key order.
+struct Merged<'a> {
+    base: &'a [u8],
+    base_members: &'a busbar_contract::spans::Object,
+    extra: &'a [u8],
+    extra_members: &'a busbar_contract::spans::Object,
+}
+
+impl Serialize for Merged<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap as _};
+        let mut map = serializer.serialize_map(None)?;
+        for (bytes, members, other) in [
+            (self.base, self.base_members, Some(self.extra_members)),
+            (self.extra, self.extra_members, None),
+        ] {
+            for member in &members.members {
+                if other.is_some_and(|other| other.last(&member.key).is_some()) {
+                    continue;
+                }
+                let value = bytes
+                    .get(member.value_start..member.value_end)
+                    .ok_or_else(|| S::Error::custom("a member outside its object"))?;
+                let value: busbar_contract::json::LazyValue<'_> =
+                    busbar_contract::json::parse(value).map_err(S::Error::custom)?;
+                map.serialize_entry(&member.key, &value)?;
             }
         }
+        map.end()
     }
-    (!own.is_empty()).then_some(own)
+}
+
+/// BUSBAR'S OWN ANSWERS `admitted` goes out with: its arguments under the keys its tool's
+/// `ask_caller` rounds declare, as merged, written as an object.
+#[must_use]
+pub fn own_answers(admitted: &AdmittedCall) -> Option<Raw> {
+    let arguments = busbar_contract::spans::members(admitted.arguments.as_bytes(), 0)?;
+    let own = OwnAnswers {
+        rounds: &admitted.entry.ask_caller,
+        bytes: admitted.arguments.as_bytes(),
+        arguments: &arguments,
+    };
+    own.rounds
+        .iter()
+        .flat_map(|round| round.keys())
+        .any(|key| arguments.last(key).is_some())
+        .then(|| Raw::of(&own))
+}
+
+/// The arguments under the keys the rounds declare, as one map (a key two rounds declare once).
+struct OwnAnswers<'a> {
+    rounds: &'a [crate::tools_config::AskRoundCfg],
+    bytes: &'a [u8],
+    arguments: &'a busbar_contract::spans::Object,
+}
+
+impl Serialize for OwnAnswers<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap as _};
+        let mut map = serializer.serialize_map(None)?;
+        for (at, round) in self.rounds.iter().enumerate() {
+            for key in round.keys() {
+                let declared_before = self.rounds[..at].iter().any(|r| r.contains_key(key));
+                let Some(answer) = self.arguments.last(key).filter(|_| !declared_before) else {
+                    continue;
+                };
+                let value = self
+                    .bytes
+                    .get(answer.value_start..answer.value_end)
+                    .ok_or_else(|| S::Error::custom("a member outside its object"))?;
+                let value: busbar_contract::json::LazyValue<'_> =
+                    busbar_contract::json::parse(value).map_err(S::Error::custom)?;
+                map.serialize_entry(key, &value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 /// The argument guard ([`crate::argguard`]) on an admitted call: the arguments that go out (the
@@ -796,13 +928,12 @@ pub fn judge_arguments(
         |dest| judge(entry, dest),
     )
     .and_then(|scan| {
-        if let Some(responses) = admitted
-            .relay
-            .as_ref()
-            .and_then(|r| r.continuation.get("inputResponses"))
-            .or(admitted.initial_input_responses.as_ref())
-        {
-            crate::argguard::guard(&Value::new(), responses, |dest| judge(entry, dest))?;
+        let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
+        let responses = continuation
+            .and_then(|c| member(c.as_bytes(), "inputResponses"))
+            .or_else(|| admitted.initial_input_responses.as_ref().map(Raw::as_bytes));
+        if let Some(responses) = responses {
+            crate::argguard::guard_responses(responses, |dest| judge(entry, dest))?;
         }
         Ok(scan)
     });
@@ -830,7 +961,8 @@ pub fn judge_arguments(
 /// What busbar declares to `def`'s server for `admitted`'s call: each ask kind the operator lets the
 /// server put to callers AND the caller declared it can answer (the ask is relayed, Law 11).
 fn advertised(admitted: &AdmittedCall, def: &McpServerDefCfg) -> AdvertisedCaps {
-    let declares = |k: &str| admitted.capabilities.get(k).is_some_and(|v| !v.is_null());
+    let capabilities = admitted.capabilities.as_bytes();
+    let declares = |k: &str| member(capabilities, k).is_some_and(|v| v != b"null");
     AdvertisedCaps {
         roots: def.grants.roots && declares("roots"),
         sampling: def.grants.sampling && declares("sampling"),
@@ -839,39 +971,47 @@ fn advertised(admitted: &AdmittedCall, def: &McpServerDefCfg) -> AdvertisedCaps 
     }
 }
 
-/// A request-stage hook's rewrite, applied to a `tools/call` (`project`'s `rewrite`: the plane
-/// applies it in its own dialect and re-projects).
+/// A request-stage hook's rewrite, applied to a `tools/call`'s `params` (`project`'s `rewrite`: the
+/// plane applies it in its own dialect and re-projects): `params` with its `arguments` replaced by
+/// the last message's object, or `None` when the rewrite names none.
 #[must_use]
-pub fn rewritten(request: &mut Value, rewrite: &[u8]) -> Option<()> {
-    let reply: Value = crate::codec::wire_json::parse(rewrite).ok()?;
-    let mut arguments: Option<Value> = None;
-    for message in reply.get("messages")?.as_array()? {
-        let candidate = match message.get("content") {
+pub fn rewritten(params: &Raw, rewrite: &[u8]) -> Option<Raw> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        messages: Vec<Raw>,
+    }
+    let reply: Reply = busbar_contract::json::parse(rewrite).ok()?;
+    let mut arguments: Option<Raw> = None;
+    for message in &reply.messages {
+        let message = message.as_bytes();
+        let candidate = match member(message, "content") {
             Some(content) => content,
-            None if message.get("role").is_none() => message,
+            None if member(message, "role").is_none() => message,
             None => {
                 arguments = None;
                 continue;
             }
         };
-        let resolved = if candidate.is_object() {
-            Some(candidate.clone())
-        } else if let Some(text) = candidate.as_str() {
-            crate::codec::wire_json::parse_str(text)
-                .ok()
-                .filter(Value::is_object)
-        } else {
-            None
+        arguments = match candidate.first() {
+            Some(b'{') => Some(Raw::from_written(candidate)),
+            Some(b'"') => text_of(candidate)
+                .and_then(|text| busbar_contract::json::parse::<Raw>(text.as_bytes()).ok())
+                .filter(|parsed| parsed.as_bytes().first() == Some(&b'{')),
+            _ => None,
         };
-        arguments = resolved;
     }
     let arguments = arguments?;
-    if request.get("method").and_then(Value::as_str) != Some(crate::codec::METHOD_TOOLS_CALL) {
+    if params.as_bytes().first() != Some(&b'{') {
         return None;
     }
-    let params = request.get_mut("params")?.as_object_mut()?;
-    params.insert("arguments", arguments);
-    Some(())
+    let edit = [busbar_contract::spans::Edit::Set(
+        "arguments",
+        Cow::Borrowed(arguments.as_bytes()),
+    )];
+    match busbar_contract::spans::apply_top(params.as_bytes(), &edit) {
+        Some(edited) => busbar_contract::json::parse::<Raw>(&edited).ok(),
+        None => Some(params.clone()),
+    }
 }
 
 /// One request bound for the far end: the verb, the target path the kernel joins onto the
@@ -881,27 +1021,15 @@ pub struct OutboundCall {
     /// The verb.
     pub verb: &'static str,
     /// The target: the path (and query) of the member's registered URL.
-    pub target: String,
+    pub target: Cow<'static, str>,
     /// The head fields, lower-case names, in the order they are written.
     pub fields: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
 }
 
-/// The path and query of `url`: everything from the first `/` after the authority, or `/`.
-#[must_use]
-pub fn path_of(url: &str) -> String {
-    let url = url.split('#').next().unwrap_or(url);
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    match rest.find(['/', '?']) {
-        Some(at) if rest[at..].starts_with('/') => crate::cold::text(&rest[at..]),
-        Some(at) => crate::cold::owned!("/{}", &rest[at..]),
-        None => crate::cold::text("/"),
-    }
-}
-
-/// [`path_of`] on a URL already owned: its own buffer cut down to the path and query in place,
-/// no copy made.
+/// The path and query of `url`: everything from the first `/` after the authority, or `/`; the
+/// URL's own buffer cut down in place, no copy made.
 pub(crate) fn into_path(mut url: String) -> String {
     if let Some(fragment) = url.find('#') {
         url.truncate(fragment);
@@ -920,40 +1048,38 @@ pub(crate) fn into_path(mut url: String) -> String {
     url
 }
 
-/// THE REQUEST FOR ONE ROUND to `member`'s registration `def`, with the continuation that answers
-/// the previous round's ask.
+/// THE REQUEST FOR ONE ROUND to `member`'s registration `def` at `url`, with the continuation that
+/// answers the previous round's ask.
 #[must_use]
 pub fn outbound(
     admitted: &AdmittedCall,
     member: &str,
     def: &McpServerDefCfg,
+    url: &str,
     round: u32,
-    continuation: Option<&Value>,
+    continuation: Option<&Raw>,
 ) -> Option<OutboundCall> {
-    if def.url.is_empty() {
+    if url.is_empty() {
         return None;
     }
     let mut request = call_request(
         admitted,
         member,
         def,
-        &def.url,
-        wire::dispatch_request_id(round),
+        url,
+        &wire::dispatch_request_id(round),
         continuation,
     )?;
 
-    for (name, value) in crate::adapt::param_mirror(
-        admitted.entry.input_schema.as_ref(),
+    crate::adapt::param_mirror(
+        admitted.entry.input_raw.as_ref(),
         Some(&admitted.arguments),
-    ) {
-        let mut name = name;
-        name.make_ascii_lowercase();
-        request.headers.push((name, value));
-    }
+        |suffix, text| request.headers.push_param(suffix, text),
+    );
     Some(OutboundCall {
         verb: "POST",
-        target: into_path(request.url),
-        fields: request.headers,
+        target: Cow::Owned(into_path(request.url)),
+        fields: request.headers.into_rows(),
         body: request.body,
     })
 }
@@ -966,8 +1092,8 @@ pub fn outbound_program(
     admitted: &AdmittedCall,
     member: &str,
     def: &McpServerDefCfg,
-    continuation: Option<&Value>,
-    id: impl Into<Value>,
+    continuation: Option<&Raw>,
+    id: &impl Serialize,
 ) -> Option<OutboundCall> {
     if !def
         .transport
@@ -977,10 +1103,17 @@ pub fn outbound_program(
     }
     Some(OutboundCall {
         verb: "POST",
-        target: crate::cold::text("/"),
+        target: Cow::Borrowed("/"),
         fields: Vec::new(),
         body: call_request(admitted, member, def, "", id, continuation)?.body,
     })
+}
+
+/// What a first round carries when the caller sent `inputResponses` with no ask of busbar's own.
+#[derive(Serialize)]
+struct InitialInput<'a> {
+    #[serde(rename = "inputResponses")]
+    input_responses: &'a Raw,
 }
 
 /// The `tools/call` request of `admitted` to `member` at `url`, under `id`.
@@ -989,23 +1122,29 @@ fn call_request(
     member: &str,
     def: &McpServerDefCfg,
     url: &str,
-    id: impl Into<Value>,
-    continuation: Option<&Value>,
+    id: &impl Serialize,
+    continuation: Option<&Raw>,
 ) -> Option<wire::OutboundRequest> {
     let key = ToolKey::new(ServerId::new(member).ok()?, &admitted.entry.tool).ok()?;
-    let initial = admitted
-        .initial_input_responses
-        .as_ref()
-        .map(|responses| crate::cold::object1("inputResponses", crate::cold::value_of(responses)));
-    Some(wire::tools_call_id(
-        url,
-        &key,
-        &admitted.arguments,
-        &id.into(),
-        None,
-        advertised(admitted, def),
-        continuation.or(initial.as_ref()),
-    ))
+    let initial = admitted.initial_input_responses.as_ref().map(|responses| {
+        Raw::of(&InitialInput {
+            input_responses: responses,
+        })
+    });
+    let mut request = wire::OutboundRequest::default();
+    wire::tools_call_id(
+        &mut request,
+        &wire::ToolsCall {
+            url,
+            key: &key,
+            arguments: &admitted.arguments,
+            request_id: &Raw::of(id),
+            authorization: None,
+            advertise: advertised(admitted, def),
+            continuation: continuation.or(initial.as_ref()),
+        },
+    );
+    Some(request)
 }
 
 /// A relayed call whose upstream leg failed before an answer (`reason`, in the previous release's
@@ -1030,9 +1169,9 @@ fn failure_answer(
 ) -> Settled {
     Settled::Answer {
         status: STATUS_OK,
-        body: complete(
+        body: complete_typed(
             &admitted.id,
-            upstream_failure_result(&admitted.entry.server, reason),
+            &upstream_failure_result(&admitted.entry.server, reason),
         ),
         line: CallLine::resolved(&admitted.entry, outcome, why),
     }
@@ -1042,11 +1181,52 @@ fn failure_answer(
 /// carry progress ahead of the response, and the response is what the stream was opened to
 /// deliver.
 #[must_use]
-pub fn last_sse_data(raw: &[u8]) -> Vec<u8> {
-    match event_stream_events(&String::from_utf8_lossy(raw)).last() {
-        Some(Cow::Owned(joined)) => joined.into_bytes(),
-        Some(Cow::Borrowed(data)) => data.as_bytes().to_vec(),
-        None => Vec::new(),
+pub fn last_sse_data(raw: &[u8]) -> Cow<'_, [u8]> {
+    match String::from_utf8_lossy(raw) {
+        Cow::Borrowed(text) => match event_stream_events(text).last() {
+            Some(Cow::Owned(joined)) => Cow::Owned(joined.into_bytes()),
+            Some(Cow::Borrowed(data)) => Cow::Borrowed(data.as_bytes()),
+            None => Cow::Borrowed(&[]),
+        },
+        Cow::Owned(text) => {
+            let found = Found::of(&text, event_stream_events(&text).last());
+            Cow::Owned(found.into_bytes(text))
+        }
+    }
+}
+
+/// Where the chosen event of a stream's text is: a slice of the text itself, or the joined data of a
+/// multi-line event (which is its own string already).
+enum Found {
+    At(usize, usize),
+    Joined(String),
+    Nothing,
+}
+
+impl Found {
+    /// `event` (one of `text`'s events, or none) located in `text`, borrowing nothing from it.
+    fn of(text: &str, event: Option<Cow<'_, str>>) -> Self {
+        match event {
+            None => Found::Nothing,
+            Some(Cow::Owned(joined)) => Found::Joined(joined),
+            Some(Cow::Borrowed(data)) => {
+                let start = (data.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+                Found::At(start, start + data.len())
+            }
+        }
+    }
+
+    /// The event's bytes, cut out of `text` in place where it is a slice of it.
+    fn into_bytes(self, mut text: String) -> Vec<u8> {
+        match self {
+            Found::Nothing => Vec::new(),
+            Found::Joined(joined) => joined.into_bytes(),
+            Found::At(start, end) => {
+                text.truncate(end);
+                text.replace_range(..start, "");
+                text.into_bytes()
+            }
+        }
     }
 }
 
@@ -1113,68 +1293,271 @@ fn event_stream_lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Every `notifications/progress` frame in an event-stream body, in arrival order: the one
-/// server-originated frame busbar relays to its own caller.
-#[must_use]
-#[cfg(test)]
-pub fn progress_frames(raw: &[u8]) -> Vec<Value> {
-    progress_frames_bounded(raw, usize::MAX)
+/// The most `notifications/progress` messages relayed to the caller of one call.
+pub(crate) const PROGRESS_MAX: u32 = 256;
+
+/// The longest member message (stdio) or event (HTTP event stream), in bytes as the member wrote
+/// it, that is read as a progress message.
+pub(crate) const PROGRESS_FRAME_MAX: usize = 65_536;
+
+/// What busbar's own progress tokens begin with (`client::jsonrpc::ProgressToken` writes
+/// `busbar-<id>`).
+pub(crate) const PROGRESS_TOKEN_PREFIX: &str = "busbar-";
+
+/// How a call's caller is reached while the call runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProgressTo {
+    /// A stateless HTTP caller: its answer becomes an event stream, begun by the first message.
+    Stream,
+    /// One line on this line carrier, written with EMIT.
+    Line(u64),
 }
 
-pub(crate) fn progress_frames_bounded(raw: &[u8], limit: usize) -> Vec<Value> {
-    use crate::client::peer::{NotificationEffect, ServerMessage};
-    let mut frames = Vec::new();
-    for data in event_stream_events(&String::from_utf8_lossy(raw)) {
-        if frames.len() >= limit {
-            break;
+/// THE PROGRESS RELAY of one call: the token busbar sent the member, how many messages went to the
+/// caller, whether they began the caller's answer as an event stream, where the reading of the
+/// member's event stream stands, and the one buffer a relayed message is written in.
+#[derive(Debug, Default)]
+pub(crate) struct ProgressRelay {
+    /// `params._meta.progressToken` of the request now out to the member, as written.
+    token: Option<Raw>,
+    /// Messages relayed so far (never more than [`PROGRESS_MAX`]).
+    relayed: u32,
+    /// The caller's HTTP response was begun as an event stream.
+    streaming: bool,
+    /// Offsets into the member's answer bytes: the start of the event being read, the start of the
+    /// line being read, the first byte not yet looked at.
+    event: usize,
+    line: usize,
+    seen: usize,
+    /// The message as the caller is written it; cleared per use.
+    out: Vec<u8>,
+}
+
+impl ProgressRelay {
+    /// The request `body` is going out to the member: the token it carries is the one a progress
+    /// message must name, and the reading of the member's answer starts again.
+    pub(crate) fn sent(&mut self, body: &[u8]) {
+        (self.event, self.line, self.seen) = (0, 0, 0);
+        self.token = None;
+        if body.first() != Some(&b'{') {
+            return;
         }
-        let Ok(frame) = crate::codec::wire_json::parse_str(data.trim()) else {
-            continue;
-        };
-        if matches!(
-            crate::client::peer::classify(&frame),
-            Some(ServerMessage::Notification(n)) if n.effect() == NotificationEffect::RelayProgress
-        ) {
-            frames.push(frame);
-        }
+        self.token = member(body, "params")
+            .and_then(|params| member(params, "_meta"))
+            .and_then(|meta| member(meta, "progressToken"))
+            .filter(|token| *token != b"null")
+            .and_then(crate::codec::wire_json::raw_of);
     }
+
+    /// Whether the caller's response was begun as an event stream.
+    pub(crate) fn streaming(&self) -> bool {
+        self.streaming
+    }
+
+    /// The first message was written to an HTTP caller: its response is an event stream from here on.
+    pub(crate) fn begin_stream(&mut self) {
+        self.streaming = true;
+    }
+
+    /// ONE MESSAGE OF THE MEMBER, as the caller is written it, or `None` when it is not relayed: not a
+    /// `notifications/progress`, not carrying the token busbar sent, over the size limit, or past the
+    /// bound. `caller` is the caller's own token, as written. For a line the bytes are the JSON
+    /// document; for a stream they are one `message` event.
+    pub(crate) fn frame(&mut self, message: &[u8], caller: &Raw, to: ProgressTo) -> Option<&[u8]> {
+        use crate::client::peer::{classify, NotificationEffect, ServerMessage};
+        use crate::codec::wire_json::{canonical, same_id};
+        let message = message.trim_ascii();
+        if self.relayed >= PROGRESS_MAX || message.len() > PROGRESS_FRAME_MAX {
+            return None;
+        }
+        let sent = self.token.as_ref()?;
+        let Some(ServerMessage::Notification(notification)) = classify(message) else {
+            return None;
+        };
+        if notification.effect() != NotificationEffect::RelayProgress {
+            return None;
+        }
+        let params = member(message, "params")?;
+        if !same_id(member(params, "progressToken")?, sent.as_bytes()) {
+            return None;
+        }
+        self.out.clear();
+        if to == ProgressTo::Stream {
+            self.out.extend_from_slice(b"event: message\ndata: ");
+        }
+        self.out
+            .extend_from_slice(br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"#);
+        for key in ["_meta", "message", "progress"] {
+            if let Some(value) = member(params, key).filter(|value| *value != b"null") {
+                self.out.push(b'"');
+                self.out.extend_from_slice(key.as_bytes());
+                self.out.extend_from_slice(b"\":");
+                canonical(value, &mut self.out).ok()?;
+                self.out.push(b',');
+            }
+        }
+        self.out.extend_from_slice(b"\"progressToken\":");
+        self.out.extend_from_slice(caller.as_bytes());
+        if let Some(total) = member(params, "total").filter(|value| *value != b"null") {
+            self.out.extend_from_slice(b",\"total\":");
+            canonical(total, &mut self.out).ok()?;
+        }
+        self.out.extend_from_slice(b"}}");
+        if to == ProgressTo::Stream {
+            self.out.extend_from_slice(b"\n\n");
+        }
+        self.relayed += 1;
+        Some(&self.out)
+    }
+
+    /// THE ANSWER AS THE LAST EVENT of a response that began as an event stream: one `message` event,
+    /// one `data:` line per line of `body`. Empty for an empty body.
+    pub(crate) fn last_event(&mut self, body: &[u8]) -> &[u8] {
+        self.out.clear();
+        if body.is_empty() {
+            return &self.out;
+        }
+        self.out.extend_from_slice(b"event: message\n");
+        let mut rest = body;
+        loop {
+            let end = rest.iter().position(|byte| matches!(byte, b'\r' | b'\n'));
+            let line = end.map_or(rest, |at| &rest[..at]);
+            self.out.extend_from_slice(b"data: ");
+            self.out.extend_from_slice(line);
+            self.out.push(b'\n');
+            let Some(at) = end else { break };
+            let skip = if rest[at..].starts_with(b"\r\n") {
+                2
+            } else {
+                1
+            };
+            rest = &rest[at + skip..];
+        }
+        self.out.push(b'\n');
+        &self.out
+    }
+}
+
+/// The channel slot a progress token of busbar's own names (`busbar-<slot>.<round>`); `None` for
+/// any other token.
+pub(crate) fn progress_slot(token: &str) -> Option<u64> {
+    let (slot, _) = token.strip_prefix(PROGRESS_TOKEN_PREFIX)?.split_once('.')?;
+    slot.parse::<u64>().ok().filter(|slot| *slot != 0)
+}
+
+/// EVERY PROGRESS MESSAGE the member's event-stream answer `raw` has completed since the last call,
+/// in arrival order, handed to `each` as the caller is written it; at most the relay's bound.
+/// `raw` is the whole answer held so far (`session::Call::raw`); only the bytes not yet looked at
+/// are read, and an event is read once, when its blank line arrives.
+pub(crate) fn progress_frames_bounded<E>(
+    raw: &[u8],
+    relay: &mut ProgressRelay,
+    caller: &Raw,
+    to: ProgressTo,
+    each: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    if relay.seen > raw.len() {
+        (relay.event, relay.line, relay.seen) = (0, 0, 0);
+    }
+    let mut at = relay.seen;
+    while relay.relayed < PROGRESS_MAX {
+        let Some(&byte) = raw.get(at) else { break };
+        if byte == b'\n' && at == relay.line && at > 0 && raw.get(at - 1) == Some(&b'\r') {
+            // The LF of a CRLF whose CR already ended the line.
+            relay.line = at + 1;
+            if relay.event == at {
+                relay.event = at + 1;
+            }
+        } else if byte == b'\r' || byte == b'\n' {
+            let blank = at == relay.line;
+            relay.line = at + 1;
+            if blank {
+                // The event, from its first line through the terminator of its blank line.
+                let block = raw.get(relay.event..=at).unwrap_or_default();
+                relay.event = at + 1;
+                let data = (block.len() <= PROGRESS_FRAME_MAX)
+                    .then(|| std::str::from_utf8(block).ok())
+                    .flatten()
+                    .and_then(|text| event_stream_events(text).next());
+                if let Some(data) = data {
+                    if let Some(frame) = relay.frame(data.as_bytes(), caller, to) {
+                        each(frame)?;
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    relay.seen = at;
+    Ok(())
+}
+
+/// Every `notifications/progress` frame in an event-stream body, in arrival order, as a line
+/// carrier's caller whose token is `0` is written them; the member was sent `busbar-0`.
+#[cfg(test)]
+pub fn progress_frames(raw: &[u8]) -> Vec<Vec<u8>> {
+    let mut relay = ProgressRelay::default();
+    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-0"}}}"#);
+    let mut frames = Vec::new();
+    let _: Result<(), ()> = progress_frames_bounded(
+        raw,
+        &mut relay,
+        &Raw::of(&0),
+        ProgressTo::Line(1),
+        &mut |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    );
     frames
 }
 
 /// Which MRTR ask field, if any, a supposedly complete result still carries: the discriminator, or
 /// either member that carries an ask's content.
 #[must_use]
-pub fn upstream_ask_field(value: &Value) -> Option<&'static str> {
-    let obj = value.as_object()?;
-    if obj.get(&"resultType").and_then(|v| v.as_str())
+pub fn upstream_ask_field(result: &[u8]) -> Option<&'static str> {
+    if text_member(result, "resultType").as_deref()
         == Some(crate::codec::RESULT_TYPE_INPUT_REQUIRED)
     {
         return Some("resultType");
     }
     ["inputRequests", "requestState"]
         .into_iter()
-        .find(|field| obj.contains_key(field))
-}
-
-/// A property path written as `a.b.c`.
-fn dotted(path: &[String]) -> String {
-    let mut joined = String::new();
-    for (at, part) in path.iter().enumerate() {
-        if at > 0 {
-            joined.push('.');
-        }
-        joined.push_str(part);
-    }
-    joined
+        .find(|field| member(result, field).is_some())
 }
 
 /// The tool-execution-error RESULT for an upstream leg that failed: `isError: true` with the
 /// failure, busbar-attributed and naming the server, in one text block.
 #[must_use]
-pub(crate) fn upstream_failure_result(server: &str, reason: &str) -> Value {
-    let text: String =
-        crate::cold::owned!("The MCP server `{server}` did not complete this tool call: {reason}");
-    crate::cold::tool_failure_result(RESULT_TYPE_COMPLETE, &text)
+pub(crate) fn upstream_failure_result(server: &str, reason: &str) -> FailureResult {
+    FailureResult {
+        content: [TextBlock {
+            text: crate::cold::owned!(
+                "The MCP server `{server}` did not complete this tool call: {reason}"
+            ),
+            kind: "text",
+        }],
+        is_error: true,
+        result_type: RESULT_TYPE_COMPLETE,
+    }
+}
+
+/// A tool-execution-error result. Members in byte order.
+#[derive(Serialize)]
+pub(crate) struct FailureResult {
+    content: [TextBlock; 1],
+    #[serde(rename = "isError")]
+    is_error: bool,
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+}
+
+/// One `text` content block. Members in byte order.
+#[derive(Serialize)]
+pub(crate) struct TextBlock {
+    text: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
 }
 
 const INPUT_RESPONSE_BOUND_KEY: &str = "max_input_response_bytes";
@@ -1189,7 +1572,7 @@ pub enum AskRefusal {
         /// The server.
         server: String,
         /// The invalid field and its required shape.
-        reason: String,
+        reason: Cow<'static, str>,
     },
     /// The operator granted this server nothing for this kind of ask.
     Ungranted {
@@ -1204,19 +1587,6 @@ pub enum AskRefusal {
         server: String,
         /// The cap.
         cap: u32,
-    },
-    /// The deployment cannot seal the state the relayed ask is answered under (no signing key).
-    NoSealer {
-        /// The server.
-        server: String,
-    },
-    /// The ask could not be carried to the caller: the work handle a stdio child's ask is
-    /// correlated under could not be opened.
-    Unavailable {
-        /// The server.
-        server: String,
-        /// Why.
-        reason: String,
     },
     /// A granted `sampling/createMessage` ask is larger than the operator's
     /// `tools.<server>.sampling_bounds` allow: refused by name, never relayed.
@@ -1252,18 +1622,6 @@ impl std::fmt::Display for AskRefusal {
                  dispatch, and no further round is relayed. The cap is hard: an upstream that can \
                  ask indefinitely can amplify cost indefinitely. Raise `tools.{server}.max_input_required_rounds` only if this \
                  exchange genuinely needs more rounds."
-            ),
-            AskRefusal::NoSealer { server } => write!(
-                f,
-                "MCP server `{server}` asked for input that would be relayed to you, but this \
-                 deployment has no `auth.signing_key` and cannot seal the `requestState` a relayed \
-                 ask is answered under. The ask is refused rather than relayed with unprotected \
-                 state."
-            ),
-            AskRefusal::Unavailable { server, reason } => write!(
-                f,
-                "the ask MCP server `{server}` made could not be relayed to busbar's caller: \
-                 {reason}"
             ),
             AskRefusal::SamplingBound {
                 server,
@@ -1304,8 +1662,6 @@ impl AskRefusal {
             AskRefusal::Malformed { .. } => "ask_malformed",
             AskRefusal::Ungranted { .. } => "ask_ungranted",
             AskRefusal::RoundCapExceeded { .. } => "ask_round_cap",
-            AskRefusal::NoSealer { .. } => "ask_no_sealer",
-            AskRefusal::Unavailable { .. } => "ask_unavailable",
             AskRefusal::SamplingBound { .. } => "sampling_bound_exceeded",
         }
     }
@@ -1328,7 +1684,7 @@ pub enum Settled {
     /// with `inputRequests` verbatim and its state nested in busbar's sealed one.
     Relay {
         /// The upstream's `InputRequiredResult`, as it came.
-        result: Value,
+        result: Raw,
         /// The upstream round it asked on.
         round: u32,
         /// A stdio child's own requests, when that is what asked: `result` is then their
@@ -1349,7 +1705,7 @@ pub fn settle_call_as(
     raw: &[u8],
     sse: bool,
     round: u32,
-    sent_id: impl Into<Value>,
+    sent_id: &impl Serialize,
 ) -> Settled {
     if (300..400).contains(&status) {
         let reason: String = crate::cold::owned!(
@@ -1358,15 +1714,9 @@ pub fn settle_call_as(
         );
         return upstream_failed(admitted, &reason);
     }
-    let sent_id = sent_id.into();
-    // A whole answer is read where it lies; a stream's correlated event is its own copy.
-    let body: std::borrow::Cow<'_, [u8]> = if sse {
-        std::borrow::Cow::Owned(answer_body(raw, sse, &sent_id))
-    } else {
-        std::borrow::Cow::Borrowed(raw)
-    };
-    match wire::parse_response_id(&body, &sent_id) {
-        RpcOutcome::Result(value) => completed(admitted, &value, &body),
+    let body = answer_body(raw, sse, sent_id);
+    match wire::parse_response_id(&body, sent_id) {
+        RpcOutcome::Result(_) => completed(admitted, &body),
         failure @ (RpcOutcome::Error { .. }
         | RpcOutcome::Malformed(_)
         | RpcOutcome::Uncorrelated(_)) => upstream_failed(
@@ -1374,10 +1724,7 @@ pub fn settle_call_as(
             &failure_reason(status, &failure).unwrap_or_default(),
         ),
         RpcOutcome::InputRequired { kind } => {
-            let payload = crate::codec::wire_json::parse(&body)
-                .ok()
-                .and_then(|mut v| v.get_mut("result").map(Value::take))
-                .unwrap_or_else(crate::cold::empty_object);
+            let payload = result_of(&body).unwrap_or_else(|| Raw::from_written(b"{}"));
             match judge_ask(admitted, def, round, kind, payload) {
                 Ok(settled) => settled,
                 Err(refusal) => ask_refused(admitted, &refusal),
@@ -1388,29 +1735,39 @@ pub fn settle_call_as(
 
 /// The correlated response of an event stream, else the body itself. Notifications may follow
 /// the response; they do not replace it.
-pub(crate) fn answer_body(raw: &[u8], sse: bool, sent_id: &Value) -> Vec<u8> {
-    if sse {
-        let text = String::from_utf8_lossy(raw);
-        // The latest event that answers the id, else the last event of the stream.
-        let mut answering: Option<Cow<'_, str>> = None;
-        let mut last: Option<Cow<'_, str>> = None;
-        for event in event_stream_events(&text) {
-            if matches!(
-                wire::parse_response_id(event.as_bytes(), sent_id),
-                RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. } | RpcOutcome::Error { .. }
-            ) {
-                answering = Some(event);
-                last = None;
-            } else {
-                last = Some(event);
-            }
-        }
-        answering
-            .or(last)
-            .map_or_else(Vec::new, |event| event.as_bytes().to_vec())
-    } else {
-        raw.to_vec()
+pub(crate) fn answer_body<'a>(raw: &'a [u8], sse: bool, sent_id: &impl Serialize) -> Cow<'a, [u8]> {
+    if !sse {
+        return Cow::Borrowed(raw);
     }
+    match String::from_utf8_lossy(raw) {
+        Cow::Borrowed(text) => match answering_event(text, sent_id) {
+            Some(Cow::Borrowed(event)) => Cow::Borrowed(event.as_bytes()),
+            Some(Cow::Owned(joined)) => Cow::Owned(joined.into_bytes()),
+            None => Cow::Borrowed(&[]),
+        },
+        Cow::Owned(text) => {
+            let found = Found::of(&text, answering_event(&text, sent_id));
+            Cow::Owned(found.into_bytes(text))
+        }
+    }
+}
+
+/// The latest event of `text` that answers the id, else the last event of the stream.
+fn answering_event<'t>(text: &'t str, sent_id: &impl Serialize) -> Option<Cow<'t, str>> {
+    let mut answering: Option<Cow<'t, str>> = None;
+    let mut last: Option<Cow<'t, str>> = None;
+    for event in event_stream_events(text) {
+        if matches!(
+            wire::parse_response_id(event.as_bytes(), sent_id),
+            RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. } | RpcOutcome::Error { .. }
+        ) {
+            answering = Some(event);
+            last = None;
+        } else {
+            last = Some(event);
+        }
+    }
+    answering.or(last)
 }
 
 /// Why one round's answer is an UPSTREAM FAILURE (the call went out and the far end did not answer
@@ -1439,7 +1796,7 @@ fn failure_reason(status: u32, outcome: &RpcOutcome) -> Option<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Leg {
     /// The far end answered a result: `completed`, `isError` and all.
-    Done(Value),
+    Done(Raw),
     /// The call went out and the far end did not answer it: `failed`, in the engine's words.
     Failed(String),
     /// The far end asked for something: the rounds settled it, and their answer says how.
@@ -1449,24 +1806,19 @@ pub enum Leg {
 /// A task reads the synchronous settlement's verdict, which already checked the actual wire id,
 /// redirects and upstream ask fields.
 #[must_use]
-pub fn leg_of(settled: &Settled, raw: &[u8], sse: bool, sent_id: impl Into<Value>) -> Leg {
+pub fn leg_of(settled: &Settled, raw: &[u8], sse: bool, sent_id: &impl Serialize) -> Leg {
     let Settled::Answer { body, line, .. } = settled else {
         return Leg::Asked;
     };
     if line.outcome == vocab::OUTCOME_DISPATCHED && line.reason.is_empty() {
-        if let Some(result) =
-            crate::codec::wire_json::parse(&answer_body(raw, sse, &sent_id.into()))
-                .ok()
-                .and_then(|v| v.get("result").cloned())
-        {
+        if let Some(result) = result_of(&answer_body(raw, sse, sent_id)) {
             return Leg::Done(result);
         }
     }
-    let answer = crate::codec::wire_json::parse(body).unwrap_or_default();
-    let words = json::pointer(&answer, "/error/message")
-        .or_else(|| json::pointer(&answer, "/result/content/0/text"))
-        .and_then(Value::as_str)
-        .unwrap_or(&line.reason);
+    let words = read_raw(body, "/error/message")
+        .or_else(|| read_raw(body, "/result/content/0/text"))
+        .and_then(text_of);
+    let words: &str = words.as_deref().unwrap_or(&line.reason);
     let failed: String = crate::cold::owned!("{}", words);
     Leg::Failed(failed)
 }
@@ -1484,15 +1836,16 @@ pub fn task_line(entry: &ToolEntry, reason: &'static str) -> CallLine {
 }
 
 /// The ask judged: the bound, then the grant of EVERY recognized kind it asks for. An unknown
-/// method cannot be checked and is refused.
+/// method cannot be checked and is refused. `payload` is the upstream's `InputRequiredResult` as
+/// the facade writes it.
 fn judge_ask(
     admitted: &AdmittedCall,
     def: Option<&McpServerDefCfg>,
     round: u32,
     kind: wire::ServerAsk,
-    payload: Value,
+    payload: Raw,
 ) -> Result<Settled, AskRefusal> {
-    let server = || admitted.entry.server.clone();
+    let server = || admitted.entry.server.to_string();
     let cap = def
         .and_then(|d| d.max_input_required_rounds)
         .unwrap_or(DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);
@@ -1503,16 +1856,21 @@ fn judge_ask(
         });
     }
     let grants = def.map(|d| d.grants).unwrap_or_default();
-    let requests = payload
-        .get("inputRequests")
-        .and_then(Value::as_object)
+    let requests = member(payload.as_bytes(), "inputRequests")
+        .and_then(|requests| busbar_contract::spans::members(requests, 0).map(|o| (requests, o)))
         .ok_or_else(|| AskRefusal::Malformed {
             server: server(),
-            reason: crate::cold::text("inputRequests is not an object"),
+            reason: Cow::Borrowed("inputRequests is not an object"),
         })?;
-    for (_, request) in requests {
+    let (bytes, requests) = &requests;
+    let method_of = |at: &busbar_contract::spans::Member| {
+        bytes
+            .get(at.value_start..at.value_end)
+            .and_then(|request| text_member(request, "method"))
+    };
+    for request in &requests.members {
         if !matches!(
-            request.get("method").and_then(Value::as_str),
+            method_of(request).as_deref(),
             Some(
                 crate::tools_config::ASK_ROOTS
                     | crate::tools_config::ASK_ELICITATION
@@ -1521,14 +1879,15 @@ fn judge_ask(
         ) {
             let refusal = AskRefusal::Malformed {
                 server: server(),
-                reason: crate::cold::text("inputRequests contains an unrecognized method"),
+                reason: Cow::Borrowed("inputRequests contains an unrecognized method"),
             };
             return Err(refusal);
         }
     }
     if let Some(denied) = requests
+        .members
         .iter()
-        .map(|(_, r)| wire::ServerAsk::of_method(r.get("method").and_then(Value::as_str)))
+        .map(|request| wire::ServerAsk::of_method(method_of(request).as_deref()))
         .chain(std::iter::once(kind))
         .find(|k| !grants.allows(*k))
     {
@@ -1541,7 +1900,10 @@ fn judge_ask(
     judge_sampling_bounds(
         &admitted.entry.server,
         &def.map(|d| d.sampling_bounds).unwrap_or_default(),
-        requests.iter().map(|(_, request)| request),
+        requests
+            .members
+            .iter()
+            .filter_map(|request| bytes.get(request.value_start..request.value_end)),
     )?;
     Ok(Settled::Relay {
         result: payload,
@@ -1570,13 +1932,13 @@ pub fn judge_input_response(
 }
 
 /// The one judgement of a relayed ask's size, shared by the http path
-/// ([`judge_ask`]) and the stdio relay (the door's child-ask judgement): every request whose
-/// `method` is `sampling/createMessage` is measured against the server's `sampling_bounds`, and the
-/// first bound it exceeds is returned as a named refusal.
+/// ([`judge_ask`]) and the stdio relay (the door's child-ask judgement): every request (its bytes,
+/// as the facade writes it) whose `method` is `sampling/createMessage` is measured against the
+/// server's `sampling_bounds`, and the first bound it exceeds is returned as a named refusal.
 pub fn judge_sampling_bounds<'a>(
     server: &str,
     bounds: &SamplingBoundsCfg,
-    requests: impl IntoIterator<Item = &'a Value>,
+    requests: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<(), AskRefusal> {
     let refuse = |key: &'static str, limit: String, got: String| AskRefusal::SamplingBound {
         server: crate::cold::owned!("{}", server),
@@ -1586,23 +1948,24 @@ pub fn judge_sampling_bounds<'a>(
     };
     let malformed = |reason: &str| AskRefusal::Malformed {
         server: crate::cold::owned!("{}", server),
-        reason: crate::cold::owned!("{}", reason),
+        reason: Cow::Owned(crate::cold::owned!("{}", reason)),
     };
     for request in requests {
-        if request.get("method").and_then(Value::as_str) != Some(crate::tools_config::ASK_SAMPLING)
-        {
+        if text_member(request, "method").as_deref() != Some(crate::tools_config::ASK_SAMPLING) {
             continue;
         }
-        let params = request
-            .get("params")
-            .and_then(Value::as_object)
+        let params = member(request, "params")
+            .filter(|params| params.first() == Some(&b'{'))
             .ok_or_else(|| malformed("sampling params is not an object"))?;
-        let messages = match params.get(&"messages").map(Value::as_array) {
+        let messages = match member(params, "messages") {
             None => None,
-            Some(Some(messages)) => Some(messages),
-            Some(None) => return Err(malformed("sampling messages is not an array")),
+            Some(messages) => Some(
+                elements(messages).ok_or_else(|| malformed("sampling messages is not an array"))?,
+            ),
         };
-        let count = messages.map_or(0, |messages| messages.len());
+        let count = messages
+            .as_ref()
+            .map_or(0, |messages| messages.clone().count());
         if count as u64 > u64::from(bounds.max_messages) {
             let refusal = refuse(
                 "max_messages",
@@ -1611,30 +1974,23 @@ pub fn judge_sampling_bounds<'a>(
             );
             return Err(refusal);
         }
-        let mut prompt_bytes = match params.get(&"systemPrompt").map(Value::as_str) {
+        let mut prompt_bytes = match member(params, "systemPrompt") {
             None => 0,
-            Some(Some(prompt)) => prompt.len(),
-            Some(None) => return Err(malformed("sampling systemPrompt is not a string")),
+            Some(prompt) => text_of(prompt)
+                .ok_or_else(|| malformed("sampling systemPrompt is not a string"))?
+                .len(),
         };
         for message in messages.into_iter().flatten() {
-            if !message.is_object() {
+            if message.first() != Some(&b'{') {
                 return Err(malformed("a sampling message is not an object"));
             }
-            let content = message.get("content");
-            let parts: &[Value] = match content {
-                Some(one) => match one.as_array() {
-                    Some(parts) => parts,
-                    None => std::slice::from_ref(one),
-                },
-                None => &[],
-            };
-            for part in parts {
-                let bytes = match (
-                    part.get("type").and_then(Value::as_str),
-                    part.get("text").and_then(Value::as_str),
-                ) {
-                    (Some("text"), Some(text)) => text.len(),
-                    _ => crate::codec::json_len(part),
+            let content = member(message, "content");
+            let many = content.and_then(elements);
+            let one = content.filter(|_| many.is_none());
+            for part in many.into_iter().flatten().chain(one) {
+                let bytes = match (text_member(part, "type"), text_member(part, "text")) {
+                    (Some(kind), Some(text)) if kind == "text" => text.len(),
+                    _ => part.len(),
                 };
                 prompt_bytes = prompt_bytes.saturating_add(bytes);
             }
@@ -1647,25 +2003,24 @@ pub fn judge_sampling_bounds<'a>(
             );
             return Err(refusal);
         }
-        if let Some(stops) = params.get(&"stopSequences") {
-            let stops = stops
-                .as_array()
+        if let Some(stops) = member(params, "stopSequences") {
+            let stops = elements(stops)
                 .ok_or_else(|| malformed("sampling stopSequences is not an array"))?;
-            if stops.iter().any(|stop| !stop.is_str()) {
+            if stops.clone().any(|stop| stop.first() != Some(&b'"')) {
                 return Err(malformed("a sampling stop sequence is not a string"));
             }
-            if stops.len() as u64 > u64::from(bounds.max_stop_sequences) {
+            let stop_count = stops.clone().count();
+            if stop_count as u64 > u64::from(bounds.max_stop_sequences) {
                 let refusal = refuse(
                     "max_stop_sequences",
                     crate::cold::owned!("{}", bounds.max_stop_sequences),
-                    crate::cold::owned!("{} stop sequences", stops.len()),
+                    crate::cold::owned!("{stop_count} stop sequences"),
                 );
                 return Err(refusal);
             }
             if let Some(longest) = stops
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::len)
+                .filter_map(text_of)
+                .map(|stop| stop.len())
                 .filter(|n| *n as u64 > u64::from(bounds.max_stop_sequence_bytes))
                 .max()
             {
@@ -1677,9 +2032,9 @@ pub fn judge_sampling_bounds<'a>(
                 return Err(refusal);
             }
         }
-        if let Some(t) = params.get(&"temperature") {
-            let temperature = t
-                .as_f64()
+        if let Some(t) = member(params, "temperature") {
+            let temperature = busbar_contract::json::parse::<f64>(t)
+                .ok()
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| malformed("temperature is not a number"))?;
             let min = f64::from(bounds.temperature_min_milli) / 1000.0;
@@ -1693,7 +2048,7 @@ pub fn judge_sampling_bounds<'a>(
                 let refusal = refuse(
                     key,
                     crate::cold::owned!("{limit} thousandths ({min}..={max})"),
-                    crate::cold::owned!("temperature {t}"),
+                    crate::cold::owned!("temperature {}", String::from_utf8_lossy(t)),
                 );
                 return Err(refusal);
             }
@@ -1719,9 +2074,17 @@ fn forbidden(admitted: &AdmittedCall, message: String, reason: &'static str) -> 
 }
 
 /// A finished result: the terminal ask check, then the upstream's result relayed as it came
-/// (Law 11).
-fn completed(admitted: &AdmittedCall, value: &Value, body: &[u8]) -> Settled {
-    if let Some(field) = upstream_ask_field(value) {
+/// (Law 11). `body` is the upstream's answer, read where it lies.
+fn completed(admitted: &AdmittedCall, body: &[u8]) -> Settled {
+    let normalised;
+    let result: &[u8] = match result_bytes(body) {
+        Some(sent) => sent.as_bytes(),
+        None => {
+            normalised = result_of(body).unwrap_or_default();
+            normalised.as_bytes()
+        }
+    };
+    if let Some(field) = upstream_ask_field(result) {
         let message: String = crate::cold::owned!(
             "MCP server `{}` answered with a complete result that still carries an ask's \
              `{field}`. An upstream's ask is relayed to you only as an input-required \
@@ -1746,27 +2109,51 @@ fn completed(admitted: &AdmittedCall, value: &Value, body: &[u8]) -> Settled {
     }
     Settled::Answer {
         status: STATUS_OK,
-        body: relayed(&admitted.id, value, body),
+        body: relayed(&admitted.id, body),
         line: CallLine::resolved(&admitted.entry, vocab::OUTCOME_DISPATCHED, ""),
+    }
+}
+
+/// The upstream's `result` of `body`, as the facade writes it (`None` where it names none): read
+/// where it lies, then written once.
+fn result_of(body: &[u8]) -> Option<Raw> {
+    match result_bytes(body) {
+        Some(result) => busbar_contract::json::parse::<Raw>(result.as_bytes()).ok(),
+        None => busbar_contract::json::parse::<Raw>(body)
+            .ok()
+            .and_then(|whole| member(whole.as_bytes(), "result").map(Raw::from_written)),
     }
 }
 
 /// The caller's answer carrying the upstream's `result` as the upstream wrote it: its own bytes,
 /// under the caller's id.
-fn relayed(id: &Value, value: &Value, body: &[u8]) -> Vec<u8> {
+///
+/// ONE ALLOCATION, NEEDED: the one build of the answer busbar sends. What keeps it: the `Settled`
+/// answer of the call, until the call writes it to the caller; it is released with the call
+/// (`tests/allocation_release.rs`).
+fn relayed(id: &Raw, body: &[u8]) -> Vec<u8> {
     let Some(sent) = result_bytes(body) else {
-        let value = value.clone();
-        return complete(id, value);
+        // The upstream named its `result` twice: the answer is the one the facade reads (the last).
+        let result = result_of(body).unwrap_or_default();
+        let kind = crate::codec::json(&RESULT_TYPE_COMPLETE);
+        let edit = [busbar_contract::spans::Edit::Set(
+            "resultType",
+            Cow::Owned(kind),
+        )];
+        let typed = busbar_contract::spans::apply_top(result.as_bytes(), &edit)
+            .and_then(|edited| busbar_contract::json::parse::<Raw>(&edited).ok())
+            .unwrap_or(result);
+        return busbar_contract::jsonrpc::result_bytes(id.as_bytes(), typed.as_bytes());
     };
     // The result, as `{"resultType":"complete"` ahead of the upstream's own members when it named
     // no `resultType`, else the upstream's bytes alone: written once, straight into the answer.
     let (opened, comma, members) = match sent.trim_start().strip_prefix('{') {
-        Some(members) if value.get("resultType").is_none() => {
+        Some(members) if member(sent.as_bytes(), "resultType").is_none() => {
             (true, !members.trim_start().starts_with('}'), members)
         }
         _ => (false, false, sent),
     };
-    let id = crate::codec::json(id);
+    let id = id.as_bytes();
     let opening_len = if opened {
         RESULT_TYPE_OPENING.len() + RESULT_TYPE_COMPLETE.len() + 1 + usize::from(comma)
     } else {
@@ -1776,7 +2163,7 @@ fn relayed(id: &Value, value: &Value, body: &[u8]) -> Vec<u8> {
         ENVELOPE_ID.len() + id.len() + ENVELOPE_RESULT.len() + opening_len + members.len() + 1,
     );
     out.extend_from_slice(ENVELOPE_ID);
-    out.extend_from_slice(&id);
+    out.extend_from_slice(id);
     out.extend_from_slice(ENVELOPE_RESULT);
     if opened {
         out.extend_from_slice(RESULT_TYPE_OPENING);
@@ -1825,3 +2212,9 @@ fn result_bytes(body: &[u8]) -> Option<&str> {
 #[cfg(test)]
 #[path = "tests/call.rs"]
 mod tests;
+
+/// [`relayed`], for the release test.
+#[cfg(test)]
+pub(crate) fn relayed_for_test(id: &Raw, body: &[u8]) -> Vec<u8> {
+    relayed(id, body)
+}
