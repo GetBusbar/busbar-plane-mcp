@@ -220,6 +220,9 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         string_list(top.remove(&"caller_upstreams").as_ref(), "caller_upstreams")?;
     let normalized = to_bytes(&Value::from(top.clone()))?;
     top.remove(&"format");
+    // The audience (RFC 8707 `canonical_uri`) is core's word, read by core beside this bag (the
+    // migrator writes it there, as `older` accepts it among the block keys): left to core, never read.
+    top.remove(&"canonical_uri");
     let resource = resource_of(top.remove(&"resource").as_ref())?;
     let servers = match top.remove(&"servers") {
         None => Map::new(),
@@ -612,6 +615,16 @@ mod documented_block_tests {
         // Core lifts `canonical_uri`; a bag that still carries it is read, the word left to core.
         let s = settle(br#"{"canonical_uri":"https://gateway.example.com/mcp","authorization_servers":["https://login.example.com"]}"#)
             .expect("canonical_uri");
+        assert!(s.section.servers.is_empty());
+    }
+
+    /// NEEDS MIN3-REDS (196): the format-2 bag the migrator writes back carries core's `canonical_uri` beside
+    /// the plane's keys; the next boot reads it (the word left to core), so a migrated config restarts.
+    #[test]
+    fn a_format_2_bag_with_cores_audience_settles() {
+        let s = settle(br#"{"format":2,"canonical_uri":"https://gateway.example.com/mcp","resource":{"authorization_servers":["https://login.example.com"]},"servers":{}}"#)
+            .expect("the migrator's own output settles");
+        assert_eq!(s.resource.authorization_servers.len(), 1);
         assert!(s.section.servers.is_empty());
     }
 
