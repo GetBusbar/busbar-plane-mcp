@@ -85,6 +85,15 @@ pub(crate) mod id {
 /// that server's tools and no other's (`docs/mcp.md`).
 pub(crate) const KIND_SERVER: &str = "mcp_server";
 
+/// `D_CHECKED_KIND` (plane kind, additive): one scope kind the plane checks a caller's grant under
+/// that no route's admission states. Tail = the kind text.
+pub(crate) const D_CHECKED_KIND: u16 = 0x019D;
+
+/// The kinds this plane asks grants under that no route states: a call is judged per tool
+/// (`mcp_tool`, `session.rs` `ask_grant`) beside the server its route walks, so a key or a role
+/// binding may grant one tool of a server and not its others (`allowed_mcp_tools`).
+pub(crate) const CHECKED_KINDS: &[&str] = &[crate::statement::SCOPE_TOOL];
+
 /// The challenge the MCP authorization specification requires on a 401: where the protected
 /// resource's metadata is (RFC 9728). Core writes this instance's public URL in at mount.
 pub(crate) const CHALLENGE: &str =
@@ -204,6 +213,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         if let Some(challenge) = route.admission.challenge_item(route.id) {
             d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
         }
+    }
+    for kind in CHECKED_KINDS {
+        d.item(D_CHECKED_KIND, kind.as_bytes());
     }
     d.item(tag::D_TICK_S, &TICK_S.to_le_bytes());
     d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);

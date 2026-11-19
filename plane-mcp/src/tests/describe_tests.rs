@@ -171,6 +171,41 @@ fn every_route_states_a_record_that_fits_it() {
     assert!(CHALLENGE.bytes().all(|byte| (0x20..0x7f).contains(&byte)));
 }
 
+/// EVERY KIND THE PLANE ASKS A GRANT UNDER IS DECLARED (MCP-TOOLKIND): the server kind is the walk
+/// kind its routes state, and the tool kind, which no route states, is declared as a checked kind
+/// (`D_CHECKED_KIND`), so core lets an operator grant one tool of a server (`allowed_mcp_tools`).
+#[test]
+fn every_kind_the_plane_asks_is_stated_by_a_route_or_declared_checked() {
+    use crate::describe::{CHECKED_KINDS, D_CHECKED_KIND, KIND_SERVER};
+    use crate::route_record::Scope;
+    use crate::statement::{SCOPE, SCOPE_TOOL};
+    let walked: BTreeSet<&str> = ROUTES
+        .iter()
+        .filter_map(|r| match r.admission.scope {
+            Scope::Walk(kind) | Scope::WalkAndSelected(kind) => Some(kind),
+            Scope::None | Scope::Selected => None,
+        })
+        .collect();
+    assert_eq!(SCOPE, KIND_SERVER);
+    assert!(walked.contains(SCOPE), "the server kind is a route's walk");
+    assert_eq!(CHECKED_KINDS, [SCOPE_TOOL]);
+    assert!(
+        CHECKED_KINDS.iter().all(|kind| !walked.contains(kind)),
+        "a checked kind is one no route states"
+    );
+    // The kind grammar core holds a checked kind to.
+    for kind in CHECKED_KINDS {
+        assert!((1..=64).contains(&kind.len()), "{kind}");
+        assert!(kind.as_bytes()[0].is_ascii_lowercase(), "{kind}");
+        assert!(
+            kind.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "{kind}"
+        );
+    }
+    assert_eq!(D_CHECKED_KIND, 0x019D);
+}
+
 /// THE TWO OAUTH-STYLE BODIES ARE STORED AS WRITTEN: each constant is exactly the bytes the facade
 /// writes for the `{"error", "error_description"}` object its own words make.
 #[test]
