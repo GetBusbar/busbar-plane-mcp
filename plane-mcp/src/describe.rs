@@ -14,6 +14,7 @@ use busbar_plugin_abi::plane::{self, tag, RouteRec};
 use busbar_plugin_abi::plugin::Describe;
 use busbar_plugin_abi::records::Pod;
 
+use crate::route_record::{self, Admission};
 use crate::statement::ADMIN_OPENAPI;
 use crate::tool_claims::{DEFAULT_METADATA, DEFAULT_MOUNT, TASK_RUN_MOUNT};
 
@@ -58,6 +59,8 @@ pub(crate) struct Route {
     pub flags: u32,
     pub auth: u32,
     pub path: &'static str,
+    /// The route's record: scope, money, caller state, challenge (`route_record`).
+    pub admission: Admission,
 }
 
 /// The route ids, one per surface (what `request` and `admin` switch on).
@@ -78,6 +81,22 @@ pub(crate) mod id {
     pub const ADMIN_HEALTH: u32 = 7;
 }
 
+/// The scope kind a server's name is judged under: a key granted `mcp_server: [github]` reaches
+/// that server's tools and no other's (`docs/mcp.md`).
+pub(crate) const KIND_SERVER: &str = "mcp_server";
+
+/// The challenge the MCP authorization specification requires on a 401: where the protected
+/// resource's metadata is (RFC 9728). Core writes this instance's public URL in at mount.
+pub(crate) const CHALLENGE: &str =
+    "Bearer resource_metadata=\"{public_url}/.well-known/oauth-protected-resource/mcp\"";
+
+/// A caller's MCP traffic: core's walk judges the server a call names against the key under
+/// `mcp_server`, a unit is opened, and the session it runs in is the caller's own, so the route is
+/// not served to a subject its callers share. Its 401 carries the specification's challenge.
+const SESSION: Admission = Admission::walk(KIND_SERVER)
+    .distinct()
+    .challenged(CHALLENGE);
+
 /// The routes, in id order.
 pub(crate) const ROUTES: &[Route] = &[
     Route {
@@ -86,6 +105,8 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: 0,
         auth: plane::AUTH_PUBLIC,
         path: DEFAULT_METADATA,
+        // RFC 9728 metadata is public by definition: nobody is verified, nothing is judged.
+        admission: Admission::free(),
     },
     Route {
         id: id::MCP,
@@ -93,6 +114,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: 0,
         auth: plane::AUTH_PRINCIPAL,
         path: DEFAULT_MOUNT,
+        admission: SESSION,
     },
     Route {
         id: id::TASK_RUN,
@@ -100,6 +122,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: 0,
         auth: plane::AUTH_PRINCIPAL,
         path: TASK_RUN_MOUNT,
+        admission: SESSION,
     },
     Route {
         id: id::LINE,
@@ -107,6 +130,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_LINE,
         auth: plane::AUTH_PRINCIPAL,
         path: DEFAULT_MOUNT,
+        admission: SESSION,
     },
     Route {
         id: id::ADMIN_CONNECT,
@@ -114,6 +138,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_ADMIN,
         auth: plane::AUTH_OPERATOR,
         path: "/tools/{name}/connect",
+        admission: Admission::free(),
     },
     Route {
         id: id::ADMIN_CHANGES,
@@ -121,6 +146,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_ADMIN,
         auth: plane::AUTH_OPERATOR,
         path: "/tools/{name}/changes",
+        admission: Admission::free(),
     },
     Route {
         id: id::ADMIN_HEALTH,
@@ -128,6 +154,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_ADMIN,
         auth: plane::AUTH_OPERATOR,
         path: "/tools/{name}/health",
+        admission: Admission::free(),
     },
 ];
 
@@ -169,6 +196,14 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             auth: route.auth,
         };
         d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
+        // The route's record: every route states it, so none can be mounted unadmitted.
+        d.item(
+            route_record::D_ROUTE_ADMISSION,
+            &route.admission.item(route.id),
+        );
+        if let Some(challenge) = route.admission.challenge_item(route.id) {
+            d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
+        }
     }
     d.item(tag::D_TICK_S, &TICK_S.to_le_bytes());
     d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
