@@ -149,6 +149,14 @@ pub(crate) fn trust_serves(
     Ok(())
 }
 
+/// HANDLE: the session id this request acts on (core's anonymous caller reference: an anonymous
+/// caller's session records are reached only by presenting it; nothing for a verified caller).
+/// Stated before the session's first caller-scoped intent.
+pub(crate) fn handle(out: &mut Out<'_>, id: &str) -> Result<(), Fail> {
+    out.put_text(tag::HANDLE, id)?;
+    Ok(())
+}
+
 /// LOOKUP of one record key in the caller's scope.
 pub(crate) fn lookup_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
     out.put_pod_tail(

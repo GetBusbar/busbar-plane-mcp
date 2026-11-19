@@ -266,6 +266,9 @@ impl Mcp {
                 ses.header = header;
                 ses.then = then;
                 ses.message = value.as_ref().map(Raw::of);
+                // The session id is the anonymous caller's caller reference: its records are
+                // looked up under it (a foreign or guessed id finds nothing: 404).
+                wire::handle(out, &ses.id)?;
                 wire::lookup_caller(out, &sessions::session_key(&ses.id))?;
                 call.ses = Some(ses);
                 call.stage = Stage::Session;
@@ -314,6 +317,7 @@ impl Mcp {
         let id = sessions::hex(&raw);
         let mut rec = SessionRec::new(opening.revision, false);
         rec.caps = opening.caps;
+        wire::handle(out, &id)?;
         wire::store_caller(
             out,
             &mut s.scratch,
@@ -378,6 +382,7 @@ impl Mcp {
         };
         let id = sessions::hex(&raw);
         let rec = SessionRec::new(Revision::R2024_11_05, true);
+        wire::handle(out, &id)?;
         wire::store_caller(
             out,
             &mut call.scratch,

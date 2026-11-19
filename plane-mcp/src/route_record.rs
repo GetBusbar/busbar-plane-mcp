@@ -51,7 +51,8 @@ pub(crate) enum Money {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Callers {
     Shared,
-    /// Not served where the chain can yield a subject its callers share (`anonymous`).
+    /// Served under every chain: for the anonymous caller core keys its state by the handle the
+    /// session states (HANDLE: the session id), never by the subject every anonymous caller shares.
     Distinct,
 }
 

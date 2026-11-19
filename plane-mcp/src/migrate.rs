@@ -143,14 +143,9 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
     }
     let scopes_supported = string_list(map.get(&"scopes_supported"), "mcp.scopes_supported")?;
     let allowed_origins = string_list(map.get(&"allowed_origins"), "mcp.allowed_origins")?;
-    // The protected resource metadata names the server that issues its tokens (the MCP authorization
-    // specification; docs/mcp.md, "Boot refusals"): a block present without one is refused.
-    if authorization_servers.is_empty() {
-        return Err(config_error(
-            "mcp.authorization_servers must list at least one issuer: the protected resource \
-             metadata names the authorization server that mints tokens for this resource",
-        ));
-    }
+    // No issuer is no refusal: the plane carries no auth policy (auth is core's, plane-agnostic).
+    // RFC 9728 makes `authorization_servers` OPTIONAL; the document omits it when none is listed,
+    // which is the deployment whose core chain admits callers presenting no credential.
     Ok(Resource {
         authorization_servers,
         scopes_supported,
@@ -628,11 +623,12 @@ mod documented_block_tests {
         assert!(s.section.servers.contains_key("files"));
     }
 
-    /// docs/mcp.md: `mcp.authorization_servers must list at least one issuer` (the MCP authorization spec has the
-    /// protected resource metadata name its authorization server). Every shape the block arrives in is held to it;
-    /// a bag with no block at all is the closed door, not a refusal.
+    /// The plane carries no auth policy (owner directive: auth is core's, plane-agnostic): a block that
+    /// names no issuer settles with none in every shape it arrives in, as `auth.chain: [anonymous]` needs
+    /// (RFC 9728 `authorization_servers` is OPTIONAL). A malformed issuer is still refused (below). A bag
+    /// with no block at all is the closed door.
     #[test]
-    fn a_block_that_names_no_issuer_is_refused() {
+    fn a_block_that_names_no_issuer_settles_with_none() {
         for bag in [
             &br#"{"authorization_servers":[]}"#[..],
             br#"{"scopes_supported":["mcp.tools.read"]}"#,
@@ -642,14 +638,8 @@ mod documented_block_tests {
             br#"{"tools":{},"mcp":{"authorization_servers":null}}"#,
             br#"{"format":2,"resource":{},"servers":{}}"#,
         ] {
-            let error = settle(bag).expect_err(std::str::from_utf8(bag).unwrap());
-            assert!(
-                error
-                    .text()
-                    .contains("mcp.authorization_servers must list at least one issuer"),
-                "{}",
-                error.text()
-            );
+            let settled = settle(bag).expect(std::str::from_utf8(bag).unwrap());
+            assert!(settled.resource.authorization_servers.is_empty());
         }
         for closed in [&b"{}"[..], br#"{"public_url":"https://gateway.example.com"}"#] {
             let settled = settle(closed).expect("no block: the door is closed, not refused");
