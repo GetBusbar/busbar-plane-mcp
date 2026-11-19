@@ -141,10 +141,20 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
             "mcp.authorization_servers: the entry `{entry}` is not an absolute http(s) URI"
         )));
     }
+    let scopes_supported = string_list(map.get(&"scopes_supported"), "mcp.scopes_supported")?;
+    let allowed_origins = string_list(map.get(&"allowed_origins"), "mcp.allowed_origins")?;
+    // The protected resource metadata names the server that issues its tokens (the MCP authorization
+    // specification; docs/mcp.md, "Boot refusals"): a block present without one is refused.
+    if authorization_servers.is_empty() {
+        return Err(config_error(
+            "mcp.authorization_servers must list at least one issuer: the protected resource \
+             metadata names the authorization server that mints tokens for this resource",
+        ));
+    }
     Ok(Resource {
         authorization_servers,
-        scopes_supported: string_list(map.get(&"scopes_supported"), "mcp.scopes_supported")?,
-        allowed_origins: string_list(map.get(&"allowed_origins"), "mcp.allowed_origins")?,
+        scopes_supported,
+        allowed_origins,
     })
 }
 
