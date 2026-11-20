@@ -227,7 +227,7 @@ pub fn prompt_named<'c>(
             crate::checks::STATUS,
             id,
             CODE_INVALID_PARAMS,
-            crate::cold::text("`params.name` is required and must be a string."),
+            crate::cold::owned!("`params.name` is required and must be a string."),
             None,
         ));
     };
@@ -421,7 +421,7 @@ pub fn resources_read(
             crate::checks::STATUS,
             id,
             CODE_INVALID_PARAMS,
-            crate::cold::text("`params.uri` is required and must be a string."),
+            crate::cold::owned!("`params.uri` is required and must be a string."),
             None,
         ));
     };
