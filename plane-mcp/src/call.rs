@@ -88,6 +88,8 @@ const STATUS_BAD_REQUEST: u32 = 400;
 const STATUS_FORBIDDEN: u32 = 403;
 /// Nothing there for this caller.
 const STATUS_NOT_FOUND: u32 = 404;
+/// The member could not be reached or verified for the call.
+const STATUS_BAD_GATEWAY: u32 = 502;
 
 /// The call-log reason of a call refused for a mirrored-header disagreement.
 pub(crate) const REASON_CUSTOM_PARAM_MISMATCH: &str = "custom_param_mismatch";
@@ -1156,6 +1158,50 @@ pub fn upstream_failed(admitted: &AdmittedCall, reason: &str) -> Settled {
         reason,
         vocab::OUTCOME_DISPATCHED,
         vocab::REASON_UPSTREAM_FAILED,
+    )
+}
+
+/// VERIFY-ON-CALL'S WORD on a call whose server was looked at before it went out: `None` when the trust book
+/// serves the tool just sighted (`DISTRUST_NONE`), else the refusal and call-log line [`admit_trusted`] answers
+/// for that verdict, in the same words. Nothing of a refused call is sent.
+pub(crate) fn look_refusal(
+    admitted: &AdmittedCall,
+    verdict: u64,
+) -> Option<(Refusal, Option<CallLine>)> {
+    if verdict == DISTRUST_NONE {
+        return None;
+    }
+    let entry: &ToolEntry = &admitted.entry;
+    let trust = Trust::Verdict(verdict);
+    Some(
+        match trust_answer(&admitted.id, &entry.namespaced, entry, trust) {
+            Some(Admission::Refused(refusal, line)) => (refusal, line),
+            // Every verdict but DISTRUST_NONE is a refusal; anything else still refuses.
+            _ => look_failed(admitted, "the trust book did not serve the tool"),
+        },
+    )
+}
+
+/// A call whose server's live tool list could not be read or sighted before it went out (`why`): it fails as
+/// an upstream failure, refused with nothing of it sent (fail closed, docs/mcp.md "The trust lifecycle").
+pub(crate) fn look_failed(admitted: &AdmittedCall, why: &str) -> (Refusal, Option<CallLine>) {
+    let entry: &ToolEntry = &admitted.entry;
+    let message: String = crate::cold::owned!(
+        "MCP server `{}` could not be verified before the call ({why}), so the call was not sent",
+        entry.server
+    );
+    (
+        catalogue_refusal(
+            STATUS_BAD_GATEWAY,
+            &admitted.id,
+            message,
+            vocab::REASON_UPSTREAM_FAILED,
+        ),
+        Some(CallLine::resolved(
+            entry,
+            vocab::OUTCOME_REFUSED,
+            vocab::REASON_UPSTREAM_FAILED,
+        )),
     )
 }
 

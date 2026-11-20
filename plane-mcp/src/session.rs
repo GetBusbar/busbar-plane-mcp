@@ -281,6 +281,53 @@ struct ProbeJob {
     outcome: Option<Sighting>,
 }
 
+/// VERIFY-ON-CALL's exchanges (docs/mcp.md "The trust lifecycle"): a look lists the server's tools on the
+/// attempt's exchange 0 and its further pages from [`LOOK_PAGES`] on; the call follows on [`LOOK_CALL`]. No
+/// rung of the session ladder and no exchange of the `2024-11-05` link is numbered this high.
+const LOOK_CALL: u32 = 0x100;
+const LOOK_PAGES: u32 = 0x101;
+/// The check number of the trust book's word on the tool a look just sighted (no admission check is this high).
+const LOOK_CHECK: u32 = 0xFFFF_FF00;
+
+/// Where a look at a call's server stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookStep {
+    /// The call is admitted on the look: its first attempt lists the server's tools before anything is sent.
+    Due,
+    /// The server's tool list is being read, page by page.
+    Listing,
+    /// The listing is sighted and TRUST(TRUST_SERVES) is stated: the trust book's word is owed.
+    Judging,
+    /// The trust book serves the tool just sighted: the call went out on [`LOOK_CALL`]. A later attempt of
+    /// the same call sends it as its exchange 0 (the verification is fresh within the call).
+    Passed,
+    /// The look ended without the call: the caller was answered.
+    Done,
+}
+
+/// A look at a call's server before the call goes out (docs/mcp.md, verify-on-call): taken when the trust book
+/// answers that the tool is approved but its server was never sighted (`DISTRUST_UNSIGHTED`). The call is
+/// admitted on everything else first (grants, arguments, asks), then its attempt fetches the server's live
+/// tool list, the plane SIGHTs what it read, and only the book's `DISTRUST_NONE` on the tool just sighted sends
+/// the call. A listing that fails, or any other verdict, refuses the call with nothing of it sent.
+#[derive(Debug)]
+struct Look {
+    server: String,
+    tool: String,
+    step: LookStep,
+    /// The member's base path core's target named, kept for the call the look sends.
+    base: String,
+}
+
+/// Whether a call to `server` may be admitted on a look: an HTTP registration of this plane. A `transport:
+/// stdio` server is sighted by its probe and its operator's `connect` only, so an unsighted one stays refused.
+fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
+    mcp.section
+        .servers
+        .get(server)
+        .is_some_and(|def| def.transport != Some(ServerTransport::Stdio))
+}
+
 /// One MCP request in flight (the session type of IF 6.5).
 #[derive(Debug)]
 pub struct Call {
@@ -291,6 +338,8 @@ pub struct Call {
     pub(crate) principal: String,
     admin: Option<AdminJob>,
     probe: Option<ProbeJob>,
+    /// The look at the called server this call's attempt takes before the call goes out.
+    look: Option<Look>,
     /// The `ui://` read in flight.
     apps: Option<AppsJob>,
     /// The caller's roots epoch, read with the first round of answers (0 = never moved).
@@ -395,6 +444,7 @@ impl Call {
             admin: None,
             apps: None,
             probe: None,
+            look: None,
             roots_epoch: 0,
             project: false,
             stage: Stage::Answered,
@@ -548,6 +598,7 @@ impl Call {
         self.dests.clear();
         self.judged.clear();
         self.admitted = None;
+        self.look = None;
     }
 
     /// Ask core about grant `kind:name`, once a call: not when it is answered already or still asked.
@@ -867,11 +918,35 @@ impl Plane for Mcp {
         let Some((def, url)) = member_def(self, member, target.base_path.get()) else {
             return wire::attempt(out, plane::ATT_DECLINE, plane::FC_NONE, 0, "no such member");
         };
-        let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
-        let Some(template) = outbound(&admitted, member, def, &url, s.round, continuation) else {
+        // VERIFY-ON-CALL: a call admitted on a look lists its server's tools before anything of it is sent (an
+        // attempt that starts again mid-look starts the look again).
+        if let Some(look) = s.look.as_mut().filter(|look| {
+            matches!(
+                look.step,
+                LookStep::Due | LookStep::Listing | LookStep::Judging
+            )
+        }) {
+            look.step = LookStep::Listing;
+            look.base = crate::cold::text(target.base_path.get());
+            return self.look_upstream(s, &admitted, member, def, &url, out);
+        }
+        if s.look
+            .as_ref()
+            .is_some_and(|look| look.step == LookStep::Done)
+        {
+            // The look ended the call: nothing of it is sent.
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "the call was refused",
+            );
+        }
+        let Some(template) = self.template(s, &admitted, member, def, &url) else {
             return wire::attempt(
                 out,
                 plane::ATT_DECLINE,
@@ -880,44 +955,7 @@ impl Plane for Mcp {
                 "the request could not be built for this member",
             );
         };
-        // A session this caller's last call to the member opened and kept: the call goes out in it at once.
-        // Otherwise the template itself is what is sent: it is read here, not copied.
-        let lowered;
-        let call = match s.kept.clone().filter(|_| continuation.is_none()) {
-            Some((revision, session)) => {
-                let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template.clone(), revision, session);
-                s.ladder = Some(climb);
-                lowered = resumed;
-                &lowered
-            }
-            None => &template,
-        };
-        out.put_text(generic::H_METHOD, call.verb)?;
-        out.put_text(generic::H_PATH, &call.target)?;
-        // The scope this call asks the member's token for (round 22): derived, never configured.
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
-            let mut scope = s.up_scope.take().unwrap_or_default();
-            crate::tool_scope::caller_downscope(
-                &self.catalogue,
-                member,
-                &admitted.entry.namespaced,
-                false,
-                &|name| granted(&s.entitled, SCOPE_TOOL, name),
-                &mut scope,
-            );
-            out.put_text(tag::UP_SCOPE, &scope)?;
-            s.up_scope = Some(scope);
-        }
-        for (name, value) in &call.fields {
-            out.put_pair(generic::PAIR, name, value.as_bytes())?;
-        }
-        out.put(tag::UP_BODY, &call.body)?;
-        s.progress.sent(&call.body);
-        s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
-        // A member that refuses the stateless revision is climbed to with this request as the template.
-        s.template = Some(template);
-        Ok(())
+        self.send_call(s, &admitted, member, def, template, out)
     }
 
     fn piece(
@@ -1005,13 +1043,20 @@ impl Plane for Mcp {
                 .map(|(_, v)| v.clone())
         };
         let trusted = &s.trusted;
+        // A call admitted on a look is re-admitted on the same look: its attempt still sights the server and
+        // asks the trust book before anything is sent (the rewrite cannot change the tool, checked below).
+        let look = s.look.as_ref().filter(|look| look.step == LookStep::Due);
         let mut trust = |entry: &ToolEntry| {
-            Trust::Verdict(
-                trusted
-                    .get(&(entry.server.to_string(), entry.tool.clone()))
-                    .copied()
-                    .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN)),
-            )
+            let verdict = trusted
+                .get(&(entry.server.to_string(), entry.tool.clone()))
+                .copied()
+                .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
+            let on_look =
+                look.is_some_and(|look| *look.server == *entry.server && look.tool == entry.tool);
+            if on_look && verdict == u64::from(plane::DISTRUST_UNSIGHTED) {
+                return Trust::Verdict(u64::from(plane::DISTRUST_NONE));
+            }
+            Trust::Verdict(verdict)
         };
         let mut proceed = |_: &ToolEntry, _: &str| AskDecision::Proceed;
         let admission = admit_trusted(
@@ -1539,10 +1584,12 @@ impl Mcp {
         let id = s.pages.next_id();
         let mut page = crate::client::jsonrpc::OutboundRequest::default();
         crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
+        // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
+        let first = if Self::looking(s) { LOOK_PAGES - 1 } else { 0 };
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
-                exchange: s.pages.read(),
+                exchange: first + s.pages.read(),
                 carrier: plane::CARRIER_DEFAULT,
                 outbound: plane::OUTBOUND_DEFAULT,
                 _r: 0,
@@ -1668,6 +1715,9 @@ impl Mcp {
         sighting: Sighting,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if Self::looking(s) {
+            return self.look_listed(s, &sighting, out);
+        }
         if let Some(probe) = s.probe.as_mut() {
             probe.outcome = Some(sighting);
             return Ok(());
@@ -1702,6 +1752,219 @@ impl Mcp {
         s.waiting |= wait::TRUST;
         s.stage = Stage::Viewing;
         Ok(())
+    }
+
+    /// The call bound for `member` at `url`, as the client dialect builds it; `None` when it cannot be.
+    fn template(
+        &self,
+        s: &Call,
+        admitted: &AdmittedCall,
+        member: &str,
+        def: &McpServerDefCfg,
+        url: &str,
+    ) -> Option<crate::call::OutboundCall> {
+        let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
+        outbound(admitted, member, def, url, s.round, continuation)
+    }
+
+    /// The call itself, built (`template`): on the attempt's exchange 0, or (after a look) on [`LOOK_CALL`],
+    /// whose `UP_NEW` the caller stated first.
+    fn send_call(
+        &self,
+        s: &mut Call,
+        admitted: &AdmittedCall,
+        member: &str,
+        def: &McpServerDefCfg,
+        template: crate::call::OutboundCall,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
+        // A session this caller's last call to the member opened and kept: the call goes out in it at once.
+        // Otherwise the template itself is what is sent: it is read here, not copied.
+        let lowered;
+        let call = match s.kept.clone().filter(|_| continuation.is_none()) {
+            Some((revision, session)) => {
+                let (climb, resumed) =
+                    crate::ladder::Ladder::resume(template.clone(), revision, session);
+                s.ladder = Some(climb);
+                lowered = resumed;
+                &lowered
+            }
+            None => &template,
+        };
+        out.put_text(generic::H_METHOD, call.verb)?;
+        out.put_text(generic::H_PATH, &call.target)?;
+        // The scope this call asks the member's token for (round 22): derived, never configured.
+        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+            let mut scope = s.up_scope.take().unwrap_or_default();
+            crate::tool_scope::caller_downscope(
+                &self.catalogue,
+                member,
+                &admitted.entry.namespaced,
+                false,
+                &|name| granted(&s.entitled, SCOPE_TOOL, name),
+                &mut scope,
+            );
+            out.put_text(tag::UP_SCOPE, &scope)?;
+            s.up_scope = Some(scope);
+        }
+        for (name, value) in &call.fields {
+            out.put_pair(generic::PAIR, name, value.as_bytes())?;
+        }
+        out.put(tag::UP_BODY, &call.body)?;
+        s.progress.sent(&call.body);
+        s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
+        // A member that refuses the stateless revision is climbed to with this request as the template.
+        s.template = Some(template);
+        Ok(())
+    }
+
+    /// A look at the call's server is reading its tool list.
+    fn looking(s: &Call) -> bool {
+        s.look
+            .as_ref()
+            .is_some_and(|look| look.step == LookStep::Listing)
+    }
+
+    /// Exchange 0 of a look: the server's `tools/list` (its further pages follow from [`LOOK_PAGES`] on), asked
+    /// under the scope the call itself asks the member's token for: the caller's own reach, never the
+    /// registration's.
+    fn look_upstream(
+        &self,
+        s: &mut Call,
+        admitted: &AdmittedCall,
+        member: &str,
+        def: &McpServerDefCfg,
+        url: &str,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let mut list = crate::client::jsonrpc::OutboundRequest::default();
+        crate::client::jsonrpc::tools_list(&mut list, url, admin::LISTING_ID, None);
+        out.put_text(generic::H_METHOD, "POST")?;
+        out.put_text(generic::H_PATH, &crate::call::into_path(list.url))?;
+        s.pages = admin::Pages::default();
+        s.listing_url = crate::cold::text(url);
+        s.listing_scope = None;
+        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+            let mut scope = String::new();
+            crate::tool_scope::caller_downscope(
+                &self.catalogue,
+                member,
+                &admitted.entry.namespaced,
+                false,
+                &|name| granted(&s.entitled, SCOPE_TOOL, name),
+                &mut scope,
+            );
+            out.put_text(tag::UP_SCOPE, &scope)?;
+            s.listing_scope = Some(scope);
+        }
+        for (name, value) in &list.headers {
+            out.put_pair(generic::PAIR, name, value.as_bytes())?;
+        }
+        out.put(tag::UP_BODY, &list.body)?;
+        Ok(())
+    }
+
+    /// A look's listing has its outcome. A whole tool list is SIGHTed (each tool hashed from the definition the
+    /// server sent) and the trust book is asked about the called tool at that sighting; a listing that failed,
+    /// or one busbar cannot sight, refuses the call with nothing of it sent.
+    fn look_listed(
+        &self,
+        s: &mut Call,
+        sighting: &Sighting,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(admitted) = s.admitted.clone() else {
+            return Ok(());
+        };
+        let Some(look) = s.look.as_mut() else {
+            return Ok(());
+        };
+        let why = match sighting.seen().map(|o| (o, admin::sight_catalogue(o))) {
+            Some((observation, Some(catalogue))) => {
+                wire::sight(
+                    out,
+                    &look.server,
+                    &catalogue,
+                    admin::sight_items(observation),
+                )?;
+                wire::trust_serves(out, LOOK_CHECK, &look.server, &look.tool)?;
+                look.step = LookStep::Judging;
+                return Ok(());
+            }
+            Some((_, None)) => crate::cold::text("a tool digest is not a sha256 digest"),
+            None => match sighting {
+                Sighting::Failed(reason) => reason.clone(),
+                _ => crate::cold::text("the server answered no tool list"),
+            },
+        };
+        look.step = LookStep::Done;
+        let (refusal, line) = crate::call::look_failed(&admitted, &why);
+        self.look_refused(s, &refusal, line.as_ref(), out)
+    }
+
+    /// The trust book's word on the tool a look just sighted: only `DISTRUST_NONE` sends the call, on
+    /// [`LOOK_CALL`]; any other verdict refuses it in the admission's own words, with nothing of it sent.
+    fn look_judged(&self, s: &mut Call, verdict: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(admitted) = s.admitted.clone() else {
+            return Ok(());
+        };
+        if let Some((refusal, line)) = crate::call::look_refusal(&admitted, u64::from(verdict)) {
+            if let Some(look) = s.look.as_mut() {
+                look.step = LookStep::Done;
+            }
+            return self.look_refused(s, &refusal, line.as_ref(), out);
+        }
+        let base = s
+            .look
+            .as_ref()
+            .map(|look| look.base.clone())
+            .unwrap_or_default();
+        let member = admitted.entry.server.to_string();
+        let built = member_def(self, &member, &base)
+            .and_then(|(def, url)| Some((def, self.template(s, &admitted, &member, def, &url)?)));
+        let Some((def, template)) = built else {
+            if let Some(look) = s.look.as_mut() {
+                look.step = LookStep::Done;
+            }
+            let (refusal, line) = crate::call::look_failed(
+                &admitted,
+                "the request could not be built for this member",
+            );
+            return self.look_refused(s, &refusal, line.as_ref(), out);
+        };
+        if let Some(look) = s.look.as_mut() {
+            look.step = LookStep::Passed;
+        }
+        // The listing's exchanges are over: the call's own answer is read afresh.
+        s.raw.clear();
+        s.status = 0;
+        s.sse = false;
+        s.failed = false;
+        out.put_pod(
+            tag::UP_NEW,
+            &UpNew {
+                exchange: LOOK_CALL,
+                carrier: plane::CARRIER_DEFAULT,
+                outbound: plane::OUTBOUND_DEFAULT,
+                _r: 0,
+            },
+        )?;
+        self.send_call(s, &admitted, &member, def, template, out)
+    }
+
+    /// A call a look refused: its call-log line, then the refusal (a task this session runs ends `failed`).
+    fn look_refused(
+        &self,
+        s: &mut Call,
+        refusal: &Refusal,
+        line: Option<&CallLine>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if let Some(line) = line {
+            self.record_line(out, &mut s.scratch, line)?;
+        }
+        s.refuse(out, refusal)
     }
 
     /// An admin or continuation route this build does not serve: a JSON answer in its own words.
@@ -1874,6 +2137,16 @@ impl Mcp {
             } else {
                 self.stream_piece(h, s, flags, bytes, out)
             };
+        }
+        // The trust book's word on the tool a look just sighted.
+        if flags & plane::P_TRUST != 0
+            && s.look
+                .as_ref()
+                .is_some_and(|look| look.step == LookStep::Judging)
+        {
+            if let Some((verdict, _)) = admin::read_state(bytes, LOOK_CHECK) {
+                return self.look_judged(s, verdict, out);
+            }
         }
         if s.stage == Stage::Session {
             return self.session_core(h, s, flags, bytes, out);
@@ -2446,13 +2719,27 @@ impl Mcp {
                 .map(|(_, v)| v.clone())
         };
         let trusted = &s.trusted;
+        // VERIFY-ON-CALL: a tool the trust book approved but whose server it never sighted is admitted on a
+        // look, and only on it: the call's attempt sights the server's live tool list and asks the book again
+        // before anything of the call is sent (`look_judged`). Every other verdict decides here, as it is.
+        let mut looked: Option<Look> = None;
         let mut trust = |entry: &ToolEntry| {
-            Trust::Verdict(
-                trusted
-                    .get(&(entry.server.to_string(), entry.tool.clone()))
-                    .copied()
-                    .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN)),
-            )
+            let verdict = trusted
+                .get(&(entry.server.to_string(), entry.tool.clone()))
+                .copied()
+                .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
+            if verdict == u64::from(plane::DISTRUST_UNSIGHTED)
+                && looks_before_call(self, &entry.server)
+            {
+                looked = Some(Look {
+                    server: entry.server.to_string(),
+                    tool: entry.tool.clone(),
+                    step: LookStep::Due,
+                    base: String::new(),
+                });
+                return Trust::Verdict(u64::from(plane::DISTRUST_NONE));
+            }
+            Trust::Verdict(verdict)
         };
         let params = s.params.as_ref();
         let loaded = s.loaded.as_ref();
@@ -2499,6 +2786,7 @@ impl Mcp {
         };
         s.minted = seal_state.0;
         s.redeemed = seal_state.1;
+        s.look = looked;
         match admission {
             Admission::Refused(refusal, line) => {
                 if let Some(line) = line {
@@ -3081,6 +3369,27 @@ impl Mcp {
         if s.channel != Channel::None {
             return self.piece_from_channel(h, s, flags, bytes, out);
         }
+        // A look's listing is read as a listing; while the trust book's word is owed, or once the look refused
+        // the call, nothing the member sends is the call's.
+        if Self::looking(s) {
+            return self.listing_piece(s, flags, bytes, out);
+        }
+        if s.look
+            .as_ref()
+            .is_some_and(|look| matches!(look.step, LookStep::Judging | LookStep::Done))
+        {
+            return Ok(());
+        }
+        // After a look the call went out on LOOK_CALL: that is the attempt's call exchange.
+        let exchange = if exchange == LOOK_CALL
+            && s.look
+                .as_ref()
+                .is_some_and(|look| look.step == LookStep::Passed)
+        {
+            0
+        } else {
+            exchange
+        };
         if s.listing_member().is_some() {
             return self.listing_piece(s, flags, bytes, out);
         }
