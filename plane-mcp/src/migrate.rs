@@ -28,6 +28,9 @@ use crate::tools_config::ToolsCfg;
 /// The settings format this plugin writes and reads as current.
 pub(crate) const FORMAT: u64 = 2;
 
+/// RED RUN ONLY: the reserved key name, with no behaviour behind it.
+pub(crate) const ENDPOINT_KEY: &str = "endpoint";
+
 /// The members of a server entry that are core-owned registration fields.
 const CORE_OWNED: &[&str] = &[
     "url",

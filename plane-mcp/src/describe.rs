@@ -12,7 +12,7 @@
 
 use busbar_plugin_abi::plane::{self, tag, RouteRec};
 use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::Pod;
+use busbar_plugin_abi::records::{Pod, Writer as _};
 
 use crate::route_record::{self, Admission};
 use crate::statement::ADMIN_OPENAPI;
@@ -219,4 +219,22 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     d.item(tag::D_TICK_S, &TICK_S.to_le_bytes());
     d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
+    d.item_text(tag::D_ROOT_TERM, ROOT_TERM);
+    for (from, into) in ADOPTED_ROOTS {
+        d.item_nested(tag::D_ADOPTS_ROOT, |n| {
+            n.put_text(tag::AR_FROM, from)?;
+            n.put_text(tag::AR_INTO, into)
+        });
+    }
 }
+
+/// `D_ROOT_TERM`: the one root config key this plane owns; core hands the whole `tools:` block over.
+pub(crate) const ROOT_TERM: &str = "tools";
+
+/// `D_ADOPTS_ROOT`: the 1.5.5 roots core's migrate moves into this plane's block, `(from, into)`. The
+/// documented `mcp:` block lands at the reserved key `tools.endpoint` ([`crate::migrate::ENDPOINT_KEY`]).
+pub(crate) const ADOPTED_ROOTS: &[(&str, &str)] = &[("mcp", crate::migrate::ENDPOINT_KEY)];
+
+/// The routes a caller's credential is presented on: core binds the adopted `canonical_uri` to each of them
+/// as `tools.routes.<id>.audience` (D6), the audience every one of them was judged under before.
+pub(crate) const AUDIENCE_ROUTES: &[u32] = &[id::MCP, id::TASK_RUN, id::LINE];

@@ -8,6 +8,8 @@ pub(crate) fn everyone(_: &str, _: &str) -> bool {
     true
 }
 
+/// One root term: the adopted `mcp:` root and its audience as core's route binding.
+mod adopts_mcp_root;
 /// The operator trust verbs, the sighting and the hiding of quarantined tools.
 mod admin_tests;
 /// MCP Apps: published ui:// URIs, the relayed read, the rewritten replies.
