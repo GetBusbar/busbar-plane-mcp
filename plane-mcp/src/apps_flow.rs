@@ -132,14 +132,19 @@ pub(crate) fn mapping_for(
 /// `bytes` (an object) with the named members set (`Some`: the value as written) or removed (`None`),
 /// every member written in key order, each kept one as its bytes.
 fn with(bytes: &[u8], edits: &[(&str, Option<&[u8]>)]) -> Raw {
+    edited(bytes, edits.iter().copied())
+}
+
+/// [`with`], the edits read one by one as they are applied (no slice of them is built first).
+fn edited<'a>(bytes: &'a [u8], edits: impl Iterator<Item = (&'a str, Option<&'a [u8]>)>) -> Raw {
     let mut members = map_of(bytes);
     for (key, value) in edits {
         match value {
             Some(value) => {
-                members.insert(Cow::Borrowed(*key), Verbatim(value));
+                members.insert(Cow::Borrowed(key), Verbatim(value));
             }
             None => {
-                members.remove(*key);
+                members.remove(key);
             }
         }
     }
@@ -162,7 +167,7 @@ fn with_element(bytes: &[u8], replaced: &[Option<Raw>]) -> Raw {
 
 /// `body` as the facade writes the document it holds (keys in order, the last of a repeated key kept).
 fn document(body: &[u8], what: &'static str) -> Result<Raw, String> {
-    crate::codec::wire_json::raw_of(body).ok_or_else(|| crate::cold::text(what))
+    crate::codec::wire_json::raw_of(body).ok_or_else(|| crate::cold::owned!("{what}"))
 }
 
 /// A `tools/list` answer with each Apps tool's `_meta.ui` stated for this caller: its `resourceUri` published
@@ -397,19 +402,16 @@ pub(crate) fn rewrite_reply(
         if let Some(why) = failed {
             return Err(why);
         }
-        let content = Raw::of(
-            &items
-                .iter()
-                .map(|i| Verbatim(i.as_bytes()))
-                .collect::<Vec<_>>(),
-        );
+        // Each item serializes as its written bytes, as a Verbatim of them would.
+        let content = Raw::of(&items);
         result_edits.push(("content", Some(content)));
     }
-    let edits: Vec<(&str, Option<&[u8]>)> = result_edits
-        .iter()
-        .map(|(key, value)| (*key, value.as_ref().map(Raw::as_bytes)))
-        .collect();
-    let result = with(result, &edits);
+    let result = edited(
+        result,
+        result_edits
+            .iter()
+            .map(|(key, value)| (*key, value.as_ref().map(Raw::as_bytes))),
+    );
     let wire = with(wire.as_bytes(), &[("result", Some(result.as_bytes()))]);
     Ok(Rewritten {
         body: wire.into_bytes(),

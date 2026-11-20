@@ -134,7 +134,7 @@ impl std::ops::Deref for Reason {
     type Target = str;
 
     fn deref(&self) -> &str {
-        self.0
+        self.as_str()
     }
 }
 
@@ -1890,7 +1890,7 @@ fn judge_ask(
     kind: wire::ServerAsk,
     payload: Raw,
 ) -> Result<Settled, AskRefusal> {
-    let server = || admitted.entry.server.to_string();
+    let server = || crate::cold::owned!("{}", admitted.entry.server);
     let cap = def
         .and_then(|d| d.max_input_required_rounds)
         .unwrap_or(DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);

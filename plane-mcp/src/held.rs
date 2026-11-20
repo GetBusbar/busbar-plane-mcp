@@ -114,7 +114,7 @@ pub(crate) fn standing(had_grants: bool, who: &str, entitled: &crate::session::G
             message: crate::cold::fmt(format_args!(
                 "`{who}` is no longer live, so the standing decision it was admitted under no longer applies"
             )),
-            reason: crate::cold::text(busbar_contract::vocab::REASON_IDENTITY_NOT_LIVE),
+            reason: crate::cold::owned!("{}", busbar_contract::vocab::REASON_IDENTITY_NOT_LIVE),
         }
     } else {
         Standing::Live

@@ -53,6 +53,61 @@ pub struct ToolEntry {
     pub task_ask_caller: Vec<AskRoundCfg>,
 }
 
+impl ToolEntry {
+    /// The `(server, tool)` pair this entry is keyed by in the trust and hide sets, borrowed: look
+    /// it up as `&entry.key() as &dyn ToolPair`, so no owned key is built per lookup.
+    pub(crate) fn key(&self) -> (&str, &str) {
+        (&self.server, &self.tool)
+    }
+}
+
+/// A `(server, tool)` pair, owned or borrowed. The trust verdicts and the hidden set are keyed by
+/// owned `(String, String)` pairs; an owned pair borrows as `dyn ToolPair`, so a lookup by a
+/// catalogue entry's names reads them in place. Compared as the tuple of its two names is (server,
+/// then tool, each byte by byte), which is how `(String, String)` orders.
+pub(crate) trait ToolPair {
+    /// The two names.
+    fn pair(&self) -> (&str, &str);
+}
+
+impl ToolPair for (String, String) {
+    fn pair(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl ToolPair for (&str, &str) {
+    fn pair(&self) -> (&str, &str) {
+        (self.0, self.1)
+    }
+}
+
+impl PartialEq for dyn ToolPair + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.pair() == other.pair()
+    }
+}
+
+impl Eq for dyn ToolPair + '_ {}
+
+impl PartialOrd for dyn ToolPair + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn ToolPair + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.pair().cmp(&other.pair())
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn ToolPair + 'a> for (String, String) {
+    fn borrow(&self) -> &(dyn ToolPair + 'a) {
+        self
+    }
+}
+
 /// A tool's [`crate::argguard::SchemaPlan`] cell, shared by every copy of its entry: derived
 /// data of the entry's input schema, so it takes no part in comparing two entries.
 #[derive(Clone, Default)]
