@@ -108,6 +108,20 @@ fn legible_id(id: &[u8]) -> bool {
     matches!(id.first(), Some(b'"' | b'-' | b'0'..=b'9'))
 }
 
+/// The id an error answering the request `body` (as it arrived) echoes, JSON-RPC 2.0 section 5: the
+/// `id` of a single message object when it is a string or a number, as written. `None` (the error's
+/// id is null) for a body that is not JSON, a batch, a notification, or a null or illegible id.
+pub fn echoed_id(body: &[u8]) -> Option<Raw> {
+    let body = crate::codec::wire_json::raw_of(body)?;
+    let body = body.as_bytes();
+    if body.first() != Some(&b'{') {
+        return None;
+    }
+    member(body, "id")
+        .filter(|id| legible_id(id))
+        .map(Raw::from_written)
+}
+
 /// The shared MCP request envelope, including the shape of present parameters. Session and
 /// line housekeeping use this before changing state, just as the stateless dispatch does. `body` is
 /// the message as the facade writes it; it is read in place, never as a tree.

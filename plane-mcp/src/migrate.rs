@@ -806,6 +806,17 @@ mod reboot_tests {
 
     /// Core's per-route words: all a written `routes.<id>` may hold.
     const CORE_ROUTE_KEYS: [&str; 2] = ["audience", "auth_instances"];
+    /// The registration keys core keeps and never hands the plane (core `upstreams::declared` CORE_KEYS).
+    const CORE_REGISTRATION_KEYS: [&str; 8] = [
+        "provider",
+        "url",
+        "command",
+        "tls",
+        "auth",
+        "upstream_credentials",
+        "allow_private",
+        "resource",
+    ];
     const AUDIENCE: &str = "http://127.0.0.1:20100/mcp";
     /// The documented `cert_spki` key spelling (docs/mcp.md `pin.key`), carried to core's `tls.pin_spki`.
     const PIN: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
@@ -851,10 +862,31 @@ mod reboot_tests {
             "the documented pin spelling reaches core's tls.pin_spki as written"
         );
 
-        let second = settle(&written).expect("the written document settles on the next boot");
+        // The next boot hands the plane its block as core does: `routes` lifted off (core's
+        // prepass) and each registration's connection fields kept by core (`upstreams::declared`
+        // CORE_KEYS). That bag settles, and its normalized form is that bag: nothing new is written.
+        let mut visible = doc.clone();
+        let top = visible.as_object_mut().expect("the written block");
+        top.remove(&ROUTES_KEY);
+        let servers = top
+            .get_mut(&"servers")
+            .and_then(Value::as_object_mut)
+            .expect("servers");
+        let names: Vec<String> = servers.iter().map(|(name, _)| name.to_owned()).collect();
+        for name in &names {
+            let server = servers
+                .get_mut(&name.as_str())
+                .and_then(Value::as_object_mut)
+                .expect("a registration");
+            for key in CORE_REGISTRATION_KEYS {
+                server.remove(&key);
+            }
+        }
+        let next_boot = json::to_vec(&visible).expect("JSON");
+        let second = settle(&next_boot).expect("the written document settles on the next boot");
         let rewritten: Value = json::parse(&second.config.expect("normalized")).expect("JSON");
         assert_eq!(
-            rewritten, doc,
+            rewritten, visible,
             "settling the written document writes nothing new"
         );
         assert_eq!(second.resource, first.resource);

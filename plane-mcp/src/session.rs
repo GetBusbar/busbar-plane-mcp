@@ -1095,15 +1095,8 @@ impl Plane for Mcp {
         if what != plane::RENDER_REFUSAL {
             return Err(Fail::unsupported());
         }
-        let (status, text) = refusal_of(arg.get());
-        let refusal = Refusal {
-            status,
-            id: None,
-            code: crate::codec::CODE_REFUSED,
-            message: text.into(),
-            data: None,
-        };
-        wire::respond(out, status, "application/json", &refusal.body())
+        let (status, body) = core_refusal(arg.get());
+        wire::respond(out, status, "application/json", &body)
     }
 
     /// The cold calls: the tick that steps what the line carriers hold, and the end of a carrier.
@@ -1303,6 +1296,26 @@ fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), 
         s.progress.begin_stream();
     }
     Ok(())
+}
+
+/// `render(RENDER_REFUSAL)`: core's decision as a JSON-RPC error, its status and body. When core
+/// lends the refused request's body (a BODY record after the REFUSAL) the error answers that
+/// request by its id, JSON-RPC 2.0 section 5; else, and for a body whose id cannot be read, the id
+/// is null.
+fn core_refusal(arg: &[u8]) -> (u32, Vec<u8>) {
+    let (status, text) = refusal_of(arg);
+    let id = Records::new(arg)
+        .flatten()
+        .find(|rec| rec.tag == tag::BODY)
+        .and_then(|rec| crate::tool_arrival::echoed_id(rec.body));
+    let refusal = Refusal {
+        status,
+        id,
+        code: crate::codec::CODE_REFUSED,
+        message: text.into(),
+        data: None,
+    };
+    (status, refusal.body())
 }
 
 /// A REFUSAL record's status and text (a core decision, IF 8.6); 503 when the bytes are not one.
