@@ -28,18 +28,29 @@ fn a_body_is_one_line() {
 fn an_answer_is_lowered_into_the_carriers_revision() {
     let complete = br#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[]}}"#;
     assert_eq!(
-        lowered(complete, Revision::R2026_07_28, &json!(3)),
+        lowered(
+            complete,
+            Revision::R2026_07_28,
+            &crate::raw::Raw::of(&json!(3))
+        ),
         complete.to_vec()
     );
-    let lowered_to = lowered(complete, Revision::R2025_06_18, &json!(3));
+    let lowered_to = lowered(
+        complete,
+        Revision::R2025_06_18,
+        &crate::raw::Raw::of(&json!(3)),
+    );
     let value: Value = busbar_contract::json::parse(&lowered_to).expect("JSON");
     assert!(value["result"].get("resultType").is_none());
     assert_eq!(value["result"]["content"], json!([]));
 
     let asking = br#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required"}}"#;
-    let refused: Value =
-        busbar_contract::json::parse(&lowered(asking, Revision::R2025_11_25, &json!(3)))
-            .expect("JSON");
+    let refused: Value = busbar_contract::json::parse(&lowered(
+        asking,
+        Revision::R2025_11_25,
+        &crate::raw::Raw::of(&json!(3)),
+    ))
+    .expect("JSON");
     assert_eq!(refused["id"], 3);
     assert_eq!(refused["error"]["code"], crate::codec::CODE_INTERNAL);
 }

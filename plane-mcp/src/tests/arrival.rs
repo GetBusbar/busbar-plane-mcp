@@ -37,8 +37,10 @@ fn no_fields(_: &str) -> Option<&'static str> {
 }
 
 /// The body as the door parses it once (`None` = not JSON).
-fn parsed(b: &[u8]) -> Option<busbar_contract::json::Value> {
-    busbar_contract::json::parse(b).ok()
+fn parsed(b: &[u8]) -> Option<Raw> {
+    busbar_contract::json::parse::<busbar_contract::json::Value>(b)
+        .ok()
+        .map(|v| Raw::of(&v))
 }
 
 #[test]
@@ -68,7 +70,7 @@ fn a_well_formed_stateless_request_is_its_row() {
     match decide(parsed(&b).as_ref(), fields("tools/list")) {
         Disposition::Request { row, id } => {
             assert_eq!(row.method, "tools/list");
-            assert_eq!(id, json!(1));
+            assert_eq!(id, crate::raw::Raw::of(&json!(1)));
         }
         other => panic!("{other:?}"),
     }
@@ -82,7 +84,10 @@ fn an_uncarried_method_is_404_method_not_found() {
             body(json!({"jsonrpc": "2.0", "id": 5, "method": method, "params": {"_meta": meta()}}));
         match decide(parsed(&b).as_ref(), fields(method)) {
             Disposition::Refused(r) => {
-                assert_eq!((r.status, r.code, r.id), (404, -32601, Some(json!(5))));
+                assert_eq!(
+                    (r.status, r.code, r.id),
+                    (404, -32601, Some(crate::raw::Raw::of(&json!(5))))
+                );
                 assert_eq!(
                     r.message,
                     format!("Method `{method}` is not implemented by this server.")
@@ -111,7 +116,7 @@ fn a_notification_is_acknowledged() {
     assert_eq!(
         decide(parsed(&b).as_ref(), no_fields),
         Disposition::Notice {
-            method: cancel.to_string()
+            announces_roots: false
         }
     );
 }
@@ -120,7 +125,7 @@ fn a_notification_is_acknowledged() {
 fn a_refusal_body_echoes_its_id() {
     let r = Refusal {
         status: 404,
-        id: Some(json!(3)),
+        id: Some(crate::raw::Raw::of(&json!(3))),
         code: -32601,
         message: "m".into(),
         data: None,

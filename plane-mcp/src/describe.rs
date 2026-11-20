@@ -12,8 +12,9 @@
 
 use busbar_plugin_abi::plane::{self, tag, RouteRec};
 use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::Pod;
+use busbar_plugin_abi::records::{Pod, Writer as _};
 
+use crate::route_record::{self, Admission};
 use crate::statement::ADMIN_OPENAPI;
 use crate::tool_claims::{DEFAULT_METADATA, DEFAULT_MOUNT, TASK_RUN_MOUNT};
 
@@ -58,6 +59,8 @@ pub(crate) struct Route {
     pub flags: u32,
     pub auth: u32,
     pub path: &'static str,
+    /// The route's record: scope, money, caller state, challenge (`route_record`).
+    pub admission: Admission,
 }
 
 /// The route ids, one per surface (what `request` and `admin` switch on).
@@ -78,6 +81,49 @@ pub(crate) mod id {
     pub const ADMIN_HEALTH: u32 = 7;
 }
 
+/// The scope kind a server's name is judged under: a key granted `mcp_server: [github]` reaches
+/// that server's tools and no other's (`docs/mcp.md`).
+pub(crate) const KIND_SERVER: &str = "mcp_server";
+
+/// `D_CHECKED_KIND` (plane kind, additive): one scope kind the plane checks a caller's grant under
+/// that no route's admission states. Tail = the kind text.
+pub(crate) const D_CHECKED_KIND: u16 = 0x019D;
+
+/// The kinds this plane asks grants under that no route states: a call is judged per tool
+/// (`mcp_tool`, `session.rs` `ask_grant`) beside the server its route walks, so a key or a role
+/// binding may grant one tool of a server and not its others (`allowed_mcp_tools`).
+pub(crate) const CHECKED_KINDS: &[&str] = &[crate::statement::SCOPE_TOOL];
+
+/// `D_SESSION_CEILING_S` (plane kind, additive): the plane's session ceiling in whole seconds, a U64Rec.
+pub(crate) const D_SESSION_CEILING_S: u16 = 0x019C;
+
+/// THE SESSION CEILING THIS PLANE STATES, in whole seconds: NONE. The MCP specification (Streamable HTTP
+/// transport, "Session Management", and the Lifecycle and Transports pages) fixes no session lifetime, no
+/// idle limit and no request deadline: a server MAY terminate a session at any time and the client then
+/// starts a new one, and the specification gives no number. Nothing of the plane's own is borrowed in its
+/// place (owner, ENGINE-OPEN-3-PM.md): a plane that states none gets no ceiling, and core's own limits
+/// (`limits.request_timeout`, per-call bounds) are what bound a request. Should the specification fix
+/// one, put the number here with its section cited, and `describe` states it.
+pub(crate) const SESSION_CEILING_S: Option<u64> = None;
+
+/// The body of the `D_SESSION_CEILING_S` item (a U64Rec of whole seconds), or `None` when the plane
+/// states no ceiling: core refuses a stated 0 as invalid, so "none" is the item's absence.
+pub(crate) fn session_ceiling_item() -> Option<Vec<u8>> {
+    SESSION_CEILING_S.map(|seconds| seconds.to_le_bytes().to_vec())
+}
+
+/// The challenge the MCP authorization specification requires on a 401: where the protected
+/// resource's metadata is (RFC 9728). Core writes this instance's public URL in at mount.
+pub(crate) const CHALLENGE: &str =
+    "Bearer resource_metadata=\"{public_url}/.well-known/oauth-protected-resource/mcp\"";
+
+/// A caller's MCP traffic: core's walk judges the server a call names against the key under
+/// `mcp_server`, a unit is opened, and the session it runs in is the caller's own, so the route is
+/// not served to a subject its callers share. Its 401 carries the specification's challenge.
+const SESSION: Admission = Admission::walk(KIND_SERVER)
+    .distinct()
+    .challenged(CHALLENGE);
+
 /// The routes, in id order.
 pub(crate) const ROUTES: &[Route] = &[
     Route {
@@ -86,6 +132,8 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: 0,
         auth: plane::AUTH_PUBLIC,
         path: DEFAULT_METADATA,
+        // RFC 9728 metadata is public by definition: nobody is verified, nothing is judged.
+        admission: Admission::free(),
     },
     Route {
         id: id::MCP,
@@ -93,6 +141,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: 0,
         auth: plane::AUTH_PRINCIPAL,
         path: DEFAULT_MOUNT,
+        admission: SESSION,
     },
     Route {
         id: id::TASK_RUN,
@@ -100,6 +149,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: 0,
         auth: plane::AUTH_PRINCIPAL,
         path: TASK_RUN_MOUNT,
+        admission: SESSION,
     },
     Route {
         id: id::LINE,
@@ -107,6 +157,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_LINE,
         auth: plane::AUTH_PRINCIPAL,
         path: DEFAULT_MOUNT,
+        admission: SESSION,
     },
     Route {
         id: id::ADMIN_CONNECT,
@@ -114,6 +165,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_ADMIN,
         auth: plane::AUTH_OPERATOR,
         path: "/tools/{name}/connect",
+        admission: Admission::free(),
     },
     Route {
         id: id::ADMIN_CHANGES,
@@ -121,6 +173,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_ADMIN,
         auth: plane::AUTH_OPERATOR,
         path: "/tools/{name}/changes",
+        admission: Admission::free(),
     },
     Route {
         id: id::ADMIN_HEALTH,
@@ -128,6 +181,7 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_ADMIN,
         auth: plane::AUTH_OPERATOR,
         path: "/tools/{name}/health",
+        admission: Admission::free(),
     },
 ];
 
@@ -145,10 +199,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         .methods(METHODS)
         .facts(FACTS)
         .errors(ERRORS);
-    // Registration dial policy is consumed by core before the visible bag is bound.
-    d.upstream_path("/servers/*")
-        .public_url_path("/public_url")
-        .caller_upstreams_path("/caller_upstreams");
+    // Registration dial policy is consumed by core before the visible bag is bound. A caller's own upstream
+    // connection is core's too (`connect`): the plane asks for no list of the members bound to one.
+    d.upstream_path("/servers/*").public_url_path("/public_url");
     for (unit, class) in [
         (plane::UNIT_COUNT, "tool_calls"),
         (plane::UNIT_BYTES, "bytes"),
@@ -169,7 +222,39 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             auth: route.auth,
         };
         d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
+        // The route's record: every route states it, so none can be mounted unadmitted.
+        d.item(
+            route_record::D_ROUTE_ADMISSION,
+            &route.admission.item(route.id),
+        );
+        if let Some(challenge) = route.admission.challenge_item(route.id) {
+            d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
+        }
+    }
+    for kind in CHECKED_KINDS {
+        d.item(D_CHECKED_KIND, kind.as_bytes());
+    }
+    if let Some(body) = session_ceiling_item() {
+        d.item(D_SESSION_CEILING_S, &body);
     }
     d.item(tag::D_TICK_S, &TICK_S.to_le_bytes());
     d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
+    d.item_text(tag::D_ROOT_TERM, ROOT_TERM);
+    for (from, into) in ADOPTED_ROOTS {
+        d.item_nested(tag::D_ADOPTS_ROOT, |n| {
+            n.put_text(tag::AR_FROM, from)?;
+            n.put_text(tag::AR_INTO, into)
+        });
+    }
 }
+
+/// `D_ROOT_TERM`: the one root config key this plane owns; core hands the whole `tools:` block over.
+pub(crate) const ROOT_TERM: &str = "tools";
+
+/// `D_ADOPTS_ROOT`: the 1.5.5 roots core's migrate moves into this plane's block, `(from, into)`. The
+/// documented `mcp:` block lands at the reserved key `tools.endpoint` ([`crate::migrate::ENDPOINT_KEY`]).
+pub(crate) const ADOPTED_ROOTS: &[(&str, &str)] = &[("mcp", crate::migrate::ENDPOINT_KEY)];
+
+/// The routes a caller's credential is presented on: core binds the adopted `canonical_uri` to each of them
+/// as `tools.routes.<id>.audience` (D6), the audience every one of them was judged under before.
+pub(crate) const AUDIENCE_ROUTES: &[u32] = &[id::MCP, id::TASK_RUN, id::LINE];

@@ -13,10 +13,11 @@
 //! 3. The stateless revision's envelope checks ([`crate::checks`]).
 //! 4. A method this dispatch does not carry is `404` + `-32601`. A method only an upstream may send
 //!    is one a caller may not, so it reads the same.
-use busbar_contract::json::{JsonValueTrait as _, Value};
+use std::borrow::Cow;
 
-use crate::checks::{check_request, STATUS};
+use crate::checks::{check_request, member, text_member, STATUS};
 use crate::codec::CODE_METHOD_NOT_FOUND;
+use crate::raw::Raw;
 use crate::tool_ops::{self as ops, RpcMethodRow, Sender};
 
 /// The message a body that is not JSON is refused with.
@@ -30,26 +31,25 @@ pub const STATUS_NOT_FOUND: u32 = 404;
 pub struct Refusal {
     /// The status.
     pub status: u32,
-    /// The request id the body echoes, `None` = `null`.
-    pub id: Option<Value>,
+    /// The request id the body echoes, as written; `None` = `null`.
+    pub id: Option<Raw>,
     /// The JSON-RPC error code.
     pub code: i64,
     /// The sentence.
-    pub message: String,
-    /// The `data` member, where it carries one.
-    pub data: Option<Value>,
+    pub message: Cow<'static, str>,
+    /// The `data` member, as written, where it carries one.
+    pub data: Option<Raw>,
 }
 
 impl Refusal {
     /// The refusal as the wire carries it: the one JSON-RPC error envelope.
     #[must_use]
     pub fn body(&self) -> Vec<u8> {
-        let id = self.id.as_ref().map(crate::codec::json);
         busbar_contract::jsonrpc::error_bytes(
-            id.as_deref().unwrap_or(b"null"),
+            self.id.as_ref().map_or(&b"null"[..], Raw::as_bytes),
             self.code,
             &self.message,
-            self.data.as_ref().map(crate::codec::json).as_deref(),
+            self.data.as_ref().map(Raw::as_bytes),
         )
     }
 }
@@ -61,65 +61,147 @@ pub enum Disposition {
     Request {
         /// Its row in the vocabulary.
         row: &'static RpcMethodRow,
-        /// The request id.
-        id: Value,
+        /// The request id, as written.
+        id: Raw,
     },
     /// A notification: acknowledged, never answered.
     Notice {
-        /// Its method.
-        method: String,
+        /// Whether its method announces the caller's roots moved ([`crate::roots::announces`]).
+        announces_roots: bool,
     },
     /// Refused at arrival.
     Refused(Refusal),
 }
 
-/// The shared MCP request envelope, including the shape of present parameters. Session and
-/// line housekeeping use this before changing state, just as the stateless dispatch does.
-pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refusal> {
-    use busbar_contract::jsonrpc::Envelope;
-    let envelope = busbar_contract::jsonrpc::read(value).map_err(|invalid| Refusal {
+/// What a JSON-RPC message IS once its envelope has been read: a request (its `id` a JSON string or
+/// number, as written, never `null` and never absent) or a notification (no `id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Envelope<'a> {
+    /// A request: its id, as written, and its method.
+    Request {
+        /// The request's `id`, echoed verbatim on its answer.
+        id: Raw,
+        /// The `method` member.
+        method: Cow<'a, str>,
+    },
+    /// A notification: acknowledged with no body.
+    Notification {
+        /// The `method` member.
+        method: Cow<'a, str>,
+    },
+}
+
+/// The refusal of a message that is not an envelope this reader honours, echoing `id` when one could
+/// be established.
+fn invalid(message: &'static str, id: Option<Raw>) -> Refusal {
+    Refusal {
         status: STATUS,
-        id: (!invalid.id.is_null()).then_some(invalid.id),
-        code: invalid.code,
-        message: crate::cold::fmt(format_args!("{}", invalid.message)),
+        id,
+        code: busbar_contract::jsonrpc::INVALID_REQUEST,
+        message: Cow::Borrowed(message),
         data: None,
-    })?;
-    if let Envelope::Request { id, method } = &envelope {
-        let invalid = |message: &str| Refusal {
-            status: STATUS,
-            id: Some(id.clone()),
-            code: crate::codec::CODE_INVALID_PARAMS,
-            message: crate::cold::text(message),
-            data: None,
-        };
-        if value
-            .get("params")
-            .is_some_and(|params| !params.is_object())
-        {
-            return Err(invalid("`params` must be an object when present."));
+    }
+}
+
+/// Whether the bytes of a value are an id a response can be correlated by: a string or a number.
+fn legible_id(id: &[u8]) -> bool {
+    matches!(id.first(), Some(b'"' | b'-' | b'0'..=b'9'))
+}
+
+/// The id an error answering the request `body` (as it arrived) echoes, JSON-RPC 2.0 section 5: the
+/// `id` of a single message object when it is a string or a number, as written. `None` (the error's
+/// id is null) for a body that is not JSON, a batch, a notification, or a null or illegible id.
+pub fn echoed_id(body: &[u8]) -> Option<Raw> {
+    let body = crate::codec::wire_json::raw_of(body)?;
+    let body = body.as_bytes();
+    if body.first() != Some(&b'{') {
+        return None;
+    }
+    member(body, "id")
+        .filter(|id| legible_id(id))
+        .map(Raw::from_written)
+}
+
+/// The shared MCP request envelope, including the shape of present parameters. Session and
+/// line housekeeping use this before changing state, just as the stateless dispatch does. `body` is
+/// the message as the facade writes it; it is read in place, never as a tree.
+pub fn request(body: &Raw) -> Result<Envelope<'_>, Refusal> {
+    let body = body.as_bytes();
+    if body.first() != Some(&b'{') {
+        return Err(invalid(
+            "The request body must be a single JSON-RPC message object; batches are not \
+             supported.",
+            None,
+        ));
+    }
+    let id = member(body, "id");
+    let echo = || id.filter(|id| legible_id(id)).map(Raw::from_written);
+    if text_member(body, "jsonrpc").as_deref() != Some("2.0") {
+        return Err(invalid(
+            "`jsonrpc` is required and must be exactly \"2.0\".",
+            echo(),
+        ));
+    }
+    let Some(method) = text_member(body, "method") else {
+        return Err(invalid(
+            "`method` is required and must be a string.",
+            echo(),
+        ));
+    };
+    let envelope = match id {
+        None => Envelope::Notification { method },
+        Some(b"null") => {
+            return Err(invalid(
+                "`id` must not be null. A response echoing a null id is indistinguishable \
+                 from the envelope JSON-RPC 2.0 section 5 reserves for a request whose id could not \
+                 be established, so no caller could correlate it. Omit `id` entirely to send \
+                 a notification.",
+                None,
+            ))
         }
-        if method == crate::adapt::METHOD_INITIALIZE {
-            if let Some(params) = value.get("params") {
-                for name in ["protocolVersion", "capabilities", "clientInfo"] {
-                    if let Some(member) = params.get(name) {
-                        let valid = match name {
-                            "protocolVersion" => member.is_str(),
-                            _ => member.is_object(),
-                        };
-                        if !valid {
-                            return Err(invalid(&crate::cold::fmt(format_args!(
-                                "`params.{name}` has an invalid type."
-                            ))));
-                        }
+        Some(id) if legible_id(id) => Envelope::Request {
+            id: Raw::from_written(id),
+            method,
+        },
+        Some(_) => return Err(invalid("`id` must be a string or a number.", None)),
+    };
+    let Envelope::Request { id, method } = &envelope else {
+        return Ok(envelope);
+    };
+    let invalid_params = |message: Cow<'static, str>| Refusal {
+        status: STATUS,
+        id: Some(id.clone()),
+        code: crate::codec::CODE_INVALID_PARAMS,
+        message,
+        data: None,
+    };
+    let params = member(body, "params");
+    if params.is_some_and(|params| params.first() != Some(&b'{')) {
+        return Err(invalid_params(Cow::Borrowed(
+            "`params` must be an object when present.",
+        )));
+    }
+    if method == crate::adapt::METHOD_INITIALIZE {
+        if let Some(params) = params {
+            for name in ["protocolVersion", "capabilities", "clientInfo"] {
+                if let Some(member) = member(params, name) {
+                    let valid = match name {
+                        "protocolVersion" => member.first() == Some(&b'"'),
+                        _ => member.first() == Some(&b'{'),
+                    };
+                    if !valid {
+                        return Err(invalid_params(Cow::Owned(crate::cold::fmt(format_args!(
+                            "`params.{name}` has an invalid type."
+                        )))));
                     }
                 }
-                if let Some(info) = params.get("clientInfo") {
-                    for name in ["name", "version"] {
-                        if info.get(name).is_some_and(|member| !member.is_str()) {
-                            return Err(invalid(&crate::cold::fmt(format_args!(
-                                "`params.clientInfo.{name}` must be a string when present."
-                            ))));
-                        }
+            }
+            if let Some(info) = member(params, "clientInfo") {
+                for name in ["name", "version"] {
+                    if member(info, name).is_some_and(|member| member.first() != Some(&b'"')) {
+                        return Err(invalid_params(Cow::Owned(crate::cold::fmt(format_args!(
+                            "`params.clientInfo.{name}` must be a string when present."
+                        )))));
                     }
                 }
             }
@@ -128,41 +210,43 @@ pub fn request(value: &Value) -> Result<busbar_contract::jsonrpc::Envelope, Refu
     Ok(envelope)
 }
 
-/// DECIDE ONE ARRIVAL. `value` is the body as JSON (`None` = not JSON); `field` reads a request head
-/// field by its lower-case name.
-pub fn decide<'a>(value: Option<&Value>, field: impl Fn(&str) -> Option<&'a str>) -> Disposition {
-    let Some(value) = value else {
+/// DECIDE ONE ARRIVAL. `body` is the message as the facade writes it (`None` = not JSON); `field`
+/// reads a request head field by its lower-case name.
+pub fn decide<'a>(body: Option<&Raw>, field: impl Fn(&str) -> Option<&'a str>) -> Disposition {
+    let Some(body) = body else {
         return Disposition::Refused(Refusal {
             status: STATUS,
             id: None,
             code: busbar_contract::jsonrpc::PARSE_ERROR,
-            message: crate::cold::text(NOT_JSON),
+            message: Cow::Borrowed(NOT_JSON),
             data: None,
         });
     };
-    let envelope = match request(value) {
+    let envelope = match request(body) {
         Ok(envelope) => envelope,
         Err(refusal) => return Disposition::Refused(refusal),
     };
     let (id, method) = match envelope {
-        busbar_contract::jsonrpc::Envelope::Notification { method } => {
-            return Disposition::Notice { method };
+        Envelope::Notification { method } => {
+            return Disposition::Notice {
+                announces_roots: crate::roots::announces(&method),
+            };
         }
-        busbar_contract::jsonrpc::Envelope::Request { id, method } => (id, method),
+        Envelope::Request { id, method } => (id, method),
     };
-    if let Err(refused) = check_request(value, &method, field) {
+    if let Err(refused) = check_request(body, &method, field) {
         return Disposition::Refused(Refusal {
             status: STATUS,
             id: Some(id),
             code: refused.code,
-            message: crate::cold::fmt(format_args!("{}", refused.message)),
+            message: Cow::Borrowed(refused.message),
             data: refused.data,
         });
     }
     let Some(row) = ops::method_row_for(&method).filter(|row| row.sender == Sender::Client) else {
-        let message = crate::cold::fmt(format_args!(
+        let message = Cow::Owned(crate::cold::fmt(format_args!(
             "Method `{method}` is not implemented by this server."
-        ));
+        )));
         return Disposition::Refused(Refusal {
             status: STATUS_NOT_FOUND,
             id: Some(id),

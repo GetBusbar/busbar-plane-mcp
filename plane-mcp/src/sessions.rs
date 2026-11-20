@@ -77,7 +77,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 /// A message of a session, raised for the one dispatch, decided under the capabilities its client declared in
 /// `initialize`: `caps` stands as the message's `_meta` client capabilities unless the message declares its own
 /// (a request's own declaration wins, as it does on the stateless revision).
-pub(crate) fn with_session_caps(message: &mut Value, caps: &Value) {
+pub(crate) fn with_session_caps(message: &mut Value, caps: &crate::raw::Raw) {
     let Some(object) = message.as_object_mut() else {
         return;
     };
@@ -91,7 +91,7 @@ pub(crate) fn with_session_caps(message: &mut Value, caps: &Value) {
     let meta = params.entry("_meta").or_insert_with(Value::new_object);
     if let Some(meta) = meta.as_object_mut() {
         meta.entry(crate::codec::META_CLIENT_CAPABILITIES)
-            .or_insert_with(|| caps.clone());
+            .or_insert_with(|| crate::codec::wire_json::parse(caps.as_bytes()).unwrap_or_default());
     }
 }
 
@@ -112,7 +112,7 @@ pub(crate) struct SessionRec {
     /// The capabilities the client declared in its `initialize`: what every message of the session is decided
     /// under when it declares none of its own (an ask the client can answer, the tasks extension, MCP Apps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caps: Option<Value>,
+    pub caps: Option<crate::raw::Raw>,
 }
 
 impl SessionRec {
@@ -240,22 +240,24 @@ pub(crate) fn arrive(
         "POST" => {
             let at = adapt::message_session_of(Some(query));
             let kind = match body {
-                Some(value) => adapt::classify_post(value, session, at),
+                Some(value) => adapt::classify_post(&crate::codec::json(value), session, at),
                 None if at.is_some() => PostKind::EventStreamMessage,
                 None if session.is_some() => PostKind::InSession,
                 None => PostKind::Stateless,
             };
             match (kind, body) {
-                (PostKind::Initialize, Some(value)) => match crate::tool_arrival::request(value) {
-                    Ok(busbar_contract::jsonrpc::Envelope::Request { id, .. }) => Arrival::Open {
-                        id,
-                        requested: json::pointer(value, "/params/protocolVersion")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    },
-                    Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => Arrival::Notice,
-                    Err(refusal) => Arrival::Rejected(refusal),
-                },
+                (PostKind::Initialize, Some(value)) => {
+                    match crate::tool_arrival::request(&crate::raw::Raw::of(value)) {
+                        Ok(crate::tool_arrival::Envelope::Request { id, .. }) => Arrival::Open {
+                            id: id.to_value(),
+                            requested: json::pointer(value, "/params/protocolVersion")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        },
+                        Ok(crate::tool_arrival::Envelope::Notification { .. }) => Arrival::Notice,
+                        Err(refusal) => Arrival::Rejected(refusal),
+                    }
+                }
                 (PostKind::InSession, _) => known(
                     session.unwrap_or_default(),
                     Carriage::Endpoint,
@@ -319,13 +321,15 @@ pub(crate) enum Step {
 }
 
 /// Reads one message of a session. `legacy` = it arrived at the message address.
-pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
-    let Some(mut value) = message else {
+pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
+    // The message was read and written by the facade when it arrived: it reads back.
+    let Some(mut value) = message.and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok())
+    else {
         return Step::Refuse(Refusal {
             status: STATUS_BAD_REQUEST,
             id: None,
             code: busbar_contract::jsonrpc::PARSE_ERROR,
-            message: "The body is not JSON.".to_owned(),
+            message: "The body is not JSON.".into(),
             data: None,
         });
     };
@@ -333,9 +337,10 @@ pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
         // A client's response to a request of the server's.
         return Step::Accepted;
     }
-    let (id, method) = match crate::tool_arrival::request(&value) {
-        Ok(busbar_contract::jsonrpc::Envelope::Notification { .. }) => return Step::Accepted,
-        Ok(busbar_contract::jsonrpc::Envelope::Request { id, method }) => (id, method),
+    let written = crate::raw::Raw::of(&value);
+    let (id, method) = match crate::tool_arrival::request(&written) {
+        Ok(crate::tool_arrival::Envelope::Notification { .. }) => return Step::Accepted,
+        Ok(crate::tool_arrival::Envelope::Request { id, method }) => (id.to_value(), method),
         Err(refusal) => return Step::Refuse(refusal),
     };
     if legacy && method == adapt::METHOD_INITIALIZE {
@@ -345,26 +350,31 @@ pub(crate) fn step(message: Option<Value>, legacy: bool) -> Step {
         SessionMethod::Accept => Step::Accepted,
         SessionMethod::Ping => Step::Ping(id),
         SessionMethod::Dispatch => {
-            if adapt::raise(&mut value).is_none() {
+            let Some(raised) = adapt::raise(&crate::raw::Raw::of(&value)) else {
                 return Step::Refuse(Refusal {
                     status: STATUS_BAD_REQUEST,
-                    id: Some(id),
+                    id: Some(crate::raw::Raw::of(&id)),
                     code: crate::codec::CODE_INVALID_PARAMS,
-                    message: "`params` must be an object when present.".to_owned(),
+                    message: "`params` must be an object when present.".into(),
                     data: None,
                 });
-            }
-            Step::Dispatch(Box::new(value))
+            };
+            // seam (lane D): the raised message as the tree the session lane still dispatches.
+            Step::Dispatch(Box::new(raised.to_value()))
         }
         SessionMethod::Session => {
             let params = value.get_mut("params").map(Value::take);
-            Step::State { id, method, params }
+            Step::State {
+                id,
+                method: method.into_owned(),
+                params,
+            }
         }
         SessionMethod::NotFound => Step::Refuse(Refusal {
             status: 200,
-            id: Some(id),
+            id: Some(crate::raw::Raw::of(&id)),
             code: crate::codec::CODE_METHOD_NOT_FOUND,
-            message: format!("Method `{method}` is not implemented by this server."),
+            message: format!("Method `{method}` is not implemented by this server.").into(),
             data: None,
         }),
     }
@@ -379,9 +389,9 @@ pub(crate) fn state_verb(
 ) -> Result<Vec<u8>, Refusal> {
     let invalid = |message: &str| Refusal {
         status: 200,
-        id: Some(id.clone()),
+        id: Some(crate::raw::Raw::of(&id)),
         code: crate::codec::CODE_INVALID_PARAMS,
-        message: message.to_owned(),
+        message: message.to_owned().into(),
         data: None,
     };
     match method {
@@ -427,15 +437,18 @@ pub(crate) fn empty_result(id: &Value) -> Vec<u8> {
 /// The `initialize` answer for `id`, at `revision`, from the discovery answer's bytes: `None` when
 /// that answer is not a result.
 pub(crate) fn initialize_answer(
-    id: &Value,
+    id: &crate::raw::Raw,
     discovery: &[u8],
     revision: Revision,
 ) -> Option<Vec<u8>> {
-    let answer = json::parse_value(discovery).ok()?;
-    let result = adapt::initialize_result(answer.get("result")?, revision);
+    if !crate::codec::wire_json::valid(discovery) {
+        return None;
+    }
+    let result = crate::codec::wire_json::at(discovery, "/result")?;
+    let result = adapt::initialize_result(result.of(discovery), revision);
     Some(busbar_contract::jsonrpc::result_bytes(
-        &crate::codec::json(id),
-        &crate::codec::json(&result),
+        id.as_bytes(),
+        result.as_bytes(),
     ))
 }
 
@@ -459,9 +472,10 @@ pub(crate) fn lowered(status: u32, body: &[u8]) -> (u32, Vec<u8>) {
                 || code == crate::codec::CODE_INVALID_REQUEST
         });
     let kept = if malformed { status } else { 200 };
-    match adapt::lower_answer(body) {
+    let mut spliced = Vec::new();
+    match adapt::lower_answer(body, &mut spliced) {
         None | Some(adapt::Lowered::Unchanged) => (kept, body.to_vec()),
-        Some(adapt::Lowered::Spliced(spliced)) => (kept, spliced),
+        Some(adapt::Lowered::Spliced) => (kept, spliced),
         Some(adapt::Lowered::Inexpressible) => (
             200,
             busbar_contract::jsonrpc::error_bytes(
@@ -475,17 +489,18 @@ pub(crate) fn lowered(status: u32, body: &[u8]) -> (u32, Vec<u8>) {
 }
 
 /// One answer as the event the legacy stream carries it in.
-pub(crate) fn message_event(body: &[u8]) -> String {
-    adapt::frame(
+pub(crate) fn message_event<R>(body: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    adapt::with_frame(
         None,
         Some(adapt::EVENT_MESSAGE),
         &String::from_utf8_lossy(body),
+        f,
     )
 }
 
 /// The legacy stream's opening bytes: the event that names the message address.
-pub(crate) fn opening_event(mount_path: &str, session: &str) -> String {
-    adapt::endpoint_event(mount_path, session)
+pub(crate) fn opening_event<R>(mount_path: &str, session: &str, f: impl FnOnce(&[u8]) -> R) -> R {
+    adapt::with_endpoint_event(mount_path, session, f)
 }
 
 #[cfg(test)]

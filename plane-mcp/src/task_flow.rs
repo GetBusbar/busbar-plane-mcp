@@ -26,15 +26,13 @@
 //! It drives the `session` module's [`Call`] and sits beside it, outside the request-path module tree.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_contract::json::{
-    json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, LookupHit};
 use busbar_plugin_abi::records::Out;
 
 use crate::call::{self, AdmittedCall};
+use crate::raw::Raw;
 use crate::session::{wait, Call, Channel, Stage};
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{method_row_for, OP_TASK_GET, OP_TASK_UPDATE};
@@ -82,8 +80,8 @@ enum Then {
     /// An update: stay parked, or continue the task here.
     Update {
         next: Next,
-        answers: Map,
-        relayed: Map,
+        answers: Raw,
+        relayed: Raw,
         local: Box<Task>,
     },
     /// Parked again before the call went out: acknowledge and end.
@@ -96,8 +94,8 @@ struct Continue {
     park: Park,
     state: State,
     local: Task,
-    answers: Map,
-    relayed: Map,
+    answers: Raw,
+    relayed: Raw,
 }
 
 /// What a session that is, or acts on, a task keeps.
@@ -108,7 +106,7 @@ pub(crate) struct TaskCall {
     /// The verb, when this session started as one.
     pub verb: Option<Verb>,
     /// The JSON-RPC id of the request that began this session.
-    pub rpc_id: Value,
+    pub rpc_id: Raw,
     /// The records of the read in flight, `(key, value)`.
     hits: Vec<(Vec<u8>, Vec<u8>)>,
     retried: bool,
@@ -122,7 +120,7 @@ pub(crate) struct TaskCall {
     /// How a continued call is admitted again.
     pub resume: Option<Resume>,
     /// The answers to the task's own asks, which a continued call's arguments carry.
-    pub answers: Map,
+    pub answers: Raw,
     /// What the client is owed.
     pub ack: Ack,
     /// The call went out: ticks and the settle go through the runner's paths.
@@ -134,7 +132,7 @@ pub(crate) struct TaskCall {
 }
 
 impl TaskCall {
-    fn new(id: String, verb: Option<Verb>, rpc_id: Value, ack: Ack) -> Self {
+    fn new(id: String, verb: Option<Verb>, rpc_id: Raw, ack: Ack) -> Self {
         TaskCall {
             id,
             verb,
@@ -146,7 +144,7 @@ impl TaskCall {
             own: Vec::new(),
             runner: false,
             resume: None,
-            answers: Map::new(),
+            answers: Raw::from_written(b"{}"),
             ack,
             live: false,
             settling: false,
@@ -158,9 +156,61 @@ impl TaskCall {
     fn ack_body(&self) -> Vec<u8> {
         match (&self.ack, &self.local) {
             (Ack::Created, Some(task)) => tasks::task_result(&self.rpc_id, task.created()),
-            _ => crate::catalogue::complete(&self.rpc_id, json!({})),
+            _ => done(&self.rpc_id),
         }
     }
+}
+
+/// The `data` of a refusal for a task that could not be started.
+#[derive(serde::Serialize)]
+struct Unavailable {
+    reason: &'static str,
+}
+
+const UNAVAILABLE: Unavailable = Unavailable {
+    reason: "task_unavailable",
+};
+
+/// `notifications/cancelled` for the call the runner sent. Members in byte order.
+#[derive(serde::Serialize)]
+struct Cancelled {
+    jsonrpc: &'static str,
+    method: &'static str,
+    params: CancelledParams,
+}
+
+/// Its params. Members in byte order.
+#[derive(serde::Serialize)]
+struct CancelledParams {
+    reason: &'static str,
+    #[serde(rename = "requestId")]
+    request_id: SlotRound,
+}
+
+/// The id a stdio call is sent under, `<slot>.<round>`, written as a string without building one.
+struct SlotRound(u64, u32);
+
+impl serde::Serialize for SlotRound {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{}.{}", self.0, self.1))
+    }
+}
+
+/// The empty successful result, `{"resultType":"complete"}`.
+#[derive(serde::Serialize)]
+struct Done {
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+}
+
+/// The answer to `id` that carries nothing but its `resultType`.
+fn done(id: &impl serde::Serialize) -> Vec<u8> {
+    crate::answer::complete_typed(
+        id,
+        &Done {
+            result_type: crate::codec::RESULT_TYPE_COMPLETE,
+        },
+    )
 }
 
 /// Whether `id` is shaped like a task id this plane minted.
@@ -171,39 +221,43 @@ fn well_formed(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The host's wall clock in Unix milliseconds.
-fn wall_ms(h: &Host) -> u64 {
-    h.now_ns() / 1_000_000
+/// The host's wall clock in Unix milliseconds, as this op read it at its entry.
+fn wall_ms(s: &Call) -> u64 {
+    s.wall_ns / 1_000_000
 }
 
 /// A `-32602` refusal.
-fn invalid(id: &Value, message: String) -> Refusal {
+fn invalid(id: &impl serde::Serialize, message: String) -> Refusal {
     Refusal {
         status: 400,
-        id: Some(id.clone()),
+        id: Some(crate::raw::Raw::of(&id)),
         code: crate::codec::CODE_INVALID_PARAMS,
-        message,
+        message: message.into(),
         data: None,
     }
 }
 
 /// The task could not be moved right now.
-fn busy(id: &Value) -> Refusal {
+fn busy(id: &impl serde::Serialize) -> Refusal {
     Refusal {
         status: 503,
-        id: Some(id.clone()),
+        id: Some(crate::raw::Raw::of(&id)),
         code: tasks::TASK_PROTOCOL_ERROR_CODE,
-        message: "this task is being moved by another request; retry".to_owned(),
+        message: "this task is being moved by another request; retry".into(),
         data: None,
     }
 }
 
-/// STORE every chunk of a value, in the caller's scope.
-fn store_chunks(out: &mut Out<'_>, records: &tasks::Records, ttl_s: u64) -> Result<(), Fail> {
-    for (key, value) in records {
-        wire::store_caller(out, key, value, ttl_s)?;
-    }
-    Ok(())
+/// A COMMIT of the operations `ops` writes, in the call's reused buffer `buf`.
+fn commit(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    ops: impl FnOnce(&mut crate::commit_writer::CommitWriter<'_>) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    crate::commit_writer::with_writer(buf, |w| {
+        ops(w)?;
+        w.finish(out, 1)
+    })
 }
 
 /// SETTLE the task this session runs: the terminal value's chunks, then the commit predicated on the state it
@@ -218,17 +272,19 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
         return Ok(());
     }
     t.settling = true;
-    let end = end.kept(&t.id);
-    let chunks = tasks::result_chunks(&t.id, &end.terminal()).unwrap_or_default();
-    store_chunks(out, &chunks, tasks::TASK_TTL_MS / 1000)?;
+    let end = end.kept();
+    let bytes = tasks::document(&end.terminal()).unwrap_or_default();
+    let chunks = tasks::store_result(out, &mut s.scratch, &t.id, &bytes)?;
     let Some(local) = t.local.as_ref() else {
         return Ok(());
     };
     let next = State {
-        chunks: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
+        chunks,
         ..local.state.moved(end.status(), at)
     };
-    wire::commit_ops(out, 1, &tasks::transition_ops(&t.id, &t.own, next))?;
+    commit(out, &mut s.scratch, |w| {
+        tasks::transition_ops(w, &t.id, &t.own, next)
+    })?;
     t.local = Some(local.moved(next, Some(end.terminal())));
     answered_by_stage(s);
     respond_ack(s, out)
@@ -244,17 +300,19 @@ pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<
     let Some(local) = t.local.as_ref() else {
         return Ok(());
     };
-    let records = match park.records(&t.id, local.state.gen) {
-        Ok(records) => records,
+    let bytes = match park.kept() {
+        Ok(bytes) => bytes,
         Err(bytes) => {
-            let end = End::Failed(tasks::not_kept("ask", bytes));
+            let end = End::Failed(tasks::not_kept("ask", bytes).into());
             return end_task(s, out, end);
         }
     };
     t.settling = true;
-    store_chunks(out, &records, tasks::ACTIVE_TASK_ABANDON_MS / 1000)?;
+    tasks::store_park(out, &mut s.scratch, &t.id, local.state.gen, &bytes)?;
     let next = local.state.moved(Status::InputRequired, at);
-    wire::commit_ops(out, 1, &tasks::transition_ops(&t.id, &t.own, next))?;
+    commit(out, &mut s.scratch, |w| {
+        tasks::transition_ops(w, &t.id, &t.own, next)
+    })?;
     t.local = Some(local.moved(next, None));
     answered_by_stage(s);
     respond_ack(s, out)
@@ -292,19 +350,19 @@ impl Mcp {
         call: &mut Call,
         out: &mut Out<'_>,
         op: busbar_contract::ids::OpClassId,
-        id: &Value,
+        id: &Raw,
     ) -> Result<(), Fail> {
-        let params = call.params.clone();
-        if !call::client_declares_tasks(&call::client_capabilities(params.as_ref())) {
+        if !call::client_declares_tasks(&call::client_capabilities(call.params.as_ref())) {
             return call.refuse(out, &call::missing_tasks_capability(id));
         }
-        let task_id = params
+        let task_id = call
+            .params
             .as_ref()
-            .and_then(|p| p.get("taskId"))
-            .and_then(Value::as_str)
-            .filter(|t| well_formed(t));
+            .and_then(|p| crate::checks::text_member(p.as_bytes(), "taskId"))
+            .filter(|t| well_formed(t))
+            .map(std::borrow::Cow::into_owned);
         let Some(task_id) = task_id else {
-            return call.refuse(out, &call::task_verb(id, params.as_ref()));
+            return call.refuse(out, &call::task_verb(id, call.params.as_ref()));
         };
         let verb = if op == OP_TASK_GET {
             Verb::Get
@@ -313,12 +371,7 @@ impl Mcp {
         } else {
             Verb::Cancel
         };
-        call.task = Some(TaskCall::new(
-            task_id.to_owned(),
-            Some(verb),
-            id.clone(),
-            Ack::Updated,
-        ));
+        call.task = Some(TaskCall::new(task_id, Some(verb), id.clone(), Ack::Updated));
         self.task_read(call, out)
     }
 
@@ -328,21 +381,19 @@ impl Mcp {
             return Ok(());
         };
         t.hits.clear();
-        wire::lookup_prefix_caller(out, &tasks::prefix(&t.id), tasks::READ_LIMIT)?;
+        wire::lookup_prefix_caller(
+            out,
+            tasks::key_prefix(&mut call.scratch, &t.id),
+            tasks::READ_LIMIT,
+        )?;
         call.stage = Stage::TaskRead;
         call.waiting |= wait::LOOKUP;
         Ok(())
     }
 
     /// The task is read: decide the verb.
-    pub(crate) fn task_read_done(
-        &self,
-        h: &Host,
-        s: &mut Call,
-        out: &mut Out<'_>,
-    ) -> Result<(), Fail> {
-        let params = s.params.clone();
-        let now = wall_ms(h);
+    pub(crate) fn task_read_done(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let now = wall_ms(s);
         let Some(t) = s.task.as_mut() else {
             return Ok(());
         };
@@ -353,25 +404,27 @@ impl Mcp {
         );
         let (id, rpc_id, verb) = (t.id.clone(), t.rpc_id.clone(), t.verb);
         let Some(task) = rows.task(&id) else {
-            return s.refuse(out, &call::task_verb(&rpc_id, params.as_ref()));
+            return s.refuse(out, &call::task_verb(&rpc_id, s.params.as_ref()));
         };
         match verb {
             Some(Verb::Get) => {
                 if task.status() != Status::Working || task.leased() {
-                    let body = crate::catalogue::complete(&rpc_id, task.detailed());
+                    let body = crate::answer::complete_typed(&rpc_id, &task.detailed().complete());
                     return s.answer(out, 200, &body);
                 }
                 // A working task whose lease is gone: its runner's process is gone.
-                let end = End::Failed("the process running this task is gone".to_owned()).kept(&id);
-                let chunks = tasks::result_chunks(&id, &end.terminal()).unwrap_or_default();
-                store_chunks(out, &chunks, tasks::TASK_TTL_MS / 1000)?;
+                let end = End::Failed("the process running this task is gone".into()).kept();
+                let bytes = tasks::document(&end.terminal()).unwrap_or_default();
+                let chunks = tasks::store_result(out, &mut s.scratch, &id, &bytes)?;
                 let next = State {
-                    chunks: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
+                    chunks,
                     ..task.state.moved(Status::Failed, now)
                 };
                 let after = task.moved(next, Some(end.terminal()));
-                let body = crate::catalogue::complete(&rpc_id, after.detailed());
-                wire::commit_ops(out, 1, &tasks::transition_ops(&id, &task.raw, next))?;
+                let body = crate::answer::complete_typed(&rpc_id, &after.detailed().complete());
+                commit(out, &mut s.scratch, |w| {
+                    tasks::transition_ops(w, &id, &task.raw, next)
+                })?;
                 self.task_commit(s, Then::Answer(body), Some(task));
                 Ok(())
             }
@@ -379,32 +432,39 @@ impl Mcp {
                 if task.status().is_terminal() {
                     return self.task_ack(s, out, true);
                 }
-                wire::commit_ops(out, 1, &tasks::cancel_ops(&id, &task, now))?;
+                commit(out, &mut s.scratch, |w| {
+                    tasks::cancel_ops(w, &id, &task, now)
+                })?;
                 self.task_commit(s, Then::Cancelled, Some(task));
                 Ok(())
             }
             Some(Verb::Update) => {
-                let responses = params
+                // `plan_update` (tool_tasks, lane C) takes the answers as a map.
+                let responses = s
+                    .params
                     .as_ref()
-                    .and_then(|p| p.get("inputResponses"))
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                match tasks::plan_update(&task, &responses, now) {
+                    .and_then(|p| crate::checks::member(p.as_bytes(), "inputResponses"))
+                    .filter(|r| r.first() == Some(&b'{'))
+                    .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
+                let update = crate::commit_writer::with_writer(&mut s.scratch, |w| {
+                    let update = tasks::plan_update(w, &task, &responses, now)?;
+                    if matches!(update, Update::Commit { .. }) {
+                        w.finish(out, 1)?;
+                    }
+                    Ok::<_, Fail>(update)
+                })?;
+                match update {
                     Update::Ack => self.task_ack(s, out, false),
                     Update::Refused(words) => s.refuse(out, &invalid(&rpc_id, words)),
-                    Update::Commit { ops, next } => {
-                        wire::commit_ops(out, 1, &ops)?;
-                        let remaining = task.remaining();
-                        let mut answers = task.answers();
-                        let mut relayed = task.relay_answers();
+                    Update::Commit { next } => {
                         let relay = task.park.as_ref().is_some_and(|p| p.relay.is_some());
-                        for (key, value) in &responses {
-                            if remaining.iter().any(|(k, _)| k == key) {
-                                let held = if relay { &mut relayed } else { &mut answers };
-                                held.insert(key, value.clone());
-                            }
-                        }
+                        let answers = task.answered(false, &responses);
+                        let relayed = task.answered(true, &responses);
+                        let (answers, relayed) = if relay {
+                            (task.answers(), relayed)
+                        } else {
+                            (answers, task.relay_answers())
+                        };
                         let state = task.state.moved(Status::InputRequired, now);
                         let local = Box::new(task.moved(state, None));
                         let then = Then::Update {
@@ -440,9 +500,15 @@ impl Mcp {
         let (id, rpc_id) = (t.id.clone(), t.rpc_id.clone());
         if cancelled {
             let row = call::AuditRow::task_cancel(&id);
-            wire::audit(out, plane::AUDIT_APPLIED, row.action, &row.resource)?;
+            wire::audit(
+                out,
+                &mut s.scratch,
+                plane::AUDIT_APPLIED,
+                row.action,
+                &row.resource,
+            )?;
         }
-        s.answer(out, 200, &crate::catalogue::complete(&rpc_id, json!({})))
+        s.answer(out, 200, &done(&rpc_id))
     }
 
     /// The commit a verb or a start wrote was answered (`committed` = APPLIED).
@@ -472,8 +538,8 @@ impl Mcp {
                             status: 503,
                             id: Some(rpc_id),
                             code: crate::codec::CODE_REFUSED,
-                            message: "this task could not be started".to_owned(),
-                            data: Some(json!({ "reason": "task_unavailable" })),
+                            message: "this task could not be started".into(),
+                            data: Some(crate::raw::Raw::of(&UNAVAILABLE)),
                         },
                     )
                 }
@@ -528,24 +594,34 @@ impl Mcp {
             answers,
             relayed,
         } = parts;
-        let mut params = park.params.clone();
-        let resume = if let Some(relay) = &park.relay {
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert("inputResponses", Value::from(relayed));
-                obj.insert("requestState", relay.state.as_str());
-            }
-            Resume::Relay(park.digest.clone())
+        use busbar_contract::spans::Edit;
+        use std::borrow::Cow;
+        let params = &park.params;
+        let params = if let Some(relay) = &park.relay {
+            let state = crate::codec::json(&relay.state);
+            edited(
+                params,
+                &[
+                    Edit::Set("inputResponses", Cow::Borrowed(relayed.as_bytes())),
+                    Edit::Set("requestState", Cow::Owned(state)),
+                ],
+            )
         } else {
-            if let Some(obj) = params.as_object_mut() {
-                obj.remove(&"inputResponses");
-                obj.remove(&"requestState");
-                let arguments = obj
-                    .get(&"arguments")
-                    .cloned()
-                    .unwrap_or_else(Value::new_object);
-                obj.insert("arguments", tasks::merge_answers(&arguments, &answers));
-            }
-            Resume::Own
+            let held = crate::checks::member(params.as_bytes(), "arguments")
+                .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
+            let merged = tasks::merge_answers(&held, &answers);
+            edited(
+                params,
+                &[
+                    Edit::Remove("inputResponses"),
+                    Edit::Remove("requestState"),
+                    Edit::Set("arguments", Cow::Borrowed(merged.as_bytes())),
+                ],
+            )
+        };
+        let resume = match &park.relay {
+            Some(_) => Resume::Relay(park.digest.clone()),
+            None => Resume::Own,
         };
         let Some(t) = s.task.as_mut() else {
             return Ok(());
@@ -579,19 +655,21 @@ impl Mcp {
         let Ok(random) = h.random::<16>() else {
             let refusal = Refusal {
                 status: 503,
-                id: Some(admitted.id.clone()),
+                id: Some(admitted.id),
                 code: crate::codec::CODE_REFUSED,
-                message: "this task could not be started".to_owned(),
-                data: Some(json!({ "reason": "task_unavailable" })),
+                message: "this task could not be started".into(),
+                data: Some(crate::raw::Raw::of(&UNAVAILABLE)),
             };
             return s.refuse(out, &refusal);
         };
         let id = URL_SAFE_NO_PAD.encode(random);
-        let now = wall_ms(h);
+        let now = wall_ms(s);
         let run = run_params(&admitted, s.params.as_ref());
-        let rounds =
-            tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
-        let first = tasks::next_round(&rounds, 0, &Map::new());
+        let first = tasks::next_round(
+            tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities),
+            0,
+            &Raw::from_written(b"{}"),
+        );
         let meta = Meta {
             created_ms: now,
             digest: tasks::run_digest(&run),
@@ -604,28 +682,30 @@ impl Mcp {
         };
         if let Some((round, asks)) = first {
             let park = Park::asks(round, asks, run);
-            match park.records(&id, 1) {
-                Ok(records) => store_chunks(out, &records, tasks::ACTIVE_TASK_ABANDON_MS / 1000)?,
+            match park.kept() {
+                Ok(bytes) => tasks::store_park(out, &mut s.scratch, &id, 1, &bytes)?,
                 Err(bytes) => {
                     let refusal = Refusal {
                         status: 503,
-                        id: Some(admitted.id.clone()),
+                        id: Some(admitted.id),
                         code: crate::codec::CODE_REFUSED,
-                        message: tasks::not_kept("ask", bytes),
-                        data: Some(json!({ "reason": "task_unavailable" })),
+                        message: tasks::not_kept("ask", bytes).into(),
+                        data: Some(crate::raw::Raw::of(&UNAVAILABLE)),
                     };
                     return s.refuse(out, &refusal);
                 }
             }
         }
-        wire::commit_ops(out, 1, &tasks::start_ops(&id, &state, &meta, !parked))?;
+        commit(out, &mut s.scratch, |w| {
+            tasks::start_ops(w, &id, &state, &meta, !parked)
+        })?;
         let mut t = TaskCall::new(id.clone(), None, admitted.id.clone(), Ack::Created);
         t.runner = !parked;
         t.own = state.bytes();
         t.local = Some(Task::new(&id, state, meta));
         t.then = Some(Then::Start { parked });
         s.task = Some(t);
-        s.admitted = Some(admitted);
+        s.admitted = Some(std::sync::Arc::new(admitted));
         s.waiting |= wait::COMMIT;
         s.stage = Stage::TaskCommit;
         Ok(())
@@ -644,31 +724,33 @@ impl Mcp {
         };
         self.record_line(
             out,
+            &mut s.scratch,
             &call::task_line(&admitted.entry, busbar_contract::vocab::REASON_TASK_CREATED),
         )?;
         if parked {
             return respond_and_finish(s, out);
         }
-        self.task_forward(h, s, &admitted, out)
+        self.task_forward(h, s, admitted, out)
     }
 
-    /// FORWARD the call of a task that runs here.
+    /// FORWARD the call of a task that runs here; the session keeps `admitted` (no copy of it is made).
     pub(crate) fn task_forward(
         &self,
         _h: &Host,
         s: &mut Call,
-        admitted: &AdmittedCall,
+        admitted: std::sync::Arc<AdmittedCall>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         self.write_minted(s, out)?;
         wire::forward(out, &admitted.entry.server, false)?;
         wire::audit(
             out,
+            &mut s.scratch,
             plane::AUDIT_APPLIED,
             "mcp_tool.call",
-            &format!("mcp_tool:{}", admitted.entry.namespaced),
+            format_args!("mcp_tool:{}", admitted.entry.namespaced),
         )?;
-        s.admitted = Some(admitted.clone());
+        s.admitted = Some(admitted);
         s.stage = Stage::Forwarded;
         if let Some(t) = s.task.as_mut() {
             t.live = true;
@@ -691,14 +773,14 @@ impl Mcp {
         let timeout = s
             .admitted
             .as_ref()
-            .and_then(|a| self.section.servers.get(&a.entry.server))
+            .and_then(|a| self.section.servers.get(&*a.entry.server))
             .map_or(0, crate::tools_config::McpServerDefCfg::timeout_ms);
         respond_ack(s, out)?;
         let Some(t) = s.task.as_mut() else {
             return Ok(());
         };
         let ttl_s = timeout.saturating_add(tasks::RUN_LEASE_MS) / 1000;
-        wire::detach(out, ttl_s, &tasks::prefix(&t.id))?;
+        wire::detach(out, ttl_s, tasks::key_prefix(&mut s.scratch, &t.id))?;
         let now = h.mono_ns();
         t.lease_due_ns = now.saturating_add(tasks::RUN_LEASE_MS * 1_000_000 / 3);
         wire::wake_at(out, now.saturating_add(RUNNER_TICK_NS))
@@ -722,16 +804,16 @@ impl Mcp {
                 .task
                 .as_ref()
                 .map(|t| t.answers.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| Raw::from_written(b"{}"));
             let rounds =
                 tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
-            if let Some((round, asks)) = tasks::next_round(&rounds, 0, &answers) {
+            if let Some((round, asks)) = tasks::next_round(rounds, 0, &answers) {
                 let park = Park::asks(round, asks, run_params(&admitted, s.params.as_ref()));
-                s.admitted = Some(admitted);
+                s.admitted = Some(std::sync::Arc::new(admitted));
                 return park_task(s, out, &park);
             }
         }
-        self.task_forward(h, s, &admitted, out)
+        self.task_forward(h, s, std::sync::Arc::new(admitted), out)
     }
 
     /// The member answered the call a task runs: the tool's own result settles it `completed` (`isError` and all),
@@ -747,15 +829,15 @@ impl Mcp {
     ) -> Result<(), Fail> {
         match settled {
             call::Settled::Answer { line, .. } => {
-                self.record_line(out, &line)?;
+                self.record_line(out, &mut s.scratch, &line)?;
                 let end = match leg {
                     call::Leg::Done(result) => {
                         self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
                         End::Completed(result)
                     }
-                    call::Leg::Failed(words) => End::Failed(words),
+                    call::Leg::Failed(words) => End::Failed(words.into()),
                     call::Leg::Asked => {
-                        End::Failed("the member asked for input this task cannot relay".to_owned())
+                        End::Failed("the member asked for input this task cannot relay".into())
                     }
                 };
                 end_task(s, out, end)
@@ -767,20 +849,17 @@ impl Mcp {
             } => match self.relay_state(h, s, admitted, &result, round, child) {
                 Ok(state) => {
                     self.write_minted(s, out)?;
-                    let requests = result
-                        .get("inputRequests")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
                     let park = Park::relayed(
-                        &requests,
+                        &result,
                         state,
                         run_params(admitted, s.params.as_ref()),
                         admitted.sent_digest.clone(),
                     );
                     park_task(s, out, &park)
                 }
-                Err(refusal) => end_task(s, out, End::Failed(refusal.to_string())),
+                Err(refusal) => {
+                    end_task(s, out, End::Failed(crate::cold::owned!("{refusal}").into()))
+                }
             },
         }
     }
@@ -794,15 +873,10 @@ impl Mcp {
             return Ok(());
         }
         t.hits.clear();
-        wire::lookup_caller(out, &tasks::prefix(&t.id))?;
+        wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, &t.id))?;
         let now = h.mono_ns();
         if now >= t.lease_due_ns {
-            wire::store_caller(
-                out,
-                &tasks::lease_key(&t.id),
-                &[],
-                tasks::RUN_LEASE_MS / 1000,
-            )?;
+            tasks::store_lease(out, &mut s.scratch, &t.id)?;
             t.lease_due_ns = now.saturating_add(tasks::RUN_LEASE_MS * 1_000_000 / 3);
         }
         Ok(())
@@ -825,7 +899,7 @@ impl Mcp {
         let held = t
             .hits
             .drain(..)
-            .find(|(k, _)| k.as_slice() == tasks::prefix(&t.id).as_bytes())
+            .find(|(k, _)| tasks::is_prefix(k, &t.id))
             .map(|(_, v)| v);
         if held.as_deref() == Some(t.own.as_slice()) {
             return wire::wake_at(out, h.mono_ns().saturating_add(RUNNER_TICK_NS));
@@ -833,14 +907,14 @@ impl Mcp {
         t.settling = true;
         wire::up_cut(out)?;
         if s.channel == Channel::Calling {
-            let cancelled = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": {
-                    "requestId": format!("{}.{}", s.slot, s.round),
-                    "reason": "the task was cancelled",
+            let cancelled = Cancelled {
+                jsonrpc: "2.0",
+                method: "notifications/cancelled",
+                params: CancelledParams {
+                    reason: "the task was cancelled",
+                    request_id: SlotRound(s.slot, s.round),
                 },
-            });
+            };
             self.channel_send(out, &cancelled, plane::MSG_TEXT)?;
         }
         wire::finish(out)?;
@@ -877,21 +951,43 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
     true
 }
 
+/// `params` (an object as written) with `edits` made, written once by the facade (an edit inserts at the
+/// front, the facade puts every member in byte order); `params` as it is where nothing changes or it is not
+/// an object.
+fn edited(params: &Raw, edits: &[busbar_contract::spans::Edit<'_>]) -> Raw {
+    busbar_contract::spans::apply_top(params.as_bytes(), edits)
+        .and_then(|bytes| busbar_contract::json::parse::<Raw>(&bytes).ok())
+        .unwrap_or_else(|| params.clone())
+}
+
+/// The call a continuation runs. Members in byte order.
+#[derive(serde::Serialize)]
+struct RunParams<'a> {
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    meta: Option<Raw>,
+    arguments: &'a Raw,
+    #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+    input_responses: Option<&'a Raw>,
+    name: &'a str,
+}
+
 /// The call a continuation runs: the published name, the arguments as admitted (the answers to busbar's own
 /// asks merged in), and the caller's `_meta` (its capabilities), its progress token cut (nobody is listening
 /// for the continuation's progress).
-pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Value>) -> Value {
-    let mut out = Map::new();
-    out.insert("name", admitted.entry.namespaced.as_str());
-    out.insert("arguments", admitted.arguments.clone());
-    if let Some(responses) = &admitted.initial_input_responses {
-        out.insert("inputResponses", responses.clone());
-    }
-    if let Some(mut meta) = params.and_then(|p| p.get("_meta")).cloned() {
-        if let Some(m) = meta.as_object_mut() {
-            m.remove(&"progressToken");
-        }
-        out.insert("_meta", meta);
-    }
-    Value::from(out)
+pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Raw>) -> Raw {
+    let meta = params
+        .and_then(|p| crate::checks::member(p.as_bytes(), "_meta"))
+        .map(|meta| {
+            let cut = [busbar_contract::spans::Edit::Remove("progressToken")];
+            busbar_contract::spans::apply_top(meta, &cut).map_or_else(
+                || Raw::from_written(meta),
+                |edited| Raw::from_written(&edited),
+            )
+        });
+    Raw::of(&RunParams {
+        meta,
+        arguments: &admitted.arguments,
+        input_responses: admitted.initial_input_responses.as_ref(),
+        name: &admitted.entry.namespaced,
+    })
 }

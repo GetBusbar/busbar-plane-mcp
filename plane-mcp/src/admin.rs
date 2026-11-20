@@ -5,18 +5,18 @@
 //! quarantined tool is hidden. The plane keeps no state of its own between requests: the kernel's trust
 //! book holds the approvals, every verdict and the last sighting, and answers `TRUST(TRUST_STATE)`; a
 //! listing fetched from a member is [`listing_sighting`], and what the trust book is told is
-//! [`sight_payload`]. The `Plane` impl (`session`) drives these between its intents.
+//! [`sight_catalogue`]. The `Plane` impl (`session`) drives these between its intents.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 use busbar_plugin_abi::plane::{self, tag, TrustAns, TrustItemState};
 use busbar_plugin_abi::records::Records;
 
+use crate::ask::read::{elements, member, text};
 use crate::client::jsonrpc::{parse_response_id, RpcOutcome};
 use crate::describe::id;
 use crate::tools_config::McpServerDefCfg;
-use crate::trust::{self, KernelItem, Observation, Sighting};
+use crate::trust::{self, Items, KernelItem, Observation, Offers, Sighting};
 
 /// The JSON-RPC id of the listing an operator `connect` and a probe send a member.
 pub(crate) const LISTING_ID: u64 = 1;
@@ -64,30 +64,101 @@ pub(crate) fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut text = String::with_capacity(7 + bytes.len() * 2);
-    text.push_str("sha256:");
-    for byte in bytes {
-        let _ = write!(text, "{byte:02x}");
+/// The tools a trust answer's items name as sighted, in name order: an index over the answer's own
+/// bytes (the names are borrowed from it).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SightedIndex<'a>(BTreeSet<&'a str>);
+
+impl Offers for SightedIndex<'_> {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().copied()
     }
-    text
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn has(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
 }
 
-/// What the trust book answered a `TRUST_STATE` with: its items as the views read them and the digests it
-/// last saw each offered at.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct StateRead {
-    /// One per tool the trust book knows, as the views read the kernel's state.
-    pub items: Vec<KernelItem>,
-    /// `tool -> digest` of the last sighting; empty = nothing sighted.
-    pub sighted: BTreeMap<String, String>,
+/// What the trust book answered a `TRUST_STATE` with, read in place: its items as the views read them
+/// and the tools it last saw sighted. It borrows from the answer's bytes (a call keeps them from the
+/// answer to the render).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StateRead<'a> {
+    /// The answer's own verdict on the server.
+    verdict: u32,
+    /// The answer's `TR_ITEM_STATE` records.
+    tail: &'a [u8],
 }
 
-impl StateRead {
+/// One item record, read: the item and whether the trust book holds it sighted.
+impl<'a> StateRead<'a> {
+    /// The answer `verdict`/`tail` of [`read_state`].
+    pub(crate) fn new(verdict: u32, tail: &'a [u8]) -> Self {
+        StateRead { verdict, tail }
+    }
+
+    /// One pass over the items: each with whether it is sighted.
+    fn read(&self) -> impl Iterator<Item = (KernelItem<'a>, bool)> {
+        let verdict = self.verdict;
+        Records::new(self.tail).flatten().filter_map(move |item| {
+            if item.tag != tag::TR_ITEM_STATE {
+                return None;
+            }
+            let (head, tail) = item.pod_tail::<TrustItemState>().ok()?;
+            let name = usize::try_from(head.name_len)
+                .ok()
+                .and_then(|n| tail.get(..n))
+                .and_then(|n| std::str::from_utf8(n).ok())?;
+            let mut rest = tail.get(name.len()..)?;
+            let mut digest = |present: bool| -> Option<Option<&'a [u8]>> {
+                if !present {
+                    return Some(None);
+                }
+                let (taken, more) = rest.split_at_checked(32)?;
+                rest = more;
+                Some(Some(taken))
+            };
+            let approved = digest(head.flags & plane::TS_APPROVED != 0)?;
+            let sighted = digest(head.flags & plane::TS_SIGHTED != 0)?;
+            let word = match head.verdict {
+                plane::DISTRUST_CHANGED => "drifted",
+                plane::DISTRUST_QUARANTINED => "quarantined",
+                plane::DISTRUST_NONE if approved.is_some() => {
+                    if verdict == plane::DISTRUST_QUARANTINED {
+                        "quarantined"
+                    } else {
+                        "approved"
+                    }
+                }
+                _ => "new",
+            };
+            Some((
+                KernelItem {
+                    item: name,
+                    word,
+                    approved,
+                },
+                sighted.is_some(),
+            ))
+        })
+    }
+
+    /// The tools the trust book last saw sighted, by name.
+    pub(crate) fn sighted(&self) -> SightedIndex<'a> {
+        let mut names = BTreeSet::new();
+        for (item, sighted) in self.read() {
+            if sighted {
+                names.insert(item.item);
+            }
+        }
+        SightedIndex(names)
+    }
+
     /// The last contact: a failure the plane recorded (`failure`, from `contact_key`) is the latest word, since a
     /// successful contact deletes it; otherwise what the trust book remembers.
-    pub(crate) fn sighting_after(&self, failure: Option<String>) -> Sighting {
+    pub(crate) fn sighting_after(&self, failure: Option<String>) -> Sighting<SightedIndex<'a>> {
         match failure {
             Some(reason) => Sighting::Failed(reason),
             None => self.sighting(),
@@ -96,14 +167,19 @@ impl StateRead {
 
     /// The last contact, as far as the trust book remembers it: nothing sighted is `Never`. The trust book does
     /// not remember a failed contact: that is [`Self::sighting_after`]'s record.
-    pub(crate) fn sighting(&self) -> Sighting {
-        if self.sighted.is_empty() {
+    pub(crate) fn sighting(&self) -> Sighting<SightedIndex<'a>> {
+        let sighted = self.sighted();
+        if sighted.0.is_empty() {
             Sighting::Never
         } else {
-            Sighting::Seen(Observation {
-                capabilities: self.sighted.clone(),
-            })
+            Sighting::Seen(sighted)
         }
+    }
+}
+
+impl<'a> Items<'a> for StateRead<'a> {
+    fn items(&self) -> impl Iterator<Item = KernelItem<'a>> {
+        self.read().map(|(item, _)| item)
     }
 }
 
@@ -120,24 +196,23 @@ pub(crate) fn contact_key(name: &str) -> String {
 }
 
 /// The record's value for a failure: its reason, bounded.
-pub(crate) fn contact_value(reason: &str) -> Vec<u8> {
+pub(crate) fn contact_value(reason: &str) -> &[u8] {
     let mut end = reason.len().min(CONTACT_REASON_MAX);
     while !reason.is_char_boundary(end) {
         end -= 1;
     }
-    reason.as_bytes()[..end].to_vec()
+    &reason.as_bytes()[..end]
 }
 
 /// The reason a record's value holds, `None` for an empty or unreadable one.
-pub(crate) fn contact_failure(value: &[u8]) -> Option<String> {
+pub(crate) fn contact_failure(value: &[u8]) -> Option<&str> {
     std::str::from_utf8(value)
         .ok()
         .filter(|reason| !reason.is_empty())
-        .map(str::to_owned)
 }
 
 /// The failed contact among the records core answered a LOOKUP with: the hit at `key`.
-pub(crate) fn read_contact(bytes: &[u8], key: &str) -> Option<String> {
+pub(crate) fn read_contact<'a>(bytes: &'a [u8], key: &str) -> Option<&'a str> {
     for rec in Records::new(bytes).flatten() {
         if rec.tag != tag::LOOKUP_HIT {
             continue;
@@ -158,8 +233,9 @@ pub(crate) fn read_contact(bytes: &[u8], key: &str) -> Option<String> {
     None
 }
 
-/// The `TRUST_ANS` for `check` among the records core answered with, read as a [`StateRead`].
-pub(crate) fn read_state(bytes: &[u8], check: u32) -> Option<StateRead> {
+/// The `TRUST_ANS` for `check` among the records core answered with: its verdict on the server and its
+/// item records (read in place by [`StateRead`]).
+pub(crate) fn read_state(bytes: &[u8], check: u32) -> Option<(u32, &[u8])> {
     for rec in Records::new(bytes).flatten() {
         if rec.tag != tag::TRUST_ANS {
             continue;
@@ -167,121 +243,88 @@ pub(crate) fn read_state(bytes: &[u8], check: u32) -> Option<StateRead> {
         let Ok((ans, tail)) = rec.pod_tail::<TrustAns>() else {
             continue;
         };
-        if ans.check != check {
-            continue;
+        if ans.check == check {
+            return Some((ans.verdict, tail));
         }
-        let mut state = StateRead::default();
-        for item in Records::new(tail).flatten() {
-            if item.tag != tag::TR_ITEM_STATE {
-                continue;
-            }
-            let Ok((head, tail)) = item.pod_tail::<TrustItemState>() else {
-                continue;
-            };
-            let Some(name) = usize::try_from(head.name_len)
-                .ok()
-                .and_then(|n| tail.get(..n))
-                .and_then(|n| std::str::from_utf8(n).ok())
-            else {
-                continue;
-            };
-            let mut rest = &tail[name.len()..];
-            let mut digest = |present: bool| -> Option<String> {
-                if !present {
-                    return None;
-                }
-                let (taken, more) = rest.split_at_checked(32)?;
-                rest = more;
-                Some(hex_digest(taken))
-            };
-            let approved = digest(head.flags & plane::TS_APPROVED != 0);
-            let sighted = digest(head.flags & plane::TS_SIGHTED != 0);
-            let word = match head.verdict {
-                plane::DISTRUST_CHANGED => "drifted",
-                plane::DISTRUST_QUARANTINED => "quarantined",
-                plane::DISTRUST_NONE if approved.is_some() => {
-                    if ans.verdict == plane::DISTRUST_QUARANTINED {
-                        "quarantined"
-                    } else {
-                        "approved"
-                    }
-                }
-                _ => "new",
-            };
-            if let Some(sighted) = sighted {
-                state.sighted.insert(name.to_owned(), sighted);
-            }
-            state.items.push(KernelItem {
-                item: name.to_owned(),
-                word: word.to_owned(),
-                approved,
-            });
-        }
-        return Some(state);
     }
     None
 }
 
 /// A member's `tools/list` answer, as the sighting it is: the observation, or the reason there is none.
-pub(crate) fn listing_sighting(status: u32, raw: &[u8], sse: bool, sent_id: &Value) -> Sighting {
+pub(crate) fn listing_sighting(
+    status: u32,
+    raw: &[u8],
+    sse: bool,
+    sent_id: &impl serde::Serialize,
+) -> Sighting {
     if (300..400).contains(&status) {
-        return Sighting::Failed(format!(
+        return Sighting::Failed(crate::cold::owned!(
             "the upstream answered HTTP {status}, a redirect; busbar never follows one, and nothing \
              it carried is read"
         ));
     }
     let body = crate::call::answer_body(raw, sse, sent_id);
     match parse_response_id(&body, sent_id) {
-        RpcOutcome::Result(value) if value.get("nextCursor").is_some_and(|c| !c.is_null()) => {
-            Sighting::Failed(
-                "the tool list is paginated (it names a nextCursor); this build reads one page, and a first page is not the whole catalogue"
-                    .to_owned(),
-            )
+        RpcOutcome::Result(value)
+            if member(value.as_bytes(), "nextCursor").is_some_and(|c| c != b"null") =>
+        {
+            Sighting::Failed(crate::cold::text(
+                "the tool list is paginated (it names a nextCursor); this build reads one page, and a first page is not the whole catalogue",
+            ))
         }
         RpcOutcome::Result(value) => match trust::observe(&value) {
             Ok(observation) => Sighting::Seen(observation),
             Err(reason) => Sighting::Failed(reason),
         },
-        RpcOutcome::Error { code, message } => Sighting::Failed(format!(
+        RpcOutcome::Error { code, message } => Sighting::Failed(crate::cold::owned!(
             "the upstream answered JSON-RPC error {code}: {message}"
         )),
-        RpcOutcome::InputRequired { kind } => Sighting::Failed(format!(
+        RpcOutcome::InputRequired { kind } => Sighting::Failed(crate::cold::owned!(
             "the upstream answered `tools/list` with an input-required result asking for `{}`; a \
              tool list is not a dispatch and busbar has no round to meter that ask against, so it \
              is refused here",
             kind.key()
         )),
-        RpcOutcome::Malformed(reason) => Sighting::Failed(format!(
+        RpcOutcome::Malformed(reason) => Sighting::Failed(crate::cold::owned!(
             "the upstream returned HTTP {status} and a body that is not a JSON-RPC response: {reason}"
         )),
-        RpcOutcome::Uncorrelated(reason) => Sighting::Failed(format!(
+        RpcOutcome::Uncorrelated(reason) => Sighting::Failed(crate::cold::owned!(
             "the upstream returned HTTP {status} and a JSON-RPC response busbar cannot correlate to \
              this refresh: {reason}"
         )),
     }
 }
 
-/// What a sighting tells the trust book: the whole listing's hash and each tool's digest, name order.
-pub(crate) fn sight_payload(
-    observation: &Observation,
-) -> Option<([u8; 32], Vec<(String, [u8; 32])>)> {
-    let catalogue = digest_bytes(&trust::catalogue_hash(observation))?;
-    let items = observation
+/// The whole listing's hash a sighting tells the trust book; `None` unless every tool's digest is
+/// `sha256:` and 64 hex digits (such a listing is not sighted).
+pub(crate) fn sight_catalogue(observation: &Observation) -> Option<[u8; 32]> {
+    if observation
+        .capabilities
+        .values()
+        .any(|digest| digest_bytes(digest).is_none())
+    {
+        return None;
+    }
+    Some(trust::catalogue_digest(observation))
+}
+
+/// Each tool's name and 32-byte digest, in name order (a digest that is not one is left out: see
+/// [`sight_catalogue`]).
+pub(crate) fn sight_items(observation: &Observation) -> impl Iterator<Item = (&str, [u8; 32])> {
+    observation
         .capabilities
         .iter()
-        .map(|(name, digest)| Some((name.clone(), digest_bytes(digest)?)))
-        .collect::<Option<Vec<_>>>()?;
-    Some((catalogue, items))
+        .filter_map(|(name, digest)| Some((name.as_str(), digest_bytes(digest)?)))
 }
 
 /// The body a verb answers with.
-pub(crate) fn view(
+pub(crate) fn view<'k, O: Offers>(
     verb: Verb,
     name: &str,
     def: &McpServerDefCfg,
-    sighting: &Sighting,
-    items: &[KernelItem],
-) -> String {
+    sighting: &Sighting<O>,
+    items: &impl Items<'k>,
+) -> Vec<u8> {
     match verb {
         Verb::Health => trust::health_view(name, sighting, items),
         Verb::Connect | Verb::Changes => trust::trust_view(name, def, sighting, items),
@@ -314,7 +357,11 @@ pub(crate) enum Page {
 /// A listing read page by page: the tools every page so far named, and how many pages that was.
 #[derive(Debug, Default)]
 pub(crate) struct Pages {
-    tools: Vec<Value>,
+    /// The tools every page so far named, as their written bytes, comma-separated: the call's own
+    /// buffer, kept until the listing is whole and released with the call.
+    tools: Vec<u8>,
+    /// How many tools `tools` holds.
+    tool_count: usize,
     pages: u32,
 }
 
@@ -332,7 +379,13 @@ impl Pages {
     /// THE NEXT PAGE's answer (`sent_id` the id it was asked under): its tools are gathered and either the next
     /// page is asked for or the whole listing is the sighting. Anything but a tool list (an error, a redirect, a
     /// malformed or uncorrelated answer, an ask) fails the listing in [`listing_sighting`]'s words.
-    pub(crate) fn take(&mut self, status: u32, raw: &[u8], sse: bool, sent_id: &Value) -> Page {
+    pub(crate) fn take(
+        &mut self,
+        status: u32,
+        raw: &[u8],
+        sse: bool,
+        sent_id: &impl serde::Serialize,
+    ) -> Page {
         if (300..400).contains(&status) {
             return Page::Done(listing_sighting(status, raw, sse, sent_id));
         }
@@ -341,38 +394,52 @@ impl Pages {
             return Page::Done(listing_sighting(status, raw, sse, sent_id));
         };
         self.pages = self.pages.saturating_add(1);
-        match value.get("tools").and_then(Value::as_array) {
-            Some(tools) => self.tools.extend(tools.iter().cloned()),
-            // Not a tool list: judged as one page is, and refused in its words.
-            None => {
-                return Page::Done(
-                    trust::observe(&value).map_or_else(Sighting::Failed, Sighting::Seen),
-                )
-            }
+        let value = value.as_bytes();
+        let listed = member(value, "tools").and_then(|tools| {
+            elements(tools, |tool| {
+                if self.tools.is_empty() {
+                    self.tools.extend_from_slice(b"{\"tools\":[");
+                } else {
+                    self.tools.push(b',');
+                }
+                self.tools.extend_from_slice(tool);
+                self.tool_count += 1;
+            })
+        });
+        // Not a tool list: judged as one page is, and refused in its words.
+        if listed.is_none() {
+            return Page::Done(trust::observe(value).map_or_else(Sighting::Failed, Sighting::Seen));
         }
-        if self.tools.len() > MAX_LISTED_TOOLS {
-            return Page::Done(Sighting::Failed(format!(
+        if self.tool_count > MAX_LISTED_TOOLS {
+            return Page::Done(Sighting::Failed(crate::cold::owned!(
                 "the tool list names more than {MAX_LISTED_TOOLS} tools across its pages; busbar does not sight a catalogue that large"
             )));
         }
-        let cursor = value.get("nextCursor");
-        match cursor.map(|cursor| (cursor.as_str(), cursor.is_null())) {
+        let cursor = member(value, "nextCursor");
+        match cursor.map(|cursor| (text(cursor), cursor == b"null")) {
             Some((Some(cursor), _)) if !cursor.is_empty() => {
                 if self.pages >= MAX_LISTING_PAGES {
-                    Page::Done(Sighting::Failed(format!(
+                    Page::Done(Sighting::Failed(crate::cold::owned!(
                         "the tool list is paginated past {MAX_LISTING_PAGES} pages; busbar reads at most that many, and a part of a catalogue is not the catalogue"
                     )))
                 } else {
-                    Page::More(cursor.to_owned())
+                    // The cursor the next page is asked with: kept by the call until it is sent.
+                    Page::More(cursor.into_owned())
                 }
             }
             None | Some((None, true)) => {
-                let whole = json!({ "tools": std::mem::take(&mut self.tools) });
-                Page::Done(trust::observe(&whole).map_or_else(Sighting::Failed, Sighting::Seen))
+                if self.tools.is_empty() {
+                    self.tools.extend_from_slice(b"{\"tools\":[");
+                }
+                self.tools.extend_from_slice(b"]}");
+                Page::Done(
+                    trust::observe(self.tools.as_slice())
+                        .map_or_else(Sighting::Failed, Sighting::Seen),
+                )
             }
-            Some(_) => Page::Done(Sighting::Failed(
-                "the tool list names a nextCursor that is not a non-empty string".to_owned(),
-            )),
+            Some(_) => Page::Done(Sighting::Failed(crate::cold::text(
+                "the tool list names a nextCursor that is not a non-empty string",
+            ))),
         }
     }
 }

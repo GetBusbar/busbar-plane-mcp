@@ -20,12 +20,16 @@
 //! The `2024-11-05` event-stream framing lives here as values ([`frame`], [`endpoint_event`]);
 //! writing them to a connection is the caller's.
 
-use busbar_contract::json::{
-    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
-use busbar_contract::spans::members;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
+use busbar_contract::spans::{members, Span};
+use serde::Serialize;
+
+use crate::codec::wire_json::{each_member, member, Part};
 use crate::codec::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use crate::raw::Raw;
 use crate::revision::Revision;
 
 /// The method that opens a session.
@@ -57,17 +61,15 @@ pub enum PostKind {
 /// `initialize` keeps the stateless reading too, so the stateless path's answers are unchanged.
 #[must_use]
 pub fn classify_post(
-    body: &Value,
+    body: &[u8],
     session_header: Option<&str>,
     message_session: Option<&str>,
 ) -> PostKind {
     if message_session.is_some() {
         return PostKind::EventStreamMessage;
     }
-    let stateless_marker = body
-        .get("params")
-        .and_then(|p| p.get("_meta"))
-        .and_then(|m| m.get(META_PROTOCOL_VERSION))
+    let stateless_marker = crate::codec::wire_json::at(body, "/params/_meta")
+        .and_then(|meta| member(body, meta.start, META_PROTOCOL_VERSION))
         .is_some();
     if stateless_marker {
         return PostKind::Stateless;
@@ -75,7 +77,9 @@ pub fn classify_post(
     if session_header.is_some() {
         return PostKind::InSession;
     }
-    if body.get("method").and_then(Value::as_str) == Some(METHOD_INITIALIZE) {
+    let method = crate::codec::wire_json::at(body, "/method")
+        .and_then(|method| crate::codec::wire_json::text(body, method));
+    if method.as_deref() == Some(METHOD_INITIALIZE) {
         return PostKind::Initialize;
     }
     PostKind::Stateless
@@ -109,12 +113,6 @@ pub enum SessionMethod {
 
 /// The methods a session client reaches through the dispatch.
 const SESSION_DISPATCHED: &[&str] = &[
-    // Plugin-owned connection operations use the same authenticated session dispatch.
-    "connections/authorize",
-    "connections/callback",
-    "connections/refresh",
-    "connections/revoke",
-    "connections/discover",
     "tools/list",
     "tools/call",
     "prompts/list",
@@ -145,39 +143,89 @@ pub fn session_method(method: Option<&str>, has_id: bool) -> SessionMethod {
     }
 }
 
-/// RAISES a session request into the stateless shape: `params._meta` gains the stateless revision
-/// and an EMPTY client-capability declaration (a session client's own capabilities would read as
-/// consent to an input-required answer it cannot receive).
+/// RAISES a session request (`message`, the bytes it is written as) into the stateless shape:
+/// `params._meta` gains the stateless revision and an EMPTY client-capability declaration (a session
+/// client's own capabilities would read as consent to an input-required answer it cannot receive).
+/// `None` for a message with no string `method` or a `params` (or `_meta`) that is no object.
 #[must_use]
-pub fn raise(message: &mut Value) -> Option<()> {
-    message.get("method")?.as_str()?;
-    let params = message
-        .as_object_mut()?
-        .entry("params")
-        .or_insert_with(Value::new_object)
-        .as_object_mut()?;
-    let meta = params
-        .entry("_meta")
-        .or_insert_with(Value::new_object)
-        .as_object_mut()?;
-    meta.insert(META_PROTOCOL_VERSION, PROTOCOL_VERSION);
-    meta.insert(META_CLIENT_CAPABILITIES, Value::new_object());
-    Some(())
+pub fn raise(message: &Raw) -> Option<Raw> {
+    let doc = message.as_bytes();
+    crate::codec::wire_json::text(doc, member(doc, 0, "method")?)?;
+    let mut top = Part::object_of(doc)?;
+    let mut params = match top.remove("params") {
+        Some(Part::Written(written)) => Part::object_of(written)?,
+        _ => BTreeMap::new(),
+    };
+    let mut meta = match params.remove("_meta") {
+        Some(Part::Written(written)) => Part::object_of(written)?,
+        _ => BTreeMap::new(),
+    };
+    meta.insert(
+        Cow::Borrowed(META_PROTOCOL_VERSION),
+        Part::Text(PROTOCOL_VERSION),
+    );
+    meta.insert(Cow::Borrowed(META_CLIENT_CAPABILITIES), Part::empty());
+    params.insert(Cow::Borrowed("_meta"), Part::Object(meta));
+    top.insert(Cow::Borrowed("params"), Part::Object(params));
+    Some(Raw::of(&Part::Object(top)))
 }
 
 /// How deep a chain of `properties` the annotation walk follows. A pinned schema is the operator's,
 /// so this bounds stack use, not an attack.
 const MAX_PARAM_DEPTH: usize = 16;
 
-/// THE `x-mcp-header` ANNOTATIONS of a tool's `inputSchema`: each annotated property's path (its
-/// chain of `properties` keys, outermost first) and its header suffix.
-#[must_use]
-pub fn annotated_params(input_schema: Option<&Value>) -> Vec<(Vec<String>, String)> {
-    let mut found = Vec::new();
-    if let Some(schema) = input_schema {
-        annotations(schema, &mut Vec::new(), &mut found);
+/// The chain of `properties` keys that reaches an annotated property, outermost first.
+#[derive(Clone, Copy)]
+pub struct ParamPath<'p> {
+    parent: Option<&'p ParamPath<'p>>,
+    key: &'p str,
+}
+
+impl<'p> ParamPath<'p> {
+    fn child(parent: Option<&'p ParamPath<'p>>, key: &'p str) -> Self {
+        Self { parent, key }
     }
-    found
+
+    /// The text of the argument this path names in `arguments` (the bytes they are written as),
+    /// read in place ([`param_text`]).
+    #[must_use]
+    pub fn argument_text<'v>(&self, arguments: &'v [u8]) -> Option<Cow<'v, str>> {
+        param_text(self.argument(arguments)?)
+    }
+
+    fn argument<'v>(&self, arguments: &'v [u8]) -> Option<&'v [u8]> {
+        let within = match self.parent {
+            Some(parent) => parent.argument(arguments)?,
+            None => arguments,
+        };
+        crate::checks::member(within, self.key)
+    }
+}
+
+impl std::fmt::Display for ParamPath<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(parent) = self.parent {
+            write!(f, "{parent}.")?;
+        }
+        f.write_str(self.key)
+    }
+}
+
+/// THE `x-mcp-header` ANNOTATIONS of a tool's `inputSchema` (the bytes it is written as): each
+/// annotated property's path and its header suffix, in schema order, until `each` breaks.
+pub fn for_each_annotation<B>(
+    input_schema: Option<&Raw>,
+    mut each: impl FnMut(&ParamPath<'_>, &str) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    match input_schema {
+        Some(schema) => annotations(
+            schema.as_bytes(),
+            Span::new(0, schema.as_bytes().len()),
+            None,
+            &mut each,
+        ),
+        None => ControlFlow::Continue(()),
+    }
 }
 
 /// A header suffix is a nonempty HTTP token, since it becomes part of a field name.
@@ -189,45 +237,65 @@ pub(crate) fn param_suffix_valid(suffix: &str) -> bool {
 }
 
 /// Validate annotation grammar before treating the schema as a complete header contract.
-pub(crate) fn validate_param_annotations(schema: Option<&Value>) -> Result<(), String> {
+///
+/// # Errors
+///
+/// The sentence naming the first defect.
+pub(crate) fn validate_param_annotations(schema: Option<&Raw>) -> Result<(), &'static str> {
     fn visit<'a>(
-        schema: &'a Value,
+        doc: &'a [u8],
+        schema: Span,
         depth: usize,
         seen: &mut std::collections::BTreeSet<Folded<'a>>,
-    ) -> Result<(), String> {
-        let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+    ) -> Result<(), &'static str> {
+        let Some(properties) =
+            member(doc, schema.start, "properties").filter(|p| is_object_at(doc, *p))
+        else {
             return Ok(());
         };
-        if depth >= MAX_PARAM_DEPTH && !properties.is_empty() {
-            return Err(
-                "The tool's header annotations exceed the supported property depth.".into(),
-            );
+        let mut any = false;
+        each_member(doc, properties, |_, _| any = true);
+        if depth >= MAX_PARAM_DEPTH && any {
+            return Err("The tool's header annotations exceed the supported property depth.");
         }
-        for (_, definition) in properties {
-            if let Some(raw) = definition.get("x-mcp-header") {
-                let Some(suffix) = raw.as_str().filter(|s| param_suffix_valid(s)) else {
-                    return Err(
-                        "The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token.".to_string(),
-                    );
-                };
-                if !seen.insert(Folded(suffix)) {
-                    return Err("The tool's `x-mcp-header` annotations repeat a header name after case folding.".into());
+        let mut failed = None;
+        each_member(doc, properties, |_, definition| {
+            if failed.is_some() {
+                return;
+            }
+            failed = if let Some(raw) = member(doc, definition.start, "x-mcp-header") {
+                match crate::codec::wire_json::text(doc, raw).filter(|s| param_suffix_valid(s)) {
+                    None => Some("The tool's `x-mcp-header` annotation is not a nonempty HTTP field-name token."),
+                    Some(suffix) => (!seen.insert(Folded(suffix))).then_some(
+                        "The tool's `x-mcp-header` annotations repeat a header name after case folding.",
+                    ),
                 }
             } else {
-                visit(definition, depth + 1, seen)?;
-            }
-        }
-        Ok(())
+                visit(doc, definition, depth + 1, seen).err()
+            };
+        });
+        failed.map_or(Ok(()), Err)
     }
     if let Some(schema) = schema {
-        visit(schema, 0, &mut std::collections::BTreeSet::new())?;
+        let doc = schema.as_bytes();
+        visit(
+            doc,
+            Span::new(0, doc.len()),
+            0,
+            &mut std::collections::BTreeSet::new(),
+        )?;
     }
     Ok(())
 }
 
+/// Whether the value at `span` of `doc` is an object.
+fn is_object_at(doc: &[u8], span: Span) -> bool {
+    crate::codec::wire_json::is_object(doc, span)
+}
+
 /// A header suffix compared as its ASCII case-folded spelling, without folding a copy.
-#[derive(Clone, Copy)]
-struct Folded<'a>(&'a str);
+#[derive(Clone)]
+struct Folded<'a>(Cow<'a, str>);
 
 impl Folded<'_> {
     fn folded(&self) -> impl Iterator<Item = u8> + '_ {
@@ -237,7 +305,7 @@ impl Folded<'_> {
 
 impl PartialEq for Folded<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.0.eq_ignore_ascii_case(other.0)
+        self.0.eq_ignore_ascii_case(&other.0)
     }
 }
 
@@ -255,181 +323,178 @@ impl Ord for Folded<'_> {
     }
 }
 
-fn annotations(schema: &Value, path: &mut Vec<String>, found: &mut Vec<(Vec<String>, String)>) {
-    if path.len() >= MAX_PARAM_DEPTH {
-        return;
+fn annotations<B>(
+    doc: &[u8],
+    schema: Span,
+    path: Option<&ParamPath<'_>>,
+    each: &mut dyn FnMut(&ParamPath<'_>, &str) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    if path.map_or(0, depth_of) >= MAX_PARAM_DEPTH {
+        return ControlFlow::Continue(());
     }
-    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
-        return;
+    let Some(props) = member(doc, schema.start, "properties").filter(|p| is_object_at(doc, *p))
+    else {
+        return ControlFlow::Continue(());
     };
-    for (property, definition) in props {
-        path.push(property.to_owned());
-        match definition.get("x-mcp-header").and_then(Value::as_str) {
-            Some(suffix) => found.push((path.clone(), suffix.to_string())),
-            None => annotations(definition, path, found),
+    let mut flow = ControlFlow::Continue(());
+    each_member(doc, props, |property, definition| {
+        if flow.is_break() {
+            return;
         }
-        path.pop();
-    }
+        let here = ParamPath::child(path, &property);
+        let suffix = member(doc, definition.start, "x-mcp-header")
+            .and_then(|s| crate::codec::wire_json::text(doc, s));
+        flow = match suffix {
+            Some(suffix) => each(&here, &suffix),
+            None => annotations(doc, definition, Some(&here), each),
+        };
+    });
+    flow
 }
 
-/// The argument at `path` (an [`annotated_params`] path) in `arguments`.
-#[must_use]
-pub fn argument_at<'a>(arguments: &'a Value, path: &[String]) -> Option<&'a Value> {
-    path.iter().try_fold(arguments, |v, key| v.get(key))
+/// How many keys the path holds.
+fn depth_of(path: &ParamPath<'_>) -> usize {
+    1 + path.parent.map_or(0, depth_of)
 }
 
-/// THE TEXT AN `Mcp-Param-*` HEADER CARRIES for one argument value: a string as it is, an integer
-/// in decimal, a boolean as `true` or `false`; `None` for any other value (no header mirrors it).
-#[must_use]
-pub fn param_text(value: &Value) -> Option<String> {
-    if let Some(s) = value.as_str() {
-        return Some(s.to_owned());
+/// THE TEXT AN `Mcp-Param-*` HEADER CARRIES for one argument value (its bytes as written): a string
+/// as it is, an integer in decimal, a boolean as `true` or `false`; `None` for any other value (no
+/// header mirrors it). Borrowed from the bytes where the value is written as the text it carries.
+fn param_text(value: &[u8]) -> Option<Cow<'_, str>> {
+    match value.first()? {
+        b'"' => crate::checks::text_of(value),
+        b't' | b'f' => match value {
+            b"true" => Some(Cow::Borrowed("true")),
+            b"false" => Some(Cow::Borrowed("false")),
+            _ => None,
+        },
+        b'-' | b'0'..=b'9' => {
+            let text = std::str::from_utf8(value).ok()?;
+            (text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok())
+                .then_some(Cow::Borrowed(text))
+        }
+        _ => None,
     }
-    if let Some(b) = value.as_bool() {
-        return Some(b.to_string());
-    }
-    if value.is_i64() || value.is_u64() {
-        return json::number_text(value);
-    }
-    None
 }
 
 /// THE CUSTOM PARAMETER MIRROR a raised or relayed `tools/call` must carry (a session client's
-/// revision has none): for every `x-mcp-header` annotation ([`annotated_params`]) whose argument is
-/// a string, an integer or a boolean ([`param_text`]), (`mcp-param-<suffix>`, the value in the
-/// name sentinel where it needs one).
-#[must_use]
+/// revision has none): for every `x-mcp-header` annotation whose argument is a string, an integer
+/// or a boolean ([`param_text`]), `each` is handed the annotation's suffix and the argument's text
+/// (the header is `mcp-param-<suffix>`, lower-cased, the value in the name sentinel where it needs
+/// one: [`crate::client::jsonrpc::Headers::push_param`]).
 pub fn param_mirror(
-    input_schema: Option<&Value>,
-    arguments: Option<&Value>,
-) -> Vec<(String, String)> {
-    let mut mirror = Vec::new();
+    input_schema: Option<&Raw>,
+    arguments: Option<&Raw>,
+    mut each: impl FnMut(&str, &str),
+) {
     if let (Some(schema), Some(arguments)) = (input_schema, arguments) {
-        mirror_into(schema, arguments, 0, &mut mirror);
+        let doc = schema.as_bytes();
+        mirror_into(
+            doc,
+            Span::new(0, doc.len()),
+            arguments.as_bytes(),
+            0,
+            &mut each,
+        );
     }
-    mirror
 }
 
 /// The mirror's walk: the schema's `properties` and the arguments side by side, so an annotation
 /// is read where its argument is and no path to it is built ([`annotations`]'s order and depth).
 fn mirror_into(
-    schema: &Value,
-    arguments: &Value,
+    doc: &[u8],
+    schema: Span,
+    arguments: &[u8],
     depth: usize,
-    mirror: &mut Vec<(String, String)>,
+    each: &mut dyn FnMut(&str, &str),
 ) {
     if depth >= MAX_PARAM_DEPTH {
         return;
     }
-    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+    let Some(props) = member(doc, schema.start, "properties").filter(|p| is_object_at(doc, *p))
+    else {
         return;
     };
-    for (property, definition) in props {
-        let Some(argument) = arguments.get(property) else {
-            continue;
+    each_member(doc, props, |property, definition| {
+        let Some(argument) = crate::checks::member(arguments, &property) else {
+            return;
         };
-        match definition.get("x-mcp-header").and_then(Value::as_str) {
+        let suffix = member(doc, definition.start, "x-mcp-header")
+            .and_then(|s| crate::codec::wire_json::text(doc, s));
+        match suffix {
             Some(suffix) => {
-                if !param_suffix_valid(suffix) {
-                    continue;
+                if !param_suffix_valid(&suffix) {
+                    return;
                 }
-                let mut digits = [0u8; 40];
-                let Some(text) = param_str(argument, &mut digits) else {
-                    continue;
-                };
-                let mut name = String::with_capacity(PARAM_HEADER_PREFIX.len() + suffix.len());
-                name.push_str(PARAM_HEADER_PREFIX);
-                name.push_str(suffix);
-                name.make_ascii_lowercase();
-                mirror.push((name, crate::client::jsonrpc::encode_sentinel(text)));
+                if let Some(text) = param_text(argument) {
+                    each(&suffix, &text);
+                }
             }
-            None => mirror_into(definition, argument, depth + 1, mirror),
+            None => mirror_into(doc, definition, argument, depth + 1, each),
         }
-    }
-}
-
-/// The field-name prefix of a custom parameter header.
-const PARAM_HEADER_PREFIX: &str = "mcp-param-";
-
-/// [`param_text`], borrowed: a string as it is, a boolean as `true` or `false`, an integer in
-/// decimal written into `digits`.
-fn param_str<'a>(value: &'a Value, digits: &'a mut [u8; 40]) -> Option<&'a str> {
-    if let Some(s) = value.as_str() {
-        return Some(s);
-    }
-    if let Some(b) = value.as_bool() {
-        return Some(if b { "true" } else { "false" });
-    }
-    if value.is_i64() || value.is_u64() {
-        // A number value writes as its lexeme.
-        let free = {
-            let mut cursor = &mut digits[..];
-            std::io::Write::write_fmt(&mut cursor, format_args!("{value}")).ok()?;
-            cursor.len()
-        };
-        let written: &'a [u8] = &digits[..digits.len() - free];
-        return std::str::from_utf8(written).ok();
-    }
-    None
+    });
 }
 
 /// The stateless revision's result members no session revision defines.
 const STATELESS_ONLY_MEMBERS: &[&str] = &["resultType", "cacheScope", "ttlMs"];
 
-/// LOWERS a stateless result into a session revision's shape: `false` when it is not a complete
-/// one (an input-required or task answer), which no session revision can express.
-pub fn lower_result(result: &mut Value) -> bool {
-    let Some(obj) = result.as_object_mut() else {
-        return true;
-    };
-    match obj.get(&"resultType").and_then(Value::as_str) {
-        None | Some(crate::codec::RESULT_TYPE_COMPLETE) => {}
-        Some(_) => return false,
-    }
-    for k in STATELESS_ONLY_MEMBERS {
-        obj.remove(k);
-    }
-    true
-}
-
 /// What lowering one JSON-RPC answer came to ([`lower_answer`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lowered {
     /// Nothing is lowered: the answer goes on as its own bytes.
     Unchanged,
-    /// The answer's own bytes with only the stateless-only members' spans cut out of its result.
-    Spliced(Vec<u8>),
+    /// The answer's own bytes with only the stateless-only members' spans cut out of its result,
+    /// written into the caller's buffer.
+    Spliced,
     /// The result is not a complete one: the caller answers an error instead.
     Inexpressible,
 }
 
 /// LOWERS one JSON-RPC answer as BYTES, never parsed and printed again (Law 11, as
-/// `framing::event_stream` relays the stateless answer): an answer [`lower_result`] would change
-/// nothing in is [`Lowered::Unchanged`], and otherwise only the removed members' spans are cut out
-/// of the answer's own text, so every other member keeps its order, its spacing and its numbers'
-/// spelling.
+/// `framing::event_stream` relays the stateless answer): an answer that is not a complete result
+/// has to be changed in is [`Lowered::Inexpressible`], one nothing is cut from is
+/// [`Lowered::Unchanged`], and otherwise only the removed members' spans are cut out of the
+/// answer's own text into `out`, so every other member keeps its order, its spacing and its
+/// numbers' spelling.
 #[must_use]
-pub fn lower_answer(answer: &[u8]) -> Option<Lowered> {
+pub fn lower_answer(answer: &[u8], out: &mut Vec<u8>) -> Option<Lowered> {
     let text = std::str::from_utf8(answer).ok()?;
-    let mut value: Value = crate::codec::wire_json::parse_str(text).ok()?;
-    let Some(result) = value.get_mut("result") else {
+    if !crate::codec::wire_json::valid(answer) {
+        return None;
+    }
+    let Some(result) = member(answer, 0, "result").filter(|r| is_object_at(answer, *r)) else {
         return Some(Lowered::Unchanged);
     };
-    let before = result.as_object().map(Map::len);
-    if !lower_result(result) {
-        return Some(Lowered::Inexpressible);
+    let result_type = member(answer, result.start, "resultType")
+        .and_then(|t| crate::codec::wire_json::text(answer, t));
+    match result_type.as_deref() {
+        None | Some(crate::codec::RESULT_TYPE_COMPLETE) => {}
+        Some(_) => return Some(Lowered::Inexpressible),
     }
-    if result.as_object().map(Map::len) == before {
+    if !STATELESS_ONLY_MEMBERS
+        .iter()
+        .any(|key| member(answer, result.start, key).is_some())
+    {
         return Some(Lowered::Unchanged);
     }
-
-    let spliced = splice_result(text).unwrap_or_else(|| json::to_vec(&value).unwrap_or_default());
-    Some(Lowered::Spliced(spliced))
+    out.clear();
+    if splice_result(text, out).is_none() {
+        out.clear();
+        let mut top = Part::object_of(answer)?;
+        let mut cut = Part::object_of(result.of(answer))?;
+        for key in STATELESS_ONLY_MEMBERS {
+            cut.remove(*key);
+        }
+        top.insert(Cow::Borrowed("result"), Part::Object(cut));
+        busbar_contract::json::to_writer(&mut *out, &Part::Object(top)).ok()?;
+    }
+    Some(Lowered::Spliced)
 }
 
 /// `text` (one JSON-RPC answer) with every stateless-only member of its `result` cut out, with the
-/// one comma that joined it: `None` when `text` is not one object with an object `result`.
-fn splice_result(text: &str) -> Option<Vec<u8>> {
+/// one comma that joined it, written into `out`: `None` when `text` is not one object with an
+/// object `result`.
+fn splice_result(text: &str, out: &mut Vec<u8>) -> Option<()> {
     let top = members(text.as_bytes(), 0)?;
     if !text
         .get(top.close + 1..)?
@@ -457,7 +522,6 @@ fn splice_result(text: &str) -> Option<Vec<u8>> {
 
                 None => (inner[0].key_start, m.value_end),
             });
-    let mut out = Vec::with_capacity(text.len());
     let mut at = 0;
     for (from, to) in cuts {
         if from > at {
@@ -466,64 +530,128 @@ fn splice_result(text: &str) -> Option<Vec<u8>> {
         at = at.max(to);
     }
     out.extend_from_slice(&text.as_bytes()[at..]);
-    Some(out)
+    Some(())
 }
 
-/// Builds the `initialize` result from the stateless discovery document, for `revision`: only the
-/// capability groups the session revisions define and discovery declared (`tools`, `prompts`,
-/// `resources` with `subscribe`, `logging`, and from `2025-06-18` `completions`); no list-changed
-/// notifications are offered.
+/// A capability group that declares it sends no list-changed notification.
+#[derive(Serialize)]
+struct Group {
+    #[serde(rename = "listChanged")]
+    list_changed: bool,
+}
+
+/// The `resources` capability: no list-changed notification, and subscribe.
+#[derive(Serialize)]
+struct ResourcesGroup {
+    #[serde(rename = "listChanged")]
+    list_changed: bool,
+    subscribe: bool,
+}
+
+/// `{}`.
+#[derive(Serialize)]
+struct Declared {}
+
+/// The capability groups an `initialize` answer declares, in key order.
+#[derive(Serialize)]
+struct Capabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completions: Option<Declared>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logging: Option<Declared>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompts: Option<Group>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resources: Option<ResourcesGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Group>,
+}
+
+/// The server's name and version when the discovery document gives none.
+#[derive(Serialize)]
+struct Busbar {
+    name: &'static str,
+    version: &'static str,
+}
+
+/// The `initialize` result, its members in key order.
+#[derive(Serialize)]
+struct InitializeResult<'a> {
+    capabilities: Capabilities,
+    #[serde(rename = "protocolVersion")]
+    protocol_version: &'a str,
+    #[serde(rename = "serverInfo")]
+    server_info: ServerInfo<'a>,
+}
+
+/// The discovery document's own `serverInfo`, or busbar's.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ServerInfo<'a> {
+    Declared(Raw),
+    Busbar(&'a Busbar),
+}
+
+/// Builds the `initialize` result from the stateless discovery document's `result` (the bytes it
+/// is written as), for `revision`: only the capability groups the session revisions define and
+/// discovery declared (`tools`, `prompts`, `resources` with `subscribe`, `logging`, and from
+/// `2025-06-18` `completions`); no list-changed notifications are offered.
 #[must_use]
-pub fn initialize_result(discovery: &Value, revision: Revision) -> Value {
-    let declared = discovery.get("capabilities");
-    let has = |k: &str| declared.and_then(|c| c.get(k)).is_some();
-    let mut caps = Map::new();
-    for group in ["tools", "prompts", "resources"] {
-        if has(group) {
-            caps.insert(group, json!({ "listChanged": false }));
-        }
-    }
-    if let Some(resources) = caps.get_mut(&"resources").and_then(Value::as_object_mut) {
-        resources.insert("subscribe", true);
-    }
-    if has("logging") {
-        caps.insert("logging", Value::new_object());
-    }
-    if has("completions") && revision != Revision::R2024_11_05 {
-        caps.insert("completions", Value::new_object());
-    }
-    let server_info = discovery
-        .get("serverInfo")
-        .cloned()
-        .unwrap_or_else(|| json!({ "name": "busbar", "version": "" }));
-    json!({
-        "protocolVersion": revision.wire(),
-        "capabilities": caps,
-        "serverInfo": server_info,
+pub fn initialize_result(discovery: &[u8], revision: Revision) -> Raw {
+    let has = |group: &str| {
+        crate::codec::wire_json::at(discovery, "/capabilities")
+            .and_then(|caps| member(discovery, caps.start, group))
+            .is_some()
+    };
+    let group = |name: &str| {
+        has(name).then_some(Group {
+            list_changed: false,
+        })
+    };
+    let declared = |name: &str| has(name).then_some(Declared {});
+    let capabilities = Capabilities {
+        completions: declared("completions").filter(|_| revision != Revision::R2024_11_05),
+        logging: declared("logging"),
+        prompts: group("prompts"),
+        resources: has("resources").then_some(ResourcesGroup {
+            list_changed: false,
+            subscribe: true,
+        }),
+        tools: group("tools"),
+    };
+    let own = Busbar {
+        name: "busbar",
+        version: "",
+    };
+    let info = crate::codec::wire_json::at(discovery, "/serverInfo")
+        .and_then(|span| crate::codec::wire_json::raw_at(discovery, span))
+        .map_or(ServerInfo::Busbar(&own), ServerInfo::Declared);
+    Raw::of(&InitializeResult {
+        capabilities,
+        protocol_version: revision.wire(),
+        server_info: info,
     })
 }
 
-/// One event-stream event. `data` is written one `data:` line per line it holds, so a multi-line
-/// payload survives framing.
-#[must_use]
-pub fn frame(id: Option<&str>, event: Option<&str>, data: &str) -> String {
-    let mut out = String::with_capacity(data.len() + 48);
+/// One event-stream event, written into `out`. `data` is written one `data:` line per line it
+/// holds, so a multi-line payload survives framing.
+fn frame_into(out: &mut Vec<u8>, id: Option<&str>, event: Option<&str>, data: &str) {
     if let Some(e) = event {
-        out.push_str("event: ");
-        out.push_str(e);
-        out.push('\n');
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(e.as_bytes());
+        out.push(b'\n');
     }
     if let Some(i) = id {
-        out.push_str("id: ");
-        out.push_str(i);
-        out.push('\n');
+        out.extend_from_slice(b"id: ");
+        out.extend_from_slice(i.as_bytes());
+        out.push(b'\n');
     }
     let mut lines = data.split(['\r', '\n']).peekable();
     let mut start = 0;
     while let Some(line) = lines.next() {
-        out.push_str("data: ");
-        out.push_str(line);
-        out.push('\n');
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
         let end = start + line.len();
         if data.as_bytes().get(end..end.saturating_add(2)) == Some(b"\r\n") {
             lines.next();
@@ -532,19 +660,51 @@ pub fn frame(id: Option<&str>, event: Option<&str>, data: &str) -> String {
             start = end.saturating_add(1);
         }
     }
-    out.push('\n');
-    out
+    out.push(b'\n');
 }
 
-/// The `2024-11-05` stream's first event: the address, relative to the endpoint's own origin, that
-/// messages for this session are POSTed to.
+/// `f` over the event [`frame_into`] writes, in a buffer made for the event and released after it.
+pub fn with_frame<R>(
+    id: Option<&str>,
+    event: Option<&str>,
+    data: &str,
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    // One allocation for the usual event: its data on one line, a short event name and id.
+    let mut out = Vec::with_capacity(data.len() + 64);
+    frame_into(&mut out, id, event, data);
+    f(&out)
+}
+
+/// One event as text, for the tests.
+#[cfg(test)]
+#[must_use]
+pub fn frame(id: Option<&str>, event: Option<&str>, data: &str) -> String {
+    with_frame(id, event, data, |bytes| {
+        String::from_utf8_lossy(bytes).into_owned()
+    })
+}
+
+/// `f` over the `2024-11-05` stream's first event: the address, relative to the endpoint's own
+/// origin, that messages for this session are POSTed to.
+pub fn with_endpoint_event<R>(mount_path: &str, session: &str, f: impl FnOnce(&[u8]) -> R) -> R {
+    let mut address =
+        String::with_capacity(mount_path.len() + QUERY_SESSION_ID.len() + session.len() + 2);
+    address.push_str(mount_path);
+    address.push('?');
+    address.push_str(QUERY_SESSION_ID);
+    address.push('=');
+    address.push_str(session);
+    with_frame(None, Some("endpoint"), &address, f)
+}
+
+/// The `2024-11-05` stream's first event as text, for the tests.
+#[cfg(test)]
 #[must_use]
 pub fn endpoint_event(mount_path: &str, session: &str) -> String {
-    frame(
-        None,
-        Some("endpoint"),
-        &format!("{mount_path}?{QUERY_SESSION_ID}={session}"),
-    )
+    with_endpoint_event(mount_path, session, |bytes| {
+        String::from_utf8_lossy(bytes).into_owned()
+    })
 }
 
 /// The event name a `2024-11-05` stream carries JSON-RPC messages under.

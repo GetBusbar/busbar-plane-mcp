@@ -7,11 +7,13 @@
       "required": ["format"],
       "properties": {
         "format": { "type": "integer" },
+        "canonical_uri": { "type": "string" },
         "public_url": { "type": ["string", "null"] },
-        "caller_upstreams": { "type": "array", "items": { "type": "string" } },
         "hooks": { "type": "array", "items": { "type": "string" } },
         "upstream_credentials": { "type": "string" },
         "resource": { "type": "object" },
+        "endpoint": { "$ref": "#/$defs/endpoint" },
+        "routes": { "type": "object" },
         "servers": { "type": "object" }
       },
       "additionalProperties": false
@@ -45,7 +47,7 @@
                 "type": "string",
                 "pattern": "^\\s*https?://[^?#]+\\s*$"
               },
-              "minItems": 1
+              "default": []
             },
             "scopes_supported": {
               "type": "array",
@@ -64,8 +66,7 @@
           },
           "additionalProperties": false,
           "required": [
-            "canonical_uri",
-            "authorization_servers"
+            "canonical_uri"
           ]
         }
       },
@@ -85,9 +86,22 @@
     }
   ],
   "$defs": {
+    "endpoint": {
+      "description": "The adopted 1.5.5 mcp: block (D_ADOPTS_ROOT mcp -> endpoint). canonical_uri becomes core's routes.<id>.audience.",
+      "type": "object",
+      "properties": {
+        "canonical_uri": { "type": "string", "pattern": "^\\s*https?://[^/?#]+/mcp\\s*$" },
+        "authorization_servers": { "type": "array", "items": { "type": "string", "pattern": "^\\s*https?://[^?#]+\\s*$" }, "default": [] },
+        "scopes_supported": { "type": "array", "items": { "type": "string" }, "default": [] },
+        "allowed_origins": { "type": "array", "items": { "type": "string" }, "default": [] }
+      },
+      "additionalProperties": false
+    },
     "section": {
       "type": "object",
       "properties": {
+        "endpoint": { "$ref": "#/$defs/endpoint" },
+        "routes": { "type": "object" },
         "hooks": {
           "type": "array",
           "items": {
@@ -168,7 +182,9 @@
             "properties": {
               "hooks": {},
               "upstream_credentials": {},
-              "pools": {}
+              "pools": {},
+              "endpoint": {},
+              "routes": {}
             },
             "additionalProperties": {
               "if": {
@@ -197,7 +213,9 @@
             "properties": {
               "hooks": {},
               "upstream_credentials": {},
-              "pools": {}
+              "pools": {},
+              "endpoint": {},
+              "routes": {}
             },
             "additionalProperties": {
               "if": {
@@ -1678,7 +1696,7 @@
                     "type": "string",
                     "pattern": "^\\s*https?://[^?#]+\\s*$"
                   },
-                  "minItems": 1
+                  "default": []
                 },
                 "scopes_supported": {
                   "type": "array",
@@ -1697,8 +1715,7 @@
               },
               "additionalProperties": false,
               "required": [
-                "canonical_uri",
-                "authorization_servers"
+                "canonical_uri"
               ]
             },
             {

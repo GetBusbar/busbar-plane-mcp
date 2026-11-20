@@ -40,5 +40,5 @@ fn only_the_roots_list_changed_notification_moves_the_epoch() {
 #[test]
 fn the_epoch_record_outlives_every_ask_state_sealed_under_the_one_before() {
     assert_eq!(KEY, "roots_epoch");
-    assert!(TTL_S >= 2 * crate::ask::DEFAULT_TTL_SECS);
+    const { assert!(TTL_S >= 2 * crate::ask::DEFAULT_TTL_SECS) };
 }

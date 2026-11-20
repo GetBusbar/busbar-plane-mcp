@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The flows of ABI-MIN3-INTERFACE section 14's plane cases for this plane (C-MCP-ASK, C-MCP-ARGGUARD,
-//! C-LINE-CARRIER, C-MCP-CONNECT, C-MCP-TASKS and the prompt ask), driven through the SDK's safe test host: the
+//! C-LINE-CARRIER, C-MCP-TASKS, the prompt ask and core's connect URL), driven through the SDK's safe test host: the
 //! plane image is admitted and opened by `busbar_plugin_test::suites::harness::Harness` and driven through its
 //! `PlanePort` exactly as the kernel's session task drives it (request, FROM_CORE answers, `upstream`,
 //! FROM_UPSTREAM pieces, timers, `end`). No `unsafe`.
@@ -11,8 +11,9 @@
 //! only (it refuses LK_CALLER, TRUST, COMMIT and CONNECT, which it leaves to dedicated cases), and runs each case
 //! in one go. These flows need all of those and more than one node over one store, so this file plays the
 //! rest of core itself: the records of every node in one table scoped per verified subject (LK_CALLER,
-//! REC_CALLER), predicated COMMITs, the trust book's verdicts, the caller-connection states, and the
-//! destinations the egress guard refuses. `tests/suites.rs` keeps the SDK's own plane and migrate suites.
+//! REC_CALLER), predicated COMMITs, the trust book's verdicts, a caller-mode exchange refused for want of a
+//! connection, and the destinations the egress guard refuses. The plane states no CONNECT (core owns a caller's
+//! upstream connection): one stated is an unserved intent and fails the flow. `tests/suites.rs` keeps the SDK's own plane and migrate suites.
 //!
 //! What only core's ledger can show (DETACH/SIGNAL fan-out across replicas, the channel's slot table, a
 //! decode FAULT) is core's side of the same cases (`busbar-plugin-test/tests/c_mcp_*.rs`).
@@ -30,8 +31,8 @@ use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
-    encode_chan_attach, encode_committed, encode_connect_answers, encode_entitle_answers,
-    encode_judged, encode_lookup_hits, encode_refusal, encode_trust_answers, encode_upstream_head,
+    encode_chan_attach, encode_committed, encode_entitle_answers, encode_judged,
+    encode_lookup_hits, encode_refusal, encode_trust_answers, encode_upstream_head,
 };
 use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
 use busbar_ports::{FactRef, PortError};
@@ -131,7 +132,6 @@ struct Told {
     judged: usize,
     trusts: Vec<(u32, String, Option<String>)>,
     commits: Vec<(u32, Vec<Op>)>,
-    connects: Vec<(u32, u32, String)>,
     exchanges: Vec<u32>,
     detached: bool,
     woken: bool,
@@ -143,6 +143,14 @@ struct Told {
     audits: Vec<(u32, String, String)>,
     emitted: Vec<(u64, Vec<u8>)>,
     unserved: Vec<&'static str>,
+    /// The client response's head fields, in order (`Header` items).
+    headers: Vec<(String, Vec<u8>)>,
+    /// The last DEMUX the plane stated: (slot, flags).
+    demux: Option<(u64, u32)>,
+    /// The bodies of the requests written to members (`UpBody`).
+    up_bodies: Vec<Vec<u8>>,
+    /// How many ATTEMPT records the plane stated.
+    attempts: usize,
 }
 
 impl Told {
@@ -176,12 +184,8 @@ impl Told {
                 item.map(|(name, _)| name.to_owned()),
             )),
             PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
-            PlaneOut::Connect {
-                check,
-                op,
-                upstream,
-                ..
-            } => self.connects.push((check, op, upstream.to_owned())),
+            // A caller's upstream connection is core's: a plane that states CONNECT fails every flow.
+            PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
             PlaneOut::UpNew { exchange, .. } => self.exchanges.push(exchange),
             PlaneOut::Detach { .. } => self.detached = true,
             PlaneOut::WakeAt(_) => self.woken = true,
@@ -200,6 +204,10 @@ impl Told {
             PlaneOut::Channel { exchange, .. } => self.channel = Some(exchange),
             PlaneOut::ExMsg { flags, bytes, .. } => self.sent.push((flags, bytes.to_vec())),
             PlaneOut::Work { .. } => self.unserved.push("WORK"),
+            PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
+            PlaneOut::Demux { slot, flags, .. } => self.demux = Some((slot, flags)),
+            PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
+            PlaneOut::Attempt { .. } => self.attempts += 1,
             _ => {}
         }
     }
@@ -218,7 +226,6 @@ impl Told {
         self.judged += next.judged;
         self.trusts.extend(next.trusts);
         self.commits.extend(next.commits);
-        self.connects.extend(next.connects);
         self.exchanges.extend(next.exchanges);
         self.detached |= next.detached;
         self.woken |= next.woken;
@@ -229,6 +236,10 @@ impl Told {
         self.audits.extend(next.audits);
         self.emitted.extend(next.emitted);
         self.unserved.extend(next.unserved);
+        self.headers.extend(next.headers);
+        self.demux = next.demux.or(self.demux);
+        self.up_bodies.extend(next.up_bodies);
+        self.attempts += next.attempts;
     }
 
     fn wants_core(&self) -> bool {
@@ -236,8 +247,7 @@ impl Told {
             && self.entitles.is_empty()
             && self.judges.is_empty()
             && self.trusts.is_empty()
-            && self.commits.is_empty()
-            && self.connects.is_empty())
+            && self.commits.is_empty())
     }
 
     /// The client's answer as JSON (the last line of an event stream, or the body).
@@ -246,7 +256,7 @@ impl Told {
         let data = text
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
-            .last()
+            .next_back()
             .map(str::to_owned)
             .unwrap_or_else(|| text.into_owned());
         busbar_contract::json::parse_str(&data).unwrap_or_default()
@@ -276,7 +286,7 @@ fn scope(caller: bool, subject: &str) -> String {
     }
 }
 
-/// The rest of core: one store under every node, the grants, the trust book, the connections, the guard.
+/// The rest of core: one store under every node, the grants, the trust book, the guard.
 struct Core {
     harness: Harness,
     records: BTreeMap<(String, Vec<u8>), Vec<u8>>,
@@ -285,7 +295,6 @@ struct Core {
     grants: BTreeSet<(String, String)>,
     distrust: BTreeMap<(String, String), u32>,
     refused: BTreeSet<String>,
-    connections: BTreeMap<(String, String), (u32, Option<String>)>,
 }
 
 impl Core {
@@ -299,7 +308,6 @@ impl Core {
             grants: BTreeSet::new(),
             distrust: BTreeMap::new(),
             refused: BTreeSet::new(),
-            connections: BTreeMap::new(),
         }
     }
 
@@ -476,37 +484,10 @@ impl Core {
                 .collect();
             encode_committed(&mut reply, &answers).expect("answers fit");
         }
-        if !told.connects.is_empty() {
-            flags |= p::P_CONNECT;
-            let answers: Vec<(u32, u32, Option<String>)> = told
-                .connects
-                .iter()
-                .map(|(check, op, upstream)| {
-                    let key = (subject.to_owned(), upstream.clone());
-                    let (state, url) = self
-                        .connections
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or((p::CONN_NONE, None));
-                    if *op == p::CONNECT_REVOKE {
-                        self.connections.remove(&key);
-                        (*check, p::CONN_NONE, None)
-                    } else {
-                        (*check, state, url)
-                    }
-                })
-                .collect();
-            let borrowed: Vec<(u32, u32, Option<&str>)> = answers
-                .iter()
-                .map(|(c, s, u)| (*c, *s, u.as_deref()))
-                .collect();
-            encode_connect_answers(&mut reply, &borrowed).expect("answers fit");
-        }
         told.lookups.clear();
         told.entitles.clear();
         told.judges.clear();
         told.trusts.clear();
-        told.connects.clear();
         let mut next = Told::default();
         port.piece(
             session,
@@ -651,6 +632,16 @@ impl Flight {
 
     /// Core's walk reached the member the plane named: `upstream` for attempt 0.
     fn upstream(&mut self, core: &mut Core) {
+        self.reach(core, false);
+    }
+
+    /// Core's walk reached a stdio member the plane named: its channel is prepared by the plane's
+    /// `channel` callback (slot 10, M_CHANNEL), never by `upstream` (#22).
+    fn channel(&mut self, core: &mut Core) {
+        self.reach(core, true);
+    }
+
+    fn reach(&mut self, core: &mut Core, channel: bool) {
         let member = self.told.member.clone().expect("FORWARD named a member");
         let target = TargetIn {
             attempt: 0,
@@ -666,8 +657,15 @@ impl Flight {
         };
         let port = Arc::clone(&self.port);
         let mut told = Told::default();
-        port.upstream(self.session(), &target, &mut |out| told.take(out))
-            .unwrap_or_else(|error| panic!("flows: upstream: {}", why(&error)));
+        let reached = if channel {
+            port.channel(self.session(), &target, &mut |out| told.take(out))
+        } else {
+            port.upstream(self.session(), &target, &mut |out| told.take(out))
+        };
+        reached.unwrap_or_else(|error| {
+            let call = if channel { "channel" } else { "upstream" };
+            panic!("flows: {call}: {}", why(&error))
+        });
         let subject = self.subject.clone();
         core.settle(&*port, self.session(), &subject, &mut told);
         self.told.absorb(told);
@@ -1029,7 +1027,7 @@ fn stdio_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
     let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling": {}}));
     let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
     assert_eq!(flight.told.member.as_deref(), Some("kid"));
-    flight.upstream(core);
+    flight.channel(core);
     assert!(
         flight.told.channel.is_some(),
         "a stdio member is reached on its channel"
@@ -1173,128 +1171,6 @@ fn c_line_carrier_a_line_subscription_is_re_asked_on_every_round() {
     assert!(flight.told.finished);
     let told = flight.end(&mut core);
     assert!(told.unserved.is_empty());
-}
-
-// ---- C-MCP-CONNECT (IF section 14, section 12.12) ----
-
-/// The five caller-connection verbs over core's CONNECT: authorize begins consent and answers core's redirect;
-/// callback and refresh read core's custody back (no longer 501); revoke deletes it; a member not bound to
-/// callers' connections is refused before anything is asked of core.
-#[test]
-fn c_mcp_connect_the_five_verbs_are_core_custody() {
-    let mut core = Core::new();
-    everyone(&mut core, "alice");
-    let node = core.node("node-a");
-    let verb = |method: &str, extra: Value| {
-        let mut params = json!({"server": "gh"});
-        if let (Some(into), Some(from)) = (params.as_object_mut(), extra.as_object()) {
-            for (key, value) in from {
-                into.insert(key, value.clone());
-            }
-        }
-        message(method, params, json!({}))
-    };
-    core.connections.insert(
-        ("alice".to_owned(), "gh".to_owned()),
-        (
-            p::CONN_PENDING,
-            Some("https://auth.example/authorize?state=s".to_owned()),
-        ),
-    );
-    let begun = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/authorize", json!({"consent": true})),
-        None,
-    );
-    assert_eq!(begun.status, Some(200));
-    assert_eq!(
-        begun.json()["result"]["authorization_url"],
-        "https://auth.example/authorize?state=s"
-    );
-
-    // Back from consent before core saw the redirect: told to finish consent; a code the caller sends is not read.
-    let early = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb(
-            "connections/callback",
-            json!({"code": "c0de", "state": "s"}),
-        ),
-        None,
-    );
-    assert_eq!(early.status, Some(403));
-    assert!(!String::from_utf8_lossy(&early.body).contains("c0de"));
-
-    core.connections
-        .insert(("alice".to_owned(), "gh".to_owned()), (p::CONN_READY, None));
-    let back = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb(
-            "connections/callback",
-            json!({"code": "c0de", "state": "s"}),
-        ),
-        None,
-    );
-    assert_eq!(back.status, Some(200), "{}", back.json());
-    assert_eq!(back.json()["result"]["status"], "active");
-    let fresh = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/refresh", json!({})),
-        None,
-    );
-    assert_eq!(fresh.status, Some(200));
-    assert_eq!(fresh.json()["result"]["status"], "active");
-    let found = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/discover", json!({})),
-        None,
-    );
-    assert_eq!(found.json()["result"]["discovered"], true);
-
-    let gone = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/revoke", json!({})),
-        None,
-    );
-    assert_eq!(gone.json()["result"]["revoked"], true);
-    let stale = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/refresh", json!({})),
-        None,
-    );
-    assert_eq!(stale.status, Some(403), "nothing left to refresh");
-
-    // `fs` is not bound to callers' connections.
-    let not = one(
-        &mut core,
-        &node,
-        "alice",
-        &message("connections/callback", json!({"server": "fs"}), json!({})),
-        None,
-    );
-    assert_eq!(not.status, Some(403));
-    // An ungranted caller is refused after the grant check.
-    let bob = one(
-        &mut core,
-        &node,
-        "bob",
-        &verb("connections/refresh", json!({})),
-        None,
-    );
-    assert_eq!(bob.status, Some(403));
 }
 
 // ---- C-MCP-TASKS (IF section 14, round 20): the task record is the only cross-replica truth ----
@@ -1494,4 +1370,630 @@ fn g3_a_dispatched_call_cut_by_its_timeout_is_answered_with_the_same_minus_32000
     flight.exhausted(&mut core, 503);
     let told = flight.end(&mut core);
     assert_core_refusal(&told, 503);
+}
+
+// ---- ARCH-X02: core owns the caller's connection; the plane renders core's connect URL ----
+
+/// The address core minted for alice's consent to `gh` (`RF_CONNECT_URL`): opaque to the plane, rendered as is.
+const CONNECT_URL: &str =
+    "https://gateway.example.com/auth/connect?id=q9Zx-3_kWm0aVb7cYd1eFg2hIj4kLm5n";
+
+impl Flight {
+    /// Core's caller-mode binding holds no connection for the caller: the exchange fails with P_ERROR carrying
+    /// REFUSAL `R_CONNECT_REQUIRED`, then `RF_CONNECT_URL` (core's `connections::connect_required`).
+    fn connect_required(&mut self, core: &mut Core, url: &str) {
+        let mut error = Reply::new();
+        encode_refusal(
+            &mut error,
+            403,
+            busbar_plugin_abi::fail::refused::R_CONNECT_REQUIRED,
+            "a connection to the upstream is required",
+        )
+        .expect("a refusal fits");
+        error
+            .put_text(p::tag::RF_CONNECT_URL, url)
+            .expect("the URL fits");
+        let port = Arc::clone(&self.port);
+        let subject = self.subject.clone();
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_UPSTREAM,
+            0,
+            p::P_ERROR,
+            error.as_bytes(),
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(P_ERROR): {}", why(&error)));
+        core.settle(&*port, self.session(), &subject, &mut told);
+        self.told.absorb(told);
+    }
+}
+
+/// MCP 2025-11-25 URL-mode elicitation: a call refused for want of the caller's connection is answered
+/// `URLElicitationRequiredError` (`-32042`) whose one URL-mode elicitation carries core's URL exactly as core
+/// minted it. The URL is shown to the client once and written nowhere else (no audit, no emitted line), and the
+/// plane states no CONNECT: the consent is core's.
+#[test]
+fn x02_a_connect_required_refusal_is_answered_minus_32042_carrying_core_s_url_as_is() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call("gh_issues", json!({}), json!({}), json!({}));
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    assert!(flight.told.forward, "the call is forwarded to core's walk");
+    flight.upstream(&mut core);
+    flight.connect_required(&mut core, CONNECT_URL);
+    let told = flight.end(&mut core);
+    assert_eq!(
+        told.status,
+        Some(200),
+        "a JSON-RPC error the client reads, not a transport failure"
+    );
+    let answer = told.json();
+    assert!(answer.get("result").is_none(), "no result member: {answer}");
+    let error = answer.get("error").expect("the answer has an error member");
+    assert_eq!(error.get("code"), Some(&json!(-32042)), "{answer}");
+    assert!(
+        error
+            .get("message")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| !m.is_empty()),
+        "{answer}"
+    );
+    let elicitations: Vec<&Value> = error
+        .get("data")
+        .and_then(|d| d.get("elicitations"))
+        .and_then(|e| e.as_array())
+        .map(|all| all.iter().collect())
+        .unwrap_or_else(|| panic!("data.elicitations is an array: {answer}"));
+    assert_eq!(elicitations.len(), 1, "{answer}");
+    let one = elicitations[0];
+    assert_eq!(one.get("mode"), Some(&json!("url")), "{answer}");
+    assert_eq!(one.get("url"), Some(&json!(CONNECT_URL)), "{answer}");
+    assert!(
+        one.get("elicitationId")
+            .and_then(|i| i.as_str())
+            .is_some_and(|i| !i.is_empty() && !CONNECT_URL.contains(i)),
+        "an opaque id of its own: {answer}"
+    );
+    assert!(
+        one.get("message")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| !m.is_empty()),
+        "{answer}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&told.body)
+            .matches(CONNECT_URL)
+            .count(),
+        1,
+        "the URL is shown to the client once, as core minted it"
+    );
+    for (_, action, resource) in &told.audits {
+        assert!(
+            !action.contains(CONNECT_URL) && !resource.contains(CONNECT_URL),
+            "the URL is never audited"
+        );
+    }
+    for (_, line) in &told.emitted {
+        assert!(
+            !String::from_utf8_lossy(line).contains(CONNECT_URL),
+            "the URL is never emitted"
+        );
+    }
+}
+
+/// The 1.5.5 `connections/*` verbs are no methods of the plane any more: core serves the consent at its own
+/// `/auth/connect`. Each is answered method-not-found, and nothing is asked of core.
+#[test]
+fn x02_no_connections_verb_is_served_core_owns_the_connection() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    for verb in [
+        "connections/authorize",
+        "connections/callback",
+        "connections/refresh",
+        "connections/revoke",
+        "connections/discover",
+    ] {
+        let told = one(
+            &mut core,
+            &node,
+            "alice",
+            &message(verb, json!({"server": "gh", "consent": true}), json!({})),
+            None,
+        );
+        assert_eq!(
+            told.json()["error"]["code"],
+            json!(-32601),
+            "{verb}: {}",
+            told.json()
+        );
+        assert!(!told.forward, "{verb}: nothing is forwarded");
+    }
+}
+
+// ---- Live progress on a tool call (DESIGN-mcp-progress.md, owner ruling 2026-11-18: live, when the caller asks) ----
+
+/// A `tools/call` of `name` with `arguments: {}` whose `_meta` carries the caller's `progressToken`.
+fn progress_call(name: &str, token: Value) -> Vec<u8> {
+    busbar_contract::json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": name, "arguments": {},
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "progressToken": token}}}),
+    )
+    .expect("a document")
+}
+
+/// A member's head: `200`, an event stream.
+fn stream_head() -> Vec<u8> {
+    let mut head = Reply::new();
+    let fields = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"text/event-stream"),
+    }];
+    encode_upstream_head(&mut head, 200, &fields, None, None).expect("a head fits");
+    head.as_bytes().to_vec()
+}
+
+/// A member's head: `200`, plain JSON.
+fn json_head() -> Vec<u8> {
+    let mut head = Reply::new();
+    encode_upstream_head(&mut head, 200, &[], None, None).expect("a head fits");
+    head.as_bytes().to_vec()
+}
+
+/// One progress notification as a member writes it (its own member order), under `token` (written as JSON).
+fn progress_json(token: &str, n: u64) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":{n},"total":100,"message":"Completed step {n} of 100"}}}}"#
+    )
+}
+
+/// [`progress_json`] as one event of an event-stream body.
+fn p(token: &str, n: u64) -> Vec<u8> {
+    format!("data: {}\n\n", progress_json(token, n)).into_bytes()
+}
+
+/// The message relayed to a caller whose token is `token` (JSON): the facade's key order, compact.
+fn m(token: &str, n: u64) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"message":"Completed step {n} of 100","progress":{n},"progressToken":{token},"total":100}}}}"#
+    )
+}
+
+/// `text` as one event of the caller's response stream.
+fn event(text: &str) -> Vec<u8> {
+    format!("event: message\ndata: {text}\n\n").into_bytes()
+}
+
+const RESULT_JSON: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
+
+fn result_event() -> Vec<u8> {
+    format!("data: {RESULT_JSON}\n\n").into_bytes()
+}
+
+/// The `content-type` the client response was given in `told`, if any.
+fn content_type(told: &Told) -> Option<String> {
+    told.headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+}
+
+impl Flight {
+    /// One `piece(FROM_UPSTREAM, ..)` on `exchange`: what that one answer wrote, absorbed as `feed` does.
+    fn step(&mut self, core: &mut Core, exchange: u32, flags: u32, bytes: &[u8]) -> Told {
+        let port = Arc::clone(&self.port);
+        let subject = self.subject.clone();
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_UPSTREAM,
+            exchange,
+            flags,
+            bytes,
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
+        core.settle(&*port, self.session(), &subject, &mut told);
+        let seen = Told {
+            status: told.status,
+            body: told.body.clone(),
+            ended: told.ended,
+            headers: told.headers.clone(),
+            emitted: told.emitted.clone(),
+            ..Told::default()
+        };
+        self.told.absorb(told);
+        seen
+    }
+
+    /// One message from the member's child (as `child`): what that one answer wrote.
+    fn child_step(&mut self, core: &mut Core, message: &[u8]) -> Told {
+        let exchange = self.told.channel.expect("a channel is attached");
+        self.step(core, exchange, p::P_TEXT | p::P_FIN, message)
+    }
+}
+
+/// The answer the same call gets when its member answers `RESULT_JSON` as plain JSON and sends no progress:
+/// its body and its content type.
+fn control_answer(core: &mut Core, node: &Arc<dyn PlanePort>, route: u32, carrier: u64) -> Told {
+    let mut flight = Flight::open(
+        core,
+        node,
+        "alice",
+        route,
+        carrier,
+        &progress_call("fs_read_file", json!("tok-1")),
+    );
+    flight.upstream(core);
+    flight.step(core, 0, p::P_HEAD, &json_head());
+    flight.step(core, 0, p::P_BODY, RESULT_JSON.as_bytes());
+    flight.step(core, 0, p::P_END, &[]);
+    flight.end(core)
+}
+
+fn assert_nothing_written(told: &Told, what: &str) {
+    assert_eq!(told.status, None, "{what}: no status");
+    assert!(
+        told.body.is_empty(),
+        "{what}: no body: {:?}",
+        String::from_utf8_lossy(&told.body)
+    );
+    assert!(told.emitted.is_empty(), "{what}: nothing emitted");
+    assert!(!told.ended, "{what}: not ended");
+}
+
+/// 1: three progress messages reach an HTTP caller live, in order, each one event, before the answer.
+#[test]
+fn progress_a_three_messages_reach_an_http_caller_in_order_before_the_answer() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let control = control_answer(&mut core, &node, ROUTE_MCP, 0);
+    assert_eq!(content_type(&control).as_deref(), Some("application/json"));
+    let a = String::from_utf8(control.body.clone()).expect("UTF-8");
+
+    let mut flight = Flight::open(
+        &mut core,
+        &node,
+        "alice",
+        ROUTE_MCP,
+        0,
+        &progress_call("fs_read_file", json!("tok-1")),
+    );
+    flight.upstream(&mut core);
+    assert_nothing_written(
+        &flight.step(&mut core, 0, p::P_HEAD, &stream_head()),
+        "the head",
+    );
+    let first = flight.step(&mut core, 0, p::P_BODY, &p("\"busbar-1\"", 0));
+    assert_eq!(first.status, Some(200));
+    let heads: Vec<(String, Vec<u8>)> = first.headers.clone();
+    assert_eq!(
+        heads,
+        vec![
+            ("content-type".to_owned(), b"text/event-stream".to_vec()),
+            ("cache-control".to_owned(), b"no-cache".to_vec()),
+        ]
+    );
+    assert_eq!(first.body, event(&m("\"tok-1\"", 0)));
+    assert!(!first.ended);
+    for n in [50, 100] {
+        let next = flight.step(&mut core, 0, p::P_BODY, &p("\"busbar-1\"", n));
+        assert_eq!(next.status, None);
+        assert!(next.headers.is_empty());
+        assert_eq!(next.body, event(&m("\"tok-1\"", n)));
+        assert!(!next.ended);
+    }
+    assert_nothing_written(
+        &flight.step(&mut core, 0, p::P_BODY, &result_event()),
+        "the result event",
+    );
+    let last = flight.step(&mut core, 0, p::P_END, &[]);
+    assert_eq!(last.status, None);
+    assert_eq!(last.body, event(&a));
+    assert!(last.ended);
+    flight.end(&mut core);
+}
+
+/// 2: the bytes of one relayed message, pinned; a number token is written as a number.
+#[test]
+fn progress_b_the_bytes_of_one_relayed_message_are_pinned() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    for (token, written) in [(json!("tok-1"), "\"tok-1\""), (json!(7), "7")] {
+        let mut flight = Flight::open(
+            &mut core,
+            &node,
+            "alice",
+            ROUTE_MCP,
+            0,
+            &progress_call("fs_read_file", token),
+        );
+        flight.upstream(&mut core);
+        flight.step(&mut core, 0, p::P_HEAD, &stream_head());
+        let first = flight.step(&mut core, 0, p::P_BODY, &p("\"busbar-1\"", 50));
+        let want = format!(
+            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"message\":\"Completed step 50 of 100\",\"progress\":50,\"progressToken\":{written},\"total\":100}}}}\n\n"
+        );
+        assert_eq!(String::from_utf8_lossy(&first.body), want);
+        flight.step(&mut core, 0, p::P_BODY, &result_event());
+        flight.step(&mut core, 0, p::P_END, &[]);
+        flight.end(&mut core);
+    }
+}
+
+/// 3: the 257th message of a call is dropped and the answer still arrives.
+#[test]
+fn progress_c_the_257th_message_is_dropped_and_the_answer_still_arrives() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut flight = Flight::open(
+        &mut core,
+        &node,
+        "alice",
+        ROUTE_MCP,
+        0,
+        &progress_call("fs_read_file", json!("tok-1")),
+    );
+    flight.upstream(&mut core);
+    flight.step(&mut core, 0, p::P_HEAD, &stream_head());
+    let mut many = Vec::new();
+    for n in 0..300 {
+        many.extend(p("\"busbar-1\"", n));
+    }
+    let first = flight.step(&mut core, 0, p::P_BODY, &many);
+    let text = String::from_utf8_lossy(&first.body).into_owned();
+    assert_eq!(text.matches("event: message\n").count(), 256);
+    assert!(text.contains("\"progress\":255,"));
+    assert!(!text.contains("\"progress\":256,"));
+    flight.step(&mut core, 0, p::P_BODY, &result_event());
+    let last = flight.step(&mut core, 0, p::P_END, &[]);
+    assert!(last.ended && String::from_utf8_lossy(&last.body).contains("\"result\""));
+    flight.end(&mut core);
+}
+
+/// 4: a message under any other token is not relayed; the answer is today's.
+#[test]
+fn progress_d_an_unknown_token_is_not_relayed() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let a = control_answer(&mut core, &node, ROUTE_MCP, 0).body;
+    let mut flight = Flight::open(
+        &mut core,
+        &node,
+        "alice",
+        ROUTE_MCP,
+        0,
+        &progress_call("fs_read_file", json!("tok-1")),
+    );
+    flight.upstream(&mut core);
+    flight.step(&mut core, 0, p::P_HEAD, &stream_head());
+    let absent = b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n".to_vec();
+    for piece in [p("\"busbar-2\"", 1), p("\"tok-1\"", 1), p("1", 1), absent] {
+        assert_nothing_written(
+            &flight.step(&mut core, 0, p::P_BODY, &piece),
+            "another token",
+        );
+    }
+    flight.step(&mut core, 0, p::P_BODY, &result_event());
+    let last = flight.step(&mut core, 0, p::P_END, &[]);
+    assert_eq!(last.status, Some(200));
+    assert_eq!(content_type(&last).as_deref(), Some("application/json"));
+    assert_eq!(last.body, a);
+    flight.end(&mut core);
+}
+
+/// 5: a call that sends no token relays nothing, and busbar sends its member none.
+#[test]
+fn progress_e_a_call_with_no_progress_token_relays_nothing() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let a = control_answer(&mut core, &node, ROUTE_MCP, 0).body;
+    let body = tools_call("fs_read_file", json!({}), json!({}), json!({}));
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    flight.upstream(&mut core);
+    assert!(
+        flight
+            .told
+            .up_bodies
+            .iter()
+            .all(|b| !String::from_utf8_lossy(b).contains("progressToken")),
+        "no token goes to the member"
+    );
+    flight.step(&mut core, 0, p::P_HEAD, &stream_head());
+    assert_nothing_written(
+        &flight.step(&mut core, 0, p::P_BODY, &p("\"busbar-1\"", 50)),
+        "progress",
+    );
+    assert_nothing_written(
+        &flight.step(&mut core, 0, p::P_BODY, &result_event()),
+        "the result event",
+    );
+    let last = flight.step(&mut core, 0, p::P_END, &[]);
+    assert_eq!(content_type(&last).as_deref(), Some("application/json"));
+    assert_eq!(last.body, a);
+    flight.end(&mut core);
+}
+
+/// 6: a line caller is written each message as a line of its carrier.
+#[test]
+fn progress_f_a_line_caller_is_written_each_message_as_a_line() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let control = control_answer(&mut core, &node, ROUTE_LINE, 7).body;
+    let mut flight = Flight::open(
+        &mut core,
+        &node,
+        "alice",
+        ROUTE_LINE,
+        7,
+        &progress_call("fs_read_file", json!("tok-1")),
+    );
+    flight.upstream(&mut core);
+    flight.step(&mut core, 0, p::P_HEAD, &stream_head());
+    for n in [0, 50, 100] {
+        let step = flight.step(&mut core, 0, p::P_BODY, &p("\"busbar-1\"", n));
+        assert_eq!(step.emitted, vec![(7, m("\"tok-1\"", n).into_bytes())]);
+        assert_eq!(step.status, None);
+        assert!(step.body.is_empty());
+    }
+    flight.step(&mut core, 0, p::P_BODY, &result_event());
+    let last = flight.step(&mut core, 0, p::P_END, &[]);
+    assert_eq!(last.body, control);
+    assert!(!last.body.contains(&b'\n'));
+    flight.end(&mut core);
+}
+
+/// 7: a stdio member's progress on this call reaches the caller live; another call's, and a late one, do not.
+#[test]
+fn progress_g_a_stdio_member_s_progress_reaches_the_caller() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = progress_call("kid_work", json!("tok-1"));
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    flight.channel(&mut core);
+    flight.attach(&mut core, 3);
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+    );
+    let first = flight.child_step(&mut core, progress_json("\"busbar-3.1\"", 50).as_bytes());
+    assert_eq!(first.status, Some(200));
+    assert_eq!(first.body, event(&m("\"tok-1\"", 50)));
+    assert!(!first.ended);
+    for other in ["\"busbar-3.2\"", "\"busbar-9.1\""] {
+        assert_nothing_written(
+            &flight.child_step(&mut core, progress_json(other, 60).as_bytes()),
+            other,
+        );
+    }
+    let answer = flight.child_step(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"3.1","result":{"content":[]}}"#,
+    );
+    assert!(
+        answer.ended && String::from_utf8_lossy(&answer.body).starts_with("event: message\ndata: ")
+    );
+    let late = flight.child_step(&mut core, progress_json("\"busbar-3.1\"", 70).as_bytes());
+    assert_eq!(late.status, None);
+    assert!(late.body.is_empty());
+    flight.end(&mut core);
+}
+
+/// 8: demux sends a progress message to the slot its busbar token names, without completing its ask.
+#[test]
+fn progress_h_demux_sends_a_progress_message_to_its_slot_without_completing_it() {
+    let core = Core::new();
+    let node = core.node("node-a");
+    let demuxed = |token: &str| {
+        let mut told = Told::default();
+        node.demux("kid", progress_json(token, 5).as_bytes(), &mut |out| {
+            told.take(out)
+        })
+        .unwrap_or_else(|error| panic!("flows: demux: {}", why(&error)));
+        told.demux
+    };
+    assert_eq!(demuxed("\"busbar-3.1\""), Some((3, 0)));
+    for other in [
+        "\"tok-1\"",
+        "\"busbar-x.1\"",
+        "\"busbar-0.1\"",
+        "\"busbar-3\"",
+        "3",
+    ] {
+        assert_eq!(demuxed(other), None, "{other}");
+    }
+}
+
+/// 9: a member that fails after progress was relayed is answered in the stream, as a tool error.
+#[test]
+fn progress_i_a_member_that_fails_after_progress_is_answered_in_the_stream() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut flight = Flight::open(
+        &mut core,
+        &node,
+        "alice",
+        ROUTE_MCP,
+        0,
+        &progress_call("fs_read_file", json!("tok-1")),
+    );
+    flight.upstream(&mut core);
+    flight.step(&mut core, 0, p::P_HEAD, &stream_head());
+    flight.step(&mut core, 0, p::P_BODY, &p("\"busbar-1\"", 0));
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        502,
+        busbar_plugin_abi::fail::refused::R_NO_ROUTE,
+        NO_ROUTE_TEXT,
+    )
+    .expect("a refusal fits");
+    let mut told = Told::default();
+    let port = Arc::clone(&flight.port);
+    port.piece(
+        flight.session(),
+        p::FROM_UPSTREAM,
+        0,
+        p::P_ERROR,
+        refusal.as_bytes(),
+        &mut |out| told.take(out),
+    )
+    .unwrap_or_else(|error| panic!("flows: piece(P_ERROR): {}", why(&error)));
+    assert_eq!(told.status, None);
+    let text = String::from_utf8_lossy(&told.body).into_owned();
+    assert_eq!(text.matches("event: message\n").count(), 1, "{text}");
+    let failed = told.json();
+    assert_eq!(failed["id"], 1, "{failed}");
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    assert!(text.contains("did not complete this tool call"), "{text}");
+    assert!(told.ended);
+    assert_eq!(told.attempts, 0, "no failover once the stream began");
+    let subject = flight.subject.clone();
+    core.settle(&*port, flight.session(), &subject, &mut told);
+    flight.told.absorb(told);
+    flight.end(&mut core);
+}
+
+/// 10: a task's call relays nothing: its caller has its task answer, the member's progress writes nothing.
+/// (The session caller's half of design test 10 needs a session flight this file has no helper for; its rule,
+/// `progress_to` refusing a session call, is held by the unit tests with the session code.)
+#[test]
+fn progress_j_a_session_caller_and_a_task_get_none() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut params = json!({"name": "fs_slow", "arguments": {}});
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {"extensions": {TASKS: {}}},
+        "progressToken": "tok-1"});
+    let body = busbar_contract::json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}),
+    )
+    .expect("a document");
+    let mut runner = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    runner.upstream(&mut core);
+    let head = runner.step(&mut core, 0, p::P_HEAD, &stream_head());
+    let task_answer = String::from_utf8_lossy(&head.body).into_owned();
+    let progress = runner.step(&mut core, 0, p::P_BODY, &p("\"busbar-1\"", 50));
+    assert!(!String::from_utf8_lossy(&progress.body).contains("notifications/progress"));
+    assert!(progress.emitted.is_empty());
+    assert!(!task_answer.contains("notifications/progress"));
+    runner.end(&mut core);
 }

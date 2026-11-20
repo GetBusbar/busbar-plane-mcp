@@ -30,12 +30,17 @@
 //! cancel committed first always wins and a late result never overwrites it.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
-use busbar_contract::json::{
-    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
+use busbar_contract::json;
+
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::records::Out;
+use serde::{ser::SerializeMap as _, Serialize};
 
 use crate::ask::CallerAsk;
+use crate::checks::{elements, member, text_member, text_of};
+use crate::raw::Raw;
 
 /// How long a terminal task's records stand, and the `ttlMs` its wire shape states.
 pub const TASK_TTL_MS: u64 = 300_000;
@@ -151,6 +156,19 @@ pub struct State {
     pub chunks: u32,
 }
 
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.{}.{}.{}",
+            self.status.token(),
+            self.gen,
+            self.at_ms,
+            self.chunks
+        )
+    }
+}
+
 impl State {
     /// A working state at `gen`, moved at `at_ms`.
     #[must_use]
@@ -173,17 +191,11 @@ impl State {
         }
     }
 
-    /// The record's bytes: `<status>.<gen>.<at>.<chunks>`.
+    /// The record's bytes ([`State`]'s `Display`): `<status>.<gen>.<at>.<chunks>`; what a session keeps of the
+    /// state it last wrote.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
-        format!(
-            "{}.{}.{}.{}",
-            self.status.token(),
-            self.gen,
-            self.at_ms,
-            self.chunks
-        )
-        .into_bytes()
+        format!("{self}").into_bytes()
     }
 
     /// A state read back; `None` for bytes that are not one.
@@ -220,11 +232,18 @@ pub struct Meta {
     pub digest: String,
 }
 
+impl fmt::Display for Meta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "m1|{}|{}", self.created_ms, self.digest)
+    }
+}
+
 impl Meta {
-    /// The record's bytes: `m1|<created>|<digest>`.
+    /// The record's bytes ([`Meta`]'s `Display`): `m1|<created>|<digest>`.
+    #[cfg(test)]
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
-        format!("m1|{}|{}", self.created_ms, self.digest).into_bytes()
+        format!("{self}").into_bytes()
     }
 
     /// A meta read back; `None` for bytes that are not one.
@@ -245,72 +264,207 @@ impl Meta {
 /// THE DIGEST of the call a task runs (the published name, the arguments as admitted and the caller's
 /// `_meta`), written in the task's meta by the creating call.
 #[must_use]
-pub fn run_digest(params: &Value) -> String {
-    busbar_contract::redacted::sha256_hex(&json::to_vec(params).unwrap_or_default())
+pub fn run_digest(params: &Raw) -> String {
+    busbar_contract::redacted::sha256_hex(params.as_bytes())
 }
 
-/// The prefix every record of task `id` is keyed under (and the key of its state).
+/// The key of task `id`'s state and the prefix every record of the task is keyed under, as a `String`
+/// (what a test's store holds); the plane hands the key over as format arguments.
+#[cfg(test)]
 #[must_use]
 pub fn prefix(id: &str) -> String {
     format!("task/{id}")
 }
 
-/// The key of task `id`'s meta.
-#[must_use]
-fn meta_key(id: &str) -> String {
-    format!("task/{id}/meta")
-}
-
 /// The key of task `id`'s lease.
+#[cfg(test)]
 #[must_use]
 pub fn lease_key(id: &str) -> String {
     format!("task/{id}/lease")
 }
 
 /// The key of the run claim of generation `gen` of task `id`.
+#[cfg(test)]
 #[must_use]
 pub fn run_key(id: &str, gen: u64) -> String {
     format!("task/{id}/run/{gen}")
 }
 
 /// The key of chunk `n` of task `id`'s terminal value: ordered, so a listing reads them back in order.
-#[must_use]
-pub fn chunk_key(id: &str, n: u32) -> String {
-    format!("task/{id}/r/{n:04}")
+struct ChunkKey<'a>(&'a str, u32);
+
+impl fmt::Display for ChunkKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "task/{}/r/{:04}", self.0, self.1)
+    }
 }
 
 /// The key of chunk `n` of the park document of generation `gen`.
-#[must_use]
-fn park_key(id: &str, gen: u64, n: u32) -> String {
-    format!("task/{id}/q/{gen}/{n:04}")
+struct ParkKey<'a>(&'a str, u64, u32);
+
+impl fmt::Display for ParkKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "task/{}/q/{}/{:04}", self.0, self.1, self.2)
+    }
 }
 
 /// The key one answer to `key` is kept under: `relay` answers belong to the task's upstream's ask, the others
 /// to its own.
+struct AnswerKey<'a> {
+    id: &'a str,
+    relay: bool,
+    key: &'a str,
+}
+
+impl fmt::Display for AnswerKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let digest = busbar_contract::redacted::sha256_hex(self.key.as_bytes());
+        write!(
+            f,
+            "task/{}/{}/{}",
+            self.id,
+            if self.relay { 'x' } else { 'a' },
+            &digest[..16]
+        )
+    }
+}
+
+/// [`ChunkKey`] as a `String`.
+#[cfg(test)]
+#[must_use]
+fn chunk_key(id: &str, n: u32) -> String {
+    format!("{}", ChunkKey(id, n))
+}
+
+/// [`ParkKey`] as a `String`.
+#[cfg(test)]
+#[must_use]
+fn park_key(id: &str, gen: u64, n: u32) -> String {
+    format!("{}", ParkKey(id, gen, n))
+}
+
+/// [`AnswerKey`] as a `String`.
+#[cfg(test)]
 #[must_use]
 fn answer_key(id: &str, relay: bool, key: &str) -> String {
-    let digest = busbar_contract::redacted::sha256_hex(key.as_bytes());
-    format!(
-        "task/{id}/{}/{}",
-        if relay { 'x' } else { 'a' },
-        &digest[..16]
+    format!("{}", AnswerKey { id, relay, key })
+}
+
+/// The record one answer is kept in: `[key, value]`, written by the facade.
+#[cfg(test)]
+#[must_use]
+fn answer_record(key: &str, value: &impl serde::Serialize) -> Vec<u8> {
+    json::to_vec(&(key, value)).unwrap_or_default()
+}
+
+/// The key of task `id` (`task/<id>`), the prefix every record of the task is keyed under, written into the
+/// call's buffer `buf`.
+pub(crate) fn key_prefix<'b>(buf: &'b mut Vec<u8>, id: &str) -> &'b str {
+    buf.clear();
+    buf.extend_from_slice(b"task/");
+    buf.extend_from_slice(id.as_bytes());
+    std::str::from_utf8(buf).unwrap_or_default()
+}
+
+/// Whether `key` is the key of task `id` (`task/<id>`).
+pub(crate) fn is_prefix(key: &[u8], id: &str) -> bool {
+    key.strip_prefix(b"task/".as_slice()) == Some(id.as_bytes())
+}
+
+/// STORE the lease of task `id`: a runner holds the task while it stands.
+///
+/// # Errors
+///
+/// A record the host's buffer cannot take.
+pub(crate) fn store_lease(out: &mut Out<'_>, buf: &mut Vec<u8>, id: &str) -> Result<(), Fail> {
+    crate::commit_writer::store_caller_key(
+        out,
+        buf,
+        format_args!("task/{id}/lease"),
+        &[],
+        RUN_LEASE_MS / 1000,
     )
 }
 
 /// One record: key and value.
+#[cfg(test)]
 pub type Records = Vec<(String, Vec<u8>)>;
 
-/// `value`'s bytes cut into records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`; `Err` its length in
-/// bytes when it would take more than [`MAX_RESULT_CHUNKS`].
+/// `value` as the bytes a task keeps it in (cut into records of [`RESULT_CHUNK_BYTES`] by the store
+/// calls); `Err` its length in bytes when it would take more than [`MAX_RESULT_CHUNKS`] records.
 ///
 /// # Errors
 ///
 /// The value's length, when the records do not keep it.
-pub fn chunked(key: impl Fn(u32) -> String, value: &Value) -> Result<Records, usize> {
+pub fn document(value: &impl Serialize) -> Result<Vec<u8>, usize> {
     let bytes = json::to_vec(value).unwrap_or_default();
     if bytes.len() > kept_bytes() {
         return Err(bytes.len());
     }
+    Ok(bytes)
+}
+
+/// STORE the terminal document `bytes` of task `id` in chunks, in the caller's scope: the number of records.
+///
+/// # Errors
+///
+/// A record the host's buffer cannot take.
+pub(crate) fn store_result(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    id: &str,
+    bytes: &[u8],
+) -> Result<u32, Fail> {
+    store_chunks(out, buf, bytes, |n| ChunkKey(id, n), TASK_TTL_MS / 1000)
+}
+
+/// STORE the park document `bytes` of generation `gen` of task `id` in chunks, in the caller's scope.
+///
+/// # Errors
+///
+/// A record the host's buffer cannot take.
+pub(crate) fn store_park(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    id: &str,
+    gen: u64,
+    bytes: &[u8],
+) -> Result<(), Fail> {
+    store_chunks(
+        out,
+        buf,
+        bytes,
+        |n| ParkKey(id, gen, n),
+        ACTIVE_TASK_ABANDON_MS / 1000,
+    )
+    .map(|_| ())
+}
+
+/// `bytes` stored in records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`: how many.
+fn store_chunks<K: fmt::Display>(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    bytes: &[u8],
+    key: impl Fn(u32) -> K,
+    ttl_s: u64,
+) -> Result<u32, Fail> {
+    let mut count = 0u32;
+    for chunk in bytes.chunks(RESULT_CHUNK_BYTES) {
+        let key = key(count);
+        crate::commit_writer::store_caller_key(out, buf, format_args!("{key}"), chunk, ttl_s)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// `value`'s bytes cut into records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`.
+///
+/// # Errors
+///
+/// The value's length, when the records do not keep it.
+#[cfg(test)]
+pub fn chunked(key: impl Fn(u32) -> String, value: &impl Serialize) -> Result<Records, usize> {
+    let bytes = document(value)?;
     Ok(bytes
         .chunks(RESULT_CHUNK_BYTES)
         .enumerate()
@@ -323,23 +477,35 @@ pub fn chunked(key: impl Fn(u32) -> String, value: &Value) -> Result<Records, us
 /// # Errors
 ///
 /// The value's length, when the records do not keep it.
-pub fn result_chunks(id: &str, terminal: &Value) -> Result<Records, usize> {
+#[cfg(test)]
+pub fn result_chunks(id: &str, terminal: &impl Serialize) -> Result<Records, usize> {
     chunked(|n| chunk_key(id, n), terminal)
 }
 
-/// The first JSON document the chunks' bytes hold (an earlier, longer value's chunks past it are not read);
-/// `None` when they hold none.
-#[must_use]
-pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Value> {
-    let bytes: Vec<u8> = chunks.flatten().copied().collect();
-    // The first document of the stream: the bytes after it are never read.
-    json::Deserializer::from_slice(&bytes)
-        .use_rawnumber()
-        .into_stream::<Value>()
-        .next()?
-        .ok()
+/// The chunks' bytes as one buffer: the one chunk itself, or the chunks joined.
+fn joined<'a>(mut chunks: impl Iterator<Item = &'a [u8]>) -> std::borrow::Cow<'a, [u8]> {
+    let Some(first) = chunks.next() else {
+        return std::borrow::Cow::Borrowed(&[]);
+    };
+    let Some(second) = chunks.next() else {
+        return std::borrow::Cow::Borrowed(first);
+    };
+    let mut all = Vec::from(first);
+    all.extend_from_slice(second);
+    for chunk in chunks {
+        all.extend_from_slice(chunk);
+    }
+    std::borrow::Cow::Owned(all)
 }
 
+/// The first JSON document the chunks' bytes hold (an earlier, longer value's chunks past it are not read),
+/// as the facade writes it; `None` when they hold none.
+#[must_use]
+pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> {
+    let bytes = joined(chunks);
+    let end = busbar_contract::spans::value_end(&bytes, 0)?;
+    json::parse::<Raw>(bytes.get(..end)?).ok()
+}
 /// What an upstream's ask a task is parked on keeps: busbar's sealed state the retry presents, and the keys
 /// the upstream asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,13 +521,13 @@ pub struct Relay {
 pub struct Park {
     /// The asks of the round, in the operator's (or the upstream's) own order, as `inputRequests` carries
     /// them.
-    pub requests: Vec<(String, Value)>,
+    pub requests: Vec<(String, Raw)>,
     /// Set when the asks are the upstream's, relayed.
     pub relay: Option<Relay>,
     /// The round of the task's own asks it is parked on (0 for a relayed park).
     pub round: usize,
-    /// The call the resume runs.
-    pub params: Value,
+    /// The call the resume runs, as written.
+    pub params: Raw,
     /// The digest of the arguments as the caller sent them, which a relayed state is bound to.
     pub digest: String,
 }
@@ -369,12 +535,20 @@ pub struct Park {
 impl Park {
     /// A park on a round of the task's own asks.
     #[must_use]
-    pub fn asks(round: usize, asks: Vec<CallerAsk>, params: Value) -> Self {
+    pub fn asks(round: usize, asks: Vec<CallerAsk>, params: Raw) -> Self {
         let requests = asks
             .into_iter()
             .map(|a| {
                 let (key, method, ask_params) = a.into_parts();
-                (key, json!({ "method": method, "params": ask_params }))
+                // The operator's params, as the ask holds them: read in the order they are written.
+                let ask_params: Raw = json::parse(ask_params.as_bytes()).unwrap_or_default();
+                (
+                    key,
+                    Raw::of(&AskRequest {
+                        method,
+                        params: ask_params,
+                    }),
+                )
             })
             .collect();
         Park {
@@ -389,54 +563,68 @@ impl Park {
     /// A park on the upstream's ask, relayed: its `inputRequests` verbatim and in its order, under busbar's
     /// sealed `state`; the retry runs `params`.
     #[must_use]
-    pub fn relayed(requests: &Map, state: String, params: Value, digest: String) -> Self {
+    pub fn relayed(result: &Raw, state: String, params: Raw, digest: String) -> Self {
+        let bytes = member(result.as_bytes(), "inputRequests").unwrap_or_default();
+        let requests: Vec<(String, Raw)> = busbar_contract::spans::members(bytes, 0)
+            .into_iter()
+            .flat_map(|object| object.members)
+            .filter_map(|m| {
+                let value = bytes.get(m.value_start..m.value_end)?;
+                Some((m.key, Raw::from_written(value)))
+            })
+            .collect();
         Park {
-            requests: requests
-                .iter()
-                .map(|(k, v)| (k.to_owned(), v.clone()))
-                .collect(),
             relay: Some(Relay {
                 state,
-                keys: requests.iter().map(|(k, _)| k.to_owned()).collect(),
+                keys: requests.iter().map(|(k, _)| k.clone()).collect(),
             }),
+            requests,
             round: 0,
             params,
             digest,
         }
     }
 
-    /// The document.
-    #[must_use]
-    pub fn document(&self) -> Value {
-        json!({
-            "requests": self.requests.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
-            "relay": self.relay.as_ref().map(|r| json!({ "state": r.state, "keys": r.keys })),
-            "round": self.round,
-            "params": self.params,
-            "digest": self.digest,
-        })
+    /// The document, as it is written.
+    fn doc(&self) -> ParkDoc<'_> {
+        ParkDoc {
+            digest: &self.digest,
+            params: &self.params,
+            relay: self.relay.as_ref().map(|r| RelayDoc {
+                keys: &r.keys,
+                state: &r.state,
+            }),
+            requests: Pairs(&self.requests),
+            round: self.round,
+        }
     }
 
-    /// A park read back from its document; `None` for a document that is not one.
+    /// The document's bytes, which a park keeps in chunks ([`store_park`]).
+    ///
+    /// # Errors
+    ///
+    /// The document's length, when the records do not keep it.
+    pub fn kept(&self) -> Result<Vec<u8>, usize> {
+        document(&self.doc())
+    }
+
+    /// A park read back from the document's bytes (the first document the chunks hold); `None` for a
+    /// document that is not one.
     #[must_use]
-    pub fn read(document: &Value) -> Option<Self> {
-        let requests = document
-            .get("requests")?
-            .as_array()?
-            .iter()
-            .filter_map(|p| {
-                let pair = p.as_array()?;
-                Some((pair.first()?.as_str()?.to_owned(), pair.get(1)?.clone()))
+    pub fn read(document: &[u8]) -> Option<Self> {
+        let requests = elements(member(document, "requests")?)?
+            .filter_map(|pair| {
+                let mut pair = elements(pair)?;
+                let key = text_of(pair.next()?)?;
+                let value = json::parse::<Raw>(pair.next()?).ok()?;
+                Some((key.into_owned(), value))
             })
             .collect();
-        let relay = match document.get("relay").filter(|r| r.is_object()) {
+        let relay = match member(document, "relay").filter(|r| r.first() == Some(&b'{')) {
             Some(r) => Some(Relay {
-                state: r.get("state")?.as_str()?.to_owned(),
-                keys: r
-                    .get("keys")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|k| k.as_str().map(str::to_owned))
+                state: text_member(r, "state")?.into_owned(),
+                keys: elements(member(r, "keys")?)?
+                    .filter_map(|k| text_of(k).map(std::borrow::Cow::into_owned))
                     .collect(),
             }),
             _ => None,
@@ -444,9 +632,12 @@ impl Park {
         Some(Park {
             requests,
             relay,
-            round: usize::try_from(document.get("round")?.as_u64()?).ok()?,
-            params: document.get("params")?.clone(),
-            digest: document.get("digest")?.as_str()?.to_owned(),
+            round: std::str::from_utf8(member(document, "round")?)
+                .ok()?
+                .parse()
+                .ok()?,
+            params: json::parse::<Raw>(member(document, "params")?).ok()?,
+            digest: text_member(document, "digest")?.into_owned(),
         })
     }
 
@@ -455,41 +646,136 @@ impl Park {
     /// # Errors
     ///
     /// The document's length, when the records do not keep it.
+    #[cfg(test)]
     pub fn records(&self, id: &str, gen: u64) -> Result<Records, usize> {
-        chunked(|n| park_key(id, gen, n), &self.document())
+        chunked(|n| park_key(id, gen, n), &self.doc())
+    }
+}
+
+/// One ask of a park, as its document keeps it. Members in byte order.
+#[derive(Serialize)]
+struct AskRequest {
+    method: String,
+    params: Raw,
+}
+
+/// The park document as it is written. Members in byte order.
+#[derive(Serialize)]
+struct ParkDoc<'a> {
+    digest: &'a str,
+    params: &'a Raw,
+    relay: Option<RelayDoc<'a>>,
+    requests: Pairs<'a>,
+    round: usize,
+}
+
+/// The relay member of a park document. Members in byte order.
+#[derive(Serialize)]
+struct RelayDoc<'a> {
+    keys: &'a [String],
+    state: &'a str,
+}
+
+/// Members under their keys, written as one object in the order given (the callers give byte order).
+struct Members<I>(I);
+
+impl<'a, I: Iterator<Item = (&'a str, &'a Raw)> + Clone> Serialize for Members<I> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in self.0.clone() {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+/// The answers `held`, with the `accepted` members of a written object (`bytes`) set over them, as one object
+/// in key order.
+struct Merged<'a, I> {
+    held: &'a BTreeMap<String, Raw>,
+    accepted: I,
+    bytes: &'a [u8],
+}
+
+impl<'a, I: Iterator<Item = &'a busbar_contract::spans::Member> + Clone> Serialize
+    for Merged<'a, I>
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let mut map = serializer.serialize_map(None)?;
+        let mut held = self.held.iter().peekable();
+        let mut accepted = self.accepted.clone().peekable();
+        loop {
+            let take_held = match (held.peek(), accepted.peek()) {
+                (Some((h, _)), Some(a)) => {
+                    if **h == a.key {
+                        held.next();
+                        false
+                    } else {
+                        h.as_str() < a.key.as_str()
+                    }
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_held {
+                if let Some((k, v)) = held.next() {
+                    map.serialize_entry(k, v)?;
+                }
+            } else if let Some(m) = accepted.next() {
+                let value = self
+                    .bytes
+                    .get(m.value_start..m.value_end)
+                    .ok_or_else(|| S::Error::custom("a member outside its object"))?;
+                let value: busbar_contract::json::LazyValue<'_> =
+                    json::parse(value).map_err(S::Error::custom)?;
+                map.serialize_entry(&m.key, &value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// A park's requests written as an array of `[key, value]` arrays.
+struct Pairs<'a>(&'a [(String, Raw)]);
+
+impl Serialize for Pairs<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|(key, value)| (key.as_str(), value)))
     }
 }
 
 /// What a read of task `id`'s records found, before it is judged.
 #[derive(Clone, Debug, Default)]
-pub struct Rows {
-    state_raw: Vec<u8>,
+pub struct Rows<'a> {
+    state_raw: &'a [u8],
     state: Option<State>,
     meta: Option<Meta>,
     leased: bool,
-    result: BTreeMap<String, Vec<u8>>,
-    park: BTreeMap<String, Vec<u8>>,
-    own: BTreeMap<String, Value>,
-    relayed: BTreeMap<String, Value>,
+    result: BTreeMap<&'a str, &'a [u8]>,
+    park: BTreeMap<&'a str, &'a [u8]>,
+    own: BTreeMap<String, Raw>,
+    relayed: BTreeMap<String, Raw>,
 }
 
-impl Rows {
-    /// The records one prefix `LOOKUP` of `task/<id>` answered, `(key, value)` each.
+impl<'a> Rows<'a> {
+    /// The records one prefix `LOOKUP` of `task/<id>` answered, `(key, value)` each; the rows borrow them.
     #[must_use]
-    pub fn read<'a>(id: &str, hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Self {
-        let base = prefix(id);
+    pub fn read(id: &str, hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Self {
         let mut rows = Rows::default();
         for (key, value) in hits {
             let Some(rest) = std::str::from_utf8(key)
                 .ok()
-                .and_then(|k| k.strip_prefix(base.as_str()))
+                .and_then(|k| k.strip_prefix("task/"))
+                .and_then(|k| k.strip_prefix(id))
             else {
                 continue;
             };
             match rest {
                 "" => {
                     rows.state = State::read(value);
-                    rows.state_raw = value.to_vec();
+                    rows.state_raw = value;
                 }
                 "/meta" => rows.meta = Meta::read(value),
                 "/lease" => rows.leased = true,
@@ -500,14 +786,15 @@ impl Rows {
                     let (kind, tail) = rest.split_once('/').unwrap_or((rest, ""));
                     match kind {
                         "r" => {
-                            rows.result.insert(tail.to_owned(), value.to_vec());
+                            rows.result.insert(tail, value);
                         }
                         "q" => {
-                            rows.park.insert(tail.to_owned(), value.to_vec());
+                            rows.park.insert(tail, value);
                         }
                         "a" | "x" => {
-                            if let Some((k, v)) = json::parse_value(value).ok().and_then(|d| {
-                                Some((d.get(0)?.as_str()?.to_owned(), d.get(1)?.clone()))
+                            if let Some((k, v)) = elements(value).and_then(|mut pair| {
+                                let key = text_of(pair.next()?)?.into_owned();
+                                Some((key, json::parse::<Raw>(pair.next()?).ok()?))
                             }) {
                                 let held = if kind == "x" {
                                     &mut rows.relayed
@@ -535,27 +822,32 @@ impl Rows {
                 .result
                 .values()
                 .take(usize::try_from(state.chunks).unwrap_or(usize::MAX))
-                .map(Vec::as_slice);
+                .copied();
             read_document(chunks)
         } else {
             None
         };
         let park = if state.status == Status::InputRequired {
-            let prefix = format!("{}/", state.gen);
-            let doc = read_document(
+            let chunks = joined(
                 self.park
                     .iter()
-                    .filter(|(k, _)| k.starts_with(&prefix))
-                    .map(|(_, v)| v.as_slice()),
+                    .filter(|(k, _)| {
+                        k.split_once('/')
+                            .and_then(|(gen, _)| gen.parse::<u64>().ok())
+                            == Some(state.gen)
+                    })
+                    .map(|(_, v)| *v),
             );
-            doc.as_ref().and_then(Park::read)
+            busbar_contract::spans::value_end(&chunks, 0)
+                .and_then(|end| chunks.get(..end))
+                .and_then(Park::read)
         } else {
             None
         };
         Some(Task {
             id: id.to_owned(),
             state,
-            raw: self.state_raw,
+            raw: Vec::from(self.state_raw),
             meta,
             leased: self.leased,
             terminal,
@@ -579,13 +871,13 @@ pub struct Task {
     pub meta: Meta,
     leased: bool,
     /// The terminal value, `{"result": ...}` or `{"error": ...}`; `None` for a task with neither.
-    terminal: Option<Value>,
+    terminal: Option<Raw>,
     /// What it is parked on, when it is `input_required`.
     pub park: Option<Park>,
     /// The answers to its own asks, by key.
-    own: BTreeMap<String, Value>,
+    own: BTreeMap<String, Raw>,
     /// The answers to its upstream's ask, by key.
-    relayed: BTreeMap<String, Value>,
+    relayed: BTreeMap<String, Raw>,
 }
 
 impl Task {
@@ -607,7 +899,7 @@ impl Task {
 
     /// The task as it stands once `state` is written, with `terminal` the value a terminal state carries.
     #[must_use]
-    pub fn moved(&self, state: State, terminal: Option<Value>) -> Self {
+    pub fn moved(&self, state: State, terminal: Option<Raw>) -> Self {
         Task {
             raw: state.bytes(),
             state,
@@ -631,103 +923,193 @@ impl Task {
     }
 
     /// The asks of the park not yet answered, in order.
-    #[must_use]
-    pub fn remaining(&self) -> Vec<(String, Value)> {
-        let Some(park) = &self.park else {
-            return Vec::new();
+    fn open_asks(&self) -> impl Iterator<Item = &(String, Raw)> + Clone {
+        let held = match &self.park {
+            Some(park) if park.relay.is_some() => &self.relayed,
+            _ => &self.own,
         };
-        let held = if park.relay.is_some() {
-            &self.relayed
-        } else {
-            &self.own
-        };
-        park.requests
+        self.park
             .iter()
-            .filter(|(k, _)| !held.contains_key(k))
-            .cloned()
-            .collect()
+            .flat_map(|park| park.requests.iter())
+            .filter(move |(k, _)| !held.contains_key(k))
     }
 
-    /// The answers to its own asks, to merge into the tool arguments.
+    /// [`Task::open_asks`] as a list.
+    #[cfg(test)]
     #[must_use]
-    pub fn answers(&self) -> Map {
-        self.own.iter().collect()
+    pub fn remaining(&self) -> Vec<(String, Raw)> {
+        self.open_asks().cloned().collect()
     }
 
-    /// The answers to its upstream's ask, to carry back to the member that asked.
+    /// The answers to its own asks, to merge into the tool arguments, as one written object.
     #[must_use]
-    pub fn relay_answers(&self) -> Map {
-        self.relayed.iter().collect()
+    pub fn answers(&self) -> Raw {
+        Raw::of(&Members(self.own.iter().map(|(k, v)| (k.as_str(), v))))
     }
 
-    /// The `DetailedTask` a `tasks/get` answers with, minus the `resultType` the response builder stamps.
-    /// `requestState` is ABSENT and its absence is load-bearing: SEP-2663 removed it from the v2 wire.
+    /// The answers to its upstream's ask, to carry back to the member that asked, as one written object.
     #[must_use]
-    pub fn detailed(&self) -> Value {
-        let mut obj = self.shape();
-        if let Some(terminal) = &self.terminal {
-            if let Some(result) = terminal.get("result") {
-                obj.insert("result", result.clone());
-            }
-            if let Some(error) = terminal.get("error") {
-                obj.insert("error", error.clone());
-            }
+    pub fn relay_answers(&self) -> Raw {
+        Raw::of(&Members(self.relayed.iter().map(|(k, v)| (k.as_str(), v))))
+    }
+
+    /// The answers held on one side (`relay`: the upstream's, else its own) with those of `responses` (an
+    /// object as written) that name an ask still open added, an answer to a held key replacing it.
+    #[must_use]
+    pub fn answered(&self, relay: bool, responses: &Raw) -> Raw {
+        let held = if relay { &self.relayed } else { &self.own };
+        let given = busbar_contract::spans::members(responses.as_bytes(), 0);
+        let given: &[busbar_contract::spans::Member] = given.as_ref().map_or(&[], |o| &o.members);
+        // The held answers, then the accepted ones, merged in key order (both are in it already).
+        let accepted = given
+            .iter()
+            .filter(|m| self.open_asks().any(|(k, _)| *k == m.key));
+        Raw::of(&Merged {
+            held,
+            accepted: accepted.clone(),
+            bytes: responses.as_bytes(),
+        })
+    }
+
+    /// The `DetailedTask` a `tasks/get` answers with, minus the `resultType` the response builder stamps
+    /// ([`Detailed::complete`]). `requestState` is ABSENT and its absence is load-bearing: SEP-2663 removed
+    /// it from the v2 wire.
+    #[must_use]
+    pub fn detailed(&self) -> Detailed {
+        let terminal = self.terminal.as_ref().map(Raw::as_bytes);
+        let open = self.open_asks();
+        Detailed {
+            created_at: Iso8601(self.meta.created_ms),
+            error: terminal
+                .and_then(|t| member(t, "error"))
+                .map(Raw::from_written),
+            input_requests: open
+                .clone()
+                .next()
+                .is_some()
+                .then(|| Raw::of(&Members(open.map(|(k, v)| (k.as_str(), v))))),
+            last_updated_at: Iso8601(self.state.at_ms),
+            poll_interval_ms: TASK_POLL_INTERVAL_MS,
+            result: terminal
+                .and_then(|t| member(t, "result"))
+                .map(Raw::from_written),
+            result_type: None,
+            status: self.state.status.token(),
+            task_id: self.id.clone(),
+            ttl_ms: TASK_TTL_MS,
         }
-        let remaining = self.remaining();
-        if !remaining.is_empty() {
-            obj.insert(
-                "inputRequests",
-                remaining.iter().map(|(k, v)| (k, v)).collect::<Map>(),
-            );
-        }
-        Value::from(obj)
     }
 
     /// The `CreateTaskResult` a `tools/call` answers with: a FLAT `Result & Task` intersection, carrying none
     /// of `result`, `error` or `inputRequests` (those are `tasks/get`'s), and an EMPTY `content`: the base
     /// revision's `CallToolResult` makes `content` required.
     #[must_use]
-    pub fn created(&self) -> Value {
-        let mut obj = self.shape();
-        obj.insert("content", Value::new_array());
-        Value::from(obj)
-    }
-
-    /// The fields both task shapes carry.
-    fn shape(&self) -> Map {
-        let mut shape = Map::new();
-        for (k, v) in [
-            ("taskId", json!(self.id)),
-            ("status", json!(self.state.status.token())),
-            ("createdAt", json!(iso8601_ms(self.meta.created_ms))),
-            ("lastUpdatedAt", json!(iso8601_ms(self.state.at_ms))),
-            ("ttlMs", json!(TASK_TTL_MS)),
-            ("pollIntervalMs", json!(TASK_POLL_INTERVAL_MS)),
-        ] {
-            shape.insert(k, v);
+    pub fn created(&self) -> Created {
+        Created {
+            content: [],
+            created_at: Iso8601(self.meta.created_ms),
+            last_updated_at: Iso8601(self.state.at_ms),
+            poll_interval_ms: TASK_POLL_INTERVAL_MS,
+            result_type: None,
+            status: self.state.status.token(),
+            task_id: self.id.clone(),
+            ttl_ms: TASK_TTL_MS,
         }
-        shape
     }
+}
+
+/// A `tasks/get` answer's result. Members in byte order.
+#[derive(Serialize)]
+pub struct Detailed {
+    #[serde(rename = "createdAt")]
+    created_at: Iso8601,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Raw>,
+    #[serde(rename = "inputRequests", skip_serializing_if = "Option::is_none")]
+    input_requests: Option<Raw>,
+    #[serde(rename = "lastUpdatedAt")]
+    last_updated_at: Iso8601,
+    #[serde(rename = "pollIntervalMs")]
+    poll_interval_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Raw>,
+    #[serde(rename = "resultType", skip_serializing_if = "Option::is_none")]
+    result_type: Option<&'static str>,
+    status: &'static str,
+    #[serde(rename = "taskId")]
+    task_id: String,
+    #[serde(rename = "ttlMs")]
+    ttl_ms: u64,
+}
+
+impl Detailed {
+    /// With the `resultType` a successful answer carries.
+    #[must_use]
+    pub fn complete(mut self) -> Self {
+        self.result_type = Some(crate::codec::RESULT_TYPE_COMPLETE);
+        self
+    }
+}
+
+/// A `CreateTaskResult`. Members in byte order.
+#[derive(Serialize)]
+pub struct Created {
+    content: [u8; 0],
+    #[serde(rename = "createdAt")]
+    created_at: Iso8601,
+    #[serde(rename = "lastUpdatedAt")]
+    last_updated_at: Iso8601,
+    #[serde(rename = "pollIntervalMs")]
+    poll_interval_ms: u64,
+    #[serde(rename = "resultType", skip_serializing_if = "Option::is_none")]
+    result_type: Option<&'static str>,
+    status: &'static str,
+    #[serde(rename = "taskId")]
+    task_id: String,
+    #[serde(rename = "ttlMs")]
+    ttl_ms: u64,
 }
 
 /// How a task ended: the tool's own result, or a protocol failure in words.
 #[derive(Clone, Debug, PartialEq)]
 pub enum End {
-    /// The tool RAN. `result` is its own answer, `isError` and all.
-    Completed(Value),
+    /// The tool RAN. `result` is its own answer, `isError` and all, as written.
+    Completed(Raw),
     /// A PROTOCOL-level failure.
-    Failed(String),
+    Failed(std::borrow::Cow<'static, str>),
+}
+
+/// `{"result": ...}`.
+#[derive(Serialize)]
+struct ResultTerminal<'a> {
+    result: &'a Raw,
+}
+
+/// `{"error": {"code", "message"}}`. Members in byte order.
+#[derive(Serialize)]
+struct ErrorTerminal<'a> {
+    error: ErrorBody<'a>,
+}
+
+/// The body of a failure terminal.
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: i64,
+    message: &'a str,
 }
 
 impl End {
     /// The terminal value its chunks carry: `{"result": ...}` or `{"error": ...}`.
     #[must_use]
-    pub fn terminal(&self) -> Value {
+    pub fn terminal(&self) -> Raw {
         match self {
-            End::Completed(result) => json!({ "result": result }),
-            End::Failed(message) => {
-                json!({ "error": { "code": TASK_PROTOCOL_ERROR_CODE, "message": message } })
-            }
+            End::Completed(result) => Raw::of(&ResultTerminal { result }),
+            End::Failed(message) => Raw::of(&ErrorTerminal {
+                error: ErrorBody {
+                    code: TASK_PROTOCOL_ERROR_CODE,
+                    message: message.as_ref(),
+                },
+            }),
         }
     }
 
@@ -743,15 +1125,27 @@ impl End {
     /// The end as the records keep it: a result longer than they keep settles the task `failed` in words, the
     /// same on every node; a failure's words longer than they keep are cut to what they keep.
     #[must_use]
-    pub fn kept(self, id: &str) -> End {
-        match result_chunks(id, &self.terminal()) {
+    pub fn kept(self) -> End {
+        match document(&self.terminal()) {
             Ok(_) => self,
             Err(bytes) => match self {
-                End::Completed(_) => End::Failed(not_kept("result", bytes)),
+                End::Completed(_) => End::Failed(not_kept("result", bytes).into()),
                 // A char is at most 4 UTF-8 bytes and 6 once JSON-escaped (`\u001f`): an eighth of the kept
                 // bytes in chars leaves room for the escaping and the error's envelope.
                 End::Failed(message) => {
-                    End::Failed(message.chars().take(kept_bytes() / 8).collect())
+                    let cut = message
+                        .char_indices()
+                        .nth(kept_bytes() / 8)
+                        .map_or(message.len(), |(at, _)| at);
+                    End::Failed(match message {
+                        std::borrow::Cow::Borrowed(text) => {
+                            std::borrow::Cow::Borrowed(&text[..cut])
+                        }
+                        std::borrow::Cow::Owned(mut text) => {
+                            text.truncate(cut);
+                            std::borrow::Cow::Owned(text)
+                        }
+                    })
                 }
             },
         }
@@ -761,72 +1155,139 @@ impl End {
 /// The words of a value the records do not keep.
 #[must_use]
 pub fn not_kept(what: &str, bytes: usize) -> String {
-    format!(
+    crate::cold::owned!(
         "this task's {what} is {bytes} bytes, more than the {} bytes the records keep",
         kept_bytes()
     )
 }
 
-/// A predicate of a [`Op::Pred`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Pred {
-    /// The key holds nothing.
-    Absent,
-    /// The key holds exactly these bytes.
-    Equals(Vec<u8>),
-}
-
-/// One operation of a `COMMIT`, every key in the caller's scope. Predicates come first.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Op {
-    /// Hold only if the key satisfies the predicate.
-    Pred(String, Pred),
+/// WHERE A COMMIT'S OPERATIONS ARE WRITTEN: each key (and a formatted value) is handed over as format
+/// arguments, so a writer formats it straight into the record it is building
+/// ([`crate::commit_writer::CommitWriter`]) and no key is a `String` of its own.
+pub(crate) trait Ops {
+    /// The key must hold nothing.
+    fn pred_absent(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail>;
+    /// The key must hold exactly `expected`.
+    fn pred_equals(&mut self, key: fmt::Arguments<'_>, expected: &[u8]) -> Result<(), Fail>;
     /// Write `value` under the key, expiring after `ttl_s` seconds.
-    Put(String, Vec<u8>, u64),
+    fn put(&mut self, key: fmt::Arguments<'_>, value: &[u8], ttl_s: u64) -> Result<(), Fail>;
+    /// Write the formatted `value` under the key, expiring after `ttl_s` seconds.
+    fn put_args(
+        &mut self,
+        key: fmt::Arguments<'_>,
+        value: fmt::Arguments<'_>,
+        ttl_s: u64,
+    ) -> Result<(), Fail>;
+    /// Write the JSON of `value` under the key, expiring after `ttl_s` seconds.
+    fn put_json<T: Serialize + ?Sized>(
+        &mut self,
+        key: fmt::Arguments<'_>,
+        value: &T,
+        ttl_s: u64,
+    ) -> Result<(), Fail>;
     /// Delete the key.
-    Del(String),
+    fn del(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail>;
 }
 
-fn put_state(id: &str, state: &State) -> Op {
-    Op::Put(prefix(id), state.bytes(), state.ttl_s())
+fn put_state(o: &mut impl Ops, id: &str, state: &State) -> Result<(), Fail> {
+    o.put_args(
+        format_args!("task/{id}"),
+        format_args!("{state}"),
+        state.ttl_s(),
+    )
 }
 
 /// START: claim the id, write the state, the meta and (for a task that runs) generation 1's run claim and the
 /// lease.
-#[must_use]
-pub fn start_ops(id: &str, state: &State, meta: &Meta, runs: bool) -> Vec<Op> {
-    let mut ops = vec![
-        Op::Pred(prefix(id), Pred::Absent),
-        put_state(id, state),
-        Op::Put(meta_key(id), meta.bytes(), ACTIVE_TASK_ABANDON_MS / 1000),
-    ];
+pub(crate) fn start_ops(
+    o: &mut impl Ops,
+    id: &str,
+    state: &State,
+    meta: &Meta,
+    runs: bool,
+) -> Result<(), Fail> {
+    o.pred_absent(format_args!("task/{id}"))?;
+    put_state(o, id, state)?;
+    o.put_args(
+        format_args!("task/{id}/meta"),
+        format_args!("{meta}"),
+        ACTIVE_TASK_ABANDON_MS / 1000,
+    )?;
     if runs {
-        ops.push(Op::Put(
-            run_key(id, state.gen),
-            Vec::new(),
+        o.put(
+            format_args!("task/{id}/run/{}", state.gen),
+            &[],
             RUN_CLAIM_TTL_MS / 1000,
-        ));
-        ops.push(Op::Put(lease_key(id), Vec::new(), RUN_LEASE_MS / 1000));
+        )?;
+        o.put(format_args!("task/{id}/lease"), &[], RUN_LEASE_MS / 1000)?;
     }
-    ops
+    Ok(())
 }
 
 /// CANCEL a task read as `seen`: only if it still is, to `cancelled`, its lease dropped.
-#[must_use]
-pub fn cancel_ops(id: &str, seen: &Task, now_ms: u64) -> Vec<Op> {
-    transition_ops(id, &seen.raw, seen.state.moved(Status::Cancelled, now_ms))
+pub(crate) fn cancel_ops(o: &mut impl Ops, id: &str, seen: &Task, now_ms: u64) -> Result<(), Fail> {
+    transition_ops(
+        o,
+        id,
+        &seen.raw,
+        seen.state.moved(Status::Cancelled, now_ms),
+    )
 }
 
 /// Move a task whose state record holds exactly `seen` to `next`, dropping its lease: a settle, a cancel or a
 /// park, whichever `next` says. The runner's own writes all go through here, so a cancel committed first
 /// always wins.
-#[must_use]
-pub fn transition_ops(id: &str, seen: &[u8], next: State) -> Vec<Op> {
-    vec![
-        Op::Pred(prefix(id), Pred::Equals(seen.to_vec())),
-        put_state(id, &next),
-        Op::Del(lease_key(id)),
-    ]
+pub(crate) fn transition_ops(
+    o: &mut impl Ops,
+    id: &str,
+    seen: &[u8],
+    next: State,
+) -> Result<(), Fail> {
+    o.pred_equals(format_args!("task/{id}"), seen)?;
+    put_state(o, id, &next)?;
+    o.del(format_args!("task/{id}/lease"))
+}
+
+/// `value` (written bytes) as a borrowed value that serializes as itself.
+fn lazy(value: &[u8]) -> Option<json::LazyValue<'_>> {
+    json::parse(value).ok()
+}
+
+/// The length of the JSON of `value`, counted as it is written.
+fn json_len(value: &impl Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    if json::to_writer(&mut count, value).is_err() {
+        return usize::MAX;
+    }
+    count.0
+}
+
+/// The answers `accepted` (`(key, value bytes)`), each written as its `[key, value]` record.
+fn put_answers<'a>(
+    o: &mut impl Ops,
+    id: &str,
+    relay: bool,
+    accepted: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<(), Fail> {
+    for (key, value) in accepted {
+        o.put_json(
+            format_args!("{}", AnswerKey { id, relay, key }),
+            &(key, lazy(value)),
+            ACTIVE_TASK_ABANDON_MS / 1000,
+        )?;
+    }
+    Ok(())
 }
 
 /// What a `tasks/update` came to.
@@ -836,10 +1297,8 @@ pub enum Update {
     Refused(String),
     /// Nothing to change: the task is terminal, or not parked, or no answer names an ask it holds.
     Ack,
-    /// The records to commit, and what the node does when they land.
+    /// The operations were written, and this is what the node does when they land.
     Commit {
-        /// The commit.
-        ops: Vec<Op>,
         /// The task after it.
         next: Next,
     },
@@ -864,86 +1323,87 @@ pub enum Next {
 /// PLAN `tasks/update` over a task read as `task`: the answers `responses` give, kept only for the asks it
 /// holds; refused whole past [`MAX_TASK_ANSWERS`] distinct keys or an answer a record cannot hold; and, once
 /// every ask is answered, the commit that resumes the task under the next generation's one-time claim.
-#[must_use]
-pub fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Update {
+/// The operations are written to `o` only when the update commits.
+///
+/// # Errors
+///
+/// A writer that cannot take an operation.
+pub(crate) fn plan_update(
+    o: &mut impl Ops,
+    task: &Task,
+    responses: &Raw,
+    now_ms: u64,
+) -> Result<Update, Fail> {
     if task.status() != Status::InputRequired {
-        return Update::Ack;
+        return Ok(Update::Ack);
     }
     let Some(park) = &task.park else {
-        return Update::Ack;
+        return Ok(Update::Ack);
     };
     let relay = park.relay.is_some();
-    let remaining = task.remaining();
-    let accepted: Vec<(&str, &Value)> = responses
-        .iter()
-        .filter(|(k, _)| remaining.iter().any(|(r, _)| r == *k))
-        .collect();
     let held = if relay { &task.relayed } else { &task.own };
-    let new_keys = accepted
-        .iter()
-        .filter(|(k, _)| !held.contains_key(*k))
-        .count();
+    let open = |key: &str| {
+        park.requests
+            .iter()
+            .any(|(k, _)| k == key && !held.contains_key(key))
+    };
+    let given = busbar_contract::spans::members(responses.as_bytes(), 0);
+    let given: &[busbar_contract::spans::Member] = given.as_ref().map_or(&[], |o| &o.members);
+    let accepted = || {
+        given.iter().filter(|m| open(&m.key)).filter_map(|m| {
+            let value = responses.as_bytes().get(m.value_start..m.value_end)?;
+            Some((m.key.as_str(), value))
+        })
+    };
+    let new_keys = accepted().filter(|(k, _)| !held.contains_key(*k)).count();
     if held.len() + new_keys > MAX_TASK_ANSWERS {
-        return Update::Refused(format!(
+        return Ok(Update::Refused(crate::cold::owned!(
             "this task already holds {} answer keys, the most one task retains. `inputResponses` may \
              still update any of its existing keys, but adding a new one past that ceiling is refused.",
             held.len()
-        ));
+        )));
     }
-    let mut ops = vec![Op::Pred(prefix(&task.id), Pred::Equals(task.raw.clone()))];
-    let mut puts = Vec::new();
-    for (key, value) in &accepted {
-        let bytes = json::to_vec(&json!([key, value])).unwrap_or_default();
-        if bytes.len() > RESULT_CHUNK_BYTES {
-            return Update::Refused(format!(
-                "the answer to `{key}` is {} bytes, more than the {RESULT_CHUNK_BYTES} bytes one answer keeps",
-                bytes.len()
-            ));
+    for (key, value) in accepted() {
+        let size = json_len(&(key, lazy(value)));
+        if size > RESULT_CHUNK_BYTES {
+            return Ok(Update::Refused(crate::cold::owned!(
+                "the answer to `{key}` is {size} bytes, more than the {RESULT_CHUNK_BYTES} bytes one answer keeps"
+            )));
         }
-        puts.push(Op::Put(
-            answer_key(&task.id, relay, key),
-            bytes,
-            ACTIVE_TASK_ABANDON_MS / 1000,
-        ));
     }
-    if accepted.is_empty() {
-        return Update::Ack;
+    if accepted().next().is_none() {
+        return Ok(Update::Ack);
     }
-    let complete = remaining.iter().all(|(k, _)| responses.contains_key(k));
+    let id = task.id.as_str();
+    let complete = park
+        .requests
+        .iter()
+        .filter(|(k, _)| !held.contains_key(k.as_str()))
+        .all(|(k, _)| given.iter().any(|m| m.key == *k));
+    o.pred_equals(format_args!("task/{id}"), &task.raw)?;
     if complete {
         let gen = task.state.gen + 1;
         let state = State::working(gen, now_ms);
-        ops.push(Op::Pred(run_key(&task.id, gen), Pred::Absent));
-        ops.extend(puts);
-        ops.push(put_state(&task.id, &state));
-        ops.push(Op::Put(
-            run_key(&task.id, gen),
-            Vec::new(),
+        o.pred_absent(format_args!("task/{id}/run/{gen}"))?;
+        put_answers(o, id, relay, accepted())?;
+        put_state(o, id, &state)?;
+        o.put(
+            format_args!("task/{id}/run/{gen}"),
+            &[],
             RUN_CLAIM_TTL_MS / 1000,
-        ));
-        ops.push(Op::Put(
-            lease_key(&task.id),
-            Vec::new(),
-            RUN_LEASE_MS / 1000,
-        ));
-        Update::Commit {
-            ops,
+        )?;
+        o.put(format_args!("task/{id}/lease"), &[], RUN_LEASE_MS / 1000)?;
+        Ok(Update::Commit {
             next: Next::Continue {
                 gen,
                 park: park.clone(),
                 state,
             },
-        }
+        })
     } else {
-        ops.extend(puts);
-        ops.push(put_state(
-            &task.id,
-            &task.state.moved(Status::InputRequired, now_ms),
-        ));
-        Update::Commit {
-            ops,
-            next: Next::Parked,
-        }
+        put_answers(o, id, relay, accepted())?;
+        put_state(o, id, &task.state.moved(Status::InputRequired, now_ms))?;
+        Ok(Update::Commit { next: Next::Parked })
     }
 }
 
@@ -952,78 +1412,142 @@ pub fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Update {
 /// and the argument guard judged the admitted arguments; an answer may never rewrite one). A clone, never a
 /// mutation.
 #[must_use]
-pub fn merge_answers(arguments: &Value, answers: &Map) -> Value {
-    if answers.is_empty() {
+pub fn merge_answers(arguments: &Raw, answers: &Raw) -> Raw {
+    let Some(extra) = busbar_contract::spans::members(answers.as_bytes(), 0) else {
+        return arguments.clone();
+    };
+    if extra.members.is_empty() {
         return arguments.clone();
     }
-    let mut merged = arguments.as_object().cloned().unwrap_or_default();
-    for (key, value) in answers {
-        if !merged.contains_key(&key) {
-            merged.insert(key, value.clone());
+    let empty = Raw::from_written(b"{}");
+    let base = if arguments.as_bytes().first() == Some(&b'{') {
+        arguments
+    } else {
+        &empty
+    };
+    let Some(held) = busbar_contract::spans::members(base.as_bytes(), 0) else {
+        return arguments.clone();
+    };
+    Raw::of(&Overlay {
+        base: base.as_bytes(),
+        held: &held.members,
+        extra: answers.as_bytes(),
+        added: &extra.members,
+    })
+}
+
+/// The members of a written object `base`, then those of `extra` it does not already hold, as one object in
+/// key order (both are in it already).
+struct Overlay<'a> {
+    base: &'a [u8],
+    held: &'a [busbar_contract::spans::Member],
+    extra: &'a [u8],
+    added: &'a [busbar_contract::spans::Member],
+}
+
+impl Serialize for Overlay<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        fn value<'b, E: serde::ser::Error>(
+            bytes: &'b [u8],
+            m: &busbar_contract::spans::Member,
+        ) -> Result<&'b [u8], E> {
+            bytes
+                .get(m.value_start..m.value_end)
+                .ok_or_else(|| E::custom("a member outside its object"))
         }
+        let mut map = serializer.serialize_map(None)?;
+        let mut held = self.held.iter().peekable();
+        let mut added = self.added.iter().peekable();
+        loop {
+            let (bytes, member) = match (held.peek(), added.peek()) {
+                (Some(h), Some(a)) if a.key < h.key => (self.extra, added.next()),
+                (Some(h), Some(a)) if a.key == h.key => {
+                    added.next();
+                    (self.base, held.next())
+                }
+                (Some(_), _) => (self.base, held.next()),
+                (None, Some(_)) => (self.extra, added.next()),
+                (None, None) => break,
+            };
+            if let Some(m) = member {
+                let raw: json::LazyValue<'_> =
+                    json::parse(value::<S::Error>(bytes, m)?).map_err(S::Error::custom)?;
+                map.serialize_entry(&m.key, &raw)?;
+            }
+        }
+        map.end()
     }
-    Value::from(merged)
 }
 
 /// The task-scoped ask rounds for a tool, filtered to what this caller declared it can answer. A round left
 /// EMPTY by the filter is dropped rather than parked on.
-#[must_use]
-pub fn task_ask_rounds(
-    rounds: &[crate::tools_config::AskRoundCfg],
-    capabilities: &Value,
-) -> Vec<Vec<CallerAsk>> {
+pub fn task_ask_rounds<'a>(
+    rounds: &'a [crate::tools_config::AskRoundCfg],
+    capabilities: &'a crate::raw::Raw,
+) -> impl Iterator<Item = Vec<CallerAsk>> + 'a {
     rounds
         .iter()
         .map(|round| crate::ask::asks_for_round(round, capabilities))
         .filter(|round| !round.is_empty())
-        .collect()
 }
 
 /// The first round at or after `from` that still has an unanswered ask under `answers`: its index and its
 /// asks (the answered ones left out). `None` = every remaining round is answered and the task runs.
 #[must_use]
 pub fn next_round(
-    rounds: &[Vec<CallerAsk>],
+    rounds: impl Iterator<Item = Vec<CallerAsk>>,
     from: usize,
-    answers: &Map,
+    answers: &Raw,
 ) -> Option<(usize, Vec<CallerAsk>)> {
-    rounds
-        .iter()
-        .enumerate()
-        .skip(from)
-        .map(|(i, asks)| {
-            let open: Vec<CallerAsk> = asks
-                .iter()
-                .filter(|a| !answers.contains_key(&a.key()))
-                .cloned()
-                .collect();
-            (i, open)
-        })
-        .find(|(_, open)| !open.is_empty())
+    rounds.enumerate().skip(from).find_map(|(i, mut asks)| {
+        asks.retain(|a| member(answers.as_bytes(), a.key()).is_none());
+        (!asks.is_empty()).then_some((i, asks))
+    })
 }
 
 /// The `CreateTaskResult` envelope: the flat task shape with `resultType: task`, under the caller's id.
 #[must_use]
-pub fn task_result(id: &Value, mut created: Value) -> Vec<u8> {
-    if let Some(obj) = created.as_object_mut() {
-        obj.insert("resultType", "task");
-    }
+pub fn task_result(id: &impl Serialize, mut created: Created) -> Vec<u8> {
+    created.result_type = Some("task");
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&created))
 }
 
-/// Unix milliseconds as an ISO-8601 UTC instant, `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+/// Unix milliseconds as an ISO-8601 UTC instant, `YYYY-MM-DDTHH:MM:SS.mmmZ`, written as the string it is
+/// without building one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Iso8601(u64);
+
+impl fmt::Display for Iso8601 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = i64::try_from(self.0).unwrap_or(i64::MAX);
+        let secs = ms.div_euclid(1000);
+        let millis = ms.rem_euclid(1000);
+        let days = secs.div_euclid(86_400);
+        let tod = secs.rem_euclid(86_400);
+        let (y, m, d) = busbar_contract::civil::civil_from_days(days);
+        let (h, mi, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+        write!(f, "{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{millis:03}Z")
+    }
+}
+
+impl Serialize for Iso8601 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// [`Iso8601`] as a `String`.
+#[cfg(test)]
 #[must_use]
 pub fn iso8601_ms(ms: u64) -> String {
-    let ms = i64::try_from(ms).unwrap_or(i64::MAX);
-    let secs = ms.div_euclid(1000);
-    let millis = ms.rem_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    let (y, m, d) = busbar_contract::civil::civil_from_days(days);
-    let (h, mi, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
-    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{millis:03}Z")
+    format!("{}", Iso8601(ms))
 }
 
 #[cfg(test)]
 #[path = "tests/tool_tasks_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/tool_tasks_pins.rs"]
+mod pins;

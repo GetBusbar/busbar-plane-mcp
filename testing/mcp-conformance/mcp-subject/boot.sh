@@ -65,7 +65,17 @@ SEAM_VERIFY_TTL_S=5
 
 # FOUR FREE PORTS, asked of the OS rather than hard-coded. A hard-coded port is a red that is not a
 # defect the first time a runner image happens to have something on it.
+#
+# `MCP_SUBJECT_PORT_BASE` is the exception: a shared conformance machine gives each suite its own
+# range, and a port the OS chose could land in a neighbour's. With it set, the ports are the base
+# and the three after it (the suite-facing listener, busbar, its admin listener, the upstream); the
+# reference upstream and its TLS front take base + 4 and base + 5.
 subject_free_ports() {
+  if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then
+    local b="$MCP_SUBJECT_PORT_BASE"
+    echo "$b $((b+1)) $((b+2)) $((b+3))"
+    return
+  fi
   node -e '
     const net = require("net");
     const grab = () => new Promise((ok) => {
@@ -122,6 +132,12 @@ dg() {
   awk -v s="$1" -v t="$2" '$1==s && $2==t {print $3}' "$SUBJECT_DIGESTS"
 }
 
+# The fixture leaf's SPKI digest in the spelling the 1.6 binary's `pin.key` reads: 64 hex digits
+# (written `sha256:<hex>`). The same 32 bytes fixture-tls.sh records in base64.
+subject_pin_hex() {
+  printf '%s' "${MCP_FIXTURE_KEY_PIN#sha256/}" | openssl base64 -d -A | od -An -v -tx1 | tr -d ' \n'
+}
+
 # Ask every fixture upstream for its served tool list and record each tool's busbar-digest, AFTER
 # proving the node re-implementation still agrees with busbar's (`--selftest`, see tool-digest.mjs).
 subject_collect_digests() {
@@ -154,23 +170,31 @@ can be trusted. Re-align it with mcp::client::catalogue::tool_digest and the pin
   say "   fixture digests recorded: $(wc -l < "$SUBJECT_DIGESTS" | tr -d ' ') approvals in $SUBJECT_DIGESTS"
 }
 
-subject_write_config() {
-  local dir="$1" mcp_port="$2" data_port="$3" admin_port="$4" upstream_port="$5"
+# THE 1.6 HEAD OF THE SUBJECT CONFIG, shared by both upstream arrangements: the version stamp, both
+# loopback listeners accepting plaintext with the reason said out loud (the suite speaks plain HTTP
+# to loopback), the operator credential as the digest of this boot's token (never the token), the
+# closed `keys` chain, and the `mcp:` block. No providers, no models, no pools: the MCP plane needs
+# none, and a subject that also carried an LLM fleet would invite a failure that is about the fleet.
+subject_write_header() {
+  local dir="$1" mcp_port="$2" data_port="$3" admin_port="$4"
   cat > "$dir/providers.yaml" <<'YAML'
 # No providers. The MCP plane needs none, and an empty catalog cannot fail for a reason that is
 # about a provider.
 {}
 YAML
   cat > "$dir/config.yaml" <<YAML
+config_version: 1
+# The address clients reach this deployment at (the suite-facing listener), which core binds the
+# plane's audience to; the same origin as mcp.canonical_uri.
+public_url: "http://127.0.0.1:$mcp_port"
 listen: "127.0.0.1:$data_port"
+listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance subject; the official MCP suite speaks plain HTTP" }
 admin_listen: "127.0.0.1:$admin_port"
+admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance subject; the harness is the operator" }
 # A config names its store (Q-STORE = (B), THE DESIGN §4): the compiled-in RAM store.
 store: { module: memory }
-providers: {}
-models: {}
-pools: {}
 identity-providers:
-  admin-tokens: { module: admin-tokens, token: { env: BUSBAR_ADMIN_TOKEN } }
+  admin-tokens: { module: admin-tokens, settings: { sha256: "$SUBJECT_ADMIN_SHA256" } }
 auth:
   chain: [keys]
   admin_auth: [admin-tokens]
@@ -180,7 +204,168 @@ mcp:
   authorization_servers:
     - "http://127.0.0.1:$admin_port"
   scopes_supported: ["mcp:tools:list", "mcp:tools:call"]
-tools:
+YAML
+  # The registrations follow inside the plane's own section: the 1.6 binary's plane sections are
+  # named by instance (`mcp:`), its block keys are the section's scalars and lists, and each
+  # registration is a mapping beside them (plane-mcp migrate.rs: the bare section, read flat).
+}
+
+# A THIRD-PARTY REFERENCE SERVER AS THE ONE UPSTREAM (`MCP_SUBJECT_REFERENCE_UPSTREAM`): the
+# everything-server the official suite judges a server against (the pinned SDK conformance
+# fixture the official-control leg passes, or the suite's own examples/servers/typescript),
+# registered as an operator registers any tool server. Its tool names already carry the `test_`
+# the suite asks for, so each approval publishes the upstream's own name (`publish_as:`), and the
+# server id `test` composes the prompt names (`test_<prompt>`). The approvals are what it ACTUALLY
+# serves: `tool-digest.mjs --registration` asks it for its tool list and writes each tool's
+# digest, description, input and output schema verbatim. Resources and prompts are the operator's
+# own content on this plane (served from config, never proxied), declared below with the
+# reference server's own URIs and bytes. It speaks plain HTTP; Busbar approves only a pinned TLS
+# upstream, so `tls-front.mjs` terminates TLS in front of it and passes bytes through.
+subject_write_kit_config() {
+  local dir="$1" mcp_port="$2" data_port="$3" admin_port="$4" upstream_url="$5"
+  subject_write_header "$dir" "$mcp_port" "$data_port" "$admin_port"
+  {
+    cat <<YAML
+  test:
+    url: "$upstream_url"
+    allow_private: true
+    tls:
+      ca_cert_pem: |
+$(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
+    pin:
+      mechanism: cert_spki
+      key: "sha256:$(subject_pin_hex)"
+    grants: { sampling: true, elicitation: true, roots: true }
+    tools_allow:
+YAML
+    cat "$dir/reference-registration.yaml"
+    subject_operator_content
+  } >> "$dir/config.yaml"
+}
+
+
+# THE OPERATOR'S OWN CONTENT ON THE `test` REGISTRATION: resources, templates and prompts, served from
+# config with no upstream round trip on this plane. Shared by the diagnostic and the kit arrangements.
+subject_operator_content() {
+  cat <<YAML
+    # RESOURCES, LIKE PROMPTS, ARE THE OPERATOR'S OWN CONTENT — served from this config with no
+    # upstream round trip, because a resource an operator approved BY URI is a thing they vouched
+    # for, and proxying the body would let the upstream edit what it was approved to serve.
+    #
+    # THE URIs ARE THE SUITE'S OWN, verbatim, and that is the point of this block. Until the routing
+    # key changed, busbar published \`test_test://static-text\` for a resource whose URI is
+    # \`test://static-text\` — so a suite that asks for the identifier the SPEC fixes could not reach
+    # it, and declaring these here would have proved nothing. The URI is now the wire identity, so
+    # these are addressable exactly as the reference server's are.
+    resources_allow:
+      "test://static-text":
+        name: "Static Text Resource"
+        description: "A static text resource for testing"
+        mime_type: "text/plain"
+        text: "This is the content of the static text resource."
+      # A 1x1 PNG, the reference server's own bytes. \`blob\` rather than \`text\` because
+      # ResourceContents is a union of the two forms and base64 in a text field is prose to every
+      # client that reads it.
+      "test://static-binary":
+        name: "Static Binary Resource"
+        description: "A static binary resource (image) for testing"
+        mime_type: "image/png"
+        blob: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+    # A TEMPLATE is an approval over a SHAPE rather than over one URI, which is why it is a separate
+    # map: \`{id}\` is bound from the caller's expanded URI and substituted into the body.
+    resource_templates_allow:
+      "test://template/{id}/data":
+        name: "Resource Template"
+        description: "A resource template with parameter substitution"
+        mime_type: "application/json"
+        text: '{"id":"{id}","templateTest":true,"data":"Data for ID: {id}"}'
+    # PROMPTS ARE SERVED FROM THE OPERATOR'S CONFIG, not proxied: a prompt template is an
+    # instruction busbar puts into a model's context, so it is the operator's text by construction
+    # and there is no upstream round trip to make. The namespaced name is test_simple_prompt.
+    prompts_allow:
+      simple_prompt:
+        description: "A simple prompt for testing."
+        template: "This is a simple prompt for testing."
+      prompt_with_arguments:
+        description: "A prompt that names arguments."
+        template: "Prompt with arguments: arg1='{arg1}', arg2='{arg2}'"
+      # sep-2322-non-tool-incomplete drives \`prompts/get\`, not \`tools/call\`. It is the CLEANEST
+      # member of the family for busbar and the one that settles the argument on its own: prompts
+      # are served entirely from the operator's config with NO upstream round trip at all, so the
+      # InputRequiredResult on this path is provably busbar's own — there is no other party in the
+      # exchange for it to have come from.
+      input_required_result_prompt:
+        description: "A prompt that asks the caller for context first."
+        template: "Prompt rendered with the caller-supplied context."
+        ask_caller:
+          - context:
+              method: elicitation/create
+              params:
+                mode: form
+                message: "What context should this prompt use?"
+                requestedSchema:
+                  type: object
+                  properties:
+                    context: { type: string }
+      # THE TYPED FORM. A "template:" is a single {type:"text"} message and cannot express an image
+      # or an embedded resource at all — base64 in a "text" field is prose to every client that
+      # reads it — so these two are written with "messages:", which is the shape B4 added. They are
+      # still ENTIRELY the operator's own content: a prompt is an instruction busbar puts into a
+      # model's context, so there is no upstream round trip to make and nothing here is proxied.
+      prompt_with_image:
+        description: "A prompt carrying an image and a question about it."
+        messages:
+          - content:
+              type: image
+              data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+              mime_type: "image/png"
+          - content:
+              type: text
+              text: "Please analyze the image above."
+      prompt_with_embedded_resource:
+        description: "A prompt carrying an embedded resource and a question about it."
+        messages:
+          # The URI is the caller's own resourceUri argument, substituted the same way a text
+          # template's placeholders are — which is what the scenario asks for and what a template
+          # form could not have expressed.
+          - content:
+              type: resource
+              resource:
+                uri: "{resourceUri}"
+                mime_type: "text/plain"
+                text: "Embedded resource content for testing."
+          - content:
+              type: text
+              text: "Please process the embedded resource above."
+
+YAML
+}
+
+# Every item the reference registration publishes, one per line, as an `allowed_tools` grant names
+# it: the server id, each tool's published name, `test_<prompt>`, and `test_<uri>` for each
+# resource and template (plane-mcp catalogue.rs: a capability needs its server AND its published
+# name). The caller key is granted exactly these, by name.
+subject_grant_names() {
+  local config="$1"
+  echo test
+  awk '
+    /^  [^ #]/ { inside = ($0 ~ /^  test:/) ; next }
+    !inside { next }
+    /^    [a-z_]+:/ { section = $1; sub(/:$/, "", section); next }
+    /^      [^ #]/ {
+      key = substr($0, 7)
+      if (key ~ /^"/) { key = substr(key, 2); key = substr(key, 1, index(key, "\"") - 1) }
+      else { sub(/:.*$/, "", key) }
+      if (section == "tools_allow") print key
+      else if (section ~ /^(prompts_allow|resources_allow|resource_templates_allow)$/) print "test_" key
+    }
+  ' "$config"
+}
+
+subject_write_config() {
+  local dir="$1" mcp_port="$2" data_port="$3" admin_port="$4" upstream_port="$5"
+  subject_write_header "$dir" "$mcp_port" "$data_port" "$admin_port"
+  cat >> "$dir/config.yaml" <<YAML
   # A SECOND REGISTERED SERVER, and its id is load-bearing rather than decorative.
   #
   # The suite asks for a tool named \`json_schema_2020_12_tool\` -- BARE, unlike every other diagnostic
@@ -201,7 +386,7 @@ tools:
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
         # \`json-schema-2020-12\`. THE SCHEMA IS THE POINT: the scenario reads \`inputSchema\` off
         # \`tools/list\` and asserts the 2020-12 keywords survived. Declared here in full because busbar
@@ -255,7 +440,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     # A DESCRIPTION PER TOOL, because busbar publishes the OPERATOR's description rather than the
     # upstream's: what an approval means is that this operator vouched for this tool, and echoing
     # text the upstream can rewrite at will would let it edit its own approval. The suite requires
@@ -556,96 +741,9 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
                 messages:
                   - role: user
                     content: { type: text, text: "Draft a one-line summary." }
-    # RESOURCES, LIKE PROMPTS, ARE THE OPERATOR'S OWN CONTENT — served from this config with no
-    # upstream round trip, because a resource an operator approved BY URI is a thing they vouched
-    # for, and proxying the body would let the upstream edit what it was approved to serve.
-    #
-    # THE URIs ARE THE SUITE'S OWN, verbatim, and that is the point of this block. Until the routing
-    # key changed, busbar published \`test_test://static-text\` for a resource whose URI is
-    # \`test://static-text\` — so a suite that asks for the identifier the SPEC fixes could not reach
-    # it, and declaring these here would have proved nothing. The URI is now the wire identity, so
-    # these are addressable exactly as the reference server's are.
-    resources_allow:
-      "test://static-text":
-        name: "Static Text Resource"
-        description: "A static text resource for testing"
-        mime_type: "text/plain"
-        text: "This is the content of the static text resource."
-      # A 1x1 PNG, the reference server's own bytes. \`blob\` rather than \`text\` because
-      # ResourceContents is a union of the two forms and base64 in a text field is prose to every
-      # client that reads it.
-      "test://static-binary":
-        name: "Static Binary Resource"
-        description: "A static binary resource (image) for testing"
-        mime_type: "image/png"
-        blob: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
-    # A TEMPLATE is an approval over a SHAPE rather than over one URI, which is why it is a separate
-    # map: \`{id}\` is bound from the caller's expanded URI and substituted into the body.
-    resource_templates_allow:
-      "test://template/{id}/data":
-        name: "Resource Template"
-        description: "A resource template with parameter substitution"
-        mime_type: "application/json"
-        text: '{"id":"{id}","templateTest":true,"data":"Data for ID: {id}"}'
-    # PROMPTS ARE SERVED FROM THE OPERATOR'S CONFIG, not proxied: a prompt template is an
-    # instruction busbar puts into a model's context, so it is the operator's text by construction
-    # and there is no upstream round trip to make. The namespaced name is test_simple_prompt.
-    prompts_allow:
-      simple_prompt:
-        description: "A simple prompt for testing."
-        template: "This is a simple prompt for testing."
-      prompt_with_arguments:
-        description: "A prompt that names arguments."
-        template: "Prompt with arguments: arg1='{arg1}', arg2='{arg2}'"
-      # sep-2322-non-tool-incomplete drives \`prompts/get\`, not \`tools/call\`. It is the CLEANEST
-      # member of the family for busbar and the one that settles the argument on its own: prompts
-      # are served entirely from the operator's config with NO upstream round trip at all, so the
-      # InputRequiredResult on this path is provably busbar's own — there is no other party in the
-      # exchange for it to have come from.
-      input_required_result_prompt:
-        description: "A prompt that asks the caller for context first."
-        template: "Prompt rendered with the caller-supplied context."
-        ask_caller:
-          - context:
-              method: elicitation/create
-              params:
-                mode: form
-                message: "What context should this prompt use?"
-                requestedSchema:
-                  type: object
-                  properties:
-                    context: { type: string }
-      # THE TYPED FORM. A "template:" is a single {type:"text"} message and cannot express an image
-      # or an embedded resource at all — base64 in a "text" field is prose to every client that
-      # reads it — so these two are written with "messages:", which is the shape B4 added. They are
-      # still ENTIRELY the operator's own content: a prompt is an instruction busbar puts into a
-      # model's context, so there is no upstream round trip to make and nothing here is proxied.
-      prompt_with_image:
-        description: "A prompt carrying an image and a question about it."
-        messages:
-          - content:
-              type: image
-              data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
-              mime_type: "image/png"
-          - content:
-              type: text
-              text: "Please analyze the image above."
-      prompt_with_embedded_resource:
-        description: "A prompt carrying an embedded resource and a question about it."
-        messages:
-          # The URI is the caller's own resourceUri argument, substituted the same way a text
-          # template's placeholders are — which is what the scenario asks for and what a template
-          # form could not have expressed.
-          - content:
-              type: resource
-              resource:
-                uri: "{resourceUri}"
-                mime_type: "text/plain"
-                text: "Embedded resource content for testing."
-          - content:
-              type: text
-              text: "Please process the embedded resource above."
-
+YAML
+  subject_operator_content >> "$dir/config.yaml"
+  cat >> "$dir/config.yaml" <<YAML
   # ── THE SEP-2663 TASK SERVERS ─────────────────────────────────────────────────────────────────
   #
   # FIVE REGISTRATIONS FOR FIVE TOOLS, and the fan-out is the routing key doing its job rather than
@@ -677,7 +775,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # \`optional\`, NOT \`required\`, and the difference is asserted directly:
       # sep-2663-server-rejects-undeclared-client calls this tool from a session that declared
@@ -710,7 +808,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # \`required\` HERE, and it is what tasks-required-task-error reads. That scenario calls this
       # tool from a client that declared no extension and requires -32021 with
@@ -738,7 +836,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # The OTHER half of the error-semantics pair: this upstream answers a JSON-RPC error, so
       # nothing ran and there is no tool output to report. The task settles \`failed\` with an
@@ -760,7 +858,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # \`task_ask_caller:\` RATHER THAN \`ask_caller:\`, and the two are not interchangeable.
       # \`ask_caller:\` is the SEP-2322 synchronous exchange — busbar answers tools/call with an
@@ -804,7 +902,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # TWO KEYS IN ONE ROUND, which is what makes partial fulfilment testable at all: the scenario
       # answers one key, requires the task to STAY \`input_required\` with only the other still
@@ -871,7 +969,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       greet:
         publish_as: greet
@@ -927,7 +1025,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     verify_ttl: ${SEAM_VERIFY_TTL_S}s
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       echo:
         publish_as: echo
@@ -959,7 +1057,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     verify_ttl: ${SEAM_VERIFY_TTL_S}s
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       echo:
         schema_hash: "$(dg seamright echo)"
@@ -1009,7 +1107,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     timeout: 10s
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
+      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       echo:
         schema_hash: "$(dg probe echo)"
@@ -1145,9 +1243,14 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   local credential_fifo="$dir/credential.fifo" shim_port_file="$dir/credential-shim.port"
   ( umask 077; mkfifo "$credential_fifo" )
   export MCP_SEAM_FRONT_TRANSCRIPT="$dir/seam-front-headers.jsonl"
-  MCP_OPERATOR_CONFIG="$dir/config.yaml" MCP_OPERATOR_ADMIN_PORT="$admin_port" \
-    MCP_OPERATOR_RECEIPT="$dir/operator-mutations.jsonl" \
-    node testing/mcp-conformance/mcp-subject/credential-shim.mjs 0 "$data_port" "$credential_fifo" "$shim_port_file" "$data_port,$admin_port,$upstream_port" \
+  # The reference arrangement has no fixture operator: the shim only holds and attaches the credential.
+  local kit="${MCP_SUBJECT_REFERENCE_UPSTREAM:-}" shim_listen=0
+  [ -n "${MCP_SUBJECT_PORT_BASE:-}" ] && shim_listen="$mcp_port"
+  local -a operator=(MCP_OPERATOR_CONFIG="$dir/config.yaml" MCP_OPERATOR_ADMIN_PORT="$admin_port"
+    MCP_OPERATOR_RECEIPT="$dir/operator-mutations.jsonl")
+  [ -n "$kit" ] && operator=()
+  env ${operator[@]+"${operator[@]}"} \
+    node testing/mcp-conformance/mcp-subject/credential-shim.mjs "$shim_listen" "$data_port" "$credential_fifo" "$shim_port_file" "$data_port,$admin_port,$upstream_port" \
     >"$dir/credential-shim.log" 2>&1 &
   local shim_pid=$! shim_started=$SECONDS
   SUBJECT_PIDS="${SUBJECT_PIDS:-} $shim_pid"
@@ -1167,10 +1270,39 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   ( umask 077; "$bin" --generate-signing-key > "$dir/signing.key" 2>"$dir/generate-key.log" ) \
     || { cat "$dir/generate-key.log" >&2; die "busbar --generate-signing-key failed."; }
 
+  # An admin credential for THIS boot only, from the OS CSPRNG. Never a fixed string: the admin
+  # plane is loopback-only here, and a fixed token in a public repository is a habit that eventually
+  # gets copied somewhere it matters. The config carries only its digest (1.6: `settings.sha256`).
+  local admin_token; admin_token="$(node -e 'console.log(require("crypto").randomBytes(24).toString("hex"))')"
+  SUBJECT_ADMIN_SHA256="$(printf '%s' "$admin_token" | openssl dgst -sha256 -r | cut -c1-64)"
+
   # THE REGISTERED UPSTREAM, booted before busbar so the registration points at something live.
-  node testing/mcp-conformance/mcp-subject/diagnostic-upstream.mjs "$upstream_port" >"$dir/upstream.log" 2>&1 &
-  SUBJECT_PIDS="$SUBJECT_PIDS $!"
-  say "   diagnostic upstream on $upstream_port"
+  local kit_url=""
+  if [ -n "$kit" ]; then
+    # The reference server on a loopback port of its own (it reads PORT), with the TLS front on
+    # the upstream port. A file is the staged bundle (`node <file>`: the official-control leg's
+    # MCP_SDK_FIXTURE); a directory is a checkout of the suite's examples/servers/typescript with
+    # its locked dependencies, started the way its README starts it (`tsx everything-server.ts`).
+    local kit_port
+    if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then kit_port=$((MCP_SUBJECT_PORT_BASE+4))
+    else read -r kit_port _ _ _ <<<"$(subject_free_ports)"; fi
+    if [ -f "$kit" ]; then
+      PORT="$kit_port" node "$kit" >"$dir/reference-upstream.log" 2>&1 &
+    elif [ -f "$kit/everything-server.ts" ] && [ -f "$kit/node_modules/tsx/dist/cli.mjs" ]; then
+      ( cd "$kit" && PORT="$kit_port" exec node node_modules/tsx/dist/cli.mjs everything-server.ts ) >"$dir/reference-upstream.log" 2>&1 &
+    else
+      die "MCP_SUBJECT_REFERENCE_UPSTREAM=$kit is neither a staged server file nor an examples/servers/typescript checkout with its dependencies."
+    fi
+    SUBJECT_PIDS="$SUBJECT_PIDS $!"
+    node testing/mcp-conformance/mcp-subject/tls-front.mjs "$upstream_port" "$kit_port" >"$dir/tls-front.log" 2>&1 &
+    SUBJECT_PIDS="$SUBJECT_PIDS $!"
+    kit_url="https://127.0.0.1:$upstream_port/mcp"
+    say "   reference upstream $kit on $kit_port, TLS front on $upstream_port"
+  else
+    node testing/mcp-conformance/mcp-subject/diagnostic-upstream.mjs "$upstream_port" >"$dir/upstream.log" 2>&1 &
+    SUBJECT_PIDS="$SUBJECT_PIDS $!"
+    say "   diagnostic upstream on $upstream_port"
+  fi
 
   if [ -n "${MCP_SEAM_UPSTREAM_URL:-}" ]; then
     local right_port unused_data unused_admin unused_upstream
@@ -1190,16 +1322,30 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
     done
   fi
 
-  # Listening, before anything asks it for a tool list. `000` is curl's "no connection".
+  # Answering, before anything asks it for a tool list. `000` is curl's "no connection"; a
+  # reference server answers a bare POST with a 4xx, which is proof enough that it listens.
   local upstream_started=$SECONDS upstream_waited=0
-  until [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 "https://127.0.0.1:$upstream_port/mcp")" != "000" ]; do
+  until [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "https://127.0.0.1:$upstream_port/mcp")" != "000" ] \
+        && { [ -z "$kit" ] || [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "$kit_url")" != "502" ]; }; do
     upstream_waited=$((SECONDS-upstream_started))
-    [ "$upstream_waited" -lt 30 ] || { tail -20 "$dir/upstream.log" >&2; die "the diagnostic upstream did not come up."; }
+    [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir"/upstream.log "$dir"/reference-upstream.log "$dir"/tls-front.log >&2 2>/dev/null; die "the upstream did not come up."; }
     sleep 1
   done
 
-  subject_collect_digests "$dir" "$upstream_port"
-  subject_write_config "$dir" "$mcp_port" "$data_port" "$admin_port" "$upstream_port"
+  if [ -n "$kit" ]; then
+    node testing/mcp-conformance/mcp-subject/tool-digest.mjs --selftest \
+      || die "tool-digest.mjs no longer agrees with busbar's digest layout; no approval it writes can be trusted."
+    node testing/mcp-conformance/mcp-subject/tool-digest.mjs --registration "$kit_url" > "$dir/reference-registration.yaml" \
+      || die "could not read the reference server's served tool list."
+    say "   reference tools approved as served: $(grep -c 'schema_hash' "$dir/reference-registration.yaml") in $dir/reference-registration.yaml"
+    subject_write_kit_config "$dir" "$mcp_port" "$data_port" "$admin_port" "$kit_url"
+    subject_grant_names "$dir/config.yaml" > "$dir/grant-names.txt"
+    SUBJECT_GRANT_NAMES="$dir/grant-names.txt"
+  else
+    SUBJECT_GRANT_NAMES=""
+    subject_collect_digests "$dir" "$upstream_port"
+    subject_write_config "$dir" "$mcp_port" "$data_port" "$admin_port" "$upstream_port"
+  fi
   # A lookup that missed writes `schema_hash: ""`, which busbar may refuse for its own reasons;
   # this names the actual defect — the digest table and the config disagree about a tool.
   if grep -n 'schema_hash: ""' "$dir/config.yaml" >&2; then
@@ -1207,13 +1353,9 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
 with an empty approval."
   fi
 
-  # An admin credential for THIS boot only, from the OS CSPRNG. Never a fixed string: the admin
-  # plane is loopback-only here, and a fixed token in a public repository is a habit that eventually
-  # gets copied somewhere it matters.
-  local admin_token; admin_token="$(node -e 'console.log(require("crypto").randomBytes(24).toString("hex"))')"
-
-  BUSBAR_CONFIG="$dir/config.yaml" BUSBAR_ADMIN_TOKEN="$admin_token" \
-    "$bin" >"$dir/busbar.log" 2>&1 &
+  # The config as written, kept beside the run: the first boot may migrate the file in place.
+  cp "$dir/config.yaml" "$dir/config.written.yaml"
+  "$bin" -c "$dir/config.yaml" --providers "$dir/providers.yaml" >"$dir/busbar.log" 2>&1 &
   local busbar_pid=$!
   SUBJECT_PIDS="$SUBJECT_PIDS $busbar_pid"
 
@@ -1229,23 +1371,48 @@ with an empty approval."
   done
   say "   busbar ready after ${waited}s"
 
-  # A REAL BINDING, minted the ordinary way through the admin API. The subject and the generation
-  # are read back off the token it returns; nothing here invents either, because a subject busbar
-  # never minted and a generation that does not match the durable row are both refused -- correctly.
-  local plain
-  plain=$(curl -s --max-time 15 -X POST "http://127.0.0.1:$admin_port/api/v1/admin/keys" \
-            -H @/dev/fd/3 3<<<"authorization: Bearer $admin_token" -H 'content-type: application/json' \
-            -d '{"name":"mcp-conformance-subject"}' \
-          | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const t=JSON.parse(s).token; if(!t){console.error(s);process.exit(1);} process.stdout.write(t);})') \
-    || die "the admin API did not mint a key. Without a real binding there is no subject to bind a \
+  # REAL KEYS, minted the ordinary way through the admin API (`POST /api/v1/admin/keys`): the
+  # credential is the audience-bound key an operator issues for this resource (RFC 8707: `audience`
+  # = `mcp.canonical_uri`), granted every item of the plane's one kind (`allowed_tools: ["*"]`).
+  # Nothing here signs a token itself. The two counterfactuals are minted the same way: the same
+  # grant with no audience, and the same grant bound to an audience this deployment is not. They
+  # exist only to prove the check is live; if either were admitted, the plane boundary would be gone.
+  # The grant word is `allowed_<root term>` = `allowed_tools` in the 1.6 grammar. A build from before
+  # the grant names settled (GRANT-NAME-STREAMS) knows one list per kind (`allowed_mcp_servers`,
+  # `allowed_mcp_tools`) and refuses the other as a malformed body; the words this boot's binary
+  # accepted are recorded in grant-word.txt.
+  subject_mint() { # subject_mint <name> [audience]: the signed token on stdout, never logged
+    local body word answer
+    for word in allowed_tools allowed_mcp_servers,allowed_mcp_tools; do
+      # With a names file (the reference arrangement) the grant names each item; else `["*"]`.
+      body=$(node -e '
+        const [n, w, a, file] = process.argv.slice(1);
+        const names = file ? require("fs").readFileSync(file, "utf8").split("\n").filter(Boolean) : null;
+        const b = { name: n };
+        const words = w.split(",");
+        if (!names) for (const k of words) b[k] = ["*"];
+        else if (words.length === 1) b[words[0]] = names;
+        else { b[words[0]] = names.slice(0, 1); b[words[1]] = names.slice(1); }
+        if (a) b.audience = a;
+        process.stdout.write(JSON.stringify(b));' "$1" "$word" "${2:-}" "${SUBJECT_GRANT_NAMES:-}")
+      answer=$(curl -s --max-time 15 -X POST "http://127.0.0.1:$admin_port/api/v1/admin/keys" \
+          -H @/dev/fd/3 3<<<"authorization: Bearer $admin_token" -H 'content-type: application/json' \
+          -d "$body")
+      case "$answer" in *'"malformed_body"'*) continue ;; esac
+      printf '%s\n' "$word" > "$dir/grant-word.txt"
+      printf '%s' "$answer" \
+        | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{let t;try{t=JSON.parse(s).token}catch{} if(!t){console.error("mint refused: "+s.slice(0,400));process.exit(1);} process.stdout.write(t);})'
+      return
+    done
+    echo "mint refused both grant words: ${answer:0:400}" >&2
+    return 1
+  }
+  local plain bound wrong
+  bound=$(subject_mint mcp-conformance-subject "$canonical") \
+    || die "the admin API did not mint the audience-bound key. Without a real binding there is no subject to bind a \
 token to, and a made-up one would be refused."
-
-  local minter="testing/mcp-conformance/mcp-subject/mint-audience-token.mjs"
-  local bound wrong
-  bound=$(node "$minter" "$dir/signing.key" "$canonical" 3<<<"$plain") || die "could not mint the audience-bound token."
-  # The counterfactual, minted for an audience this deployment is not. Used only to prove the check
-  # is live; if it were ever admitted, the plane boundary would be gone.
-  wrong=$(node "$minter" "$dir/signing.key" "${canonical}-not-this-resource" 3<<<"$plain") \
+  plain=$(subject_mint mcp-conformance-no-audience) || die "could not mint the no-audience counterfactual."
+  wrong=$(subject_mint mcp-conformance-wrong-audience "${canonical}-not-this-resource") \
     || die "could not mint the wrong-audience counterfactual."
 
   prove_the_boundary_is_intact "$direct" "$plain" "$bound" "$wrong"
@@ -1270,18 +1437,33 @@ token to, and a made-up one would be refused."
   #      weakened: the same sweep runs, the same comparison bites, and a real drift on an operator's
   #      deployment quarantines exactly as before.
   local connect_subjects="test json slow failing protocol confirm multi greeter"
+  [ -n "$kit" ] && connect_subjects="test"
   [ -n "${MCP_SEAM_UPSTREAM_URL:-}" ] && connect_subjects="$connect_subjects seam seamright probe"
   local s view
+  # In the kit arrangement the approvals were read off the kit's own served list a moment ago, and
+  # the suite is the judge: a connect the PRODUCT fails (the verb answers an error, not a drift) is
+  # recorded in connect-findings.txt for the verdict and the suite still runs, because what it
+  # reports then is the true result of that product. A connect that lands a drift is still fatal.
+  local s view connect_failed=""
   for s in $connect_subjects; do
     view=$(subject_bootstrap_connect "$s" "$admin_port" "$admin_token" "$dir") \
       || die "the boot-time connect of '$s' did not complete within its actual admin mutation budget"
     case "$view" in
       *'"state":"approved"'*) ;;
-      *) die "the boot-time connect of '$s' did not land approved — the rig's approvals disagree \
+      *)
+        if [ -n "$kit" ] && ! grep -q '"state"' <<<"$view"; then
+          printf 'connect %s: HTTP %s %s\n' "$s" \
+            "$(awk 'NR==1 {print $2}' "$dir/bootstrap-connect-$s.headers")" "${view:0:400}" >> "$dir/connect-findings.txt"
+          say "   PRODUCT: the boot-time connect of '$s' failed ($(cat "$dir/connect-findings.txt" | tail -1)); the suite runs and judges what this product serves"
+          connect_failed=1
+          continue
+        fi
+        die "the boot-time connect of '$s' did not land approved — the rig's approvals disagree \
 with what the fixture actually serves: $view" ;;
     esac
   done
-  say "   all $(echo "$connect_subjects" | wc -w | tr -d ' ') registrations connected and approved; next unattended re-check is refresh_ttl away"
+  [ -n "$connect_failed" ] \
+    || say "   all $(echo "$connect_subjects" | wc -w | tr -d ' ') registrations connected and approved; next unattended re-check is refresh_ttl away"
 
   # The seam credential probe uses this boot's admitted token. Only the protected
   # local file carries its bytes; observations retain hashes and match counts.

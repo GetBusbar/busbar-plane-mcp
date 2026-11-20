@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use busbar_contract::json::{json, JsonValueMutTrait as _, Map, Value};
+use serde::Serialize;
 
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::statement::{SCOPE, SCOPE_TOOL};
@@ -25,18 +26,21 @@ pub const CACHE_TTL_MS: i64 = 0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEntry {
     pub(crate) meta: Option<Value>,
-    /// The registered server id.
-    pub server: String,
+    /// The registered server id (shared: a call line copies the count, not the text).
+    pub server: std::sync::Arc<str>,
     /// The tool's name as the upstream spells it.
     pub tool: String,
-    /// The published name: `publish_as`, else `{server}_{tool}`.
-    pub namespaced: String,
+    /// The published name: `publish_as`, else `{server}_{tool}` (shared as `server` is).
+    pub namespaced: std::sync::Arc<str>,
     /// The approved schema hash; a blank one is none.
     pub schema_hash: Option<String>,
     description: Option<String>,
     /// Set once, when the catalogue is built: the argument guard's plan ([`Self::schema_plan`])
     /// is derived from it for the generation.
     pub(crate) input_schema: Option<Value>,
+    /// The input schema as written (a seam of the swap, lane D): what the argument guard and the
+    /// parameter annotations read without a tree.
+    pub(crate) input_raw: Option<crate::raw::Raw>,
     pub(crate) output_schema: Option<Value>,
     /// The argument guard's plan of the input schema, built on the tool's first call and shared
     /// by every copy of the entry for its generation.
@@ -68,9 +72,8 @@ impl std::fmt::Debug for PlanCell {
     }
 }
 
-/// The schema an undeclared tool's arguments are guarded against.
-static UNDECLARED_SCHEMA: std::sync::LazyLock<Value> =
-    std::sync::LazyLock::new(|| json!({ "type": "object" }));
+/// The schema an undeclared tool's arguments are guarded against, as written.
+const UNDECLARED_SCHEMA: &[u8] = br#"{"type":"object"}"#;
 
 /// One listed prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +127,8 @@ pub struct ResourceTemplateEntry {
 pub struct Catalogue {
     generation: u64,
     servers: Vec<String>,
-    tools: BTreeMap<String, ToolEntry>,
+    /// Each entry is shared: a call admitted on a tool holds the entry, never a copy of its schemas.
+    tools: BTreeMap<String, std::sync::Arc<ToolEntry>>,
     prompts: BTreeMap<String, PromptEntry>,
     resources: BTreeMap<String, ResourceEntry>,
     resource_templates: BTreeMap<String, ResourceTemplateEntry>,
@@ -225,7 +229,7 @@ pub(crate) fn granted(admit: &impl Fn(&str, &str) -> bool, server: &str, namespa
 fn visible<'a, T>(
     entries: &'a BTreeMap<String, T>,
     admit: &impl Fn(&str, &str) -> bool,
-    names: impl Fn(&T) -> (&String, &String),
+    names: impl Fn(&T) -> (&str, &str),
 ) -> Vec<&'a T> {
     let seen = |e: &&T| {
         let (server, published) = names(e);
@@ -235,7 +239,7 @@ fn visible<'a, T>(
 }
 
 /// A cacheable `*/list` answer: `{key: entries}` with its hints.
-fn listing(id: &Value, key: &str, entries: impl Iterator<Item = Value>) -> Vec<u8> {
+fn listing(id: &impl Serialize, key: &str, entries: impl Iterator<Item = Value>) -> Vec<u8> {
     let entries: Vec<Value> = entries.collect();
     complete(id, cache_hints(json!({ key: entries })))
 }
@@ -251,7 +255,7 @@ pub(crate) fn cache_hints(mut value: Value) -> Value {
 
 /// A successful answer: the result stamped `complete`, the id echoed.
 #[must_use]
-pub fn complete(id: &Value, mut value: Value) -> Vec<u8> {
+pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
     if let Some(obj) = value.as_object_mut() {
         obj.insert("resultType", RESULT_TYPE_COMPLETE);
     }
@@ -278,20 +282,21 @@ impl Catalogue {
                     .unwrap_or_else(|| namespaced(id, tool));
                 catalogue.tools.insert(
                     published.clone(),
-                    ToolEntry {
+                    std::sync::Arc::new(ToolEntry {
                         meta: allow.meta.clone(),
-                        server: id.clone(),
+                        server: std::sync::Arc::from(id.as_str()),
                         tool: tool.clone(),
-                        namespaced: published,
+                        namespaced: std::sync::Arc::from(published),
                         schema_hash: approved_hash(allow.schema_hash.as_deref()),
                         description: allow.description.clone(),
                         input_schema: allow.input_schema.clone(),
+                        input_raw: allow.input_schema.as_ref().map(crate::raw::Raw::of),
                         output_schema: allow.output_schema.clone(),
                         ask_caller: allow.ask_caller.clone(),
                         task_support: allow.task_support,
                         task_ask_caller: allow.task_ask_caller.clone(),
                         plan: PlanCell::default(),
-                    },
+                    }),
                 );
             }
             for (name, allow) in &def.prompts_allow {
@@ -378,19 +383,26 @@ impl Catalogue {
 
     /// The entry a published tool name names, whoever asks.
     #[must_use]
-    pub fn tool(&self, published: &str) -> Option<&ToolEntry> {
+    pub fn tool(&self, published: &str) -> Option<&std::sync::Arc<ToolEntry>> {
         self.tools.get(published)
     }
 
     /// Every tool registration `server` publishes, whoever asks, in published-name order: the items
     /// a live re-fetch of that server sights on the kernel's trust book.
     pub fn tools_of<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a ToolEntry> + 'a {
-        self.tools.values().filter(move |t| t.server == server)
+        self.tools
+            .values()
+            .map(|t| &**t)
+            .filter(move |t| &*t.server == server)
     }
 
     /// The tools this caller may see, in published-name order.
     pub fn tools_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&ToolEntry> {
-        visible(&self.tools, admit, |t| (&t.server, &t.namespaced))
+        self.tools
+            .values()
+            .map(|t| &**t)
+            .filter(|t| granted(admit, &t.server, &t.namespaced))
+            .collect()
     }
 
     /// The prompts this caller may see.
@@ -458,7 +470,7 @@ impl Catalogue {
     /// `tools/list`: the caller's tools, minus any the kernel's trust verdict hides (`hidden`).
     pub fn tools_list(
         &self,
-        id: &Value,
+        id: &impl Serialize,
         admit: &impl Fn(&str, &str) -> bool,
         hidden: impl Fn(&ToolEntry) -> bool,
     ) -> Vec<u8> {
@@ -471,7 +483,7 @@ impl Catalogue {
     /// to any other caller it stays unlisted. The trust book's `hidden` hides whatever it hides either way.
     pub fn tools_list_seen(
         &self,
-        id: &Value,
+        id: &impl Serialize,
         admit: &impl Fn(&str, &str) -> bool,
         hidden: impl Fn(&ToolEntry) -> bool,
         app_sees: impl Fn(&ToolEntry) -> bool,
@@ -485,13 +497,21 @@ impl Catalogue {
     }
 
     /// `prompts/list`.
-    pub fn prompts_list(&self, id: &Value, admit: &impl Fn(&str, &str) -> bool) -> Vec<u8> {
+    pub fn prompts_list(
+        &self,
+        id: &impl Serialize,
+        admit: &impl Fn(&str, &str) -> bool,
+    ) -> Vec<u8> {
         let prompts = self.prompts_for(admit).into_iter();
         listing(id, "prompts", prompts.map(PromptEntry::render))
     }
 
     /// `resources/list`.
-    pub fn resources_list(&self, id: &Value, admit: &impl Fn(&str, &str) -> bool) -> Vec<u8> {
+    pub fn resources_list(
+        &self,
+        id: &impl Serialize,
+        admit: &impl Fn(&str, &str) -> bool,
+    ) -> Vec<u8> {
         let resources = self.resources_for(admit).into_iter();
         listing(id, "resources", resources.map(ResourceEntry::render))
     }
@@ -499,7 +519,7 @@ impl Catalogue {
     /// `resources/templates/list`: the empty list for a caller who reaches none.
     pub fn resource_templates_list(
         &self,
-        id: &Value,
+        id: &impl Serialize,
         admit: &impl Fn(&str, &str) -> bool,
     ) -> Vec<u8> {
         let templates = self.resource_templates_for(admit).into_iter();
@@ -512,11 +532,13 @@ impl Catalogue {
 }
 
 impl ToolEntry {
-    /// The pinned schema the argument guard walks a call's arguments against: the approved input
-    /// schema, else an undeclared tool's `{"type":"object"}`.
+    /// The pinned schema the argument guard walks a call's arguments against, as written: the
+    /// approved input schema, else an undeclared tool's `{"type":"object"}`.
     #[must_use]
-    pub(crate) fn guarded_schema(&self) -> &Value {
-        self.input_schema.as_ref().unwrap_or(&UNDECLARED_SCHEMA)
+    pub(crate) fn guarded_schema(&self) -> &[u8] {
+        self.input_raw
+            .as_ref()
+            .map_or(UNDECLARED_SCHEMA, crate::raw::Raw::as_bytes)
     }
 
     /// The argument guard's plan of [`Self::guarded_schema`], built once for the generation.
@@ -531,7 +553,7 @@ impl ToolEntry {
     #[must_use]
     pub fn render(&self) -> Value {
         let mut obj = Map::new();
-        obj.insert("name", self.namespaced.as_str());
+        obj.insert("name", &*self.namespaced);
         if let Some(d) = self.description.as_deref().map(normalise) {
             obj.insert("description", d.as_str());
         }

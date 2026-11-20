@@ -40,7 +40,7 @@ fn a_present_arguments_member_must_be_an_object_before_any_ask() {
         &everyone,
         &mut proceed,
     );
-    assert_eq!(go(admission).arguments, json!({}));
+    assert_eq!(go(admission).arguments.to_value(), json!({}));
 }
 
 #[test]
@@ -56,14 +56,23 @@ fn malformed_sampling_fields_are_not_measured_as_empty() {
         let request = json!({"method":"sampling/createMessage","params":params});
         assert!(
             matches!(
-                judge_sampling_bounds("fs", &SamplingBoundsCfg::default(), [&request]),
+                judge_sampling_bounds(
+                    "fs",
+                    &SamplingBoundsCfg::default(),
+                    [Raw::of(&request).as_bytes()]
+                ),
                 Err(AskRefusal::Malformed { .. })
             ),
             "{request}"
         );
     }
     let valid = json!({"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"systemPrompt":"hello","stopSequences":["stop"]}});
-    assert!(judge_sampling_bounds("fs", &SamplingBoundsCfg::default(), [&valid]).is_ok());
+    assert!(judge_sampling_bounds(
+        "fs",
+        &SamplingBoundsCfg::default(),
+        [Raw::of(&valid).as_bytes()]
+    )
+    .is_ok());
 }
 
 #[test]
@@ -96,7 +105,7 @@ fn an_http_target_never_carries_the_url_fragment() {
         ("https://up.example#private", "/"),
         ("https://up.example?x=1#private", "/?x=1"),
     ] {
-        assert_eq!(path_of(url), target);
+        assert_eq!(into_path(url.to_string()), target);
     }
 }
 
@@ -107,47 +116,69 @@ fn a_resolved_distrust_keeps_its_server_and_digest_in_the_call_log() {
         let (_, line) = refused(admit_trusted(
             &catalogue(),
             &json!(4),
-            Some(&params),
+            Some(&Raw::of(&params)),
             &no_header,
             &everyone,
             &mut |_| Trust::Verdict(code),
             &mut proceed,
         ));
         let line = line.expect("the refusal is logged");
-        assert_eq!(line.server, "fs");
+        assert_eq!(&*line.server, "fs");
         assert_eq!(line.tool_digest, "sha256:aa");
     }
 }
 
+/// The custom parameter headers an entry's annotations make of `arguments`.
+fn mirror_of(entry: &ToolEntry, arguments: &Value) -> Vec<(String, String)> {
+    let mut mirror = Vec::new();
+    crate::adapt::param_mirror(
+        entry.input_raw.as_ref(),
+        Some(&Raw::of(arguments)),
+        |suffix, text| {
+            mirror.push((
+                format!("mcp-param-{suffix}").to_ascii_lowercase(),
+                text.to_string(),
+            ));
+        },
+    );
+    mirror
+}
+
 #[test]
 fn invalid_custom_header_suffixes_are_refused_before_any_header_is_emitted() {
-    let mut entry = catalogue().tool("fs_read_file").unwrap().clone();
+    let mut entry = ToolEntry::clone(catalogue().tool("fs_read_file").unwrap());
     for suffix in ["", "bad name", "bad:header", "a\r\nX-Injected: 1"] {
-        entry.input_schema = Some(json!({"properties":{"value":{"x-mcp-header":suffix}}}));
+        entry.input_raw = Some(Raw::of(
+            &json!({"properties":{"value":{"x-mcp-header":suffix}}}),
+        ));
         assert!(
-            custom_param_mismatch(&entry, &json!({"value":"text"}), &|_| Some("text".into()))
-                .is_some()
+            custom_param_mismatch(&entry, &Raw::of(&json!({"value":"text"})), &|_| Some(
+                "text".into()
+            ))
+            .is_some()
         );
-        assert!(crate::adapt::param_mirror(
-            entry.input_schema.as_ref(),
-            Some(&json!({"value":"text"}))
-        )
-        .is_empty());
+        assert!(mirror_of(&entry, &json!({"value":"text"})).is_empty());
     }
-    entry.input_schema =
-        Some(json!({"properties":{"a":{"x-mcp-header":"Same"},"b":{"x-mcp-header":"same"}}}));
+    entry.input_raw = Some(Raw::of(
+        &json!({"properties":{"a":{"x-mcp-header":"Same"},"b":{"x-mcp-header":"same"}}}),
+    ));
+    assert!(custom_param_mismatch(
+        &entry,
+        &Raw::of(&json!({"a":"text","b":"text"})),
+        &|_| Some("text".into())
+    )
+    .is_some());
+    entry.input_raw = Some(Raw::of(
+        &json!({"properties":{"value":{"x-mcp-header":"Route"}}}),
+    ));
     assert!(
-        custom_param_mismatch(&entry, &json!({"a":"text","b":"text"}), &|_| Some(
+        custom_param_mismatch(&entry, &Raw::of(&json!({"value":"text"})), &|_| Some(
             "text".into()
         ))
-        .is_some()
-    );
-    entry.input_schema = Some(json!({"properties":{"value":{"x-mcp-header":"Route"}}}));
-    assert!(
-        custom_param_mismatch(&entry, &json!({"value":"text"}), &|_| Some("text".into())).is_none()
+        .is_none()
     );
     assert_eq!(
-        crate::adapt::param_mirror(entry.input_schema.as_ref(), Some(&json!({"value":"text"}))),
+        mirror_of(&entry, &json!({"value":"text"})),
         vec![("mcp-param-route".into(), "text".into())]
     );
 }

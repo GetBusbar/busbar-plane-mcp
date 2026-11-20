@@ -14,8 +14,10 @@ use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::{self, MigrateExpect, Pair, PlaneCase, PlaneIn};
 
-/// The canonical bag: one registration, in the current shape. Core writes `public_url` at D_PUBLIC_URL_PATH.
-const CANONICAL: &[u8] = br#"{"format": 2, "public_url": null, "servers": {"files": {"pin": {"mechanism": "cert_spki"}, "core_upstream": true}}}"#;
+/// The canonical bag: one registration, in the current shape, as an operator writes it. Core writes its own
+/// values (`public_url`, the caller-connection list) at the plane's declared paths before every open and
+/// refuses a config that already holds them, so the plane's CONFIG never carries them back.
+const CANONICAL: &[u8] = br#"{"format": 2, "servers": {"files": {"pin": {"mechanism": "cert_spki"}, "core_upstream": true}}}"#;
 
 /// What an operator wrote in 1.5.x: the `tools:` section, a registration carrying url and pin.
 const OLDER: &[u8] = br#"{"files": {"url": "https://mcp.example.com/mcp",
@@ -151,11 +153,11 @@ fn an_older_token_exchange_registration_hands_its_exchange_to_core() {
         &busbar_plane_mcp::PLUGIN,
         br#"{"fs": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"},
             "aud": "https://mcp.example.com",
-            "token_exchange": {"token_url": "https://as.example.com/token", "subject_token": "env:BUSBAR_TOKEN"}}}"#,
+            "token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}}}}"#,
         FakeNeeds::new(),
         MigrateExpect::Settled {
             config: Some(
-                br#"{"format": 2, "servers": {"fs": {"core_upstream": true, "exchanges_token": true, "pin": {"mechanism": "unpinned"}, "url": "https://mcp.example.com/mcp", "auth": {"token_exchange": {"token_url": "https://as.example.com/token", "subject_token": "env:BUSBAR_TOKEN", "resource": "https://mcp.example.com"}}}}}"#,
+                br#"{"format": 2, "servers": {"fs": {"core_upstream": true, "exchanges_token": true, "pin": {"mechanism": "unpinned"}, "url": "https://mcp.example.com/mcp", "auth": {"token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}, "resource": "https://mcp.example.com"}}}}}"#,
             ),
             core_cfg: &[],
         },
@@ -196,9 +198,8 @@ fn the_image_declares_only_its_own_registration_maps() {
     let paths: Vec<&str> = described
         .items
         .iter()
-        .filter_map(|(tag, bytes)| {
-            (*tag == 0x004D).then(|| std::str::from_utf8(bytes).expect("pointer text"))
-        })
+        .filter(|(tag, _)| *tag == busbar_plugin_abi::plane::tag::D_UPSTREAM_PATH)
+        .map(|(_, bytes)| std::str::from_utf8(bytes).expect("pointer text"))
         .collect();
     assert_eq!(paths, ["/servers/*"]);
 }

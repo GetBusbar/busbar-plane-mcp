@@ -9,7 +9,7 @@ use std::fmt;
 /// Why a server id or tool name was refused. Both arms are construction-time refusals: a malformed
 /// identity must never reach the point where it is compared against a grant.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NameError {
+pub enum NameError<'a> {
     /// A server id was empty, or a tool name was.
     Empty {
         /// Which name was empty: `server id` or `tool name`.
@@ -17,7 +17,7 @@ pub enum NameError {
     },
     /// A server id contained `_`, which would make `{server}_{tool}` ambiguous. See the module
     /// header: this is the separator-as-confused-deputy case, refused at the door.
-    ServerIdHasSeparator(String),
+    ServerIdHasSeparator(&'a str),
     /// A name carried a character that is not `[A-Za-z0-9_.-]`. Tool and server names travel in
     /// scope-grant values, header values and audit resources; a name carrying whitespace, a quote,
     /// a control character or a `/` is a name that renders differently depending on which of those
@@ -26,11 +26,11 @@ pub enum NameError {
         /// Which name was refused: `server id` or `tool name`.
         what: &'static str,
         /// The refused name, verbatim.
-        name: String,
+        name: &'a str,
     },
 }
 
-impl fmt::Display for NameError {
+impl fmt::Display for NameError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NameError::Empty { what } => write!(f, "an MCP {what} may not be empty"),
@@ -56,7 +56,7 @@ impl fmt::Display for NameError {
 const SEP: char = '_';
 
 /// `name` (a `what`) refused when empty or carrying a character outside `[A-Za-z0-9_.-]`.
-fn legal(what: &'static str, name: &str) -> Result<(), NameError> {
+fn legal<'a>(what: &'static str, name: &'a str) -> Result<(), NameError<'a>> {
     if name.is_empty() {
         return Err(NameError::Empty { what });
     }
@@ -64,10 +64,7 @@ fn legal(what: &'static str, name: &str) -> Result<(), NameError> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
     {
-        return Err(NameError::IllegalCharacter {
-            what,
-            name: name.to_string(),
-        });
+        return Err(NameError::IllegalCharacter { what, name });
     }
     Ok(())
 }
@@ -75,22 +72,22 @@ fn legal(what: &'static str, name: &str) -> Result<(), NameError> {
 /// A registered upstream MCP server's id. Validated at construction, so every later use is a
 /// comparison rather than a re-check.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ServerId(String);
+pub struct ServerId<'a>(&'a str);
 
-impl ServerId {
+impl<'a> ServerId<'a> {
     /// Validate `id` as a server id: non-empty, only `[A-Za-z0-9_.-]`, and no `_` separator.
-    pub fn new(id: &str) -> Result<Self, NameError> {
+    pub fn new(id: &'a str) -> Result<Self, NameError<'a>> {
         legal("server id", id)?;
         if id.contains(SEP) {
-            return Err(NameError::ServerIdHasSeparator(id.to_string()));
+            return Err(NameError::ServerIdHasSeparator(id));
         }
-        Ok(Self(id.to_string()))
+        Ok(Self(id))
     }
 }
 
-impl fmt::Display for ServerId {
+impl fmt::Display for ServerId<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.0)
     }
 }
 
@@ -100,28 +97,25 @@ impl fmt::Display for ServerId {
 /// never compare equal because their renderings collided, and the rendering is derived rather than
 /// stored so there is no second copy to drift.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ToolKey {
-    server: ServerId,
-    tool: String,
+pub struct ToolKey<'a> {
+    server: ServerId<'a>,
+    tool: &'a str,
 }
 
-impl ToolKey {
+impl<'a> ToolKey<'a> {
     /// Pair a validated server id with a tool name, refusing an empty or illegal tool name.
-    pub fn new(server: ServerId, tool: &str) -> Result<Self, NameError> {
+    pub fn new(server: ServerId<'a>, tool: &'a str) -> Result<Self, NameError<'a>> {
         legal("tool name", tool)?;
-        Ok(Self {
-            server,
-            tool: tool.to_string(),
-        })
+        Ok(Self { server, tool })
     }
 
     /// The tool half of the key, as the upstream names it.
-    pub fn tool(&self) -> &str {
-        &self.tool
+    pub fn tool(&self) -> &'a str {
+        self.tool
     }
 }
 
-impl fmt::Display for ToolKey {
+impl fmt::Display for ToolKey<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}{SEP}{}", self.server.0, self.tool)
     }

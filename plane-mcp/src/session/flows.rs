@@ -15,6 +15,7 @@ use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, W
 
 use super::{wait, Call, Stage};
 use crate::answer::STATUS_ACCEPTED;
+use crate::raw::Raw;
 use crate::revision::{self, Revision};
 use crate::sessions::{self, Arrival, Carriage, SessionRec, Step, Then};
 use crate::tool_arrival::Refusal;
@@ -24,12 +25,12 @@ use crate::Mcp;
 /// The handshake a session answer waits on: `initialize`, answered from the discovery document.
 #[derive(Debug)]
 struct Opening {
-    id: Value,
+    id: Raw,
     revision: Revision,
     /// A new session is opened for it (the endpoint), rather than the legacy session it arrived in.
     mint: bool,
-    /// The capabilities the client declared, kept on the session it opens.
-    caps: Option<Value>,
+    /// The capabilities the client declared, as written, kept on the session it opens.
+    caps: Option<Raw>,
 }
 
 /// A legacy stream held open: whether its poll timer is set.
@@ -45,8 +46,8 @@ pub(super) struct Ses {
     carriage: Carriage,
     header: Option<String>,
     then: Then,
-    /// The message the session record is being read for.
-    message: Option<Value>,
+    /// The message the session record is being read for, as written.
+    message: Option<Raw>,
     opening: Option<Opening>,
     /// The record was found and this is its message: answers are lowered into the revision's shape.
     serving: bool,
@@ -59,7 +60,26 @@ pub(super) struct Ses {
 }
 
 impl Ses {
-    fn new(h: &Host) -> Self {
+    /// A request in a session, as `progress_to` sees it (tests).
+    #[cfg(test)]
+    pub(super) fn in_session() -> Self {
+        Ses {
+            id: String::new(),
+            carriage: Carriage::Endpoint,
+            header: None,
+            then: Then::Message,
+            message: None,
+            opening: None,
+            serving: true,
+            to_mailbox: false,
+            salt: String::new(),
+            seq: 0,
+            now_ns: 0,
+            stream: None,
+        }
+    }
+
+    fn new(h: &Host, now_ns: u64) -> Self {
         Ses {
             id: String::new(),
             carriage: Carriage::Endpoint,
@@ -74,7 +94,7 @@ impl Ses {
                 .map(|b| sessions::hex(&b))
                 .unwrap_or_default(),
             seq: 0,
-            now_ns: h.now_ns(),
+            now_ns,
             stream: None,
         }
     }
@@ -95,6 +115,7 @@ impl Ses {
     pub(super) fn deliver(
         &mut self,
         out: &mut Out<'_>,
+        buf: &mut Vec<u8>,
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
@@ -104,12 +125,9 @@ impl Ses {
         }
         let key = sessions::mailbox_key(&self.id, self.now_ns, &self.salt, self.seq);
         self.seq = self.seq.saturating_add(1);
-        wire::store_caller(
-            out,
-            &key,
-            sessions::message_event(&body).as_bytes(),
-            sessions::MAILBOX_TTL_S,
-        )?;
+        sessions::message_event(&body, |event| {
+            wire::store_caller(out, buf, &key, event, sessions::MAILBOX_TTL_S)
+        })?;
         out.put_pod_tail(
             tag::SIGNAL,
             &SignalRec {
@@ -144,26 +162,27 @@ impl Call {
     }
 
     /// The id the message in hand carries, to echo in a refusal.
-    fn message_id(&self) -> Option<Value> {
-        self.ses
-            .as_ref()
-            .and_then(|s| s.message.as_ref())
-            .and_then(|m| m.get("id"))
-            .filter(|id| !id.is_null())
-            .cloned()
+    fn message_id(&self) -> Option<Raw> {
+        let message = self.ses.as_ref()?.message.as_ref()?.as_bytes();
+        let busbar_contract::spans::Resolved::Found(span) =
+            busbar_contract::spans::resolve_pointer(message, "/id")
+        else {
+            return None;
+        };
+        let id = span.of(message);
+        (id != b"null").then(|| Raw::of(&crate::codec::wire_json::parse(id).ok()))
     }
 }
 
 /// The refusal of a session that cannot serve this request.
-fn session_refusal(status: u32, id: Option<Value>) -> Refusal {
+fn session_refusal(status: u32, id: Option<Raw>) -> Refusal {
     if status == sessions::STATUS_BAD_REQUEST {
         Refusal {
             status,
             id,
             code: crate::codec::CODE_HEADER_MISMATCH,
-            message: crate::cold::text(
-                "The `MCP-Protocol-Version` header does not name this session's revision.",
-            ),
+            message: "The `MCP-Protocol-Version` header does not name this session's revision."
+                .into(),
             data: None,
         }
     } else {
@@ -171,7 +190,7 @@ fn session_refusal(status: u32, id: Option<Value>) -> Refusal {
             status: sessions::STATUS_NOT_FOUND,
             id,
             code: crate::codec::CODE_INVALID_REQUEST,
-            message: crate::cold::text("No such session: it is unknown, ended or expired."),
+            message: "No such session: it is unknown, ended or expired.".into(),
             data: None,
         }
     }
@@ -202,7 +221,7 @@ impl Mcp {
                 call.direct(
                     out,
                     sessions::STATUS_METHOD_NOT_ALLOWED,
-                    &crate::statement::method_not_allowed_body(),
+                    crate::statement::method_not_allowed_body(),
                 )?;
             }
             Arrival::Unknown => {
@@ -210,7 +229,7 @@ impl Mcp {
                     .as_ref()
                     .and_then(|v| v.get("id"))
                     .filter(|id| !id.is_null())
-                    .cloned();
+                    .map(Raw::of);
                 call.direct(
                     out,
                     sessions::STATUS_NOT_FOUND,
@@ -220,16 +239,16 @@ impl Mcp {
             Arrival::Rejected(refusal) => call.refuse(out, &refusal)?,
             Arrival::Notice => call.direct(out, STATUS_ACCEPTED, &[])?,
             Arrival::Open { id, requested } => {
-                let mut ses = Ses::new(h);
+                let mut ses = Ses::new(h, call.wall_ns);
                 ses.opening = Some(Opening {
-                    id,
+                    id: Raw::of(&id),
                     revision: revision::negotiate(requested.as_deref()),
                     mint: true,
                     caps: value
                         .as_ref()
                         .and_then(|v| json::pointer(v, "/params/capabilities"))
                         .filter(|c| c.is_object())
-                        .cloned(),
+                        .map(Raw::of),
                 });
                 call.ses = Some(ses);
                 self.gather_open(h, call, out)?;
@@ -241,12 +260,15 @@ impl Mcp {
                 header,
                 then,
             } => {
-                let mut ses = Ses::new(h);
+                let mut ses = Ses::new(h, call.wall_ns);
                 ses.id = id;
                 ses.carriage = carriage;
                 ses.header = header;
                 ses.then = then;
-                ses.message.clone_from(value);
+                ses.message = value.as_ref().map(Raw::of);
+                // The session id is the anonymous caller's caller reference: its records are
+                // looked up under it (a foreign or guessed id finds nothing: 404).
+                wire::handle(out, &ses.id)?;
                 wire::lookup_caller(out, &sessions::session_key(&ses.id))?;
                 call.ses = Some(ses);
                 call.stage = Stage::Session;
@@ -280,12 +302,8 @@ impl Mcp {
             return Ok(());
         };
         let entitled = s.entitled.clone();
-        let admit = move |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                entitled.get(key).copied().unwrap_or(false)
-            })
-        };
-        let discovery = crate::answer::discover(&self.catalogue, &Value::new(), &admit);
+        let admit = move |kind: &str, name: &str| super::granted(&entitled, kind, name);
+        let discovery = crate::answer::discover(&self.catalogue, &Raw::null(), &admit);
         let Some(body) = sessions::initialize_answer(&opening.id, &discovery, opening.revision)
         else {
             return Self::unavailable(s, out, Some(opening.id));
@@ -299,8 +317,10 @@ impl Mcp {
         let id = sessions::hex(&raw);
         let mut rec = SessionRec::new(opening.revision, false);
         rec.caps = opening.caps;
+        wire::handle(out, &id)?;
         wire::store_caller(
             out,
+            &mut s.scratch,
             &sessions::session_key(&id),
             &rec.encode(),
             sessions::SESSION_TTL_S,
@@ -322,12 +342,12 @@ impl Mcp {
     }
 
     /// A session that could not be opened.
-    fn unavailable(s: &mut Call, out: &mut Out<'_>, id: Option<Value>) -> Result<(), Fail> {
+    fn unavailable(s: &mut Call, out: &mut Out<'_>, id: Option<Raw>) -> Result<(), Fail> {
         let refusal = Refusal {
             status: 503,
             id,
             code: crate::codec::CODE_INTERNAL,
-            message: crate::cold::text("A session could not be opened."),
+            message: "A session could not be opened.".into(),
             data: None,
         };
         s.refuse(out, &refusal)
@@ -362,8 +382,10 @@ impl Mcp {
         };
         let id = sessions::hex(&raw);
         let rec = SessionRec::new(Revision::R2024_11_05, true);
+        wire::handle(out, &id)?;
         wire::store_caller(
             out,
+            &mut call.scratch,
             &sessions::session_key(&id),
             &rec.encode(),
             sessions::SESSION_TTL_S,
@@ -378,7 +400,7 @@ impl Mcp {
         out.put_pair(generic::PAIR, "content-type", b"text/event-stream")?;
         out.put_pair(generic::PAIR, "cache-control", b"no-cache")?;
         let mount = req.path.get().split('?').next().unwrap_or_default();
-        out.put(tag::BODY, sessions::opening_event(mount, &id).as_bytes())?;
+        sessions::opening_event(mount, &id, |event| out.put(tag::BODY, event))?;
         out.put_pod_tail(
             tag::DETACH,
             &DetachRec {
@@ -395,7 +417,7 @@ impl Mcp {
             },
         )?;
         self.stream_adopt(call, slot, id.clone(), h.mono_ns());
-        let mut ses = Ses::new(h);
+        let mut ses = Ses::new(h, call.wall_ns);
         ses.id = id;
         ses.stream = Some(Stream { armed: true });
         call.ses = Some(ses);
@@ -496,6 +518,7 @@ impl Mcp {
         let legacy = rec.legacy;
         wire::store_caller(
             out,
+            &mut s.scratch,
             &sessions::session_key(&id),
             &rec.encode(),
             sessions::SESSION_TTL_S,
@@ -510,7 +533,7 @@ impl Mcp {
                 s.serve(legacy);
                 if let Some(ses) = s.ses.as_mut() {
                     ses.opening = Some(Opening {
-                        id,
+                        id: Raw::of(&id),
                         revision,
                         mint: false,
                         caps: None,
@@ -523,9 +546,11 @@ impl Mcp {
                 let mut rec = rec;
                 match sessions::state_verb(&mut rec, &id, &method, params.as_ref()) {
                     Ok(body) => {
+                        let key = sessions::session_key(&ses_id(s));
                         wire::store_caller(
                             out,
-                            &sessions::session_key(&ses_id(s)),
+                            &mut s.scratch,
+                            &key,
                             &rec.encode(),
                             sessions::SESSION_TTL_S,
                         )?;
@@ -544,7 +569,7 @@ impl Mcp {
                 if let Some(caps) = rec.caps.as_ref() {
                     sessions::with_session_caps(&mut value, caps);
                 }
-                self.dispatch_in_session(h, s, value, out)
+                self.dispatch_in_session(h, s, &Raw::of(&value), out)
             }
         }
     }
@@ -555,23 +580,28 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        value: Value,
+        message: &Raw,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        s.fields.retain(|(name, _)| !name.starts_with("mcp-"));
-        if value.get("method").and_then(Value::as_str) == Some(crate::codec::METHOD_TOOLS_CALL) {
-            let schema = json::pointer(&value, "/params/name")
-                .and_then(Value::as_str)
-                .and_then(|name| self.catalogue.tool(name))
-                .and_then(|entry| entry.input_schema.clone());
-            for (name, text) in crate::adapt::param_mirror(
-                schema.as_ref(),
-                json::pointer(&value, "/params/arguments"),
-            ) {
-                s.fields.push((crate::cold::lower(&name), text));
-            }
+        s.fields.truncate(s.mirrored_at);
+        if message.text_at("/method").as_deref() == Some(crate::codec::METHOD_TOOLS_CALL) {
+            let name = message.text_at("/params/name");
+            let schema = name
+                .and_then(|name| self.catalogue.tool(&name))
+                .and_then(|entry| entry.input_raw.as_ref());
+            crate::adapt::param_mirror(
+                schema,
+                message.at("/params/arguments").as_ref(),
+                |suffix, text| {
+                    let mut name = crate::cold::owned!("mcp-param-{suffix}");
+                    name.make_ascii_lowercase();
+                    let mut value = String::new();
+                    crate::client::jsonrpc::write_sentinel(&mut value, text);
+                    s.fields.push((name, value));
+                },
+            );
         }
-        self.proceed(h, s, Some(value), out)
+        self.proceed(h, s, Some(message), out)
     }
 
     /// Core's pieces for a held legacy stream: a signal or the timer reads the mailbox, the mailbox's

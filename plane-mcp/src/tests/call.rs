@@ -4,7 +4,7 @@
 //! The relayed call, pure: admission in the engine's order and words, the request the client
 //! dialect builds, and the far end's answer settled.
 
-use busbar_contract::json::{json, Value};
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::ask::tests::Plain;
@@ -23,7 +23,7 @@ fn admit_call(
     admit_trusted(
         catalogue,
         id,
-        params,
+        params.map(Raw::of).as_ref(),
         header,
         admit,
         &mut |_| Trust::Verdict(DISTRUST_NONE),
@@ -41,7 +41,7 @@ fn settle_call(
     round: u32,
 ) -> Settled {
     let sent = crate::client::jsonrpc::dispatch_request_id(round);
-    settle_call_as(admitted, def, status, raw, sse, round, sent)
+    settle_call_as(admitted, def, status, raw, sse, round, &sent)
 }
 
 /// The http continuation (`inputResponses` and `requestState`) judged as the door judges it.
@@ -83,11 +83,12 @@ fn proceed(_: &ToolEntry, _: &str) -> crate::ask::AskDecision {
 
 /// Busbar's own exchange completed with `p`'s `inputResponses` as every round's answers.
 fn answering(p: &Value) -> impl FnMut(&ToolEntry, &str) -> crate::ask::AskDecision {
-    let answers = p
-        .get("inputResponses")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let answers = crate::raw::Raw::of(
+        &p.get("inputResponses")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+    );
     move |_: &ToolEntry, _: &str| crate::ask::AskDecision::Answered(answers.clone())
 }
 
@@ -123,7 +124,7 @@ fn a_call_with_no_name_is_malformed_and_logged_with_no_tool() {
     assert_eq!(r.message, "`params.name` is required and must be a string.");
     let line = line.expect("logged");
     assert_eq!(
-        (line.tool.as_str(), line.reason.as_str()),
+        (&*line.tool, line.reason.as_str()),
         ("", "malformed_params")
     );
     assert_eq!(
@@ -198,7 +199,7 @@ fn an_unknown_and_an_ungranted_tool_read_the_same_and_log_apart() {
 
 #[test]
 fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
-    let cases: [(Trust, Option<(u32, &str)>); 8] = [
+    let cases: [(Trust, Option<(u32, &str)>); 7] = [
         (Trust::Verdict(super::DISTRUST_NONE), None),
         (
             Trust::Verdict(super::DISTRUST_UNKNOWN_ITEM),
@@ -224,27 +225,26 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             Trust::Verdict(u64::from(busbar_plugin_abi::plane::DISTRUST_UNKNOWN)),
             Some((403, "not_serving")),
         ),
-        (
-            Trust::Unreached("down".to_string()),
-            Some((200, "upstream_failed")),
-        ),
     ];
     for (trust, want) in cases {
         let mut asked = Vec::new();
         let admission = admit_trusted(
             &catalogue(),
             &json!(1),
-            Some(&params("fs_draft", json!({}))),
+            Some(&Raw::of(&params("fs_draft", json!({})))),
             &no_header,
             &everyone,
             &mut |entry: &ToolEntry| {
                 asked.push((entry.server.clone(), entry.tool.clone()));
-                trust.clone()
+                trust
             },
             &mut proceed,
         );
         assert_eq!(
-            asked,
+            asked
+                .iter()
+                .map(|(s, t)| (s.to_string(), t.clone()))
+                .collect::<Vec<_>>(),
             [("fs".to_string(), "draft".to_string())],
             "the verdict is asked once, of the called tool's registration and trust key"
         );
@@ -252,19 +252,14 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             None => {
                 go(admission);
             }
-            Some((200, reason)) => match admission {
-                Admission::Unreached(body, line) => {
-                    let body: Value = busbar_contract::json::parse(&body).expect("json");
-                    assert_eq!(body["result"]["isError"], json!(true), "a tool error");
-                    assert_eq!(line.reason, reason);
-                    assert_eq!(line.outcome, "refused", "never sent");
-                }
-                other => panic!("the unreached call is a tool error: {other:?}"),
-            },
             Some((status, reason)) => {
                 let (r, line) = refused(admission);
                 assert_eq!(r.status, status, "{trust:?}");
-                assert_eq!(r.data, Some(json!({ "reason": reason })), "{trust:?}");
+                assert_eq!(
+                    r.data,
+                    Some(crate::raw::Raw::of(&json!({ "reason": reason }))),
+                    "{trust:?}"
+                );
                 assert_eq!(line.expect("logged").reason, reason, "{trust:?}");
             }
         }
@@ -278,7 +273,7 @@ fn the_verdict_is_asked_only_after_the_grants() {
     let (r, _) = refused(admit_trusted(
         &catalogue(),
         &json!(1),
-        Some(&params("fs_draft", json!({}))),
+        Some(&Raw::of(&params("fs_draft", json!({})))),
         &no_header,
         &|_, _| false,
         &mut |_| panic!("the kernel is asked about an ungranted call"),
@@ -310,11 +305,7 @@ fn a_mirrored_parameter_must_agree_with_the_body() {
         "a header mismatch is malformed, never audited"
     );
     assert_eq!(
-        (
-            line.server.as_str(),
-            line.tool.as_str(),
-            line.tool_digest.as_str()
-        ),
+        (&*line.server, &*line.tool, line.tool_digest.as_str()),
         ("fs", "fs_read_file", "sha256:aa")
     );
     let wrong = |name: &str| (name == "mcp-param-path").then(|| "/b".to_string());
@@ -338,7 +329,7 @@ fn a_mirrored_parameter_must_agree_with_the_body() {
         &everyone,
         &mut proceed,
     ));
-    assert_eq!(a.arguments, json!({ "path": "/a" }));
+    assert_eq!(a.arguments.to_value(), json!({ "path": "/a" }));
     assert_eq!(a.progress_token, None);
 }
 
@@ -383,7 +374,7 @@ fn an_answer_binds_only_what_was_asked_and_never_a_sent_argument() {
         &everyone,
         &mut answering(&answered),
     ));
-    assert_eq!(a.arguments, json!({ "ok": true }));
+    assert_eq!(a.arguments.to_value(), json!({ "ok": true }));
     let smuggled = json!({ "name": "fs_confirm", "arguments": {}, "inputResponses": { "amount": 1 }, "_meta": {} });
     let (r, line) = refused(admit_call(
         &cat,
@@ -434,7 +425,8 @@ fn the_hosts_verdict_decides_an_argument_url() {
         Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
     }));
     assert_eq!(
-        a.arguments, arguments,
+        a.arguments.to_value(),
+        arguments,
         "admitted, the arguments are sent as they came"
     );
     asked.sort();
@@ -455,7 +447,12 @@ fn the_hosts_verdict_decides_an_argument_url() {
         })
     }));
     assert_eq!((r.status, r.code), (403, crate::codec::CODE_REFUSED));
-    assert_eq!(r.data, Some(json!({ "reason": "tool_argument_refused" })));
+    assert_eq!(
+        r.data,
+        Some(crate::raw::Raw::of(
+            &json!({ "reason": "tool_argument_refused" })
+        ))
+    );
     assert!(
         r.message.starts_with("tool argument /fetch carries a URL"),
         "{}",
@@ -495,12 +492,40 @@ fn admitted() -> AdmittedCall {
     ))
 }
 
+/// A call is admitted onto the catalogue's own entry: the tool's schemas are held once, by the
+/// catalogue, however many calls are in flight and however often a call hands its admission on.
+#[test]
+fn an_admitted_call_shares_the_catalogues_entry_and_copies_no_schema() {
+    let catalogue = catalogue();
+    let right = |name: &str| (name == "mcp-param-path").then(|| "/a".to_string());
+    let call = go(admit_call(
+        &catalogue,
+        &json!(7),
+        Some(&params("fs_read_file", json!({ "path": "/a" }))),
+        &right,
+        &everyone,
+        &mut proceed,
+    ));
+    let listed = catalogue.tool("fs_read_file").expect("approved");
+    assert!(
+        std::sync::Arc::ptr_eq(&call.entry, listed),
+        "the call's entry is the catalogue's allocation, not a copy of it"
+    );
+    let handed_on = std::sync::Arc::new(call);
+    let kept = handed_on.clone();
+    assert!(
+        std::sync::Arc::ptr_eq(&handed_on, &kept)
+            && std::ptr::eq(kept.arguments.as_bytes(), handed_on.arguments.as_bytes()),
+        "a step that takes the admission takes a count of it: the arguments stay one buffer"
+    );
+}
+
 #[test]
 fn the_request_is_the_dialect_builders_at_the_members_path() {
     let section = section();
     let def = section.servers.get("fs").expect("registered");
-    let o = outbound(&admitted(), "fs", def, 0, None).expect("reachable");
-    assert_eq!((o.verb, o.target.as_str()), ("POST", "/fs"));
+    let o = outbound(&admitted(), "fs", def, &def.url, 0, None).expect("reachable");
+    assert_eq!((o.verb, &*o.target), ("POST", "/fs"));
     let body: Value = busbar_contract::json::parse(&o.body).expect("json");
     assert_eq!(
         body["params"]["name"],
@@ -515,8 +540,8 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
         "nothing is advertised the caller could not answer"
     );
     let mut declaring = admitted();
-    declaring.capabilities = json!({ "roots": {}, "sampling": {} });
-    let o = outbound(&declaring, "fs", def, 0, None).expect("reachable");
+    declaring.capabilities = crate::raw::Raw::of(&json!({ "roots": {}, "sampling": {} }));
+    let o = outbound(&declaring, "fs", def, &def.url, 0, None).expect("reachable");
     let body: Value = busbar_contract::json::parse(&o.body).expect("json");
     assert_eq!(
         body["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
@@ -534,10 +559,10 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
 
 #[test]
 fn the_target_is_the_urls_path_and_query() {
-    assert_eq!(path_of("https://h.example"), "/");
-    assert_eq!(path_of("https://h.example/a/b"), "/a/b");
-    assert_eq!(path_of("https://h.example/a?x=1"), "/a?x=1");
-    assert_eq!(path_of("https://h.example?x=1"), "/?x=1");
+    assert_eq!(into_path("https://h.example".to_string()), "/");
+    assert_eq!(into_path("https://h.example/a/b".to_string()), "/a/b");
+    assert_eq!(into_path("https://h.example/a?x=1".to_string()), "/a?x=1");
+    assert_eq!(into_path("https://h.example?x=1".to_string()), "/?x=1");
 }
 
 #[test]
@@ -733,7 +758,8 @@ fn a_granted_roots_ask_is_relayed_to_the_caller_as_it_came() {
             );
             let sent: Value = busbar_contract::json::parse_str(far).expect("json");
             assert_eq!(
-                result, sent["result"],
+                result.to_value(),
+                sent["result"],
                 "the upstream's result, byte for byte"
             );
         }
@@ -760,7 +786,8 @@ fn a_granted_sampling_ask_is_relayed_to_the_caller_unchanged() {
             assert_eq!(child, None);
             let sent: Value = busbar_contract::json::parse_str(far).expect("json");
             assert_eq!(
-                result, sent["result"],
+                result.to_value(),
+                sent["result"],
                 "the upstream's sampling ask, byte for byte"
             );
         }
@@ -828,21 +855,24 @@ fn the_round_cap_bites_before_the_grant_is_read() {
 #[test]
 fn a_result_still_carrying_an_ask_is_refused_at_the_terminal_check() {
     assert_eq!(
-        upstream_ask_field(&json!({ "requestState": "x" })),
+        upstream_ask_field(br#"{"requestState":"x"}"#),
         Some("requestState")
     );
-    assert_eq!(upstream_ask_field(&json!({ "content": [] })), None);
+    assert_eq!(upstream_ask_field(br#"{"content":[]}"#), None);
 }
 
 #[test]
 fn a_tasks_verb_is_gated_then_names_no_task_of_this_callers() {
-    let undeclared = task_verb(&json!(1), Some(&json!({ "taskId": "t", "_meta": {} })));
+    let undeclared = task_verb(
+        &json!(1),
+        Some(&Raw::of(&json!({ "taskId": "t", "_meta": {} }))),
+    );
     assert_eq!(
         undeclared.code,
         crate::codec::CODE_MISSING_CLIENT_CAPABILITY
     );
     let meta = json!({ crate::codec::META_CLIENT_CAPABILITIES: { "extensions": { TASKS_EXTENSION_ID: {} } } });
-    let no_id = task_verb(&json!(1), Some(&json!({ "_meta": meta })));
+    let no_id = task_verb(&json!(1), Some(&Raw::of(&json!({ "_meta": meta }))));
     assert_eq!(
         (no_id.status, no_id.code),
         (400, crate::codec::CODE_INVALID_PARAMS)
@@ -851,7 +881,10 @@ fn a_tasks_verb_is_gated_then_names_no_task_of_this_callers() {
         no_id.message,
         "`params.taskId` is required and must be a string."
     );
-    let unknown = task_verb(&json!(1), Some(&json!({ "taskId": "t", "_meta": meta })));
+    let unknown = task_verb(
+        &json!(1),
+        Some(&Raw::of(&json!({ "taskId": "t", "_meta": meta }))),
+    );
     assert_eq!(
         unknown.message,
         "No task with that `taskId` exists for this caller."
@@ -865,15 +898,13 @@ fn a_tasks_verb_is_gated_then_names_no_task_of_this_callers() {
 fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
     let body = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fs_read","arguments":{"path":"/secret"},"_meta":{"k":"v"}}}"#;
     let request = || busbar_contract::json::parse_value(body).unwrap();
+    let params = || Raw::of(&request()["params"]);
     let args = |rewrite: busbar_contract::json::Value| {
-        let mut v = request();
-        rewritten(&mut v, &busbar_contract::json::to_vec(&rewrite).unwrap()).map(|()| {
-            assert_eq!(
-                v["params"]["_meta"],
-                busbar_contract::json::json!({ "k": "v" })
-            );
-            assert_eq!(v["id"], 7);
-            v["params"]["arguments"].clone()
+        rewritten(&params(), &busbar_contract::json::to_vec(&rewrite).unwrap()).map(|p| {
+            let v = p.to_value();
+            assert_eq!(v["_meta"], busbar_contract::json::json!({ "k": "v" }));
+            assert_eq!(v["name"], "fs_read");
+            v["arguments"].clone()
         })
     };
     let object = busbar_contract::json::json!({ "path": "/x" });
@@ -909,19 +940,18 @@ fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
         None
     );
     assert_eq!(args(busbar_contract::json::json!({ "tools": [] })), None);
-    let mut untouched = request();
-    assert_eq!(rewritten(&mut untouched, b"not json"), None);
-    assert_eq!(untouched, request());
-
-    let mut list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+    assert_eq!(rewritten(&params(), b"not json"), None);
+    // A call that named no `arguments` gains them, and `params` is written in key order.
+    let bare = Raw::of(&json!({ "name": "fs_read" }));
+    let set = rewritten(
+        &bare,
+        br#"{"messages":[{"role":"user","content":{"path":"/x"}}]}"#,
+    )
+    .expect("the arguments are set");
     assert_eq!(
-        rewritten(
-            &mut list,
-            br#"{"messages":[{"role":"user","content":{"path":"/x"}}]}"#
-        ),
-        None
+        set.as_text(),
+        r#"{"arguments":{"path":"/x"},"name":"fs_read"}"#
     );
-    assert_eq!(list["params"], json!({}));
 }
 
 /// THE AUDIT ROW OF BUSBAR'S OWN ASK (SEAM-L(k)): an ask of the caller is `mcp.caller_ask` applied on
@@ -929,7 +959,7 @@ fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
 #[test]
 fn an_ask_of_the_caller_and_a_task_are_audited_in_the_engines_words() {
     let mut ask = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Ask {
-        asks: Vec::new(),
+        round: 0,
         request_state: "s".to_string(),
     };
     let line = match admit_call(
@@ -1213,8 +1243,9 @@ const TWO_ROUNDS: &str = r#"{"fs": {"url": "https://mcp.example/fs", "pin": {"me
 /// `p` admitted with busbar's own ask decided over `seal`, as the door decides it.
 fn admit_asking(cat: &Catalogue, seal: &mut Plain, p: &Value) -> Admission {
     let mut ask = |entry: &ToolEntry, sent_digest: &str| {
+        let responses = p.get("inputResponses").map(crate::raw::Raw::of);
         let retry = crate::ask::Retry {
-            responses: p.get("inputResponses"),
+            responses: responses.as_ref(),
             state: p.get("requestState").and_then(Value::as_str),
         };
         let bind = crate::ask::Bind {
@@ -1228,7 +1259,7 @@ fn admit_asking(cat: &Catalogue, seal: &mut Plain, p: &Value) -> Admission {
         crate::ask::decide(
             &entry.ask_caller,
             3,
-            &json!({ "elicitation": {} }),
+            &crate::raw::Raw::of(&json!({ "elicitation": {} })),
             retry,
             bind,
             sent_digest,
@@ -1270,7 +1301,7 @@ fn a_two_round_exchange_goes_out_with_every_rounds_answers() {
     last["requestState"] = json!(s1);
     let a = go(admit_asking(&cat, &mut seal, &last));
     assert_eq!(
-        a.arguments,
+        a.arguments.to_value(),
         json!({
             "amount": 5,
             "confirm": { "action": "accept" },
@@ -1301,13 +1332,13 @@ fn a_relayed_asks_retry_goes_out_with_busbars_own_answers_merged_again() {
         &mut relayed,
     ));
     assert_eq!(
-        a.arguments,
+        a.arguments.to_value(),
         json!({ "n": 1, "ok": true }),
         "the retry must be the same request as the first call: busbar's own answer is merged again"
     );
     let relay = a.relay.expect("the relayed retry");
     assert_eq!(
-        relay.continuation["inputResponses"],
+        relay.continuation.to_value()["inputResponses"],
         json!({ "u": { "action": "accept" } }),
         "the caller's answers go to the upstream, not into the arguments"
     );
@@ -1364,9 +1395,13 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
         &everyone,
         &mut answering(&first),
     ));
-    assert_eq!(sent.arguments, json!({ "n": 1, "ok": true }));
+    assert_eq!(sent.arguments.to_value(), json!({ "n": 1, "ok": true }));
     let answers = own_answers(&sent);
-    assert_eq!(answers, json!({ "ok": true }).as_object().cloned());
+    assert_eq!(
+        answers.as_ref().map(Raw::as_text),
+        Some(r#"{"ok":true}"#),
+        "busbar's own answers, as written"
+    );
     let leg = crate::ask::UpstreamLeg {
         member: "fs".to_owned(),
         state: None,
@@ -1473,10 +1508,7 @@ fn entry_with_schema(schema: &Value) -> ToolEntry {
     let section =
         crate::statement::test_support::read_tools_section(section.to_string().as_bytes())
             .expect("the section reads");
-    Catalogue::build(1, &section)
-        .tool("s_t")
-        .expect("approved")
-        .clone()
+    ToolEntry::clone(Catalogue::build(1, &section).tool("s_t").expect("approved"))
 }
 
 /// M1-7: an `x-mcp-header` may annotate an integer or a boolean. The body's value is rendered as
@@ -1497,18 +1529,20 @@ fn an_integer_or_boolean_annotated_argument_is_compared_as_the_header_renders_it
     };
     let args = json!({"count": 42, "dry": true});
     assert_eq!(
-        custom_param_mismatch(&entry, &args, &headers("42", "true")),
+        custom_param_mismatch(&entry, &Raw::of(&args), &headers("42", "true")),
         None,
         "the header mirrors the body"
     );
-    assert!(custom_param_mismatch(&entry, &args, &headers("41", "true"))
-        .is_some_and(|m| m.contains("does not match")));
     assert!(
-        custom_param_mismatch(&entry, &args, &headers("42", "false"))
+        custom_param_mismatch(&entry, &Raw::of(&args), &headers("41", "true"))
             .is_some_and(|m| m.contains("does not match"))
     );
     assert!(
-        custom_param_mismatch(&entry, &args, &no_header).is_some(),
+        custom_param_mismatch(&entry, &Raw::of(&args), &headers("42", "false"))
+            .is_some_and(|m| m.contains("does not match"))
+    );
+    assert!(
+        custom_param_mismatch(&entry, &Raw::of(&args), &no_header).is_some(),
         "a body that sets an annotated integer must carry its header"
     );
 }
@@ -1525,11 +1559,11 @@ fn a_nested_annotated_argument_is_compared_with_its_header() {
     let args = json!({"opts": {"region": "a"}});
     let wrong = |name: &str| (name == "mcp-param-region").then(|| "b".to_string());
     assert!(
-        custom_param_mismatch(&entry, &args, &wrong).is_some(),
+        custom_param_mismatch(&entry, &Raw::of(&args), &wrong).is_some(),
         "a nested annotated argument the header disagrees with is refused"
     );
     let right = |name: &str| (name == "mcp-param-region").then(|| "a".to_string());
-    assert_eq!(custom_param_mismatch(&entry, &args, &right), None);
+    assert_eq!(custom_param_mismatch(&entry, &Raw::of(&args), &right), None);
 }
 
 /// M1-9: the relayed request mirrors every annotated argument into its `Mcp-Param-*` header, as a
@@ -1538,7 +1572,7 @@ fn a_nested_annotated_argument_is_compared_with_its_header() {
 fn the_relayed_request_mirrors_its_annotated_arguments() {
     let section = section();
     let def = section.servers.get("fs").expect("registered");
-    let o = outbound(&admitted(), "fs", def, 0, None).expect("reachable");
+    let o = outbound(&admitted(), "fs", def, &def.url, 0, None).expect("reachable");
     assert!(
         o.fields
             .contains(&("mcp-param-path".to_string(), "/a".to_string())),
@@ -1623,6 +1657,8 @@ fn a_temperature_that_is_not_a_number_is_refused_naming_that() {
     );
 }
 
+#[path = "released.rs"]
+mod released;
 #[path = "reported_calls.rs"]
 mod reported;
 
@@ -1643,10 +1679,12 @@ fn incomplete_sse_events_are_discarded_and_bare_data_is_a_field() {
 fn relayed_input_responses_are_destination_judged() {
     let mut call = admitted();
     call.relay = Some(Box::new(RelayedRetry {
-        member: call.entry.server.clone(),
+        member: call.entry.server.to_string(),
         round: 1,
         child: None,
-        continuation: json!({"inputResponses":{"answer":"http://169.254.169.254/"}}),
+        continuation: crate::raw::Raw::of(
+            &json!({"inputResponses":{"answer":"http://169.254.169.254/"}}),
+        ),
     }));
     let mut seen = false;
     let checked = judge_arguments(Admission::Go(call), &mut |_, host| {
@@ -1672,8 +1710,10 @@ fn unknown_tool_uses_invalid_params_without_disclosing_existence() {
 
 #[test]
 fn completed_result_with_an_ask_keeps_the_executed_audit_outcome() {
-    let value = json!({"resultType":"complete", "inputRequests":{}});
-    let (status, body, line) = answer_of(completed(&admitted(), &value, b"{}"));
+    let (status, body, line) = answer_of(completed(
+        &admitted(),
+        br#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"complete","inputRequests":{}}}"#,
+    ));
     assert_eq!(status, STATUS_FORBIDDEN);
     assert_eq!(body["error"]["data"]["reason"], "ask_not_proxied");
     assert_eq!(line.reason, "ask_not_proxied");
@@ -1685,11 +1725,9 @@ fn completed_result_with_an_ask_keeps_the_executed_audit_outcome() {
 
 #[test]
 fn a_malformed_final_rewrite_does_not_fall_back_to_an_earlier_object() {
-    let mut request = json!({"method":"tools/call","params":{"arguments":{"original":true}}});
-    let original = request.clone();
+    let params = Raw::of(&json!({"arguments":{"original":true}}));
     let rewrite = br#"{"messages":[{"content":{"allowed":true}},{"content":"invalid JSON"}]}"#;
-    assert_eq!(rewritten(&mut request, rewrite), None);
-    assert_eq!(request, original);
+    assert_eq!(rewritten(&params, rewrite), None);
 }
 
 #[test]
@@ -1712,13 +1750,19 @@ fn initial_upstream_input_responses_remain_untrusted_data() {
             call.relay.is_none(),
             "initial data creates no relay authority"
         );
-        assert_eq!(call.arguments, json!({}), "answers are never arguments");
-        let wire = outbound(&call, "fs", &section().servers["fs"], 0, None).unwrap();
+        assert_eq!(
+            call.arguments.to_value(),
+            json!({}),
+            "answers are never arguments"
+        );
+        let section = section();
+        let fs = &section.servers["fs"];
+        let wire = outbound(&call, "fs", fs, &fs.url, 0, None).unwrap();
         let body: Value = busbar_contract::json::parse(&wire.body).unwrap();
         assert_eq!(body["params"]["inputResponses"], responses);
         assert!(body["params"].get("requestState").is_none());
         let retry = json!({"inputResponses":{"other":true},"requestState":"upstream-state"});
-        let wire = outbound(&call, "fs", &section().servers["fs"], 1, Some(&retry)).unwrap();
+        let wire = outbound(&call, "fs", fs, &fs.url, 1, Some(&Raw::of(&retry))).unwrap();
         let body: Value = busbar_contract::json::parse(&wire.body).unwrap();
         assert_eq!(body["params"]["inputResponses"], retry["inputResponses"]);
         assert_eq!(body["params"]["requestState"], retry["requestState"]);
@@ -1762,8 +1806,8 @@ fn initial_upstream_input_responses_refuse_malformed_maps_and_nested_destination
 #[test]
 fn invalid_initial_upstream_answer_is_reasked_without_a_completed_tool_error() {
     let mut admitted = admitted();
-    admitted.initial_input_responses = Some(json!({"user_name":12345}));
-    admitted.capabilities = json!({"elicitation":{"form":{}}});
+    admitted.initial_input_responses = Some(crate::raw::Raw::of(&json!({"user_name":12345})));
+    admitted.capabilities = crate::raw::Raw::of(&json!({"elicitation":{"form":{}}}));
     let mut def = section().servers["fs"].clone();
     def.grants.elicitation = true;
     let far = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"user_name":{"method":"elicitation/create","params":{"mode":"form","message":"What is your name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}"#;
@@ -1772,6 +1816,7 @@ fn invalid_initial_upstream_answer_is_reasked_without_a_completed_tool_error() {
         panic!("a fresh upstream challenge must be relayed, not completed: {settled:?}");
     };
     assert_eq!(round, 0);
+    let result = result.to_value();
     assert_eq!(result["resultType"], "input_required");
     assert_eq!(
         result["inputRequests"]["user_name"]["method"],
@@ -1789,7 +1834,7 @@ fn invalid_initial_upstream_answer_is_reasked_without_a_completed_tool_error() {
 fn a_relayed_answer_is_the_contracts_envelope_byte_for_byte() {
     fn oracle(id: &Value, value: &Value, body: &[u8]) -> Vec<u8> {
         let Some(sent) = result_bytes(body) else {
-            return complete(id, value.clone());
+            return crate::catalogue::complete(id, value.clone());
         };
         let result = match sent.trim_start().strip_prefix('{') {
             Some(members) if value.get("resultType").is_none() => {
@@ -1832,7 +1877,7 @@ fn a_relayed_answer_is_the_contracts_envelope_byte_for_byte() {
             .and_then(|v| v.get("result").cloned())
             .unwrap_or_default();
         for id in &ids {
-            let ours = relayed(id, &value, body);
+            let ours = relayed(&Raw::of(id), body);
             assert_eq!(
                 ours,
                 oracle(id, &value, body),
@@ -1856,8 +1901,8 @@ fn schema_plan_built_once_per_generation() {
     }});
     let call = |entry: &ToolEntry| {
         let mut call = admitted();
-        call.entry = entry.clone();
-        call.arguments = json!({"x-a": "v", "y-b": "w"});
+        call.entry = std::sync::Arc::new(entry.clone());
+        call.arguments = crate::raw::Raw::of(&json!({"x-a": "v", "y-b": "w"}));
         let judged = judge_arguments(Admission::Go(call), &mut |_, _| {
             Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
         });
@@ -1887,4 +1932,205 @@ fn schema_plan_built_once_per_generation() {
         "the next generation builds once"
     );
     assert_eq!(get(&PATTERN_COMPILES) - compiles, 4);
+}
+
+// ---- the progress relay (DESIGN-mcp-progress.md 4.3) ------------------------------------------
+
+/// A relay whose member was sent the token `busbar-1`.
+fn relay_sent_busbar_1() -> ProgressRelay {
+    let mut relay = ProgressRelay::default();
+    relay.sent(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":"busbar-1"},"name":"t"}}"#);
+    relay
+}
+
+/// The member's message of the conformance fixture, and what the caller `tok-1` is written.
+const MEMBER_MESSAGE: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":50,"total":100,"message":"Completed step 50 of 100"}}"#;
+const CALLER_MESSAGE: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"Completed step 50 of 100","progress":50,"progressToken":"tok-1","total":100}}"#;
+
+fn tok() -> Raw {
+    Raw::of(&"tok-1")
+}
+
+#[test]
+fn a_progress_message_is_written_with_the_callers_token_in_key_order() {
+    let same = [
+        MEMBER_MESSAGE,
+        r#"{"method":"notifications/progress","jsonrpc":"2.0","params":{"message":"Completed step 50 of 100","total":100,"progress":50,"progressToken":"busbar-1"}}"#,
+        r#"{ "jsonrpc" : "2.0" , "method" : "notifications/progress" , "params" : { "progressToken" : "busbar-1" , "progress" : 50 , "total" : 100 , "message" : "Completed step 50 of 100" } }"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":1,"progress":50,"total":100,"message":"Completed step 50 of 100"}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":50,"total":100,"message":"Completed step 50 of 100","extra":{"x":1}}}"#,
+    ];
+    for message in same {
+        let mut relay = relay_sent_busbar_1();
+        assert_eq!(
+            relay.frame(message.as_bytes(), &tok(), ProgressTo::Line(1)),
+            Some(CALLER_MESSAGE.as_bytes()),
+            "{message}"
+        );
+        let mut relay = relay_sent_busbar_1();
+        let expected = format!("event: message\ndata: {CALLER_MESSAGE}\n\n");
+        assert_eq!(
+            relay.frame(message.as_bytes(), &tok(), ProgressTo::Stream),
+            Some(expected.as_bytes()),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn only_this_calls_token_is_relayed() {
+    let mut relay = relay_sent_busbar_1();
+    for message in [
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-2","progress":1}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":[1]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"progressToken":"busbar-1"}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"progressToken":"busbar-1"}}"#,
+        "not json",
+    ] {
+        assert_eq!(
+            relay.frame(message.as_bytes(), &tok(), ProgressTo::Line(1)),
+            None,
+            "{message}"
+        );
+    }
+    assert_eq!(relay.relayed, 0, "nothing counted");
+    assert!(relay
+        .frame(MEMBER_MESSAGE.as_bytes(), &tok(), ProgressTo::Line(1))
+        .is_some());
+    assert_eq!(relay.relayed, 1);
+}
+
+#[test]
+fn the_bound_is_256() {
+    let mut relay = relay_sent_busbar_1();
+    let given = (0..300)
+        .filter(|_| {
+            relay
+                .frame(MEMBER_MESSAGE.as_bytes(), &tok(), ProgressTo::Line(1))
+                .is_some()
+        })
+        .count();
+    assert_eq!(given, 256);
+}
+
+/// Three progress events and a result, in the framings a member's stream may use.
+fn stream_variants() -> Vec<Vec<u8>> {
+    let p = |n: u32| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"busbar-0","progress":{n}}}}}"#
+        )
+    };
+    let result = r#"{"jsonrpc":"2.0","id":0,"result":{}}"#;
+    let plain = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {result}\n\n",
+        p(0),
+        p(50),
+        p(100)
+    );
+    let mut out = vec![plain.clone().into_bytes()];
+    out.push(plain.replace('\n', "\r\n").into_bytes());
+    out.push(plain.replace('\n', "\r").into_bytes());
+    out.push([b"\xef\xbb\xbf".as_slice(), plain.as_bytes()].concat());
+    out.push(
+        format!(": a comment\nevent: message\ndata: {}\n\n", p(0))
+            .into_bytes()
+            .into_iter()
+            .chain(
+                format!("data: {}\n\ndata: {}\n\ndata: {result}\n\n", p(50), p(100)).into_bytes(),
+            )
+            .collect(),
+    );
+    let split = |n: u32| {
+        let text = p(n);
+        let first = text.find(',').unwrap() + 1;
+        let (a, rest) = text.split_at(first);
+        let second = rest.find(',').unwrap() + 1;
+        let (b, c) = rest.split_at(second);
+        format!("data: {a}\ndata: {b}\ndata: {c}\n\n")
+    };
+    out.push(format!("{}{}{}data: {result}\n\n", split(0), split(50), split(100)).into_bytes());
+    out
+}
+
+#[test]
+fn a_stream_read_piece_by_piece_gives_the_same_frames() {
+    for body in stream_variants() {
+        let whole = progress_frames(&body);
+        assert_eq!(whole.len(), 3, "{}", String::from_utf8_lossy(&body));
+        let mut relay = ProgressRelay::default();
+        relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-0"}}}"#);
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        for end in 1..=body.len() {
+            let _: Result<(), ()> = progress_frames_bounded(
+                &body[..end],
+                &mut relay,
+                &Raw::of(&0),
+                ProgressTo::Line(1),
+                &mut |frame| {
+                    pieces.push(frame.to_vec());
+                    Ok(())
+                },
+            );
+        }
+        assert_eq!(pieces, whole, "{}", String::from_utf8_lossy(&body));
+    }
+}
+
+#[test]
+fn an_event_over_the_size_limit_is_not_read_and_later_ones_are() {
+    let p = |n: u32| {
+        format!(
+            r#"data: {{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"busbar-0","progress":{n}}}}}"#
+        )
+    };
+    let big = format!("data: {}\n\n", "x".repeat(70_000));
+    let body = format!("{}\n\n{big}{}\n\n", p(1), p(2));
+    assert_eq!(progress_frames(body.as_bytes()).len(), 2);
+}
+
+#[test]
+fn a_token_is_remembered_from_the_request_sent() {
+    let mut relay = ProgressRelay::default();
+    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#);
+    assert_eq!(
+        relay.token.as_ref().map(Raw::as_text),
+        Some(r#""busbar-1""#)
+    );
+    relay.sent(br#"{"params":{"name":"t"}}"#);
+    assert!(relay.token.is_none());
+    relay.sent(br#"{"params":{"_meta":{"progressToken":null}}}"#);
+    assert!(relay.token.is_none());
+    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-2"}}}"#);
+    relay.sent(b"");
+    assert!(relay.token.is_none());
+}
+
+#[test]
+fn the_answer_is_one_event_whatever_its_line_breaks() {
+    let mut relay = ProgressRelay::default();
+    assert_eq!(
+        relay.last_event(b"{\"a\":1}"),
+        b"event: message\ndata: {\"a\":1}\n\n"
+    );
+    for body in ["a\nb", "a\r\nb", "a\rb"] {
+        assert_eq!(
+            relay.last_event(body.as_bytes()),
+            b"event: message\ndata: a\ndata: b\n\n",
+            "{body:?}"
+        );
+    }
+    assert!(relay.last_event(b"").is_empty());
+}
+
+#[test]
+fn a_slot_is_read_from_busbars_own_token_only() {
+    assert_eq!(progress_slot("busbar-3.1"), Some(3));
+    for token in ["busbar-0.1", "busbar-3", "tok", "busbar-x.1"] {
+        assert_eq!(progress_slot(token), None, "{token}");
+    }
+    assert!(crate::client::jsonrpc::ProgressToken(&Raw::of(&"3.1"))
+        .to_string()
+        .starts_with(PROGRESS_TOKEN_PREFIX));
 }

@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, LookupHit};
@@ -59,18 +58,37 @@ impl HeldCall {
     }
 }
 
+/// The scope kind `kind` names, as the constant a grant map is keyed by.
+fn scope_kind(kind: &str) -> Option<&'static str> {
+    [crate::statement::SCOPE, crate::statement::SCOPE_TOOL]
+        .into_iter()
+        .find(|scope| *scope == kind)
+}
+
 /// Take the grant answers and trust verdicts a piece carries.
 pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
     for rec in Records::new(bytes).flatten() {
         match rec.tag {
             tag::ENTITLE_ANS => {
                 if let Ok(ans) = rec.pod::<plane::EntitleAns>() {
-                    if let Some(grant) = usize::try_from(ans.check)
+                    let Some(grant) = usize::try_from(ans.check)
                         .ok()
-                        .and_then(|i| s.grants.get(i))
-                    {
-                        s.entitled.insert(grant.clone(), ans.granted == 1);
-                    }
+                        .and_then(|i| s.grants.get_mut(i))
+                    else {
+                        continue;
+                    };
+                    // The grant was asked as `kind:name`: its name moves into the answers (no copy); the list
+                    // keeps its place, so the check numbers after it stand.
+                    let Some(kind) = grant.split_once(':').and_then(|(kind, _)| scope_kind(kind))
+                    else {
+                        continue;
+                    };
+                    let mut name = std::mem::take(grant);
+                    name.drain(..=kind.len());
+                    std::sync::Arc::make_mut(&mut s.entitled)
+                        .entry(kind)
+                        .or_default()
+                        .insert(name, ans.granted == 1);
                 }
             }
             tag::TRUST_ANS => {
@@ -79,7 +97,8 @@ pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
                         .ok()
                         .and_then(|i| s.trusts.get(i))
                     {
-                        s.trusted.insert(pair.clone(), u64::from(ans.verdict));
+                        std::sync::Arc::make_mut(&mut s.trusted)
+                            .insert(pair.clone(), u64::from(ans.verdict));
                     }
                 }
             }
@@ -91,15 +110,8 @@ pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
 impl Mcp {
     /// The uris `entitled` lets a caller read, each with the one server that publishes it (`None` = two
     /// servers publish it, so it is watched under neither).
-    pub(crate) fn watchable(
-        &self,
-        entitled: &BTreeMap<String, bool>,
-    ) -> BTreeMap<String, Option<String>> {
-        let admit = |kind: &str, name: &str| {
-            crate::keybuf::with(format_args!("{kind}:{name}"), |key| {
-                entitled.get(key).copied().unwrap_or(false)
-            })
-        };
+    pub(crate) fn watchable(&self, entitled: &super::Grants) -> BTreeMap<String, Option<String>> {
+        let admit = |kind: &str, name: &str| super::granted(entitled, kind, name);
         let mut servers: BTreeMap<String, Option<String>> = BTreeMap::new();
         for entry in self.catalogue.resources_for(&admit) {
             servers
@@ -114,9 +126,9 @@ impl Mcp {
     /// resolution of its principal) and, with `trust`, the trust book's verdict on every tool.
     pub(crate) fn reask(&self, s: &mut Call, out: &mut Out<'_>, trust: bool) -> Result<(), Fail> {
         s.grants.clear();
-        s.entitled.clear();
+        super::cleared(&mut s.entitled);
         s.trusts.clear();
-        s.trusted.clear();
+        super::cleared(&mut s.trusted);
         for (kind, name) in self.catalogue.grants() {
             s.ask_grant(out, kind, name)?;
         }
@@ -131,7 +143,8 @@ impl Mcp {
         for entry in self.catalogue.tools_for(&|_: &str, _: &str| true) {
             let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
             wire::trust_serves(out, check, &entry.server, &entry.tool)?;
-            s.trusts.push((entry.server.clone(), entry.tool.clone()));
+            s.trusts
+                .push((entry.server.to_string(), entry.tool.clone()));
             s.waiting |= wait::TRUST;
         }
         Ok(())
@@ -153,6 +166,7 @@ impl Mcp {
         };
         wire::store_caller(
             out,
+            &mut s.scratch,
             &sessions::session_key(id),
             &rec.encode(),
             sessions::SESSION_TTL_S,
@@ -224,13 +238,8 @@ impl Mcp {
         }
         let id = s.hold.as_ref().map(|hc| hc.id.clone()).unwrap_or_default();
         if flags & plane::P_SIGNAL != 0 && flags & plane::P_TEXT != 0 {
-            let heard = crate::codec::wire_json::parse(bytes).ok();
-            let uri = heard
-                .as_ref()
-                .and_then(|m| json::pointer(m, "/params/uri"))
-                .and_then(Value::as_str);
-            if let (Some(uri), Some(hc)) = (uri, s.hold.as_mut()) {
-                hc.held.hear(uri);
+            if let (Some(uri), Some(hc)) = (heard_uri(bytes), s.hold.as_mut()) {
+                hc.held.hear(&uri);
             }
         }
         // A reconnection's replay: what followed the last event its client saw, in order, before anything new.
@@ -334,6 +343,7 @@ impl Mcp {
                 wire::body(out, &event)?;
                 wire::store_caller(
                     out,
+                    &mut s.scratch,
                     &held::event_key(&id, nonce, n),
                     &event,
                     held::REPLAY_TTL_S,
@@ -358,8 +368,22 @@ impl Mcp {
     }
 }
 
+/// The uri an upstream's `notifications/resources/updated` names (`params.uri`), when the message is one
+/// document the contract's reader accepts and that member is a string.
+pub(super) fn heard_uri(bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    if !crate::codec::wire_json::valid(bytes) {
+        return None;
+    }
+    let uri = crate::codec::wire_json::at(bytes, "/params/uri")?;
+    crate::codec::wire_json::text(bytes, uri)
+}
+
 /// The stream is over: its response ends and its session with it.
 fn end(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(tag::END, &[])?;
     wire::finish(out)
 }
+
+#[cfg(test)]
+#[path = "../tests/heard_uri_tests.rs"]
+mod heard_uri_tests;

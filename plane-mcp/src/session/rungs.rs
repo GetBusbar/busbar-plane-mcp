@@ -65,7 +65,7 @@ impl Mcp {
     }
 
     /// Core's pieces on one of the ladder's own exchanges (`initialize`, the notification, the DELETE).
-    pub(super) fn from_rung(
+    pub(super) fn piece_from_rung(
         &self,
         h: &Host,
         s: &mut Call,
@@ -167,13 +167,14 @@ impl Mcp {
 
     /// The call rode a session the ladder keeps: its record (in the caller's scope) is written, or its idle
     /// clock renewed, for the caller's next call to the member.
-    fn keep_session(s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn keep_session(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let (Some(climb), Some(admitted)) = (s.ladder.as_ref(), s.admitted.as_ref()) else {
             return Ok(());
         };
         if let Some((revision, session)) = climb.kept() {
             crate::wire::store_caller(
                 out,
+                &mut s.scratch,
                 &ladder::kept_key(&admitted.entry.server),
                 &ladder::kept_value(revision, session),
                 ladder::KEPT_TTL_S,
@@ -203,6 +204,7 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &exchange.call.body)?;
+        s.progress.sent(&exchange.call.body);
         s.sent_bytes = s.sent_bytes.saturating_add(exchange.call.body.len() as u64);
         s.raw.clear();
         Ok(())
@@ -212,7 +214,7 @@ impl Mcp {
 impl Mcp {
     /// Core's pieces on the `2024-11-05` link: the stream's head and events (the address, then each answer),
     /// and the POSTs' own endings, whose answers say nothing but whether they were taken.
-    pub(super) fn from_link(
+    pub(super) fn piece_from_link(
         &self,
         h: &Host,
         s: &mut Call,

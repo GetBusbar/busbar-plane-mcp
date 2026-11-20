@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use busbar_contract::json::{json, Value};
+use crate::raw::Raw;
 
 use crate::tool_arrival::Refusal;
 
@@ -23,7 +23,8 @@ pub(crate) const MAX_STREAMS_PER_INSTANCE: usize = 4_096;
 
 #[derive(Debug, Default)]
 struct Table {
-    by_owner: BTreeMap<String, usize>,
+    /// Each owner's count, under the one copy of its name its slots share.
+    by_owner: BTreeMap<Arc<str>, usize>,
     total: usize,
 }
 
@@ -44,7 +45,7 @@ impl Default for Streams {
 #[derive(Debug)]
 pub(crate) struct Slot {
     streams: Arc<Streams>,
-    owner: String,
+    owner: Arc<str>,
 }
 
 impl Streams {
@@ -63,15 +64,17 @@ impl Streams {
         if held.total >= self.cap {
             return None;
         }
-        let count = held.by_owner.entry(owner.to_owned()).or_insert(0);
-        if *count >= MAX_STREAMS_PER_OWNER {
-            return None;
-        }
-        *count += 1;
+        // The owner's name is copied once, when its first stream is held; its slots share that copy.
+        let owner = match held.by_owner.get_key_value(owner) {
+            Some((_, count)) if *count >= MAX_STREAMS_PER_OWNER => return None,
+            Some((name, _)) => Arc::clone(name),
+            None => Arc::from(owner),
+        };
+        *held.by_owner.entry(Arc::clone(&owner)).or_insert(0) += 1;
         held.total += 1;
         Some(Slot {
             streams: Arc::clone(self),
-            owner: owner.to_owned(),
+            owner,
         })
     }
 
@@ -87,6 +90,16 @@ impl Streams {
     }
 
     /// How many streams the instance holds now.
+    /// How many owners the table keeps an entry for (each entry holds the owner's name).
+    #[cfg(test)]
+    pub(crate) fn owners(&self) -> usize {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_owner
+            .len()
+    }
+
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).total
@@ -94,7 +107,7 @@ impl Streams {
 
     /// The refusal of `owner`'s next stream, once [`Self::hold`] said no: its own quota when it is the one
     /// full, otherwise the instance's.
-    pub(crate) fn refusal_for(&self, owner: &str, id: Option<Value>) -> Refusal {
+    pub(crate) fn refusal_for(&self, owner: &str, id: Option<Raw>) -> Refusal {
         if self.held_by(owner) >= MAX_STREAMS_PER_OWNER {
             refusal(id)
         } else {
@@ -116,29 +129,40 @@ impl Drop for Slot {
     }
 }
 
+/// The `data` of a stream refusal: why, in the audit's word.
+#[derive(serde::Serialize)]
+struct Reason {
+    reason: &'static str,
+}
+
+/// The sentence of a stream past its owner's quota, [`MAX_STREAMS_PER_OWNER`] spelled out (a test holds the two together).
+pub(crate) const QUOTA_MESSAGE: &str =
+    "this caller holds 16 open streams, the most one caller may hold; close one and open again";
+
 /// The refusal of a stream past its owner's quota.
-pub(crate) fn refusal(id: Option<Value>) -> Refusal {
+pub(crate) fn refusal(id: Option<Raw>) -> Refusal {
     Refusal {
         status: 429,
         id,
         code: crate::codec::CODE_REFUSED,
-        message: format!(
-            "this caller holds {MAX_STREAMS_PER_OWNER} open streams, the most one caller may hold; \
-             close one and open again"
-        ),
-        data: Some(json!({ "reason": "stream_quota" })),
+        message: QUOTA_MESSAGE.into(),
+        data: Some(Raw::of(&Reason {
+            reason: "stream_quota",
+        })),
     }
 }
 
 /// The refusal of a stream while the instance holds the most it may: no caller's is ended for it, so this
 /// one is told to come back later.
-pub(crate) fn instance_refusal(id: Option<Value>) -> Refusal {
+pub(crate) fn instance_refusal(id: Option<Raw>) -> Refusal {
     Refusal {
         status: 503,
         id,
         code: crate::codec::CODE_REFUSED,
-        message: "this deployment holds the most open streams it keeps; try again later".to_owned(),
-        data: Some(json!({ "reason": "stream_cap" })),
+        message: "this deployment holds the most open streams it keeps; try again later".into(),
+        data: Some(Raw::of(&Reason {
+            reason: "stream_cap",
+        })),
     }
 }
 

@@ -22,7 +22,7 @@ fn a_later_rounds_key_cannot_complete_or_preempt_an_earlier_round() {
     else {
         panic!("first ask")
     };
-    let premature = json!({"later":"premature"});
+    let premature = Raw::of(&json!({"later":"premature"}));
     assert!(matches!(
         decide(
             &rounds,
@@ -38,7 +38,7 @@ fn a_later_rounds_key_cannot_complete_or_preempt_an_earlier_round() {
         ),
         AskDecision::Refuse(AskRefusal::Unanswered { .. })
     ));
-    let mixed = json!({"first":"accepted", "later":"premature"});
+    let mixed = Raw::of(&json!({"first":"accepted", "later":"premature"}));
     let AskDecision::Ask {
         request_state: second,
         ..
@@ -57,7 +57,7 @@ fn a_later_rounds_key_cannot_complete_or_preempt_an_earlier_round() {
     else {
         panic!("next ask")
     };
-    let final_answer = json!({"later":"current"});
+    let final_answer = Raw::of(&json!({"later":"current"}));
     let AskDecision::Answered(answers) = decide(
         &rounds,
         3,
@@ -72,6 +72,7 @@ fn a_later_rounds_key_cannot_complete_or_preempt_an_earlier_round() {
     ) else {
         panic!("answered")
     };
+    let answers = answers.to_value();
     assert_eq!(answers["first"], "accepted");
     assert_eq!(answers["later"], "current");
 }
