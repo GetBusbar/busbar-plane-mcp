@@ -74,6 +74,12 @@ pub const CODE_MISSING_CLIENT_CAPABILITY: i64 = -32021;
 /// MCP `UnsupportedProtocolVersionError`: carries `data.requested` and `data.supported`. Always
 /// `400`.
 pub const CODE_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+/// An upstream MCP server is unavailable: core's walk ended with no member left to carry the call (its breaker
+/// cell is open, or the call it dispatched went unanswered). Busbar's own code in JSON-RPC 2.0 §5.1's
+/// implementation-defined server-error range, apart from [`CODE_REFUSED`] so a client can tell an unavailable
+/// server from a policy refusal; `data` carries `reason`, `server` and `retry_after_ms` (`docs/mcp.md`, "What a
+/// tripped upstream returns"). Core's status, `503`.
+pub const CODE_UPSTREAM_UNAVAILABLE: i64 = -32030;
 /// MCP 2025-11-25 `URLElicitationRequiredError`: the request waits on a URL-mode elicitation the caller
 /// completes out of band (here: consent to an upstream connection at core's address); `data.elicitations`
 /// lists them.

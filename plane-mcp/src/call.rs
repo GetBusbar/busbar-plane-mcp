@@ -31,7 +31,7 @@ use crate::codec::wire_json::read_raw;
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::codec::{
     CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_MISSING_CLIENT_CAPABILITY, CODE_REFUSED,
-    CODE_URL_ELICITATION_REQUIRED, META_CLIENT_CAPABILITIES,
+    CODE_UPSTREAM_UNAVAILABLE, CODE_URL_ELICITATION_REQUIRED, META_CLIENT_CAPABILITIES,
 };
 use crate::identity::{ServerId, ToolKey};
 use crate::raw::Raw;
@@ -42,7 +42,9 @@ use crate::tools_config::{
     McpServerDefCfg, SamplingBoundsCfg, TaskSupport, DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
 };
 use busbar_contract::vocab;
-use busbar_plugin_abi::plane;
+use busbar_plugin_abi::fail::{fact, refused};
+use busbar_plugin_abi::plane::{self, RefusalRec};
+use busbar_plugin_abi::records::{tag as generic, FactRec, Records};
 
 /// The `DISTRUST_*` verdicts core's TRUST answers with, in the verdict's width.
 const DISTRUST_CHANGED: u64 = plane::DISTRUST_CHANGED as u64;
@@ -309,6 +311,91 @@ pub(crate) fn error(
         code,
         message: message.into(),
         data,
+    }
+}
+
+/// The `data.reason` of an unavailable server's answer ([`exhausted`]).
+pub const REASON_UPSTREAM_UNAVAILABLE: &str = "upstream_unavailable";
+
+/// The `data` of an unavailable server's answer. Members in byte order.
+#[derive(Serialize)]
+struct UnavailableData<'a> {
+    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<&'a str>,
+}
+
+/// THE EXHAUSTED WALK, RENDERED. Core's walk ended with no member left to carry the call (`P_EXHAUSTED`):
+/// `bytes` are core's one REFUSAL, then the facts core states of the walk; the call was for `server` (when the
+/// request named one), answered under the caller's `id`. Core's `R_NO_ROUTE` is an unavailable server: core's
+/// status, [`CODE_UPSTREAM_UNAVAILABLE`] and `data` {`reason`, `server`, `retry_after_ms`}, the milliseconds those
+/// of core's `FACT_RETRY_AFTER_S` and absent when core states no wait (the plane reads no clock and keeps no
+/// breaker state). Core stamps `Retry-After` onto the head from the same wait. Any other refusal of core's is a
+/// policy's: [`CODE_REFUSED`] in core's words, no `data`. It is an error, never a tool result with `isError`.
+#[must_use]
+pub fn exhausted(bytes: &[u8], server: Option<&str>, id: Option<crate::raw::Raw>) -> Refusal {
+    let mut refusal: Option<(u32, u32, String)> = None;
+    let mut wait_s: Option<u64> = None;
+    for rec in Records::new(bytes).flatten() {
+        if rec.tag == plane::tag::REFUSAL && refusal.is_none() {
+            refusal = rec.pod_tail::<RefusalRec>().ok().map(|(head, text)| {
+                (
+                    head.status,
+                    head.code,
+                    crate::cold::text(&String::from_utf8_lossy(text)),
+                )
+            });
+        } else if rec.tag == generic::FACT {
+            if let Ok(stated) = rec.pod::<FactRec>() {
+                if stated.key == fact::FACT_RETRY_AFTER_S {
+                    wait_s = Some(stated.value);
+                }
+            }
+        }
+    }
+    let Some((status, code, text)) = refusal else {
+        return Refusal {
+            status: 503,
+            id,
+            code: CODE_REFUSED,
+            message: Cow::Borrowed("the request could not be served"),
+            data: None,
+        };
+    };
+    let status = status.clamp(400, 599);
+    if code != refused::R_NO_ROUTE {
+        return Refusal {
+            status,
+            id,
+            code: CODE_REFUSED,
+            message: text.into(),
+            data: None,
+        };
+    }
+    let message: String = match (server, wait_s) {
+        (Some(server), Some(wait_s)) => crate::cold::owned!(
+            "MCP server `{server}` is unavailable: {text}. Retry after {wait_s}s."
+        ),
+        (Some(server), None) => {
+            crate::cold::owned!("MCP server `{server}` is unavailable: {text}.")
+        }
+        (None, Some(wait_s)) => {
+            crate::cold::owned!("The MCP server is unavailable: {text}. Retry after {wait_s}s.")
+        }
+        (None, None) => crate::cold::owned!("The MCP server is unavailable: {text}."),
+    };
+    Refusal {
+        status,
+        id,
+        code: CODE_UPSTREAM_UNAVAILABLE,
+        message: message.into(),
+        data: Some(crate::raw::Raw::of(&UnavailableData {
+            reason: REASON_UPSTREAM_UNAVAILABLE,
+            retry_after_ms: wait_s.map(|s| s.saturating_mul(1000)),
+            server,
+        })),
     }
 }
 

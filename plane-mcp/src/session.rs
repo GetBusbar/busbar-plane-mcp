@@ -1879,14 +1879,15 @@ impl Mcp {
             return self.session_core(h, s, flags, bytes, out);
         }
         if flags & plane::P_EXHAUSTED != 0 {
-            let (status, text) = refusal_of(bytes);
-            let refusal = Refusal {
-                status,
-                id: None,
-                code: crate::codec::CODE_REFUSED,
-                message: text.into(),
-                data: None,
+            let server = s
+                .admitted
+                .as_ref()
+                .map(|a| std::sync::Arc::clone(&a.entry.server));
+            let id = match &s.disposition {
+                Some(Disposition::Request { id, .. }) => Some(id.clone()),
+                _ => None,
             };
+            let refusal = crate::call::exhausted(bytes, server.as_deref(), id);
             return s.refuse(out, &refusal);
         }
         if flags & plane::P_CHANNEL != 0 {
