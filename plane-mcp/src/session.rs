@@ -3908,3 +3908,7 @@ mod progress_to_tests {
 #[cfg(test)]
 #[path = "tests/stdio_greeting_tests.rs"]
 mod stdio_greeting_tests;
+
+#[cfg(test)]
+#[path = "tests/core_refusal_tests.rs"]
+mod core_refusal_tests;
