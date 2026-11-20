@@ -694,8 +694,8 @@ impl std::fmt::Display for Described<'_> {
             ),
             AskRefusal::NoSealer => write!(
                 f,
-                "`{capability}` is configured to request input, but this deployment has no \
-                 `auth.signing_key` and therefore cannot mint the integrity-protected `requestState` \
+                "`{capability}` is configured to request input, but core has no sealing key \
+                 configured and therefore cannot mint the integrity-protected `requestState` \
                  the protocol requires. The call is refused rather than served with unprotected \
                  state."
             ),

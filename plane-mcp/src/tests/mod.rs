@@ -22,6 +22,8 @@ mod connect_tests;
 mod describe_tests;
 /// The stdio client leg against busbar's method inventory (`tests/method_inventory.rs`).
 mod method_inventory_tests;
+/// A plane knows no auth: no route auth mask, OAuth or token-exchange form in the shipped source.
+mod no_auth_vocabulary;
 /// The hook projection of a tools/call.
 mod projection_tests;
 /// The roots epoch record.

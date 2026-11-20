@@ -5,8 +5,8 @@
 //! whether money moves, whether the route keeps state per caller, and the challenge its
 //! protocol's specification requires on a 401. Every field is stated for every route; nothing is
 //! a default. Core refuses a plane whose route leaves one out, so a route cannot be declared
-//! without its admission. Who may call and the credential header are the route's `D_ROUTE` auth
-//! mask and `D_ROUTE_CRED_HEADER`, unchanged.
+//! without its admission. Who may call is the route's `D_ROUTE` caller class; what admits a
+//! caller is core's binding of the route, never the plane's.
 //!
 //! This file is the same in every plane: it is the wire layout, not the plane's choices. The
 //! choices are the plane's route table.
