@@ -1048,7 +1048,7 @@ impl Plane for Mcp {
         let look = s.look.as_ref().filter(|look| look.step == LookStep::Due);
         let mut trust = |entry: &ToolEntry| {
             let verdict = trusted
-                .get(&(entry.server.to_string(), entry.tool.clone()))
+                .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                 .copied()
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
             let on_look =
@@ -2399,7 +2399,7 @@ impl Mcp {
         let approved = self
             .catalogue
             .tool(&mapping.tool)
-            .and_then(|e| s.trusted.get(&(e.server.to_string(), e.tool.clone())))
+            .and_then(|e| s.trusted.get(&e.key() as &dyn crate::catalogue::ToolPair))
             == Some(&u64::from(plane::DISTRUST_NONE));
         let enabled = self.section.servers.get(&mapping.server).is_some_and(|d| {
             crate::apps_flow::profile_of(s.params.as_ref())
@@ -2664,7 +2664,7 @@ impl Mcp {
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
             let hidden = |entry: &ToolEntry| {
                 s.trusted
-                    .get(&(entry.server.to_string(), entry.tool.clone()))
+                    .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                     .is_some_and(|verdict| admin::hides(*verdict))
             };
             // A host that renders MCP Apps is listed the tools only its apps call (it keeps them from the model).
@@ -2727,7 +2727,7 @@ impl Mcp {
         let mut looked: Option<Look> = None;
         let mut trust = |entry: &ToolEntry| {
             let verdict = trusted
-                .get(&(entry.server.to_string(), entry.tool.clone()))
+                .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                 .copied()
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
             if verdict == u64::from(plane::DISTRUST_UNSIGHTED)
