@@ -678,6 +678,20 @@ fn why(error: &PortError) -> String {
 const SUBJECT: &str = "alice";
 /// `describe::id`: the endpoint's route.
 const ROUTE_MCP: u32 = 2;
+
+/// The exchange a call goes out on after a look (the look's `tools/list` carried exchange 0).
+const LOOK_CALL: u32 = 0x100;
+
+/// A member's live tool list, as it answers a look (verify-on-call's `tools/list` ahead of a call).
+const LISTED: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+
+/// Whether an attempt's answer is a look: its one request is the member's `tools/list`.
+fn is_look(told: &Told) -> bool {
+    matches!(told.ups.as_slice(), [up] if up.exchange == 0 && {
+        let text = String::from_utf8_lossy(&up.body);
+        text.contains("tools/list") && !text.contains("tools/call")
+    })
+}
 /// The stateless revision's own marker, and the capabilities it declares.
 const STATELESS: &str = "2026-07-28";
 
@@ -799,11 +813,47 @@ impl Flight {
         };
         reached.unwrap_or_else(|error| panic!("vendor_spec: reach: {}", why(&error)));
         core.settle(&*port, self.session(), SUBJECT, &mut told);
+        if !channel && is_look(&told) {
+            // VERIFY-ON-CALL (docs/mcp.md): the attempt lists the member's tools before the call. The member
+            // answers its live list (this core serves every tool), the look's own request is set aside, and what
+            // follows it (the call, on its own exchange) is the attempt, read as the attempt's exchange 0.
+            let mut head = Reply::new();
+            encode_upstream_head(&mut head, 200, &[], None, None).expect("a head fits");
+            let mut call = Told::default();
+            for (flags, bytes) in [
+                (p::P_HEAD, head.as_bytes()),
+                (p::P_BODY, LISTED),
+                (p::P_END, &[][..]),
+            ] {
+                let next = self.answered(core, p::FROM_UPSTREAM, 0, flags, bytes);
+                call.absorb(next);
+            }
+            for up in &mut call.ups {
+                if up.exchange == LOOK_CALL {
+                    up.exchange = 0;
+                }
+            }
+            self.told.absorb(call);
+            return;
+        }
         self.told.absorb(told);
     }
 
     /// One piece core hands the session (`from`, on `exchange`).
     fn piece(&mut self, core: &mut Core, from: u32, exchange: u32, flags: u32, bytes: &[u8]) {
+        let told = self.answered(core, from, exchange, flags, bytes);
+        self.told.absorb(told);
+    }
+
+    /// What the plane told core in answer to one piece ([`Self::piece`]).
+    fn answered(
+        &mut self,
+        core: &mut Core,
+        from: u32,
+        exchange: u32,
+        flags: u32,
+        bytes: &[u8],
+    ) -> Told {
         let port = Arc::clone(&self.port);
         let mut told = Told::default();
         port.piece(self.session(), from, exchange, flags, bytes, &mut |out| {
@@ -811,7 +861,7 @@ impl Flight {
         })
         .unwrap_or_else(|error| panic!("vendor_spec: piece: {}", why(&error)));
         core.settle(&*port, self.session(), SUBJECT, &mut told);
-        self.told.absorb(told);
+        told
     }
 
     /// The head of the member's answer on `exchange`.
