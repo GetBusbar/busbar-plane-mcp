@@ -113,7 +113,7 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 | `cwd` | string | no; **refused** on non-stdio | Busbar's own | Absolute. |
 | `verify_ttl` | `<n><s\|m\|h\|d>` | no | `5s` (`tools_config.rs`) | The longest an observation of this upstream's tool list may be reused on the `tools/call` path before it is re-fetched and re-verified. `0` = strict-live (re-verify every call); a larger value is an explicit security downgrade. See [Tool and agent trust](/docs/tool-and-agent-trust/). |
 | `timeout` | `<n><s\|m\|h\|d>` | no | `30s` (the core's default for a tool-server registration, `DEFAULT_ENTRY_TIMEOUT_MS` in `crates/busbar-contract/src/section.rs`) | Wall-clock budget for one outbound leg (the tool call; separately, the tool-list fetch and the RFC 8693 exchange). `0` is refused. |
-| `tools_allow` | map of tool name → object | no | `{}` | The approved tools. A map, not a list, because every tool needs a slot for its approved schema hash. |
+| `tools_allow` | map of tool name → object | no | `{}` | The allowed tools and how each is published. Allowing a tool approves nothing: its approved digest is core's, at `trust.tools.<server>.items.<tool>` (see below). |
 | `prompts_allow` | map of prompt name → object | no | `{}` | |
 | `resources_allow` | map of URI → object | no | `{}` | |
 | `resource_templates_allow` | map of URI template → object | no | `{}` | RFC 6570 **level 1 only**. |
@@ -131,7 +131,7 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `schema_hash` | string | absent | The APPROVED digest. **An empty value object means "allowed, no hash approved yet", which is `pending` and does not serve.** |
+| `schema_hash` | string | absent | **Approves nothing.** The 1.5.5 approval slot: the upgrade moves its digest to `trust.tools.<server>.items.<tool>`, the only place a tool is approved. An allowed tool with no approval there is `pending` and does not serve. |
 | `description` | string | absent | The OPERATOR's description, published in the catalogue. Markup-normalised on the way out. Never an input to a routing decision. |
 | `input_schema` | JSON | absent | Echoed verbatim as `inputSchema`. Absent publishes `{"type":"object"}`. |
 | `output_schema` | JSON | absent | Published as `outputSchema`. Busbar does not validate an upstream's `structuredContent` against it: the upstream's result reaches the caller as the upstream sent it, and the caller judges it against the published schema. Absent publishes none — Busbar never invents one. |
@@ -167,11 +167,28 @@ tools:
       subject_token: { env: BUSBAR_SUBJECT_TOKEN }
     tools_allow:
       search_code:
-        schema_hash: "sha256:…"            # approved: this one serves
-        description: Search the code index.
+        description: Search the code index.   # allowed; approved in core's trust below: serves
       send_email: {}                       # allowed, nothing approved: pending, does NOT serve
     hooks: [acme-audit]                    # ADDS to tools.hooks
+
+trust:                                     # core's approvals (docs/configuration.md, `trust`)
+  tools:
+    acme:
+      items:
+        search_code: "sha256:…"            # the approved digest of the tool as acme spells it
 ```
+
+**Approvals live in core's trust, not in this section.** A tool is approved at
+`trust.tools.<server>.items.<tool>`: the tool's name as the server spells it (not its published
+`<server>_<tool>` or `publish_as` name) mapped to the one digest approved, `sha256:` and 64 hex digits
+(the digest is defined under [The trust lifecycle](#the-trust-lifecycle-pins-hashes-drift-and-quarantine)).
+That is the only place core's Approve reads; the plane states the tool and the digest it sighted and
+core judges them. `tools_allow` says which tools are allowed and how they are published; an allowed
+tool with no approval in core's trust is `pending` and does not serve. A 1.5.5 configuration's
+`tools_allow.<tool>.schema_hash` is moved there by the upgrade (busbar-migrate): an approval already
+in core's trust is kept, and a value that is not a `sha256:` digest, or one at a registration with no
+authenticity root (`pin.mechanism: unpinned`), approved nothing on 1.5.5 and is removed. In a current
+configuration `schema_hash` approves nothing.
 
 #### A self-signed upstream
 
@@ -449,7 +466,7 @@ Defaults are chosen to make a crash-looping child visible within seconds rather 
 
 Tool identity on this plane is `(server, tool, schema-hash)`. Two things have to be approved before a tool serves: the server's **pin** (its authenticity root) and the tool's **schema hash**.
 
-A registration with no authenticity root (`pin.mechanism: unpinned`) is registrable and **approves nothing**: the approval is an authenticity root plus, per tool, the approved digest, and a registration with no root has no approval to match (`trust.rs`). A tool with an empty `tools_allow` value object is `pending` and does not dispatch.
+A registration with no authenticity root (`pin.mechanism: unpinned`) is registrable and **approves nothing**: the approval is an authenticity root plus, per tool, the approved digest, and a registration with no root has no approval to match (`trust.rs`). An allowed tool with no approval at `trust.tools.<server>.items.<tool>` is `pending` and does not dispatch.
 
 **The rug-pull defence needs a live observation, and verify-on-call supplies it on the call path.** Comparing an approved digest against the digest the operator wrote in config is comparing intent with itself and is structurally incapable of noticing an upstream changing its schema underneath (`trust.rs`). So on each `tools/call`, before the trust gate, Busbar re-fetches the server's live tool list if its last fetch is older than `verify_ttl` (a `transport: stdio` server's list is fetched from its own child) and re-hashes each tool **from the definition the upstream sent** — name, description and input schema — never adopting a digest the upstream supplied, which would be the rug-pull with an extra step (`tool_door.rs`, `trust.rs`). The sighting is stamped on the kernel's trust book, and the kernel's verdict decides the call (`crates/busbar-kernel/src/trust/`). A fetch that fails is the `error` state, which serves nothing: the call is not dispatched and fails as an upstream failure (**fail-closed**). The full model is in [Tool and agent trust](/docs/tool-and-agent-trust/).
 
@@ -469,7 +486,7 @@ The plane runs no background re-fetch: a stale server is re-verified on the call
 
 The plane states these verbs and their OpenAPI fragment (`door.rs`, `ADMIN_OPENAPI`); the admin API mounts them (`crates/busbar-core-admin/src/v1/json/mod.rs`) and the shared sequence is `crates/busbar-core-admin/src/planeverbs.rs`. `connect` is audited; the two reads are not. A registration missing from either the catalogue or config answers the same `404` — two answers a caller could tell apart would be an existence oracle.
 
-**There is no `/tools/{name}/approve` verb.** Approval on this plane is the definition itself: write the observed digest into `tools_allow.<tool>.schema_hash` in config, or `PUT` the definition through the generic `tools` section CRUD. (The A2A plane has an `approve` verb because a card fingerprint has no config slot the operator fills in advance.)
+**There is no `/tools/{name}/approve` verb.** Approval is core's: write the observed digest into `trust.tools.<server>.items.<tool>` in config (docs/configuration.md, `trust`), or decide it through core's admin trust API (`/api/v1/admin/trust`). The plane has no approval slot of its own. (The A2A plane has an `approve` verb because a card fingerprint has no config slot the operator fills in advance.)
 
 ---
 
