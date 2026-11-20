@@ -162,7 +162,7 @@ fn with_element(bytes: &[u8], replaced: &[Option<Raw>]) -> Raw {
 
 /// `body` as the facade writes the document it holds (keys in order, the last of a repeated key kept).
 fn document(body: &[u8], what: &'static str) -> Result<Raw, String> {
-    crate::codec::wire_json::raw_of(body).ok_or_else(|| crate::cold::text(what))
+    crate::codec::wire_json::raw_of(body).ok_or_else(|| crate::cold::owned!("{what}"))
 }
 
 /// A `tools/list` answer with each Apps tool's `_meta.ui` stated for this caller: its `resourceUri` published
