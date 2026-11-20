@@ -113,7 +113,25 @@ const res = await fetch(url, {
   },
   body,
 });
-const answer = await res.json();
+// An upstream that serves a session revision (CM-6: the official suite's client-mode scenario servers) does not
+// answer the stateless request: MCP_DIGEST_SESSION_REVISION names the revision to open a session with instead.
+const readBody = async (r) => {
+  const text = await r.text();
+  const data = text.split('\n').find((l) => l.startsWith('data:'));
+  try { return JSON.parse(data ? data.slice(5) : text); } catch { return {}; }
+};
+let answer = await readBody(res);
+const sessionRevision = process.env.MCP_DIGEST_SESSION_REVISION;
+if (sessionRevision && !answer?.result) {
+  const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': sessionRevision };
+  const post = (b) => fetch(url, { method: 'POST', headers, body: JSON.stringify(b) });
+  const init = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: sessionRevision, capabilities: {}, clientInfo: { name: 'tool-digest', version: '1' } } });
+  const session = init.headers.get('mcp-session-id');
+  if (session) headers['mcp-session-id'] = session;
+  await readBody(init);
+  await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  answer = await readBody(await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }));
+}
 const tools = answer?.result?.tools;
 if (!Array.isArray(tools) || tools.length === 0) {
   process.stderr.write(

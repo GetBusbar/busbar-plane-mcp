@@ -236,9 +236,8 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       mechanism: cert_spki
       key: "sha256:$(subject_pin_hex)"
     grants: { sampling: true, elicitation: true, roots: true }
-    tools_allow:
 YAML
-    cat "$dir/reference-registration.yaml"
+    if [ -s "$dir/reference-registration.yaml" ]; then echo "    tools_allow:"; cat "$dir/reference-registration.yaml"; else echo "    tools_allow: {}"; fi
     subject_operator_content
   } >> "$dir/config.yaml"
 }
@@ -1244,7 +1243,8 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   ( umask 077; mkfifo "$credential_fifo" )
   export MCP_SEAM_FRONT_TRANSCRIPT="$dir/seam-front-headers.jsonl"
   # The reference arrangement has no fixture operator: the shim only holds and attaches the credential.
-  local kit="${MCP_SUBJECT_REFERENCE_UPSTREAM:-}" shim_listen=0
+  local kit="${MCP_SUBJECT_REFERENCE_UPSTREAM:-}" shim_listen=0 live="${MCP_SUBJECT_UPSTREAM_URL:-}"
+  [ -z "$live" ] || kit="$live"
   [ -n "${MCP_SUBJECT_PORT_BASE:-}" ] && shim_listen="$mcp_port"
   local -a operator=(MCP_OPERATOR_CONFIG="$dir/config.yaml" MCP_OPERATOR_ADMIN_PORT="$admin_port"
     MCP_OPERATOR_RECEIPT="$dir/operator-mutations.jsonl")
@@ -1283,20 +1283,27 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
     # the upstream port. A file is the staged bundle (`node <file>`: the official-control leg's
     # MCP_SDK_FIXTURE); a directory is a checkout of the suite's examples/servers/typescript with
     # its locked dependencies, started the way its README starts it (`tsx everything-server.ts`).
-    local kit_port
-    if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then kit_port=$((MCP_SUBJECT_PORT_BASE+4))
-    else read -r kit_port _ _ _ <<<"$(subject_free_ports)"; fi
-    if [ -f "$kit" ]; then
-      PORT="$kit_port" node "$kit" >"$dir/reference-upstream.log" 2>&1 &
-    elif [ -f "$kit/everything-server.ts" ] && [ -f "$kit/node_modules/tsx/dist/cli.mjs" ]; then
-      ( cd "$kit" && PORT="$kit_port" exec node node_modules/tsx/dist/cli.mjs everything-server.ts ) >"$dir/reference-upstream.log" 2>&1 &
+    local kit_port kit_path=/mcp
+    if [ -n "$live" ]; then
+      # A server that is already running (CM-6: the official suite's client mode starts a scenario
+      # server of its own and hands its URL to the client command): not started here, only fronted.
+      kit_port="${live#*://}"; kit_path=/; case "$kit_port" in */*) kit_path="/${kit_port#*/}" ;; esac
+      kit_port="${kit_port%%/*}"; kit_port="${kit_port##*:}"
     else
-      die "MCP_SUBJECT_REFERENCE_UPSTREAM=$kit is neither a staged server file nor an examples/servers/typescript checkout with its dependencies."
+      if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then kit_port=$((MCP_SUBJECT_PORT_BASE+4))
+      else read -r kit_port _ _ _ <<<"$(subject_free_ports)"; fi
+      if [ -f "$kit" ]; then
+        PORT="$kit_port" node "$kit" >"$dir/reference-upstream.log" 2>&1 &
+      elif [ -f "$kit/everything-server.ts" ] && [ -f "$kit/node_modules/tsx/dist/cli.mjs" ]; then
+        ( cd "$kit" && PORT="$kit_port" exec node node_modules/tsx/dist/cli.mjs everything-server.ts ) >"$dir/reference-upstream.log" 2>&1 &
+      else
+        die "MCP_SUBJECT_REFERENCE_UPSTREAM=$kit is neither a staged server file nor an examples/servers/typescript checkout with its dependencies."
+      fi
+      SUBJECT_PIDS="$SUBJECT_PIDS $!"
     fi
-    SUBJECT_PIDS="$SUBJECT_PIDS $!"
     node testing/mcp-conformance/mcp-subject/tls-front.mjs "$upstream_port" "$kit_port" >"$dir/tls-front.log" 2>&1 &
     SUBJECT_PIDS="$SUBJECT_PIDS $!"
-    kit_url="https://127.0.0.1:$upstream_port/mcp"
+    kit_url="https://127.0.0.1:$upstream_port$kit_path"
     say "   reference upstream $kit on $kit_port, TLS front on $upstream_port"
   else
     node testing/mcp-conformance/mcp-subject/diagnostic-upstream.mjs "$upstream_port" >"$dir/upstream.log" 2>&1 &
@@ -1335,8 +1342,10 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   if [ -n "$kit" ]; then
     node testing/mcp-conformance/mcp-subject/tool-digest.mjs --selftest \
       || die "tool-digest.mjs no longer agrees with busbar's digest layout; no approval it writes can be trusted."
+    # A scenario server that serves no tools (or refuses the listing, as an OAuth scenario's does)
+    # is registered with nothing approved: what Busbar then does with it is the result.
     node testing/mcp-conformance/mcp-subject/tool-digest.mjs --registration "$kit_url" > "$dir/reference-registration.yaml" \
-      || die "could not read the reference server's served tool list."
+      || { [ -n "$live" ] || die "could not read the reference server's served tool list."; : > "$dir/reference-registration.yaml"; }
     say "   reference tools approved as served: $(grep -c 'schema_hash' "$dir/reference-registration.yaml") in $dir/reference-registration.yaml"
     subject_write_kit_config "$dir" "$mcp_port" "$data_port" "$admin_port" "$kit_url"
     subject_grant_names "$dir/config.yaml" > "$dir/grant-names.txt"
