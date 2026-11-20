@@ -911,7 +911,7 @@ fn parsed(bytes: &[u8]) -> Value {
 
 /// Every pinned document is the one published: its SHA-256 is the one taken when it was fetched.
 #[test]
-fn the_pinned_documents_are_the_published_ones() {
+fn vendor_spec_the_pinned_documents_are_the_published_ones() {
     assert_eq!(MCP_COMMIT.len(), 40);
     assert_eq!(APPS_COMMIT.len(), 40);
     for doc in [
@@ -944,7 +944,7 @@ fn the_pinned_documents_are_the_published_ones() {
 
 /// The checker refuses what a pinned schema refuses, and admits what it admits.
 #[test]
-fn the_checker_refuses_what_the_schema_refuses() {
+fn vendor_spec_the_checker_refuses_what_the_schema_refuses() {
     let result = json!({"protocolVersion": "2024-11-05", "capabilities": {},
         "serverInfo": {"name": "s", "version": "1"}});
     assert_eq!(check("2024-11-05", "InitializeResult", &result), Ok(()));
@@ -1002,7 +1002,7 @@ fn open_legacy_stream(core: &mut Core, node: &Arc<dyn PlanePort>, origin: Option
 /// The stream opens with an `endpoint` event naming a same-origin address (a path on the endpoint's own
 /// origin) for the client's messages.
 #[test]
-fn m4_a_2024_11_05_stream_opens_with_an_endpoint_event_naming_a_same_origin_address() {
+fn vendor_spec_m4_a_2024_11_05_stream_opens_with_an_endpoint_event_naming_a_same_origin_address() {
     rests_on(
         &TRANSPORTS_2024_11_05,
         "When a client connects, the server **MUST** send an `endpoint` event containing a URI for",
@@ -1036,7 +1036,7 @@ fn m4_a_2024_11_05_stream_opens_with_an_endpoint_event_naming_a_same_origin_addr
 
 /// A browser origin the operator never listed is refused before any stream opens (the DNS-rebinding defence).
 #[test]
-fn m4_a_foreign_origin_opens_no_stream() {
+fn vendor_spec_m4_a_foreign_origin_opens_no_stream() {
     rests_on(
         &TRANSPORTS_2024_11_05,
         "1. Servers **MUST** validate the `Origin` header on all incoming connections to prevent DNS rebinding attacks",
@@ -1059,7 +1059,7 @@ fn m4_a_foreign_origin_opens_no_stream() {
 /// data is a JSON-RPC message of that revision: the `initialize` answer, a `ping`'s, a `tools/list`'s, and an
 /// unknown method's error, each an instance of the pinned schema's own definition.
 #[test]
-fn m4_every_message_on_a_2024_11_05_stream_is_a_message_event_its_schema_admits() {
+fn vendor_spec_m4_every_message_on_a_2024_11_05_stream_is_a_message_event_its_schema_admits() {
     rests_on(
         &TRANSPORTS_2024_11_05,
         "Server messages are sent as SSE `message` events, with the message content encoded as",
@@ -1180,7 +1180,7 @@ fn initialize(core: &mut Core, node: &Arc<dyn PlanePort>, requested: &str) -> Va
 /// revision it does not (`2025-03-26`) is answered with the latest it does, and each answer is an instance of
 /// the answered revision's `InitializeResult`.
 #[test]
-fn m4_initialize_is_answered_with_a_revision_the_plane_supports() {
+fn vendor_spec_m4_initialize_is_answered_with_a_revision_the_plane_supports() {
     rests_on(
         &LIFECYCLE_2025_11_25,
         "If the server supports the requested protocol version, it **MUST** respond with the same",
@@ -1222,7 +1222,7 @@ fn one_line(message: &[u8]) -> Value {
 /// latest), and only after the child's answer writes `notifications/initialized`, then the call; every
 /// message is one line and an instance of the agreed revision's schema.
 #[test]
-fn m8_the_stdio_child_link_initializes_first_one_message_per_line() {
+fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() {
     rests_on(
         &TRANSPORTS_2024_11_05,
         "- Messages are delimited by newlines, and **MUST NOT** contain embedded newlines.",
@@ -1329,7 +1329,7 @@ fn linked_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
 /// `notifications/initialized` only after its answer arrived as a `message` event; then the call; and the
 /// call's answer read from the stream. Each message is an instance of the `2024-11-05` schema.
 #[test]
-fn m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_stream_names() {
+fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_stream_names() {
     rests_on(
         &TRANSPORTS_2025_11_25,
         "       and return an `endpoint` event as the first event.",
@@ -1424,7 +1424,7 @@ fn m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_stream_names()
 
 /// An `endpoint` event naming another origin is never followed: no message is posted, the stream is cut.
 #[test]
-fn m7_an_endpoint_on_another_origin_is_never_posted_to() {
+fn vendor_spec_m7_an_endpoint_on_another_origin_is_never_posted_to() {
     let mut core = Core::new();
     let node = core.node();
     let mut flight = linked_call(&mut core, &node);
@@ -1505,7 +1505,8 @@ fn answer_read(core: &mut Core, flight: &mut Flight, content: &Value) {
 /// `_meta.ui` the approved metadata, under the URI it was published as; the answer is an instance of the
 /// stateless revision's `ReadResourceResult`.
 #[test]
-fn m9_an_apps_ui_resource_is_answered_with_the_mime_type_and_meta_the_apps_document_requires() {
+fn vendor_spec_m9_an_apps_ui_resource_is_answered_with_the_mime_type_and_meta_the_apps_document_requires(
+) {
     rests_on(
         &APPS_2026_01_26,
         "    mimeType: \"text/html;profile=mcp-app\";  // MUST be \"text/html;profile=mcp-app\"",
@@ -1542,7 +1543,7 @@ fn m9_an_apps_ui_resource_is_answered_with_the_mime_type_and_meta_the_apps_docum
 
 /// A member answering a `ui://` read with another MIME type is refused: the caller never receives its HTML.
 #[test]
-fn m9_a_ui_resource_of_another_mime_type_is_refused() {
+fn vendor_spec_m9_a_ui_resource_of_another_mime_type_is_refused() {
     rests_on(
         &APPS_2026_01_26,
         "- `mimeType` MUST be `text/html;profile=mcp-app` (other types reserved for future extensions)",
