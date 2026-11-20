@@ -96,3 +96,44 @@ fn resource_schema_does_not_claim_to_count_utf8_bytes() {
         .unwrap()
         .contains("128 UTF-8 bytes"));
 }
+
+/// MCP-CORE-TLS: the published member schema states core's TLS grammar, as the typed reading accepts it.
+#[test]
+fn member_schema_states_cores_tls_grammar() {
+    let document: Value = json::parse_str(crate::describe::INSTANCE_SCHEMA).unwrap();
+    let member = schema_at(
+        document["x-busbar-user-configuration"]["member_schema_refs"]["tools"]
+            .as_str()
+            .unwrap(),
+    );
+    let hex = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+    let reference = json!({"module": "file", "settings": {"path": "/run/client.pem"}});
+    for tls in [
+        json!({"pin_spki": [hex], "trust": "CA PEM"}),
+        json!({"pin_spki": [format!("sha256:{hex}"), "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="]}),
+        json!({"ca_cert_pem": "CA PEM"}),
+        json!({"pin_spki": [hex], "client_identity": reference}),
+    ] {
+        let mut registration = server();
+        registration["tls"] = tls.clone();
+        assert!(accepts(&member, &registration), "{tls:?}");
+    }
+    for tls in [
+        json!({}),
+        json!({"trust": "CA PEM", "ca_cert_pem": "CA PEM"}),
+        json!({"pin_spki": ["AAAA"]}),
+        json!({"trust": "CA PEM", "unknown": true}),
+    ] {
+        let mut registration = server();
+        registration["tls"] = tls.clone();
+        assert!(!accepts(&member, &registration), "{tls:?}");
+    }
+    let mut mtls = server();
+    mtls["pin"] = json!({"mechanism": "mtls"});
+    assert!(!accepts(&member, &mtls), "mtls with nothing to present");
+    mtls["tls"] = json!({"client_identity": reference});
+    assert!(
+        accepts(&member, &mtls),
+        "mtls presenting core's tls.client_identity"
+    );
+}

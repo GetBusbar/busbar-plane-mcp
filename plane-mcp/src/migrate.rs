@@ -542,24 +542,11 @@ fn to_bytes(value: &Value) -> Result<Vec<u8>, Fail> {
 }
 
 /// One server entry's core-owned fields, kept inside its registration (`auth` in IF 12.18's vocabulary).
-/// The documented `pin.key` (`sha256/<base64>`, or the plain base64 alias, of one 32-byte SHA-256 digest)
-/// in core's `tls.pin_spki` spelling, `sha256:<64 hex>`. A value that is not one 32-byte digest is carried
-/// unchanged so core refuses it, never silently altered.
-fn core_spki_pin(key: Value) -> Value {
-    use base64::Engine as _;
-    let Some(text) = key.as_str() else {
-        return key;
-    };
-    let b64 = text.strip_prefix("sha256/").unwrap_or(text);
-    match base64::engine::general_purpose::STANDARD.decode(b64) {
-        Ok(digest) if digest.len() == 32 => {
-            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            json!(format!("sha256:{hex}"))
-        }
-        _ => key,
-    }
-}
-
+/// The documented `pin.key` (`sha256/<base64>`, or the plain base64 alias) is carried to core's
+/// `tls.pin_spki` exactly as written: core reads that spelling (`upstreams/entry.rs` `spki_digest`), and core
+/// keeps a moved connection value only when the operator's own block holds it (`upstreams::declared`
+/// `reattach`), so a re-spelled pin would be refused as minted. A value that is not one digest reaches core
+/// unchanged and core refuses it.
 fn upstream_of(def: &Map) -> Map {
     let mut up = Map::new();
     if let Some(url) = def
@@ -573,12 +560,28 @@ fn upstream_of(def: &Map) -> Map {
         .and_then(|p| p.get(&"mechanism"))
         .and_then(Value::as_str);
     let key = pin.and_then(|p| p.get(&"key")).cloned();
+    // Core's TLS grammar, written in the registration, reaches core exactly as written (core reads every pin
+    // spelling it documents, and keeps only values the operator's block holds); the 1.5.x spellings are moved
+    // onto it: `ca_cert_pem` is `trust`, a `cert_spki`/`mtls` `pin.key` is the one `pin_spki`. The section was
+    // judged first (`validate_tls`), so neither is written twice.
     let mut tls = Map::new();
-    if let Some(ca) = def.get(&"tls").and_then(|t| t.get("ca_cert_pem")) {
+    let written = def.get(&"tls").and_then(Value::as_object);
+    for member in ["pin_spki", "trust", "client_identity"] {
+        if let Some(v) = written
+            .and_then(|t| t.get(&member))
+            .filter(|v| !v.is_null())
+        {
+            tls.insert(member, v.clone());
+        }
+    }
+    if let Some(ca) = written
+        .and_then(|t| t.get(&"ca_cert_pem"))
+        .filter(|v| !v.is_null())
+    {
         tls.insert("trust", ca.clone());
     }
     if let (Some("cert_spki" | "mtls"), Some(key)) = (mechanism, key.clone()) {
-        tls.insert("pin_spki", json!([core_spki_pin(key)]));
+        tls.insert("pin_spki", json!([key]));
     }
     if let Some(identity) = def.get(&"client_identity") {
         tls.insert("client_identity", identity.clone());
@@ -646,6 +649,47 @@ mod declared_tests {
     fn canonical_open_always_returns_normalized_config() {
         let settled = settle(br#"{"format":2,"servers":{"files":{"core_upstream":true,"pin":{"mechanism":"unpinned"}}}}"#).expect("visible bag");
         assert!(settled.config.is_some());
+    }
+
+    /// The `tls` core receives for `files` when `bag` (a 1.5.x-shaped section) is converted.
+    fn converted_tls(bag: &str) -> Value {
+        let settled = settle(bag.as_bytes()).unwrap_or_else(|e| panic!("converts: {}", e.text()));
+        let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
+        config["servers"]["files"]["tls"].clone()
+    }
+
+    /// MCP-CORE-TLS: a registration written in core's TLS grammar reaches core exactly as written: every pin,
+    /// the operator CA and the client certificate. None is dropped, re-spelled or widened.
+    #[test]
+    fn cores_tls_grammar_reaches_core_exactly_as_written() {
+        const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+        const B64: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+        let tls = converted_tls(&format!(
+            r#"{{"files":{{"url":"https://mcp.example/mcp","pin":{{"mechanism":"cert_spki"}},"tls":{{"pin_spki":["{HEX}","{B64}"],"trust":"CA PEM"}}}}}}"#
+        ));
+        assert_eq!(tls, json!({"pin_spki": [HEX, B64], "trust": "CA PEM"}));
+
+        let tls = converted_tls(
+            r#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"mtls"},"tls":{"pin_spki":["b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893"],"client_identity":{"module":"file","settings":{"path":"/client.pem"}}}}}"#,
+        );
+        assert_eq!(
+            tls["client_identity"],
+            json!({"module": "file", "settings": {"path": "/client.pem"}})
+        );
+        assert_eq!(tls["pin_spki"], json!([HEX]));
+    }
+
+    /// MCP-CORE-TLS: the 1.5.x spellings are moved onto core's: `ca_cert_pem` is `trust`, and a `cert_spki` key
+    /// is the one `pin_spki`, carried as the operator wrote it.
+    #[test]
+    fn the_older_tls_spellings_move_onto_cores() {
+        let tls = converted_tls(
+            r#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"cert_spki","key":"sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="},"tls":{"ca_cert_pem":"CA PEM"}}}"#,
+        );
+        assert_eq!(
+            tls,
+            json!({"pin_spki": ["sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="], "trust": "CA PEM"})
+        );
     }
 
     #[test]
@@ -832,11 +876,9 @@ mod reboot_tests {
         "resource",
     ];
     const AUDIENCE: &str = "http://127.0.0.1:20100/mcp";
-    /// The documented `cert_spki` key spelling (docs/mcp.md `pin.key`), carried to core's `tls.pin_spki`.
+    /// The documented `cert_spki` key spelling (docs/mcp.md `pin.key`), carried to core's `tls.pin_spki` as written
+    /// (core reads it, and keeps a moved value only when the operator's block holds it).
     const PIN: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
-    /// The same digest in core's `sha256:<64 hex>` spelling.
-    const PIN_CORE: &str =
-        "sha256:b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
 
     #[test]
     fn a_settled_legacy_block_is_written_in_cores_route_words_and_settles_again_unchanged() {
@@ -875,8 +917,8 @@ mod reboot_tests {
         }
         assert_eq!(
             doc["servers"]["test"]["tls"]["pin_spki"],
-            json!([PIN_CORE]),
-            "the documented pin spelling reaches core's tls.pin_spki as core's sha256:<hex> digest"
+            json!([PIN]),
+            "the documented pin spelling reaches core's tls.pin_spki exactly as the operator wrote it"
         );
 
         // The next boot hands the plane its block as core does: `routes` lifted off (core's

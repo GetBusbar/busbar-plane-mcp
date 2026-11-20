@@ -127,16 +127,49 @@ pub struct ClientIdentityCfg {
 /// this rides in must be comparable so a config apply can be recognised as a no-op.
 impl Eq for ClientIdentityCfg {}
 
-/// `tools.<server>.tls` — extra public trust material for this HTTPS member only.
+/// `tools.<server>.tls` — this HTTPS member's TLS identity, in core's upstream grammar
+/// (`upstreams.<name>.tls`, docs/configuration.md): `pin_spki`, `trust` and `client_identity`.
 ///
-/// The host validates the PEM bundle before publication and adds its certificate anchors to the
-/// existing roots. It still verifies the server's chain, name, validity and configured pin.
-/// Client authentication stays at the sibling `client_identity:` field.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+/// Core owns these values: the migrator hands them to core exactly as written and core judges them
+/// (each pin a SHA-256 SubjectPublicKeyInfo digest, any match passing on top of chain, name and
+/// validity verification; `trust` an operator CA for this upstream only). `ca_cert_pem` is the
+/// 1.5.x spelling of `trust`, moved there by the migrator; writing both is refused.
+///
+/// Consumer configuration retains opaque secret custody and cannot be serialized.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpTlsCfg {
-    /// A nonempty PEM certificate bundle. Public certificates, never a private key or secret ref.
-    pub ca_cert_pem: String,
+    /// The far end's key pins (core's `tls.pin_spki`): `sha256:<64 hex>`, `<64 hex>`,
+    /// `sha256/<base64>` or its plain base64 alias, of the certificate's SubjectPublicKeyInfo.
+    #[serde(default)]
+    pub pin_spki: Vec<String>,
+    /// A nonempty PEM certificate bundle trusted for this upstream only (core's `tls.trust`).
+    /// Public certificates, never a private key or secret ref.
+    #[serde(default)]
+    pub trust: Option<String>,
+    /// The 1.5.x spelling of [`Self::trust`]; the migrator moves it to core's `tls.trust`.
+    #[serde(default)]
+    pub ca_cert_pem: Option<String>,
+    /// busbar's client certificate (PEM chain and key, one secret reference; core's
+    /// `tls.client_identity`).
+    #[serde(default)]
+    pub client_identity: Option<busbar_contract::secret_ref::SecretRef>,
+}
+
+impl McpTlsCfg {
+    /// The PEM bundle trusted for this member, whichever spelling wrote it.
+    #[must_use]
+    pub fn trust_pem(&self) -> Option<&str> {
+        self.trust.as_deref().or(self.ca_cert_pem.as_deref())
+    }
+
+    /// Whether busbar presents a client certificate from this block.
+    #[must_use]
+    pub fn presents_identity(&self) -> bool {
+        self.client_identity
+            .as_ref()
+            .is_some_and(|r| !matches!(r, busbar_contract::secret_ref::SecretRef::None))
+    }
 }
 
 /// `tools.<server>.tools_allow.<tool>` — one approved tool, and the slot its approved schema hash
@@ -489,9 +522,9 @@ pub struct McpServerDefCfg {
     /// on `transport: stdio` (neither has a TLS handshake to present it in).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_identity: Option<ClientIdentityCfg>,
-    /// Additional public CA certificates for this HTTPS member. The host validates the PEM before
-    /// publication, adds its anchors to the existing roots, and keeps name, validity, pin and mTLS
-    /// verification. Refused for plaintext HTTP and stdio.
+    /// This HTTPS member's TLS identity in core's grammar ([`McpTlsCfg`]: key pins, an operator CA,
+    /// a client certificate). Core judges and enforces it; name, validity and chain verification
+    /// always run. Refused for plaintext HTTP and stdio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<McpTlsCfg>,
     /// `<n><s|m|h|d>`: the longest an observation is reused before verify-on-call re-fetches. Absent =
@@ -1016,14 +1049,64 @@ fn validate_tls(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
             "{at}: `tls:` requires an `https://` endpoint; a plaintext connection cannot use CA certificates"
         ));
     }
-    if tls.ca_cert_pem.trim().is_empty() {
+    if tls.trust.is_some() && tls.ca_cert_pem.is_some() {
         return Err(format!(
-            "{at}: `tls.ca_cert_pem:` must be a nonempty PEM certificate bundle"
+            "{at}: `tls.trust:` and `tls.ca_cert_pem:` both name this server's trusted CA; \
+             `ca_cert_pem` is the 1.5.x spelling of `trust`. Write it once, as `tls.trust:`."
+        ));
+    }
+    for (field, pem) in [("trust", &tls.trust), ("ca_cert_pem", &tls.ca_cert_pem)] {
+        if pem.as_deref().is_some_and(|pem| pem.trim().is_empty()) {
+            return Err(format!(
+                "{at}: `tls.{field}:` must be a nonempty PEM certificate bundle"
+            ));
+        }
+    }
+    for (i, pin) in tls.pin_spki.iter().enumerate() {
+        if !spki_digest(pin) {
+            return Err(format!(
+                "{at}: `tls.pin_spki[{i}]` is not a SHA-256 SubjectPublicKeyInfo digest; write \
+                 `sha256/<base64>` of the 32-byte digest, or 64 hex digits optionally prefixed \
+                 `sha256:`"
+            ));
+        }
+    }
+    if !tls.pin_spki.is_empty()
+        && def.pin.key.is_some()
+        && matches!(
+            def.pin.mechanism,
+            McpPinMechanism::CertSpki | McpPinMechanism::ClientCertBinding
+        )
+    {
+        return Err(format!(
+            "{at}: the far end's key is pinned twice, as `pin.key:` and as `tls.pin_spki:`; \
+             write it once, in `tls.pin_spki:` (core's pin), and keep only `pin.mechanism:`."
+        ));
+    }
+    if tls.presents_identity() && def.client_identity.is_some() {
+        return Err(format!(
+            "{at}: busbar's client certificate is written twice, as `client_identity:` and as \
+             `tls.client_identity:`; write it once, as `tls.client_identity:`."
+        ));
+    }
+    if tls.trust_pem().is_none() && tls.pin_spki.is_empty() && !tls.presents_identity() {
+        return Err(format!(
+            "{at}: `tls:` names nothing; write `pin_spki:`, `trust:` or `client_identity:`, or drop it"
         ));
     }
     // The host's existing operator-CA parser validates certificate PEM/DER and seals only public
     // DER anchors before boot or apply publishes this member. The plane does not duplicate PKI.
     Ok(())
+}
+
+/// A key pin as core's `tls.pin_spki` reads one (`upstreams/entry.rs` `spki_digest`): `sha256:<64 hex>`
+/// or `<64 hex>`, either case; or `sha256/<base64>` of 32 bytes and its plain base64 alias.
+fn spki_digest(text: &str) -> bool {
+    let hex = text.strip_prefix("sha256:").unwrap_or(text);
+    if hex.len() == 64 {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    busbar_contract::transport::trust::canonical_key_pin(text).is_ok()
 }
 
 /// THE CLIENT IDENTITY, matched against the pin's mechanism and the url's scheme.
@@ -1034,10 +1117,13 @@ fn validate_tls(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
 /// over `http://` there is no handshake to present it in, so one written there would read as a
 /// protection that is not applied.
 fn validate_client_identity(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
-    if def.pin.mechanism == McpPinMechanism::ClientCertBinding && def.client_identity.is_none() {
+    let presents =
+        def.client_identity.is_some() || def.tls.as_ref().is_some_and(McpTlsCfg::presents_identity);
+    if def.pin.mechanism == McpPinMechanism::ClientCertBinding && !presents {
         return Err(format!(
             "{at}: `pin.mechanism: mtls` needs `client_identity:` — the `cert:` and `key:` \
-             references to the certificate busbar PRESENTS to this server. `mtls` means the server \
+             references to the certificate busbar PRESENTS to this server (or core's \
+             `tls.client_identity:`, one reference to the PEM chain and key). `mtls` means the server \
              is served behind mutual TLS, and a client with nothing to present is refused at the \
              handshake with `CertificateRequired`, not at the pin."
         ));
