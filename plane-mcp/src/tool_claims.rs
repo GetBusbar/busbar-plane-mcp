@@ -16,7 +16,3 @@ pub const TASK_RUN_MOUNT: &str = "/mcp/tasks/run";
 #[cfg(test)]
 #[path = "tests/claims.rs"]
 mod tests;
-
-/// The host chain the per-call log is appended to (`STORE` with `LK_CHAIN`, read back with `LOOKUP` of the
-/// chain): one entry per call, in append order.
-pub const CALL_CHAIN: &str = "call";

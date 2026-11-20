@@ -2826,33 +2826,15 @@ impl Mcp {
         }
     }
 
-    /// One call-log line, appended to the host chain `call` (read back with LK_CHAIN).
+    /// One call-log line: its audit row, written on core's own audit chain under the principal core
+    /// verified. No host-chain STORE: core refuses an instance-wide (`LK_CHAIN`) write on a data unit,
+    /// and the audit row already carries the call's outcome.
     pub(crate) fn record_line(
         &self,
         out: &mut Out<'_>,
         buf: &mut Vec<u8>,
         line: &CallLine,
     ) -> Result<(), Fail> {
-        let text = crate::cold::owned!(
-            "{} {} {} {}",
-            line.server,
-            line.tool,
-            line.outcome,
-            line.reason.as_str()
-        );
-        let key = crate::tool_claims::CALL_CHAIN;
-        let mut tail = Vec::with_capacity(key.len() + text.len());
-        tail.extend_from_slice(key.as_bytes());
-        tail.extend_from_slice(text.as_bytes());
-        out.put_pod_tail(
-            tag::STORE,
-            &plane::StoreRec {
-                flags: plane::LK_CHAIN,
-                key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
-                ttl_s: 0,
-            },
-            &tail,
-        )?;
         if let Some(row) = &line.audit {
             wire::audit(
                 out,
