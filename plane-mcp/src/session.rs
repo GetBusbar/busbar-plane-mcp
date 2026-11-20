@@ -1357,12 +1357,12 @@ fn refusal_of(bytes: &[u8]) -> (u32, String) {
             if let Ok((head, text)) = rec.pod_tail::<RefusalRec>() {
                 return (
                     head.status.clamp(400, 599),
-                    crate::cold::text(&String::from_utf8_lossy(text)),
+                    crate::cold::owned!("{}", String::from_utf8_lossy(text)),
                 );
             }
         }
     }
-    (503, crate::cold::text("the request could not be served"))
+    (503, crate::cold::owned!("the request could not be served"))
 }
 
 impl Mcp {
@@ -1667,7 +1667,7 @@ impl Mcp {
                 s.failed = true;
                 return self.listing_done(
                     s,
-                    Sighting::Failed(crate::cold::text("the upstream head carried no status")),
+                    Sighting::Failed(crate::cold::owned!("the upstream head carried no status")),
                     out,
                 );
             };
@@ -1682,7 +1682,7 @@ impl Mcp {
             s.failed = true;
             return self.listing_done(
                 s,
-                Sighting::Failed(crate::cold::text("the exchange with the member failed")),
+                Sighting::Failed(crate::cold::owned!("the exchange with the member failed")),
                 out,
             );
         }
@@ -1691,8 +1691,8 @@ impl Mcp {
                 s.failed = true;
                 return self.listing_done(
                     s,
-                    Sighting::Failed(crate::cold::text(
-                        "the member's answer is larger than this deployment reads",
+                    Sighting::Failed(crate::cold::owned!(
+                        "the member's answer is larger than this deployment reads"
                     )),
                     out,
                 );
@@ -1731,7 +1731,7 @@ impl Mcp {
                 sighting
             }
             Some((_, None)) => {
-                Sighting::Failed(crate::cold::text("a tool digest is not a sha256 digest"))
+                Sighting::Failed(crate::cold::owned!("a tool digest is not a sha256 digest"))
             }
             None => sighting,
         };
@@ -1892,10 +1892,10 @@ impl Mcp {
                 look.step = LookStep::Judging;
                 return Ok(());
             }
-            Some((_, None)) => crate::cold::text("a tool digest is not a sha256 digest"),
+            Some((_, None)) => crate::cold::owned!("a tool digest is not a sha256 digest"),
             None => match sighting {
                 Sighting::Failed(reason) => reason.clone(),
-                _ => crate::cold::text("the server answered no tool list"),
+                _ => crate::cold::owned!("the server answered no tool list"),
             },
         };
         look.step = LookStep::Done;
@@ -2348,7 +2348,7 @@ impl Mcp {
             403,
             &id,
             crate::codec::CODE_REFUSED,
-            crate::cold::text(why),
+            crate::cold::owned!("{why}"),
             None,
         );
         s.refuse(out, &refusal)
@@ -3529,7 +3529,7 @@ impl Mcp {
         if s.listing_member().is_some() && flags & plane::P_ERROR != 0 {
             return self.listing_done(
                 s,
-                Sighting::Failed(crate::cold::text("the member's channel failed")),
+                Sighting::Failed(crate::cold::owned!("the member's channel failed")),
                 out,
             );
         }
