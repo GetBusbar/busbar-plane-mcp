@@ -1529,6 +1529,151 @@ fn g3_a_dispatched_call_cut_by_its_timeout_is_answered_with_the_same_minus_32000
     assert_core_refusal(&told, 503);
 }
 
+// ---- ARCH-X02: core owns the caller's connection; the plane renders core's connect URL ----
+
+/// The address core minted for alice's consent to `gh` (`RF_CONNECT_URL`): opaque to the plane, rendered as is.
+const CONNECT_URL: &str =
+    "https://gateway.example.com/auth/connect?id=q9Zx-3_kWm0aVb7cYd1eFg2hIj4kLm5n";
+
+impl Flight {
+    /// Core's caller-mode binding holds no connection for the caller: the exchange fails with P_ERROR carrying
+    /// REFUSAL `R_CONNECT_REQUIRED`, then `RF_CONNECT_URL` (core's `connections::connect_required`).
+    fn connect_required(&mut self, core: &mut Core, url: &str) {
+        let mut error = Reply::new();
+        encode_refusal(
+            &mut error,
+            403,
+            busbar_plugin_abi::fail::refused::R_CONNECT_REQUIRED,
+            "a connection to the upstream is required",
+        )
+        .expect("a refusal fits");
+        error
+            .put_text(p::tag::RF_CONNECT_URL, url)
+            .expect("the URL fits");
+        let port = Arc::clone(&self.port);
+        let subject = self.subject.clone();
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_UPSTREAM,
+            0,
+            p::P_ERROR,
+            error.as_bytes(),
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(P_ERROR): {}", why(&error)));
+        core.settle(&*port, self.session(), &subject, &mut told);
+        self.told.absorb(told);
+    }
+}
+
+/// MCP 2025-11-25 URL-mode elicitation: a call refused for want of the caller's connection is answered
+/// `URLElicitationRequiredError` (`-32042`) whose one URL-mode elicitation carries core's URL exactly as core
+/// minted it. The URL is shown to the client once and written nowhere else (no audit, no emitted line), and the
+/// plane states no CONNECT: the consent is core's.
+#[test]
+fn x02_a_connect_required_refusal_is_answered_minus_32042_carrying_core_s_url_as_is() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call("gh_issues", json!({}), json!({}), json!({}));
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    assert!(flight.told.forward, "the call is forwarded to core's walk");
+    flight.upstream(&mut core);
+    flight.connect_required(&mut core, CONNECT_URL);
+    let told = flight.end(&mut core);
+    assert_eq!(
+        told.status,
+        Some(200),
+        "a JSON-RPC error the client reads, not a transport failure"
+    );
+    let answer = told.json();
+    assert!(answer.get("result").is_none(), "no result member: {answer}");
+    let error = answer.get("error").expect("the answer has an error member");
+    assert_eq!(error.get("code"), Some(&json!(-32042)), "{answer}");
+    assert!(
+        error
+            .get("message")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| !m.is_empty()),
+        "{answer}"
+    );
+    let elicitations: Vec<&Value> = error
+        .get("data")
+        .and_then(|d| d.get("elicitations"))
+        .and_then(|e| e.as_array())
+        .map(|all| all.iter().collect())
+        .unwrap_or_else(|| panic!("data.elicitations is an array: {answer}"));
+    assert_eq!(elicitations.len(), 1, "{answer}");
+    let one = elicitations[0];
+    assert_eq!(one.get("mode"), Some(&json!("url")), "{answer}");
+    assert_eq!(one.get("url"), Some(&json!(CONNECT_URL)), "{answer}");
+    assert!(
+        one.get("elicitationId")
+            .and_then(|i| i.as_str())
+            .is_some_and(|i| !i.is_empty() && !CONNECT_URL.contains(i)),
+        "an opaque id of its own: {answer}"
+    );
+    assert!(
+        one.get("message")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| !m.is_empty()),
+        "{answer}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&told.body)
+            .matches(CONNECT_URL)
+            .count(),
+        1,
+        "the URL is shown to the client once, as core minted it"
+    );
+    for (_, action, resource) in &told.audits {
+        assert!(
+            !action.contains(CONNECT_URL) && !resource.contains(CONNECT_URL),
+            "the URL is never audited"
+        );
+    }
+    for (_, line) in &told.emitted {
+        assert!(
+            !String::from_utf8_lossy(line).contains(CONNECT_URL),
+            "the URL is never emitted"
+        );
+    }
+    assert!(told.connects.is_empty(), "no CONNECT is stated");
+}
+
+/// The 1.5.5 `connections/*` verbs are no methods of the plane any more: core serves the consent at its own
+/// `/auth/connect`. Each is answered method-not-found, and nothing is asked of core.
+#[test]
+fn x02_no_connections_verb_is_served_core_owns_the_connection() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    for verb in [
+        "connections/authorize",
+        "connections/callback",
+        "connections/refresh",
+        "connections/revoke",
+        "connections/discover",
+    ] {
+        let told = one(
+            &mut core,
+            &node,
+            "alice",
+            &message(verb, json!({"server": "gh", "consent": true}), json!({})),
+            None,
+        );
+        assert_eq!(
+            told.json()["error"]["code"],
+            json!(-32601),
+            "{verb}: {}",
+            told.json()
+        );
+        assert!(told.connects.is_empty(), "{verb}: no CONNECT is stated");
+        assert!(!told.forward, "{verb}: nothing is forwarded");
+    }
+}
+
 // ---- Live progress on a tool call (DESIGN-mcp-progress.md, owner ruling 2026-11-18: live, when the caller asks) ----
 
 /// A `tools/call` of `name` with `arguments: {}` whose `_meta` carries the caller's `progressToken`.
