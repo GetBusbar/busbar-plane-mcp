@@ -180,7 +180,6 @@ pub(crate) mod wait {
     pub(crate) const COMMIT: u8 = 8;
     pub(crate) const JUDGE: u8 = 16;
     pub(crate) const SESSION: u8 = 32;
-    pub(crate) const CONNECT: u8 = 64;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,8 +198,6 @@ pub(crate) enum Stage {
     AppsMap,
     /// A published `ui://` read waits on the grants and the trust verdict of its tool.
     AppsGrant,
-    /// A caller-connection verb waits on core's answer to its CONNECT.
-    Connecting,
     /// An admin verb waits on the trust book's state, to render its view.
     Viewing,
     /// FORWARD answered; core drives upstream attempts.
@@ -275,13 +272,6 @@ struct AppsJob {
     mapping: Option<crate::apps_flow::Mapping>,
 }
 
-/// A caller-connection verb in flight: which, and for which configured upstream.
-#[derive(Debug)]
-struct ConnectJob {
-    verb: crate::connect::Verb,
-    server: String,
-}
-
 /// A health probe in flight: the member it asks and what its listing answered.
 #[derive(Debug)]
 struct ProbeJob {
@@ -301,8 +291,6 @@ pub struct Call {
     pub(crate) principal: String,
     admin: Option<AdminJob>,
     probe: Option<ProbeJob>,
-    /// The caller-connection verb in flight.
-    connect: Option<ConnectJob>,
     /// The `ui://` read in flight.
     apps: Option<AppsJob>,
     /// The caller's roots epoch, read with the first round of answers (0 = never moved).
@@ -405,7 +393,6 @@ impl Call {
     fn new(line: bool, principal: String) -> Self {
         Call {
             admin: None,
-            connect: None,
             apps: None,
             probe: None,
             roots_epoch: 0,
@@ -1779,9 +1766,6 @@ impl Mcp {
         if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
             return self.task_gather(call, out, row.op, &id);
         }
-        if let Some(verb) = crate::connect::verb_of(row.op) {
-            return self.connect_gather(call, out, verb, &id);
-        }
         if row.op == OP_RESOURCE_READ && self.apps_on() {
             let uri = call
                 .params
@@ -1943,9 +1927,6 @@ impl Mcp {
         if flags & plane::P_JUDGED != 0 {
             s.waiting &= !wait::JUDGE;
         }
-        if flags & plane::P_CONNECT != 0 {
-            s.waiting &= !wait::CONNECT;
-        }
         streams::absorb(s, bytes);
         let mut miss_lookup = flags & plane::P_LOOKUP != 0;
         let mut committed: Option<bool> = None;
@@ -2051,7 +2032,6 @@ impl Mcp {
             }
             Stage::Judging => self.after_judge(h, s, out),
             Stage::Viewing => self.render_view(s, out),
-            Stage::Connecting => self.connect_done(s, bytes, out),
             Stage::AppsMap => self.apps_mapped(s, out),
             Stage::AppsGrant => self.apps_granted(s, out),
             _ => Ok(()),
@@ -2389,94 +2369,6 @@ impl Mcp {
         }
     }
 
-    /// A caller-connection verb refused in the old door's words (`403`).
-    fn connect_refused(
-        s: &mut Call,
-        out: &mut Out<'_>,
-        id: &Raw,
-        why: crate::connect::Denied,
-    ) -> Result<(), Fail> {
-        let refusal = crate::call::error(
-            403,
-            id,
-            crate::codec::CODE_REFUSED,
-            crate::cold::text(why.message()),
-            None,
-        );
-        s.refuse(out, &refusal)
-    }
-
-    /// `connections/authorize|discover|revoke`: the member must be caller-mode and the caller authenticated
-    /// (`403` before anything is asked), then core is asked whether the caller holds the member's grant.
-    fn connect_gather(
-        &self,
-        call: &mut Call,
-        out: &mut Out<'_>,
-        verb: crate::connect::Verb,
-        id: &Raw,
-    ) -> Result<(), Fail> {
-        let params = call.params.clone();
-        let server = match crate::connect::precheck(
-            params.as_ref(),
-            params
-                .as_ref()
-                .and_then(|p| p.text_at("/server"))
-                .is_some_and(|server| self.connectable(&server)),
-            &call.principal,
-        ) {
-            Ok(server) => crate::cold::text(&server),
-            Err(why) => return Self::connect_refused(call, out, id, why),
-        };
-        call.stage = Stage::Gathering;
-        call.ask_grant(out, SCOPE, &server)?;
-        call.connect = Some(ConnectJob { verb, server });
-        Ok(())
-    }
-
-    /// The grant is answered: authorizing needs the caller's consent, then core is asked.
-    fn connect_begin(&self, s: &mut Call, out: &mut Out<'_>, id: &Raw) -> Result<(), Fail> {
-        let Some(job) = s.connect.as_ref() else {
-            return Ok(());
-        };
-        let (verb, server) = (job.verb, job.server.clone());
-        let granted = granted(&s.entitled, SCOPE, &server);
-        if let Err(why) = crate::connect::after_grant(verb, s.params.as_ref(), granted) {
-            s.connect = None;
-            return Self::connect_refused(s, out, id, why);
-        }
-        let tail = crate::connect::request_tail(&server)?;
-        wire::connect(out, 0, verb.op(), tail.as_bytes())?;
-        s.waiting |= wait::CONNECT;
-        s.stage = Stage::Connecting;
-        Ok(())
-    }
-
-    /// Core answered the CONNECT: the verb's result, or its refusal.
-    fn connect_done(&self, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(job) = s.connect.take() else {
-            return Ok(());
-        };
-        let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Raw::null(),
-        };
-        let Some(answered) = crate::connect::read_answer(bytes, 0) else {
-            return Self::connect_refused(s, out, &id, crate::connect::Denied::HostRefused);
-        };
-        let oauth = self
-            .section
-            .servers
-            .get(&job.server)
-            .and_then(|d| d.oauth.as_ref());
-        match crate::connect::outcome(job.verb, &answered, oauth) {
-            Ok(result) => {
-                let body = busbar_contract::jsonrpc::result_bytes(id.as_bytes(), result.as_bytes());
-                s.answer(out, 200, &body)
-            }
-            Err(why) => Self::connect_refused(s, out, &id, why),
-        }
-    }
-
     /// Everything core had to say first has been said: decide the request.
     fn evaluate(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         if s.ses.as_ref().is_some_and(flows::Ses::opening) {
@@ -2492,9 +2384,6 @@ impl Mcp {
         };
         if row.op == OP_SUBSCRIPTIONS_LISTEN {
             return self.listen_open(h, s, out);
-        }
-        if s.connect.is_some() {
-            return self.connect_begin(s, out, id);
         }
         if row.op != OP_TOOL_CALL {
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
@@ -3257,6 +3146,20 @@ impl Mcp {
             }
             // A task's caller has its answer once the member has taken the call.
             return self.task_respond(h, s, out);
+        }
+        // Core refused the exchange for want of the caller's own connection to the member's upstream: the call
+        // is answered `-32042` with core's consent address as core wrote it, under a fresh opaque elicitation
+        // id (MCP 2025-11-25 URL-mode elicitation). Nothing else of the exchange is read.
+        if flags & plane::P_ERROR != 0 && !s.responded {
+            if let Some(url) = crate::connect::required_url(bytes) {
+                if let Some(admitted) = s.admitted.clone() {
+                    s.failed = true;
+                    let elicitation =
+                        URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?);
+                    let settled = crate::call::connect_required(&admitted, url, &elicitation);
+                    return self.conclude(h, s, &admitted, settled, 0, out);
+                }
+            }
         }
         if flags & plane::P_ERROR != 0 && s.task.as_ref().is_some_and(|t| t.runner) && s.responded {
             let end = crate::tool_tasks::End::Failed(std::borrow::Cow::Borrowed(

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The flows of ABI-MIN3-INTERFACE section 14's plane cases for this plane (C-MCP-ASK, C-MCP-ARGGUARD,
-//! C-LINE-CARRIER, C-MCP-CONNECT, C-MCP-TASKS and the prompt ask), driven through the SDK's safe test host: the
+//! C-LINE-CARRIER, C-MCP-TASKS, the prompt ask and core's connect URL), driven through the SDK's safe test host: the
 //! plane image is admitted and opened by `busbar_plugin_test::suites::harness::Harness` and driven through its
 //! `PlanePort` exactly as the kernel's session task drives it (request, FROM_CORE answers, `upstream`,
 //! FROM_UPSTREAM pieces, timers, `end`). No `unsafe`.
@@ -11,8 +11,9 @@
 //! only (it refuses LK_CALLER, TRUST, COMMIT and CONNECT, which it leaves to dedicated cases), and runs each case
 //! in one go. These flows need all of those and more than one node over one store, so this file plays the
 //! rest of core itself: the records of every node in one table scoped per verified subject (LK_CALLER,
-//! REC_CALLER), predicated COMMITs, the trust book's verdicts, the caller-connection states, and the
-//! destinations the egress guard refuses. `tests/suites.rs` keeps the SDK's own plane and migrate suites.
+//! REC_CALLER), predicated COMMITs, the trust book's verdicts, a caller-mode exchange refused for want of a
+//! connection, and the destinations the egress guard refuses. The plane states no CONNECT (core owns a caller's
+//! upstream connection): one stated is an unserved intent and fails the flow. `tests/suites.rs` keeps the SDK's own plane and migrate suites.
 //!
 //! What only core's ledger can show (DETACH/SIGNAL fan-out across replicas, the channel's slot table, a
 //! decode FAULT) is core's side of the same cases (`busbar-plugin-test/tests/c_mcp_*.rs`).
@@ -30,8 +31,8 @@ use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
-    encode_chan_attach, encode_committed, encode_connect_answers, encode_entitle_answers,
-    encode_judged, encode_lookup_hits, encode_refusal, encode_trust_answers, encode_upstream_head,
+    encode_chan_attach, encode_committed, encode_entitle_answers, encode_judged,
+    encode_lookup_hits, encode_refusal, encode_trust_answers, encode_upstream_head,
 };
 use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
 use busbar_ports::{FactRef, PortError};
@@ -131,7 +132,6 @@ struct Told {
     judged: usize,
     trusts: Vec<(u32, String, Option<String>)>,
     commits: Vec<(u32, Vec<Op>)>,
-    connects: Vec<(u32, u32, String)>,
     exchanges: Vec<u32>,
     detached: bool,
     woken: bool,
@@ -184,12 +184,8 @@ impl Told {
                 item.map(|(name, _)| name.to_owned()),
             )),
             PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
-            PlaneOut::Connect {
-                check,
-                op,
-                upstream,
-                ..
-            } => self.connects.push((check, op, upstream.to_owned())),
+            // A caller's upstream connection is core's: a plane that states CONNECT fails every flow.
+            PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
             PlaneOut::UpNew { exchange, .. } => self.exchanges.push(exchange),
             PlaneOut::Detach { .. } => self.detached = true,
             PlaneOut::WakeAt(_) => self.woken = true,
@@ -230,7 +226,6 @@ impl Told {
         self.judged += next.judged;
         self.trusts.extend(next.trusts);
         self.commits.extend(next.commits);
-        self.connects.extend(next.connects);
         self.exchanges.extend(next.exchanges);
         self.detached |= next.detached;
         self.woken |= next.woken;
@@ -252,8 +247,7 @@ impl Told {
             && self.entitles.is_empty()
             && self.judges.is_empty()
             && self.trusts.is_empty()
-            && self.commits.is_empty()
-            && self.connects.is_empty())
+            && self.commits.is_empty())
     }
 
     /// The client's answer as JSON (the last line of an event stream, or the body).
@@ -292,7 +286,7 @@ fn scope(caller: bool, subject: &str) -> String {
     }
 }
 
-/// The rest of core: one store under every node, the grants, the trust book, the connections, the guard.
+/// The rest of core: one store under every node, the grants, the trust book, the guard.
 struct Core {
     harness: Harness,
     records: BTreeMap<(String, Vec<u8>), Vec<u8>>,
@@ -301,7 +295,6 @@ struct Core {
     grants: BTreeSet<(String, String)>,
     distrust: BTreeMap<(String, String), u32>,
     refused: BTreeSet<String>,
-    connections: BTreeMap<(String, String), (u32, Option<String>)>,
 }
 
 impl Core {
@@ -315,7 +308,6 @@ impl Core {
             grants: BTreeSet::new(),
             distrust: BTreeMap::new(),
             refused: BTreeSet::new(),
-            connections: BTreeMap::new(),
         }
     }
 
@@ -492,37 +484,10 @@ impl Core {
                 .collect();
             encode_committed(&mut reply, &answers).expect("answers fit");
         }
-        if !told.connects.is_empty() {
-            flags |= p::P_CONNECT;
-            let answers: Vec<(u32, u32, Option<String>)> = told
-                .connects
-                .iter()
-                .map(|(check, op, upstream)| {
-                    let key = (subject.to_owned(), upstream.clone());
-                    let (state, url) = self
-                        .connections
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or((p::CONN_NONE, None));
-                    if *op == p::CONNECT_REVOKE {
-                        self.connections.remove(&key);
-                        (*check, p::CONN_NONE, None)
-                    } else {
-                        (*check, state, url)
-                    }
-                })
-                .collect();
-            let borrowed: Vec<(u32, u32, Option<&str>)> = answers
-                .iter()
-                .map(|(c, s, u)| (*c, *s, u.as_deref()))
-                .collect();
-            encode_connect_answers(&mut reply, &borrowed).expect("answers fit");
-        }
         told.lookups.clear();
         told.entitles.clear();
         told.judges.clear();
         told.trusts.clear();
-        told.connects.clear();
         let mut next = Told::default();
         port.piece(
             session,
@@ -1208,128 +1173,6 @@ fn c_line_carrier_a_line_subscription_is_re_asked_on_every_round() {
     assert!(told.unserved.is_empty());
 }
 
-// ---- C-MCP-CONNECT (IF section 14, section 12.12) ----
-
-/// The five caller-connection verbs over core's CONNECT: authorize begins consent and answers core's redirect;
-/// callback and refresh read core's custody back (no longer 501); revoke deletes it; a member not bound to
-/// callers' connections is refused before anything is asked of core.
-#[test]
-fn c_mcp_connect_the_five_verbs_are_core_custody() {
-    let mut core = Core::new();
-    everyone(&mut core, "alice");
-    let node = core.node("node-a");
-    let verb = |method: &str, extra: Value| {
-        let mut params = json!({"server": "gh"});
-        if let (Some(into), Some(from)) = (params.as_object_mut(), extra.as_object()) {
-            for (key, value) in from {
-                into.insert(key, value.clone());
-            }
-        }
-        message(method, params, json!({}))
-    };
-    core.connections.insert(
-        ("alice".to_owned(), "gh".to_owned()),
-        (
-            p::CONN_PENDING,
-            Some("https://auth.example/authorize?state=s".to_owned()),
-        ),
-    );
-    let begun = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/authorize", json!({"consent": true})),
-        None,
-    );
-    assert_eq!(begun.status, Some(200));
-    assert_eq!(
-        begun.json()["result"]["authorization_url"],
-        "https://auth.example/authorize?state=s"
-    );
-
-    // Back from consent before core saw the redirect: told to finish consent; a code the caller sends is not read.
-    let early = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb(
-            "connections/callback",
-            json!({"code": "c0de", "state": "s"}),
-        ),
-        None,
-    );
-    assert_eq!(early.status, Some(403));
-    assert!(!String::from_utf8_lossy(&early.body).contains("c0de"));
-
-    core.connections
-        .insert(("alice".to_owned(), "gh".to_owned()), (p::CONN_READY, None));
-    let back = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb(
-            "connections/callback",
-            json!({"code": "c0de", "state": "s"}),
-        ),
-        None,
-    );
-    assert_eq!(back.status, Some(200), "{}", back.json());
-    assert_eq!(back.json()["result"]["status"], "active");
-    let fresh = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/refresh", json!({})),
-        None,
-    );
-    assert_eq!(fresh.status, Some(200));
-    assert_eq!(fresh.json()["result"]["status"], "active");
-    let found = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/discover", json!({})),
-        None,
-    );
-    assert_eq!(found.json()["result"]["discovered"], true);
-
-    let gone = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/revoke", json!({})),
-        None,
-    );
-    assert_eq!(gone.json()["result"]["revoked"], true);
-    let stale = one(
-        &mut core,
-        &node,
-        "alice",
-        &verb("connections/refresh", json!({})),
-        None,
-    );
-    assert_eq!(stale.status, Some(403), "nothing left to refresh");
-
-    // `fs` is not bound to callers' connections.
-    let not = one(
-        &mut core,
-        &node,
-        "alice",
-        &message("connections/callback", json!({"server": "fs"}), json!({})),
-        None,
-    );
-    assert_eq!(not.status, Some(403));
-    // An ungranted caller is refused after the grant check.
-    let bob = one(
-        &mut core,
-        &node,
-        "bob",
-        &verb("connections/refresh", json!({})),
-        None,
-    );
-    assert_eq!(bob.status, Some(403));
-}
-
 // ---- C-MCP-TASKS (IF section 14, round 20): the task record is the only cross-replica truth ----
 
 /// (a) A task started on node A runs there; `tasks/cancel` on node B commits CANCELLED on the record; A's
@@ -1639,7 +1482,6 @@ fn x02_a_connect_required_refusal_is_answered_minus_32042_carrying_core_s_url_as
             "the URL is never emitted"
         );
     }
-    assert!(told.connects.is_empty(), "no CONNECT is stated");
 }
 
 /// The 1.5.5 `connections/*` verbs are no methods of the plane any more: core serves the consent at its own
@@ -1669,7 +1511,6 @@ fn x02_no_connections_verb_is_served_core_owns_the_connection() {
             "{verb}: {}",
             told.json()
         );
-        assert!(told.connects.is_empty(), "{verb}: no CONNECT is stated");
         assert!(!told.forward, "{verb}: nothing is forwarded");
     }
 }

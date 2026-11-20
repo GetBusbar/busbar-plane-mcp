@@ -5,8 +5,8 @@
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
-    self, tag, AttemptRec, AuditRec, CommitRec, ConnectRec, DetachRec, EmitRec, EntitleRec,
-    Forward, JudgeRec, LookupRec, Respond, SightRec, SignalRec, StoreRec, TrustRec, WakeAt,
+    self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EmitRec, EntitleRec, Forward, JudgeRec,
+    LookupRec, Respond, SightRec, SignalRec, StoreRec, TrustRec, WakeAt,
 };
 use busbar_plugin_abi::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, U32Rec, Writer,
@@ -381,12 +381,5 @@ pub(crate) fn sight<'a>(
         tail.put_pair(tag::TR_ITEM, name, &digest)?;
     }
     out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
-    Ok(())
-}
-
-/// CONNECT: a caller connection to one configured upstream (`op` = begin, status or revoke); `tail` is the
-/// nested upstream name.
-pub(crate) fn connect(out: &mut Out<'_>, check: u32, op: u32, tail: &[u8]) -> Result<(), Fail> {
-    out.put_pod_tail(tag::CONNECT, &ConnectRec { check, op }, tail)?;
     Ok(())
 }
