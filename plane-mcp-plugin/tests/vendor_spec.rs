@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The mcp plane against the PUBLISHED Model Context Protocol documents, for the three surfaces no
-//! third-party suite drives (arch/CONFORMANCE-MATRIX.md rows M4, M7, M8, M9): the `2024-11-05` HTTP+SSE
+//! third-party suite drives (rows M4, M7, M8 and M9 of the coverage matrix): the `2024-11-05` HTTP+SSE
 //! server transport, the client link to an upstream `2024-11-05` server (`link.rs`), the stdio child link
 //! (`transport: stdio`) and MCP Apps (`apps.rs`). These are our own tests, held to the publications; a
 //! case states what the publication says and the plane is held to it, never the other way round.
