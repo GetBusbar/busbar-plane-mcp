@@ -28,9 +28,6 @@ use crate::tools_config::ToolsCfg;
 /// The settings format this plugin writes and reads as current.
 pub(crate) const FORMAT: u64 = 2;
 
-/// RED RUN ONLY: the reserved key name, with no behaviour behind it.
-pub(crate) const ENDPOINT_KEY: &str = "endpoint";
-
 /// The members of a server entry that are core-owned registration fields.
 const CORE_OWNED: &[&str] = &[
     "url",
@@ -114,6 +111,66 @@ const BLOCK_KEYS: [&str; 4] = [
     "scopes_supported",
     "allowed_origins",
 ];
+
+/// The reserved key inside `tools:` where core's migrate puts the 1.5.5 `mcp:` root (`D_ADOPTS_ROOT mcp →
+/// endpoint`). A registration may not bear this name.
+pub(crate) const ENDPOINT_KEY: &str = "endpoint";
+
+/// The route bindings key inside `tools:`: core's (D6), never read by the plane.
+const ROUTES_KEY: &str = "routes";
+
+/// Take the adopted block's `canonical_uri` off it: it is core's route audience, never the plane's.
+fn audience_of(block: &mut Value) -> Result<Option<String>, Fail> {
+    let Some(map) = block.as_object_mut() else {
+        return Err(config_error("mcp: must be a mapping"));
+    };
+    match map.remove(&"canonical_uri") {
+        None => Ok(None),
+        Some(uri) if uri.is_null() => Ok(None),
+        Some(uri) => uri
+            .as_str()
+            .map(|uri| Some(uri.trim().to_owned()))
+            .ok_or_else(|| config_error("mcp.canonical_uri must be a string")),
+    }
+}
+
+/// Bind `audience` to every route a caller's credential is presented on, as core's
+/// `routes.<id>.audience` (D6). A route that already names a different audience is refused: the
+/// audience would be written twice.
+fn bind_audience(routes: &mut Map, audience: &str) -> Result<(), Fail> {
+    for id in crate::describe::AUDIENCE_ROUTES {
+        let key = id.to_string();
+        if routes.get(&key.as_str()).is_none() {
+            routes.insert(key.as_str(), json!({}));
+        }
+        let Some(route) = routes.get_mut(&key.as_str()).and_then(Value::as_object_mut) else {
+            return Err(config_error(format!("routes.{key} must be a mapping")));
+        };
+        match route.get(&"audience").map(Value::as_str) {
+            None => {
+                route.insert("audience", audience);
+            }
+            Some(Some(same)) if same == audience => {}
+            Some(_) => {
+                return Err(config_error(format!(
+                    "routes.{key}.audience and mcp.canonical_uri differ; write the audience once"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `routes` mapping of `top`, created when absent.
+fn routes_of(top: &mut Map) -> Result<Map, Fail> {
+    match top.remove(&ROUTES_KEY) {
+        None => Ok(Map::new()),
+        Some(routes) if routes.is_null() => Ok(Map::new()),
+        Some(routes) => routes
+            .into_object()
+            .ok_or_else(|| config_error("routes: must be a mapping")),
+    }
+}
 
 /// An RFC 9728 issuer identifier as docs/mcp.md admits one: an absolute http(s) URI naming an authority.
 fn issuer(uri: &str) -> bool {
@@ -221,11 +278,28 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         .and_then(|v| v.as_str().map(str::to_owned));
     let caller_upstreams =
         string_list(top.remove(&"caller_upstreams").as_ref(), "caller_upstreams")?;
+    // The adopted `mcp:` root (`endpoint`): its audience becomes core's route binding, the rest the
+    // plane's resource facts, so the normalized bag carries neither the key nor the audience.
+    if let Some(mut endpoint) = top.remove(&ENDPOINT_KEY) {
+        if top.get(&"resource").is_some() {
+            return Err(config_error(
+                "endpoint: the block is written as both `endpoint` and `resource`; write it once",
+            ));
+        }
+        if let Some(audience) = audience_of(&mut endpoint)? {
+            let mut routes = routes_of(&mut top)?;
+            bind_audience(&mut routes, &audience)?;
+            top.insert(ROUTES_KEY, Value::from(routes));
+        }
+        top.insert("resource", endpoint);
+    }
     let normalized = to_bytes(&Value::from(top.clone()))?;
     top.remove(&"format");
     // The audience (RFC 8707 `canonical_uri`) is core's word, read by core beside this bag (the
     // migrator writes it there, as `older` accepts it among the block keys): left to core, never read.
     top.remove(&"canonical_uri");
+    // Core's route bindings (D6, incl. the audience): read by core, never by the plane.
+    top.remove(&ROUTES_KEY);
     let resource = resource_of(top.remove(&"resource").as_ref())?;
     let servers = match top.remove(&"servers") {
         None => Map::new(),
@@ -246,7 +320,8 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
     let mut section = top;
     for (name, def) in &servers {
         check_name(name)?;
-        if section.insert(name, def.clone()).is_some() {
+        if matches!(name, ENDPOINT_KEY | ROUTES_KEY) || section.insert(name, def.clone()).is_some()
+        {
             return Err(config_error(format!(
                 "servers.{name}: the name is reserved for a section key"
             )));
@@ -301,6 +376,40 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
     } else {
         (top, None)
     };
+    // The adopted `mcp:` root (`D_ADOPTS_ROOT mcp → endpoint`) is the documented block at its reserved key;
+    // core's route bindings (`routes`) are core's and come back unchanged beside the audience bound below.
+    let mut routes = routes_of(&mut section)?;
+    if section
+        .get(&ENDPOINT_KEY)
+        .is_some_and(|e| e.get("pin").is_some() || e.get("url").is_some())
+    {
+        return Err(config_error(
+            "tools.endpoint: `endpoint` is reserved for the mcp: block inside tools:; rename this server",
+        ));
+    }
+    let block = match (block, section.remove(&ENDPOINT_KEY)) {
+        (block, None) => block,
+        (None, Some(endpoint)) if flat.is_empty() => Some(endpoint),
+        (_, Some(_)) => {
+            return Err(config_error(
+                "mcp: the block is written both as `endpoint` and as `mcp:`; write it once",
+            ))
+        }
+    };
+    let mut block = block.filter(|b| !b.is_null());
+    let mut flat_audience = None;
+    if let Some(uri) = flat.remove(&"canonical_uri") {
+        let mut holder = json!({ "canonical_uri": uri });
+        flat_audience = audience_of(&mut holder)?;
+    }
+    let audience = match block.as_mut() {
+        Some(block) => audience_of(block)?,
+        None => None,
+    }
+    .or(flat_audience);
+    if let Some(audience) = &audience {
+        bind_audience(&mut routes, audience)?;
+    }
     // Pools and the host-only accounting policy are core's.
     section.remove(&"pools");
     section.remove(&"usage_observations");
@@ -396,6 +505,9 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
             );
         }
         bag.insert("servers", Value::from(authored_servers));
+        if !routes.is_empty() {
+            bag.insert(ROUTES_KEY, Value::from(routes));
+        }
         Some(to_bytes(&Value::from(bag))?)
     };
     // The state the instance serves is the canonical shape's, so both load paths run one reader.
