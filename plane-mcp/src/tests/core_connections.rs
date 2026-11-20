@@ -7,7 +7,7 @@
 //! word too (CC-53): a current-shape block that still states `canonical_uri` is settled into core's
 //! `routes.<id>.audience`, never left in the plane's bag for core to read by the plane's own word.
 
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
+use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use crate::adapt::{session_method, SessionMethod};
 use crate::migrate::settle;
