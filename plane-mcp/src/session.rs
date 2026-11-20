@@ -654,20 +654,21 @@ fn selected_channel(
     out: &mut impl Writer,
 ) -> Result<(), Fail> {
     let member = target.upstream.get();
-    let expected = s
-        .listing_member()
-        .or_else(|| {
-            s.apps
-                .as_ref()
-                .and_then(|a| a.mapping.as_ref())
-                .map(|mapping| mapping.server.clone())
-        })
-        .or_else(|| {
-            s.admitted
-                .as_ref()
-                .map(|admitted| admitted.entry.server.to_string())
-        });
-    if expected.as_deref() != Some(member)
+    let expected = s.listing_member().or_else(|| {
+        s.apps
+            .as_ref()
+            .and_then(|a| a.mapping.as_ref())
+            .map(|mapping| mapping.server.clone())
+    });
+    // The admitted call's member is compared in place: the last of the three it may be.
+    let selected = match expected {
+        Some(expected) => expected == member,
+        None => s
+            .admitted
+            .as_ref()
+            .is_some_and(|admitted| *admitted.entry.server == *member),
+    };
+    if !selected
         || !section
             .servers
             .get(member)
@@ -1920,7 +1921,7 @@ impl Mcp {
             .as_ref()
             .map(|look| look.base.clone())
             .unwrap_or_default();
-        let member = admitted.entry.server.to_string();
+        let member = &*admitted.entry.server;
         let built = member_def(self, &member, &base)
             .and_then(|(def, url)| Some((def, self.template(s, &admitted, &member, def, &url)?)));
         let Some((def, template)) = built else {
@@ -3225,8 +3226,8 @@ impl Mcp {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
-        let member = admitted.entry.server.to_string();
-        let def = self.section.servers.get(&member);
+        let member = &*admitted.entry.server;
+        let def = self.section.servers.get(member);
         let exchange = child
             .work
             .clone()
@@ -3651,7 +3652,7 @@ impl Mcp {
             // Refused on the child's input, which goes on to its answer: the ask has nowhere to go.
             let refusal = if over_cap {
                 let why = crate::call::AskRefusal::RoundCapExceeded {
-                    server: admitted.entry.server.to_string(),
+                    server: crate::cold::owned!("{}", admitted.entry.server),
                     cap,
                 };
                 crate::client::peer::refused(
@@ -3903,10 +3904,9 @@ impl Mcp {
         round: u32,
         child: Option<crate::ask::ChildLeg>,
     ) -> Result<String, crate::call::AskRefusal> {
-        let server = admitted.entry.server.to_string();
         let task_mode = s.task.is_some();
         let leg = crate::ask::UpstreamLeg {
-            member: server.clone(),
+            member: admitted.entry.server.to_string(),
             state: result.at("/requestState"),
             round: round.saturating_add(1),
             child,
@@ -3939,7 +3939,7 @@ impl Mcp {
         let state = crate::ask::relay_state_for(bind, &admitted.sent_digest, &leg, ttl, &mut seal);
         s.minted.extend(seal.minted);
         state.ok_or_else(|| crate::call::AskRefusal::Malformed {
-            server,
+            server: crate::cold::owned!("{}", admitted.entry.server),
             reason: "the ask state could not be minted".into(),
         })
     }
