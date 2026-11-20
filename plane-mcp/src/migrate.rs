@@ -926,3 +926,36 @@ mod injected_conversion_tests {
         assert!(settled.section.servers.contains_key("files"));
     }
 }
+
+/// MCP-PIN-GRAMMAR: a documented `pin.key` is read by the shared `canonical_key_pin`, so every
+/// spelling that reader accepts (the `sha256/<base64>` canonical form, the plain base64 alias,
+/// either one with surrounding whitespace) reaches core's `tls.pin_spki` as the same digest.
+#[cfg(test)]
+mod pin_grammar_tests {
+    use super::core_spki_pin;
+    use busbar_contract::json::Value;
+
+    const B64: &str = "uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+    const CORE: &str = "sha256:b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+
+    #[test]
+    fn every_documented_pin_spelling_reaches_core_as_the_same_digest() {
+        for written in [
+            format!("sha256/{B64}"),
+            B64.to_owned(),
+            format!("  sha256/{B64}\n"),
+            format!(" {B64} "),
+        ] {
+            let got = core_spki_pin(Value::from(written.as_str()));
+            assert_eq!(got.as_str(), Some(CORE), "spelling {written:?}");
+        }
+    }
+
+    #[test]
+    fn a_pin_that_is_not_one_digest_is_carried_unchanged_for_core_to_refuse() {
+        for written in ["sha256/PIN==", "sha256:b93f", "", "sha256/"] {
+            let got = core_spki_pin(Value::from(written));
+            assert_eq!(got.as_str(), Some(written));
+        }
+    }
+}
