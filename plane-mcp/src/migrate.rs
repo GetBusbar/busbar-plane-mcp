@@ -542,6 +542,24 @@ fn to_bytes(value: &Value) -> Result<Vec<u8>, Fail> {
 }
 
 /// One server entry's core-owned fields, kept inside its registration (`auth` in IF 12.18's vocabulary).
+/// The documented `pin.key` (`sha256/<base64>`, or the plain base64 alias, of one 32-byte SHA-256 digest)
+/// in core's `tls.pin_spki` spelling, `sha256:<64 hex>`. A value that is not one 32-byte digest is carried
+/// unchanged so core refuses it, never silently altered.
+fn core_spki_pin(key: Value) -> Value {
+    use base64::Engine as _;
+    let Some(text) = key.as_str() else {
+        return key;
+    };
+    let b64 = text.strip_prefix("sha256/").unwrap_or(text);
+    match base64::engine::general_purpose::STANDARD.decode(b64) {
+        Ok(digest) if digest.len() == 32 => {
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            json!(format!("sha256:{hex}"))
+        }
+        _ => key,
+    }
+}
+
 fn upstream_of(def: &Map) -> Map {
     let mut up = Map::new();
     if let Some(url) = def
@@ -560,7 +578,7 @@ fn upstream_of(def: &Map) -> Map {
         tls.insert("trust", ca.clone());
     }
     if let (Some("cert_spki" | "mtls"), Some(key)) = (mechanism, key.clone()) {
-        tls.insert("pin_spki", json!([key]));
+        tls.insert("pin_spki", json!([core_spki_pin(key)]));
     }
     if let Some(identity) = def.get(&"client_identity") {
         tls.insert("client_identity", identity.clone());
@@ -816,6 +834,9 @@ mod reboot_tests {
     const AUDIENCE: &str = "http://127.0.0.1:20100/mcp";
     /// The documented `cert_spki` key spelling (docs/mcp.md `pin.key`), carried to core's `tls.pin_spki`.
     const PIN: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+    /// The same digest in core's `sha256:<64 hex>` spelling.
+    const PIN_CORE: &str =
+        "sha256:b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
 
     #[test]
     fn a_settled_legacy_block_is_written_in_cores_route_words_and_settles_again_unchanged() {
@@ -854,8 +875,8 @@ mod reboot_tests {
         }
         assert_eq!(
             doc["servers"]["test"]["tls"]["pin_spki"],
-            json!([PIN]),
-            "the documented pin spelling reaches core's tls.pin_spki as written"
+            json!([PIN_CORE]),
+            "the documented pin spelling reaches core's tls.pin_spki as core's sha256:<hex> digest"
         );
 
         // The next boot hands the plane its block as core does: `routes` lifted off (core's
