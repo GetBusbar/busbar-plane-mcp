@@ -61,7 +61,7 @@ The following describes the older input shape accepted for boot migration:
     the server's own credential or its configured token exchange.
 - `mcp:` (owned beside it, and it selects the plane on its own): the endpoint block.
   - `canonical_uri`: the endpoint's RFC 8707 resource URI (its path is `/mcp`).
-  - `authorization_servers`: the issuers that may mint tokens for it (at least one).
+  - `authorization_servers`: the issuers that may mint tokens for it (optional; empty is no refusal, a malformed entry is).
   - `scopes_supported`: advisory scopes for the metadata document.
   - `allowed_origins`: browser origins admitted beyond loopback.
 
