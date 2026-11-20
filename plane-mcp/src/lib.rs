@@ -301,7 +301,6 @@ mod describe;
     )
 )]
 mod projection;
-mod sdk;
 /// One JSON value as its written bytes: what the request path keeps in place of a `Value` tree.
 // busbar:request-path
 #[cfg_attr(
@@ -320,6 +319,7 @@ mod sdk;
     )
 )]
 pub(crate) mod raw;
+mod sdk;
 // busbar:request-path
 #[cfg_attr(
     not(test),
