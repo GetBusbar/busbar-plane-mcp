@@ -81,6 +81,9 @@ leg official-subject env MCP_OPERATOR_FRESH_WINDOW=1 MCP_SIGNED_EXTRA_RECEIPT="$
 # One result per revision the plane implements, the suite's own third-party reference server registered as the one
 # upstream (CM-4): summary.tsv and failures.tsv in $out/mcp-revisions. A red row stays red.
 leg official-revisions env MCP_REVISIONS_OUT="$out/mcp-revisions" bash testing/mcp-conformance/mcp-revisions.sh
+# Busbar as the MCP client, judged by the official suite's client mode (CM-6): suites core and backcompat, once each;
+# summary.tsv and failures.tsv in $out/mcp-client. A red row stays red.
+leg official-client env MCP_CLIENT_OUT="$out/mcp-client" MCP_CLIENT_COMMAND="bash $here/testing/conformance/mcp-client-command.sh" bash testing/mcp-conformance/mcp-client.sh
 leg battery-subject  bash testing/mcp-conformance/mcp-conformance.sh --battery-subject
 
 if [ -z "$failed" ]; then

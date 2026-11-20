@@ -9,15 +9,15 @@
 #   is supplied as the final argv element and in MCP_TARGET_SERVER_COMMAND, and it must then do
 #   some ordinary work (discover, list tools, call a tool).
 #
-# THE HALF OF THAT CONTRACT BUSBAR CANNOT SATISFY, SAID OUT LOUD.
+# WHY THIS ARM STILL READS AND IGNORES THE STDIO LAUNCH COMMAND, SAID OUT LOUD.
 #
-# busbar's MCP client direction speaks ONE transport — streamable HTTP, revision `2026-07-28` — and
-# deliberately no other. `transport: stdio` is refused at config validation and there is no child
-# supervisor in the build, so busbar cannot be handed a stdio launch command and told to run it.
+# busbar's MCP client direction reaches an upstream over streamable HTTP (revisions `2026-07-28` back to `2024-11-05`, the
+# last as HTTP+SSE, plane-mcp src/link.rs) and, for a registration written `transport: stdio`, over a child process it supervises
+# (plane-mcp src/child.rs). This arm does not use the stdio member: it registers the fake server by URL on the booted subject.
 # The final argv element and `MCP_TARGET_SERVER_COMMAND` are therefore READ AND IGNORED here, and
 # the SAME fake server is reached over the SAME bytes through `fakepeer/http-fake-server.mjs` — the
 # mirror the seam leg already uses. One source of hostility, two transports; the fake server's
-# bytes are unchanged in both directions and busbar speaks only the transport it ships.
+# bytes are unchanged in both directions and busbar speaks the HTTP transport on this arm.
 #
 # That substitution is a fact about the subject, not a loosening of the test. Every assertion in
 # `client-role.mjs` is read off the fake server's own transcript of what the client put on the
