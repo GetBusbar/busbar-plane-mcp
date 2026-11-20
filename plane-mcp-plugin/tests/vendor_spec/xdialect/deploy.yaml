@@ -1,0 +1,8 @@
+# The members the cross-dialect cells run against (one per upstream form in shapes.tsv).
+# Not yet run: every row in cells.tsv is status unrun until a real run records its evidence.
+members:
+  - {form: member-2026-07-28, speaks: "2026-07-28", counters: null}
+  - {form: member-counters-2025-11-25, speaks: "2025-11-25", counters: "2025-11-25"}
+  - {form: member-counters-2025-06-18, speaks: "2025-06-18", counters: "2025-06-18"}
+  - {form: member-2024-11-05-sse, speaks: "2024-11-05", carried: event-stream}
+  - {form: stdio-child, speaks: "2025-11-25", carried: stdio}
