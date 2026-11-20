@@ -1014,6 +1014,139 @@ fn a_quarantined_tool_is_refused_fail_closed() {
     );
 }
 
+// ---- VERIFY-ON-CALL (docs/mcp.md "The trust lifecycle") ----
+
+/// The exchange the call goes out on after a look (exchange 0 carried the server's tool list).
+const LOOK_CALL: u32 = 0x100;
+
+/// The server's live tool list, as `fs` answers a `tools/list` (id 1).
+const FS_TOOLS: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","description":"Reads a file.","inputSchema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}}}}]}}"#;
+
+/// A first call to an approved tool whose server the trust book never sighted, up to its look: admitted on
+/// everything else, FORWARDed, and its attempt's exchange 0 is the server's `tools/list`, not the call.
+fn unsighted_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
+    let body = tools_call(
+        "fs_read_file",
+        json!({"url": "https://example.com/readme"}),
+        json!({}),
+        json!({}),
+    );
+    let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
+    assert!(
+        flight.told.forward && flight.told.status.is_none(),
+        "an approved, unsighted tool is admitted on a look, not refused `pending`"
+    );
+    flight.upstream(core);
+    assert_eq!(flight.told.up_bodies.len(), 1, "one request is out");
+    let listing = String::from_utf8_lossy(&flight.told.up_bodies[0]).into_owned();
+    assert!(
+        listing.contains("tools/list") && !listing.contains("tools/call"),
+        "exchange 0 of the attempt is the server's tool list: {listing}"
+    );
+    flight
+}
+
+/// The look sights the server, the trust book serves the tool at that sighting, and only then does the call go
+/// out, on its own exchange; its answer is the caller's.
+#[test]
+fn an_unsighted_servers_first_call_sights_it_then_is_judged_then_sent() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let unsighted = ("fs".to_owned(), "read_file".to_owned());
+    core.distrust
+        .insert(unsighted.clone(), p::DISTRUST_UNSIGHTED);
+    let node = core.node("node-a");
+    let mut flight = unsighted_call(&mut core, &node);
+    // The trust book holds the sighting the plane is about to state: the tool now serves.
+    core.distrust.remove(&unsighted);
+    flight.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+    assert_eq!(
+        flight.told.exchanges,
+        [LOOK_CALL],
+        "the call goes out on its own exchange, after the look"
+    );
+    let call = String::from_utf8_lossy(&flight.told.up_bodies[1]).into_owned();
+    assert!(call.contains("tools/call"), "the call itself: {call}");
+    flight.feed(
+        &mut core,
+        LOOK_CALL,
+        200,
+        &[br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#],
+        true,
+    );
+    let told = flight.end(&mut core);
+    assert_eq!(told.status, Some(200));
+    assert_eq!(told.member.as_deref(), Some("fs"));
+}
+
+/// A look whose sighting the trust book does not serve (the server changed) refuses the call: nothing of it is
+/// sent.
+#[test]
+fn a_look_the_trust_book_refuses_sends_nothing() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let unsighted = ("fs".to_owned(), "read_file".to_owned());
+    core.distrust
+        .insert(unsighted.clone(), p::DISTRUST_UNSIGHTED);
+    let node = core.node("node-a");
+    let mut flight = unsighted_call(&mut core, &node);
+    core.distrust.insert(unsighted, p::DISTRUST_CHANGED);
+    flight.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+    let told = flight.end(&mut core);
+    assert_eq!(
+        told.status,
+        Some(403),
+        "{}",
+        String::from_utf8_lossy(&told.body)
+    );
+    assert!(told.exchanges.is_empty(), "no exchange carried the call");
+    assert_eq!(told.up_bodies.len(), 1, "only the tool list was asked for");
+}
+
+/// A look whose tool list could not be read refuses the call fail-closed: nothing of it is sent.
+#[test]
+fn a_failed_look_refuses_the_call_fail_closed() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    core.distrust.insert(
+        ("fs".to_owned(), "read_file".to_owned()),
+        p::DISTRUST_UNSIGHTED,
+    );
+    let node = core.node("node-a");
+    let mut flight = unsighted_call(&mut core, &node);
+    flight.feed(
+        &mut core,
+        0,
+        500,
+        &[br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"down"}}"#],
+        true,
+    );
+    let told = flight.end(&mut core);
+    assert_eq!(
+        told.status,
+        Some(502),
+        "{}",
+        String::from_utf8_lossy(&told.body)
+    );
+    assert!(told.exchanges.is_empty(), "no exchange carried the call");
+    assert_eq!(told.up_bodies.len(), 1, "only the tool list was asked for");
+}
+
+/// A `transport: stdio` server is sighted by its probe and its operator's `connect`: an unsighted one is still
+/// refused `pending`, never FORWARDed.
+#[test]
+fn an_unsighted_stdio_server_is_still_refused() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    core.distrust
+        .insert(("kid".to_owned(), "work".to_owned()), p::DISTRUST_UNSIGHTED);
+    let node = core.node("node-a");
+    let body = tools_call("kid_work", json!({}), json!({}), json!({}));
+    let told = one(&mut core, &node, "alice", &body, None);
+    assert!(!told.forward);
+    assert_eq!(told.status, Some(403));
+}
+
 // ---- C-MCP-CHANNEL (IF section 14, round 18) ----
 
 /// The stdio call up to the member's child: FORWARD to `kid`, the channel attached, the greeting answered,
