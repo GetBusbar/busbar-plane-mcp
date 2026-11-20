@@ -966,13 +966,13 @@ fn vendor_spec_the_checker_refuses_what_the_schema_refuses() {
     )
     .is_err());
     let read = json!({"contents": [{"uri": ORIGINAL, "mimeType": APP_MIME, "text": "<p></p>"}],
-        "cacheScope": "private", "resultType": "complete"});
+        "cacheScope": "private", "resultType": "complete", "ttlMs": 0});
     assert_eq!(check(STATELESS, "ReadResourceResult", &read), Ok(()));
     let untyped = json!({"contents": [{"uri": ORIGINAL, "mimeType": APP_MIME, "text": "<p></p>"}],
-        "cacheScope": "private"});
+        "cacheScope": "private", "ttlMs": 0});
     assert!(check(STATELESS, "ReadResourceResult", &untyped).is_err());
     let textless = json!({"contents": [{"uri": ORIGINAL, "mimeType": APP_MIME}],
-        "cacheScope": "private", "resultType": "complete"});
+        "cacheScope": "private", "resultType": "complete", "ttlMs": 0});
     assert!(check(STATELESS, "ReadResourceResult", &textless).is_err());
     assert!(!defines(STATELESS, "InitializeRequest"));
     assert_eq!(latest_defining("InitializeRequest"), "2025-11-25");
@@ -1495,7 +1495,7 @@ fn answer_read(core: &mut Core, flight: &mut Flight, content: &Value) {
     conforms(STATELESS, "ReadResourceRequest", &request, &[]);
     assert_eq!(request["params"]["uri"], ORIGINAL, "{request}");
     let answer = json!({"jsonrpc": "2.0", "id": request["id"].clone(),
-        "result": {"contents": [content.clone()], "cacheScope": "private", "resultType": "complete"}});
+        "result": {"contents": [content.clone()], "cacheScope": "private", "resultType": "complete", "ttlMs": 0}});
     flight.head(core, 0, 200, Some("application/json"));
     flight.body(core, 0, &json::to_vec(&answer).expect("a document"));
     flight.finished(core, 0);
