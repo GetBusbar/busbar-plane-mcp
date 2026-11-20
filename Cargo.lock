@@ -381,6 +381,7 @@ dependencies = [
  "busbar-plugin-abi",
  "busbar-plugin-test",
  "busbar-ports",
+ "jsonschema",
 ]
 
 [[package]]
