@@ -226,6 +226,10 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // Registration dial policy is consumed by core before the visible bag is bound. A caller's own upstream
     // connection is core's too (`connect`): the plane asks for no list of the members bound to one.
     d.upstream_path("/servers/*").public_url_path("/public_url");
+    // The one upstream dialect word: a `providers:` entry with `protocol: mcp` is this plane's, and an entry
+    // stating no protocol is taken by it (a single-word plane). The plane names no auth concept: the entry's
+    // `auth` is core's (ARCH-X02), so no credential presentation row is declared.
+    d.item_text(tag::D_DIALECT, UPSTREAM_DIALECT);
     for (unit, class) in [
         (plane::UNIT_COUNT, "tool_calls"),
         (plane::UNIT_BYTES, "bytes"),
@@ -272,6 +276,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         });
     }
 }
+
+/// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
+pub(crate) const UPSTREAM_DIALECT: &str = "mcp";
 
 /// `D_ROOT_TERM`: the one root config key this plane owns; core hands the whole `tools:` block over.
 pub(crate) const ROOT_TERM: &str = "tools";

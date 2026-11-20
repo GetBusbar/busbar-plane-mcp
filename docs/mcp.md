@@ -117,14 +117,13 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 | `prompts_allow` | map of prompt name → object | no | `{}` | |
 | `resources_allow` | map of URI → object | no | `{}` | |
 | `resource_templates_allow` | map of URI template → object | no | `{}` | RFC 6570 **level 1 only**. |
-| `aud` | absolute http(s) URI | required when `token_exchange:` is set; **refused** on `stdio` | — | The RFC 8707 resource indicator for the OUTBOUND token. Not Busbar's own audience — that is `mcp.canonical_uri`. |
 | `grants` | object of three booleans | no | all `false` | `sampling`, `elicitation`, `roots` — which asks this upstream may put to your callers. A granted ask is relayed to the caller; Busbar answers none itself. |
 | `allow_private` | bool | no | `false` | Lets this registration's own private, loopback or link-local host be reached. It is judged for this registration alone and widens nothing else; a cloud-metadata address stays refused whatever is written. |
-| `token_exchange` | object | no; **refused** on `stdio` | absent | RFC 8693 exchange. Absent ⇒ no credential is sent at all. |
+| `provider` | name of a `providers:` entry | no | absent | The registration takes its connection (url or command, `auth`, `tls`, `allow_private`) from a library entry whose `protocol` is `mcp` (see [Registering a server](#registering-a-server)). Beside it the registration states only this plane's own keys; it may not restate the entry's protocol or credential. |
 | `max_input_required_rounds` | u32 | no | `3` (`tools_config.rs`) | Cap on the rounds of an UPSTREAM's asks Busbar relays to its caller, per dispatch. `0` means never. |
 | `max_caller_ask_rounds` | u32 | no | `3` (`tools_config.rs`) | Cap on rounds Busbar asks ITS OWN CALLER for. `0` is an operator kill switch for every `ask_caller` on this server. |
 | `sampling_bounds` | object | no | see below | Input-side bounds on a relayed `sampling/createMessage` ask. An ask past any bound is refused by name (`sampling_bound_exceeded`), never relayed. |
-| `upstream_credentials` | `own` \| `passthrough` \| `connection` | no; **refused** on `stdio` | section value, else engine default | `own` spends Busbar's own credential, `passthrough` is refused (see above), and `connection` spends the calling user's separately consented upstream OAuth connection: it requires HTTPS and the host's connection services, excludes `stdio`, and cannot be combined with `token_exchange`. |
+| `upstream_credentials` | `own` \| `passthrough` \| `connection` | no; **refused** on `stdio` | section value, else engine default | `own` spends Busbar's own credential, `passthrough` is refused (see above), and `connection` spends the calling user's separately consented upstream OAuth connection: it requires HTTPS and the host's connection services, excludes `stdio`. |
 | `hooks` | list of bare names | no | `[]` | Adds to `tools.hooks:`. |
 
 **`tools_allow.<tool>`** (`tools_config.rs`):
@@ -150,7 +149,31 @@ One round of `ask_caller` is a map from a server-assigned key to `{method, param
 
 **`resource_templates_allow.<template>`**: `name`, `description`, `mime_type`, `text`. There is deliberately no `blob:`.
 
-**`token_exchange`**: `token_url` (must be `https`; its host is judged like every other outbound destination), `subject_token` (a `SecretRef` — Busbar's OWN token, never the caller's), `subject_token_type` (default `urn:ietf:params:oauth:token-type:access_token`). There is deliberately **no `scope:`** — the requested scope is derived from the inbound caller's own grant at dispatch time, because a configured scope list would be a second statement of what a caller may reach and the wider one would win (`tools_config.rs`; the derivation is `tool_scope.rs`).
+
+#### Registering a server
+
+A registration states where the server is in one of two forms. Both are judged by core's one connection resolver, and the plane's own bag holds the same thing either way: this plane's keys, never a url, `auth` or `tls`.
+
+The library form names an entry of the top-level `providers:` library. The entry belongs to this plane when its `protocol` is `mcp` (the one upstream dialect word this plane declares) or when it states no protocol, since this is a single-word plane. It carries the connection and its `auth` binding; core refuses a reference to an entry whose protocol is another plane's, naming the entry, its protocol and both blocks.
+
+```yaml
+providers:
+  anthropic-mcp:
+    protocol: mcp
+    url: https://mcp.anthropic.example/mcp
+    auth: anthropic-mcp-outbound           # the binding (token exchange, OAuth) is the entry's, not the registration's
+
+tools:
+  docs:
+    provider: anthropic-mcp                # the connection comes from the entry
+    pin: { mechanism: cert_spki, key: "sha256/…" }   # stays on the registration
+    tools_allow:                           # stays on the registration
+      search_docs: {}
+```
+
+The inline form writes the same connection keys in the registration (`url`, `auth`, `tls`, `allow_private`), as the example below does. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
+
+`pin` and `tools_allow` (with `prompts_allow`, `resources_allow`, `grants`, `hooks` and the other keys of the table above) stay on the registration: they say what this deployment trusts and publishes, not how to reach the server. `token_exchange`, `aud` and `oauth` are not registration keys: the exchange, its resource indicator and any OAuth binding are the entry's `auth` (the outbound credential is core's).
 
 ```yaml
 tools:
@@ -161,10 +184,7 @@ tools:
     pin: { mechanism: cert_spki, key: "sha256/…" }   # canonical; the plain base64 alias is accepted too
     verify_ttl: 5s
     timeout: 30s
-    aud: https://tools.acme.example/mcp
-    token_exchange:
-      token_url: https://login.example.com/oauth2/token
-      subject_token: { env: BUSBAR_SUBJECT_TOKEN }
+    auth: acme-outbound                    # a binding core resolves; never token_exchange or aud here
     tools_allow:
       search_code:
         description: Search the code index.   # allowed; approved in core's trust below: serves
@@ -229,8 +249,6 @@ All of these are checked by `validate_server` / `validate_endpoint`, which is ca
 | `command:` not an absolute path | a bare name is resolved through `PATH`, so whoever controls Busbar's environment chooses the binary. Checked with `Path::is_absolute`, which is platform-correct (a drive-relative `\foo` on Windows is refused for the same reason) |
 | `cwd:` not absolute | |
 | `env:` name empty, or containing `=` or NUL | not a variable an exec can carry |
-| `token_exchange:` on `stdio` | a pipe has no header block to carry a bearer. Refused rather than silently dropped |
-| `aud:` on `stdio` | stdio mints no outbound token |
 | `upstream_credentials:` on `stdio` | stdio makes no network hop |
 | rooted `pin.mechanism` with no `pin.key` | a pin with nothing to verify with is not a pin |
 | `pin.mechanism: unpinned` carrying `pin.key` | key material never verified against reads as protection that does not exist |
@@ -245,10 +263,6 @@ All of these are checked by `validate_server` / `validate_endpoint`, which is ca
 | `resources_allow.<uri>` declares both `text:` and `blob:` | |
 | a resource template using anything above RFC 6570 level 1 (`+ # / ? & *`), an unbalanced brace, an empty `{}`, a duplicated parameter, or no parameter at all | a matcher that accepted level-3 syntax with level-1 semantics would resolve some URIs to the wrong template — content served under an approval nobody gave |
 | `resource_templates_allow.<t>.text:` substitutes none of the template's parameters | a concrete resource behind a URI wildcard |
-| `token_exchange.token_url:` not https | it receives Busbar's own subject token |
-| `token_exchange:` beside `upstream_credentials: passthrough` | one says Busbar mints the credential, the other says the caller supplies it |
-| `token_exchange:` with no `aud:` | without a resource indicator the issued token is spendable at any backend the AS serves |
-| `aud:` not an absolute http(s) URI | |
 | a `hooks:` entry that is not a bare name, or that reaches onto another section (`pools.x`, `agents.y`) | |
 
 Two more refusals run over the **whole** effective registry (file base + admin overlay), in `config::resolve`:

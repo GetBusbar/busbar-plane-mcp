@@ -50,7 +50,11 @@ The following describes the older input shape accepted for boot migration:
     changes new connections; retained work keeps its previous generation's scoped trust until it ends.
   - `<id>.tools_allow`, `prompts_allow`, `resources_allow`, `resource_templates_allow`: what it may
     publish.
-  - `<id>.verify_ttl`, `timeout`, `aud`, `grants`, `token_exchange`,
+  - `<id>.provider`: the name of a `providers:` library entry with `protocol: mcp` (or no protocol), which
+    supplies the connection (url or command, `auth`, `tls`); the registration keeps `pin` and `tools_allow`.
+    The exchange, its resource indicator (`token_exchange`, `aud`) and any OAuth binding are the entry's `auth`,
+    not registration keys; an older registration that writes them is converted at boot migration.
+  - `<id>.verify_ttl`, `timeout`, `grants`,
     `max_input_required_rounds`, `max_caller_ask_rounds`, `sampling_bounds`,
     `upstream_credentials`, `hooks`: the per-server rules.
   - Private destinations: per-registration `allow_private` is a core-owned boolean, absent = false. A host a tool argument names is always judged strictly:
