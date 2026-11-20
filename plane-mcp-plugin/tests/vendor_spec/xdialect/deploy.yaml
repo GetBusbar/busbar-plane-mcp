@@ -1,5 +1,5 @@
 # The members the cross-dialect cells run against (one per upstream form in shapes.tsv).
-# Not yet run: every row in cells.tsv is status unrun until a real run records its evidence.
+# Run by the engine e2e e2e_xdialect_mcp (dist/default/tests/e2e_support/xdialect_mcp.rs); each cells.tsv row records its run.
 members:
   - {form: member-2026-07-28, speaks: "2026-07-28", counters: null}
   - {form: member-counters-2025-11-25, speaks: "2025-11-25", counters: "2025-11-25"}
