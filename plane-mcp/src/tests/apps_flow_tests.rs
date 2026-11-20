@@ -301,6 +301,57 @@ fn a_stdio_members_ui_resource_is_read_under_the_channels_id_and_answered_under_
     );
 }
 
+/// AN APPROVED `ui://` RESOURCE IS SERVED AND AN UNAPPROVED ONE IS REFUSED: the same member answer is served
+/// under the published URI while the operator's policy approves the resource, and refused once the policy does
+/// not (no resource approved, or only another one), so a member cannot serve a UI the operator never approved.
+#[test]
+fn an_approved_ui_resource_is_served_and_an_unapproved_one_is_refused() {
+    let approved = enabled_cfg();
+    let mapping = Mapping {
+        server: "files".into(),
+        tool: "dash".into(),
+        original: ORIGINAL.into(),
+        generation: 7,
+    };
+    let uri = published("bob", 7, "files", ORIGINAL);
+    let answer =
+        busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
+        {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}))
+        .unwrap();
+
+    let served = finish_read(&answer, false, &json!(9), &mapping, &uri, &approved).expect("served");
+    let doc: Value = busbar_contract::json::parse(&served).unwrap();
+    assert_eq!(doc["result"]["contents"][0]["uri"], uri);
+    assert_eq!(doc["result"]["contents"][0]["text"], "<p>hi</p>");
+
+    let none_approved = AppsCfg {
+        enabled: true,
+        ..AppsCfg::default()
+    };
+    assert_eq!(
+        finish_read(&answer, false, &json!(9), &mapping, &uri, &none_approved).unwrap_err(),
+        "UI resource is not approved"
+    );
+
+    let other_approved = AppsCfg {
+        enabled: true,
+        resources: [(
+            "ui://other/x".to_owned(),
+            ResourcePolicy {
+                digest: None,
+                ui: crate::raw::Raw::of(&json!({})),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..AppsCfg::default()
+    };
+    assert_eq!(
+        finish_read(&answer, false, &json!(9), &mapping, &uri, &other_approved).unwrap_err(),
+        "UI resource is not approved"
+    );
+}
+
 /// THE TREE FUNCTIONS THESE REPLACED (54c40cb, verbatim but for their names): the byte functions are
 /// compared with them over bodies written as an upstream may write them (whitespace, key order,
 /// escapes, repeated keys), as bytes and error text.
