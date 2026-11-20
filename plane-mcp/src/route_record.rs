@@ -148,8 +148,8 @@ mod tests {
 
     #[test]
     fn a_challenge_item_only_where_one_is_declared() {
-        assert_eq!(Admission::principal().challenge_item(3), None);
-        let body = Admission::principal()
+        assert_eq!(Admission::free().challenge_item(3), None);
+        let body = Admission::free()
             .challenged("Bearer")
             .challenge_item(3)
             .unwrap();
