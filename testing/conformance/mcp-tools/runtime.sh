@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Source only: the controller mounts this public dependency closure read-only.
 _mcp_tools=/opt/busbar-conformance/mcp-tools
-if [ "$(node --version 2>/dev/null)" != v22.23.3 ]; then
-  echo 'MCP requires the controller-provided Node 22.23.3' >&2
+if [[ "$(node --version 2>/dev/null)" != v22.* ]]; then
+  echo 'MCP requires the controller-provided Node 22.x' >&2
   return 1
 fi
 if ! python3 -I - "$_mcp_tools/identity.json" <<'PY'

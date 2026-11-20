@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Controller-only public-tool preparation. Never execute inside the candidate.
+#
+# Usage: stage.sh --work <scratch> --output <bundle>
+# Run with Node 22.x (any 22 line) on PATH. --work and --output must be outside
+# the candidate checkout. Network access downloads only the locked public
+# SDK/npm/PyPI inputs. The output is a Linux x86_64/Python 3.11 bundle,
+# independent of builder platform.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+REPO=$(cd "$HERE/../../.." && pwd -P)
+LOCK="$HERE/sources.lock.json"
+
+die() { echo "stage.sh: $*" >&2; exit 1; }
+
+sha() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+# Absolute path, resolving symlinks in the existing prefix (path may not exist).
+abspath() {
+  local p=$1 rest=""
+  case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+  while [ ! -e "$p" ]; do rest="/$(basename "$p")$rest"; p=$(dirname "$p"); done
+  echo "$(cd "$p" && pwd -P)$rest"
+}
+
+# fetch <lock-key-json-path> <destination>
+fetch() {
+  local uri want dest=$2
+  uri=$(jq -r "$1.uri" "$LOCK"); want=$(jq -r "$1.sha256" "$LOCK")
+  if [ ! -e "$dest" ]; then
+    curl -fsSL --proto '=https' -o "$dest.part" "$uri"
+    mv "$dest.part" "$dest"
+  fi
+  [ "$(sha "$dest")" = "$want" ] || die "public source checksum mismatch: $(basename "$dest")"
+  provenance+=("$(jq -c "$1 | {uri, sha256}" "$LOCK")")
+}
+
+# Normalise modes: executable files 0755, other files 0644, directories 0755.
+normalise_modes() {
+  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type f -perm -u+x -exec chmod 755 {} +
+  find "$1" -type f ! -perm -u+x -exec chmod 644 {} +
+}
+
+WORK_ARG="" OUTPUT_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --work) WORK_ARG=${2:?--work needs a value}; shift 2 ;;
+    --output) OUTPUT_ARG=${2:?--output needs a value}; shift 2 ;;
+    *) die "usage: stage.sh --work <scratch> --output <bundle>" ;;
+  esac
+done
+[ -n "$WORK_ARG" ] && [ -n "$OUTPUT_ARG" ] || die "usage: stage.sh --work <scratch> --output <bundle>"
+work=$(abspath "$WORK_ARG"); output=$(abspath "$OUTPUT_ARG")
+for p in "$work" "$output"; do
+  case "$p/" in "$REPO"/*) die "public tool staging must be outside the candidate checkout" ;; esac
+done
+[ ! -e "$output" ] || die "output already exists; use a new output directory"
+case "$(node --version)" in v22.*) ;; *) die "stage with Node 22.x" ;; esac
+
+mkdir -p "$work"
+provenance=()
+fetch .conformance "$work/conformance.tar.gz"
+for name in pnpm sdk; do
+  archive="$work/$name.tar.gz"
+  fetch ".$name" "$archive"
+  dest="$work/$name"
+  [ ! -e "$dest" ] || find "$dest" -delete
+  mkdir "$dest"
+  # Both upstream archives have one top-level directory. Reject links, absolute
+  # paths and traversal before extracting with that directory stripped.
+  while IFS= read -r line; do
+    case "${line:0:1}" in -|d) ;; *) die "unsupported public archive entry" ;; esac
+  done < <(tar -tvzf "$archive")
+  while IFS= read -r name_entry; do
+    case "$name_entry" in /*|..|../*|*/..|*/../*) die "unsupported public archive entry" ;; esac
+  done < <(tar -tzf "$archive")
+  tar -xzf "$archive" -C "$dest" --strip-components=1 --no-same-owner
+  normalise_modes "$dest"
+done
+
+pnpm=(node "$work/pnpm/bin/pnpm.cjs")
+[ "$("${pnpm[@]}" --version)" = "10.26.1" ] || die "incorrect pinned pnpm"
+: > "$work/empty.npmrc"; : > "$work/empty-global.npmrc"
+# No user npm credentials/configuration are read by this public-only build.
+export CI=true COREPACK_ENABLE_NETWORK=0
+export NPM_CONFIG_USERCONFIG="$work/empty.npmrc" NPM_CONFIG_GLOBALCONFIG="$work/empty-global.npmrc"
+install=(install --frozen-lockfile --ignore-scripts --store-dir "$work/store")
+(cd "$work/sdk" && "${pnpm[@]}" "${install[@]}")
+(cd "$work/sdk" && "${pnpm[@]}" --filter "@modelcontextprotocol/test-conformance..." run build)
+
+mkdir -p "$output"
+build=$(cat <<'JS'
+const path = require('node:path');
+const root = process.argv[1];
+const tsx = require.resolve('tsx', {paths:[root]});
+const esbuild = require(require.resolve('esbuild', {paths:[tsx]}));
+esbuild.buildSync({entryPoints:[path.join(root,'test/conformance/src/everythingServer.ts')],
+  outfile:process.argv[2], bundle:true, platform:'node', target:'node22', format:'cjs'});
+JS
+)
+node -e "$build" "$work/sdk" "$output/everythingServer.cjs"
+
+suite="$work/official-suite"
+[ ! -e "$suite" ] || find "$suite" -delete
+mkdir "$suite"
+cp "$HERE/package.json" "$HERE/pnpm-lock.yaml" "$suite/"
+(cd "$suite" && "${pnpm[@]}" "${install[@]}" --node-linker=hoisted)
+# Hoisted npm packages contain no workspace links. Dereference npm bin links
+# only while copying; the resulting controller input contains regular files.
+cp -RL "$suite" "$output/official-suite"
+
+site="$output/python/site-packages"
+mkdir -p "$site" "$work/wheels"
+count=$(jq '.python_wheels | length' "$LOCK")
+for ((i = 0; i < count; i++)); do
+  filename=$(jq -r ".python_wheels[$i].filename" "$LOCK")
+  wheel="$work/wheels/$filename"
+  fetch ".python_wheels[$i]" "$wheel"
+  while IFS= read -r entry; do
+    case "$entry" in /*|..|../*|*/..|*/../*) die "unsupported wheel entry" ;; esac
+    case "/$entry/" in */*.data/*) die "wheel requires an unsupported installation relocation" ;; esac
+  done < <(unzip -Z1 "$wheel")
+  if unzip -Z "$wheel" | grep -q '^l'; then die "unsupported wheel entry"; fi
+  unzip -q -o "$wheel" -d "$site"
+done
+normalise_modes "$site"
+find "$site" -type f -exec chmod 644 {} +
+
+mkdir "$output/python/bin"
+printf '#!/bin/sh\nexec /usr/bin/python3 -I "$(dirname "$0")/../launch.py" "$@"\n' > "$output/python/bin/python"
+chmod 755 "$output/python/bin/python"
+cp "$HERE/python-launch.py" "$output/python/launch.py"
+
+jq -n --slurpfile l "$LOCK" '$l[0] as $k | {schema: $k.schema, platform: $k.platform,
+  python: $k.python, node: $k.node, pnpm: $k.pnpm.version, sdk: $k.sdk.revision,
+  conformance: "0.2.0-alpha.11", mcp: "2.2.0"}' > "$output/identity.json"
+cp "$LOCK" "$output/sources.lock.json"
+cp "$work/sdk/pnpm-lock.yaml" "$output/sdk-pnpm-lock.yaml"
+cp "$work/sdk/LICENSE" "$output/sdk-LICENSE"
+
+[ -z "$(find "$output" ! -type f ! -type d -print -quit)" ] \
+  || die "bundle contains a non-regular or multiply linked file"
+[ -z "$(find "$output" -type f -links +1 -print -quit)" ] \
+  || die "bundle contains a non-regular or multiply linked file"
+normalise_modes "$output"
+rows="$work/files.tsv"; : > "$rows"
+while IFS= read -r f; do
+  exe=false; [ -x "$f" ] && exe=true
+  printf '%s\t%s\t%s\n' "${f#"$output"/}" "$(sha "$f")" "$exe" >> "$rows"
+done < <(find "$output" -type f | LC_ALL=C sort)
+
+manifest="$output.manifest.json"
+{ printf '%s\n' "${provenance[@]}" | jq -s '.' > "$work/provenance.json"; }
+jq -nS --arg path "$output" --slurpfile prov "$work/provenance.json" --rawfile rows "$rows" '
+  {schema: "busbar.native-conformance-inputs/1", bundles: {"mcp-tools": {
+    path: $path, provenance: $prov[0],
+    files: ($rows | split("\n") | map(select(length > 0) | split("\t")
+      | {key: .[0], value: {sha256: .[1], executable: (.[2] == "true")}}) | from_entries)}}}' > "$manifest"
+echo "$manifest"

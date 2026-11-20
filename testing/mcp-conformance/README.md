@@ -211,13 +211,13 @@ be deleted.
 ## Offline native CI tools
 
 Candidate execution requires the controller's read-only
-`/opt/busbar-conformance/mcp-tools` mount and Node 22.23.3. Missing tools fail the
+`/opt/busbar-conformance/mcp-tools` mount and Node 22.x. Missing tools fail the
 required suite. The candidate never clones the SDK, invokes `npx`, or installs
 Python/npm dependencies.
 
 Before starting the candidate, the controller runs
-`testing/conformance/mcp-tools/stage.py --work <scratch> --output <bundle>` with
-Node 22.23.3. Both directories must be outside the candidate checkout. Staging
+`testing/conformance/mcp-tools/stage.sh --work <scratch> --output <bundle>` with
+Node 22.x. Both directories must be outside the candidate checkout. Staging
 uses pnpm 10.26.1, the official SDK commit's frozen lockfile, the committed
 conformance lockfile, and the exact SHA-256-locked Python wheels in
 `sources.lock.json`. Its Linux x86_64 Python closure requires Python 3.11 at
