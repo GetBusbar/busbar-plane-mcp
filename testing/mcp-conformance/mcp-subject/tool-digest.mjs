@@ -78,9 +78,14 @@ if (process.argv[2] === '--selftest') {
   process.exit(0);
 }
 
-const url = process.argv[2];
+// `--registration <url>`: the operator's approval of everything the upstream serves, as the
+// `tools_allow:` entries of one registration (YAML flow mappings, indented under `tools_allow:`):
+// each tool published under its own name, approved at its served digest, with the upstream's own
+// description, input schema and output schema, verbatim.
+const registration = process.argv[2] === '--registration';
+const url = registration ? process.argv[3] : process.argv[2];
 if (!url) {
-  process.stderr.write('usage: tool-digest.mjs --selftest | <tools-list-url>\n');
+  process.stderr.write('usage: tool-digest.mjs --selftest | [--registration] <tools-list-url>\n');
   process.exit(2);
 }
 
@@ -118,6 +123,17 @@ if (!Array.isArray(tools) || tools.length === 0) {
   process.exit(1);
 }
 for (const t of tools) {
+  if (registration) {
+    const entry = {
+      publish_as: t.name,
+      schema_hash: toolDigest(t.name, t.description ?? '', t.inputSchema ?? {}),
+    };
+    if (t.description !== undefined) entry.description = t.description;
+    if (t.inputSchema !== undefined) entry.input_schema = t.inputSchema;
+    if (t.outputSchema !== undefined) entry.output_schema = t.outputSchema;
+    process.stdout.write(`      ${JSON.stringify(t.name)}: ${JSON.stringify(entry)}\n`);
+    continue;
+  }
   process.stdout.write(
     `${t.name} ${toolDigest(t.name, t.description ?? '', t.inputSchema ?? {})}\n`,
   );
