@@ -695,7 +695,10 @@ mod documented_block_tests {
             vec!["mcp.tools.read".to_owned(), "mcp.tools.call".to_owned()]
         );
         assert!(settled.resource.allowed_origins.is_empty());
-        assert!(settled.section.servers.is_empty(), "no key of the block is a server");
+        assert!(
+            settled.section.servers.is_empty(),
+            "no key of the block is a server"
+        );
         let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
         assert_eq!(
             config["resource"]["authorization_servers"],
@@ -705,8 +708,7 @@ mod documented_block_tests {
 
     #[test]
     fn each_documented_key_is_read_alone() {
-        let s =
-            settle(br#"{"authorization_servers":["http://127.0.0.1:9100"]}"#).expect("issuers");
+        let s = settle(br#"{"authorization_servers":["http://127.0.0.1:9100"]}"#).expect("issuers");
         assert_eq!(
             s.resource.authorization_servers,
             vec!["http://127.0.0.1:9100".to_owned()]
@@ -769,7 +771,10 @@ mod documented_block_tests {
             let settled = settle(bag).expect(std::str::from_utf8(bag).unwrap());
             assert!(settled.resource.authorization_servers.is_empty());
         }
-        for closed in [&b"{}"[..], br#"{"public_url":"https://gateway.example.com"}"#] {
+        for closed in [
+            &b"{}"[..],
+            br#"{"public_url":"https://gateway.example.com"}"#,
+        ] {
             let settled = settle(closed).expect("no block: the door is closed, not refused");
             assert_eq!(settled.resource, Resource::default());
         }
@@ -788,6 +793,75 @@ mod documented_block_tests {
             let error = settle(bag).expect_err(std::str::from_utf8(bag).unwrap());
             assert!(error.text().contains("mcp."), "{}", error.text());
         }
+    }
+}
+
+/// CF8-MCP-MIGRATE-REBOOT: the document a 1.5.5 `mcp:` block is written back as is the one the next
+/// boot reads. Its route bindings are written only in core's route words (`config::min3` RouteKeys:
+/// `audience`, `auth_instances`; D6, DESIGN-REFINE §17), the audience on every route a caller's
+/// credential is presented on, and settling the written document again writes nothing new.
+#[cfg(test)]
+mod reboot_tests {
+    use super::*;
+
+    /// Core's per-route words: all a written `routes.<id>` may hold.
+    const CORE_ROUTE_KEYS: [&str; 2] = ["audience", "auth_instances"];
+    const AUDIENCE: &str = "http://127.0.0.1:20100/mcp";
+    /// The documented `cert_spki` key spelling (docs/mcp.md `pin.key`), carried to core's `tls.pin_spki`.
+    const PIN: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+
+    #[test]
+    fn a_settled_legacy_block_is_written_in_cores_route_words_and_settles_again_unchanged() {
+        let legacy = format!(
+            r#"{{"canonical_uri":"{AUDIENCE}","authorization_servers":["http://127.0.0.1:20102"],"scopes_supported":["mcp:tools:list"],"test":{{"url":"https://127.0.0.1:20103/mcp","pin":{{"mechanism":"cert_spki","key":"{PIN}"}}}}}}"#
+        );
+        let first = settle(legacy.as_bytes()).expect("the 1.5.5 block settles");
+        let written = first.config.clone().expect("the block is written back");
+        let doc: Value = json::parse(&written).expect("JSON");
+        assert!(
+            doc.get("canonical_uri").is_none(),
+            "the audience is written once, on the routes"
+        );
+        let routes = doc
+            .get("routes")
+            .and_then(Value::as_object)
+            .expect("routes");
+        assert_eq!(routes.len(), crate::describe::AUDIENCE_ROUTES.len());
+        for id in crate::describe::AUDIENCE_ROUTES {
+            let key = id.to_string();
+            let route = routes
+                .get(&key.as_str())
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("route {id} is bound"));
+            for (word, _) in route {
+                assert!(
+                    CORE_ROUTE_KEYS.contains(&word),
+                    "routes.{id}.{word} is not a word core reads"
+                );
+            }
+            assert_eq!(
+                route.get(&"audience").and_then(Value::as_str),
+                Some(AUDIENCE),
+                "route {id}"
+            );
+        }
+        assert_eq!(
+            doc["servers"]["test"]["tls"]["pin_spki"],
+            json!([PIN]),
+            "the documented pin spelling reaches core's tls.pin_spki as written"
+        );
+
+        let second = settle(&written).expect("the written document settles on the next boot");
+        let rewritten: Value = json::parse(&second.config.expect("normalized")).expect("JSON");
+        assert_eq!(
+            rewritten, doc,
+            "settling the written document writes nothing new"
+        );
+        assert_eq!(second.resource, first.resource);
+        assert_eq!(
+            second.section.servers.keys().collect::<Vec<_>>(),
+            first.section.servers.keys().collect::<Vec<_>>()
+        );
     }
 }
 
