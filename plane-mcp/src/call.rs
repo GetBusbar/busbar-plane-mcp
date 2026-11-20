@@ -336,17 +336,14 @@ struct UnavailableData<'a> {
 /// policy's: [`CODE_REFUSED`] in core's words, no `data`. It is an error, never a tool result with `isError`.
 #[must_use]
 pub fn exhausted(bytes: &[u8], server: Option<&str>, id: Option<crate::raw::Raw>) -> Refusal {
-    let mut refusal: Option<(u32, u32, String)> = None;
+    let mut refusal: Option<(u32, u32, &[u8])> = None;
     let mut wait_s: Option<u64> = None;
     for rec in Records::new(bytes).flatten() {
         if rec.tag == plane::tag::REFUSAL && refusal.is_none() {
-            refusal = rec.pod_tail::<RefusalRec>().ok().map(|(head, text)| {
-                (
-                    head.status,
-                    head.code,
-                    crate::cold::text(&String::from_utf8_lossy(text)),
-                )
-            });
+            refusal = rec
+                .pod_tail::<RefusalRec>()
+                .ok()
+                .map(|(head, text)| (head.status, head.code, text));
         } else if rec.tag == generic::FACT {
             if let Ok(stated) = rec.pod::<FactRec>() {
                 if stated.key == fact::FACT_RETRY_AFTER_S {
@@ -364,13 +361,14 @@ pub fn exhausted(bytes: &[u8], server: Option<&str>, id: Option<crate::raw::Raw>
             data: None,
         };
     };
+    let text = String::from_utf8_lossy(text);
     let status = status.clamp(400, 599);
     if code != refused::R_NO_ROUTE {
         return Refusal {
             status,
             id,
             code: CODE_REFUSED,
-            message: text.into(),
+            message: crate::cold::owned!("{text}").into(),
             data: None,
         };
     }
