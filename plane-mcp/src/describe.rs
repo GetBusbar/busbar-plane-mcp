@@ -50,14 +50,22 @@ const GET: u32 = 1;
 const POST: u32 = 4;
 const DELETE: u32 = 32;
 
-/// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, the auth
-/// classes it may run under and the path pattern.
+/// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, who may
+/// call it and the path pattern.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Route {
     pub id: u32,
     pub methods: u32,
     pub flags: u32,
+    /// The `RouteRec.auth` word: 0, because the caller class says who may call (D6). Only the
+    /// discovery document still states its old public word beside its class: core serves a route
+    /// that no completion is bound to only under that word, so the RFC 9728 document stays served
+    /// until core serves a `CALLER_ANYONE` route unbound (E01 phase 2).
     pub auth: u32,
+    /// `D_ROUTE_CALLER` (D6): `CALLER_HOLDER` (a verified credential holder; an operator on a
+    /// `ROUTE_ADMIN` route) or `CALLER_ANYONE`. How the caller is verified is core's binding of the
+    /// route, never the plane's.
+    pub caller: u32,
     pub path: &'static str,
     /// The route's record: scope, money, caller state, challenge (`route_record`).
     pub admission: Admission,
@@ -131,6 +139,7 @@ pub(crate) const ROUTES: &[Route] = &[
         methods: GET,
         flags: 0,
         auth: plane::AUTH_PUBLIC,
+        caller: plane::CALLER_ANYONE,
         path: DEFAULT_METADATA,
         // RFC 9728 metadata is public by definition: nobody is verified, nothing is judged.
         admission: Admission::free(),
@@ -139,7 +148,8 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::MCP,
         methods: GET | POST | DELETE,
         flags: 0,
-        auth: plane::AUTH_PRINCIPAL,
+        auth: 0,
+        caller: plane::CALLER_HOLDER,
         path: DEFAULT_MOUNT,
         admission: SESSION,
     },
@@ -147,7 +157,8 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::TASK_RUN,
         methods: POST,
         flags: 0,
-        auth: plane::AUTH_PRINCIPAL,
+        auth: 0,
+        caller: plane::CALLER_HOLDER,
         path: TASK_RUN_MOUNT,
         admission: SESSION,
     },
@@ -155,7 +166,8 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::LINE,
         methods: POST,
         flags: plane::ROUTE_LINE,
-        auth: plane::AUTH_PRINCIPAL,
+        auth: 0,
+        caller: plane::CALLER_HOLDER,
         path: DEFAULT_MOUNT,
         admission: SESSION,
     },
@@ -163,7 +175,8 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::ADMIN_CONNECT,
         methods: POST,
         flags: plane::ROUTE_ADMIN,
-        auth: plane::AUTH_OPERATOR,
+        auth: 0,
+        caller: plane::CALLER_HOLDER,
         path: "/tools/{name}/connect",
         admission: Admission::free(),
     },
@@ -171,7 +184,8 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::ADMIN_CHANGES,
         methods: GET,
         flags: plane::ROUTE_ADMIN,
-        auth: plane::AUTH_OPERATOR,
+        auth: 0,
+        caller: plane::CALLER_HOLDER,
         path: "/tools/{name}/changes",
         admission: Admission::free(),
     },
@@ -179,7 +193,8 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::ADMIN_HEALTH,
         methods: GET,
         flags: plane::ROUTE_ADMIN,
-        auth: plane::AUTH_OPERATOR,
+        auth: 0,
+        caller: plane::CALLER_HOLDER,
         path: "/tools/{name}/health",
         admission: Admission::free(),
     },
@@ -190,6 +205,15 @@ fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
     let mut body = rec.as_bytes().to_vec();
     body.extend_from_slice(tail);
     body
+}
+
+/// The body of `route`'s `D_ROUTE_CALLER` item: a `RouteCallerRec` (route, class), no tail.
+pub(crate) fn caller_item(route: &Route) -> Vec<u8> {
+    let rec = plane::RouteCallerRec {
+        route: route.id,
+        class: route.caller,
+    };
+    body_of(&rec, &[])
 }
 
 /// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
@@ -227,6 +251,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             route_record::D_ROUTE_ADMISSION,
             &route.admission.item(route.id),
         );
+        d.item(tag::D_ROUTE_CALLER, &caller_item(route));
         if let Some(challenge) = route.admission.challenge_item(route.id) {
             d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
         }

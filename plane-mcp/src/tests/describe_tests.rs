@@ -7,6 +7,7 @@
 use crate::describe::{id, Route, ERRORS, METHODS, ROUTES};
 use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
 use busbar_plugin_abi::plane;
+use busbar_plugin_abi::vocab::route1;
 use std::collections::BTreeSet;
 
 /// The repo's catalog, as written.
@@ -27,15 +28,15 @@ fn route_ids_are_unique_and_every_path_is_absolute() {
 fn the_data_routes_serve_the_mount_and_the_task_run_path() {
     let by_id = |i: u32| -> &Route { ROUTES.iter().find(|r| r.id == i).expect("declared route") };
     assert_eq!(by_id(id::MCP).path, crate::tool_claims::DEFAULT_MOUNT);
-    assert_eq!(by_id(id::MCP).auth, plane::AUTH_PRINCIPAL);
+    assert_eq!(by_id(id::MCP).caller, plane::CALLER_HOLDER);
     assert_eq!(by_id(id::TASK_RUN).path, crate::tool_claims::TASK_RUN_MOUNT);
     assert_eq!(
         by_id(id::METADATA).path,
         crate::tool_claims::DEFAULT_METADATA
     );
     assert_eq!(
-        by_id(id::METADATA).auth,
-        plane::AUTH_PUBLIC,
+        by_id(id::METADATA).caller,
+        plane::CALLER_ANYONE,
         "the discovery document is open"
     );
 }
@@ -55,6 +56,40 @@ fn every_route_but_the_discovery_document_states_no_auth_word() {
         };
         assert_eq!(route.auth, word, "{}", route.path);
     }
+}
+
+/// THE CLASS MEANS WHAT THE OLD WORD MEANT (no route is opened or narrowed by the switch): core reads
+/// a stated class as the word `route1::caller_mask` gives it, so the caller's MCP traffic stays a
+/// principal's, the trust verbs stay an operator's, and the discovery document's kept public word is
+/// one its class `CALLER_ANYONE` admits. Each class goes out as one `RouteCallerRec` per route.
+#[test]
+fn every_route_states_the_caller_class_its_old_word_meant() {
+    for route in ROUTES {
+        let (class, word) = match route.id {
+            id::METADATA => (plane::CALLER_ANYONE, route1::WHO_OPTIONAL),
+            id::ADMIN_CONNECT | id::ADMIN_CHANGES | id::ADMIN_HEALTH => {
+                (plane::CALLER_HOLDER, route1::WHO_OPERATOR)
+            }
+            _ => (plane::CALLER_HOLDER, route1::WHO_PRINCIPAL),
+        };
+        assert_eq!(route.caller, class, "{}", route.path);
+        assert_eq!(
+            route1::caller_mask(route.caller, route.flags),
+            word,
+            "{}",
+            route.path
+        );
+        let body = crate::describe::caller_item(route);
+        assert_eq!(body.len(), 8, "{}", route.path);
+        assert_eq!(&body[..4], &route.id.to_le_bytes());
+        assert_eq!(&body[4..], &class.to_le_bytes());
+    }
+    let metadata = ROUTES.iter().find(|r| r.id == id::METADATA).unwrap();
+    assert_eq!(
+        metadata.auth & !(plane::AUTH_OPTIONAL | plane::AUTH_PUBLIC),
+        0,
+        "the kept word is one CALLER_ANYONE admits"
+    );
 }
 
 #[test]
@@ -78,7 +113,13 @@ fn the_admin_routes_are_the_trust_verbs_and_operator_only() {
     assert_eq!(admin.len(), crate::statement::ADMIN_VERBS.len());
     for r in &admin {
         assert_eq!(r.flags, plane::ROUTE_ADMIN);
-        assert_eq!(r.auth, plane::AUTH_OPERATOR, "{}", r.path);
+        assert_eq!(r.caller, plane::CALLER_HOLDER, "{}", r.path);
+        assert_eq!(
+            route1::caller_mask(r.caller, r.flags),
+            route1::WHO_OPERATOR,
+            "a holder on an admin route is an operator: {}",
+            r.path
+        );
     }
     let paths: BTreeSet<&str> = admin.iter().map(|r| r.path).collect();
     let verbs: BTreeSet<&str> = crate::statement::ADMIN_VERBS.iter().map(|v| v.1).collect();
@@ -171,7 +212,7 @@ fn every_route_states_a_record_that_fits_it() {
     use busbar_plugin_abi::plane;
     for route in ROUTES {
         let admission = route.admission;
-        if route.auth == plane::AUTH_PRINCIPAL {
+        if route.caller == plane::CALLER_HOLDER && route.flags != plane::ROUTE_ADMIN {
             assert_eq!(admission.scope, Scope::Walk(KIND_SERVER), "{}", route.path);
             assert_eq!(admission.money, Money::Unit, "{}", route.path);
             assert_eq!(admission.callers, Callers::Distinct, "{}", route.path);
