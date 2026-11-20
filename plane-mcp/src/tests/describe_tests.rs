@@ -40,6 +40,23 @@ fn the_data_routes_serve_the_mount_and_the_task_run_path() {
     );
 }
 
+/// WHO MAY CALL IS THE ROUTE'S CALLER CLASS, NOT AN AUTH WORD (D6, E01 phase 2): the plane states
+/// `D_ROUTE_CALLER` and leaves `RouteRec.auth` 0, a word phase 2 retires. The discovery document alone
+/// keeps its public word: core serves a route with no bound completion only under that word
+/// (`listener_native_dispatch::admission_of`), so dropping it before core serves an ANYONE route
+/// unbound would stop the RFC 9728 document being served.
+#[test]
+fn every_route_but_the_discovery_document_states_no_auth_word() {
+    for route in ROUTES {
+        let word = if route.id == id::METADATA {
+            plane::AUTH_PUBLIC
+        } else {
+            0
+        };
+        assert_eq!(route.auth, word, "{}", route.path);
+    }
+}
+
 #[test]
 fn the_line_route_is_post_only_and_combines_with_no_other_flag() {
     let line: Vec<&Route> = ROUTES
