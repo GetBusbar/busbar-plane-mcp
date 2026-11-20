@@ -3003,9 +3003,11 @@ impl Mcp {
         }
         if attach.greet == 1 {
             s.channel = Channel::Greeting;
+            // `initialize` names the latest revision that has one (the stateless revision opens with no
+            // handshake, so its schema defines no `initialize`): the latest session revision, as the ladder asks.
             let init = crate::cold::channel_initialize(
                 crate::cold::owned!("{}.0", attach.slot),
-                crate::codec::PROTOCOL_VERSION,
+                crate::ladder::ASKED.wire(),
                 env!("CARGO_PKG_VERSION"),
             );
             return self.channel_send(out, &init, plane::MSG_TEXT | plane::MSG_ASK);
