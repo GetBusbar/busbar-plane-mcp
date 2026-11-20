@@ -102,9 +102,13 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `pin` | object | **yes** | — | The out-of-band trust root. Required even when it is `unpinned`. |
-| `pin.mechanism` | `cert_spki` \| `mtls` \| `local_program` \| `unpinned` | **yes** | — | A pin whose mechanism is inferred is a pin whose meaning changes when the inference changes. `cert_spki` and `mtls` are checked **on top of** certificate chain validation, never instead of it: the server's certificate must still chain to a root Busbar trusts for it (the bundled public roots plus this registration's `tls.ca_cert_pem`), and the pin then narrows that chain to one key. `local_program` authenticates a host-launched `transport: stdio` program only. `pinned_pubkey` is refused until MCP manifest signatures are verified (`tools_config.rs`, BUSBAR-9007). |
-| `pin.key` | string | required for the rooted mechanisms (`cert_spki`, `mtls`, `local_program`); **refused** for `unpinned` | — | Certificate SPKI hash, or for `local_program` the exact absolute `command:` path. For `cert_spki` and `mtls` the key is the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, written `sha256/<base64>` (canonical, standard base64 with padding); the plain `<base64>` is accepted as an alias. Anything that is not one 32-byte digest in either spelling is refused when the registration is sealed (the configuration is not loaded). |
-| `tls.ca_cert_pem` | string (PEM certificate bundle) | no; HTTPS members only | absent | Extra public trust roots for this server alone, added to the bundled public roots. The chain, name and validity are still verified, and any `cert_spki`/`mtls` pin is still checked on top. Public certificates only, never a private key or a secret reference. See [A self-signed upstream](#a-self-signed-upstream). |
+| `pin.mechanism` | `cert_spki` \| `mtls` \| `local_program` \| `unpinned` | **yes** | — | A pin whose mechanism is inferred is a pin whose meaning changes when the inference changes. `cert_spki` and `mtls` are checked **on top of** certificate chain validation, never instead of it: the server's certificate must still chain to a root Busbar trusts for it (the bundled public roots plus this registration's `tls.trust`), and the pin then narrows that chain to one key. The key itself is core's `tls.pin_spki`. `local_program` authenticates a host-launched `transport: stdio` program only. `pinned_pubkey` is refused until MCP manifest signatures are verified (`tools_config.rs`, BUSBAR-9007). |
+| `pin.key` | string | required for `local_program`; for `cert_spki` and `mtls` the key may be written here (the 1.5.x spelling, moved to `tls.pin_spki`) or in `tls.pin_spki`, never both; **refused** for `unpinned` | — | Certificate SPKI hash, or for `local_program` the exact absolute `command:` path. For `cert_spki` and `mtls` the key is the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, written `sha256/<base64>` (canonical, standard base64 with padding); the plain `<base64>` is accepted as an alias. Anything that is not one 32-byte digest in either spelling is refused when the registration is sealed (the configuration is not loaded). |
+| `tls` | object | no; HTTPS members only | absent | This server's TLS identity in core's upstream grammar (`upstreams.<name>.tls`, [configuration](/docs/configuration/)), the same keys on every plane. The migration hands each value to core exactly as written and core judges it; a key outside the four below is refused. |
+| `tls.pin_spki` | list of strings | no | absent | The far end's key pins: the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, as `sha256/<base64>` (or its plain base64 alias) or `sha256:<64 hex>` (or the 64 hex digits alone). Any match passes, on top of chain, name and validity verification, never instead of it. Writing a key here **and** in `pin.key` is refused: write it once, here. |
+| `tls.trust` | string (PEM certificate bundle) | no | absent | Extra public trust roots for this server alone, added to the bundled public roots. The chain, name and validity are still verified, and any pin is still checked on top. Public certificates only, never a private key or a secret reference. See [A self-signed upstream](#a-self-signed-upstream). |
+| `tls.ca_cert_pem` | string (PEM certificate bundle) | no | absent | The 1.5.x spelling of `tls.trust`, moved there by the migration. Writing both is refused. |
+| `tls.client_identity` | secret reference | required under `pin.mechanism: mtls` (or the 1.5.x sibling `client_identity:`, which the migration refuses with the current form named) | absent | One reference to the PEM certificate chain and private key busbar presents to this server. |
 | `transport` | `streamable_http` \| `stdio` | no | `streamable_http` | See [Transports](#transports). |
 | `url` | string | **yes** for `streamable_http`; **refused** for `stdio` | `""` | `http://` or `https://`. |
 | `command` | string | **yes** for `stdio`; **refused** otherwise | — | ABSOLUTE path of the binary Busbar spawns. |
@@ -212,13 +216,13 @@ configuration `schema_hash` approves nothing.
 
 #### A self-signed upstream
 
-A `cert_spki` pin does not stand in for a chain: a server whose certificate chains to no root Busbar trusts is refused at the handshake, before the pin is looked at, with `invalid peer certificate: UnknownIssuer: the server's certificate does not chain to a root busbar trusts for this destination ...`. To pin a self-signed server, make its certificate a leaf (`CA:FALSE`; a `CA:TRUE` certificate served as the leaf is refused with `CaUsedAsEndEntity`), configure that certificate as the server's own root in `tls.ca_cert_pem`, and pin its key:
+A `cert_spki` pin does not stand in for a chain: a server whose certificate chains to no root Busbar trusts is refused at the handshake, before the pin is looked at, with `invalid peer certificate: UnknownIssuer: the server's certificate does not chain to a root busbar trusts for this destination ...`. To pin a self-signed server, make its certificate a leaf (`CA:FALSE`; a `CA:TRUE` certificate served as the leaf is refused with `CaUsedAsEndEntity`), configure that certificate as the server's own root in `tls.trust`, and pin its key in `tls.pin_spki`:
 
 ```sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
   -keyout server.key -out server.crt -subj "/CN=tools.internal" \
   -addext basicConstraints=critical,CA:FALSE -addext subjectAltName=DNS:tools.internal
-# pin.key: the SHA-256 of the certificate's SubjectPublicKeyInfo
+# tls.pin_spki: the SHA-256 of the certificate's SubjectPublicKeyInfo
 echo "sha256/$(openssl x509 -in server.crt -pubkey -noout | openssl pkey -pubin -outform der \
   | openssl dgst -sha256 -binary | base64)"
 ```
@@ -228,11 +232,12 @@ tools:
   internal:
     url: https://tools.internal/mcp
     tls:
-      ca_cert_pem: |
+      trust: |
         -----BEGIN CERTIFICATE-----
         ...                                  # server.crt
         -----END CERTIFICATE-----
-    pin: { mechanism: cert_spki, key: "sha256/…" }   # the line printed above
+      pin_spki: ["sha256/…"]                 # the line printed above
+    pin: { mechanism: cert_spki }
 ```
 
 ### Boot refusals: the `tools:` section

@@ -767,11 +767,11 @@ fn a_member_tls_bundle_keeps_public_material_and_legacy_client_identity_separate
         }
         let cfg = grammar(json!({"fs": server})).expect("the TLS config shape reads");
         let def = &cfg.servers["fs"];
-        assert_eq!(def.tls.as_ref().unwrap().ca_cert_pem, public_material);
+        let tls = def.tls.as_ref().unwrap();
+        assert_eq!(tls.ca_cert_pem.as_deref(), Some(public_material));
+        assert_eq!(tls.trust_pem(), Some(public_material));
         assert_eq!(def.client_identity.is_some(), with_identity);
-        let encoded = busbar_contract::json::to_value(def.tls.as_ref().unwrap()).unwrap();
-        assert_eq!(encoded["ca_cert_pem"], public_material);
-        assert!(encoded.get("client_identity").is_none());
+        assert!(!tls.presents_identity());
     }
     let old = grammar(json!({"fs": {
         "url": "https://fs.internal/",
