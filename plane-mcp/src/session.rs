@@ -1801,7 +1801,7 @@ impl Mcp {
                 &self.catalogue,
                 member,
                 &admitted.entry.namespaced,
-                false,
+                granted(&s.entitled, SCOPE_TOOL, crate::tool_scope::ALL_ITEMS),
                 &|name| granted(&s.entitled, SCOPE_TOOL, name),
                 &mut scope,
             );
@@ -1851,7 +1851,7 @@ impl Mcp {
                 &self.catalogue,
                 member,
                 &admitted.entry.namespaced,
-                false,
+                granted(&s.entitled, SCOPE_TOOL, crate::tool_scope::ALL_ITEMS),
                 &|name| granted(&s.entitled, SCOPE_TOOL, name),
                 &mut scope,
             );
@@ -2058,6 +2058,8 @@ impl Mcp {
                     for twin in self.catalogue.tools_of(&entry.server) {
                         call.ask_grant(out, SCOPE_TOOL, &twin.namespaced)?;
                     }
+                    // Whether that grant is the wildcard: then the scope is the one tool called, never all.
+                    call.ask_grant(out, SCOPE_TOOL, crate::tool_scope::ALL_ITEMS)?;
                 }
                 let check = u32::try_from(call.trusts.len()).map_err(|_| Fail::unsupported())?;
                 wire::trust_serves(out, check, &entry.server, &entry.tool)?;
