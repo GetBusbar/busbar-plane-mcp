@@ -134,7 +134,7 @@ impl std::ops::Deref for Reason {
     type Target = str;
 
     fn deref(&self) -> &str {
-        self.0
+        self.as_str()
     }
 }
 
