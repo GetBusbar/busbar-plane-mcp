@@ -32,6 +32,9 @@ busbar-plugin-test = { workspace = true }
 busbar-ports = { workspace = true }
 # The JSON facade the flows read and write the wire through.
 busbar-contract = { workspace = true }
+# The vendor-specification tests (tests/vendor_spec.rs): every message checked against the pinned MCP
+# schema of its revision by the fleet's JSON Schema validator, the one the plane's argument guard uses.
+jsonschema = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_MCP_CDYLIB"]

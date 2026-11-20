@@ -19,19 +19,19 @@
 //! it into the member binding's auth call and the wire never sees it.
 
 use crate::catalogue::Catalogue;
-use crate::tools_config::McpServerDefCfg;
+use crate::tools_config::{McpServerDefCfg, NAMESPACE_SEP};
 
 /// The down-scope of a call to the tool `called` (its published name on `server`, the member the
 /// call is sent to), for a caller whose `mcp_tool` grant `granted` answers per published name, or
 /// whose grant is a `wildcard`.
-#[must_use]
 pub fn caller_downscope(
     catalogue: &Catalogue,
     server: &str,
     called: &str,
     wildcard: bool,
     granted: &impl Fn(&str) -> bool,
-) -> String {
+    out: &mut String,
+) {
     let mut scopes: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     if wildcard {
         scopes.insert(called);
@@ -43,44 +43,88 @@ pub fn caller_downscope(
                 granted(name)
             }
         }) {
-            scopes.insert(tool.namespaced.as_str());
+            scopes.insert(&*tool.namespaced);
         }
     }
-    space_joined(scopes.iter().copied())
+    out.clear();
+    for name in scopes {
+        push_separator(out);
+        out.push_str(name);
+    }
 }
 
-/// The scope names, one space between each.
-fn space_joined<'a>(names: impl Iterator<Item = &'a str>) -> String {
-    let mut joined = String::new();
-    for name in names {
-        if !joined.is_empty() {
-            joined.push(' ');
-        }
-        joined.push_str(name);
+/// One space between scope names.
+fn push_separator(out: &mut String) {
+    if !out.is_empty() {
+        out.push(' ');
     }
-    joined
+}
+
+/// A published tool name `{server}_{tool}`, or a `publish_as` name as it is, compared and joined
+/// as the text it spells without building that text.
+#[derive(Clone, Copy)]
+struct Published<'a> {
+    server: Option<&'a str>,
+    name: &'a str,
+}
+
+impl Published<'_> {
+    fn bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.server
+            .into_iter()
+            .flat_map(|server| server.bytes().chain(NAMESPACE_SEP.bytes()))
+            .chain(self.name.bytes())
+    }
+}
+
+impl PartialEq for Published<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes().eq(other.bytes())
+    }
+}
+
+impl Eq for Published<'_> {}
+
+impl PartialOrd for Published<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Published<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.bytes().cmp(other.bytes())
+    }
 }
 
 /// The scope of the door's own fetch from the registration `server` (`def`): every tool it approves
 /// at a digest, under its `publish_as` name or its canonical `{server}_{tool}` default.
-#[must_use]
-pub fn registration_scope(server: &str, def: &McpServerDefCfg) -> String {
-    let mut scopes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+pub fn registration_scope(server: &str, def: &McpServerDefCfg, out: &mut String) {
+    let mut scopes: std::collections::BTreeSet<Published<'_>> = std::collections::BTreeSet::new();
     for (tool, allow) in &def.tools_allow {
         if allow
             .schema_hash
             .as_deref()
             .is_some_and(|h| !h.trim().is_empty())
         {
-            scopes.insert(
-                allow
-                    .publish_as
-                    .clone()
-                    .unwrap_or_else(|| crate::tools_config::namespaced(server, tool)),
-            );
+            scopes.insert(match allow.publish_as.as_deref() {
+                Some(name) => Published { server: None, name },
+                None => Published {
+                    server: Some(server),
+                    name: tool,
+                },
+            });
         }
     }
-    space_joined(scopes.iter().map(String::as_str))
+    out.clear();
+    for scope in scopes {
+        push_separator(out);
+        if let Some(server) = scope.server {
+            out.push_str(server);
+            out.push_str(NAMESPACE_SEP);
+        }
+        out.push_str(scope.name);
+    }
 }
 
 /// Whether the registration `def` is bound to the token exchange: it states a `token_exchange:`
@@ -93,6 +137,28 @@ pub fn exchanges(
 ) -> bool {
     (def.token_exchange.is_some() || def.exchanges_token)
         && upstream != Some(busbar_contract::config::UpstreamCreds::Passthrough)
+}
+
+/// [`caller_downscope`] as text, for the tests.
+#[cfg(test)]
+pub(crate) fn caller_downscope_text(
+    catalogue: &Catalogue,
+    server: &str,
+    called: &str,
+    wildcard: bool,
+    granted: &impl Fn(&str) -> bool,
+) -> String {
+    let mut out = String::new();
+    caller_downscope(catalogue, server, called, wildcard, granted, &mut out);
+    out
+}
+
+/// [`registration_scope`] as text, for the tests.
+#[cfg(test)]
+pub(crate) fn registration_scope_text(server: &str, def: &McpServerDefCfg) -> String {
+    let mut out = String::new();
+    registration_scope(server, def, &mut out);
+    out
 }
 
 #[cfg(test)]

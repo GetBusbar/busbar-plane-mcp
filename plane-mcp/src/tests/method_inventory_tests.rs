@@ -5,7 +5,6 @@
 //! (generated from rmcp's own model; it moved here from busbar's `qa/`).
 
 use crate::client::peer::{classify, ServerMessage};
-use crate::client::verb::UpstreamVerb;
 use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
 /// The MCP method inventory.
@@ -13,8 +12,10 @@ fn inventory() -> String {
     include_str!("../../tests/data/method-inventory.json").to_string()
 }
 
-fn line(raw: &str) -> busbar_contract::json::Value {
-    busbar_contract::json::parse_str(raw).expect("the fixture is JSON")
+fn line(raw: &str) -> Vec<u8> {
+    busbar_contract::json::parse_str::<busbar_contract::json::Value>(raw)
+        .expect("the fixture is JSON");
+    raw.as_bytes().to_vec()
 }
 
 /// Every `mcp|<transport>|client|client|<method>` cell the generated inventory names, over
@@ -41,6 +42,7 @@ fn inventory_methods() -> std::collections::BTreeSet<String> {
 /// The client-originated methods of the inventory busbar does NOT send an upstream: no
 /// production site constructs them.
 const NOT_ISSUED: &[&str] = &[
+    "server/discover",
     "completion/complete",
     "logging/setLevel",
     "notifications/cancelled",
@@ -71,11 +73,15 @@ fn the_issued_method_set_accounts_for_the_inventory() {
          a filter that matched nothing would report a complete column of nothing.",
         owed.len()
     );
+    // The handshake (the stdio greeting and the HTTP ladder, by these constants) and the dispatch and
+    // verify paths' builders.
     let mut issued = std::collections::BTreeSet::new();
-    for verb in UpstreamVerb::all() {
-        issued.insert(verb.method().to_string());
-    }
-    for method in ["tools/call", "tools/list"] {
+    for method in [
+        crate::adapt::METHOD_INITIALIZE,
+        crate::adapt::METHOD_INITIALIZED,
+        "tools/call",
+        "tools/list",
+    ] {
         issued.insert(method.to_string());
     }
     let invented: Vec<&String> = issued.difference(&owed).collect();
@@ -120,12 +126,14 @@ fn every_server_originated_method_in_the_inventory_is_classified() {
         owed.len()
     );
     for method in &owed {
-        let as_notification = classify(&line(&format!(
+        let notification_line = line(&format!(
             r#"{{"jsonrpc":"2.0","method":"{method}","params":{{}}}}"#
-        )));
-        let as_request = classify(&line(&format!(
+        ));
+        let request_line = line(&format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{{}}}}"#
-        )));
+        ));
+        let as_notification = classify(&notification_line);
+        let as_request = classify(&request_line);
         let known_notification = matches!(as_notification, Some(ServerMessage::Notification(_)));
         let known_request = matches!(as_request, Some(ServerMessage::Request { .. }));
         assert!(

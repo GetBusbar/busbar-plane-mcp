@@ -32,7 +32,7 @@ fn well_formed(method: &str) -> (Value, Vec<(&'static str, String)>) {
 }
 
 fn check(value: &Value, method: &str, fields: &[(&'static str, String)]) -> Result<(), Refused> {
-    check_request(value, method, |name| {
+    check_request(&Raw::of(value), method, |name| {
         fields
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -135,8 +135,10 @@ fn an_unsupported_revision_is_a_400_naming_the_supported() {
     let r = check(&v, "tools/list", &f).unwrap_err();
     assert_eq!(r.code, -32022);
     let data = r.data.expect("data names the revisions");
-    assert_eq!(data["requested"], "2025-06-18");
-    assert_eq!(data["supported"], json!([PROTOCOL_VERSION]));
+    assert_eq!(
+        data.as_text(),
+        format!(r#"{{"requested":"2025-06-18","supported":["{PROTOCOL_VERSION}"]}}"#)
+    );
 }
 
 /// A malformed request is refused for its malformation before its revision is judged.

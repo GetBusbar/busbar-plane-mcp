@@ -46,6 +46,8 @@ tracing = { workspace = true }
 url = { workspace = true }
 # The argument guard's fragment escapes (RFC 3986 percent codec); the strict-escape check stays ours.
 percent-encoding = { workspace = true }
+# The wipe of a tool name and of an owned string refused on the secret-JSON path (`sdk`).
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # The safe test host and the conformance suites (IF §14, rule 1b): no unsafe, no loader.

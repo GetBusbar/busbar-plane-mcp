@@ -16,25 +16,29 @@
 //!
 //! Notification payloads are never read for a routing or trust decision.
 
+use std::borrow::Cow;
+
 use super::jsonrpc::{ServerAsk, ServerRequestGrants};
+use crate::codec::wire_json::{text, valid};
 use crate::codec::CODE_METHOD_NOT_FOUND;
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
-use busbar_contract::jsonrpc::error_body;
+use crate::raw::Raw;
+use busbar_contract::jsonrpc::{error_bytes, result_bytes};
+use busbar_contract::spans;
 
 /// The code an authority ask busbar will not relay is refused with: a policy answer, not `-32601`.
 const ASK_REFUSED: i64 = -32001;
 
 /// ONE MESSAGE A CHILD SENT, classified. A response is not an arm: [`classify`] answers `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ServerMessage {
+pub enum ServerMessage<'a> {
     /// A notification busbar recognises. No reply, ever.
     Notification(ServerNotification),
     /// A notification busbar does not recognise. Still no reply.
-    UnknownNotification(String),
+    UnknownNotification(Cow<'a, str>),
     /// A request busbar recognises. MUST be answered.
     Request {
         /// The request's JSON-RPC id, echoed on the reply.
-        id: Value,
+        id: Raw,
         /// Which of the four requests it is.
         verb: ServerRequestVerb,
     },
@@ -42,9 +46,9 @@ pub enum ServerMessage {
     /// leaves the child blocked on a reply that never comes.
     UnknownRequest {
         /// The request's JSON-RPC id, echoed on the `-32601` reply.
-        id: Value,
+        id: Raw,
         /// The method name as the peer sent it.
-        method: String,
+        method: Cow<'a, str>,
     },
 }
 
@@ -131,27 +135,37 @@ impl ServerNotification {
 /// CLASSIFY one line a child wrote. `None`: a response, or not a JSON-RPC message at all.
 ///
 /// A known notification method is a notification whatever `id` holds; anything else is a request
-/// exactly when the `id` MEMBER is present (a `null` id is still a request, and is answered).
-pub fn classify(value: &Value) -> Option<ServerMessage> {
-    let obj = value.as_object()?;
-
-    if obj.contains_key(&"result") || obj.contains_key(&"error") {
+/// exactly when the `id` MEMBER is present (a `null` id is still a request, and is answered). The
+/// line is read where it lies (the last of a duplicate member counts); the id it carries is kept as
+/// the bytes it is written as.
+pub fn classify(line: &[u8]) -> Option<ServerMessage<'_>> {
+    if !valid(line) {
         return None;
     }
-    let method = obj.get(&"method").and_then(|m| m.as_str())?;
-    if let Some(n) = notification_of(method) {
+    let (mut method, mut id, mut answered) = (None, None, false);
+    spans::scan(line, 0, |m| {
+        if m.is("method") {
+            method = Some(m.value());
+        } else if m.is("id") {
+            id = Some(m.value());
+        } else if m.is("result") || m.is("error") {
+            answered = true;
+        }
+    })?;
+    if answered {
+        return None;
+    }
+    let method = text(line, method?)?;
+    if let Some(n) = notification_of(&method) {
         return Some(ServerMessage::Notification(n));
     }
-    let Some(id) = obj.get(&"id").cloned() else {
-        let method: String = crate::cold::text(method);
+    let Some(id) = id else {
         return Some(ServerMessage::UnknownNotification(method));
     };
-    Some(match request_of(method) {
+    let id = crate::codec::wire_json::raw_at(line, id)?;
+    Some(match request_of(&method) {
         Some(verb) => ServerMessage::Request { id, verb },
-        None => {
-            let method: String = crate::cold::text(method);
-            ServerMessage::UnknownRequest { id, method }
-        }
+        None => ServerMessage::UnknownRequest { id, method },
     })
 }
 
@@ -181,16 +195,17 @@ fn request_of(method: &str) -> Option<ServerRequestVerb> {
 }
 
 /// THE REPLY BUSBAR WRITES BACK to a child's request: `ping`'s empty result, or an ungranted ask's
-/// refusal. `None` for a granted ask: it is the caller's to answer. The grants are read
-/// at the moment of the decision, so a revocation bites on the next message.
+/// refusal, as the bytes written to the child. `None` for a granted ask: it is the caller's to
+/// answer. The grants are read at the moment of the decision, so a revocation bites on the next
+/// message.
 pub fn answer(
-    id: &Value,
+    id: &Raw,
     verb: ServerRequestVerb,
     grants: &ServerRequestGrants,
     server: &str,
-) -> Option<Value> {
+) -> Option<Vec<u8>> {
     let Some(ask) = verb.ask() else {
-        return Some(crate::cold::empty_result(id));
+        return Some(result_bytes(id.as_bytes(), b"{}"));
     };
     if grants.allows(ask) {
         return None;
@@ -205,23 +220,28 @@ pub fn answer(
     Some(refused(id, "ask_ungranted", &message))
 }
 
-/// A REFUSAL of an ask of the child's own: `-32001`, `message`, and the audit reason word in `data`.
-pub fn refused(id: &Value, reason: &str, message: &str) -> Value {
-    let data = crate::cold::object1("reason", crate::cold::string(reason));
-    let id = id.clone();
-    error_body(id, ASK_REFUSED, message, Some(data))
+/// The refusal's `data`: the audit reason word.
+#[derive(serde::Serialize)]
+struct Reason<'a> {
+    reason: &'a str,
 }
 
-/// The `-32601` a child gets for a request busbar does not implement: answered, never dropped (a
-/// dropped request is a child blocked on a reply forever).
-pub fn method_not_found(id: &Value, method: &str) -> Value {
+/// A REFUSAL of an ask of the child's own, as the bytes written to the child: `-32001`, `message`,
+/// and the audit reason word in `data`.
+pub fn refused(id: &Raw, reason: &str, message: &str) -> Vec<u8> {
+    let data = crate::codec::json(&Reason { reason });
+    error_bytes(id.as_bytes(), ASK_REFUSED, message, Some(&data))
+}
+
+/// The `-32601` a child gets for a request busbar does not implement, as the bytes written to the
+/// child: answered, never dropped (a dropped request is a child blocked on a reply forever).
+pub fn method_not_found(id: &Raw, method: &str) -> Vec<u8> {
     let message: String = crate::cold::fmt(format_args!(
         "busbar's MCP client leg does not implement `{method}`; it answers `ping` and gates \
          `roots/list`, `sampling/createMessage` and `elicitation/create` on the operator's \
          per-server grants."
     ));
-    let id = id.clone();
-    error_body(id, CODE_METHOD_NOT_FOUND, &message, None)
+    error_bytes(id.as_bytes(), CODE_METHOD_NOT_FOUND, &message, None)
 }
 
 #[cfg(test)]

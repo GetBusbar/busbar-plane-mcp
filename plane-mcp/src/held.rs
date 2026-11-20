@@ -39,11 +39,6 @@ pub(crate) const REPLAY_TTL_S: u64 = 300;
 /// The longest stream nonce an event id may carry.
 const NONCE_MAX: usize = 32;
 
-/// The `id:` of event `n` of the stream `nonce`: `<nonce>-<n>`.
-pub(crate) fn event_id(nonce: &str, n: u64) -> String {
-    crate::cold::fmt(format_args!("{nonce}-{n}"))
-}
-
 /// A `Last-Event-ID` this plane wrote, read back: the stream's nonce and the last event the client saw.
 /// Anything else (another server's id, a tampered one) names no stream, and nothing is replayed for it.
 pub(crate) fn parse_event_id(text: &str) -> Option<(String, u64)> {
@@ -71,7 +66,8 @@ pub(crate) fn event_key(session: &str, nonce: &str, n: u64) -> String {
     crate::cold::fmt(format_args!("sev/{session}/{nonce}/{n:020}"))
 }
 
-/// One event of a held stream, as it is written and as it is kept for a replay: its `id:`, then the frame.
+/// One event of a held stream, as it is written and as it is kept for a replay: its `id:` (`<nonce>-<n>`),
+/// then the frame.
 pub(crate) fn event_bytes(frame: &Value, nonce: &str, n: u64) -> Vec<u8> {
     let mut out = Vec::new();
     write!(out, "id: {nonce}-{n}\nevent: message\ndata: ").ok();
@@ -112,8 +108,8 @@ pub(crate) fn replayed<'a>(
 /// Whether a caller's permission still stands: a principal that held grants (`had_grants`) and now holds none
 /// has stopped resolving live. The ABI has no standing question of its own; the grants the caller was asked
 /// about each tick are the live resolution of its principal.
-pub(crate) fn standing(had_grants: bool, who: &str, entitled: &BTreeMap<String, bool>) -> Standing {
-    if had_grants && !entitled.values().any(|granted| *granted) {
+pub(crate) fn standing(had_grants: bool, who: &str, entitled: &crate::session::Grants) -> Standing {
+    if had_grants && !crate::session::any_granted(entitled) {
         Standing::Lapsed {
             message: crate::cold::fmt(format_args!(
                 "`{who}` is no longer live, so the standing decision it was admitted under no longer applies"
@@ -200,14 +196,14 @@ impl Held {
     }
 
     /// Whether the caller stands on any grant yet: the first answer that grants one records it.
-    pub(crate) fn note_grants(&mut self, entitled: &BTreeMap<String, bool>) {
-        if entitled.values().any(|granted| *granted) {
+    pub(crate) fn note_grants(&mut self, entitled: &crate::session::Grants) {
+        if crate::session::any_granted(entitled) {
             self.had_grants = true;
         }
     }
 
     /// Whether the caller's permission still stands (see [`standing`]).
-    pub(crate) fn standing(&self, who: &str, entitled: &BTreeMap<String, bool>) -> Standing {
+    pub(crate) fn standing(&self, who: &str, entitled: &crate::session::Grants) -> Standing {
         standing(self.had_grants, who, entitled)
     }
 
@@ -238,7 +234,7 @@ impl Held {
             }
         }
         for uri in std::mem::take(&mut self.updates) {
-            let wanted = subs.iter().any(|s| *s == uri);
+            let wanted = subs.contains(&uri);
             if wanted && matches!(watchable.get(&uri), Some(Some(_))) {
                 tick.frames.push(crate::cold::resource_updated(&uri));
             }

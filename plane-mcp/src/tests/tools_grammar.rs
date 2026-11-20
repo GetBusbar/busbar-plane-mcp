@@ -17,7 +17,8 @@ use crate::client::jsonrpc::ServerAsk;
 /// The section read by the grammar alone, as the door reads its settings (no rule spanning
 /// registrations): what one server's well-formedness is judged by.
 fn grammar(section: Value) -> Result<ToolsCfg, String> {
-    busbar_contract::json::from_value::<ToolsCfg>(&section).map_err(|e| e.to_string())
+    let text = busbar_contract::json::to_vec(&section).map_err(|e| e.to_string())?;
+    busbar_contract::json::parse_foreign::<ToolsCfg>(&text).map_err(|e| e.to_string())
 }
 
 /// The door's own `validate` over the whole section (what boot runs through the folded row).
@@ -248,7 +249,7 @@ fn published_names(cfg: &ToolsCfg) -> Vec<String> {
     let mut names: Vec<String> = cat
         .tools_for(&|_, _| true)
         .into_iter()
-        .map(|t| t.namespaced.clone())
+        .map(|t| t.namespaced.to_string())
         .collect();
     names.sort();
     names
@@ -295,8 +296,8 @@ fn publish_as_is_the_published_name_and_the_namespaced_default_is_then_gone() {
         1,
         "the override replaces the default; it does not alias it"
     );
-    assert_eq!(all[0].namespaced, "greet");
-    assert_eq!(all[0].server, "github");
+    assert_eq!(&*all[0].namespaced, "greet");
+    assert_eq!(&*all[0].server, "github");
     assert_eq!(all[0].tool, "greet");
 }
 
@@ -347,13 +348,13 @@ fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
             .expect("RFC 6749 punctuation remains legal in a scope token");
         assert_eq!(published_names(&cfg), vec![published.to_string()]);
         assert_eq!(
-            crate::tool_scope::registration_scope("fs", &cfg.servers["fs"]),
+            crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
             published
         );
         let catalogue = crate::catalogue::Catalogue::build(1, &cfg);
         for wildcard in [false, true] {
             assert_eq!(
-                crate::tool_scope::caller_downscope(
+                crate::tool_scope::caller_downscope_text(
                     &catalogue,
                     "fs",
                     published,
@@ -369,7 +370,7 @@ fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
     let cfg = door_validate(&section).expect("the namespaced default remains one scope token");
     assert_eq!(published_names(&cfg), vec!["fs_read_file".to_string()]);
     assert_eq!(
-        crate::tool_scope::registration_scope("fs", &cfg.servers["fs"]),
+        crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
         "fs_read_file"
     );
 }

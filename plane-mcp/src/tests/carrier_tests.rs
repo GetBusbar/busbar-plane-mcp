@@ -5,11 +5,11 @@
 //! lines, busbar's own asks as live requests with the retry at the end, an ask nobody answers lapsed by the
 //! tick, a subscription stepped by the tick, and everything dropped when the carrier ends.
 
-use busbar_contract::json::{json, Value};
+use busbar_contract::json::{json, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::line::ASK_TIMEOUT_NS;
-use crate::subscribe::{KEEPALIVE_NS, MAX_LIFETIME_NS};
+use crate::subscribe::{Stepped, KEEPALIVE_NS, MAX_LIFETIME_NS};
 
 const SECTION: &[u8] = br#"{
   "fs": {
@@ -66,7 +66,12 @@ fn line_of(bytes: &[u8]) -> Value {
 fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     let carriers = Carriers::default();
     let first = carriers
-        .liven(7, (original(), fallback(), 0), &input_required(), 100)
+        .liven(
+            7,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            100,
+        )
         .expect("a round busbar can write");
     let first = line_of(&first);
     assert_eq!(first["method"], "elicitation/create");
@@ -107,7 +112,12 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
 fn a_failed_ask_hands_the_caller_the_result_itself() {
     let carriers = Carriers::default();
     let first = carriers
-        .liven(1, (original(), fallback(), 0), &input_required(), 0)
+        .liven(
+            1,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            0,
+        )
         .expect("a round");
     let n = line_of(&first)["id"].as_str().expect("an id").to_owned();
     let failed = line::reply(&json!({
@@ -122,7 +132,12 @@ fn a_failed_ask_hands_the_caller_the_result_itself() {
 fn an_ask_left_unanswered_is_lapsed_by_the_tick() {
     let carriers = Carriers::default();
     carriers
-        .liven(2, (original(), fallback(), 0), &input_required(), 1_000)
+        .liven(
+            2,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            1_000,
+        )
         .expect("a round");
     let cat = catalogue(1, SECTION);
     assert!(carriers
@@ -143,23 +158,42 @@ fn a_carrier_drives_a_bounded_number_of_asks() {
     assert!(carriers
         .liven(
             3,
-            (original(), fallback(), line::MAX_LIVE_ASK_ROUNDS),
+            (
+                crate::raw::Raw::of(&original()),
+                fallback(),
+                line::MAX_LIVE_ASK_ROUNDS,
+            ),
             &input_required(),
             0
         )
         .is_none());
     for _ in 0..MAX_LIVE_ASKS {
         assert!(carriers
-            .liven(3, (original(), fallback(), 0), &input_required(), 0)
+            .liven(
+                3,
+                (crate::raw::Raw::of(&original()), fallback(), 0),
+                &input_required(),
+                0
+            )
             .is_some());
     }
     assert!(carriers
-        .liven(3, (original(), fallback(), 0), &input_required(), 0)
+        .liven(
+            3,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            0
+        )
         .is_none());
     let no_state =
         json!({ "resultType": "input_required", "inputRequests": { "a": { "method": "m" } } });
     assert!(Carriers::default()
-        .liven(4, (original(), fallback(), 0), &no_state, 0)
+        .liven(
+            4,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &no_state,
+            0
+        )
         .is_none());
 }
 
@@ -167,10 +201,24 @@ fn a_carrier_drives_a_bounded_number_of_asks() {
 #[test]
 fn a_cancel_drops_the_asks_of_its_request() {
     let carriers = Carriers::default();
-    carriers.liven(5, (original(), fallback(), 0), &input_required(), 0);
+    assert!(carriers
+        .liven(
+            5,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            0
+        )
+        .is_some());
     let mut other = original();
     other["id"] = json!("call-1");
-    carriers.liven(5, (other, fallback(), 0), &input_required(), 0);
+    assert!(carriers
+        .liven(
+            5,
+            (crate::raw::Raw::of(&other), fallback(), 0),
+            &input_required(),
+            0
+        )
+        .is_some());
     assert!(carriers.cancel(5, &json!("call-0")));
     assert!(!carriers.cancel(5, &json!("call-0")), "once");
     assert!(
@@ -208,15 +256,28 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
             .unwrap_or(false)
     };
     let params = json!({ "notifications": { "toolsListChanged": true } });
-    let mut listen =
-        Box::new(Listen::open(Some(&params), json!("sub"), 0, |_| false).expect("opens"));
-    let Step::Frames(ack) =
-        listen.step_visible(&first, &admit, &|_| false, &Standing::Live, &[], 0)
+    let mut listen = Box::new(
+        Listen::open(
+            Some(&crate::raw::Raw::of(&params)),
+            &crate::raw::Raw::of(&json!("sub")),
+            0,
+            |_| false,
+        )
+        .expect("opens"),
+    );
+    let Stepped::Frames(ack) = listen.stepped(&first, &admit, &|_| false, &Standing::Live, &[], 0)
     else {
         panic!("the acknowledgement is first");
     };
-    assert_eq!(ack[0]["method"], crate::subscribe::ACKNOWLEDGED);
-    assert!(carriers.subscribe(1, listen, everything.clone()));
+    assert_eq!(ack[0].to_value()["method"], crate::subscribe::ACKNOWLEDGED);
+    assert!(carriers
+        .subscribe_watched(
+            1,
+            listen,
+            std::sync::Arc::new(by_kind(&everything)),
+            Default::default()
+        )
+        .is_some());
 
     assert!(
         carriers.tick(1, &first, &|_| false).is_empty(),
@@ -259,11 +320,31 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     let carriers = Carriers::default();
     let params = json!({ "notifications": { "toolsListChanged": true } });
     for n in 0..MAX_SUBSCRIPTIONS {
-        let listen = Box::new(Listen::open(Some(&params), json!(n), 0, |_| false).expect("opens"));
-        assert!(carriers.subscribe(1, listen, Default::default()));
+        let listen = Box::new(
+            Listen::open(
+                Some(&crate::raw::Raw::of(&params)),
+                &crate::raw::Raw::of(&json!(n)),
+                0,
+                |_| false,
+            )
+            .expect("opens"),
+        );
+        assert!(carriers
+            .subscribe_watched(1, listen, Default::default(), Default::default())
+            .is_some());
     }
-    let listen = Box::new(Listen::open(Some(&params), json!("late"), 0, |_| false).expect("opens"));
-    assert!(!carriers.subscribe(1, listen, Default::default()));
+    let listen = Box::new(
+        Listen::open(
+            Some(&crate::raw::Raw::of(&params)),
+            &crate::raw::Raw::of(&json!("late")),
+            0,
+            |_| false,
+        )
+        .expect("opens"),
+    );
+    assert!(carriers
+        .subscribe_watched(1, listen, Default::default(), Default::default())
+        .is_none());
 }
 
 /// (d) The end of a carrier drops everything it held, and only its own; the instance holds a bounded number
@@ -286,7 +367,12 @@ fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
         "past the bound a carrier is given no state"
     );
     assert!(carriers
-        .liven(1_000_000, (original(), fallback(), 0), &input_required(), 0)
+        .liven(
+            1_000_000,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            0
+        )
         .is_none());
     carriers.end(100);
     carriers.set_revision(1_000_000, Revision::R2025_06_18);
@@ -312,20 +398,41 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
     let hide_stat = |entry: &crate::catalogue::ToolEntry| entry.tool == "stat";
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let open = |hidden: &dyn Fn(&crate::catalogue::ToolEntry) -> bool| {
-        let mut listen =
-            Box::new(Listen::open(Some(&params), json!("sub"), 0, |_| false).expect("opens"));
-        listen.step_visible(&cat, &admit, &hidden, &Standing::Live, &[], 0);
+        let mut listen = Box::new(
+            Listen::open(
+                Some(&crate::raw::Raw::of(&params)),
+                &crate::raw::Raw::of(&json!("sub")),
+                0,
+                |_| false,
+            )
+            .expect("opens"),
+        );
+        listen.stepped(&cat, &admit, &hidden, &Standing::Live, &[], 0);
         listen
     };
 
     // Hidden when it opened and hidden on the tick: nothing changed.
     let carriers = Carriers::default();
-    assert!(carriers.subscribe(1, open(&hide_stat), everything.clone()));
+    assert!(carriers
+        .subscribe_watched(
+            1,
+            open(&hide_stat),
+            std::sync::Arc::new(by_kind(&everything)),
+            Default::default()
+        )
+        .is_some());
     assert!(carriers.tick(1, &cat, &hide_stat).is_empty());
 
     // Listed when it opened and hidden on the tick: the list the caller can read changed.
     let carriers = Carriers::default();
-    assert!(carriers.subscribe(1, open(&|_| false), everything.clone()));
+    assert!(carriers
+        .subscribe_watched(
+            1,
+            open(&|_| false),
+            std::sync::Arc::new(by_kind(&everything)),
+            Default::default()
+        )
+        .is_some());
     let owed = carriers.tick(1, &cat, &hide_stat);
     assert_eq!(owed.len(), 1);
     assert_eq!(
@@ -353,12 +460,24 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
             .unwrap_or(false)
     };
     let params = json!({ "notifications": { "toolsListChanged": true } });
-    let mut listen =
-        Box::new(Listen::open(Some(&params), json!("sub"), 0, |_| false).expect("opens"));
-    listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
+    let mut listen = Box::new(
+        Listen::open(
+            Some(&crate::raw::Raw::of(&params)),
+            &crate::raw::Raw::of(&json!("sub")),
+            0,
+            |_| false,
+        )
+        .expect("opens"),
+    );
+    listen.stepped(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
     let carriers = Carriers::default();
     let sub = carriers
-        .subscribe_watched(1, listen, everything.clone(), Default::default())
+        .subscribe_watched(
+            1,
+            listen,
+            std::sync::Arc::new(by_kind(&everything)),
+            Default::default(),
+        )
         .expect("held");
     assert!(
         carriers.tick(1, &cat, &|_| false).is_empty(),
@@ -367,7 +486,13 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
 
     // The watcher's round: the trust book now quarantines `stat`.
     let hidden = std::collections::BTreeSet::from([("fs".to_owned(), "stat".to_owned())]);
-    assert!(carriers.regrant(1, sub, everything.clone(), hidden, Standing::Live));
+    assert!(carriers.regrant(
+        1,
+        sub,
+        std::sync::Arc::new(by_kind(&everything)),
+        hidden,
+        Standing::Live
+    ));
     let owed = carriers.tick(2, &cat, &|_| false);
     assert_eq!(owed.len(), 1, "hiding a listed tool is a change");
     assert_eq!(
@@ -379,20 +504,26 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     assert!(!carriers.regrant(
         2,
         sub,
-        everything.clone(),
+        std::sync::Arc::new(by_kind(&everything)),
         Default::default(),
         Standing::Live
     ));
     assert!(!carriers.regrant(
         1,
         sub + 100,
-        everything.clone(),
+        std::sync::Arc::new(by_kind(&everything)),
         Default::default(),
         Standing::Live
     ));
     carriers.end(1);
     assert!(
-        !carriers.regrant(1, sub, everything, Default::default(), Standing::Live),
+        !carriers.regrant(
+            1,
+            sub,
+            std::sync::Arc::new(by_kind(&everything)),
+            Default::default(),
+            Standing::Live
+        ),
         "the carrier ended: the watcher stops"
     );
 }
@@ -414,12 +545,24 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
             .unwrap_or(false)
     };
     let params = json!({ "notifications": { "toolsListChanged": true } });
-    let mut listen =
-        Box::new(Listen::open(Some(&params), json!("sub"), 0, |_| false).expect("opens"));
-    listen.step_visible(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
+    let mut listen = Box::new(
+        Listen::open(
+            Some(&crate::raw::Raw::of(&params)),
+            &crate::raw::Raw::of(&json!("sub")),
+            0,
+            |_| false,
+        )
+        .expect("opens"),
+    );
+    listen.stepped(&cat, &admit, &|_| false, &Standing::Live, &[], 0);
     let carriers = Carriers::default();
     let sub = carriers
-        .subscribe_watched(1, listen, everything.clone(), Default::default())
+        .subscribe_watched(
+            1,
+            listen,
+            std::sync::Arc::new(by_kind(&everything)),
+            Default::default(),
+        )
         .expect("held");
     let lapsed = crate::held::standing(true, "alice", &std::collections::BTreeMap::new());
     assert_ne!(lapsed, Standing::Live);
@@ -428,5 +571,27 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
     assert_eq!(owed.len(), 1, "it says why it ends");
     assert_eq!(line_of(&owed[0].1)["id"], "sub");
     assert!(carriers.tick(2, &cat, &|_| false).is_empty(), "ended once");
-    assert!(!carriers.regrant(1, sub, everything, Default::default(), Standing::Live));
+    assert!(!carriers.regrant(
+        1,
+        sub,
+        std::sync::Arc::new(by_kind(&everything)),
+        Default::default(),
+        Standing::Live
+    ));
+}
+
+/// The grants `kind:name -> granted` as a call keeps them (by kind, then name).
+fn by_kind(flat: &std::collections::BTreeMap<String, bool>) -> crate::session::Grants {
+    let mut grants = crate::session::Grants::new();
+    for (grant, granted) in flat {
+        let (kind, name) = grant.split_once(':').expect("kind:name");
+        grants
+            .entry(match kind {
+                "mcp_server" => crate::statement::SCOPE,
+                _ => crate::statement::SCOPE_TOOL,
+            })
+            .or_default()
+            .insert(name.to_owned(), *granted);
+    }
+    grants
 }

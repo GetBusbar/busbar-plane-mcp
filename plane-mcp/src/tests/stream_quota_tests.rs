@@ -45,9 +45,12 @@ fn a_streams_place_is_released_when_it_ends() {
 
 #[test]
 fn the_refusal_is_a_429_that_names_the_quota() {
-    let refusal = refusal(Some(busbar_contract::json::json!(7)));
+    let refusal = refusal(Some(crate::raw::Raw::of(&busbar_contract::json::json!(7))));
     assert_eq!(refusal.status, 429);
-    assert_eq!(refusal.data.as_ref().unwrap()["reason"], "stream_quota");
+    assert_eq!(
+        refusal.data.as_ref().unwrap().to_value()["reason"],
+        "stream_quota"
+    );
 }
 
 /// The instance-wide cap: once the instance holds its most, every owner's next stream is refused (503, the
@@ -65,9 +68,15 @@ fn the_instance_holds_at_most_its_cap_across_owners() {
         streams.hold("alice").is_none(),
         "for an owner under its own quota too"
     );
-    let refused = streams.refusal_for("dave", Some(busbar_contract::json::json!(1)));
+    let refused = streams.refusal_for(
+        "dave",
+        Some(crate::raw::Raw::of(&busbar_contract::json::json!(1))),
+    );
     assert_eq!(refused.status, 503);
-    assert_eq!(refused.data.as_ref().unwrap()["reason"], "stream_cap");
+    assert_eq!(
+        refused.data.as_ref().unwrap().to_value()["reason"],
+        "stream_cap"
+    );
     assert_eq!(streams.held(), 3, "none was ended for it");
     drop(a);
     assert_eq!(streams.held(), 2);
@@ -83,5 +92,35 @@ fn an_owner_at_its_quota_is_refused_in_the_quotas_words() {
         .collect();
     let refused = streams.refusal_for("alice", None);
     assert_eq!(refused.status, 429);
-    assert_eq!(refused.data.as_ref().unwrap()["reason"], "stream_quota");
+    assert_eq!(
+        refused.data.as_ref().unwrap().to_value()["reason"],
+        "stream_quota"
+    );
+}
+
+/// The quota sentence names the quota the plane holds, as the sentence written with `format!` did.
+#[test]
+fn the_quota_sentence_names_the_quota() {
+    assert_eq!(
+        super::QUOTA_MESSAGE,
+        format!(
+            "this caller holds {} open streams, the most one caller may hold; close one and open again",
+            super::MAX_STREAMS_PER_OWNER
+        )
+    );
+}
+
+/// The owner's name the table keeps (copied once, when its first stream is held) is released with its last
+/// stream: no entry outlives the streams it counts (RULING-allocation: we allocate, we use it, we release it).
+#[test]
+fn an_owners_kept_name_is_released_with_its_last_stream() {
+    let streams = std::sync::Arc::new(super::Streams::with_cap(8));
+    let first = streams.hold("erin").expect("held");
+    let second = streams.hold("erin").expect("held");
+    assert_eq!(streams.owners(), 1);
+    drop(first);
+    assert_eq!(streams.owners(), 1, "one stream still held");
+    drop(second);
+    assert_eq!(streams.owners(), 0, "the name goes with the last stream");
+    assert_eq!(streams.held(), 0);
 }

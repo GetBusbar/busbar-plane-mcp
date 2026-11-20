@@ -133,8 +133,8 @@ pub(crate) fn begins(status: u32, raw: &[u8]) -> bool {
 
 fn request_of(call: &OutboundCall) -> OutboundRequest {
     OutboundRequest {
-        url: call.target.clone(),
-        headers: call.fields.clone(),
+        url: call.target.clone().into_owned(),
+        headers: crate::client::jsonrpc::Headers::from_rows(call.fields.clone()),
         body: call.body.clone(),
     }
 }
@@ -142,8 +142,8 @@ fn request_of(call: &OutboundCall) -> OutboundRequest {
 fn call_of(verb: &'static str, request: OutboundRequest) -> OutboundCall {
     OutboundCall {
         verb,
-        target: request.url,
-        fields: request.headers,
+        target: std::borrow::Cow::Owned(request.url),
+        fields: request.headers.into_rows(),
         body: request.body,
     }
 }
@@ -151,7 +151,9 @@ fn call_of(verb: &'static str, request: OutboundRequest) -> OutboundCall {
 impl Ladder {
     /// Begin the climb from the stateless attempt `first` of `template`: the `initialize` to send.
     pub(crate) fn start(template: OutboundCall, first: Answer) -> (Self, Exchange) {
-        let request = compat::initialize_request(
+        let mut request = OutboundRequest::default();
+        compat::initialize_request(
+            &mut request,
             &request_of(&template),
             &template.target,
             ASKED,
@@ -187,7 +189,9 @@ impl Ladder {
         revision: Revision,
         session: String,
     ) -> (Self, OutboundCall) {
-        let lowered = compat::lower_request(
+        let mut lowered = OutboundRequest::default();
+        compat::lower_request(
+            &mut lowered,
             &request_of(&template),
             &template.target,
             revision,
@@ -235,7 +239,7 @@ impl Ladder {
         let body = if answer.sse {
             last_sse_data(&answer.raw)
         } else {
-            answer.raw.clone()
+            std::borrow::Cow::Borrowed(answer.raw.as_slice())
         };
         let offered = (200..300)
             .contains(&answer.status)
@@ -250,7 +254,9 @@ impl Ladder {
         self.revision = Some(revision);
         self.session = session.filter(|s| !s.is_empty()).map(str::to_owned);
         self.rung = Rung::Initialized;
-        let request = compat::initialized_notification(
+        let mut request = OutboundRequest::default();
+        compat::initialized_notification(
+            &mut request,
             &request_of(&self.template),
             &self.template.target,
             revision,
@@ -266,7 +272,9 @@ impl Ladder {
     pub(crate) fn notified(&mut self) -> Option<Exchange> {
         let revision = self.revision?;
         self.rung = Rung::Calling;
-        let request = compat::lower_request(
+        let mut request = OutboundRequest::default();
+        compat::lower_request(
+            &mut request,
             &request_of(&self.template),
             &self.template.target,
             revision,
@@ -288,7 +296,9 @@ impl Ladder {
             }
             // The member no longer knows the kept session: climb afresh, and if the climb fails this answer
             // is the call's.
-            let request = compat::initialize_request(
+            let mut request = OutboundRequest::default();
+            compat::initialize_request(
+                &mut request,
                 &request_of(&self.template),
                 &self.template.target,
                 ASKED,
@@ -310,7 +320,9 @@ impl Ladder {
             // Kept for the caller's next call: nothing is closed, the answer is the call's now.
             return Next::Settle(answer);
         }
-        let mut request = compat::lower_request(
+        let mut request = OutboundRequest::default();
+        compat::lower_request(
+            &mut request,
             &request_of(&self.template),
             &self.template.target,
             revision,
@@ -318,7 +330,7 @@ impl Ladder {
             None,
         );
         request.body.clear();
-        request.headers.retain(|(name, _)| name != "content-type");
+        request.headers.remove("content-type");
         self.held = Some(answer);
         self.rung = Rung::Closing;
         Next::Send(Exchange {

@@ -5,7 +5,16 @@
 //! against the pinned input schema, asking the host's one destination judge (`dest.judge`)
 //! about every host they carry.
 
-use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
+#[cfg(test)]
+use busbar_contract::json::Value;
+use busbar_contract::json::{self};
+use busbar_contract::spans::Span;
+
+use crate::checks::{elements, text_of};
+use crate::codec::wire_json::{
+    each_element, each_member, is_bool, is_object, is_true, member, nth_element, text,
+};
+use crate::raw::Raw;
 use busbar_contract::net::{extract_normalized_host, url_host_to_ascii};
 use busbar_plugin_abi::plane;
 use std::collections::BTreeMap;
@@ -207,34 +216,65 @@ pub struct ArgScan {
 /// Fails on the first refusal rather than collecting all of them, because the call is refused
 /// either way and the operator's question is "why was this refused", which one named field answers.
 /// Every host found is asked of `judge` ([`Judge`]).
+#[cfg(test)]
 pub fn guard(
     schema: &Value,
     arguments: &Value,
     judge: impl FnMut(&str) -> Option<u64>,
 ) -> Result<ArgScan, ArgRefusal> {
-    guard_planned(&SchemaPlan::new(schema), schema, arguments, judge)
+    let schema = Raw::of(schema);
+    guard_planned(
+        &SchemaPlan::new(schema.as_bytes()),
+        schema.as_bytes(),
+        &Raw::of(arguments),
+        judge,
+    )
 }
 
-/// THE SCHEMA HALF OF THE GUARD, built once per pinned schema: its inspection weight and the
-/// `patternProperties` expressions compiled so far. A tool's plan lives as long as its catalogue
-/// generation ([`crate::catalogue::ToolEntry::schema_plan`]); a new generation is a new catalogue,
-/// and the old plans drop with it. Only the schema is planned: every call still walks its own
-/// arguments, and still asks the host of every host they carry.
+/// THE GUARD ON A CALLER'S `inputResponses` (the bytes they are written as): every string they carry
+/// is judged as the guard judges an argument against a schema that declares nothing.
+///
+/// # Errors
+///
+/// As [`guard_planned`].
+pub fn guard_responses(
+    responses: &[u8],
+    judge: impl FnMut(&str) -> Option<u64>,
+) -> Result<ArgScan, ArgRefusal> {
+    const NOTHING: &[u8] = b"null";
+    guard_written(&SchemaPlan::new(NOTHING), NOTHING, responses, judge)
+}
+
+/// THE SCHEMA HALF OF THE GUARD, built once per pinned schema: its inspection weight, its resource
+/// index (identifiers, anchors, references) and the `patternProperties` expressions compiled so far.
+/// A tool's plan lives as long as its catalogue generation
+/// ([`crate::catalogue::ToolEntry::schema_plan`]); a new generation is a new catalogue, and the old
+/// plans drop with it. Only the schema is planned: every call still walks its own arguments, and
+/// still asks the host of every host they carry.
 pub struct SchemaPlan {
     /// The schema's inspection weight, or why the schema alone already exceeds the budget.
     weight: Result<Weight, ArgWhy>,
+    /// The schema's resource index, or why its identifiers cannot be indexed (read only once the
+    /// weight passed and the arguments fit the budget, as before).
+    references: Result<SchemaReferences, ArgWhy>,
     /// Each distinct `patternProperties` expression a walk has reached, compiled once.
     patterns: Patterns,
 }
 
 impl SchemaPlan {
-    /// The plan of `schema`.
+    /// The plan of the schema written as `doc`.
     #[must_use]
-    pub fn new(schema: &Value) -> Self {
+    pub fn new(doc: &[u8]) -> Self {
         #[cfg(test)]
         counts::bump(&counts::SCHEMA_WEIGHS);
+        let weight = weigh(doc);
+        let references = match &weight {
+            Ok(_) => SchemaReferences::new(doc),
+            Err(why) => Err(why.clone()),
+        };
         SchemaPlan {
-            weight: weigh(schema),
+            weight,
+            references,
             patterns: Patterns::default(),
         }
     }
@@ -256,54 +296,97 @@ type Compiled = Option<std::sync::Arc<jsonschema::Validator>>;
 /// As [`guard`].
 pub fn guard_planned(
     plan: &SchemaPlan,
-    schema: &Value,
-    arguments: &Value,
+    schema: &[u8],
+    arguments: &Raw,
+    judge: impl FnMut(&str) -> Option<u64>,
+) -> Result<ArgScan, ArgRefusal> {
+    guard_written(plan, schema, arguments.as_bytes(), judge)
+}
+
+/// The refusal that names no argument: a schema-side or work-bound defect.
+fn refused_whole(why: ArgWhy) -> ArgRefusal {
+    ArgRefusal {
+        pointer: String::new(),
+        declared_format: None,
+        why,
+    }
+}
+
+/// [`guard_planned`] over the schema and the arguments given as the bytes they are written as.
+fn guard_written(
+    plan: &SchemaPlan,
+    schema: &[u8],
+    arguments: &[u8],
     mut judge: impl FnMut(&str) -> Option<u64>,
 ) -> Result<ArgScan, ArgRefusal> {
     match &plan.weight {
         Ok(weight) => inspection_budget(*weight, arguments),
         Err(why) => Err(why.clone()),
     }
-    .map_err(|why| ArgRefusal {
-        pointer: String::new(),
-        declared_format: None,
-        why,
-    })?;
-    let mut verdicts = BTreeMap::new();
+    .map_err(refused_whole)?;
+    let mut verdicts: BTreeMap<String, Option<u64>> = BTreeMap::new();
     let mut cached_judge = |host: &str| {
-        *verdicts
-            .entry(host.to_string())
-            .or_insert_with(|| judge(host))
+        if let Some(verdict) = verdicts.get(host) {
+            return *verdict;
+        }
+        let verdict = judge(host);
+        verdicts.insert(crate::cold::owned!("{host}"), verdict);
+        verdict
     };
     let mut scan = ArgScan::default();
-    let mut inspect = Inspect {
-        references: SchemaReferences::new(schema).map_err(|why| ArgRefusal {
-            pointer: String::new(),
-            declared_format: None,
-            why,
-        })?,
+    let inspect = Inspect {
+        doc: schema,
+        references: plan
+            .references
+            .as_ref()
+            .map_err(|why| refused_whole(why.clone()))?,
         patterns: &plan.patterns,
+        work: Work::default(),
     };
-    // The pointer buffer is this thread's, reused call to call (a nested walk takes an empty one).
-    let mut pointer = POINTER.take();
-    pointer.clear();
+    let root = [Span::new(0, schema.len())];
+    // The pointer the walk builds as it descends: this guard call's, released with it.
+    let mut pointer = String::new();
     let walked = walk(
-        &[schema],
+        &root,
         arguments,
         &mut pointer,
         0,
         &mut cached_judge,
         &mut scan,
-        &mut inspect,
+        &inspect,
     );
-    POINTER.set(pointer);
     walked?;
     Ok(scan)
 }
 
-thread_local! {
-    /// The JSON Pointer the walk builds as it descends, kept between calls on this thread.
-    static POINTER: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+/// The working buffers of ONE guard call: made with it, reused down the walk's levels, released
+/// with it.
+#[derive(Default)]
+struct Work {
+    /// The schema-node lists, one per nesting level in use.
+    lists: std::cell::RefCell<Vec<Vec<Span>>>,
+    /// The bytes a property name is written into before the pattern engine reads it.
+    key: std::cell::RefCell<Vec<u8>>,
+}
+
+impl Work {
+    /// `f` over a cleared node list (one of this call's, or a new one while all are in use).
+    fn nodes<R>(&self, f: impl FnOnce(&mut Vec<Span>) -> R) -> R {
+        let spare = self.lists.borrow_mut().pop();
+        let mut list = spare.unwrap_or_default();
+        list.clear();
+        let out = f(&mut list);
+        self.lists.borrow_mut().push(list);
+        out
+    }
+}
+
+/// A schema node: where a value lies in the pinned schema's bytes.
+type Node = Span;
+
+/// The member `key` of the schema object `node`, where it lies (its last, as a tree keeps it).
+fn get(doc: &[u8], node: Node, key: &str) -> Option<Node> {
+    member(doc, node.start, key)
 }
 
 /// Bound the cross product before schema expansion, regex evaluation or reference searches.
@@ -318,53 +401,96 @@ struct Weight {
     patterns: usize,
 }
 
-/// The [`Weight`] of `value`; `Err` where its depth or its nodes alone exceed the bound.
-fn weigh(value: &Value) -> Result<Weight, ArgWhy> {
-    fn weight(
-        value: &Value,
-        depth: usize,
-        nodes: &mut usize,
-        refs: &mut usize,
-        patterns: &mut usize,
-    ) -> Result<(), ArgWhy> {
+/// The [`Weight`] of the schema `doc`; `Err` where its depth or its nodes alone exceed the bound.
+fn weigh(doc: &[u8]) -> Result<Weight, ArgWhy> {
+    fn weight(doc: &[u8], node: Node, depth: usize, w: &mut Weight) -> Result<(), ArgWhy> {
         if depth > MAX_VALUE_DEPTH {
             return Err(ArgWhy::DepthExceeded);
         }
-        *nodes = nodes.saturating_add(1 + value.as_str().map_or(0, str::len));
-        if *nodes > MAX_INSPECTION_WORK {
+        let text_len = text(doc, node).map_or(0, |t| t.len());
+        w.nodes = w.nodes.saturating_add(1 + text_len);
+        if w.nodes > MAX_INSPECTION_WORK {
             return Err(ArgWhy::WorkExceeded);
         }
-        if let Some(map) = value.as_object() {
-            *refs += REFERENCES
+        let mut failed = None;
+        if is_object(doc, node) {
+            w.refs += REFERENCES
                 .iter()
-                .filter(|key| map.contains_key(*key))
+                .filter(|key| get(doc, node, key).is_some())
                 .count();
-            if let Some(p) = map.get(&"patternProperties").and_then(Value::as_object) {
-                *patterns =
-                    patterns.saturating_add(p.iter().map(|(key, _)| key.len()).sum::<usize>());
+            if let Some(p) = get(doc, node, "patternProperties").filter(|p| is_object(doc, *p)) {
+                each_member(doc, p, |key, _| {
+                    w.patterns = w.patterns.saturating_add(key.len());
+                });
             }
-            for (key, child) in map {
-                *nodes = nodes.saturating_add(key.len());
-                if *nodes > MAX_INSPECTION_WORK {
-                    return Err(ArgWhy::WorkExceeded);
+            each_member(doc, node, |key, child| {
+                if failed.is_some() {
+                    return;
                 }
-                weight(child, depth + 1, nodes, refs, patterns)?;
-            }
-        } else if let Some(items) = value.as_array() {
-            for child in items {
-                weight(child, depth + 1, nodes, refs, patterns)?;
-            }
+                w.nodes = w.nodes.saturating_add(key.len());
+                failed = if w.nodes > MAX_INSPECTION_WORK {
+                    Some(ArgWhy::WorkExceeded)
+                } else {
+                    weight(doc, child, depth + 1, w).err()
+                };
+            });
+        } else {
+            each_element(doc, node, |child| {
+                if failed.is_none() {
+                    failed = weight(doc, child, depth + 1, w).err();
+                }
+            });
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
     let mut w = Weight::default();
-    weight(value, 0, &mut w.nodes, &mut w.refs, &mut w.patterns)?;
+    weight(doc, Span::new(0, doc.len()), 0, &mut w)?;
     Ok(w)
 }
 
+/// The node weight of `value` (the bytes it is written as), counted as [`weigh`] counts a tree's:
+/// each node, a string by its length, an object's keys by theirs.
+fn weigh_written(value: &[u8], depth: usize, nodes: &mut usize) -> Result<(), ArgWhy> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ArgWhy::DepthExceeded);
+    }
+    let text = if value.first() == Some(&b'"') {
+        text_of(value).map_or(0, |text| text.len())
+    } else {
+        0
+    };
+    *nodes = nodes.saturating_add(1 + text);
+    if *nodes > MAX_INSPECTION_WORK {
+        return Err(ArgWhy::WorkExceeded);
+    }
+    match value.first() {
+        Some(b'{') => {
+            let object = busbar_contract::spans::members(value, 0).ok_or(ArgWhy::WorkExceeded)?;
+            for member in &object.members {
+                *nodes = nodes.saturating_add(member.key.len());
+                if *nodes > MAX_INSPECTION_WORK {
+                    return Err(ArgWhy::WorkExceeded);
+                }
+                let child = value
+                    .get(member.value_start..member.value_end)
+                    .ok_or(ArgWhy::WorkExceeded)?;
+                weigh_written(child, depth + 1, nodes)?;
+            }
+        }
+        Some(b'[') => {
+            for child in elements(value).into_iter().flatten() {
+                weigh_written(child, depth + 1, nodes)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Whether `arguments` may be walked against a schema of weight `schema`.
-fn inspection_budget(schema: Weight, arguments: &Value) -> Result<(), ArgWhy> {
-    let values = weigh(arguments)?.nodes;
+fn inspection_budget(schema: Weight, arguments: &[u8]) -> Result<(), ArgWhy> {
+    let mut values = 0;
+    weigh_written(arguments, 0, &mut values)?;
     let work = schema
         .nodes
         .saturating_mul(schema.refs + 1)
@@ -379,7 +505,7 @@ fn inspection_budget(schema: Weight, arguments: &Value) -> Result<(), ArgWhy> {
 
 /// The refusal of the string at `pointer`, naming the schema format that put it in scope.
 fn refusal(pointer: &str, declared_format: Option<&str>, why: ArgWhy) -> ArgRefusal {
-    let declared_format = declared_format.map(|f| f.to_string());
+    let declared_format = declared_format.map(|f| crate::cold::owned!("{f}"));
     ArgRefusal {
         pointer: excerpt(pointer),
         declared_format,
@@ -395,32 +521,36 @@ fn excerpt(value: &str) -> String {
     while !value.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = value[..end].to_string();
+    let mut out = crate::cold::owned!("{}", &value[..end]);
     if end < value.len() {
         out.push('…');
     }
     out
 }
 
-/// Resource scopes for this walk, and the plan's compiled property patterns.
+/// The pinned schema, its resource index and the plan's compiled property patterns, for one walk.
 struct Inspect<'a> {
+    /// The pinned schema, as written.
+    doc: &'a [u8],
     /// The pinned schema resource index.
-    references: SchemaReferences<'a>,
+    references: &'a SchemaReferences,
     /// Each distinct `patternProperties` expression, compiled once for the plan.
     patterns: &'a Patterns,
+    /// This call's working buffers.
+    work: Work,
 }
 
 /// The value-driven walk. The VALUE drives and the schema rides alongside, which is what lets the
 /// undeclared detector see fields the schema never mentioned — a schema-driven walk cannot, by
 /// construction, visit a field the schema omits.
-fn walk<'a>(
-    schemas: &[&'a Value],
-    value: &Value,
+fn walk(
+    schemas: &[Node],
+    value: &[u8],
     pointer: &mut String,
     depth: usize,
     judge: &mut Judge<'_>,
     scan: &mut ArgScan,
-    inspect: &mut Inspect<'a>,
+    inspect: &Inspect<'_>,
 ) -> Result<(), ArgRefusal> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ArgRefusal {
@@ -429,49 +559,58 @@ fn walk<'a>(
             why: ArgWhy::DepthExceeded,
         });
     }
-
-    let nodes = expanded(&inspect.references, schemas).map_err(|why| ArgRefusal {
-        pointer: excerpt(pointer),
-        declared_format: None,
-        why,
-    })?;
-    if let Some(map) = value.as_object() {
-        for (k, v) in map {
-            let mark = pointer.len();
-            pointer.push('/');
-            push_token(pointer, k);
-            let children =
-                child_for_key(&nodes, k, inspect.patterns).map_err(|why| ArgRefusal {
-                    pointer: excerpt(pointer),
-                    declared_format: None,
-                    why,
+    inspect.work.nodes(|nodes| {
+        expanded(inspect, schemas, nodes).map_err(|why| ArgRefusal {
+            pointer: excerpt(pointer),
+            declared_format: None,
+            why,
+        })?;
+        let unreadable = |pointer: &str| ArgRefusal {
+            pointer: excerpt(pointer),
+            declared_format: None,
+            why: ArgWhy::WorkExceeded,
+        };
+        if value.first() == Some(&b'{') {
+            let object =
+                busbar_contract::spans::members(value, 0).ok_or_else(|| unreadable(pointer))?;
+            for member in &object.members {
+                let k = member.key.as_str();
+                let v = value
+                    .get(member.value_start..member.value_end)
+                    .ok_or_else(|| unreadable(pointer))?;
+                let mark = pointer.len();
+                pointer.push('/');
+                push_token(pointer, k);
+                inspect.work.nodes(|children| {
+                    child_for_key(inspect, nodes, k, children).map_err(|why| ArgRefusal {
+                        pointer: excerpt(pointer),
+                        declared_format: None,
+                        why,
+                    })?;
+                    walk(children, v, pointer, depth + 1, judge, scan, inspect)
                 })?;
-            walk(&children, v, pointer, depth + 1, judge, scan, inspect)?;
-            pointer.truncate(mark);
+                pointer.truncate(mark);
+            }
+            Ok(())
+        } else if let Some(items) = elements(value) {
+            for (i, v) in items.enumerate() {
+                let mark = pointer.len();
+                pointer.push('/');
+                let _ = write!(pointer, "{i}");
+                inspect.work.nodes(|children| {
+                    child_for_index(inspect, nodes, i, children);
+                    walk(children, v, pointer, depth + 1, judge, scan, inspect)
+                })?;
+                pointer.truncate(mark);
+            }
+            Ok(())
+        } else if value.first() == Some(&b'"') {
+            let s = text_of(value).ok_or_else(|| unreadable(pointer))?;
+            judge_string(inspect.doc, nodes, &s, pointer, judge, scan)
+        } else {
+            Ok(())
         }
-        Ok(())
-    } else if let Some(items) = value.as_array() {
-        for (i, v) in items.iter().enumerate() {
-            let mark = pointer.len();
-            pointer.push('/');
-            let _ = write!(pointer, "{i}");
-            walk(
-                &child_for_index(&nodes, i),
-                v,
-                pointer,
-                depth + 1,
-                judge,
-                scan,
-                inspect,
-            )?;
-            pointer.truncate(mark);
-        }
-        Ok(())
-    } else if let Some(s) = value.as_str() {
-        judge_string(&nodes, s, pointer, judge, scan)
-    } else {
-        Ok(())
-    }
+    })
 }
 
 /// The refusal a failed judgement of the leaf at `pointer` becomes, naming the declared format.
@@ -485,7 +624,8 @@ fn refused_at<'p>(
 /// One string leaf: declared first, then the undeclared `http(s)://` detector. `nodes` is the
 /// position's schema set already [`expanded`].
 fn judge_string(
-    nodes: &[&Value],
+    doc: &[u8],
+    nodes: &[Node],
     s: &str,
     pointer: &str,
     judge: &mut Judge<'_>,
@@ -493,11 +633,11 @@ fn judge_string(
 ) -> Result<(), ArgRefusal> {
     scan.strings_seen += 1;
     let trimmed = s.trim();
-    let mut declared = urlish_formats(nodes).peekable();
+    let mut declared = urlish_formats(doc, nodes).peekable();
     if declared.peek().is_some() {
         scan.declared_judged += 1;
         for (format, kind) in declared {
-            judge_argument(kind, trimmed, judge).map_err(refused_at(pointer, Some(format)))?;
+            judge_argument(kind, trimmed, judge).map_err(refused_at(pointer, Some(&format)))?;
         }
         return Ok(());
     }
@@ -699,12 +839,18 @@ fn whatwg_cleaned(v: &str) -> std::borrow::Cow<'_, str> {
     if !trimmed.contains(['\t', '\n', '\r']) {
         return std::borrow::Cow::Borrowed(trimmed);
     }
-    std::borrow::Cow::Owned(
-        trimmed
-            .chars()
-            .filter(|c| !matches!(*c, '\t' | '\n' | '\r'))
-            .collect(),
-    )
+    let mut cleaned = String::with_capacity(trimmed.len());
+    without_breaks(&mut cleaned, trimmed);
+    std::borrow::Cow::Owned(cleaned)
+}
+
+/// `text` written into `into` without its tabs, LFs and CRs.
+fn without_breaks(into: &mut String, text: &str) {
+    for c in text.chars() {
+        if !matches!(c, '\t' | '\n' | '\r') {
+            into.push(c);
+        }
+    }
 }
 
 /// Whether `cleaned` names the `http` or `https` scheme, in any case.
@@ -796,45 +942,28 @@ fn judge_host(raw: &str, judge: &mut Judge<'_>) -> Result<(), ArgWhy> {
 fn judge_dest(host: &str, dest: &str, judge: &mut Judge<'_>) -> Result<(), ArgWhy> {
     ask(host, dest, judge)?;
     let Ok(parsed) = url::Host::parse(dest) else {
-        let named = host.to_string();
+        let named = crate::cold::owned!("{host}");
         return Err(ArgWhy::NoHost(named));
     };
-    scratch(|dialled| {
-        let _ = write!(dialled, "{parsed}");
-        if dialled.as_str() != dest {
-            let bare = dialled
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .unwrap_or(dialled);
-            ask(bare, dialled, judge)?;
-        }
-        Ok(())
-    })
+    let mut dialled = String::new();
+    let _ = write!(dialled, "{parsed}");
+    if dialled != dest {
+        let bare = dialled
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&dialled);
+        ask(bare, &dialled, judge)?;
+    }
+    Ok(())
 }
 
-thread_local! {
-    /// The text buffers the URL readings are written into, kept between calls on this thread: one
-    /// per nesting level, taken while in use and handed back after.
-    static SCRATCH: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// `f` over one of this thread's cleared text buffers.
-fn scratch<R>(f: impl FnOnce(&mut String) -> R) -> R {
-    let mut buffer = SCRATCH.with_borrow_mut(Vec::pop).unwrap_or_default();
-    buffer.clear();
-    let out = f(&mut buffer);
-    SCRATCH.with_borrow_mut(|pool| pool.push(buffer));
-    out
-}
-
-/// `f` over `parts`, written end to end into one of this thread's text buffers.
+/// `f` over `parts`, written end to end into one text made for this reading and released after it.
 fn joined<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R {
-    scratch(|buffer| {
-        for part in parts {
-            buffer.push_str(part);
-        }
-        f(buffer)
-    })
+    let mut text = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        text.push_str(part);
+    }
+    f(&text)
 }
 
 /// One host asked of the judge, its verdict rendered as the refusal.
@@ -912,10 +1041,14 @@ fn push_token(pointer: &mut String, key: &str) {
 
 /// Every URL-ish `format` declared for this position, in declaration order. Overlapping property
 /// patterns apply together, so a relative-reference declaration cannot mask a hostname declaration.
-fn urlish_formats<'n>(nodes: &'n [&Value]) -> impl Iterator<Item = (&'n str, Urlish)> + 'n {
-    nodes.iter().filter_map(|node| {
-        let format = node.get("format").and_then(Value::as_str)?;
-        Some((format, urlish_kind(format)?))
+fn urlish_formats<'n>(
+    doc: &'n [u8],
+    nodes: &'n [Node],
+) -> impl Iterator<Item = (std::borrow::Cow<'n, str>, Urlish)> + 'n {
+    nodes.iter().filter_map(move |node| {
+        let format = get(doc, *node, "format").and_then(|span| text(doc, span))?;
+        let kind = urlish_kind(&format)?;
+        Some((format, kind))
     })
 }
 
@@ -944,20 +1077,10 @@ fn urlish_kind(format: &str) -> Option<Urlish> {
 /// whichever one a value would select, so a declaration cannot be hidden behind a condition. A node
 /// is taken once, so a reference cycle ends instead of spending the budget; a reference that does
 /// not resolve refuses ([`ArgWhy::SchemaRef`]) rather than leaving its declaration unread.
-fn expanded<'a>(
-    references: &SchemaReferences<'a>,
-    schemas: &[&'a Value],
-) -> Result<Vec<&'a Value>, ArgWhy> {
-    let mut out = Vec::new();
+/// The nodes are appended to `out`.
+fn expanded(inspect: &Inspect<'_>, schemas: &[Node], out: &mut Vec<Node>) -> Result<(), ArgWhy> {
     let mut seen = std::collections::BTreeSet::new();
-    expand_into(
-        references,
-        schemas,
-        &mut out,
-        &mut seen,
-        MAX_COMBINATOR_DEPTH,
-    )?;
-    Ok(out)
+    expand_into(inspect, schemas, out, &mut seen, MAX_COMBINATOR_DEPTH)
 }
 
 /// The keywords whose value is an array of subschemas applying at the same position.
@@ -972,11 +1095,11 @@ const SAME_POSITION_MAPS: [&str; 2] = ["dependentSchemas", "dependencies"];
 /// The keywords that name another schema to apply at the same position.
 const REFERENCES: [&str; 3] = ["$ref", "$dynamicRef", "$recursiveRef"];
 
-fn expand_into<'a>(
-    references: &SchemaReferences<'a>,
-    schemas: &[&'a Value],
-    out: &mut Vec<&'a Value>,
-    seen: &mut std::collections::BTreeSet<*const Value>,
+fn expand_into(
+    inspect: &Inspect<'_>,
+    schemas: &[Node],
+    out: &mut Vec<Node>,
+    seen: &mut std::collections::BTreeSet<usize>,
     budget: usize,
 ) -> Result<(), ArgWhy> {
     if budget == 0 {
@@ -986,84 +1109,102 @@ fn expand_into<'a>(
             Err(ArgWhy::SchemaDepth)
         };
     }
+    let doc = inspect.doc;
+    let references = inspect.references;
     for &node in schemas {
-        if !node.is_object() || !seen.insert(node as *const Value) {
+        if !is_object(doc, node) || !seen.insert(node.start) {
             continue;
         }
         out.push(node);
-        let mut applied: Vec<&'a Value> = Vec::new();
-        for key in SAME_POSITION_LISTS {
-            if let Some(branches) = node.get(key).and_then(Value::as_array) {
-                applied.extend(branches.iter().filter(|s| s.is_object()));
-            }
-        }
-        for key in SAME_POSITION_SINGLES {
-            if let Some(arm) = node.get(key).filter(|s| s.is_object()) {
-                applied.push(arm);
-            }
-        }
-        for key in SAME_POSITION_MAPS {
-            if let Some(dependents) = node.get(key).and_then(Value::as_object) {
-                applied.extend(dependents.iter().map(|(_, s)| s).filter(|s| s.is_object()));
-            }
-        }
-        for key in REFERENCES {
-            if let Some(reference) = node.get(key) {
-                let Some(target) = reference
-                    .as_str()
-                    .and_then(|spelled| references.resolve(node, spelled))
-                else {
-                    let named = reference
-                        .as_str()
-                        .map_or_else(|| "non-string reference".to_string(), excerpt);
-                    return Err(ArgWhy::SchemaRef(named));
-                };
-                if target.is_object() {
-                    applied.push(target);
+        inspect.work.nodes(|applied| {
+            for key in SAME_POSITION_LISTS {
+                if let Some(branches) = get(doc, node, key) {
+                    each_element(doc, branches, |s| {
+                        if is_object(doc, s) {
+                            applied.push(s);
+                        }
+                    });
                 }
-                // Dynamic scope can select an outer anchor. Inspect every possible pinned
-                // override as well as the static target; never silently treat it as $ref.
-                if key == "$dynamicRef" {
-                    if let Some(name) = target.get("$dynamicAnchor").and_then(Value::as_str) {
+            }
+            for key in SAME_POSITION_SINGLES {
+                if let Some(arm) = get(doc, node, key).filter(|s| is_object(doc, *s)) {
+                    applied.push(arm);
+                }
+            }
+            for key in SAME_POSITION_MAPS {
+                if let Some(dependents) = get(doc, node, key) {
+                    each_member(doc, dependents, |_, s| {
+                        if is_object(doc, s) {
+                            applied.push(s);
+                        }
+                    });
+                }
+            }
+            for key in REFERENCES {
+                if let Some(reference) = get(doc, node, key) {
+                    let spelled = text(doc, reference);
+                    let Some(target) = spelled
+                        .as_deref()
+                        .and_then(|spelled| references.resolve(doc, node, spelled))
+                    else {
+                        let named = match spelled.as_deref() {
+                            Some(spelled) => excerpt(spelled),
+                            None => crate::cold::owned!("non-string reference"),
+                        };
+                        return Err(ArgWhy::SchemaRef(named));
+                    };
+                    if is_object(doc, target) {
+                        applied.push(target);
+                    }
+                    // Dynamic scope can select an outer anchor. Inspect every possible pinned
+                    // override as well as the static target; never silently treat it as $ref.
+                    if key == "$dynamicRef" {
+                        let name = get(doc, target, "$dynamicAnchor").and_then(|s| text(doc, s));
+                        if let Some(name) = name {
+                            applied.extend(
+                                references
+                                    .dynamic
+                                    .iter()
+                                    .filter_map(|(anchor, schema)| {
+                                        (*anchor == *name).then_some(*schema)
+                                    })
+                                    .filter(|s| is_object(doc, *s)),
+                            );
+                        }
+                    } else if key == "$recursiveRef"
+                        && get(doc, target, "$recursiveAnchor").is_some_and(|s| is_true(doc, s))
+                    {
                         applied.extend(
                             references
-                                .dynamic
+                                .recursive
                                 .iter()
-                                .filter_map(|(anchor, schema)| (anchor == name).then_some(*schema))
-                                .filter(|s| s.is_object()),
+                                .copied()
+                                .filter(|s| is_object(doc, *s)),
                         );
                     }
-                } else if key == "$recursiveRef"
-                    && target.get("$recursiveAnchor").and_then(Value::as_bool) == Some(true)
-                {
-                    applied.extend(
-                        references
-                            .recursive
-                            .iter()
-                            .copied()
-                            .filter(|s| s.is_object()),
-                    );
                 }
             }
-        }
-        expand_into(references, &applied, out, seen, budget - 1)?;
+            expand_into(inspect, applied, out, seen, budget - 1)
+        })?;
     }
     Ok(())
 }
 
 /// Index only schema-bearing keywords: example/default/enum objects are data, not resources.
-/// All identifiers are unique within their resource scope. Ambiguity refuses the call.
-struct SchemaReferences<'a> {
-    bases: BTreeMap<*const Value, std::sync::Arc<url::Url>>,
-    resources: BTreeMap<String, &'a Value>,
-    anchors: BTreeMap<String, &'a Value>,
-    dynamic: Vec<(String, &'a Value)>,
-    recursive: Vec<&'a Value>,
+/// All identifiers are unique within their resource scope. Ambiguity refuses the call. The index
+/// holds where nodes lie in the schema's bytes, never the bytes, so it is built once per plan.
+struct SchemaReferences {
+    bases: BTreeMap<usize, std::sync::Arc<url::Url>>,
+    resources: BTreeMap<String, Node>,
+    anchors: BTreeMap<String, Node>,
+    dynamic: Vec<(String, Node)>,
+    recursive: Vec<Node>,
     identifier_bytes: usize,
 }
 
-impl<'a> SchemaReferences<'a> {
-    fn new(root: &'a Value) -> Result<Self, ArgWhy> {
+impl SchemaReferences {
+    fn new(doc: &[u8]) -> Result<Self, ArgWhy> {
+        let root = Span::new(0, doc.len());
         let mut index = Self {
             bases: BTreeMap::new(),
             resources: BTreeMap::new(),
@@ -1072,19 +1213,14 @@ impl<'a> SchemaReferences<'a> {
             recursive: Vec::new(),
             identifier_bytes: 0,
         };
-        // The pinned base is a constant: read once per process, shared by every walk.
-        static BASE: std::sync::OnceLock<Option<std::sync::Arc<url::Url>>> =
-            std::sync::OnceLock::new();
-        let base = BASE
-            .get_or_init(|| {
-                url::Url::parse("https://schema.invalid/__pinned__/")
-                    .ok()
-                    .map(std::sync::Arc::new)
-            })
-            .clone()
-            .ok_or_else(|| ArgWhy::SchemaRef("schema base".into()))?;
-        index.resources.insert(base.to_string(), root);
-        index.visit(root, &base)?;
+        // The pinned base, read for this index (one per tool's plan) and released with it.
+        let base = url::Url::parse("https://schema.invalid/__pinned__/")
+            .map(std::sync::Arc::new)
+            .map_err(|_| ArgWhy::SchemaRef(crate::cold::owned!("schema base")))?;
+        index
+            .resources
+            .insert(crate::cold::owned!("{}", base.as_str()), root);
+        index.visit(doc, root, &base)?;
         Ok(index)
     }
 
@@ -1097,77 +1233,99 @@ impl<'a> SchemaReferences<'a> {
     }
 
     fn insert_unique(
-        map: &mut BTreeMap<String, &'a Value>,
+        map: &mut BTreeMap<String, Node>,
         key: String,
-        node: &'a Value,
+        node: Node,
     ) -> Result<(), ArgWhy> {
-        if map.get(&key).is_some_and(|old| !std::ptr::eq(*old, node)) {
+        if map.get(&key).is_some_and(|old| old.start != node.start) {
             return Err(ArgWhy::SchemaRef(excerpt(&key)));
         }
         map.insert(key, node);
         Ok(())
     }
 
-    fn visit(&mut self, node: &'a Value, parent: &std::sync::Arc<url::Url>) -> Result<(), ArgWhy> {
-        if !node.is_object() && !node.is_boolean() {
+    fn visit(
+        &mut self,
+        doc: &[u8],
+        node: Node,
+        parent: &std::sync::Arc<url::Url>,
+    ) -> Result<(), ArgWhy> {
+        let first = node.of(doc).first().copied();
+        if first != Some(b'{') && !is_bool(doc, node) {
             return Ok(());
         }
         let mut base = parent.clone();
-        if node.get("$id").is_some()
-            && node.get("id").is_some()
-            && node.get("$id") != node.get("id")
-        {
-            return Err(ArgWhy::SchemaRef("conflicting id and $id".into()));
+        let dollar_id = get(doc, node, "$id");
+        let plain_id = get(doc, node, "id");
+        if let (Some(a), Some(b)) = (dollar_id, plain_id) {
+            if a.of(doc) != b.of(doc) {
+                return Err(ArgWhy::SchemaRef(crate::cold::owned!(
+                    "conflicting id and $id"
+                )));
+            }
         }
-        if let Some(id) = node.get("$id").or_else(|| node.get("id")) {
-            let mut resolved = id
-                .as_str()
-                .and_then(|id| schema_uri(parent, id))
-                .ok_or_else(|| ArgWhy::SchemaRef("invalid schema identifier".into()))?;
+        if let Some(id) = dollar_id.or(plain_id) {
+            let mut resolved = text(doc, id)
+                .and_then(|id| schema_uri(parent, &id))
+                .ok_or_else(|| {
+                    ArgWhy::SchemaRef(crate::cold::owned!("invalid schema identifier"))
+                })?;
             if resolved
                 .fragment()
                 .is_some_and(|fragment| !fragment.is_empty())
             {
                 self.charge_identifier(resolved.as_str().len())?;
-                Self::insert_unique(&mut self.anchors, resolved.to_string(), node)?;
+                Self::insert_unique(
+                    &mut self.anchors,
+                    crate::cold::owned!("{}", resolved.as_str()),
+                    node,
+                )?;
                 // Legacy fragment identifiers name anchors, not separate resources.
                 resolved.set_fragment(None);
                 if resolved != **parent {
-                    return Err(ArgWhy::SchemaRef(
-                        "fragment identifier changes resource".into(),
-                    ));
+                    return Err(ArgWhy::SchemaRef(crate::cold::owned!(
+                        "fragment identifier changes resource"
+                    )));
                 }
             } else {
                 resolved.set_fragment(None);
                 base = std::sync::Arc::new(resolved);
                 self.charge_identifier(base.as_str().len().saturating_mul(2))?;
-                Self::insert_unique(&mut self.resources, base.to_string(), node)?;
+                Self::insert_unique(
+                    &mut self.resources,
+                    crate::cold::owned!("{}", base.as_str()),
+                    node,
+                )?;
             }
         }
-        self.bases.insert(node as *const Value, base.clone());
+        self.bases.insert(node.start, base.clone());
         for key in ["$anchor", "$dynamicAnchor"] {
-            if let Some(anchor) = node.get(key) {
-                let name = anchor
-                    .as_str()
+            if let Some(anchor) = get(doc, node, key) {
+                let name = text(doc, anchor)
                     .filter(|name| {
                         !name.is_empty()
                             && name
                                 .bytes()
                                 .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
                     })
-                    .ok_or_else(|| ArgWhy::SchemaRef("invalid anchor".into()))?;
+                    .ok_or_else(|| ArgWhy::SchemaRef(crate::cold::owned!("invalid anchor")))?;
                 let mut address = (*base).clone();
-                address.set_fragment(Some(name));
+                address.set_fragment(Some(&name));
                 self.charge_identifier(address.as_str().len())?;
-                Self::insert_unique(&mut self.anchors, address.to_string(), node)?;
+                Self::insert_unique(
+                    &mut self.anchors,
+                    crate::cold::owned!("{}", address.as_str()),
+                    node,
+                )?;
                 if key == "$dynamicAnchor" {
-                    self.dynamic.push((name.to_string(), node));
+                    self.dynamic.push((crate::cold::owned!("{name}"), node));
                 }
             }
         }
-        if node.get("$recursiveAnchor").and_then(Value::as_bool) == Some(true) {
+        if get(doc, node, "$recursiveAnchor").is_some_and(|s| is_true(doc, s)) {
             self.recursive.push(node);
         }
+        let mut failed = None;
         for key in [
             "$defs",
             "definitions",
@@ -1176,17 +1334,21 @@ impl<'a> SchemaReferences<'a> {
             "dependentSchemas",
             "dependencies",
         ] {
-            if let Some(map) = node.get(key).and_then(Value::as_object) {
-                for (_, child) in map {
-                    self.visit(child, &base)?;
-                }
+            if let Some(map) = get(doc, node, key) {
+                each_member(doc, map, |_, child| {
+                    if failed.is_none() {
+                        failed = self.visit(doc, child, &base).err();
+                    }
+                });
             }
         }
         for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
-            if let Some(array) = node.get(key).and_then(Value::as_array) {
-                for child in array {
-                    self.visit(child, &base)?;
-                }
+            if let Some(array) = get(doc, node, key) {
+                each_element(doc, array, |child| {
+                    if failed.is_none() {
+                        failed = self.visit(doc, child, &base).err();
+                    }
+                });
             }
         }
         for key in [
@@ -1203,36 +1365,45 @@ impl<'a> SchemaReferences<'a> {
             "items",
             "contentSchema",
         ] {
-            if let Some(child) = node.get(key) {
-                if let Some(array) = child.as_array() {
+            if let Some(child) = get(doc, node, key) {
+                if child.of(doc).first() == Some(&b'[') {
                     if key == "items" {
-                        for child in array {
-                            self.visit(child, &base)?;
-                        }
+                        each_element(doc, child, |child| {
+                            if failed.is_none() {
+                                failed = self.visit(doc, child, &base).err();
+                            }
+                        });
                     }
-                } else {
-                    self.visit(child, &base)?;
+                } else if failed.is_none() {
+                    failed = self.visit(doc, child, &base).err();
                 }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
-    fn resolve(&self, node: &Value, reference: &str) -> Option<&'a Value> {
-        let base = self.bases.get(&(node as *const Value))?;
-        let mut address = schema_uri(base, reference)?;
+    fn resolve(&self, doc: &[u8], node: Node, reference: &str) -> Option<Node> {
+        let base = self.bases.get(&node.start)?;
+        let address = schema_uri(base, reference)?;
         let fragment = percent_decoded(address.fragment().unwrap_or(""))?;
-        address.set_fragment(None);
-        let resource = *self.resources.get(address.as_str())?;
+        let document = address.as_str().split('#').next().unwrap_or("");
+        let resource = *self.resources.get(document)?;
         if fragment.is_empty() {
             return Some(resource);
         }
         if fragment.starts_with('/') {
-            let target = json::pointer(resource, &fragment)?;
-            return (target.is_object() || target.is_boolean()).then_some(target);
+            let within = resource.of(doc);
+            let busbar_contract::spans::Resolved::Found(found) =
+                busbar_contract::spans::resolve_pointer(within, &fragment)
+            else {
+                return None;
+            };
+            let target = Span::new(resource.start + found.start, resource.start + found.end);
+            return (is_object(doc, target) || is_bool(doc, target)).then_some(target);
         }
-        address.set_fragment(Some(&fragment));
-        self.anchors.get(address.as_str()).copied()
+        let mut anchored = address.clone();
+        anchored.set_fragment(Some(fragment.as_ref()));
+        self.anchors.get(anchored.as_str()).copied()
     }
 }
 
@@ -1312,7 +1483,7 @@ fn schema_authority(address: &url::Url, authority: &str) -> bool {
 
 /// A URI fragment with its `%XX` escapes decoded; `None` for a malformed escape or a decoding that
 /// is not UTF-8.
-fn percent_decoded(fragment: &str) -> Option<String> {
+fn percent_decoded(fragment: &str) -> Option<std::borrow::Cow<'_, str>> {
     let bytes = fragment.as_bytes();
     let strict = bytes.iter().enumerate().all(|(i, &b)| {
         b != b'%'
@@ -1323,44 +1494,51 @@ fn percent_decoded(fragment: &str) -> Option<String> {
     if !strict {
         return None;
     }
-    percent_encoding::percent_decode(bytes)
-        .decode_utf8()
-        .ok()
-        .map(std::borrow::Cow::into_owned)
+    percent_encoding::percent_decode(bytes).decode_utf8().ok()
 }
 
 /// Named properties and every matching property pattern apply together. `additionalProperties`
 /// applies only when neither names the member, as JSON Schema requires, and
 /// `unevaluatedProperties` unless that schema itself evaluates the member. `nodes`
-/// is the position's schema set already [`expanded`].
-fn child_for_key<'a>(
-    nodes: &[&'a Value],
+/// is the position's schema set already [`expanded`]; the children are appended to `out`.
+fn child_for_key(
+    inspect: &Inspect<'_>,
+    nodes: &[Node],
     key: &str,
-    patterns: &Patterns,
-) -> Result<Vec<&'a Value>, ArgWhy> {
-    let mut out = Vec::new();
+    out: &mut Vec<Node>,
+) -> Result<(), ArgWhy> {
+    let doc = inspect.doc;
     for &node in nodes {
         let mut covered = false;
-        if let Some(named) = node
-            .get("properties")
-            .and_then(Value::as_object)
-            .and_then(|m| m.get(&key))
+        if let Some(named) =
+            get(doc, node, "properties").and_then(|props| member(doc, props.start, key))
         {
             out.push(named);
             covered = true;
         }
-        if let Some(entries) = node.get("patternProperties").and_then(Value::as_object) {
-            for (pattern, child) in entries {
-                if pattern_matches(pattern, key, patterns)? {
-                    out.push(child);
-                    covered = true;
+        if let Some(entries) = get(doc, node, "patternProperties") {
+            let mut failed = None;
+            each_member(doc, entries, |pattern, child| {
+                if failed.is_some() {
+                    return;
                 }
+                match pattern_matches(&pattern, key, inspect.patterns, &inspect.work.key) {
+                    Ok(true) => {
+                        out.push(child);
+                        covered = true;
+                    }
+                    Ok(false) => {}
+                    Err(why) => failed = Some(why),
+                }
+            });
+            if let Some(why) = failed {
+                return Err(why);
             }
         }
         if !covered {
-            if let Some(extra) = node.get("additionalProperties") {
+            if let Some(extra) = get(doc, node, "additionalProperties") {
                 covered = true;
-                if extra.is_object() {
+                if is_object(doc, extra) {
                     out.push(extra);
                 }
             }
@@ -1368,17 +1546,30 @@ fn child_for_key<'a>(
         // Only this schema's unconditional local evaluation suppresses its fallback.
         // A sibling branch may fail and therefore contribute no evaluated properties.
         if !covered {
-            if let Some(extra) = node.get("unevaluatedProperties").filter(|s| s.is_object()) {
+            if let Some(extra) =
+                get(doc, node, "unevaluatedProperties").filter(|s| is_object(doc, *s))
+            {
                 out.push(extra);
             }
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// The schema `{"pattern": <pattern>}` a `patternProperties` expression is compiled from.
+#[derive(serde::Serialize)]
+struct PatternSchema<'a> {
+    pattern: &'a str,
 }
 
 /// Use the fleet's JSON Schema engine's ECMA-262 translation, not Rust regex syntax. Compile each
 /// distinct expression once for the plan; no tool arguments survive the call.
-fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool, ArgWhy> {
+fn pattern_matches(
+    pattern: &str,
+    key: &str,
+    patterns: &Patterns,
+    scratch: &std::cell::RefCell<Vec<u8>>,
+) -> Result<bool, ArgWhy> {
     let matcher = {
         let mut compiled = patterns
             .0
@@ -1391,15 +1582,17 @@ fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool
                 counts::bump(&counts::PATTERN_COMPILES);
                 // jsonschema builds only from its own tree: the schema enters through the facade's
                 // foreign door, so no other JSON library is named here.
-                let matcher = json::to_vec(&crate::cold::object1(
-                    "pattern",
-                    crate::cold::string(pattern),
-                ))
-                .ok()
-                .and_then(|schema| json::parse_foreign(&schema).ok())
-                .and_then(|schema| jsonschema::validator_for(&schema).ok())
-                .map(std::sync::Arc::new);
-                compiled.insert(pattern.to_string(), matcher.clone());
+                let matcher = scratch
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut bytes| {
+                        bytes.clear();
+                        json::to_writer(&mut *bytes, &PatternSchema { pattern }).ok()?;
+                        json::parse_foreign(&bytes[..]).ok()
+                    })
+                    .and_then(|schema| jsonschema::validator_for(&schema).ok())
+                    .map(std::sync::Arc::new);
+                compiled.insert(crate::cold::owned!("{pattern}"), matcher.clone());
                 matcher
             }
         }
@@ -1407,10 +1600,11 @@ fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool
     let Some(matcher) = matcher else {
         return Err(ArgWhy::SchemaPattern);
     };
-    let Some(key) = json::to_vec(key)
-        .ok()
-        .and_then(|key| json::parse_foreign(&key).ok())
-    else {
+    let Some(key) = scratch.try_borrow_mut().ok().and_then(|mut bytes| {
+        bytes.clear();
+        json::to_writer(&mut *bytes, key).ok()?;
+        json::parse_foreign(&bytes[..]).ok()
+    }) else {
         return Err(ArgWhy::SchemaPattern);
     };
     let matched = matcher.validate(&key);
@@ -1432,30 +1626,33 @@ fn pattern_matches(pattern: &str, key: &str, patterns: &Patterns) -> Result<bool
 /// (`prefixItems`, or the legacy array form of `items`), otherwise the single `items` schema, and
 /// `contains` conservatively applies to every item, and `unevaluatedItems` applies unless that
 /// schema itself gives the element an unconditional item schema. `nodes` is
-/// the position's schema set already [`expanded`].
-fn child_for_index<'a>(nodes: &[&'a Value], index: usize) -> Vec<&'a Value> {
-    let mut out = Vec::new();
+/// the position's schema set already [`expanded`]; the children are appended to `out`.
+fn child_for_index(inspect: &Inspect<'_>, nodes: &[Node], index: usize, out: &mut Vec<Node>) {
+    let doc = inspect.doc;
     for &node in nodes {
-        if let Some(contains) = node.get("contains").filter(|schema| schema.is_object()) {
+        if let Some(contains) = get(doc, node, "contains").filter(|s| is_object(doc, *s)) {
             out.push(contains);
         }
-        let tuple = node.get("prefixItems").and_then(Value::as_array);
-        let item = if let Some(at) = tuple.and_then(|tuple| tuple.get(index)) {
+        let tuple = get(doc, node, "prefixItems");
+        let item = if let Some(at) = tuple.and_then(|tuple| nth_element(doc, tuple, index)) {
             Some(at)
         } else {
-            let items = node.get("items");
-            match items.and_then(Value::as_array) {
-                Some(tuple) => tuple.get(index).or_else(|| node.get("additionalItems")),
+            let items = get(doc, node, "items");
+            match items.filter(|i| i.of(doc).first() == Some(&b'[')) {
+                Some(tuple) => {
+                    nth_element(doc, tuple, index).or_else(|| get(doc, node, "additionalItems"))
+                }
                 None => items,
             }
         };
-        if let Some(item) = item.filter(|s| s.is_object() || s.is_boolean()) {
+        if let Some(item) = item.filter(|s| is_object(doc, *s) || is_bool(doc, *s)) {
             out.push(item);
-        } else if let Some(extra) = node.get("unevaluatedItems").filter(|s| s.is_object()) {
+        } else if let Some(extra) =
+            get(doc, node, "unevaluatedItems").filter(|s| is_object(doc, *s))
+        {
             out.push(extra);
         }
     }
-    out
 }
 
 /// Test-only occurrence counters: how many times the schema half of the guard ran, per test

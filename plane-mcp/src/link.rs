@@ -61,6 +61,8 @@ enum Stage {
 pub(crate) struct Link {
     stage: Stage,
     reader: EventReader,
+    /// The events the last chunk completed, kept for the next.
+    events: Vec<crate::client::compat::StreamEvent>,
     template: OutboundCall,
     first: Answer,
     address: String,
@@ -69,8 +71,8 @@ pub(crate) struct Link {
 
 fn request_of(call: &OutboundCall) -> OutboundRequest {
     OutboundRequest {
-        url: call.target.clone(),
-        headers: call.fields.clone(),
+        url: call.target.clone().into_owned(),
+        headers: crate::client::jsonrpc::Headers::from_rows(call.fields.clone()),
         body: call.body.clone(),
     }
 }
@@ -80,8 +82,8 @@ fn post(exchange: u32, request: OutboundRequest) -> Exchange {
         exchange,
         call: OutboundCall {
             verb: "POST",
-            target: request.url,
-            fields: request.headers,
+            target: std::borrow::Cow::Owned(request.url),
+            fields: request.headers.into_rows(),
             body: request.body,
         },
     }
@@ -96,19 +98,19 @@ pub(crate) fn tries(status: u32, raw: &[u8]) -> bool {
 
 /// The GET that opens the stream: the template's credential and fields, the stateless mirror and the body gone.
 pub(crate) fn open_request(template: &OutboundCall) -> Exchange {
-    let lowered = compat::lower_request(
+    let mut lowered = OutboundRequest::default();
+    compat::lower_request(
+        &mut lowered,
         &request_of(template),
         &template.target,
         Revision::R2024_11_05,
         None,
         None,
     );
-    let mut fields: Vec<(String, String)> = lowered
-        .headers
-        .into_iter()
-        .filter(|(name, _)| name != "content-type" && name != "accept")
-        .collect();
-    fields.push(("accept".to_owned(), "text/event-stream".to_owned()));
+    lowered.headers.remove("content-type");
+    lowered.headers.remove("accept");
+    lowered.headers.push("accept", "text/event-stream");
+    let fields = lowered.headers.into_rows();
     Exchange {
         exchange: LINK,
         call: OutboundCall {
@@ -130,6 +132,7 @@ impl Link {
         Link {
             stage: Stage::Opening,
             reader: EventReader::new(EVENT_MAX),
+            events: Vec::new(),
             template,
             first,
             address: String::new(),
@@ -171,17 +174,21 @@ impl Link {
         if self.stage == Stage::Over {
             return LinkStep::Wait;
         }
-        let events = self.reader.feed(chunk);
+        self.events.clear();
+        self.reader.feed_into(chunk, &mut self.events);
         if self.reader.overflowed() {
             return self.end(LinkStep::Abandon);
         }
-        for event in events {
-            let step = self.event(event.event.as_deref(), &event.data);
+        let events = std::mem::take(&mut self.events);
+        let mut step = LinkStep::Wait;
+        for event in &events {
+            step = self.event(event.event.as_deref(), &event.data);
             if step != LinkStep::Wait {
-                return step;
+                break;
             }
         }
-        LinkStep::Wait
+        self.events = events;
+        step
     }
 
     fn event(&mut self, name: Option<&str>, data: &str) -> LinkStep {
@@ -200,29 +207,29 @@ impl Link {
                 };
                 self.address = path;
                 self.stage = Stage::Initializing;
-                LinkStep::Send(post(
-                    ladder::exchange::INITIALIZE,
-                    compat::initialize_request(
-                        &request_of(&self.template),
-                        &self.address,
-                        Revision::R2024_11_05,
-                        ladder::CLIENT_VERSION,
-                    ),
-                ))
+                let mut request = OutboundRequest::default();
+                compat::initialize_request(
+                    &mut request,
+                    &request_of(&self.template),
+                    &self.address,
+                    Revision::R2024_11_05,
+                    ladder::CLIENT_VERSION,
+                );
+                LinkStep::Send(post(ladder::exchange::INITIALIZE, request))
             }
             Stage::Initializing if name.is_none() || name == Some("message") => {
                 match compat::offered_revision(data.as_bytes()) {
                     Some(_) => {
                         self.stage = Stage::Notifying;
-                        LinkStep::Send(post(
-                            ladder::exchange::INITIALIZED,
-                            compat::initialized_notification(
-                                &request_of(&self.template),
-                                &self.address,
-                                Revision::R2024_11_05,
-                                None,
-                            ),
-                        ))
+                        let mut request = OutboundRequest::default();
+                        compat::initialized_notification(
+                            &mut request,
+                            &request_of(&self.template),
+                            &self.address,
+                            Revision::R2024_11_05,
+                            None,
+                        );
+                        LinkStep::Send(post(ladder::exchange::INITIALIZED, request))
                     }
                     // Another message (not initialize's answer), or an answer that is not an offer.
                     None if self.answers_initialize(data) => self.end(LinkStep::Abandon),
@@ -267,16 +274,16 @@ impl Link {
         }
         if self.stage == Stage::Notifying && exchange == ladder::exchange::INITIALIZED {
             self.stage = Stage::Calling;
-            return LinkStep::Send(post(
-                ladder::exchange::CALL,
-                compat::lower_request(
-                    &request_of(&self.template),
-                    &self.address,
-                    Revision::R2024_11_05,
-                    None,
-                    None,
-                ),
-            ));
+            let mut request = OutboundRequest::default();
+            compat::lower_request(
+                &mut request,
+                &request_of(&self.template),
+                &self.address,
+                Revision::R2024_11_05,
+                None,
+                None,
+            );
+            return LinkStep::Send(post(ladder::exchange::CALL, request));
         }
         LinkStep::Wait
     }

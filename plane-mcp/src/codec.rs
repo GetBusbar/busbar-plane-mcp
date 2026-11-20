@@ -6,13 +6,18 @@
 #[path = "wire_json.rs"]
 pub(crate) mod wire_json;
 
-use busbar_contract::json::{JsonValueTrait as _, Value};
+use crate::client::jsonrpc::Headers;
+use wire_json::{at, is_null, member, text};
 
 /// The discriminator on a result this node is handing over as finished.
 pub const RESULT_TYPE_COMPLETE: &str = "complete";
 
 /// `value`'s compact JSON bytes, the members a [`busbar_contract::jsonrpc`] `*_bytes` envelope
 /// splices in.
+///
+/// ONE ALLOCATION, NEEDED: the one build of a value's bytes. What keeps it: the value's owner (a
+/// `Raw` held by the call, a record being written, an envelope being sent) for as long as that owner
+/// lives; it is released when the owner is dropped (`tests/allocation_release.rs`).
 #[must_use]
 pub fn json(value: &impl serde::Serialize) -> Vec<u8> {
     busbar_contract::json::to_vec(value).unwrap_or_default()
@@ -69,6 +74,10 @@ pub const CODE_MISSING_CLIENT_CAPABILITY: i64 = -32021;
 /// MCP `UnsupportedProtocolVersionError`: carries `data.requested` and `data.supported`. Always
 /// `400`.
 pub const CODE_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+/// MCP 2025-11-25 `URLElicitationRequiredError`: the request waits on a URL-mode elicitation the caller
+/// completes out of band (here: consent to an upstream connection at core's address); `data.elicitations`
+/// lists them.
+pub const CODE_URL_ELICITATION_REQUIRED: i64 = -32042;
 /// A policy said no. The first code in JSON-RPC's implementation-defined server-error range,
 /// because every reserved code is wrong for a specific reason.
 pub const CODE_REFUSED: i64 = -32000;
@@ -106,76 +115,51 @@ pub fn name_source_of(method: &str) -> Option<&'static str> {
 /// The fields THIS BODY implies, by lower-case name: the `Accept` preference (a request that named
 /// a logging level or a progress token asked for the frames only a stream carries), the method,
 /// the target name where the method has one, and the protocol version its `_meta` states.
-#[must_use]
-pub fn mirrored(value: &Value) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let meta = value.get("params").and_then(|p| p.get("_meta"));
+///
+/// Read where the body lies: the last of a duplicate key, a member that is not a string stating
+/// nothing.
+pub fn mirrored(body: &[u8], out: &mut Headers) {
+    out.clear();
+    let params = at(body, "/params");
+    let meta = params.and_then(|p| member(body, p.start, "_meta"));
     let wants_stream = meta.is_some_and(|m| {
-        m.get(META_LOGGING_LEVEL).is_some() || m.get("progressToken").is_some_and(|t| !t.is_null())
+        member(body, m.start, META_LOGGING_LEVEL).is_some()
+            || member(body, m.start, "progressToken").is_some_and(|t| !is_null(body, t))
     });
-    out.push((
-        crate::cold::text("accept"),
-        crate::cold::text(if wants_stream {
+    out.push(
+        "accept",
+        if wants_stream {
             "text/event-stream, application/json"
         } else {
             "application/json, text/event-stream"
-        }),
-    ));
-    if let Some(method) = value.get("method").and_then(Value::as_str) {
-        out.push((
-            crate::cold::text(H_MCP_METHOD),
-            crate::client::jsonrpc::encode_sentinel(method),
-        ));
-        if let Some(name) = name_source_of(method)
-            .and_then(|source| value.get("params").and_then(|p| p.get(source)))
-            .and_then(Value::as_str)
+        },
+    );
+    if let Some(method) = at(body, "/method").and_then(|s| text(body, s)) {
+        out.push_sentinel(H_MCP_METHOD, &method);
+        if let Some(name) = name_source_of(&method)
+            .and_then(|source| params.and_then(|p| member(body, p.start, source)))
+            .and_then(|s| text(body, s))
         {
-            out.push((
-                crate::cold::text(H_MCP_NAME),
-                crate::client::jsonrpc::encode_sentinel(name),
-            ));
+            out.push_sentinel(H_MCP_NAME, &name);
         }
     }
     if let Some(version) = meta
-        .and_then(|m| m.get(META_PROTOCOL_VERSION))
-        .and_then(Value::as_str)
+        .and_then(|m| member(body, m.start, META_PROTOCOL_VERSION))
+        .and_then(|s| text(body, s))
         .filter(|v| !v.is_empty())
     {
-        out.push((
-            crate::cold::text(H_PROTOCOL_VERSION),
-            crate::cold::text(version),
-        ));
+        out.push(H_PROTOCOL_VERSION, &version);
     }
-    out
 }
 
 #[cfg(test)]
 #[path = "tests/codec_tests.rs"]
 mod codec_tests;
 
-/// The JSON wire length without allocating a second encoded document.
-pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .ok_or_else(|| std::io::Error::other("JSON length overflow"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    if busbar_contract::json::to_writer(&mut counter, value).is_err() {
-        usize::MAX
-    } else {
-        counter.0
-    }
-}
-
 #[cfg(test)]
 #[path = "tests/wire_json.rs"]
 mod wire_json_tests;
+
+#[cfg(test)]
+#[path = "tests/allocation_release.rs"]
+pub(crate) mod allocation_release;
