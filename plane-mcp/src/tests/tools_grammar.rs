@@ -1233,3 +1233,62 @@ fn a_plaintext_token_url_is_admitted_only_to_loopback() {
         );
     }
 }
+
+/// The bag the plane is OPENED and CHECKED with (format 2, servers under `servers`): the real
+/// boot / validate / apply seam, `migrate::settle`, not the test-only section reader.
+fn bag_of(servers: Value) -> Vec<u8> {
+    busbar_contract::json::to_vec(&json!({ "format": 2, "servers": servers }))
+        .expect("a bag serialises")
+}
+
+/// E:71 / E:79 — the plane itself refuses a `publish_as` collision at the settings seam core
+/// calls on boot, `--validate` and admin apply. Core never names `publish_as`.
+#[test]
+fn publish_as_collision_between_two_overrides_is_refused_at_settle() {
+    let bag = bag_of(json!({
+        "alpha": {"url": "https://a/", "pin": {"mechanism": "unpinned"},
+                  "tools_allow": {"greet_a": {"publish_as": "greet"}}},
+        "beta": {"url": "https://b/", "pin": {"mechanism": "unpinned"},
+                 "tools_allow": {"greet_b": {"publish_as": "greet"}}}
+    }));
+    let refused = crate::migrate::settle(&bag).expect_err("two tools published as `greet`");
+    let text = refused.text();
+    assert!(text.contains("published as `greet`"), "{text}");
+    assert!(
+        text.contains("tools.alpha.tools_allow.greet_a.publish_as"),
+        "{text}"
+    );
+    assert!(
+        text.contains("tools.beta.tools_allow.greet_b.publish_as"),
+        "{text}"
+    );
+}
+
+/// An override that spells another server's namespaced default is refused the same way.
+#[test]
+fn publish_as_colliding_with_a_namespaced_default_is_refused_at_settle() {
+    let bag = bag_of(json!({
+        "foo": {"url": "https://f/", "pin": {"mechanism": "unpinned"},
+                "tools_allow": {"bar": {}}},
+        "baz": {"url": "https://z/", "pin": {"mechanism": "unpinned"},
+                "tools_allow": {"qux": {"publish_as": "foo_bar"}}}
+    }));
+    let refused = crate::migrate::settle(&bag).expect_err("`foo_bar` is claimed twice");
+    assert!(
+        refused.text().contains("published as `foo_bar`"),
+        "{}",
+        refused.text()
+    );
+}
+
+/// Distinct published names still settle: the refusal is for collisions only.
+#[test]
+fn publish_as_distinct_names_settle() {
+    let bag = bag_of(json!({
+        "alpha": {"url": "https://a/", "pin": {"mechanism": "unpinned"},
+                  "tools_allow": {"t": {"publish_as": "one"}}},
+        "beta": {"url": "https://b/", "pin": {"mechanism": "unpinned"},
+                 "tools_allow": {"t": {"publish_as": "two"}}}
+    }));
+    crate::migrate::settle(&bag).expect("distinct names settle");
+}
