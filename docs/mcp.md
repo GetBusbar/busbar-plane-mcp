@@ -516,6 +516,7 @@ A tripped server answers:
 | `-32021` | `400` | The caller did not declare a client capability a `task_support: required` tool needs; `data.requiredCapabilities` names it. The status is fixed by the spec, not chosen (`call.rs`). |
 | `-32022` | `400` | Unsupported protocol version; `data` carries `requested` and `supported` (`checks.rs`). |
 | `-32030` | `503` | The upstream's breaker is open. |
+| `-32042` | `200` | MCP `URLElicitationRequiredError`: the registration uses each caller's own connection (`upstream_credentials: connection`) and this caller holds none. `data.elicitations` holds one URL-mode elicitation whose `url` is Busbar's consent address for this caller, as minted; open it, consent, retry (`docs/connections.md`, `call.rs`). |
 | `-32601` | `404` | Unknown method — never a `200` carrying an error object. |
 | `-32602` | `400` | Structurally wrong params, including an absent or incomplete `params._meta`. |
 

@@ -6,7 +6,7 @@
 //! source, the native tests that already prove a part of it are named, and the part no native test proved is
 //! proven here through the SDK's safe test host (`busbar_plugin_test::suites::harness::Harness`), with this file
 //! playing core exactly as the kernel's session task drives the port. Every check is the plane asking core
-//! (ENTITLE, JUDGE, LOOKUP, CONNECT, CHANNEL) or refusing by itself; the plane never judges a key. No `unsafe`.
+//! (ENTITLE, JUDGE, LOOKUP, CHANNEL) or refusing by itself; the plane never judges a key. No `unsafe`.
 //!
 //! C10 `docs/mcp.mdx:504-510`: "**`token_exchange:` is down-scoped.** Busbar exchanges its own subject token (RFC
 //! 8693) for an access token bound to the registration's `aud:`, asking for a scope computed from the inbound
@@ -22,13 +22,15 @@
 //! C11 `pages/planes/mcp.astro:548-549`: "Connections require an authorized HTTPS registration and host connection
 //! services. They exclude stdio and cannot be combined with token exchange on the same registration."
 //! (`docs/mcp.mdx:511`: "An HTTPS registration selects the authenticated caller's stored upstream connection,
-//! with state and PKCE binding.") Native: `plane-mcp-plugin/tests/flows.rs`
-//! `c_mcp_connect_the_five_verbs_are_core_custody` (the verbs are core's custody; a member core did not bind is
-//! refused), `plane-mcp/src/tests/connect_tests.rs`, and `plane-mcp/src/tests/tools_grammar.rs`
-//! `per_user_connection_settings_never_degrade_to_shared_authorization`. Here:
-//! [`c11_a_connection_registration_that_is_not_https_never_opens`],
-//! [`c11_b_a_registration_core_did_not_authorize_is_refused_before_core_is_asked`] and
-//! [`c11_c_the_pkce_verifier_never_appears_in_anything_the_plane_states`].
+//! with state and PKCE binding.") The connection, its state and its PKCE binding are core's (CONNECT-URL, ARCH-X02:
+//! core mints the consent address, serves it at its own `/auth/connect` to the verified subject it was minted for,
+//! and keeps the grant); the plane serves no `connections/*` verb and renders core's address. Native:
+//! `plane-mcp-plugin/tests/flows.rs` `x02_a_connect_required_refusal_is_answered_minus_32042_carrying_core_s_url_as_is`
+//! and `x02_no_connections_verb_is_served_core_owns_the_connection`, `plane-mcp/src/tests/core_connections.rs`, and
+//! `plane-mcp/src/tests/tools_grammar.rs` `per_user_connection_settings_never_degrade_to_shared_authorization`.
+//! Here: [`c11_a_connection_registration_that_is_not_https_never_opens`],
+//! [`c11_b_no_connection_is_begun_through_the_plane`] and
+//! [`c11_c_the_caller_is_handed_core_s_connect_address_and_no_pkce_material`].
 //!
 //! C12 `docs/mcp.mdx:161-164`: "**The arguments.** The caller's arguments are walked for URLs and hosts, guided
 //! by the tool's `input_schema`, and every destination they name is judged by the same egress rules Busbar
@@ -86,8 +88,8 @@ use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
-    encode_chan_attach, encode_committed, encode_connect_answers, encode_entitle_answers,
-    encode_judged, encode_lookup_hits, encode_trust_answers, encode_upstream_head,
+    encode_chan_attach, encode_committed, encode_entitle_answers, encode_judged,
+    encode_lookup_hits, encode_refusal, encode_trust_answers, encode_upstream_head,
 };
 use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
 use busbar_ports::{FactRef, PortError};
@@ -215,9 +217,6 @@ struct Told {
     judge_log: Vec<(String, u32)>,
     trusts: Vec<(u32, String, Option<String>)>,
     commits: Vec<(u32, Vec<Op>)>,
-    connects: Vec<(u32, u32, String)>,
-    /// Every CONNECT: (op, upstream, return_to).
-    connect_log: Vec<(u32, String, Option<String>)>,
     /// Every UP_SCOPE the plane stated on a member request.
     scopes: Vec<String>,
     channel: Option<u32>,
@@ -260,16 +259,8 @@ impl Told {
                 item.map(|(name, _)| name.to_owned()),
             )),
             PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
-            PlaneOut::Connect {
-                check,
-                op,
-                upstream,
-                return_to,
-            } => {
-                self.connects.push((check, op, upstream.to_owned()));
-                self.connect_log
-                    .push((op, upstream.to_owned(), return_to.map(str::to_owned)));
-            }
+            // A caller's upstream connection is core's: a plane that states CONNECT fails every case.
+            PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
             PlaneOut::UpScope(scope) => self.scopes.push(scope.to_owned()),
             PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
             PlaneOut::Channel {
@@ -306,8 +297,6 @@ impl Told {
         self.judge_log.extend(next.judge_log);
         self.trusts.extend(next.trusts);
         self.commits.extend(next.commits);
-        self.connects.extend(next.connects);
-        self.connect_log.extend(next.connect_log);
         self.scopes.extend(next.scopes);
         self.channel = next.channel.or(self.channel);
         self.channels.extend(next.channels);
@@ -322,8 +311,7 @@ impl Told {
             && self.entitles.is_empty()
             && self.judges.is_empty()
             && self.trusts.is_empty()
-            && self.commits.is_empty()
-            && self.connects.is_empty())
+            && self.commits.is_empty())
     }
 
     /// The client's answer as JSON (the last line of an event stream, or the body).
@@ -381,14 +369,13 @@ fn host_of(dest: &str) -> &str {
 }
 
 /// The rest of core: one store, the grants (a subject in `wildcard` holds `mcp_tool: ["*"]`), the egress
-/// guard's verdict per host, and the caller connections.
+/// guard's verdict per host.
 struct Core {
     harness: Harness,
     records: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     grants: BTreeSet<(String, String)>,
     wildcard: BTreeSet<String>,
     verdicts: BTreeMap<String, u32>,
-    connections: BTreeMap<(String, String), (u32, Option<String>)>,
 }
 
 impl Core {
@@ -403,7 +390,6 @@ impl Core {
             grants: BTreeSet::new(),
             wildcard: BTreeSet::new(),
             verdicts: BTreeMap::new(),
-            connections: BTreeMap::new(),
         }
     }
 
@@ -579,32 +565,10 @@ impl Core {
                 .collect();
             encode_committed(&mut reply, &answers).expect("answers fit");
         }
-        if !told.connects.is_empty() {
-            flags |= p::P_CONNECT;
-            let answers: Vec<(u32, u32, Option<String>)> = told
-                .connects
-                .iter()
-                .map(|(check, _, upstream)| {
-                    let key = (subject.to_owned(), upstream.clone());
-                    let (state, url) = self
-                        .connections
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or((p::CONN_NONE, None));
-                    (*check, state, url)
-                })
-                .collect();
-            let borrowed: Vec<(u32, u32, Option<&str>)> = answers
-                .iter()
-                .map(|(c, s, u)| (*c, *s, u.as_deref()))
-                .collect();
-            encode_connect_answers(&mut reply, &borrowed).expect("answers fit");
-        }
         told.lookups.clear();
         told.entitles.clear();
         told.judges.clear();
         told.trusts.clear();
-        told.connects.clear();
         let mut next = Told::default();
         port.piece(
             session,
@@ -964,14 +928,16 @@ fn c11_a_connection_registration_that_is_not_https_never_opens() {
     }
 }
 
-/// A registration core did not authorize for callers' connections (absent from core's caller-upstream list)
-/// is refused before anything is asked of core: no CONNECT is stated.
+/// A caller's connection is begun only at core (its own `/auth/connect`, bound to the verified subject that
+/// visits it): none of the 1.5.5 `connections/*` verbs is a method of the plane any more, so no caller can begin,
+/// complete or refresh a connection through the plane, and nothing is asked of core (a CONNECT the plane stated
+/// is an unserved intent and fails the flow).
 #[test]
-fn c11_b_a_registration_core_did_not_authorize_is_refused_before_core_is_asked() {
+fn c11_b_no_connection_is_begun_through_the_plane() {
     let mut core = Core::new();
     core.grant("alice", &["mcp_server:web"]);
     let node = core
-        .open(&connection_config("https", "https"), &[])
+        .open(&connection_config("https", "https"), &["web"])
         .expect("opens");
     for verb in [
         "connections/authorize",
@@ -985,58 +951,75 @@ fn c11_b_a_registration_core_did_not_authorize_is_refused_before_core_is_asked()
             &message(verb, json!({"server": "web", "consent": true})),
             None,
         );
-        assert_eq!(told.status, Some(403), "{verb} is refused");
-        assert!(
-            told.connect_log.is_empty(),
-            "{verb}: nothing is asked of core"
+        assert_eq!(
+            told.json()["error"]["code"],
+            json!(-32601),
+            "{verb} is no method of the plane: {}",
+            told.json()
         );
+        assert!(!told.forward, "{verb}: nothing is forwarded");
     }
 }
 
-/// Authorizing an authorized registration states one CONNECT naming the upstream and nothing a caller wrote;
-/// the caller is handed core's redirect as core wrote it (its PKCE challenge only), and no URL, header, record
-/// or body the plane states ever carries a PKCE verifier.
+/// A call to a connection-bound registration whose caller holds no connection: core refuses the exchange
+/// `R_CONNECT_REQUIRED` with its consent address, and the caller is handed that address as core wrote it, once
+/// (MCP `-32042`). No authorization URL, PKCE challenge or verifier is in anything the plane states: the PKCE
+/// binding is core's, begun at the address only when the verified caller visits it.
 #[test]
-fn c11_c_the_pkce_verifier_never_appears_in_anything_the_plane_states() {
-    const REDIRECT: &str = "https://auth.example.com/authorize?response_type=code&client_id=busbar-public\
-        &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=s1";
+fn c11_c_the_caller_is_handed_core_s_connect_address_and_no_pkce_material() {
+    const CONNECT_URL: &str =
+        "https://gateway.example.com/auth/connect?id=Zq3Lw-8kPmN_2vRtYx0aBc4dEf6gHi7j";
     let mut core = Core::new();
-    core.grant("alice", &["mcp_server:web"]);
-    core.connections.insert(
-        ("alice".to_owned(), "web".to_owned()),
-        (p::CONN_PENDING, Some(REDIRECT.to_owned())),
-    );
+    core.grant("alice", &["mcp_server:web", "mcp_tool:web_search"]);
     let node = core
         .open(&connection_config("https", "https"), &["web"])
         .expect("opens");
-    let told = one(
+    let mut flight = Flight::open(
         &mut core,
         &node,
         "alice",
-        &message(
-            "connections/authorize",
-            json!({"server": "web", "consent": true, "code_verifier": "caller-written-verifier"}),
-        ),
-        None,
+        &tools_call("web_search", json!({}), json!({})),
     );
-    assert_eq!(told.status, Some(200), "{}", told.json());
-    assert_eq!(told.json()["result"]["authorization_url"], REDIRECT);
+    assert!(flight.told.forward, "the call is forwarded to core's walk");
+    flight.reach(&mut core, false);
+    let mut error = Reply::new();
+    encode_refusal(
+        &mut error,
+        403,
+        busbar_plugin_abi::fail::refused::R_CONNECT_REQUIRED,
+        "a connection to the upstream is required",
+    )
+    .expect("a refusal fits");
+    error
+        .put_text(p::tag::RF_CONNECT_URL, CONNECT_URL)
+        .expect("the URL fits");
+    flight.step(&mut core, p::FROM_UPSTREAM, 0, p::P_ERROR, error.as_bytes());
+    let told = flight.end(&mut core);
+    let answer = told.json();
+    assert_eq!(answer["error"]["code"], json!(-32042), "{answer}");
     assert_eq!(
-        told.connect_log,
-        [(p::CONNECT_BEGIN, "web".to_owned(), None)],
-        "one CONNECT, naming the configured upstream only"
+        find_str(&answer, "url").as_deref(),
+        Some(CONNECT_URL),
+        "core's address, as core wrote it: {answer}"
     );
-    assert!(!holds(&told.body, "code_verifier"));
-    assert!(!holds(&told.body, "caller-written-verifier"));
-    for (name, value) in &told.headers {
-        assert!(
-            !holds(value, "code_verifier"),
-            "header {name} carries a verifier"
-        );
-    }
-    for ((_, key), value) in &core.records {
-        assert!(!holds(key, "code_verifier") && !holds(value, "code_verifier"));
-        assert!(!holds(value, "caller-written-verifier"));
+    assert_eq!(
+        String::from_utf8_lossy(&told.body)
+            .matches(CONNECT_URL)
+            .count(),
+        1,
+        "the address is shown once"
+    );
+    for word in ["code_challenge", "code_verifier", "authorization_url"] {
+        assert!(!holds(&told.body, word), "the answer carries {word}");
+        for (name, value) in &told.headers {
+            assert!(!holds(value, word), "header {name} carries {word}");
+        }
+        for ((_, key), value) in &core.records {
+            assert!(
+                !holds(key, word) && !holds(value, word),
+                "a record holds {word}"
+            );
+        }
     }
 }
 

@@ -61,9 +61,6 @@ pub(crate) struct Settled {
     pub section: ToolsCfg,
     /// Core's public base URL, as bound (None when the bag held none).
     pub public_url: Option<String>,
-    /// The members bound to the caller's own connection: core's list at `/caller_upstreams`, or (an older bag, before
-    /// core has written one) the members whose effective `upstream_credentials` is `connection`.
-    pub caller_upstreams: Vec<String>,
     /// The resource facts and admitted origins.
     pub resource: Resource,
 }
@@ -103,8 +100,8 @@ fn string_list(value: Option<&Value>, at: &str) -> Result<Vec<String>, Fail> {
         .collect()
 }
 
-/// The keys of the documented `mcp:` block (docs/mcp.md). `canonical_uri` is core's audience word: core lifts
-/// it before the bag reaches the plane, and one still written is accepted and left to core.
+/// The keys of the documented `mcp:` block (docs/mcp.md). `canonical_uri` is the audience, which is core's: one
+/// still written is accepted and settled into core's `routes.<id>.audience` (CC-53), never kept in the bag.
 const BLOCK_KEYS: [&str; 4] = [
     "canonical_uri",
     "authorization_servers",
@@ -124,6 +121,11 @@ fn audience_of(block: &mut Value) -> Result<Option<String>, Fail> {
     let Some(map) = block.as_object_mut() else {
         return Err(config_error("mcp: must be a mapping"));
     };
+    audience_in(map)
+}
+
+/// Take `canonical_uri` off `map`: the audience as written (trimmed), `None` when absent or null.
+fn audience_in(map: &mut Map) -> Result<Option<String>, Fail> {
     match map.remove(&"canonical_uri") {
         None => Ok(None),
         Some(uri) if uri.is_null() => Ok(None),
@@ -271,13 +273,11 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
             ));
         }
     }
-    // Written by core at D_PUBLIC_URL_PATH and D_CALLER_UPSTREAMS_PATH before every open; the plane reads them,
-    // never writes them back: core refuses an operator config that already holds either position.
+    // Written by core at D_PUBLIC_URL_PATH before every open; the plane reads it, never writes it back: core
+    // refuses an operator config that already holds that position.
     let public_url = top
         .remove(&"public_url")
         .and_then(|v| v.as_str().map(str::to_owned));
-    let caller_upstreams =
-        string_list(top.remove(&"caller_upstreams").as_ref(), "caller_upstreams")?;
     // The adopted `mcp:` root (`endpoint`): its audience becomes core's route binding, the rest the
     // plane's resource facts, so the normalized bag carries neither the key nor the audience.
     if let Some(mut endpoint) = top.remove(&ENDPOINT_KEY) {
@@ -293,11 +293,27 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         }
         top.insert("resource", endpoint);
     }
+    // CC-53: the audience (RFC 8707 `canonical_uri`) is core's, read only as `routes.<id>.audience`. A
+    // current-shape block that still states it, beside the bag or inside its `resource` block, is written back
+    // with it bound to every route a caller's credential is presented on, so core never reads the plane's word.
+    let mut audiences = Vec::new();
+    if let Some(audience) = audience_in(&mut top)? {
+        audiences.push(audience);
+    }
+    if let Some(resource) = top.get_mut(&"resource").filter(|r| r.is_object()) {
+        if let Some(audience) = audience_of(resource)? {
+            audiences.push(audience);
+        }
+    }
+    if !audiences.is_empty() {
+        let mut routes = routes_of(&mut top)?;
+        for audience in &audiences {
+            bind_audience(&mut routes, audience)?;
+        }
+        top.insert(ROUTES_KEY, Value::from(routes));
+    }
     let normalized = to_bytes(&Value::from(top.clone()))?;
     top.remove(&"format");
-    // The audience (RFC 8707 `canonical_uri`) is core's word, read by core beside this bag (the
-    // migrator writes it there, as `older` accepts it among the block keys): left to core, never read.
-    top.remove(&"canonical_uri");
     // Core's route bindings (D6, incl. the audience): read by core, never by the plane.
     top.remove(&ROUTES_KEY);
     let resource = resource_of(top.remove(&"resource").as_ref())?;
@@ -331,21 +347,15 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         config: Some(normalized),
         section: parse_section(section)?,
         public_url,
-        caller_upstreams,
         resource,
     })
 }
 
 fn older(mut top: Map) -> Result<Settled, Fail> {
-    // IF §12.7 writes these core values before open, including a legacy bag.
+    // IF §12.7 writes this core value before open, including a legacy bag.
     let public_url = top
         .remove(&"public_url")
         .and_then(|v| v.as_str().map(str::to_owned));
-    let caller_upstreams = top.remove(&"caller_upstreams");
-    let caller_upstreams = caller_upstreams
-        .as_ref()
-        .map(|value| string_list(Some(value), "caller_upstreams"))
-        .transpose()?;
     // The documented `mcp:` block is this instance's own section, so core hands it over flat. A key of the block
     // whose value is not a mapping is the block's; a registration is always a mapping, so a server that happens
     // to bear one of these names keeps its meaning.
@@ -514,24 +524,10 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
     let mut served = canonical;
     served.append(&mut servers);
     let section = parse_section(served)?;
-    let caller_upstreams = caller_upstreams.unwrap_or_else(|| {
-        legacy
-            .servers
-            .keys()
-            .filter(|name| {
-                matches!(
-                    section.effective_upstream_credentials(name),
-                    Some(busbar_contract::config::UpstreamCreds::Connection)
-                )
-            })
-            .cloned()
-            .collect()
-    });
     Ok(Settled {
         config,
         section,
         public_url,
-        caller_upstreams,
         resource,
     })
 }
@@ -675,7 +671,7 @@ mod registration_policy_tests {
 
 /// The documented `mcp:` block (docs/mcp.md, "The `mcp:` block") is the plane instance's own section, so core
 /// hands it to the plane flat, with `canonical_uri` lifted off (core's audience word) and its own values
-/// (`public_url`, `caller_upstreams`) written in.
+/// (`public_url`) written in.
 #[cfg(test)]
 mod documented_block_tests {
     use super::*;
@@ -683,7 +679,7 @@ mod documented_block_tests {
     #[test]
     fn the_documented_block_handed_flat_is_the_resource_block_not_registrations() {
         let settled = settle(
-            br#"{"public_url":"https://gateway.example.com","caller_upstreams":[],"authorization_servers":["https://login.example.com"],"scopes_supported":["mcp.tools.read","mcp.tools.call"],"allowed_origins":[]}"#,
+            br#"{"public_url":"https://gateway.example.com","authorization_servers":["https://login.example.com"],"scopes_supported":["mcp.tools.read","mcp.tools.call"],"allowed_origins":[]}"#,
         )
         .expect("the documented mcp: block");
         assert_eq!(
@@ -901,7 +897,7 @@ mod reboot_tests {
 mod injected_conversion_tests {
     #[test]
     fn host_values_are_not_legacy_registrations() {
-        let settled = super::settle(br#"{"public_url":"https://gateway.example","caller_upstreams":[],"tools":{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}}"#).expect("wrapped legacy with host values");
+        let settled = super::settle(br#"{"public_url":"https://gateway.example","tools":{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}}"#).expect("wrapped legacy with host values");
         assert_eq!(
             settled.public_url.as_deref(),
             Some("https://gateway.example")

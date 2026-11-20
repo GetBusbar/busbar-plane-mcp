@@ -9,7 +9,6 @@
         "format": { "type": "integer" },
         "canonical_uri": { "type": "string" },
         "public_url": { "type": ["string", "null"] },
-        "caller_upstreams": { "type": "array", "items": { "type": "string" } },
         "hooks": { "type": "array", "items": { "type": "string" } },
         "upstream_credentials": { "type": "string" },
         "resource": { "type": "object" },

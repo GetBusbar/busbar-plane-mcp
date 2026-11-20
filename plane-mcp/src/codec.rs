@@ -74,6 +74,10 @@ pub const CODE_MISSING_CLIENT_CAPABILITY: i64 = -32021;
 /// MCP `UnsupportedProtocolVersionError`: carries `data.requested` and `data.supported`. Always
 /// `400`.
 pub const CODE_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+/// MCP 2025-11-25 `URLElicitationRequiredError`: the request waits on a URL-mode elicitation the caller
+/// completes out of band (here: consent to an upstream connection at core's address); `data.elicitations`
+/// lists them.
+pub const CODE_URL_ELICITATION_REQUIRED: i64 = -32042;
 /// A policy said no. The first code in JSON-RPC's implementation-defined server-error range,
 /// because every reserved code is wrong for a specific reason.
 pub const CODE_REFUSED: i64 = -32000;

@@ -31,7 +31,7 @@ use crate::codec::wire_json::read_raw;
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::codec::{
     CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_MISSING_CLIENT_CAPABILITY, CODE_REFUSED,
-    META_CLIENT_CAPABILITIES,
+    CODE_URL_ELICITATION_REQUIRED, META_CLIENT_CAPABILITIES,
 };
 use crate::identity::{ServerId, ToolKey};
 use crate::raw::Raw;
@@ -2069,6 +2069,63 @@ fn forbidden(admitted: &AdmittedCall, message: String, reason: &'static str) -> 
         status: STATUS_FORBIDDEN,
         body: catalogue_refusal(STATUS_FORBIDDEN, &admitted.id, message, reason).body(),
         line: CallLine::resolved(&admitted.entry, vocab::OUTCOME_REFUSED, reason),
+    }
+}
+
+/// The call-log and audit reason of a call core refused for want of the caller's own upstream connection.
+pub(crate) const REASON_CONNECT_REQUIRED: &str = "connect_required";
+
+/// One URL-mode elicitation (MCP 2025-11-25 `ElicitRequestURLParams`), members in the schema's order.
+#[derive(Serialize)]
+struct UrlElicitation<'a> {
+    mode: &'static str,
+    #[serde(rename = "elicitationId")]
+    elicitation_id: &'a str,
+    url: &'a str,
+    message: &'a str,
+}
+
+/// The `data` of a `URLElicitationRequiredError`: the elicitations to complete before the retry.
+#[derive(Serialize)]
+struct UrlElicitations<'a> {
+    elicitations: [UrlElicitation<'a>; 1],
+}
+
+/// `admitted`'s call waits on the caller's own connection to the member's upstream, which core holds none of:
+/// MCP 2025-11-25 `URLElicitationRequiredError` (`-32042`) whose one URL-mode elicitation is core's consent
+/// address `url`, exactly as core wrote it, under `elicitation_id` (an opaque id of this answer). `200`: a
+/// JSON-RPC error the client reads and retries after, never a transport failure. The call log and the audit
+/// row carry the reason only, never the address.
+#[must_use]
+pub fn connect_required(admitted: &AdmittedCall, url: &str, elicitation_id: &str) -> Settled {
+    let message: String = crate::cold::owned!(
+        "MCP server `{}` is reached with your own connection to its upstream, and none is held: open the \
+         address, consent there, then retry the call.",
+        admitted.entry.server
+    );
+    let data = Raw::of(&UrlElicitations {
+        elicitations: [UrlElicitation {
+            mode: "url",
+            elicitation_id,
+            url,
+            message: &message,
+        }],
+    });
+    Settled::Answer {
+        status: STATUS_OK,
+        body: error(
+            STATUS_OK,
+            &admitted.id,
+            CODE_URL_ELICITATION_REQUIRED,
+            "This request needs a connection to its upstream first.",
+            Some(data),
+        )
+        .body(),
+        line: CallLine::resolved(
+            &admitted.entry,
+            vocab::OUTCOME_REFUSED,
+            REASON_CONNECT_REQUIRED,
+        ),
     }
 }
 

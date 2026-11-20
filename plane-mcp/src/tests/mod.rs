@@ -18,8 +18,8 @@ mod apps_flow_tests;
 mod child_tests;
 /// The operation lists a COMMIT was once written from: the commit-writer tests' oracle input.
 pub(crate) mod commit_ops;
-/// The caller-connection verbs over core's CONNECT (C-MCP-CONNECT).
-mod connect_tests;
+/// Core owns caller connections and the route audience (ARCH-X02): no `connections/*` verb, the settled audience.
+mod core_connections;
 /// The declared describe tables and the diagnostics catalog file.
 mod describe_tests;
 /// The stdio client leg against busbar's method inventory (`tests/method_inventory.rs`).

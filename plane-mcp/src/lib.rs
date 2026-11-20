@@ -263,7 +263,7 @@ mod client;
     )
 )]
 mod codec;
-/// The caller-connection verbs over core's `CONNECT`.
+/// A caller's upstream connection is core's: the consent address core states after `R_CONNECT_REQUIRED`.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -779,8 +779,6 @@ pub struct Mcp {
     pub(crate) resource: migrate::Resource,
     /// Core's public base URL, written at `D_PUBLIC_URL_PATH`.
     pub(crate) public_url: Option<String>,
-    /// The members core binds to the caller's own connection, written at `D_CALLER_UPSTREAMS_PATH`.
-    caller_upstreams: Vec<String>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
     /// The ungoverned-stream diagnostic was raised (once per instance).
@@ -805,13 +803,6 @@ fn generation_of(bag: &[u8]) -> u64 {
     u64::from_be_bytes(word)
 }
 
-impl Mcp {
-    /// Is `server` bound to each caller's own connection (so `connections/*` verbs apply to it)?
-    pub(crate) fn connectable(&self, server: &str) -> bool {
-        self.caller_upstreams.iter().any(|name| name == server)
-    }
-}
-
 impl Open for Mcp {
     /// The bag is judged and, if older, converted on every load path (boot, reload, admin install).
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
@@ -824,7 +815,6 @@ impl Open for Mcp {
             catalogue,
             resource: settled.resource,
             public_url: settled.public_url,
-            caller_upstreams: settled.caller_upstreams,
             carriers: carrier::Carriers::default(),
             converted,
             ungoverned_stream_noted: std::sync::atomic::AtomicBool::new(false),
