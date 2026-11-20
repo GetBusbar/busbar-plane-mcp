@@ -240,8 +240,8 @@ fn every_kind_the_plane_asks_is_stated_by_a_route_or_declared_checked() {
     let walked: BTreeSet<&str> = ROUTES
         .iter()
         .filter_map(|r| match r.admission.scope {
-            Scope::Walk(kind) | Scope::WalkAndSelected(kind) => Some(kind),
-            Scope::None | Scope::Selected => None,
+            Scope::Walk(kind) => Some(kind),
+            Scope::None => None,
         })
         .collect();
     assert_eq!(SCOPE, KIND_SERVER);

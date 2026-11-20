@@ -19,7 +19,6 @@ pub(crate) const D_ROUTE_CHALLENGE: u16 = 0x019B;
 
 const SCOPE_NONE: u32 = 1;
 const SCOPE_WALK: u32 = 2;
-const SCOPE_SELECTED: u32 = 4;
 const MONEY_NONE: u32 = 1;
 const MONEY_UNIT: u32 = 2;
 const CALLERS_SHARED: u32 = 1;
@@ -32,11 +31,6 @@ pub(crate) enum Scope {
     None,
     /// The name the plane hands core's walk is judged under this kind.
     Walk(&'static str),
-    /// The plane selects finer resources from the request (the route's `D_ROUTE_RESOURCES`
-    /// kinds) and core judges each.
-    Selected,
-    /// Both.
-    WalkAndSelected(&'static str),
 }
 
 /// Whether money moves on the route.
@@ -78,26 +72,6 @@ impl Admission {
         }
     }
 
-    /// A listing core builds from what the key may see under `kind`; no money.
-    pub(crate) const fn listing(kind: &'static str) -> Self {
-        Self {
-            scope: Scope::Walk(kind),
-            money: Money::None,
-            callers: Callers::Shared,
-            challenge: None,
-        }
-    }
-
-    /// A principal's request judged against nothing, with a unit.
-    pub(crate) const fn principal() -> Self {
-        Self {
-            scope: Scope::None,
-            money: Money::Unit,
-            callers: Callers::Shared,
-            challenge: None,
-        }
-    }
-
     /// Scope none and money none: a public, optional, signed or operator route, and a
     /// principal's route that moves no money.
     pub(crate) const fn free() -> Self {
@@ -124,8 +98,6 @@ impl Admission {
         let (scope, kind) = match self.scope {
             Scope::None => (SCOPE_NONE, ""),
             Scope::Walk(kind) => (SCOPE_WALK, kind),
-            Scope::Selected => (SCOPE_SELECTED, ""),
-            Scope::WalkAndSelected(kind) => (SCOPE_WALK | SCOPE_SELECTED, kind),
         };
         let money = match self.money {
             Money::None => MONEY_NONE,
