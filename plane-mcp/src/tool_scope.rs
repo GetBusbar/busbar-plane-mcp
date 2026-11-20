@@ -21,6 +21,12 @@
 use crate::catalogue::Catalogue;
 use crate::tools_config::{McpServerDefCfg, NAMESPACE_SEP};
 
+/// The item of an `mcp_tool` grant that is every tool (`allowed_mcp_tool: ["*"]`). Core's grant
+/// grammar admits `*` only as the sole member of a kind's list, so ENTITLE `mcp_tool:*` is granted
+/// exactly when the caller's grant is the wildcard, and never for a list of names: the plane asks it
+/// to tell the two apart, and a wildcard caller is down-scoped to the one tool it called.
+pub const ALL_ITEMS: &str = "*";
+
 /// The down-scope of a call to the tool `called` (its published name on `server`, the member the
 /// call is sent to), for a caller whose `mcp_tool` grant `granted` answers per published name, or
 /// whose grant is a `wildcard`.
