@@ -550,9 +550,16 @@ fn core_spki_pin(key: Value) -> Value {
     let Some(text) = key.as_str() else {
         return key;
     };
-    let b64 = text.strip_prefix("sha256/").unwrap_or(text);
-    match base64::engine::general_purpose::STANDARD.decode(b64) {
-        Ok(digest) if digest.len() == 32 => {
+    // The one reader of a written pin (both documented spellings, surrounding space trimmed) gives
+    // the canonical `sha256/<base64>`; core's own spelling is the same digest in hex.
+    let digest = busbar_contract::transport::trust::canonical_key_pin(text)
+        .ok()
+        .and_then(|canonical| {
+            let b64 = canonical.strip_prefix(busbar_contract::transport::trust::KEY_PIN_TAG)?;
+            base64::engine::general_purpose::STANDARD.decode(b64).ok()
+        });
+    match digest {
+        Some(digest) if digest.len() == 32 => {
             let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
             json!(format!("sha256:{hex}"))
         }
