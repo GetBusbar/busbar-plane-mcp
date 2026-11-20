@@ -206,6 +206,16 @@ fn every_kind_the_plane_asks_is_stated_by_a_route_or_declared_checked() {
     assert_eq!(D_CHECKED_KIND, 0x019D);
 }
 
+/// THE SESSION CEILING (OPEN-3 4): the MCP specification fixes no session lifetime, so the plane states
+/// none and borrows no number; the item is absent (core refuses a stated 0), never a guess.
+#[test]
+fn session_ceiling_is_none_because_the_specification_states_no_number() {
+    use crate::describe::{session_ceiling_item, D_SESSION_CEILING_S, SESSION_CEILING_S};
+    assert_eq!(D_SESSION_CEILING_S, 0x019C);
+    assert_eq!(SESSION_CEILING_S, None);
+    assert_eq!(session_ceiling_item(), None);
+}
+
 /// THE TWO OAUTH-STYLE BODIES ARE STORED AS WRITTEN: each constant is exactly the bytes the facade
 /// writes for the `{"error", "error_description"}` object its own words make.
 #[test]

@@ -94,6 +94,24 @@ pub(crate) const D_CHECKED_KIND: u16 = 0x019D;
 /// binding may grant one tool of a server and not its others (`allowed_mcp_tools`).
 pub(crate) const CHECKED_KINDS: &[&str] = &[crate::statement::SCOPE_TOOL];
 
+/// `D_SESSION_CEILING_S` (plane kind, additive): the plane's session ceiling in whole seconds, a U64Rec.
+pub(crate) const D_SESSION_CEILING_S: u16 = 0x019C;
+
+/// THE SESSION CEILING THIS PLANE STATES, in whole seconds: NONE. The MCP specification (Streamable HTTP
+/// transport, "Session Management", and the Lifecycle and Transports pages) fixes no session lifetime, no
+/// idle limit and no request deadline: a server MAY terminate a session at any time and the client then
+/// starts a new one, and the specification gives no number. Nothing of the plane's own is borrowed in its
+/// place (owner, ENGINE-OPEN-3-PM.md): a plane that states none gets no ceiling, and core's own limits
+/// (`limits.request_timeout`, per-call bounds) are what bound a request. Should the specification fix
+/// one, put the number here with its section cited, and `describe` states it.
+pub(crate) const SESSION_CEILING_S: Option<u64> = None;
+
+/// The body of the `D_SESSION_CEILING_S` item (a U64Rec of whole seconds), or `None` when the plane
+/// states no ceiling: core refuses a stated 0 as invalid, so "none" is the item's absence.
+pub(crate) fn session_ceiling_item() -> Option<Vec<u8>> {
+    SESSION_CEILING_S.map(|seconds| seconds.to_le_bytes().to_vec())
+}
+
 /// The challenge the MCP authorization specification requires on a 401: where the protected
 /// resource's metadata is (RFC 9728). Core writes this instance's public URL in at mount.
 pub(crate) const CHALLENGE: &str =
@@ -216,6 +234,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     for kind in CHECKED_KINDS {
         d.item(D_CHECKED_KIND, kind.as_bytes());
+    }
+    if let Some(body) = session_ceiling_item() {
+        d.item(D_SESSION_CEILING_S, &body);
     }
     d.item(tag::D_TICK_S, &TICK_S.to_le_bytes());
     d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
