@@ -1445,7 +1445,11 @@ impl Mcp {
             return Ok(call);
         }
         if verb == Verb::Connect {
+            // The operator's sighting fetch of the server's live list (W_SIGHT): core walks it as a
+            // sighting (TGT_SIGHT), so a server the trust book holds unapproved is reached for its
+            // `tools/list`; without it core verifies the FORWARD as any call and refuses it.
             wire::forward(out, &name, false)?;
+            out.put_fact(plane::W_SIGHT, 1)?;
             call.stage = Stage::Forwarded;
         } else {
             wire::trust_state(out, 0, &name)?;
