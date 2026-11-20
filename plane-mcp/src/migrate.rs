@@ -648,6 +648,47 @@ mod declared_tests {
         assert!(settled.config.is_some());
     }
 
+    /// The `tls` core receives for `files` when `bag` (a 1.5.x-shaped section) is converted.
+    fn converted_tls(bag: &str) -> Value {
+        let settled = settle(bag.as_bytes()).unwrap_or_else(|e| panic!("converts: {}", e.text()));
+        let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
+        config["servers"]["files"]["tls"].clone()
+    }
+
+    /// MCP-CORE-TLS: a registration written in core's TLS grammar reaches core exactly as written: every pin,
+    /// the operator CA and the client certificate. None is dropped, re-spelled or widened.
+    #[test]
+    fn cores_tls_grammar_reaches_core_exactly_as_written() {
+        const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+        const B64: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+        let tls = converted_tls(&format!(
+            r#"{{"files":{{"url":"https://mcp.example/mcp","pin":{{"mechanism":"cert_spki"}},"tls":{{"pin_spki":["{HEX}","{B64}"],"trust":"CA PEM"}}}}}}"#
+        ));
+        assert_eq!(tls, json!({"pin_spki": [HEX, B64], "trust": "CA PEM"}));
+
+        let tls = converted_tls(
+            r#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"mtls"},"tls":{"pin_spki":["b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893"],"client_identity":{"module":"file","settings":{"path":"/client.pem"}}}}}"#,
+        );
+        assert_eq!(
+            tls["client_identity"],
+            json!({"module": "file", "settings": {"path": "/client.pem"}})
+        );
+        assert_eq!(tls["pin_spki"], json!([HEX]));
+    }
+
+    /// MCP-CORE-TLS: the 1.5.x spellings are moved onto core's: `ca_cert_pem` is `trust`, and a `cert_spki` key
+    /// is the one `pin_spki`, carried as the operator wrote it.
+    #[test]
+    fn the_older_tls_spellings_move_onto_cores() {
+        let tls = converted_tls(
+            r#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"cert_spki","key":"sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="},"tls":{"ca_cert_pem":"CA PEM"}}}"#,
+        );
+        assert_eq!(
+            tls,
+            json!({"pin_spki": ["sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="], "trust": "CA PEM"})
+        );
+    }
+
     #[test]
     fn split_client_identity_refuses_with_bundle_guidance() {
         let error = settle(br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"},"client_identity":{"cert":{"module":"file","settings":{"path":"/cert"}},"key":{"module":"file","settings":{"path":"/key"}}}}}"#).expect_err("split identity");
@@ -832,11 +873,9 @@ mod reboot_tests {
         "resource",
     ];
     const AUDIENCE: &str = "http://127.0.0.1:20100/mcp";
-    /// The documented `cert_spki` key spelling (docs/mcp.md `pin.key`), carried to core's `tls.pin_spki`.
+    /// The documented `cert_spki` key spelling (docs/mcp.md `pin.key`), carried to core's `tls.pin_spki` as written
+    /// (core reads it, and keeps a moved value only when the operator's block holds it).
     const PIN: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
-    /// The same digest in core's `sha256:<64 hex>` spelling.
-    const PIN_CORE: &str =
-        "sha256:b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
 
     #[test]
     fn a_settled_legacy_block_is_written_in_cores_route_words_and_settles_again_unchanged() {
@@ -875,8 +914,8 @@ mod reboot_tests {
         }
         assert_eq!(
             doc["servers"]["test"]["tls"]["pin_spki"],
-            json!([PIN_CORE]),
-            "the documented pin spelling reaches core's tls.pin_spki as core's sha256:<hex> digest"
+            json!([PIN]),
+            "the documented pin spelling reaches core's tls.pin_spki exactly as the operator wrote it"
         );
 
         // The next boot hands the plane its block as core does: `routes` lifted off (core's

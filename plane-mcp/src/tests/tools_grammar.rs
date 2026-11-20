@@ -817,6 +817,82 @@ fn member_tls_is_refused_without_a_secured_network_handshake() {
     }
 }
 
+/// MCP-CORE-TLS: a registration written in core's TLS grammar (`tls: {pin_spki, trust, client_identity}`,
+/// docs/configuration.md `upstreams.<name>.tls`) reads, in every pin spelling core reads; `mtls` is satisfied
+/// by core's `tls.client_identity` (one reference to the PEM chain and key).
+#[test]
+fn a_registration_in_cores_tls_grammar_reads() {
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nopaque\n-----END CERTIFICATE-----";
+    const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+    const B64: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+    for tls in [
+        json!({"pin_spki": [HEX], "trust": PEM}),
+        json!({"pin_spki": [format!("sha256:{HEX}")]}),
+        json!({"pin_spki": [B64, HEX]}),
+        json!({"trust": PEM}),
+    ] {
+        grammar(json!({"fs": {
+            "url": "https://fs.internal/mcp",
+            "pin": {"mechanism": "cert_spki"},
+            "tls": tls
+        }}))
+        .unwrap_or_else(|e| panic!("core's TLS grammar reads: {e}"));
+    }
+    let reference =
+        json!({"module": "fixture-file-source", "settings": {"path": "/run/client.pem"}});
+    grammar(json!({"fs": {
+        "url": "https://fs.internal/mcp",
+        "pin": {"mechanism": "mtls"},
+        "tls": {"pin_spki": [HEX], "client_identity": reference}
+    }}))
+    .unwrap_or_else(|e| panic!("mtls presenting core's tls.client_identity reads: {e}"));
+}
+
+/// MCP-CORE-TLS: core's grammar is held as strictly as core holds it. A pin that names no digest, a CA or a
+/// key pin or a client certificate written twice (1.5.x spelling and core's), and an empty block are refused.
+#[test]
+fn cores_tls_grammar_refuses_bad_pins_and_double_spellings() {
+    const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+    let identity = json!({"cert": {"module": "fixture-env-source", "settings": {"name": "C"}}, "key": {"module": "fixture-env-source", "settings": {"name": "K"}}});
+    let reference =
+        json!({"module": "fixture-file-source", "settings": {"path": "/run/client.pem"}});
+    for (server, why) in [
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"pin_spki": ["AAAA"]}}),
+            "tls.pin_spki[0]",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"pin_spki": [format!("sha256:{}", &HEX[1..])]}}),
+            "tls.pin_spki[0]",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"trust": "CA", "ca_cert_pem": "CA"}}),
+            "Write it once",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki", "key": "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="}, "tls": {"pin_spki": [HEX]}}),
+            "pinned twice",
+        ),
+        (
+            json!({"pin": {"mechanism": "mtls"}, "client_identity": identity, "tls": {"client_identity": reference}}),
+            "written twice",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"trust": " "}}),
+            "tls.trust",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"pin_spki": []}}),
+            "names nothing",
+        ),
+    ] {
+        let mut server = server;
+        server["url"] = json!("https://fs.internal/mcp");
+        let err = grammar(json!({"fs": server})).expect_err("refused");
+        assert!(err.contains(why), "expected `{why}` in: {err}");
+    }
+}
+
 /// THE CANARY a credential-echo test plants: bytes that may appear in a config and must
 /// appear in no refusal, error or `Debug` rendering of it.
 const CANARY: &str = "CANARY-plane-mcp-echo-7f3a91";
