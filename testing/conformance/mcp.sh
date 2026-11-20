@@ -78,6 +78,9 @@ done
 # Bootstrap connects consume the real admin mutation window. Reserve a fresh
 # existing window so the official live mutations are admitted before their timers.
 leg official-subject env MCP_OPERATOR_FRESH_WINDOW=1 MCP_SIGNED_EXTRA_RECEIPT="$out/signed-extra-input.json" bash testing/mcp-conformance/mcp-conformance.sh --official-subject
+# One result per revision the plane implements, the suite's own third-party reference server registered as the one
+# upstream (CM-4): summary.tsv and failures.tsv in $out/mcp-revisions. A red row stays red.
+leg official-revisions env MCP_REVISIONS_OUT="$out/mcp-revisions" bash testing/mcp-conformance/mcp-revisions.sh
 leg battery-subject  bash testing/mcp-conformance/mcp-conformance.sh --battery-subject
 
 if [ -z "$failed" ]; then
