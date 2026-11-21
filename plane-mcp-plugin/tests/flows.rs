@@ -293,6 +293,10 @@ struct Core {
     grants: BTreeSet<(String, String)>,
     distrust: BTreeMap<(String, String), u32>,
     refused: BTreeSet<String>,
+    /// Whether a member answers a look (verify-on-call's `tools/list` ahead of a call) by itself, its answer set
+    /// aside so the call reads as the attempt ([`Flight::reach`]); the verify-on-call cases turn it off and drive
+    /// the look themselves.
+    answers_looks: bool,
 }
 
 impl Core {
@@ -305,14 +309,20 @@ impl Core {
             grants: BTreeSet::new(),
             distrust: BTreeMap::new(),
             refused: BTreeSet::new(),
+            answers_looks: true,
         }
     }
 
     /// One plane instance (a node); two opened from one core are two replicas over one store.
     fn node(&self, name: &str) -> Arc<dyn PlanePort> {
+        self.open(name, CONFIG)
+    }
+
+    /// One plane instance (a node) over `config`.
+    fn open(&self, name: &str, config: &[u8]) -> Arc<dyn PlanePort> {
         // IF §12.7: caller bindings are core inputs, never operator settings.
         let caller_upstreams = [Box::<str>::from("gh")];
-        let mut spec = self.harness.spec(name, CONFIG);
+        let mut spec = self.harness.spec(name, config);
         spec.caller_upstreams = &caller_upstreams;
         self.harness
             .block_on(self.harness.registry().open_plane(
@@ -668,11 +678,34 @@ impl Flight {
         });
         let subject = self.subject.clone();
         core.settle(&*port, self.session(), &subject, &mut told);
+        if !channel && core.answers_looks && is_look(&told) {
+            // VERIFY-ON-CALL (docs/mcp.md): the attempt lists the member's tools before the call. The member
+            // answers its live list (this core's `distrust` holds the verdicts), the look's own request is set
+            // aside, and what follows it (the call, on its own exchange) is the attempt.
+            let mut call = self.answered(core, 0, 200, &[LISTED], true);
+            call.exchanges.retain(|exchange| *exchange != LOOK_CALL);
+            self.told.absorb(call);
+            return;
+        }
         self.told.absorb(told);
     }
 
     /// The member's answer on `exchange`: a head with `status`, then `pieces` as body, then (with `end`) its end.
     fn feed(&mut self, core: &mut Core, exchange: u32, status: u16, pieces: &[&[u8]], end: bool) {
+        let told = self.answered(core, exchange, status, pieces, end);
+        self.told.absorb(told);
+    }
+
+    /// What the plane told core across the member's answer on `exchange` ([`Self::feed`]).
+    fn answered(
+        &mut self,
+        core: &mut Core,
+        exchange: u32,
+        status: u16,
+        pieces: &[&[u8]],
+        end: bool,
+    ) -> Told {
+        let mut all = Told::default();
         let mut head = Reply::new();
         encode_upstream_head(&mut head, status, &[], None, None).expect("a head fits");
         let mut steps: Vec<(u32, Vec<u8>)> = vec![(p::P_HEAD, head.as_bytes().to_vec())];
@@ -694,8 +727,9 @@ impl Flight {
             )
             .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
             core.settle(&*port, self.session(), &subject, &mut told);
-            self.told.absorb(told);
+            all.absorb(told);
         }
+        all
     }
 
     /// Core attached the CHANNEL the plane asked for: the member's child (its generation 1) at `slot`, a fresh
@@ -1022,9 +1056,169 @@ const LOOK_CALL: u32 = 0x100;
 /// The server's live tool list, as `fs` answers a `tools/list` (id 1).
 const FS_TOOLS: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","description":"Reads a file.","inputSchema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}}}}]}}"#;
 
+/// A member's live tool list as the cases that are not about verify-on-call answer a look ([`Flight::reach`]):
+/// the trust book's verdicts are this core's `distrust`, whatever the member lists.
+const LISTED: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+
+/// Whether an attempt's answer is a look: its one request is the member's `tools/list`, and no exchange of its
+/// own carried a call.
+fn is_look(told: &Told) -> bool {
+    told.exchanges.is_empty()
+        && matches!(told.up_bodies.as_slice(), [body] if {
+            let text = String::from_utf8_lossy(body);
+            text.contains("tools/list") && !text.contains("tools/call")
+        })
+}
+
+/// A call to `fs`'s `read_file` the trust book serves, by `alice`, up to its attempt: FORWARDed, then
+/// reached, its look (if any) left for the case to drive.
+fn served_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
+    core.answers_looks = false;
+    let body = tools_call(
+        "fs_read_file",
+        json!({"url": "https://example.com/readme"}),
+        json!({}),
+        json!({}),
+    );
+    let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
+    assert!(
+        flight.told.forward && flight.told.status.is_none(),
+        "the call is admitted"
+    );
+    flight.upstream(core);
+    flight
+}
+
+/// A served look: the member's live tool list, the trust book serving the tool on it, then the call out on its
+/// own exchange and answered.
+fn pass_look(core: &mut Core, flight: &mut Flight) {
+    flight.feed(core, 0, 200, &[FS_TOOLS], true);
+    assert!(
+        flight.told.exchanges.contains(&LOOK_CALL),
+        "the call goes out after the look, on its own exchange"
+    );
+    flight.feed(
+        core,
+        LOOK_CALL,
+        200,
+        &[br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#],
+        true,
+    );
+}
+
+/// `verify_ttl` bounds the reuse of a verification (docs/mcp.md "The trust lifecycle"): a server the trust book
+/// serves but this instance never verified is looked at on its first call, a call within `verify_ttl` (default
+/// `5s`) of a verification the book served reuses it and goes out on exchange 0, and an instance that never
+/// verified the server (another replica) looks again.
+#[test]
+fn a_server_the_book_serves_is_looked_at_once_per_verify_ttl() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+
+    let mut first = served_call(&mut core, &node);
+    let listing = String::from_utf8_lossy(&first.told.up_bodies[0]).into_owned();
+    assert!(
+        listing.contains("tools/list") && !listing.contains("tools/call"),
+        "a never-verified server's first call lists its tools first: {listing}"
+    );
+    pass_look(&mut core, &mut first);
+    let told = first.end(&mut core);
+    assert_eq!(told.status, Some(200));
+
+    let mut again = served_call(&mut core, &node);
+    assert!(
+        again.told.exchanges.is_empty(),
+        "within verify_ttl the call itself is the attempt's exchange 0"
+    );
+    let call = String::from_utf8_lossy(&again.told.up_bodies[0]).into_owned();
+    assert!(
+        call.contains("tools/call"),
+        "a verification younger than verify_ttl is reused: {call}"
+    );
+    again.feed(
+        &mut core,
+        0,
+        200,
+        &[br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#],
+        true,
+    );
+    assert_eq!(again.end(&mut core).status, Some(200));
+
+    let other = core.node("node-b");
+    let elsewhere = served_call(&mut core, &other);
+    let listing = String::from_utf8_lossy(&elsewhere.told.up_bodies[0]).into_owned();
+    assert!(
+        listing.contains("tools/list") && !listing.contains("tools/call"),
+        "another instance has its own clock: it looks first: {listing}"
+    );
+    elsewhere.end(&mut core);
+}
+
+/// `verify_ttl: 0s` re-verifies every call: a verification the trust book just served is not reused.
+#[test]
+fn a_zero_verify_ttl_looks_before_every_call() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let mut strict: Value = busbar_contract::json::parse(CONFIG).expect("CONFIG is one document");
+    strict["servers"]["fs"]["verify_ttl"] = json!("0s");
+    let strict = strict.to_string().into_bytes();
+    let node = core.open("node-a", &strict);
+    for round in 0..2 {
+        let mut flight = served_call(&mut core, &node);
+        let listing = String::from_utf8_lossy(&flight.told.up_bodies[0]).into_owned();
+        assert!(
+            listing.contains("tools/list") && !listing.contains("tools/call"),
+            "call {round}: the server's tool list is read first: {listing}"
+        );
+        pass_look(&mut core, &mut flight);
+        assert_eq!(flight.end(&mut core).status, Some(200), "call {round}");
+    }
+}
+
+/// A look the trust book refuses records nothing: the next call looks again, and a server whose look failed is
+/// not reused either.
+#[test]
+fn a_refused_or_failed_look_is_not_reused() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let tool = ("fs".to_owned(), "read_file".to_owned());
+
+    let mut refused = served_call(&mut core, &node);
+    core.distrust.insert(tool.clone(), p::DISTRUST_CHANGED);
+    refused.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+    assert_eq!(refused.end(&mut core).status, Some(403));
+    core.distrust.remove(&tool);
+
+    let mut failed = served_call(&mut core, &node);
+    let listing = String::from_utf8_lossy(&failed.told.up_bodies[0]).into_owned();
+    assert!(
+        listing.contains("tools/list"),
+        "a refused look verified nothing: {listing}"
+    );
+    failed.feed(
+        &mut core,
+        0,
+        500,
+        &[br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"down"}}"#],
+        true,
+    );
+    assert_eq!(failed.end(&mut core).status, Some(502));
+
+    let after = served_call(&mut core, &node);
+    let listing = String::from_utf8_lossy(&after.told.up_bodies[0]).into_owned();
+    assert!(
+        listing.contains("tools/list"),
+        "a failed look verified nothing: {listing}"
+    );
+    after.end(&mut core);
+}
+
 /// A first call to an approved tool whose server the trust book never sighted, up to its look: admitted on
 /// everything else, FORWARDed, and its attempt's exchange 0 is the server's `tools/list`, not the call.
 fn unsighted_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
+    core.answers_looks = false;
     let body = tools_call(
         "fs_read_file",
         json!({"url": "https://example.com/readme"}),
