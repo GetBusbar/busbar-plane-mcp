@@ -323,13 +323,11 @@ struct Look {
     at: u64,
 }
 
-/// Whether a call to `server` may be admitted on a look: an HTTP registration of this plane. A `transport:
-/// stdio` server is sighted by its probe and its operator's `connect` only, so an unsighted one stays refused.
+/// Whether a call to `server` may be admitted on a look: a registration of this plane. An HTTP server's list
+/// is fetched over its own exchange, a `transport: stdio` server's from its own child on the channel the call
+/// attaches (docs/mcp.md, verify-on-call).
 fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
-    mcp.section
-        .servers
-        .get(server)
-        .is_some_and(|def| def.transport != Some(ServerTransport::Stdio))
+    mcp.section.servers.contains_key(server)
 }
 
 /// Whether a call to `server` the trust book serves (`verdict`, `DISTRUST_NONE`) at the reading `now` must look
@@ -1975,7 +1973,13 @@ impl Mcp {
 
     /// The trust book's word on the tool a look just sighted: only `DISTRUST_NONE` sends the call, on
     /// [`LOOK_CALL`]; any other verdict refuses it in the admission's own words, with nothing of it sent.
-    fn look_judged(&self, s: &mut Call, verdict: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn look_judged(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        verdict: u32,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
@@ -1984,6 +1988,13 @@ impl Mcp {
                 look.step = LookStep::Done;
             }
             return self.look_refused(s, &refusal, line.as_ref(), out);
+        }
+        // A stdio member's look read its list on the call's own channel: the call follows on that channel.
+        if s.channel != Channel::None {
+            if let Some(look) = s.look.as_mut() {
+                look.step = LookStep::Passed;
+            }
+            return self.channel_call(h, s, out);
         }
         let base = s
             .look
@@ -2232,7 +2243,7 @@ impl Mcp {
                 .is_some_and(|look| look.step == LookStep::Judging)
         {
             if let Some((verdict, _)) = admin::read_state(bytes, LOOK_CHECK) {
-                return self.look_judged(s, verdict, out);
+                return self.look_judged(h, s, verdict, out);
             }
         }
         if s.stage == Stage::Session {
@@ -3413,6 +3424,31 @@ impl Mcp {
         if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
             return self.channel_apps_read(s, out);
         }
+        // VERIFY-ON-CALL: a call admitted on a look lists its server's tools from the child before anything of
+        // it is written (an attempt that attaches again mid-look starts the look again).
+        if let Some(look) = s.look.as_mut().filter(|look| {
+            matches!(
+                look.step,
+                LookStep::Due | LookStep::Listing | LookStep::Judging
+            )
+        }) {
+            look.step = LookStep::Listing;
+            s.pages = admin::Pages::default();
+            return self.channel_listing(s, out);
+        }
+        if s.look
+            .as_ref()
+            .is_some_and(|look| look.step == LookStep::Done)
+        {
+            // The look ended the call: nothing of it is written.
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "the call was refused",
+            );
+        }
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
@@ -3632,7 +3668,7 @@ impl Mcp {
         if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) && flags & plane::P_ERROR != 0 {
             return Self::apps_refused(s, out, "UI resource read failed.");
         }
-        if s.listing_member().is_some() && flags & plane::P_ERROR != 0 {
+        if (s.listing_member().is_some() || Self::looking(s)) && flags & plane::P_ERROR != 0 {
             return self.listing_done(
                 s,
                 Sighting::Failed(crate::cold::text("the member's channel failed")),
@@ -3680,8 +3716,17 @@ impl Mcp {
                 )?;
                 self.channel_call(h, s, out)
             }
-            Channel::Calling if s.listing_member().is_some() => {
+            Channel::Calling if s.listing_member().is_some() || Self::looking(s) => {
                 self.listing_page(s, 200, bytes, false, out)
+            }
+            // While the trust book's word on a look is owed, or once the look refused the call, nothing the
+            // child sends is the call's.
+            Channel::Calling
+                if s.look.as_ref().is_some_and(|look| {
+                    matches!(look.step, LookStep::Judging | LookStep::Done)
+                }) =>
+            {
+                Ok(())
             }
             Channel::Calling if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) => {
                 s.status = 200;
