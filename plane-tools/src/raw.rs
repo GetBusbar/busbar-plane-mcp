@@ -97,17 +97,6 @@ impl Raw {
         crate::codec::wire_json::text(&self.0, span)
     }
 
-    /// The boolean at `pointer`; `None` when there is no member there or it is not `true`/`false`.
-    #[must_use]
-    pub fn bool_at(&self, pointer: &str) -> Option<bool> {
-        let span = crate::codec::wire_json::at(&self.0, pointer)?;
-        match span.of(&self.0) {
-            b"true" => Some(true),
-            b"false" => Some(false),
-            _ => None,
-        }
-    }
-
     /// TRANSITIONAL (the swap's lanes remove every caller): the tree of these bytes, for code not
     /// yet converted. Reads what [`crate::codec::wire_json::parse`] reads.
     #[must_use]

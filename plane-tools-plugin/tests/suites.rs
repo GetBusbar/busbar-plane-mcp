@@ -109,7 +109,7 @@ fn the_plane_suite() {
         },
     ];
     suites::plane(
-        &busbar_plane_mcp::PLUGIN,
+        &busbar_plane_tools::PLUGIN,
         CANONICAL,
         FakeNeeds::new(),
         &cases,
@@ -119,7 +119,7 @@ fn the_plane_suite() {
 #[test]
 fn a_canonical_bag_opens_with_nothing_to_write_back() {
     suites::migrate(
-        &busbar_plane_mcp::PLUGIN,
+        &busbar_plane_tools::PLUGIN,
         CANONICAL,
         FakeNeeds::new(),
         MigrateExpect::Settled {
@@ -132,7 +132,7 @@ fn a_canonical_bag_opens_with_nothing_to_write_back() {
 #[test]
 fn an_older_bag_converts_and_hands_its_url_to_core() {
     suites::migrate(
-        &busbar_plane_mcp::PLUGIN,
+        &busbar_plane_tools::PLUGIN,
         OLDER,
         FakeNeeds::new(),
         MigrateExpect::Settled {
@@ -150,7 +150,7 @@ fn an_older_bag_converts_and_hands_its_url_to_core() {
 #[test]
 fn an_older_token_exchange_registration_hands_its_exchange_to_core() {
     suites::migrate(
-        &busbar_plane_mcp::PLUGIN,
+        &busbar_plane_tools::PLUGIN,
         br#"{"fs": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"},
             "aud": "https://mcp.example.com",
             "token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}}}}"#,
@@ -167,7 +167,7 @@ fn an_older_token_exchange_registration_hands_its_exchange_to_core() {
 #[test]
 fn settings_newer_than_the_plugin_are_refused() {
     suites::migrate(
-        &busbar_plane_mcp::PLUGIN,
+        &busbar_plane_tools::PLUGIN,
         br#"{"format": 3, "servers": {}}"#,
         FakeNeeds::new(),
         MigrateExpect::Refused(refused::R_VERSION),
@@ -178,16 +178,16 @@ fn settings_newer_than_the_plugin_are_refused() {
 fn the_declared_error_numbers_are_the_diagnostics_file() {
     let file = errors::diagnostics(
         include_bytes!("../../docs/diagnostics.json"),
-        "busbar-plane-mcp",
+        "busbar-plane-tools",
     )
     .expect("docs/diagnostics.json is well formed");
-    assert_eq!(file, busbar_plane_mcp::ERRORS);
+    assert_eq!(file, busbar_plane_tools::ERRORS);
 }
 
 #[test]
 fn the_image_declares_only_its_own_registration_maps() {
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
-        &busbar_plane_mcp::PLUGIN,
+        &busbar_plane_tools::PLUGIN,
         FakeNeeds::new(),
     )
     .expect("admitted");

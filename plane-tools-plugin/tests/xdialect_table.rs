@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-const REVISION_SRC: &str = include_str!("../../plane-mcp/src/revision.rs");
+const REVISION_SRC: &str = include_str!("../../plane-tools/src/revision.rs");
 const CELLS: &str = include_str!("vendor_spec/xdialect/cells.tsv");
 const SHAPES: &str = include_str!("vendor_spec/xdialect/shapes.tsv");
 const OPERATIONS: [&str; 5] = [

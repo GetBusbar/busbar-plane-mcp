@@ -268,8 +268,8 @@ pub(crate) fn listing_sighting(
         RpcOutcome::Result(value)
             if member(value.as_bytes(), "nextCursor").is_some_and(|c| c != b"null") =>
         {
-            Sighting::Failed(crate::cold::text(
-                "the tool list is paginated (it names a nextCursor); this build reads one page, and a first page is not the whole catalogue",
+            Sighting::Failed(crate::cold::owned!(
+                "the tool list is paginated (it names a nextCursor); this build reads one page, and a first page is not the whole catalogue"
             ))
         }
         RpcOutcome::Result(value) => match trust::observe(&value) {
@@ -437,8 +437,8 @@ impl Pages {
                         .map_or_else(Sighting::Failed, Sighting::Seen),
                 )
             }
-            Some(_) => Page::Done(Sighting::Failed(crate::cold::text(
-                "the tool list names a nextCursor that is not a non-empty string",
+            Some(_) => Page::Done(Sighting::Failed(crate::cold::owned!(
+                "the tool list names a nextCursor that is not a non-empty string"
             ))),
         }
     }

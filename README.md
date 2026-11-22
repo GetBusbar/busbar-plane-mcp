@@ -1,17 +1,17 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
-# busbar-plane-mcp
+# busbar-plane-tools
 
 First-party signed kind:plane plugin cdylib: the mcp plane, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
-| `plane` | `mcp` | `busbar-plane-mcp-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+| `plane` | `mcp` | `busbar-plane-tools-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
 
 <!-- fleet:header:end -->
 
 ## What it is for
 
-`busbar-plane-mcp` is busbar's `kind: plane` plugin for the Model Context Protocol. It serves
+`busbar-plane-tools` is busbar's `kind: plane` plugin for the Model Context Protocol. It serves
 busbar's MCP endpoint (`POST /mcp`, its protected-resource metadata document, and the task-run
 route) to MCP clients speaking revisions `2026-07-28` (stateless), `2025-11-25`, `2025-06-18` and
 `2024-11-05` (event stream), and relays each admitted `tools/call` to the MCP server the operator
@@ -187,7 +187,7 @@ previously spent approvals.
 ## Build
 
 ```bash
-cargo build --release -p busbar-plane-mcp-plugin
+cargo build --release -p busbar-plane-tools-plugin
 ```
 
 ## Tests

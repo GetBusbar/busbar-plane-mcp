@@ -343,7 +343,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "busbar-plane-mcp"
+name = "busbar-plane-tools"
 version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
@@ -361,12 +361,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "busbar-plane-mcp-plugin"
+name = "busbar-plane-tools-plugin"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
- "busbar-plane-mcp",
- "busbar-plane-mcp-plugin",
+ "busbar-plane-tools",
+ "busbar-plane-tools-plugin",
  "busbar-plugin-abi",
  "busbar-plugin-test",
  "busbar-ports",

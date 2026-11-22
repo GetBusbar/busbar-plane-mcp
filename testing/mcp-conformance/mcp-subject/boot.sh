@@ -173,7 +173,7 @@ can be trusted. Re-align it with mcp::client::catalogue::tool_digest and the pin
 # THE 1.6 HEAD OF THE SUBJECT CONFIG, shared by both upstream arrangements: the version stamp, both
 # loopback listeners accepting plaintext with the reason said out loud (the suite speaks plain HTTP
 # to loopback), the operator credential as the digest of this boot's token (never the token), the
-# closed `keys` chain, and the `mcp:` block. No providers, no models, no pools: the MCP plane needs
+# closed `keys` chain, and the plane's section (`tools:`, flat: the 1.6 binary refuses `mcp:`, the instance name, as a key). No providers, no models, no pools: the MCP plane needs
 # none, and a subject that also carried an LLM fleet would invite a failure that is about the fleet.
 subject_write_header() {
   local dir="$1" mcp_port="$2" data_port="$3" admin_port="$4"
@@ -199,15 +199,15 @@ auth:
   chain: [keys]
   admin_auth: [admin-tokens]
   signing_key: { file: $dir/signing.key }
-mcp:
+tools:
   canonical_uri: "$(subject_canonical_uri "$mcp_port")"
   authorization_servers:
     - "http://127.0.0.1:$admin_port"
   scopes_supported: ["mcp:tools:list", "mcp:tools:call"]
 YAML
   # The registrations follow inside the plane's own section: the 1.6 binary's plane sections are
-  # named by instance (`mcp:`), its block keys are the section's scalars and lists, and each
-  # registration is a mapping beside them (plane-mcp migrate.rs: the bare section, read flat).
+  # keyed by its section word (`tools:`), its block keys are the section's scalars and lists, and each
+  # registration is a mapping beside them (plane-tools migrate.rs: the bare section, read flat).
 }
 
 # A THIRD-PARTY REFERENCE SERVER AS THE ONE UPSTREAM (`MCP_SUBJECT_REFERENCE_UPSTREAM`): the
@@ -342,7 +342,7 @@ YAML
 
 # Every item the reference registration publishes, one per line, as an `allowed_tools` grant names
 # it: the server id, each tool's published name, `test_<prompt>`, and `test_<uri>` for each
-# resource and template (plane-mcp catalogue.rs: a capability needs its server AND its published
+# resource and template (plane-tools catalogue.rs: a capability needs its server AND its published
 # name). The caller key is granted exactly these, by name.
 subject_grant_names() {
   local config="$1"

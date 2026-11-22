@@ -4,7 +4,7 @@ Busbar is an MCP server, and a governed gateway in front of the MCP tool servers
 
 This page is the operator's reference for the plane: what a deployment gets by turning it on, the complete configuration grammar and every boot refusal, how identity is established, how a caller's grants decide what it can see and call, the two transports, what a tripped upstream returns, and what the plane emits.
 
-The plane is built in its own repository, GetBusbar/busbar-plane-mcp, and pinned into this build as a git dependency. Source paths on this page written as a bare file name (`tools_config.rs`, `call.rs`, ...) are in that repository's `plane-mcp/src/` unless another repository is named; paths starting `crates/` are in this repository.
+The plane is built in its own repository, GetBusbar/busbar-plane-mcp, and pinned into this build as a git dependency. Source paths on this page written as a bare file name (`tools_config.rs`, `call.rs`, ...) are in that repository's `plane-tools/src/` unless another repository is named; paths starting `crates/` are in this repository.
 
 Cross-references: [Circuit breaker](/docs/circuit-breaker/) (the one FSM, on all three planes) · [Configuration](/docs/configuration/) (field reference) · [Observability](/docs/observability/) (the metric families) · [Hooks](/docs/hooks/) (attaching your own logic) · [Operations](/docs/operations/) (running it).
 
@@ -564,7 +564,7 @@ The MCP plane emits on **its own pair of request families** — `busbar_plane_re
 
 | Metric | Type | Labels | On this plane |
 |---|---|---|---|
-| `busbar_plane_requests_total` | counter | `plane`, `ingress_protocol`, `pool`, `outcome` | `plane="mcp"`, `ingress_protocol="jsonrpc"`, `pool="unresolved"` |
+| `busbar_plane_requests_total` | counter | `plane`, `ingress_protocol`, `pool`, `outcome` | `plane="tools"`, `ingress_protocol="jsonrpc"`, `pool="unresolved"` |
 | `busbar_plane_request_duration_seconds` | histogram | `plane`, `ingress_protocol`, `pool` | same |
 
 `pool` reads `unresolved` because the door counts the request **before** its routing target is resolved, and handing the door a caller-supplied tool name would be an unbounded label — one valid credential could mint a new time series per distinct tool name, which is the memory-exhaustion DoS the sentinel exists to close (`crates/busbar-kernel/src/ingress/observe.rs`). Narrowing it to the configured server name is future work and belongs where the target is resolved.

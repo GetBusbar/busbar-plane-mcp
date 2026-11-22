@@ -891,4 +891,4 @@ impl Open for Mcp {
     }
 }
 
-busbar_plugin_abi::plugin!(Plane, Mcp, former_names: "mcp");
+busbar_plugin_abi::plugin!(Plane, Mcp, former_names: "tools");

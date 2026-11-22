@@ -301,7 +301,7 @@ struct Core {
 
 impl Core {
     fn new() -> Core {
-        let harness = Harness::admit(&busbar_plane_mcp::PLUGIN, FakeNeeds::new())
+        let harness = Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new())
             .unwrap_or_else(|refusal| panic!("flows: the image was refused: {refusal:?}"));
         Core {
             harness,
