@@ -559,7 +559,7 @@ The MCP plane emits on **its own pair of request families** — `busbar_plane_re
 
 | Metric | Type | Labels | On this plane |
 |---|---|---|---|
-| `busbar_plane_requests_total` | counter | `plane`, `ingress_protocol`, `pool`, `outcome` | `plane="mcp"`, `ingress_protocol="jsonrpc"`, `pool="unresolved"` |
+| `busbar_plane_requests_total` | counter | `plane`, `ingress_protocol`, `pool`, `outcome` | `plane="tools"`, `ingress_protocol="jsonrpc"`, `pool="unresolved"` |
 | `busbar_plane_request_duration_seconds` | histogram | `plane`, `ingress_protocol`, `pool` | same |
 
 `pool` reads `unresolved` because the door counts the request **before** its routing target is resolved, and handing the door a caller-supplied tool name would be an unbounded label — one valid credential could mint a new time series per distinct tool name, which is the memory-exhaustion DoS the sentinel exists to close (`crates/busbar-kernel/src/ingress/observe.rs`). Narrowing it to the configured server name is future work and belongs where the target is resolved.
