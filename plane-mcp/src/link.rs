@@ -52,6 +52,9 @@ enum Stage {
     Notifying,
     /// The call is posted; its answer is awaited on the stream.
     Calling,
+    /// A message the link keeps its stream for was answered: the stream stays open for the next one
+    /// ([`Link::carry`]); what it sends meanwhile is read and set aside.
+    Held,
     /// Settled or abandoned: nothing more is read.
     Over,
 }
@@ -67,6 +70,12 @@ pub(crate) struct Link {
     first: Answer,
     address: String,
     call_id: Value,
+    /// The stream is held open once the message in flight is answered: a look's listing, which the call
+    /// itself follows on the same link.
+    keep: bool,
+    /// The message in flight was carried on a held stream ([`Link::carry`]): it has no stateless answer of
+    /// its own to fall back to.
+    carried: bool,
 }
 
 fn request_of(call: &OutboundCall) -> OutboundRequest {
@@ -87,6 +96,14 @@ fn post(exchange: u32, request: OutboundRequest) -> Exchange {
             body: request.body,
         },
     }
+}
+
+/// The JSON-RPC id a request body carries (`null` when it carries none): what its answer on the stream names.
+fn id_of(body: &[u8]) -> Value {
+    crate::codec::wire_json::parse(body)
+        .ok()
+        .and_then(|body| body.get("id").cloned())
+        .unwrap_or_default()
 }
 
 /// Whether the member's answer to `initialize` allows trying the older transport at all.
@@ -125,10 +142,7 @@ pub(crate) fn open_request(template: &OutboundCall) -> Exchange {
 impl Link {
     /// A link for `template` (the stateless request), whose stateless answer `first` stands when it fails.
     pub(crate) fn new(template: OutboundCall, first: Answer) -> Self {
-        let call_id = crate::codec::wire_json::parse(&template.body)
-            .ok()
-            .and_then(|body| body.get("id").cloned())
-            .unwrap_or_default();
+        let call_id = id_of(&template.body);
         Link {
             stage: Stage::Opening,
             reader: EventReader::new(EVENT_MAX),
@@ -137,7 +151,48 @@ impl Link {
             first,
             address: String::new(),
             call_id,
+            keep: false,
+            carried: false,
         }
+    }
+
+    /// The link holds its stream open once the message in flight is answered, for the next one.
+    pub(crate) fn keeping(mut self) -> Self {
+        self.keep = true;
+        self
+    }
+
+    /// Whether the message in flight rode a held stream: a failure of it has no stateless answer to stand.
+    pub(crate) fn carried(&self) -> bool {
+        self.carried
+    }
+
+    /// Whether the stream is held open for a further message.
+    pub(crate) fn held(&self) -> bool {
+        self.stage == Stage::Held
+    }
+
+    /// A further message on a held link (`call`, the stateless request as the dialect builds it): it is
+    /// POSTed to the stream's address, lowered, and its answer is read from the stream as the first one was.
+    /// `keep` holds the stream again once it is answered. `None` when the link holds no stream.
+    pub(crate) fn carry(&mut self, call: &OutboundCall, keep: bool) -> Option<OutboundCall> {
+        if self.stage != Stage::Held {
+            return None;
+        }
+        self.call_id = id_of(&call.body);
+        self.keep = keep;
+        self.stage = Stage::Calling;
+        self.carried = true;
+        let mut request = OutboundRequest::default();
+        compat::lower_request(
+            &mut request,
+            &request_of(call),
+            &self.address,
+            Revision::R2024_11_05,
+            None,
+            None,
+        );
+        Some(post(ladder::exchange::CALL, request).call)
     }
 
     /// The stateless answer the call falls back to.
@@ -164,8 +219,13 @@ impl Link {
         }
     }
 
-    /// The stream ended, or an exchange failed, before the call was answered.
+    /// The stream ended, or an exchange failed, before the call was answered. A held stream that ends with no
+    /// message in flight loses nothing: the link is over, and a further message cannot ride it.
     pub(crate) fn broken(&mut self) -> LinkStep {
+        if self.stage == Stage::Held {
+            self.stage = Stage::Over;
+            return LinkStep::Wait;
+        }
         self.end(LinkStep::Abandon)
     }
 
@@ -239,11 +299,16 @@ impl Link {
             Stage::Calling
                 if (name.is_none() || name == Some("message")) && self.answers_call(data) =>
             {
-                self.end(LinkStep::Settle(Answer {
+                let answer = LinkStep::Settle(Answer {
                     status: 200,
                     raw: data.as_bytes().to_vec(),
                     sse: false,
-                }))
+                });
+                if self.keep {
+                    self.stage = Stage::Held;
+                    return answer;
+                }
+                self.end(answer)
             }
             _ => LinkStep::Wait,
         }
@@ -266,7 +331,8 @@ impl Link {
 
     /// A POST of the link ended with `status`: the notification's ending sends the call.
     pub(crate) fn posted(&mut self, exchange: u32, status: u32) -> LinkStep {
-        if self.stage == Stage::Over {
+        // A held link's POSTs are of a message already answered on the stream.
+        if matches!(self.stage, Stage::Over | Stage::Held) {
             return LinkStep::Wait;
         }
         if !(200..300).contains(&status) {

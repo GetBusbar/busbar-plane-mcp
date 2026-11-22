@@ -148,6 +148,33 @@ fn call_of(verb: &'static str, request: OutboundRequest) -> OutboundCall {
     }
 }
 
+/// A request the plane asks of the member itself (a look's `tools/list`, a further page of it) as the call
+/// the ladder and the link climb with: POSTed to the path and query of its URL.
+pub(crate) fn posted(request: OutboundRequest) -> OutboundCall {
+    call_of(
+        "POST",
+        OutboundRequest {
+            url: crate::call::into_path(request.url),
+            ..request
+        },
+    )
+}
+
+/// `call` lowered into the open session `session` that speaks `revision`: a further request in it (the call
+/// after a look, a look's next page), sent as its own exchange.
+pub(crate) fn in_session(call: &OutboundCall, revision: Revision, session: &str) -> OutboundCall {
+    let mut lowered = OutboundRequest::default();
+    compat::lower_request(
+        &mut lowered,
+        &request_of(call),
+        &call.target,
+        revision,
+        Some(session),
+        None,
+    );
+    call_of("POST", lowered)
+}
+
 impl Ladder {
     /// Begin the climb from the stateless attempt `first` of `template`: the `initialize` to send.
     pub(crate) fn start(template: OutboundCall, first: Answer) -> (Self, Exchange) {
@@ -189,15 +216,7 @@ impl Ladder {
         revision: Revision,
         session: String,
     ) -> (Self, OutboundCall) {
-        let mut lowered = OutboundRequest::default();
-        compat::lower_request(
-            &mut lowered,
-            &request_of(&template),
-            &template.target,
-            revision,
-            Some(session.as_str()),
-            None,
-        );
+        let lowered = in_session(&template, revision, &session);
         let ladder = Ladder {
             rung: Rung::Calling,
             template,
@@ -212,7 +231,7 @@ impl Ladder {
             keep: true,
             resumed: true,
         };
-        (ladder, call_of("POST", lowered))
+        (ladder, lowered)
     }
 
     /// Whether the call went out in a kept session and its answer is still to come.
