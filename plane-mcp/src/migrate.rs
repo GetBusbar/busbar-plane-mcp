@@ -966,3 +966,7 @@ mod pin_grammar_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/ladder_goldens.rs"]
+mod ladder_goldens;

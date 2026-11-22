@@ -1,0 +1,1 @@
+{"endpoint":{"canonical_uri":"https://gateway.example.com/mcp","authorization_servers":["https://auth.example.com"],"scopes_supported":["tools.read"],"allowed_origins":["https://app.example.com"]},"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}
