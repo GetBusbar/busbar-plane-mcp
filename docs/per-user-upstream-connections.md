@@ -16,11 +16,11 @@ Owner-local source references:
 
 | Existing behavior | Source | Consequence |
 | --- | --- | --- |
-| Operator subject token and explicit resource audience | `plane-mcp/src/tools_config.rs`, `TokenExchangeCfg`, `McpServerDefCfg::aud` | Scope reduction is implemented; caller identity selection is not. |
-| Server + caller session key | `plane-mcp/src/tool_sessions.rs`, `upstream_key`, `UpstreamTable` | A session is not shared across Bob and Joe. Session identity is not proof of credential identity. |
-| Discovery cache key `(generation, server)` | `plane-mcp/src/plane_door_impl.rs`, `ListKey`, `list_key` | Correct for the current shared upstream account. Changing it alone would create user-labelled copies of the same account's catalogue. |
-| Governed request handoff | `plane-mcp/src/plane_door_impl.rs`, `send_to_member`, `Pending::far` | Main calls go through the selected kernel attempt; the kernel applies its credential binding. |
-| Explicit passthrough refusal | `plane-mcp/src/tools_config.rs`, `refuse_passthrough`, `refuse_section_passthrough` | Keep this refusal. It must not become the implementation of delegated authorization. |
+| Operator subject token and explicit resource audience | `plane-tools/src/tools_config.rs`, `TokenExchangeCfg`, `McpServerDefCfg::aud` | Scope reduction is implemented; caller identity selection is not. |
+| Server + caller session key | `plane-tools/src/tool_sessions.rs`, `upstream_key`, `UpstreamTable` | A session is not shared across Bob and Joe. Session identity is not proof of credential identity. |
+| Discovery cache key `(generation, server)` | `plane-tools/src/plane_door_impl.rs`, `ListKey`, `list_key` | Correct for the current shared upstream account. Changing it alone would create user-labelled copies of the same account's catalogue. |
+| Governed request handoff | `plane-tools/src/plane_door_impl.rs`, `send_to_member`, `Pending::far` | Main calls go through the selected kernel attempt; the kernel applies its credential binding. |
+| Explicit passthrough refusal | `plane-tools/src/tools_config.rs`, `refuse_passthrough`, `refuse_section_passthrough` | Keep this refusal. It must not become the implementation of delegated authorization. |
 
 SDK/host evidence below is read-only, confirmed at the pinned SDK revision; it is not permission to edit those files:
 

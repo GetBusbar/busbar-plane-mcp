@@ -207,7 +207,7 @@ tools:
 YAML
   # The registrations follow inside the plane's own section: the 1.6 binary's plane sections are
   # keyed by its section word (`tools:`), its block keys are the section's scalars and lists, and each
-  # registration is a mapping beside them (plane-mcp migrate.rs: the bare section, read flat).
+  # registration is a mapping beside them (plane-tools migrate.rs: the bare section, read flat).
 }
 
 # A THIRD-PARTY REFERENCE SERVER AS THE ONE UPSTREAM (`MCP_SUBJECT_REFERENCE_UPSTREAM`): the
@@ -342,7 +342,7 @@ YAML
 
 # Every item the reference registration publishes, one per line, as an `allowed_tools` grant names
 # it: the server id, each tool's published name, `test_<prompt>`, and `test_<uri>` for each
-# resource and template (plane-mcp catalogue.rs: a capability needs its server AND its published
+# resource and template (plane-tools catalogue.rs: a capability needs its server AND its published
 # name). The caller key is granted exactly these, by name.
 subject_grant_names() {
   local config="$1"
