@@ -1400,3 +1400,22 @@ fn verify_ttl_is_read_with_the_registration_and_an_unreadable_one_is_refused() {
         assert!(err.contains("`verify_ttl:`"), "{unreadable}: {err}");
     }
 }
+
+/// A format-2 registration with no `url:` and no `command:` is core's upstream: the plane judges
+/// it without the hand-written `core_upstream` flag, and still accepts the flag when written.
+#[test]
+fn a_registration_without_url_or_command_is_core_upstream_implicitly() {
+    for flag in [None, Some(true)] {
+        let mut s = json!({
+            "pin": { "mechanism": "unpinned" },
+            "tools_allow": { "read_file": {} },
+        });
+        if let (Some(flag), Some(obj)) = (flag, s.as_object_mut()) {
+            obj.insert("core_upstream", json!(flag));
+        }
+        let def: super::McpServerDefCfg =
+            busbar_contract::json::from_value(&s).expect("the shape reads");
+        super::validate_server("files", &def)
+            .unwrap_or_else(|e| panic!("core_upstream flag {flag:?}: refused: {e}"));
+    }
+}
