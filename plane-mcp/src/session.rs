@@ -306,10 +306,11 @@ enum LookStep {
 }
 
 /// A look at a call's server before the call goes out (docs/mcp.md, verify-on-call): taken when the trust book
-/// answers that the tool is approved but its server was never sighted (`DISTRUST_UNSIGHTED`). The call is
-/// admitted on everything else first (grants, arguments, asks), then its attempt fetches the server's live
-/// tool list, the plane SIGHTs what it read, and only the book's `DISTRUST_NONE` on the tool just sighted sends
-/// the call. A listing that fails, or any other verdict, refuses the call with nothing of it sent.
+/// answers that the tool is approved but its server was never sighted (`DISTRUST_UNSIGHTED`), and when it serves
+/// the tool but this instance's last verification of the server is `verify_ttl` old or older (or there was
+/// none). The call is admitted on everything else first (grants, arguments, asks), then its attempt fetches the
+/// server's live tool list, the plane SIGHTs what it read, and only the book's `DISTRUST_NONE` on the tool just
+/// sighted sends the call. A listing that fails, or any other verdict, refuses the call with nothing of it sent.
 #[derive(Debug)]
 struct Look {
     server: String,
@@ -317,6 +318,9 @@ struct Look {
     step: LookStep,
     /// The member's base path core's target named, kept for the call the look sends.
     base: String,
+    /// The wall reading the look was decided on: what a look the trust book serves records as the server's
+    /// last verification.
+    at: u64,
 }
 
 /// Whether a call to `server` may be admitted on a look: an HTTP registration of this plane. A `transport:
@@ -326,6 +330,16 @@ fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
         .servers
         .get(server)
         .is_some_and(|def| def.transport != Some(ServerTransport::Stdio))
+}
+
+/// Whether a call to `server` the trust book serves (`verdict`, `DISTRUST_NONE`) at the reading `now` must look
+/// at the server's live tool list first: its last verification by this instance is `verify_ttl` old or older,
+/// never happened, or cannot be compared with `now` (docs/mcp.md: within `verify_ttl` the last sighting is
+/// reused; a stale server is re-verified on the call that names it). A registration this instance does not hold
+/// is due.
+fn stale_before_call(mcp: &Mcp, server: &str, verdict: u64, now: u64) -> bool {
+    verdict == u64::from(plane::DISTRUST_NONE)
+        && mcp.freshness.get(server).is_none_or(|fresh| fresh.due(now))
 }
 
 /// One MCP request in flight (the session type of IF 6.5).
@@ -1478,7 +1492,11 @@ impl Mcp {
             return Ok(call);
         }
         if verb == Verb::Connect {
+            // The operator's sighting fetch of the server's live list (W_SIGHT): core walks it as a
+            // sighting (TGT_SIGHT), so a server the trust book holds unapproved is reached for its
+            // `tools/list`; without it core verifies the FORWARD as any call and refuses it.
             wire::forward(out, &name, false)?;
+            out.put_fact(plane::W_SIGHT, 1)?;
             call.stage = Stage::Forwarded;
         } else {
             wire::trust_state(out, 0, &name)?;
@@ -1936,6 +1954,11 @@ impl Mcp {
         };
         if let Some(look) = s.look.as_mut() {
             look.step = LookStep::Passed;
+            // The book served the tool on the server's live tool list: later calls reuse this verification
+            // while it is younger than the server's `verify_ttl`.
+            if let Some(fresh) = self.freshness.get(&look.server) {
+                fresh.passed(look.at);
+            }
         }
         // The listing's exchanges are over: the call's own answer is read afresh.
         s.raw.clear();
@@ -2722,23 +2745,27 @@ impl Mcp {
                 .map(|(_, v)| v.clone())
         };
         let trusted = &s.trusted;
-        // VERIFY-ON-CALL: a tool the trust book approved but whose server it never sighted is admitted on a
-        // look, and only on it: the call's attempt sights the server's live tool list and asks the book again
-        // before anything of the call is sent (`look_judged`). Every other verdict decides here, as it is.
+        // The call's one wall reading decides whether its server is due a look, and is what a served look records.
+        let looked_at = s.wall_ns;
+        // VERIFY-ON-CALL: a tool the trust book approved but whose server it never sighted, or whose server this
+        // instance last verified `verify_ttl` ago or longer (or never), is admitted on a look, and only on it: the
+        // call's attempt sights the server's live tool list and asks the book again before anything of the call
+        // is sent (`look_judged`). Every other verdict decides here, as it is.
         let mut looked: Option<Look> = None;
         let mut trust = |entry: &ToolEntry| {
             let verdict = trusted
                 .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                 .copied()
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
-            if verdict == u64::from(plane::DISTRUST_UNSIGHTED)
-                && looks_before_call(self, &entry.server)
-            {
+            let due = verdict == u64::from(plane::DISTRUST_UNSIGHTED)
+                || stale_before_call(self, &entry.server, verdict, looked_at);
+            if due && looks_before_call(self, &entry.server) {
                 looked = Some(Look {
                     server: entry.server.to_string(),
                     tool: entry.tool.clone(),
                     step: LookStep::Due,
                     base: String::new(),
+                    at: looked_at,
                 });
                 return Trust::Verdict(u64::from(plane::DISTRUST_NONE));
             }

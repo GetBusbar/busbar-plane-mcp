@@ -767,11 +767,11 @@ fn a_member_tls_bundle_keeps_public_material_and_legacy_client_identity_separate
         }
         let cfg = grammar(json!({"fs": server})).expect("the TLS config shape reads");
         let def = &cfg.servers["fs"];
-        assert_eq!(def.tls.as_ref().unwrap().ca_cert_pem, public_material);
+        let tls = def.tls.as_ref().unwrap();
+        assert_eq!(tls.ca_cert_pem.as_deref(), Some(public_material));
+        assert_eq!(tls.trust_pem(), Some(public_material));
         assert_eq!(def.client_identity.is_some(), with_identity);
-        let encoded = busbar_contract::json::to_value(def.tls.as_ref().unwrap()).unwrap();
-        assert_eq!(encoded["ca_cert_pem"], public_material);
-        assert!(encoded.get("client_identity").is_none());
+        assert!(!tls.presents_identity());
     }
     let old = grammar(json!({"fs": {
         "url": "https://fs.internal/",
@@ -814,6 +814,82 @@ fn member_tls_is_refused_without_a_secured_network_handshake() {
     ] {
         let err = grammar(json!({"fs": server})).expect_err("TLS cannot be silently ignored");
         assert!(err.contains("`tls:`"), "{err}");
+    }
+}
+
+/// MCP-CORE-TLS: a registration written in core's TLS grammar (`tls: {pin_spki, trust, client_identity}`,
+/// docs/configuration.md `upstreams.<name>.tls`) reads, in every pin spelling core reads; `mtls` is satisfied
+/// by core's `tls.client_identity` (one reference to the PEM chain and key).
+#[test]
+fn a_registration_in_cores_tls_grammar_reads() {
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nopaque\n-----END CERTIFICATE-----";
+    const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+    const B64: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+    for tls in [
+        json!({"pin_spki": [HEX], "trust": PEM}),
+        json!({"pin_spki": [format!("sha256:{HEX}")]}),
+        json!({"pin_spki": [B64, HEX]}),
+        json!({"trust": PEM}),
+    ] {
+        grammar(json!({"fs": {
+            "url": "https://fs.internal/mcp",
+            "pin": {"mechanism": "cert_spki"},
+            "tls": tls
+        }}))
+        .unwrap_or_else(|e| panic!("core's TLS grammar reads: {e}"));
+    }
+    let reference =
+        json!({"module": "fixture-file-source", "settings": {"path": "/run/client.pem"}});
+    grammar(json!({"fs": {
+        "url": "https://fs.internal/mcp",
+        "pin": {"mechanism": "mtls"},
+        "tls": {"pin_spki": [HEX], "client_identity": reference}
+    }}))
+    .unwrap_or_else(|e| panic!("mtls presenting core's tls.client_identity reads: {e}"));
+}
+
+/// MCP-CORE-TLS: core's grammar is held as strictly as core holds it. A pin that names no digest, a CA or a
+/// key pin or a client certificate written twice (1.5.x spelling and core's), and an empty block are refused.
+#[test]
+fn cores_tls_grammar_refuses_bad_pins_and_double_spellings() {
+    const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+    let identity = json!({"cert": {"module": "fixture-env-source", "settings": {"name": "C"}}, "key": {"module": "fixture-env-source", "settings": {"name": "K"}}});
+    let reference =
+        json!({"module": "fixture-file-source", "settings": {"path": "/run/client.pem"}});
+    for (server, why) in [
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"pin_spki": ["AAAA"]}}),
+            "tls.pin_spki[0]",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"pin_spki": [format!("sha256:{}", &HEX[1..])]}}),
+            "tls.pin_spki[0]",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"trust": "CA", "ca_cert_pem": "CA"}}),
+            "Write it once",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki", "key": "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="}, "tls": {"pin_spki": [HEX]}}),
+            "pinned twice",
+        ),
+        (
+            json!({"pin": {"mechanism": "mtls"}, "client_identity": identity, "tls": {"client_identity": reference}}),
+            "written twice",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"trust": " "}}),
+            "tls.trust",
+        ),
+        (
+            json!({"pin": {"mechanism": "cert_spki"}, "tls": {"pin_spki": []}}),
+            "names nothing",
+        ),
+    ] {
+        let mut server = server;
+        server["url"] = json!("https://fs.internal/mcp");
+        let err = grammar(json!({"fs": server})).expect_err("refused");
+        assert!(err.contains(why), "expected `{why}` in: {err}");
     }
 }
 
@@ -1291,4 +1367,36 @@ fn publish_as_distinct_names_settle() {
                  "tools_allow": {"t": {"publish_as": "two"}}}
     }));
     crate::migrate::settle(&bag).expect("distinct names settle");
+}
+
+/// `verify_ttl:` is read once, where the section is read (docs/mcp.md): absent is the documented `5s`, `0s` is
+/// re-verify every call, and a value that is not a `<n><s|m|h|d>` duration refuses the registration rather than
+/// falling back to anything later.
+#[test]
+fn verify_ttl_is_read_with_the_registration_and_an_unreadable_one_is_refused() {
+    let read = |extra: Value| {
+        let mut s = json!({
+            "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+            "tools_allow": { "read_file": {} },
+        });
+        if let (Some(s), Some(extra)) = (s.as_object_mut(), extra.as_object()) {
+            s.append(&mut extra.clone());
+        }
+        busbar_contract::json::from_value::<super::McpServerDefCfg>(&s).expect("the shape reads")
+    };
+    assert_eq!(read(json!({})).verify_ttl_ms(), Some(5_000));
+    assert_eq!(read(json!({"verify_ttl": "0s"})).verify_ttl_ms(), Some(0));
+    assert_eq!(
+        read(json!({"verify_ttl": "2m"})).verify_ttl_ms(),
+        Some(120_000)
+    );
+    for unreadable in ["5", "soon", "5x", "-1s"] {
+        assert_eq!(
+            read(json!({ "verify_ttl": unreadable })).verify_ttl_ms(),
+            None,
+            "{unreadable}"
+        );
+        let err = refusal_of(json!({ "core_upstream": true, "verify_ttl": unreadable }));
+        assert!(err.contains("`verify_ttl:`"), "{unreadable}: {err}");
+    }
 }

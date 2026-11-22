@@ -730,11 +730,26 @@ impl Flight {
         reached.unwrap_or_else(|error| panic!("promised_security: reach: {}", why(&error)));
         let subject = self.subject.clone();
         core.settle(&*port, self.session(), &subject, &mut told);
+        if !channel && is_look(&told) {
+            // VERIFY-ON-CALL (docs/mcp.md): the attempt lists the member's tools before the call. The member
+            // answers its live list (this core serves every tool), the look's own request is set aside, and what
+            // follows it (the call) is the attempt.
+            let call = self.answered(core, LISTED);
+            self.told.absorb(call);
+            return;
+        }
         self.told.absorb(told);
     }
 
     /// The member's answer on exchange 0: a 200 head, `body`, its end.
     fn feed(&mut self, core: &mut Core, body: &[u8]) {
+        let told = self.answered(core, body);
+        self.told.absorb(told);
+    }
+
+    /// What the plane told core across the member's answer `body` on exchange 0 ([`Self::feed`]).
+    fn answered(&mut self, core: &mut Core, body: &[u8]) -> Told {
+        let mut all = Told::default();
         let mut head = Reply::new();
         encode_upstream_head(&mut head, 200, &[], None, None).expect("a head fits");
         let steps: [(u32, Vec<u8>); 3] = [
@@ -758,8 +773,9 @@ impl Flight {
                 panic!("promised_security: piece(FROM_UPSTREAM): {}", why(&error))
             });
             core.settle(&*port, self.session(), &subject, &mut told);
-            self.told.absorb(told);
+            all.absorb(told);
         }
+        all
     }
 
     /// Core attached the CHANNEL the plane asked for: the member's child (generation 1) at `slot`, fresh.
@@ -837,6 +853,17 @@ fn one(
 }
 
 const EMPTY_RESULT: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
+
+/// A member's live tool list, as it answers a look (verify-on-call's `tools/list` ahead of a call).
+const LISTED: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+
+/// Whether an attempt's answer is a look: its one request is the member's `tools/list`.
+fn is_look(told: &Told) -> bool {
+    matches!(told.up_bodies.as_slice(), [body] if {
+        let text = String::from_utf8_lossy(body);
+        text.contains("tools/list") && !text.contains("tools/call")
+    })
+}
 
 // ---- C10: the token exchange is down-scoped to the caller's own grants ----
 
