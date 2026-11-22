@@ -1073,6 +1073,13 @@ fn refuse_unknown_ask_methods(
 }
 
 impl McpServerDefCfg {
+    /// Whether core owns this entry's connection: the written `core_upstream` flag, or an entry that
+    /// names neither a `url` nor a `command` (there is nothing for the plane to dial or spawn).
+    #[must_use]
+    pub fn is_core_upstream(&self) -> bool {
+        self.core_upstream || (self.url.is_empty() && self.command.is_none())
+    }
+
     /// The budget of one fetch this door makes of the server, milliseconds: its `timeout:` as the
     /// kernel judged it (the one reading, `busbar_contract::section::entry_timeout_ms`), else
     /// [`DEFAULT_UPSTREAM_TIMEOUT_MS`].
@@ -1154,10 +1161,10 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
         return Err(format!("{at}: `pinned_pubkey` authenticates nothing in this build because no MCP manifest signature is verified; use `cert_spki` or `mtls` to authenticate the far end"));
     }
 
-    if !def.core_upstream {
+    if !def.is_core_upstream() {
         validate_endpoint(&at, def)?;
     }
-    if !def.core_upstream {
+    if !def.is_core_upstream() {
         validate_local_program(&at, def)?;
     }
     if let Some(timeout) = &def.timeout {
@@ -1165,10 +1172,10 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
             .map_err(|_| format!("{at}: invalid `timeout:` duration"))?;
     }
     def.sampling_bounds.validate(&at)?;
-    if !def.core_upstream {
+    if !def.is_core_upstream() {
         validate_client_identity(&at, def)?;
     }
-    if !def.core_upstream {
+    if !def.is_core_upstream() {
         validate_tls(&at, def)?;
     }
 
