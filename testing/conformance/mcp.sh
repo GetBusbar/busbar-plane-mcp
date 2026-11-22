@@ -8,7 +8,7 @@
 #   battery subject    the in-house battery against the same busbar
 #
 # Run by testing/conformance/run.sh with CONFORMANCE_OUT, BUSBAR_CHECKOUT, CARGO_TARGET_DIR set.
-# The subject is busbar built from $BUSBAR_CHECKOUT with THIS checkout's plane-mcp patched in by a
+# The subject is busbar built from $BUSBAR_CHECKOUT with THIS checkout's plane-tools patched in by a
 # patch in the staged distribution manifest, booted on loopback by
 # testing/mcp-conformance/mcp-subject/boot.sh. MCP_NO_SKIPS=1 holds on every subject leg: a skip is red.
 # `pass` only when every leg passed; a subject that cannot be built is `fail`, armed, with the reason.
@@ -56,13 +56,13 @@ leg official-control bash testing/mcp-conformance/mcp-conformance.sh --official-
 leg battery-control  bash testing/mcp-conformance/mcp-conformance.sh --battery-control
 leg negative-control bash testing/mcp-conformance/scripts/negative-control.sh
 
-# The subject: busbar at the pin, this checkout's plane patched in, default features (plane-mcp is one).
+# The subject: busbar at the pin, this checkout's plane patched in, default features (plane-tools is one).
 # compose.sh assembles the subject; the compiler and served protocol legs judge it.
 bin=""
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then export CARGO_TARGET_DIR; fi
 stage="$out/subject-src"
 say "== compose subject (busbar at ${BUSBAR_PIN:-?} with this plane)"
-manifest="$(bash testing/mcp-conformance/mcp-subject/compose.sh "$BUSBAR_CHECKOUT" "$here/plane-mcp" "$stage")"
+manifest="$(bash testing/mcp-conformance/mcp-subject/compose.sh "$BUSBAR_CHECKOUT" "$here/plane-tools" "$stage")"
 say "== build subject ($manifest)"
 bin="$(bash testing/mcp-conformance/mcp-subject/build.sh "$manifest" "$out/subject-build.log")" || bin=""
 if [ -z "$bin" ]; then

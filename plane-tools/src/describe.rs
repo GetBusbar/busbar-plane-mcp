@@ -20,7 +20,7 @@ use crate::tool_claims::{DEFAULT_METADATA, DEFAULT_MOUNT, TASK_RUN_MOUNT};
 
 /// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
 /// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
-/// `BUSBAR-busbar-plane-mcp-NNNN`; the texts live in the docs file, never in the binary.
+/// `BUSBAR-busbar-plane-tools-NNNN`; the texts live in the docs file, never in the binary.
 pub const ERRORS: &[u16] = &[7108];
 
 /// The JSON Schema of this instance's own settings (core validates the bag against it before `open`).

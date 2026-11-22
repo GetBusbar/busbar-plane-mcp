@@ -1,8 +1,8 @@
-# busbar-plane-mcp: the MCP plane on the MIN-3 plugin interface. The plane (`busbar_plane_mcp::Mcp`, `Open` +
+# busbar-plane-tools: the MCP plane on the MIN-3 plugin interface. The plane (`busbar_plane_tools::Mcp`, `Open` +
 # `Plane`, registered by `plugin!`) maps MCP's JSON-RPC dialect to facts, wants and intents; the cdylib twin
-# `busbar-plane-mcp-plugin` exports it.
+# `busbar-plane-tools-plugin` exports it.
 [package]
-name = "busbar-plane-mcp"
+name = "busbar-plane-tools"
 version = "1.6.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -12,13 +12,13 @@ description = "The MCP plane for busbar: the plugin contract's plane kind over t
 # THE BLACK-BOX CASES' ADDRESS: `build.rs` states `blackbox=<this crate>/tests/blackbox` under this `links`
 # name, and the composition root's `build.rs` reads it as `DEP_BUSBAR_DOOR_CELLS_<CRATE>_BLACKBOX`.
 # Links no native library.
-links = "busbar-door-cells-busbar-plane-mcp"
+links = "busbar-door-cells-busbar-plane-tools"
 
 [lints]
 workspace = true
 
 [lib]
-name = "busbar_plane_mcp"
+name = "busbar_plane_tools"
 path = "src/lib.rs"
 
 # NO FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way

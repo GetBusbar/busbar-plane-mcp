@@ -179,8 +179,8 @@ fn the_declared_errors_are_the_catalog_live_numbers_and_ascending() {
 fn every_catalog_row_is_stamped_with_this_plugin_and_is_documented() {
     for row in catalog() {
         let n = row["number"].as_u64().unwrap();
-        assert_eq!(row["plugin"], "busbar-plane-mcp");
-        assert_eq!(row["code"], format!("BUSBAR-busbar-plane-mcp-{n:04}"));
+        assert_eq!(row["plugin"], "busbar-plane-tools");
+        assert_eq!(row["code"], format!("BUSBAR-busbar-plane-tools-{n:04}"));
         assert!(row["slug"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(row["title"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(row["summary"].as_str().is_some_and(|s| s.len() > 20));
