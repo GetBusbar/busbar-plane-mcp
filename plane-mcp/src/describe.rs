@@ -226,6 +226,8 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // Registration dial policy is consumed by core before the visible bag is bound. A caller's own upstream
     // connection is core's too (`connect`): the plane asks for no list of the members bound to one.
     d.upstream_path("/servers/*").public_url_path("/public_url");
+    // A stdio tool's environment values may be secret references (the `tools` section is a map of entries).
+    d.secret_path("/*/env/*");
     // The one upstream dialect word: a `providers:` entry with `protocol: mcp` is this plane's, and an entry
     // stating no protocol is taken by it (a single-word plane). The plane names no auth concept: the entry's
     // `auth` is core's (ARCH-X02), so no credential presentation row is declared.
