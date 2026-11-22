@@ -67,7 +67,7 @@ The following describes the older input shape accepted for boot migration:
   - `canonical_uri`: the endpoint's RFC 8707 resource URI (its path is `/mcp`).
   - `authorization_servers`: the issuers that may mint tokens for it (optional; empty is no refusal, a malformed entry is).
   - `scopes_supported`: advisory scopes for the metadata document.
-  - `allowed_origins`: browser origins admitted beyond loopback.
+  - `allowed_origins`: browser origins admitted; exact entries only, loopback is not implicit (list `http://localhost:PORT`).
 
 An unknown key in either section is refused. `validate` judges both; a reload judges `mcp:` again
 and refuses a malformed one, but keeps the endpoint `open` read.
