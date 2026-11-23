@@ -88,3 +88,67 @@ test('stale table, invalid provenance, malformed base64 and unknown fields fail 
     assert.throws(() => validate(broken, table));
   }
 });
+
+// These synthetic values exercise rejection/plumbing only; they are never a real baseline.
+const provenance = await import('./provenance.mjs');
+function evidence(value, bytes) {
+  return { format: 'busbar.mcp.real-wire-capture/1', artifact_sha256: createHash('sha256').update(bytes).digest('hex'),
+    source: value.source, cells: value.cells.map(cell => ({ key: cell.key, stimulus_attempted: true,
+      caller: { closed: true, joined: true }, upstream: { closed: true, joined: true } })) };
+}
+function originalInputs() {
+  const value = capture();
+  const bytes = Buffer.from(JSON.stringify(value));
+  const receipt = evidence(value, bytes);
+  const job = { id: 123, status: 'success', web_url: 'https://github.com/GetBusbar/busbar/-/jobs/123',
+    commit: { id: value.source.commit }, pipeline: { project_id: 3, sha: value.source.commit },
+    artifacts_file: { filename: 'artifacts.zip', size: 100 } };
+  return { value, bytes, receipt, job };
+}
+
+test('freeze binds the original CI job, source, exact artifact bytes and completed observers', () => {
+  const { value, bytes, receipt, job } = originalInputs();
+  const pin = provenance.freeze(bytes, receipt, job, table);
+  assert.equal(pin.job_id, job.id);
+  assert.equal(pin.commit, value.source.commit);
+  assert.equal(pin.sha256, createHash('sha256').update(bytes).digest('hex'));
+  for (const mutate of [
+    input => { input.job.status = 'failed'; },
+    input => { input.job.pipeline.project_id = 9; },
+    input => { input.job.commit.id = 'a'.repeat(40); },
+    input => { input.job.pipeline.sha = 'a'.repeat(40); },
+    input => { input.job.web_url += '0'; },
+    input => { delete input.job.artifacts_file; },
+    input => { input.receipt.cells.pop(); },
+    input => { input.receipt.cells[0].stimulus_attempted = false; },
+    input => { input.receipt.cells[0].caller.joined = false; },
+    input => { input.receipt.cells[0].upstream.closed = false; },
+    input => { input.receipt.artifact_sha256 = '0'.repeat(64); },
+    input => { input.receipt.source.commit = 'b'.repeat(40); },
+  ]) {
+    const input = originalInputs();
+    mutate(input);
+    assert.throws(() => provenance.freeze(input.bytes, input.receipt, input.job, table));
+  }
+});
+
+test('pinned comparison rejects substituted originals, stale candidates, incomplete capture and changed wire', () => {
+  const { value, bytes, receipt, job } = originalInputs();
+  const pin = provenance.freeze(bytes, receipt, job, table);
+  const candidate = structuredClone(value);
+  candidate.source.commit = 'a'.repeat(40);
+  const encoded = Buffer.from(JSON.stringify(candidate));
+  const completed = evidence(candidate, encoded);
+  const check = (p = pin, original = bytes, fresh = encoded, proof = completed, commit = candidate.source.commit) =>
+    provenance.check(p, original, receipt, fresh, proof, table, commit, candidate.source.core_pin);
+  check();
+  assert.throws(() => check(pin, Buffer.concat([bytes, Buffer.from('\n')])));
+  assert.throws(() => check({ ...pin, job_id: 0 }));
+  assert.throws(() => check(pin, bytes, encoded, completed, 'b'.repeat(40)));
+  const partial = structuredClone(completed);
+  partial.cells[0].caller.closed = false;
+  assert.throws(() => check(pin, bytes, encoded, partial));
+  candidate.cells[0].caller.events[0].bytes = Buffer.from('changed').toString('base64');
+  const changed = Buffer.from(JSON.stringify(candidate));
+  assert.throws(() => check(pin, bytes, changed, evidence(candidate, changed)), /wire differs/);
+});
