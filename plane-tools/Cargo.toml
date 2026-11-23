@@ -54,6 +54,6 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 # Exercise the same legacy registration conversion that core runs before opening a plane.
-busbar-migrate = { git = "https://github.com/GetBusbar/busbar", rev = "32d80575b30000d9ecf89710efbae4937abc8db9" }
+busbar-migrate = { git = "https://github.com/GetBusbar/busbar", rev = "1d229703d8d8b0bac7c79bd556cd9cd9a192f8d9" }
 # The safe test host and the conformance suites (IF §14, rule 1b): no unsafe, no loader.
 busbar-plugin-test = { workspace = true }
