@@ -299,7 +299,7 @@ mod reference {
 
     /// THE OBSERVATION a `tools/list` result carries, or why it is not one. Strict about the shape: a
     /// missing `description` is the empty string and a missing `inputSchema` is `{}`, both hashed at
-    /// their defaulted value, so an upstream that later supplies one has drifted.
+    /// their defaulted value. Publishing either default explicitly yields the same digest.
     ///
     /// # Errors
     ///

@@ -90,9 +90,8 @@ if (!url) {
   process.exit(2);
 }
 
-// The same defaulting `mcp::connect::parse_tool_list` applies: a missing description is the empty
-// string and a missing inputSchema is `{}`, BOTH digested at their defaulted value — an upstream
-// that later supplies one has drifted, and this helper must agree about that baseline.
+// The plane hashes a missing description as an empty string and a missing inputSchema as {}.
+// Publishing either default explicitly yields the same digest.
 const revision = '2026-07-28';
 const body = JSON.stringify({
   jsonrpc: '2.0',
