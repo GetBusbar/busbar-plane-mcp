@@ -64,6 +64,35 @@ const TASKS: &str = "io.modelcontextprotocol/tasks";
 /// The member's answer to a call: an empty tool result.
 const RESULT_JSON: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
 
+/// The exchange the call goes out on after a look (the look's `tools/list` rode exchange 0).
+const LOOK_CALL: u32 = 0x100;
+
+/// A healthy member's live tool list, as it answers a look: this core's trust book serves every tool whatever
+/// the member lists, so the list's contents decide nothing here.
+const LISTED: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+
+/// Whether an attempt's answer is a look: its one request is the member's `tools/list`, and no exchange of its
+/// own carried a call.
+fn is_look(told: &Told) -> bool {
+    told.exchanges.is_empty()
+        && matches!(told.up_bodies.as_slice(), [body] if {
+            let text = String::from_utf8_lossy(body);
+            text.contains("tools/list") && !text.contains("tools/call")
+        })
+}
+
+/// A member's answer as pieces: a head with `status`, then `pieces` as body, then (with `end`) its end.
+fn answer_pieces(status: u16, pieces: &[&[u8]], end: bool) -> Vec<(u32, Vec<u8>)> {
+    let mut head = Reply::new();
+    encode_upstream_head(&mut head, status, &[], None, None).expect("a head fits");
+    let mut steps = vec![(p::P_HEAD, head.as_bytes().to_vec())];
+    steps.extend(pieces.iter().map(|piece| (p::P_BODY, piece.to_vec())));
+    if end {
+        steps.push((p::P_END, Vec::new()));
+    }
+    steps
+}
+
 /// The text core writes for an exhausted walk (`refused_row(R_NO_ROUTE)` in core's `refusal.rs`).
 const NO_ROUTE_TEXT: &str = "no upstream is available for this request";
 
@@ -150,6 +179,8 @@ struct Told {
     up_bodies: Vec<Vec<u8>>,
     /// How many ATTEMPT records the plane stated.
     attempts: usize,
+    /// The exchanges the plane opened beside exchange 0 (`UpNew`).
+    exchanges: Vec<u32>,
 }
 
 impl Told {
@@ -184,6 +215,7 @@ impl Told {
             PlaneOut::Work { .. } => self.unserved.push("WORK"),
             PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
             PlaneOut::Attempt { .. } => self.attempts += 1,
+            PlaneOut::UpNew { exchange, .. } => self.exchanges.push(exchange),
             _ => {}
         }
     }
@@ -207,6 +239,7 @@ impl Told {
         self.unserved.extend(next.unserved);
         self.up_bodies.extend(next.up_bodies);
         self.attempts += next.attempts;
+        self.exchanges.extend(next.exchanges);
     }
 
     fn wants_core(&self) -> bool {
@@ -597,6 +630,8 @@ struct Flight {
     session: Option<PlaneSession>,
     subject: String,
     told: Told,
+    /// The exchange the attempt's call rides: 0, or [`LOOK_CALL`] after a look.
+    exchange: u32,
 }
 
 impl Flight {
@@ -633,6 +668,7 @@ impl Flight {
             session: Some(session),
             subject: subject.to_owned(),
             told,
+            exchange: 0,
         }
     }
 
@@ -640,8 +676,37 @@ impl Flight {
         self.session.as_mut().expect("the session is open")
     }
 
-    /// Core's walk reached the member the plane named: `upstream` for attempt 0.
+    /// Core's walk reached the member the plane named: `upstream` for attempt 0, the member healthy. When the
+    /// attempt is a look (verify-on-call, docs/mcp.md: the server's live tool list is read before the call), the
+    /// member answers its list, this core's trust book serves the tool on it, and the call that follows on its
+    /// own exchange is the attempt; the look's own request is set aside.
     fn upstream(&mut self, core: &mut Core) {
+        let told = self.reach(core);
+        if !is_look(&told) {
+            self.told.absorb(told);
+            return;
+        }
+        let mut call = Told::default();
+        for (flags, bytes) in answer_pieces(200, &[LISTED], true) {
+            call.absorb(self.piece_told(core, p::FROM_UPSTREAM, flags, &bytes));
+        }
+        assert!(
+            call.exchanges.contains(&LOOK_CALL),
+            "the call goes out after the look, on its own exchange"
+        );
+        self.exchange = LOOK_CALL;
+        self.told.absorb(call);
+    }
+
+    /// Core's walk reached a member that is down: its answer is left to the case, a look's included (a down
+    /// server answers its tool list as it answers a call).
+    fn upstream_down(&mut self, core: &mut Core) {
+        let told = self.reach(core);
+        self.told.absorb(told);
+    }
+
+    /// `upstream` for attempt 0: what the plane told core, settled, not yet absorbed.
+    fn reach(&mut self, core: &mut Core) -> Told {
         let member = self.told.member.clone().expect("FORWARD named a member");
         let target = TargetIn {
             attempt: 0,
@@ -660,32 +725,40 @@ impl Flight {
             .unwrap_or_else(|error| panic!("breaker_and_tasks: upstream: {}", why(&error)));
         let subject = self.subject.clone();
         core.settle(&*port, self.session(), &subject, &mut told);
-        self.told.absorb(told);
+        self.exchange = 0;
+        told
     }
 
-    /// One piece on `exchange` from `side`, absorbed.
-    fn piece(&mut self, core: &mut Core, side: u32, flags: u32, bytes: &[u8]) {
+    /// One piece from `side` (a member's on the attempt's call exchange, core's on 0): what the plane told core,
+    /// settled, not yet absorbed.
+    fn piece_told(&mut self, core: &mut Core, side: u32, flags: u32, bytes: &[u8]) -> Told {
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
+        let exchange = if side == p::FROM_UPSTREAM {
+            self.exchange
+        } else {
+            0
+        };
         let mut told = Told::default();
-        port.piece(self.session(), side, 0, flags, bytes, &mut |out| {
+        port.piece(self.session(), side, exchange, flags, bytes, &mut |out| {
             told.take(out)
         })
         .unwrap_or_else(|error| panic!("breaker_and_tasks: piece({flags:#x}): {}", why(&error)));
         core.settle(&*port, self.session(), &subject, &mut told);
+        told
+    }
+
+    /// One piece from `side`, absorbed.
+    fn piece(&mut self, core: &mut Core, side: u32, flags: u32, bytes: &[u8]) {
+        let told = self.piece_told(core, side, flags, bytes);
         self.told.absorb(told);
     }
 
-    /// The member's answer on exchange 0: a head with `status`, then `pieces` as body, then (with `end`) its end.
+    /// The member's answer on the attempt's call exchange: a head with `status`, then `pieces` as body, then
+    /// (with `end`) its end.
     fn feed(&mut self, core: &mut Core, status: u16, pieces: &[&[u8]], end: bool) {
-        let mut head = Reply::new();
-        encode_upstream_head(&mut head, status, &[], None, None).expect("a head fits");
-        self.piece(core, p::FROM_UPSTREAM, p::P_HEAD, head.as_bytes());
-        for piece in pieces {
-            self.piece(core, p::FROM_UPSTREAM, p::P_BODY, piece);
-        }
-        if end {
-            self.piece(core, p::FROM_UPSTREAM, p::P_END, &[]);
+        for (flags, bytes) in answer_pieces(status, pieces, end) {
+            self.piece(core, p::FROM_UPSTREAM, flags, &bytes);
         }
     }
 
@@ -780,11 +853,14 @@ fn call_fs(
         Admit::Refuse(wait_s) => flight.exhausted(core, wait_s),
         Admit::Dial => {
             fs.dials += 1;
-            flight.upstream(core);
             if healthy {
+                flight.upstream(core);
                 flight.feed(core, 200, &[RESULT_JSON], true);
                 fs.cell.served();
             } else {
+                // A down server answers whatever the attempt asks first, the look at its tool list included:
+                // either way the attempt fails and core's walk, not the plane, answers the caller.
+                flight.upstream_down(core);
                 let before = flight.told.attempts;
                 flight.feed(core, 503, &[], false);
                 assert_eq!(

@@ -128,6 +128,12 @@ derives the trust state `Error`, which serves nothing. A fingerprint that
 moved derives a quarantine, and the call is refused before dispatch. In
 both cases the refusal is the signal, and the upstream's tool call never reaches the wire.
 
+The fetch is the call's own attempt. An upstream that is down, overloaded or refusing Busbar's
+credential fails that attempt exactly as it would fail the call: the breaker counts it, a failover
+pool moves to its next member, and a walk with no member left answers `503` with `-32030` (see
+[What a tripped upstream returns](/docs/mcp/#what-a-tripped-upstream-returns)). A tool list that was
+answered but cannot be verified is refused `502`.
+
 This is the same fail-closed floor a first-ever call takes: a server nobody has verified is verified
 before it can serve, not served on trust.
 
