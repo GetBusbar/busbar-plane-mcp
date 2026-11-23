@@ -1997,7 +1997,7 @@ fn x02_a_connect_required_refusal_is_answered_minus_32042_carrying_core_s_url_as
     }
 }
 
-/// The 1.5.5 `connections/*` verbs are no methods of the plane any more: core serves the consent at its own
+/// No `connections/*` verb is a method of the plane: core serves the consent at its own
 /// `/auth/connect`. Each is answered method-not-found, and nothing is asked of core.
 #[test]
 fn x02_no_connections_verb_is_served_core_owns_the_connection() {

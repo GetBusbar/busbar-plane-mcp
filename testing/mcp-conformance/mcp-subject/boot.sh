@@ -1512,7 +1512,7 @@ token to, and a made-up one would be refused."
   #      instead of the drift surfacing minutes later as a quarantine that reads like a scattering
   #      of unrelated scenario failures.
   #   2. A STAMPED LEDGER. The unattended trust sweep re-checks a registration when it has NEVER
-  #      been checked or when its `refresh_ttl:` (default 6h) lapses. Un-connected, every
+  #      been checked or when its re-check interval lapses. Un-connected, every
   #      registration was due on the sweep's FIRST 30-second tick — mid-battery, with the hostile
   #      seam peer armed in whatever mode the current test chose, so what the sweep observed (and
   #      therefore whether the whole seam family was quarantined mid-run) depended on which test the
@@ -1562,7 +1562,7 @@ with what the fixture actually serves: $view" ;;
     fi
   done
   [ -n "$connect_failed" ] || [ "$client_initialize" = 1 ] \
-    || say "   all $(echo "$connect_subjects" | wc -w | tr -d ' ') registrations connected and approved; next unattended re-check is refresh_ttl away"
+    || say "   all $(echo "$connect_subjects" | wc -w | tr -d ' ') registrations connected and approved; next unattended re-check is one re-check interval away"
 
   # The seam credential probe uses this boot's admitted token. Only the protected
   # local file carries its bytes; observations retain hashes and match counts.

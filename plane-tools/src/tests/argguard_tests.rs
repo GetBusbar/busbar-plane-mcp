@@ -667,7 +667,7 @@ fn pointer_tokens_are_escaped_so_a_key_cannot_forge_a_location() {
 }
 
 /// An address the connector destination guard refuses is refused in a tool argument too: the
-/// argument check used the 1.5.5 plaintext predicate, which misses these ranges. The zone forms
+/// argument check once used a narrower plaintext predicate, which misses these ranges. The zone forms
 /// are spelled `%25lo` as a URL carries them; the host reader percent-decodes to `%lo` and
 /// `host_ip` strips the zone before parsing.
 #[test]

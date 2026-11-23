@@ -77,20 +77,3 @@ fn a_registration_naming_a_library_entry_opens_on_plane_keys_alone() {
         },
     );
 }
-
-/// The inline form: the same registration with the connection written in place. Core takes `url`, `auth` and
-/// `tls` the same way (one resolver), so the plane's bag is the same shape as the library form's.
-#[test]
-fn an_inline_registration_hands_its_connection_to_core_like_an_entry() {
-    suites::migrate(
-        &busbar_plane_tools::PLUGIN,
-        br#"{"files": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"}}}"#,
-        FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(
-                br#"{"format": 2, "servers": {"files": {"core_upstream": true, "pin": {"mechanism": "unpinned"}, "url": "https://mcp.example.com/mcp"}}}"#,
-            ),
-            core_cfg: &[],
-        },
-    );
-}

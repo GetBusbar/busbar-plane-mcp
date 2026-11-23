@@ -20,63 +20,56 @@ and the caller's grants; the server's tool list is re-verified before a call (ve
 
 ## Config
 
-Canonical format 2 places registrations under `servers`. This image declares `/servers/*` to core.
+The `tools:` block is format 2 (`format: 2`, registrations under `servers`); a block with no `format`
+is refused. This image declares `/servers/*` to core.
 The authored registration carries core's `url` or `command: {argv, env?, cwd?, pin?}`, `tls`, `auth`,
 `upstream_credentials`, and optional boolean `allow_private` (default false). Core consumes these fields
 before validating or opening the plane. The remaining fields describe MCP protocol policy.
 There is no top-level core `upstreams:` section. `allow_private` is inapplicable to stdio;
 network permission applies only to that registration and never admits metadata or arbitrary tool URLs.
-A client identity is one secret reference containing the certificate chain and private key PEM;
-legacy separate certificate/key references refuse migration with bundle guidance.
+A client identity is one secret reference containing the certificate chain and private key PEM.
 
-The following describes the older input shape accepted for boot migration:
-
-
-- `tools:` (the section the plane declares): one entry per registered MCP server, keyed by its id,
-  and two reserved keys.
-  - `<id>.url` or `<id>.transport: stdio` with `command`, `args`, `env`, `cwd`: where the server is.
-  - `<id>.pin`: `cert_spki` or `mtls` authenticates the server's certificate key.
-    `local_program` identifies a host-launched stdio program as described below. `unpinned`
-    declares no authenticity root and cannot approve tools. `pinned_pubkey` is refused because
-    this build verifies no MCP manifest signature.
-  - `<id>.client_identity`: the 1.5.x spelling of busbar's client certificate (separate `cert` and
-    `key` references); the migration refuses it and names the current form, one secret reference
-    to the PEM chain and key at `tls.client_identity`.
-  - `<id>.tls`: this HTTPS server's TLS identity in core's upstream grammar
-    (`upstreams.<name>.tls`, the same keys on every plane): `pin_spki` (a list of SHA-256
-    SubjectPublicKeyInfo digests, any match passing, checked on top of chain/name/validity
-    verification, never instead of it), `trust` (a public PEM certificate bundle trusted for this
-    server only) and `client_identity` (one secret reference to the PEM chain and key busbar
-    presents). The migration hands them to core exactly as written; core validates them before boot
-    or reload publishes the registration. `ca_cert_pem` is the 1.5.x spelling of `trust` and a
-    `cert_spki`/`mtls` `pin.key` the 1.5.x spelling of one `pin_spki` entry: both are moved there,
-    and writing a value in both spellings is refused. Plaintext HTTP and stdio reject `tls:` rather
-    than silently ignoring it. An absent `tls:` keeps existing trust unchanged.
-    The bundle does not widen the destination policy or another server's trust. Changing it on reload
-    changes new connections; retained work keeps its previous generation's scoped trust until it ends.
-  - `<id>.tools_allow`, `prompts_allow`, `resources_allow`, `resource_templates_allow`: what it may
+- `tools.servers.<id>`: one entry per registered MCP server, keyed by its id.
+  - `pin.mechanism`: `cert_spki` or `mtls` authenticates the server's certificate key, which is
+    pinned in `tls.pin_spki` (a `pin.key` beside them is refused). `local_program` identifies a
+    host-launched stdio program as described below. `unpinned` declares no authenticity root and
+    cannot approve tools. `pinned_pubkey` is refused because this build verifies no MCP manifest
+    signature.
+  - `tls`: this HTTPS server's TLS identity in core's upstream grammar (the same keys on every
+    plane): `pin_spki` (a list of SHA-256 SubjectPublicKeyInfo digests, any match passing, checked
+    on top of chain/name/validity verification, never instead of it), `trust` (a public PEM
+    certificate bundle trusted for this server only) and `client_identity` (one secret reference to
+    the PEM chain and key busbar presents). Core validates them before boot or reload publishes the
+    registration. Plaintext HTTP and stdio reject `tls:` rather than silently ignoring it. An absent
+    `tls:` keeps existing trust unchanged. The bundle does not widen the destination policy or
+    another server's trust. Changing it on reload changes new connections; retained work keeps its
+    previous generation's scoped trust until it ends.
+  - `tools_allow`, `prompts_allow`, `resources_allow`, `resource_templates_allow`: what it may
     publish.
-  - `<id>.provider`: the name of a `providers:` library entry with `protocol: mcp` (or no protocol), which
-    supplies the connection (url or command, `auth`, `tls`); the registration keeps `pin` and `tools_allow`.
-    The exchange, its resource indicator (`token_exchange`, `aud`) and any OAuth binding are the entry's `auth`,
-    not registration keys; an older registration that writes them is converted at boot migration.
-  - `<id>.verify_ttl`, `timeout`, `grants`,
-    `max_input_required_rounds`, `max_caller_ask_rounds`, `sampling_bounds`,
-    `upstream_credentials`, `hooks`: the per-server rules.
-  - Private destinations: per-registration `allow_private` is a core-owned boolean, absent = false. A host a tool argument names is always judged strictly:
-    it is never admitted to a private, loopback or cloud-metadata address. `token_exchange.token_url`
-    is `https://`, or `http://` to a loopback host only.
-  - `tools.hooks`: hooks attached to every server; `tools.upstream_credentials: own`: the default
-    credential mode. `passthrough` is refused both here and per server: upstream access must use
-    the server's own credential or its configured token exchange.
-- `mcp:` (owned beside it, and it selects the plane on its own): the endpoint block.
-  - `canonical_uri`: the endpoint's RFC 8707 resource URI (its path is `/mcp`).
-  - `authorization_servers`: the issuers that may mint tokens for it (optional; empty is no refusal, a malformed entry is).
+  - `provider`: the name of a `providers:` library entry with `protocol: mcp` (or no protocol), which
+    supplies the connection (url or command, `auth`, `tls`); the registration keeps `pin` and
+    `tools_allow`. The exchange, its resource indicator and any OAuth binding are the entry's `auth`,
+    not registration keys.
+  - `verify_ttl`, `timeout`, `grants`, `max_input_required_rounds`, `max_caller_ask_rounds`,
+    `sampling_bounds`, `upstream_credentials`, `hooks`: the per-server rules.
+  - Private destinations: per-registration `allow_private` is a core-owned boolean, absent = false. A
+    host a tool argument names is always judged strictly: it is never admitted to a private, loopback
+    or cloud-metadata address.
+- `tools.hooks`: hooks attached to every server; `tools.upstream_credentials: own`: the default
+  credential mode. `passthrough` is refused both here and per server: upstream access must use the
+  server's own credential or its configured token exchange.
+- `tools.resource`: the endpoint's protected-resource facts.
+  - `authorization_servers`: the issuers that may mint tokens for it (optional; empty is no refusal,
+    a malformed entry is).
   - `scopes_supported`: advisory scopes for the metadata document.
-  - `allowed_origins`: browser origins admitted; exact entries only, loopback is not implicit (list `http://localhost:PORT`).
+  - `allowed_origins`: browser origins admitted; exact entries only, loopback is not implicit (list
+    `http://localhost:PORT`).
+- The endpoint's audience is core's: `tools.routes.<id>.audience` on the routes a caller's credential
+  is presented on. A `canonical_uri` written beside the block or inside `resource` is settled onto
+  those routes and written back there.
 
-An unknown key in either section is refused. `validate` judges both; a reload judges `mcp:` again
-and refuses a malformed one, but keeps the endpoint `open` read.
+An unknown key is refused. `validate` judges the block; a reload judges it again and refuses a
+malformed one.
 
 
 ### MCP Apps gateway
@@ -200,4 +193,4 @@ cargo test --workspace --locked
 
 Apache-2.0. See [LICENSE](LICENSE).
 
-Canonical TLS identity example: `tls: {client_identity: {module: file, settings: {path: /run/secrets/client.pem}}}`. The referenced file contains both certificate chain and private key PEM. Split-identity migration refusal leaves the authored source unchanged; combine the PEM material under operator custody and update the reference before retrying.
+Canonical TLS identity example: `tls: {client_identity: {module: file, settings: {path: /run/secrets/client.pem}}}`. The referenced file contains both certificate chain and private key PEM.

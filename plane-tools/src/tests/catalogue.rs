@@ -236,10 +236,9 @@ fn uri_template_matches_overlapping_literal_suffixes() {
 fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
     const APPS: &[u8] = br#"{
       "fs": {
-        "url": "https://mcp.example/fs",
+        "core_upstream": true,
         "pin": {"mechanism": "unpinned"},
         "upstream_credentials": "connection",
-        "oauth": {"issuer":"https://issuer.test", "resource":"https://mcp.example/fs", "client_id":"public", "redirect_uri":"https://client.test/cb", "authorization_endpoint":"https://issuer.test/authorize", "token_endpoint":"https://issuer.test/token"},
         "apps": {"enabled": true, "resources": {"ui://dash/index.html": {"ui": {}}}},
         "tools_allow": {
           "dash": {"schema_hash": "sha256:aa", "meta": {"ui": {"resourceUri": "ui://dash/index.html", "visibility": ["app"]}}},
@@ -258,7 +257,11 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
     .unwrap();
     apps["fs"]["tools_allow"]["dash"]["schema_hash"] =
         busbar_contract::json::Value::from(hash.as_str());
-    let c = Catalogue::build(1, &crate::tests::core_migration::grammar(&apps).unwrap());
+    // The member as core hands it over: its endpoint and consent registration are core's.
+    let cfg: crate::tools_config::ToolsCfg =
+        busbar_contract::json::parse_foreign(&busbar_contract::json::to_vec(&apps).unwrap())
+            .unwrap();
+    let c = Catalogue::build(1, &cfg);
     let listed = |app_sees: bool, hide_dash: bool| {
         names(
             &read(c.tools_list_seen(

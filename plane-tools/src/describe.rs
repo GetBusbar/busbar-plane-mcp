@@ -332,10 +332,11 @@ pub(crate) const METRIC_WORDS: &[(&str, &str)] = &[
     ("noun.members", "servers"),
 ];
 
-/// `D_ADOPTS_ROOT`: the 1.5.5 roots core's migrate moves into this plane's block, `(from, into)`. The
-/// documented `mcp:` block lands at the reserved key `tools.endpoint` ([`crate::migrate::ENDPOINT_KEY`]).
-pub(crate) const ADOPTED_ROOTS: &[(&str, &str)] = &[("mcp", crate::migrate::ENDPOINT_KEY)];
+/// `D_ADOPTS_ROOT`, `(from, into)`. Kept only so describe stays byte-identical until the ABI change that drops
+/// the row: 1.5.5 had no `mcp:` root, and the plane no longer reads an `endpoint` key (a format-2 bag that holds
+/// one is refused as an unknown key).
+pub(crate) const ADOPTED_ROOTS: &[(&str, &str)] = &[("mcp", "endpoint")];
 
-/// The routes a caller's credential is presented on: core binds the adopted `canonical_uri` to each of them
-/// as `tools.routes.<id>.audience` (D6), the audience every one of them was judged under before.
+/// The routes a caller's credential is presented on: a written `canonical_uri` is settled onto each of them
+/// as `tools.routes.<id>.audience` (D6), the audience core judges each of them under.
 pub(crate) const AUDIENCE_ROUTES: &[u32] = &[id::MCP, id::TASK_RUN, id::LINE];

@@ -430,7 +430,7 @@ mod line;
     )
 )]
 mod link;
-/// `open` is the plane's migration: older settings converted, core config handed over.
+/// `open` judges the settings bag (format 2) and hands back its normalized form.
 mod migrate;
 // busbar:request-path
 #[cfg_attr(
@@ -851,7 +851,7 @@ fn generation_of(bag: &[u8]) -> u64 {
 }
 
 impl Open for Mcp {
-    /// The bag is judged and, if older, converted on every load path (boot, reload, admin install).
+    /// The bag is judged on every load path (boot, reload, admin install).
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let (settled, generation) =
             config.with(|bag| migrate::settle(bag).map(|s| (s, generation_of(bag))))?;
@@ -876,7 +876,7 @@ impl Open for Mcp {
         })
     }
 
-    /// Core's canonical settings and the core config an older bag held (round 31).
+    /// Core's canonical settings and the core config the settled bag holds (round 31).
     fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
         let Some(c) = &self.converted else {
             return Ok(());

@@ -29,8 +29,7 @@
 //! and `x02_no_connections_verb_is_served_core_owns_the_connection`, `plane-tools/src/tests/core_connections.rs`, and
 //! `plane-tools/src/tests/tools_grammar.rs` `per_user_connection_settings_never_degrade_to_shared_authorization`.
 //! The consent registration (issuer, endpoints, the token-exchange exclusion) is core's since the auth switchover
-//! and opaque to the plane: its HTTPS rule is proven through core's conversion at `tools_grammar.rs`
-//! `c11_a_connection_consent_registration_that_is_not_https_is_refused_by_core`.
+//! and opaque to the plane: its HTTPS rule is core's to prove.
 //! Here: [`c11_a_connection_registration_that_is_not_https_never_opens`],
 //! [`c11_b_no_connection_is_begun_through_the_plane`] and
 //! [`c11_c_the_caller_is_handed_core_s_connect_address_and_no_pkce_material`].
@@ -126,9 +125,7 @@ const CONFIG: &[u8] = br#"{"format": 2, "servers": {
 
 /// A registration bound to each caller's own upstream connection, as core hands it to the plane since the auth
 /// switchover: `{scheme}` is the MCP endpoint's scheme. The consent registration is core's `auth.connection`,
-/// opaque to the plane (it neither reads nor judges the issuer); its HTTPS rule is core's, proven through core's
-/// conversion at `plane-tools/src/tests/tools_grammar.rs`
-/// `c11_a_connection_consent_registration_that_is_not_https_is_refused_by_core`.
+/// opaque to the plane (it neither reads nor judges the issuer); its HTTPS rule is core's.
 fn connection_config(scheme: &str) -> Vec<u8> {
     let config = json!({"format": 2, "servers": {"web": {
         "core_upstream": true,
@@ -944,8 +941,7 @@ fn c10_a_wildcard_caller_is_down_scoped_to_the_one_tool_it_called() {
 
 /// A connection-bound registration whose MCP endpoint is plain HTTP never opens; the same registration over
 /// HTTPS does. The issuer's half of the rule is core's since the auth switchover (the plane holds core's consent
-/// registration opaque and never reads its issuer): proven through core's conversion at
-/// `plane-tools/src/tests/tools_grammar.rs` `c11_a_connection_consent_registration_that_is_not_https_is_refused_by_core`.
+/// registration opaque and never reads its issuer).
 #[test]
 fn c11_a_connection_registration_that_is_not_https_never_opens() {
     let core = Core::new();
@@ -959,7 +955,7 @@ fn c11_a_connection_registration_that_is_not_https_never_opens() {
 }
 
 /// A caller's connection is begun only at core (its own `/auth/connect`, bound to the verified subject that
-/// visits it): none of the 1.5.5 `connections/*` verbs is a method of the plane any more, so no caller can begin,
+/// visits it): no `connections/*` verb is a method of the plane, so no caller can begin,
 /// complete or refresh a connection through the plane, and nothing is asked of core (a CONNECT the plane stated
 /// is an unserved intent and fails the flow).
 #[test]

@@ -19,10 +19,6 @@ use busbar_plugin_test::suites::{self, MigrateExpect, Pair, PlaneCase, PlaneIn};
 /// refuses a config that already holds them, so the plane's CONFIG never carries them back.
 const CANONICAL: &[u8] = br#"{"format": 2, "servers": {"files": {"pin": {"mechanism": "cert_spki"}, "core_upstream": true}}}"#;
 
-/// What an operator wrote in 1.5.x: the `tools:` section, a registration carrying url and pin.
-const OLDER: &[u8] = br#"{"files": {"url": "https://mcp.example.com/mcp",
-    "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}"#;
-
 /// Retired discovery id stays unserved by the plane; the endpoint keeps its id.
 const RETIRED_DISCOVERY_ROUTE: u32 = 1;
 const ROUTE_MCP: u32 = 2;
@@ -130,44 +126,21 @@ fn a_canonical_bag_opens_with_nothing_to_write_back() {
 }
 
 #[test]
-fn an_older_bag_converts_and_hands_its_url_to_core() {
-    suites::migrate(
-        &busbar_plane_tools::PLUGIN,
-        OLDER,
-        FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(
-                br#"{"format": 2, "servers": {"files": {"core_upstream": true, "pin": {"mechanism": "cert_spki"}, "url": "https://mcp.example.com/mcp", "tls": {"pin_spki": ["sha256:AAAA"]}}}}"#,
-            ),
-            core_cfg: &[],
-        },
-    );
-}
-
-/// Core carries 1.5.x first: its migration converts the legacy registration into this `auth` form.
-/// Core is handed the exchange unchanged, the reference written back as the operator wrote it,
-/// and the plane keeps only that the member exchanges its token.
-#[test]
-fn an_older_token_exchange_registration_hands_its_exchange_to_core() {
-    suites::migrate(
-        &busbar_plane_tools::PLUGIN,
-        br#"{"fs": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"},
-            "auth": {"token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}, "resource": "https://mcp.example.com"}}}}"#,
-        FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(
-                br#"{"format": 2, "servers": {"fs": {"core_upstream": true, "exchanges_token": true, "pin": {"mechanism": "unpinned"}, "url": "https://mcp.example.com/mcp", "auth": {"token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}, "resource": "https://mcp.example.com"}}}}}"#,
-            ),
-            core_cfg: &[],
-        },
-    );
-}
-
-#[test]
 fn settings_newer_than_the_plugin_are_refused() {
     suites::migrate(
         &busbar_plane_tools::PLUGIN,
         br#"{"format": 3, "servers": {}}"#,
+        FakeNeeds::new(),
+        MigrateExpect::Refused(refused::R_VERSION),
+    );
+}
+
+/// There is no earlier settings shape: registrations with no `format` marker are refused, nothing written.
+#[test]
+fn settings_without_a_format_are_refused() {
+    suites::migrate(
+        &busbar_plane_tools::PLUGIN,
+        br#"{"files": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"}}}"#,
         FakeNeeds::new(),
         MigrateExpect::Refused(refused::R_VERSION),
     );
