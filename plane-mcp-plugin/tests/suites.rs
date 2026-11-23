@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The kind's conformance (IF section 14, through `busbar-plugin-test` only, no unsafe): the plane suite over the
-//! plugin's own static, with the cases its generic driver serves (the open discovery document, a listing the
+//! plugin's own static, with the cases its generic driver serves (an unserved reserved route, a listing the
 //! caller's grants decide, a notification, a message that is not JSON); the migrate suite (round 31: `open` is
 //! the migration, keyed on the plane's own `format` marker); and C-ERRORS' plane arm. The flows that need
 //! caller-scoped records, the trust book, COMMIT or CONNECT are `tests/flows.rs`.
@@ -23,8 +23,8 @@ const CANONICAL: &[u8] = br#"{"format": 2, "servers": {"files": {"pin": {"mechan
 const OLDER: &[u8] = br#"{"files": {"url": "https://mcp.example.com/mcp",
     "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}"#;
 
-/// `describe::id`: the open discovery document and the endpoint.
-const ROUTE_METADATA: u32 = 1;
+/// Retired discovery id stays unserved by the plane; the endpoint keeps its id.
+const RETIRED_DISCOVERY_ROUTE: u32 = 1;
 const ROUTE_MCP: u32 = 2;
 
 fn headers() -> [Pair<'static>; 2] {
@@ -74,17 +74,11 @@ fn the_plane_suite() {
     let heads = headers();
     let cases = [
         PlaneCase {
-            req: arrival(
-                ROUTE_METADATA,
-                "GET",
-                "/.well-known/oauth-protected-resource/mcp",
-                AUTH_PUBLIC,
-                &heads,
-            ),
+            req: arrival(RETIRED_DISCOVERY_ROUTE, "GET", "/mcp", AUTH_PUBLIC, &heads),
             body: b"",
             upstream: &[],
             lookups: &[],
-            expect_status: 200,
+            expect_status: 501,
         },
         PlaneCase {
             req: arrival(ROUTE_MCP, "POST", "/mcp", AUTH_PRINCIPAL, &heads),
@@ -144,16 +138,15 @@ fn an_older_bag_converts_and_hands_its_url_to_core() {
     );
 }
 
-/// A 1.5.x registration bound to the token exchange (busbar's own subject token, a secret reference, and `aud`
-/// as the resource): core is handed the exchange as the member's `auth`, the reference written back as the
-/// operator wrote it, and the plane keeps only that the member exchanges its token.
+/// Core carries 1.5.x first: its migration converts the legacy registration into this `auth` form.
+/// Core is handed the exchange unchanged, the reference written back as the operator wrote it,
+/// and the plane keeps only that the member exchanges its token.
 #[test]
 fn an_older_token_exchange_registration_hands_its_exchange_to_core() {
     suites::migrate(
         &busbar_plane_mcp::PLUGIN,
         br#"{"fs": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"},
-            "aud": "https://mcp.example.com",
-            "token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}}}}"#,
+            "auth": {"token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}, "resource": "https://mcp.example.com"}}}}"#,
         FakeNeeds::new(),
         MigrateExpect::Settled {
             config: Some(

@@ -271,10 +271,10 @@ impl Carriers {
                 let grants = sub.grants.clone();
                 let admit =
                     move |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
-                let held_hidden = sub.hidden.clone();
+                let held_hidden = &sub.hidden;
                 let hides = |entry: &crate::catalogue::ToolEntry| {
                     hidden(entry)
-                        || held_hidden.contains(&(entry.server.to_string(), entry.tool.clone()))
+                        || held_hidden.contains(&entry.key() as &dyn crate::catalogue::ToolPair)
                 };
                 let standing = sub.standing.clone();
                 match sub

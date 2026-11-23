@@ -668,20 +668,21 @@ fn selected_channel(
     out: &mut impl Writer,
 ) -> Result<(), Fail> {
     let member = target.upstream.get();
-    let expected = s
-        .listing_member()
-        .or_else(|| {
-            s.apps
-                .as_ref()
-                .and_then(|a| a.mapping.as_ref())
-                .map(|mapping| mapping.server.clone())
-        })
-        .or_else(|| {
-            s.admitted
-                .as_ref()
-                .map(|admitted| admitted.entry.server.to_string())
-        });
-    if expected.as_deref() != Some(member)
+    let expected = s.listing_member().or_else(|| {
+        s.apps
+            .as_ref()
+            .and_then(|a| a.mapping.as_ref())
+            .map(|mapping| mapping.server.clone())
+    });
+    // The admitted call's member is compared in place: the last of the three it may be.
+    let selected = match expected {
+        Some(expected) => expected == member,
+        None => s
+            .admitted
+            .as_ref()
+            .is_some_and(|admitted| *admitted.entry.server == *member),
+    };
+    if !selected
         || !section
             .servers
             .get(member)
@@ -796,11 +797,6 @@ impl Plane for Mcp {
         call.wall_ns = h.now_ns();
         call.now = call.wall_ns / 1_000_000_000;
         match req.route {
-            route::METADATA => {
-                let doc = self.protected_resource();
-                wire::respond(out, 200, "application/json", &doc)?;
-                return Ok(call);
-            }
             route::MCP | route::LINE => {}
             route::ADMIN_CONNECT | route::ADMIN_CHANGES | route::ADMIN_HEALTH => {
                 return self.admin_request(req, call, out);
@@ -1062,7 +1058,7 @@ impl Plane for Mcp {
         let look = s.look.as_ref().filter(|look| look.step == LookStep::Due);
         let mut trust = |entry: &ToolEntry| {
             let verdict = trusted
-                .get(&(entry.server.to_string(), entry.tool.clone()))
+                .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                 .copied()
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
             let on_look =
@@ -1371,12 +1367,12 @@ fn refusal_of(bytes: &[u8]) -> (u32, String) {
             if let Ok((head, text)) = rec.pod_tail::<RefusalRec>() {
                 return (
                     head.status.clamp(400, 599),
-                    crate::cold::text(&String::from_utf8_lossy(text)),
+                    crate::cold::owned!("{}", String::from_utf8_lossy(text)),
                 );
             }
         }
     }
-    (503, crate::cold::text("the request could not be served"))
+    (503, crate::cold::owned!("the request could not be served"))
 }
 
 impl Mcp {
@@ -1577,7 +1573,7 @@ impl Mcp {
         s.pages = admin::Pages::default();
         s.listing_url = url;
         s.listing_scope = None;
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+        if def.exchanges_token {
             let mut scope = String::new();
             crate::tool_scope::registration_scope(member, def, &mut scope);
             out.put_text(tag::UP_SCOPE, &scope)?;
@@ -1685,7 +1681,7 @@ impl Mcp {
                 s.failed = true;
                 return self.listing_done(
                     s,
-                    Sighting::Failed(crate::cold::text("the upstream head carried no status")),
+                    Sighting::Failed(crate::cold::owned!("the upstream head carried no status")),
                     out,
                 );
             };
@@ -1700,7 +1696,7 @@ impl Mcp {
             s.failed = true;
             return self.listing_done(
                 s,
-                Sighting::Failed(crate::cold::text("the exchange with the member failed")),
+                Sighting::Failed(crate::cold::owned!("the exchange with the member failed")),
                 out,
             );
         }
@@ -1709,8 +1705,8 @@ impl Mcp {
                 s.failed = true;
                 return self.listing_done(
                     s,
-                    Sighting::Failed(crate::cold::text(
-                        "the member's answer is larger than this deployment reads",
+                    Sighting::Failed(crate::cold::owned!(
+                        "the member's answer is larger than this deployment reads"
                     )),
                     out,
                 );
@@ -1749,7 +1745,7 @@ impl Mcp {
                 sighting
             }
             Some((_, None)) => {
-                Sighting::Failed(crate::cold::text("a tool digest is not a sha256 digest"))
+                Sighting::Failed(crate::cold::owned!("a tool digest is not a sha256 digest"))
             }
             None => sighting,
         };
@@ -1813,7 +1809,7 @@ impl Mcp {
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
         // The scope this call asks the member's token for (round 22): derived, never configured.
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+        if def.exchanges_token {
             let mut scope = s.up_scope.take().unwrap_or_default();
             crate::tool_scope::caller_downscope(
                 &self.catalogue,
@@ -1863,7 +1859,7 @@ impl Mcp {
         s.pages = admin::Pages::default();
         s.listing_url = crate::cold::text(url);
         s.listing_scope = None;
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+        if def.exchanges_token {
             let mut scope = String::new();
             crate::tool_scope::caller_downscope(
                 &self.catalogue,
@@ -1910,10 +1906,10 @@ impl Mcp {
                 look.step = LookStep::Judging;
                 return Ok(());
             }
-            Some((_, None)) => crate::cold::text("a tool digest is not a sha256 digest"),
+            Some((_, None)) => crate::cold::owned!("a tool digest is not a sha256 digest"),
             None => match sighting {
                 Sighting::Failed(reason) => reason.clone(),
-                _ => crate::cold::text("the server answered no tool list"),
+                _ => crate::cold::owned!("the server answered no tool list"),
             },
         };
         look.step = LookStep::Done;
@@ -1938,7 +1934,7 @@ impl Mcp {
             .as_ref()
             .map(|look| look.base.clone())
             .unwrap_or_default();
-        let member = admitted.entry.server.to_string();
+        let member = &*admitted.entry.server;
         let built = member_def(self, &member, &base)
             .and_then(|(def, url)| Some((def, self.template(s, &admitted, &member, def, &url)?)));
         let Some((def, template)) = built else {
@@ -2003,22 +1999,6 @@ impl Mcp {
         Ok(call)
     }
 
-    /// The RFC 9728 protected-resource document: the resource is the public URL's endpoint.
-    fn protected_resource(&self) -> Vec<u8> {
-        let resource = self.public_url.as_deref().map(|base| {
-            crate::cold::owned!(
-                "{}{}",
-                base.trim_end_matches('/'),
-                crate::tool_claims::DEFAULT_MOUNT
-            )
-        });
-        crate::cold::protected_resource_body(
-            resource.as_deref(),
-            &self.resource.authorization_servers,
-            &self.resource.scopes_supported,
-        )
-    }
-
     /// The projection a hook screens a `tools/call` on: size facts and the conversation (`RQ_PROJECT`).
     fn project(&self, call: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(Disposition::Request { row, .. }) = &call.disposition else {
@@ -2072,12 +2052,7 @@ impl Mcp {
                 // A member bound to the token exchange states the scope its caller may reach: every tool
                 // of the member the caller is granted.
                 let def = self.section.servers.get(&*entry.server);
-                if def.is_some_and(|d| {
-                    crate::tool_scope::exchanges(
-                        d,
-                        self.section.effective_upstream_credentials(&entry.server),
-                    )
-                }) {
+                if def.is_some_and(|d| d.exchanges_token) {
                     for twin in self.catalogue.tools_of(&entry.server) {
                         call.ask_grant(out, SCOPE_TOOL, &twin.namespaced)?;
                     }
@@ -2371,7 +2346,7 @@ impl Mcp {
             403,
             &id,
             crate::codec::CODE_REFUSED,
-            crate::cold::text(why),
+            crate::cold::owned!("{why}"),
             None,
         );
         s.refuse(out, &refusal)
@@ -2422,7 +2397,7 @@ impl Mcp {
         let approved = self
             .catalogue
             .tool(&mapping.tool)
-            .and_then(|e| s.trusted.get(&(e.server.to_string(), e.tool.clone())))
+            .and_then(|e| s.trusted.get(&e.key() as &dyn crate::catalogue::ToolPair))
             == Some(&u64::from(plane::DISTRUST_NONE));
         let enabled = self.section.servers.get(&mapping.server).is_some_and(|d| {
             crate::apps_flow::profile_of(s.params.as_ref())
@@ -2687,7 +2662,7 @@ impl Mcp {
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
             let hidden = |entry: &ToolEntry| {
                 s.trusted
-                    .get(&(entry.server.to_string(), entry.tool.clone()))
+                    .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                     .is_some_and(|verdict| admin::hides(*verdict))
             };
             // A host that renders MCP Apps is listed the tools only its apps call (it keeps them from the model).
@@ -2753,7 +2728,7 @@ impl Mcp {
         let mut looked: Option<Look> = None;
         let mut trust = |entry: &ToolEntry| {
             let verdict = trusted
-                .get(&(entry.server.to_string(), entry.tool.clone()))
+                .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                 .copied()
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
             let due = verdict == u64::from(plane::DISTRUST_UNSIGHTED)
@@ -3252,8 +3227,8 @@ impl Mcp {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
-        let member = admitted.entry.server.to_string();
-        let def = self.section.servers.get(&member);
+        let member = &*admitted.entry.server;
+        let def = self.section.servers.get(member);
         let exchange = child
             .work
             .clone()
@@ -3556,7 +3531,7 @@ impl Mcp {
         if s.listing_member().is_some() && flags & plane::P_ERROR != 0 {
             return self.listing_done(
                 s,
-                Sighting::Failed(crate::cold::text("the member's channel failed")),
+                Sighting::Failed(crate::cold::owned!("the member's channel failed")),
                 out,
             );
         }
@@ -3678,7 +3653,7 @@ impl Mcp {
             // Refused on the child's input, which goes on to its answer: the ask has nowhere to go.
             let refusal = if over_cap {
                 let why = crate::call::AskRefusal::RoundCapExceeded {
-                    server: admitted.entry.server.to_string(),
+                    server: crate::cold::owned!("{}", admitted.entry.server),
                     cap,
                 };
                 crate::client::peer::refused(
@@ -3930,10 +3905,9 @@ impl Mcp {
         round: u32,
         child: Option<crate::ask::ChildLeg>,
     ) -> Result<String, crate::call::AskRefusal> {
-        let server = admitted.entry.server.to_string();
         let task_mode = s.task.is_some();
         let leg = crate::ask::UpstreamLeg {
-            member: server.clone(),
+            member: admitted.entry.server.to_string(),
             state: result.at("/requestState"),
             round: round.saturating_add(1),
             child,
@@ -3966,7 +3940,7 @@ impl Mcp {
         let state = crate::ask::relay_state_for(bind, &admitted.sent_digest, &leg, ttl, &mut seal);
         s.minted.extend(seal.minted);
         state.ok_or_else(|| crate::call::AskRefusal::Malformed {
-            server,
+            server: crate::cold::owned!("{}", admitted.entry.server),
             reason: "the ask state could not be minted".into(),
         })
     }

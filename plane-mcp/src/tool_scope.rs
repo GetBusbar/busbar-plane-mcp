@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE SCOPE A `token_exchange:` REGISTRATION'S TOKEN IS ASKED FOR: derived, never configured — a configured scope list would be a second
+//! The request scope: derived, never configured — a configured scope list would be a second
 //! statement of what a caller may reach, and the wider would win.
 //!
 //! * [`caller_downscope`]: a relayed call's — exactly the tools the CALLER is granted on the
@@ -15,8 +15,8 @@
 //!
 //! Both are sorted and deduplicated, so one grant asks for one scope string every time (an exchange
 //! whose request varied by iteration order could neither be cached nor compared). The plane states
-//! the scope on the request it hands the host (`abi::auth::SCOPE_REQUEST_FIELD`); the host carries
-//! it into the member binding's auth call and the wire never sees it.
+//! the scope on the request it hands the host; the host applies it to the member binding and the
+//! wire never sees it. Core's registration marker decides which requests need these facts.
 
 use crate::catalogue::Catalogue;
 use crate::tools_config::{McpServerDefCfg, NAMESPACE_SEP};
@@ -131,18 +131,6 @@ pub fn registration_scope(server: &str, def: &McpServerDefCfg, out: &mut String)
         }
         out.push_str(scope.name);
     }
-}
-
-/// Whether the registration `def` is bound to the token exchange: it states a `token_exchange:`
-/// block and its credentials are not the caller's (a `passthrough` registration lends the caller's
-/// own; the grammar refuses the two together).
-#[must_use]
-pub fn exchanges(
-    def: &McpServerDefCfg,
-    upstream: Option<busbar_contract::config::UpstreamCreds>,
-) -> bool {
-    (def.token_exchange.is_some() || def.exchanges_token)
-        && upstream != Some(busbar_contract::config::UpstreamCreds::Passthrough)
 }
 
 /// [`caller_downscope`] as text, for the tests.

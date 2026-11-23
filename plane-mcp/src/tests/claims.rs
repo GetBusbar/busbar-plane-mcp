@@ -2,7 +2,10 @@
 //! implementation and nothing else; still a direct child module, so `use super::*` reaches
 //! the private items it always did.
 
-use super::{DEFAULT_METADATA, DEFAULT_MOUNT};
+use super::DEFAULT_MOUNT;
+
+// Core owns this discovery path; retain the codec oracle only in tests.
+const DEFAULT_METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
 
 /// The default mount is the codec's own, and the discovery path is composed from it by the
 /// codec's own composer.
