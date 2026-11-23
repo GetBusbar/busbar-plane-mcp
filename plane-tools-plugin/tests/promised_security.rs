@@ -1300,6 +1300,20 @@ fn c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_j
         &mut core,
         br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
     );
+    // Verify-on-call (docs/mcp.md): the child is asked for its live tool list after the handshake and before
+    // anything of the call is written; the trust book serves the tool, so the call follows.
+    let (_, listing) = flight
+        .told
+        .sent
+        .last()
+        .expect("the look at the child's tools");
+    let listing: Value = busbar_contract::json::parse(listing).expect("the look is JSON");
+    assert_eq!(listing["method"], "tools/list", "{listing}");
+    assert_eq!(listing["id"], "3.1", "{listing}");
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"3.1","result":{"tools":[]}}"#,
+    );
     let (_, call) = flight.told.sent.last().expect("the call is written");
     let call: Value = busbar_contract::json::parse(call).expect("the call is JSON");
     assert_eq!(call["method"], "tools/call", "{call}");
