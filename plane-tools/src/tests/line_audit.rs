@@ -44,3 +44,14 @@ fn the_set_level_refusal_does_not_deny_the_session_revision_has_it() {
     assert!(!message.contains("this revision has no"), "{message}");
     assert!(message.contains("params._meta"), "{message}");
 }
+
+#[test]
+fn a_cancellation_only_changes_state_for_a_valid_notification() {
+    for cancel in [
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"reason":7}}),
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","id":5,"params":{"requestId":3}}),
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","result":{},"params":{"requestId":3}}),
+    ] {
+        assert_eq!(cancelled(Revision::R2025_11_25, &cancel), None);
+    }
+}
