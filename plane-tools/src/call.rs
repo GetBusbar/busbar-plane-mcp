@@ -1336,7 +1336,7 @@ impl Found {
     /// `event` (one of `text`'s events, or none) located in `text`, borrowing nothing from it.
     fn of(text: &str, event: Option<Cow<'_, str>>) -> Self {
         match event {
-            None => Found::Nothing,
+            None | Some(Cow::Borrowed("")) => Found::Nothing,
             Some(Cow::Owned(joined)) => Found::Joined(joined),
             Some(Cow::Borrowed(data)) => {
                 let start = (data.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
