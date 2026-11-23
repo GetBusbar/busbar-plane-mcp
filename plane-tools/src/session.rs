@@ -2548,16 +2548,19 @@ impl Mcp {
             // The state is unknown, spent or expired: no hit leaves the placeholder, which opens to nothing.
             s.loaded = s.loaded.take().map(|(id, _)| (id, placeholder_state()));
         }
+        let task_outcome = committed
+            .filter(|done| done.status == 0)
+            .map(|done| done.outcome);
         // A task this session runs, its call out: the runner's clock, its read of the task, its settle.
         if s.task.as_ref().is_some_and(|t| t.live) {
+            if flags & plane::P_COMMITTED != 0 {
+                return self.task_settled(s, out, task_outcome);
+            }
             if flags & plane::P_TIMER != 0 {
                 return self.task_tick(h, s, out);
             }
             if flags & plane::P_LOOKUP != 0 {
                 return self.task_tick_read(h, s, out);
-            }
-            if flags & plane::P_COMMITTED != 0 {
-                return self.task_settled(s, out);
             }
             return Ok(());
         }
@@ -2566,12 +2569,7 @@ impl Mcp {
         }
         match s.stage {
             Stage::TaskRead => self.task_read_done(s, out),
-            Stage::TaskCommit => self.task_committed(
-                h,
-                s,
-                committed.map(|done| done.outcome == commit::APPLIED),
-                out,
-            ),
+            Stage::TaskCommit => self.task_committed(h, s, task_outcome, out),
             Stage::Gathering => self.evaluate(h, s, out),
             Stage::Redeeming {
                 prompt,

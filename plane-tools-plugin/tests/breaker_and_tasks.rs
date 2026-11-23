@@ -139,13 +139,14 @@ struct Told {
     body: Vec<u8>,
     forward: bool,
     member: Option<String>,
-    lookups: Vec<(u32, Vec<u8>)>,
+    lookups: Vec<(u32, u32, Vec<u8>)>,
     stores: Vec<(u32, Vec<u8>, Vec<u8>)>,
     deletes: Vec<(u32, Vec<u8>)>,
     entitles: Vec<(u32, String)>,
     judges: Vec<(u32, String)>,
     trusts: Vec<u32>,
     commits: Vec<(u32, Vec<Op>)>,
+    audits: Vec<(u32, String)>,
     detached: bool,
     woken: bool,
     finished: bool,
@@ -171,7 +172,9 @@ impl Told {
             {
                 self.member = Some(member.to_owned());
             }
-            PlaneOut::Lookup { flags, key, .. } => self.lookups.push((flags, key.to_vec())),
+            PlaneOut::Lookup { flags, limit, key } => {
+                self.lookups.push((flags, limit, key.to_vec()));
+            }
             PlaneOut::Store {
                 flags, key, value, ..
             } => self.stores.push((flags, key.to_vec(), value.to_vec())),
@@ -180,6 +183,11 @@ impl Told {
             PlaneOut::Judge { check, dest, .. } => self.judges.push((check, dest.to_owned())),
             PlaneOut::Trust { check, .. } => self.trusts.push(check),
             PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
+            PlaneOut::Audit {
+                verdict, action, ..
+            } => {
+                self.audits.push((verdict, action.to_owned()));
+            }
             // A caller's upstream connection is core's: a plane that states CONNECT fails every case.
             PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
             PlaneOut::Detach { .. } => self.detached = true,
@@ -208,6 +216,7 @@ impl Told {
         self.judges.extend(next.judges);
         self.trusts.extend(next.trusts);
         self.commits.extend(next.commits);
+        self.audits.extend(next.audits);
         self.detached |= next.detached;
         self.woken |= next.woken;
         self.finished |= next.finished;
@@ -272,6 +281,8 @@ struct Core {
     harness: Harness,
     records: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     grants: BTreeSet<(String, String)>,
+    refuse_next_commit: bool,
+    miss_lookup_once: Option<Vec<u8>>,
 }
 
 impl Core {
@@ -283,6 +294,8 @@ impl Core {
             harness,
             records: BTreeMap::new(),
             grants: BTreeSet::new(),
+            refuse_next_commit: false,
+            miss_lookup_once: None,
         }
     }
 
@@ -379,20 +392,27 @@ impl Core {
         if !told.lookups.is_empty() {
             flags |= p::P_LOOKUP;
             let mut hits: Vec<(u32, Vec<u8>, Vec<u8>)> = Vec::new();
-            for (index, (lookup_flags, key)) in told.lookups.iter().enumerate() {
+            for (index, (lookup_flags, limit, key)) in told.lookups.iter().enumerate() {
+                if self.miss_lookup_once.as_deref() == Some(key.as_slice()) {
+                    self.miss_lookup_once = None;
+                    continue;
+                }
                 let at = scope(lookup_flags & p::LK_CALLER != 0, subject);
                 let index = index as u32;
-                for ((s, k), v) in &self.records {
-                    let hit = *s == at
-                        && if lookup_flags & p::LK_PREFIX != 0 {
-                            k.starts_with(key)
-                        } else {
-                            k == key
-                        };
-                    if hit {
-                        hits.push((index, k.clone(), v.clone()));
-                    }
-                }
+                hits.extend(
+                    self.records
+                        .iter()
+                        .filter(|((s, k), _)| {
+                            *s == at
+                                && if lookup_flags & p::LK_PREFIX != 0 {
+                                    k.starts_with(key)
+                                } else {
+                                    k == key
+                                }
+                        })
+                        .take(*limit as usize)
+                        .map(|((_, k), v)| (index, k.clone(), v.clone())),
+                );
             }
             let borrowed: Vec<(u32, &[u8], &[u8])> = hits
                 .iter()
@@ -444,7 +464,13 @@ impl Core {
             let commits = std::mem::take(&mut told.commits);
             let answers: Vec<(u32, u32, u32, u32)> = commits
                 .iter()
-                .map(|(check, ops)| (*check, self.commit(subject, ops), 0, 0))
+                .map(|(check, ops)| {
+                    if std::mem::take(&mut self.refuse_next_commit) {
+                        (*check, 0, 0, refused::R_RATE_LIMITED)
+                    } else {
+                        (*check, self.commit(subject, ops), 0, 0)
+                    }
+                })
                 .collect();
             encode_committed(&mut reply, &answers).expect("answers fit");
         }
@@ -1070,6 +1096,176 @@ fn tasks_a_a_declared_caller_gets_a_task_reads_it_receives_its_result_and_can_ca
     assert_eq!(
         find_str(&read.json(), "status").as_deref(),
         Some("cancelled")
+    );
+}
+
+#[test]
+fn terminal_reads_use_the_committed_layout_with_older_rows_present() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    let tasks = json!({"extensions": {TASKS: {}}});
+    let get = |task: &str| message("tasks/get", json!({"taskId": task}), tasks.clone());
+    let key = |task: &str, tail: &str| {
+        (
+            "alice".to_owned(),
+            format!("task/{task}{tail}").into_bytes(),
+        )
+    };
+    let call = tools_call("fs_slow", json!({}), json!({}), tasks.clone());
+    let mut runner = Flight::open(&mut core, &node, "alice", &call);
+    runner.upstream(&mut core);
+    let result = json!({"content": [{"type": "text", "text": "x".repeat(8_500)}]});
+    let request: Value =
+        busbar_contract::json::parse(runner.told.up_bodies.last().unwrap()).unwrap();
+    let upstream = busbar_contract::json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+    )
+    .unwrap();
+    runner.feed(&mut core, 200, &[upstream.as_slice()], true);
+    let ack = runner.end(&mut core);
+    let task = find_str(&ack.json(), "taskId").expect("a CreateTaskResult");
+
+    let legacy_result = br#"{"result":{"content":[]}}"#.to_vec();
+    core.records
+        .insert(key(&task, "/r/0000"), legacy_result.clone());
+    for generation in 1..=1_024 {
+        core.records
+            .insert(key(&task, &format!("/q/{generation}/0000")), b"{}".to_vec());
+    }
+    let read = one(&mut core, &node, "alice", &get(&task), None);
+    assert_eq!(read.status, Some(200));
+    assert_eq!(read.json()["result"]["result"], result);
+
+    let interior = key(&task, "/r/!0001");
+    let saved = core
+        .records
+        .remove(&interior)
+        .expect("the middle result chunk");
+    assert_eq!(
+        one(&mut core, &node, "alice", &get(&task), None).status,
+        Some(503)
+    );
+    core.records.insert(interior, saved);
+    core.records
+        .remove(&key(&task, "/layout"))
+        .expect("the layout marker");
+    assert_eq!(
+        one(&mut core, &node, "alice", &get(&task), None).status,
+        Some(503)
+    );
+
+    let legacy = "legacy-fixture";
+    core.records
+        .insert(key(legacy, ""), b"completed.1.1700000000000.1".to_vec());
+    core.records
+        .insert(key(legacy, "/meta"), b"m1|1700000000000|d".to_vec());
+    core.records.insert(key(legacy, "/r/0000"), legacy_result);
+    let read = one(&mut core, &node, "alice", &get(legacy), None);
+    assert_eq!(read.status, Some(200));
+    assert_eq!(read.json()["result"]["result"]["content"], json!([]));
+}
+
+#[test]
+fn a_present_task_state_with_unavailable_metadata_returns_a_retryable_error() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    let subject = "alice";
+    let state_key = (subject.to_owned(), b"task/metadata-fixture".to_vec());
+    let meta_key = (subject.to_owned(), b"task/metadata-fixture/meta".to_vec());
+    core.records
+        .insert(state_key, b"cancelled.1.1700000000000.0".to_vec());
+    core.records
+        .insert(meta_key.clone(), b"m1|1700000000000|d".to_vec());
+    let get = message(
+        "tasks/get",
+        json!({"taskId": "metadata-fixture"}),
+        json!({"extensions": {TASKS: {}}}),
+    );
+
+    core.miss_lookup_once = Some(meta_key.1.clone());
+    let missed = one(&mut core, &node, subject, &get, None);
+    assert_eq!(missed.status, Some(503));
+    assert_eq!(missed.json()["error"]["data"]["reason"], "task_unavailable");
+
+    let retried = one(&mut core, &node, subject, &get, None);
+    assert_eq!(retried.status, Some(200));
+    assert_eq!(
+        find_str(&retried.json(), "status").as_deref(),
+        Some("cancelled")
+    );
+
+    core.records.insert(meta_key, b"invalid metadata".to_vec());
+    let invalid = one(&mut core, &node, subject, &get, None);
+    assert_eq!(invalid.status, Some(503));
+    assert_eq!(
+        invalid.json()["error"]["data"]["reason"],
+        "task_unavailable"
+    );
+}
+
+#[test]
+fn terminal_write_refusal_is_reported_separately_from_the_task_ack() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    let tasks = json!({"extensions": {TASKS: {}}});
+    let call = tools_call("fs_slow", json!({}), json!({}), tasks.clone());
+    let mut runner = Flight::open(&mut core, &node, "alice", &call);
+    runner.upstream(&mut core);
+    runner.feed(&mut core, 200, &[], false);
+    let task = find_str(&runner.told.json(), "taskId").expect("a CreateTaskResult");
+    assert_eq!(
+        find_str(&runner.told.json(), "status").as_deref(),
+        Some("working")
+    );
+
+    core.refuse_next_commit = true;
+    runner.piece(&mut core, p::FROM_UPSTREAM, p::P_BODY, RESULT_JSON);
+    runner.piece(&mut core, p::FROM_UPSTREAM, p::P_END, &[]);
+    let ack = runner.end(&mut core);
+    assert_eq!(ack.status, Some(200));
+    assert!(ack.finished);
+    assert!(ack
+        .audits
+        .iter()
+        .any(|(verdict, action)| *verdict == p::AUDIT_REJECTED && action == "mcp_task.settle"));
+    assert!(!core.records.contains_key(&(
+        "alice".to_owned(),
+        format!("task/{task}/layout").into_bytes()
+    )));
+
+    let get = message("tasks/get", json!({"taskId": task}), tasks);
+    let before = one(&mut core, &node, "alice", &get, None);
+    assert_eq!(
+        find_str(&before.json(), "status").as_deref(),
+        Some("working")
+    );
+    core.records
+        .remove(&(
+            "alice".to_owned(),
+            format!("task/{task}/lease").into_bytes(),
+        ))
+        .expect("the runner's lease");
+    core.refuse_next_commit = true;
+    let refused = one(&mut core, &node, "alice", &get, None);
+    assert_eq!(refused.status, Some(503));
+    assert_eq!(
+        refused.json()["error"]["data"]["reason"],
+        "task_unavailable"
+    );
+
+    let recovered = one(&mut core, &node, "alice", &get, None);
+    assert_eq!(recovered.status, Some(200));
+    assert_eq!(
+        find_str(&recovered.json(), "status").as_deref(),
+        Some("failed")
+    );
+    assert_eq!(recovered.json()["result"]["error"]["code"], -32603);
+    assert_eq!(
+        one(&mut core, &node, "alice", &get, None).json(),
+        recovered.json()
     );
 }
 
