@@ -44,15 +44,6 @@ fn settle_call(
     settle_call_as(admitted, def, status, raw, sse, round, &sent)
 }
 
-/// The http continuation (`inputResponses` and `requestState`) judged as the door judges it.
-fn judge_continuation(
-    server: &str,
-    bounds: &crate::tools_config::SamplingBoundsCfg,
-    continuation: &Value,
-) -> Result<(), AskRefusal> {
-    judge_input_response(server, bounds, continuation.to_string().len())
-}
-
 /// One server: an approved tool whose `path` argument is mirrored in `Mcp-Param-Path`, a tool
 /// awaiting approval, a tool that must be answered as a task, and a tool that asks its caller.
 const SECTION: &str = r#"{"fs": {"url": "https://mcp.example/fs", "pin": {"mechanism": "unpinned"},
@@ -1190,45 +1181,103 @@ fn sampling_bounds_measure_only_sampling_asks() {
 }
 
 #[test]
-fn input_responses_over_the_cap_are_refused_and_not_forwarded_at_the_cap_forwarded() {
-    let continuation = json!({
-        "inputResponses": { "s": { "action": "accept", "content": { "text": "x".repeat(40) } } },
-        "requestState": "opaque"
+fn http_ask_replies_are_bounded_by_the_written_continuation() {
+    let mut section = section();
+    let catalogue = Catalogue::build(1, &section);
+    let leg = crate::ask::UpstreamLeg {
+        member: "fs".to_owned(),
+        state: Some(Raw::of(&"upstream state")),
+        round: 1,
+        child: None,
+        answers: None,
+    };
+    let retry = json!({
+        "name": "fs_read_file",
+        "inputResponses": { "s": { "action": "accept", "content": { "text": "café\n" } } },
+        "requestState": "the caller's sealed token"
     });
-    let exact = continuation.to_string().len();
-    let at = sampling_def(|b| b.max_input_response_bytes = u32::try_from(exact).expect("small"));
-    judge_continuation("fs", &at.sampling_bounds, &continuation)
-        .expect("exactly at the cap is forwarded");
+    let admission = admit_call(
+        &catalogue,
+        &json!(7),
+        Some(&retry),
+        &no_header,
+        &everyone,
+        &mut |_, _| crate::ask::AskDecision::Relayed(leg.clone()),
+    );
+    let written = r#"{"inputResponses":{"s":{"action":"accept","content":{"text":"café\n"}}},"requestState":"upstream state"}"#;
+    let admitted = go(admission.clone());
+    let relay = admitted.relay.expect("relayed reply");
+    assert_eq!(relay.continuation.as_bytes(), written.as_bytes());
+    let exact = u32::try_from(written.len()).expect("small continuation");
 
-    let over =
-        sampling_def(|b| b.max_input_response_bytes = u32::try_from(exact - 1).expect("small"));
-    let refusal = judge_continuation("fs", &over.sampling_bounds, &continuation)
-        .expect_err("one byte over is refused");
-    assert!(matches!(
-        &refusal,
-        crate::call::AskRefusal::SamplingBound {
-            key: "max_input_response_bytes",
-            ..
-        }
-    ));
-    assert_eq!(refusal.audit_reason(), "sampling_bound_exceeded");
-    assert!(refusal.to_string().contains(&format!("{exact} bytes")));
-    assert_bound_refused(
-        crate::call::ask_refused(&admitted(), &refusal),
-        "max_input_response_bytes",
-        &(exact - 1).to_string(),
+    let def = section.servers.get_mut("fs").expect("fs");
+    assert_eq!(def.transport, None);
+    def.sampling_bounds.max_input_response_bytes = exact;
+    assert_eq!(
+        judge_http_continuation(admission.clone(), &section),
+        admission
+    );
+
+    section
+        .servers
+        .get_mut("fs")
+        .expect("fs")
+        .sampling_bounds
+        .max_input_response_bytes = exact - 1;
+    let (refusal, line) = refused(judge_http_continuation(admission.clone(), &section));
+    assert_eq!((refusal.status, refusal.code), (403, CODE_REFUSED));
+    assert_eq!(refusal.id, Some(Raw::of(&7)));
+    assert!(refusal.message.contains(&format!("{exact} bytes")));
+    assert!(refusal.message.contains(&format!(
+        "tools.fs.sampling_bounds.max_input_response_bytes` ({})",
+        exact - 1
+    )));
+    assert_eq!(
+        refusal.data.expect("refusal reason").to_value(),
+        json!({ "reason": "sampling_bound_exceeded" })
+    );
+    let line = line.expect("rejected call line");
+    assert_eq!(
+        (line.outcome, line.reason.as_str()),
+        ("refused", "sampling_bound_exceeded")
+    );
+    assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
+
+    section.servers.get_mut("fs").expect("fs").transport = Some(ServerTransport::Stdio);
+    assert_eq!(
+        judge_http_continuation(admission.clone(), &section),
+        admission
     );
 }
 
-/// The default cap is 1 MiB: a reply just over it is refused, with the key unwritten.
 #[test]
-fn input_responses_default_cap_is_one_mebibyte() {
-    let def = sampling_def(|_| {});
-    assert_eq!(def.sampling_bounds.max_input_response_bytes, 1_048_576);
-    let big = json!({ "inputResponses": { "s": "y".repeat(1_048_576) } });
-    judge_continuation("fs", &def.sampling_bounds, &big).expect_err("over");
-    let small = json!({ "inputResponses": { "s": "y" }, "requestState": "z" });
-    judge_continuation("fs", &def.sampling_bounds, &small).expect("under");
+fn initial_input_responses_are_exempt_from_the_continuation_bound() {
+    let mut section = section();
+    section
+        .servers
+        .get_mut("fs")
+        .expect("fs")
+        .sampling_bounds
+        .max_input_response_bytes = 1;
+    let catalogue = Catalogue::build(1, &section);
+    let prefill = json!({ "name": "fs_read_file", "inputResponses": { "s": "hello" } });
+    let admission = admit_call(
+        &catalogue,
+        &json!(7),
+        Some(&prefill),
+        &no_header,
+        &everyone,
+        &mut proceed,
+    );
+    let admitted = go(judge_http_continuation(admission, &section));
+    assert!(admitted.relay.is_none());
+    assert_eq!(
+        admitted
+            .initial_input_responses
+            .expect("prefill")
+            .to_value(),
+        json!({ "s": "hello" })
+    );
 }
 
 /// A tool whose operator asks its caller in TWO rounds before it runs.
