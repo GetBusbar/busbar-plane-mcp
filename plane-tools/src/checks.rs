@@ -173,12 +173,17 @@ pub fn check_request<'a>(
              negotiates per request, so the version cannot be inferred.",
         ));
     };
-    if member(meta, META_CLIENT_CAPABILITIES).is_none() {
+    let Some(capabilities) = member(meta, META_CLIENT_CAPABILITIES) else {
         return Err(Refused::invalid_params(
             "`params._meta` must carry `io.modelcontextprotocol/clientCapabilities`. With no \
              handshake there is no earlier message it could have been declared in, and this server \
              will not decide on a client's behalf what that client can do; send `{}` to declare \
              none.",
+        ));
+    };
+    if capabilities.first() != Some(&b'{') {
+        return Err(Refused::invalid_params(
+            "`params._meta.io.modelcontextprotocol/clientCapabilities` must be an object.",
         ));
     }
 
