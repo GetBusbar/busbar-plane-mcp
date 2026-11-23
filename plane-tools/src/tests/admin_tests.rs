@@ -358,10 +358,9 @@ fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
 
 #[test]
 fn a_failure_record_is_bounded_on_a_character_boundary() {
-    let long = "é".repeat(4_000);
-    let record = contact_value(&long).to_vec();
-    assert!(record.len() <= 2_048);
-    assert!(std::str::from_utf8(&record).is_ok());
+    let prefix = "a".repeat(2_047);
+    let long = format!("{prefix}é");
+    assert_eq!(contact_value(&long), prefix.as_bytes());
 }
 
 /// A PAGINATED LISTING IS READ WHOLE: each page's tools are gathered and the next page is asked for with the
