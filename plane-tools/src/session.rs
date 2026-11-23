@@ -89,7 +89,7 @@ fn listing_channel_id(slot: u64) -> Raw {
 }
 
 /// A member's HTTP head: its status, its content type (lower-case) and its `Retry-After` seconds.
-fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
+fn read_head(bytes: &[u8], wall_ns: u64) -> (Option<u32>, String, u64) {
     let mut status = None;
     let mut content_type = String::new();
     let mut retry_after = 0u64;
@@ -104,7 +104,7 @@ fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
                     if name.eq_ignore_ascii_case("content-type") {
                         content_type = crate::cold::lower(&value);
                     } else if name.eq_ignore_ascii_case("retry-after") {
-                        retry_after = value.trim().parse().unwrap_or(0);
+                        retry_after = retry_delay(value.trim(), wall_ns);
                     }
                 }
             }
@@ -112,6 +112,22 @@ fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
         }
     }
     (status, content_type, retry_after)
+}
+
+/// Compute a member's requested delay against this callback's host wall clock.
+fn retry_delay(value: &str, wall_ns: u64) -> u64 {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse().unwrap_or(u64::MAX);
+    }
+    if wall_ns == 0 {
+        return 0;
+    }
+    httpdate::parse_http_date(value)
+        .ok()
+        .and_then(|date| date.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |date| {
+            date.as_secs().saturating_sub(wall_ns / 1_000_000_000)
+        })
 }
 
 /// The method a prompt's ask is bound to.
@@ -1916,7 +1932,7 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, _) = read_head(bytes);
+            let (status, content_type, _) = read_head(bytes, s.wall_ns);
             let Some(status) = status else {
                 s.failed = true;
                 return self.listing_finish(
@@ -2940,7 +2956,7 @@ impl Mcp {
     ) -> Result<(), Fail> {
         const FAILED: &str = "UI resource read failed.";
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, _) = read_head(bytes);
+            let (status, content_type, _) = read_head(bytes, s.wall_ns);
             s.status = status.unwrap_or(0);
             s.sse = content_type.starts_with("text/event-stream");
             return Ok(());
@@ -3969,7 +3985,7 @@ impl Mcp {
             return self.piece_from_rung(h, s, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, retry_after) = read_head(bytes);
+            let (status, content_type, retry_after) = read_head(bytes, s.wall_ns);
             let Some(status) = status else {
                 s.failed = true;
                 return wire::attempt(
@@ -4921,5 +4937,29 @@ mod listing_page_transport_tests {
         assert!(!fields
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id")));
+    }
+}
+
+#[cfg(test)]
+mod attempt_head_tests {
+    use super::*;
+    use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn retry_after_accepts_a_delay_or_a_member_date() {
+        let now = 784111770 * 1_000_000_000_u64;
+        for (field, clock, seconds) in [
+            ("Sun, 06 Nov 1994 08:49:37 GMT", now, 7),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", now + 10_000_000_000, 0),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", 0, 0),
+            (" 120 ", 0, 120),
+            ("invalid", now, 0),
+        ] {
+            let mut records = Reply::new();
+            records
+                .put_pair(generic::PAIR, "Retry-After", field.as_bytes())
+                .unwrap();
+            assert_eq!(read_head(records.as_bytes(), clock).2, seconds);
+        }
     }
 }
