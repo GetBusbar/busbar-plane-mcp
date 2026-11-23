@@ -218,13 +218,12 @@ fn config() -> Vec<u8> {
         "tools_allow": {"read_file": {"schema_hash": "sha256:aa", "input_schema": {"type": "object"}}}},
       "kid": {"core_upstream": true, "transport": "stdio", "pin": {"mechanism": "unpinned"},
         "tools_allow": {"work": {"schema_hash": "sha256:ff", "input_schema": {"type": "object"}}}},
+      // A per-user connection member as core hands it over (format 2): its endpoint and its OAuth consent
+      // registration are core's `upstreams:` config, so the plane sees only `core_upstream` and the mode.
       "app": {
-        "url": "https://mcp.example/app",
+        "core_upstream": true,
         "pin": {"mechanism": "unpinned"},
         "upstream_credentials": "connection",
-        "oauth": {"issuer": "https://issuer.test", "resource": "https://mcp.example/app", "client_id": "public",
-          "redirect_uri": "https://client.test/cb", "authorization_endpoint": "https://issuer.test/authorize",
-          "token_endpoint": "https://issuer.test/token"},
         "apps": {"enabled": true, "resources": {"ui://dash/index.html": {"ui": {
           "csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": true}}}},
         "tools_allow": {"view": {"schema_hash": apps_hash(), "input_schema": {"type": "object"},
