@@ -2134,3 +2134,16 @@ fn a_slot_is_read_from_busbars_own_token_only() {
         .to_string()
         .starts_with(PROGRESS_TOKEN_PREFIX));
 }
+
+#[test]
+fn progress_with_a_matching_token_still_requires_a_numeric_measurement() {
+    let mut relay = ProgressRelay::default();
+    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#);
+    let caller = Raw::of(&42);
+    for message in [
+        &br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1"}}"#[..],
+        br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":"half"}}"#,
+    ] {
+        assert!(relay.frame(message, &caller, ProgressTo::Line(1)).is_none());
+    }
+}

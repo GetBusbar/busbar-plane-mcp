@@ -495,3 +495,21 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
     with_session_caps(&mut reply, &crate::raw::Raw::of(&caps));
     assert!(reply.get("params").is_none());
 }
+
+#[test]
+fn completion_context_is_checked_against_the_negotiated_session_revision() {
+    let message = crate::raw::Raw::of(&json!({
+        "jsonrpc":"2.0", "method":"completion/complete", "id":9,
+        "params":{"argument":{"name":"name","value":"a"},"ref":{"type":"ref/prompt","name":"p"},
+                  "context":{"arguments":{"language":"en"}}}
+    }));
+    let Step::Refuse(refusal) = step(Some(message.clone()), Revision::R2024_11_05) else {
+        panic!("2024 does not define argument context");
+    };
+    assert_eq!(refusal.code, crate::codec::CODE_INVALID_PARAMS);
+    assert!(refusal.message.contains("params.context"));
+    assert!(matches!(
+        step(Some(message), Revision::R2025_06_18),
+        Step::Dispatch(_)
+    ));
+}
