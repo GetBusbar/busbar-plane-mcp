@@ -94,14 +94,14 @@ class McpStaging(unittest.TestCase):
         manifest.parent.mkdir(parents=True)
         manifest.write_text(
             '[package.metadata.busbar.linked-entry]\n'
-            'plane-mcp-door = "busbar_plane_mcp::plane_door"\n'
+            'plane-mcp-door = "busbar_plane_tools::plane_door"\n'
             '[package.metadata.busbar.linked-declares]\n'
-            'plane-mcp-door = "busbar_plane_mcp::DECLARES"\n'
+            'plane-mcp-door = "busbar_plane_tools::DECLARES"\n'
             '[workspace.dependencies]\n'
-            f'busbar-plane-mcp = {{git = "{SOURCE}", rev = "pinned"}}\n'
+            f'busbar-plane-tools = {{git = "{SOURCE}", rev = "pinned"}}\n'
             + extra
         )
-        plane = self.base / "original candidate" / "plane-mcp"
+        plane = self.base / "original candidate" / "plane-tools"
         (plane / "src").mkdir(parents=True)
         (plane / "src/lib.rs").write_text("pub use plane_door::door;\n")
         (plane / "declares.json").write_text("{}\n")
@@ -115,11 +115,11 @@ class McpStaging(unittest.TestCase):
             check=True, text=True, capture_output=True,
         )
         staged = tomllib.loads(Path(result.stdout.strip()).read_text())
-        self.assertEqual(staged["patch"][SOURCE]["busbar-plane-mcp"], {"path": str(plane)})
+        self.assertEqual(staged["patch"][SOURCE]["busbar-plane-tools"], {"path": str(plane)})
         self.assertEqual(original.read_bytes(), before)
         self.assertEqual(
             staged["package"]["metadata"]["busbar"]["linked-entry"]["plane-mcp-door"],
-            "busbar_plane_mcp",
+            "busbar_plane_tools",
         )
         self.assertIn(str(plane / "declares.json"),
                       staged["package"]["metadata"]["busbar"]["linked-declares"]["plane-mcp-door"])

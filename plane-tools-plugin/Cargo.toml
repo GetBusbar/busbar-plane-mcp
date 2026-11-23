@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
-name = "busbar-plane-mcp-plugin"
+name = "busbar-plane-tools-plugin"
 version = "1.6.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -22,11 +22,11 @@ dropped-in = []
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the plugin this image exports. A busbar build that LINKS the plane
 # names the logic crate, which exports no symbol.
-busbar-plane-mcp = { path = "../plane-mcp" }
+busbar-plane-tools = { path = "../plane-tools" }
 busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-busbar-plane-mcp-plugin = { path = ".", features = ["dropped-in"] }
+busbar-plane-tools-plugin = { path = ".", features = ["dropped-in"] }
 busbar-plugin-test = { workspace = true }
 # The plane port vocabulary and its codecs, as core's session task drives the port (`tests/flows.rs`).
 busbar-ports = { workspace = true }

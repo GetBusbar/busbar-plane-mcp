@@ -12,7 +12,7 @@
 //! 8693) for an access token bound to the registration's `aud:`, asking for a scope computed from the inbound
 //! caller's own `mcp_tool` grants on that server. A caller whose grant is a wildcard is down-scoped to the one
 //! tool it called, so a wildcard on the way in never becomes a grant of everything on the way out."
-//! Native: `plane-mcp/src/tests/tool_scope.rs`
+//! Native: `plane-tools/src/tests/tool_scope.rs`
 //! `the_down_scope_is_the_callers_grants_on_the_server_and_a_wildcard_is_the_one_tool` proves the pure function
 //! only. Here: [`c10_a_caller_granted_one_tool_never_yields_a_scope_for_two`] (the scope the plane states to
 //! core, `UP_SCOPE`) and [`c10_a_wildcard_caller_is_down_scoped_to_the_one_tool_it_called`] (RED at the head:
@@ -25,9 +25,9 @@
 //! with state and PKCE binding.") The connection, its state and its PKCE binding are core's (CONNECT-URL, ARCH-X02:
 //! core mints the consent address, serves it at its own `/auth/connect` to the verified subject it was minted for,
 //! and keeps the grant); the plane serves no `connections/*` verb and renders core's address. Native:
-//! `plane-mcp-plugin/tests/flows.rs` `x02_a_connect_required_refusal_is_answered_minus_32042_carrying_core_s_url_as_is`
-//! and `x02_no_connections_verb_is_served_core_owns_the_connection`, `plane-mcp/src/tests/core_connections.rs`, and
-//! `plane-mcp/src/tests/tools_grammar.rs` `per_user_connection_settings_never_degrade_to_shared_authorization`.
+//! `plane-tools-plugin/tests/flows.rs` `x02_a_connect_required_refusal_is_answered_minus_32042_carrying_core_s_url_as_is`
+//! and `x02_no_connections_verb_is_served_core_owns_the_connection`, `plane-tools/src/tests/core_connections.rs`, and
+//! `plane-tools/src/tests/tools_grammar.rs` `per_user_connection_settings_never_degrade_to_shared_authorization`.
 //! Here: [`c11_a_connection_registration_that_is_not_https_never_opens`],
 //! [`c11_b_no_connection_is_begun_through_the_plane`] and
 //! [`c11_c_the_caller_is_handed_core_s_connect_address_and_no_pkce_material`].
@@ -37,7 +37,7 @@
 //! applies to its own connections. An argument pointing at a cloud-metadata address is refused before the call
 //! is sent." Native: `flows.rs` `c_mcp_argguard_a_refused_destination_never_reaches_the_member` and
 //! `c_mcp_argguard_b_a_public_destination_reaches_the_member` (flat arguments), and
-//! `plane-mcp/src/tests/argguard_tests.rs` `a_metadata_endpoint_in_a_nested_uri_argument_is_refused`,
+//! `plane-tools/src/tests/argguard_tests.rs` `a_metadata_endpoint_in_a_nested_uri_argument_is_refused`,
 //! `a_url_field_several_levels_deep_is_still_reached`,
 //! `the_encodings_the_transport_guard_handles_are_refused_in_arguments_too`,
 //! `a_judge_admitting_internal_hosts_never_admits_metadata` (the walk against a stand-in judge). Here, through
@@ -50,7 +50,7 @@
 //! call is refused with a Busbar-attributed reason (`ask_ungranted`) and the ask goes nowhere." and "A granted ask
 //! reaches the caller with the upstream's `inputRequests` unchanged, under a `requestState` Busbar seals and binds
 //! to that caller, that call and the server that asked. [...] Sealing needs `auth.signing_key`; without one the
-//! ask is refused rather than relayed unsealed." Native: `plane-mcp/src/tests/call.rs`
+//! ask is refused rather than relayed unsealed." Native: `plane-tools/src/tests/call.rs`
 //! `an_ungranted_ask_is_refused_and_never_forwarded`, `a_granted_roots_ask_is_relayed_to_the_caller_as_it_came`,
 //! `a_granted_sampling_ask_is_relayed_to_the_caller_unchanged`, `an_ask_mixing_an_ungranted_kind_is_refused`;
 //! `flows.rs` `c_mcp_channel_c_an_ungranted_ask_is_refused_on_the_childs_input`,
@@ -380,10 +380,9 @@ struct Core {
 
 impl Core {
     fn new() -> Core {
-        let harness =
-            Harness::admit(&busbar_plane_mcp::PLUGIN, FakeNeeds::new()).unwrap_or_else(|refusal| {
-                panic!("promised_security: the image was refused: {refusal:?}")
-            });
+        let harness = Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).unwrap_or_else(
+            |refusal| panic!("promised_security: the image was refused: {refusal:?}"),
+        );
         Core {
             harness,
             records: BTreeMap::new(),

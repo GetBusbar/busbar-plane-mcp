@@ -17,7 +17,7 @@ use busbar_plugin_test::suites::{self, MigrateExpect};
 
 fn described() -> Vec<(u16, Vec<u8>)> {
     let harness =
-        Harness::admit_linked(&busbar_plane_mcp::PLUGIN, FakeNeeds::new()).expect("admitted");
+        Harness::admit_linked(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).expect("admitted");
     harness
         .registry()
         .described(harness.identity())
@@ -61,7 +61,7 @@ fn a_registration_naming_a_library_entry_opens_on_plane_keys_alone() {
         assert!(!std::str::from_utf8(bag).unwrap().contains(banned));
     }
     suites::migrate(
-        &busbar_plane_mcp::PLUGIN,
+        &busbar_plane_tools::PLUGIN,
         bag,
         FakeNeeds::new(),
         MigrateExpect::Settled {
@@ -76,7 +76,7 @@ fn a_registration_naming_a_library_entry_opens_on_plane_keys_alone() {
 #[test]
 fn an_inline_registration_hands_its_connection_to_core_like_an_entry() {
     suites::migrate(
-        &busbar_plane_mcp::PLUGIN,
+        &busbar_plane_tools::PLUGIN,
         br#"{"files": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"}}}"#,
         FakeNeeds::new(),
         MigrateExpect::Settled {
