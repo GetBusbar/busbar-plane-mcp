@@ -549,6 +549,21 @@ pub(crate) fn resource_result(
     let content = only
         .filter(|_| count == Some(1))
         .ok_or("UI read must return exactly one resource")?;
+    let content = resource_content(content, original, published, cfg.max_resource_bytes, policy)?;
+    let contents = Raw::of(&[Verbatim(content.as_bytes())]);
+    let mut rewritten = map_of(result.as_bytes());
+    rewritten.insert(Cow::Borrowed("contents"), Verbatim(contents.as_bytes()));
+    Ok(Raw::of(&rewritten))
+}
+
+/// Judge and rewrite one UI resource shared by a read and an embedded tool result.
+pub(crate) fn resource_content(
+    content: &[u8],
+    original: &str,
+    published: &str,
+    max_resource_bytes: usize,
+    policy: &ResourcePolicy,
+) -> Result<Raw, String> {
     let uri_ok = member(content, "uri")
         .and_then(text)
         .is_some_and(|u| u == original);
@@ -561,14 +576,13 @@ pub(crate) fn resource_result(
     let html = member(content, "text").map(text);
     let blob = member(content, "blob").map(text);
     let bytes: Cow<'_, [u8]> = match (html, blob) {
-        (Some(Some(html)), None) if html.len() <= cfg.max_resource_bytes => match html {
+        (Some(Some(html)), None) if html.len() <= max_resource_bytes => match html {
             Cow::Borrowed(html) => Cow::Borrowed(html.as_bytes()),
             Cow::Owned(html) => Cow::Owned(html.into_bytes()),
         },
         (None, Some(Some(blob)))
             if blob.len()
-                <= cfg
-                    .max_resource_bytes
+                <= max_resource_bytes
                     .saturating_mul(4)
                     .div_ceil(3)
                     .saturating_add(4) =>
@@ -581,7 +595,7 @@ pub(crate) fn resource_result(
         }
         _ => return Err("UI resource needs exactly one bounded text or blob content".into()),
     };
-    if bytes.len() > cfg.max_resource_bytes || std::str::from_utf8(&bytes).is_err() {
+    if bytes.len() > max_resource_bytes || std::str::from_utf8(&bytes).is_err() {
         return Err("UI HTML is oversized or not UTF-8".into());
     }
     // The served metadata is judged in place; an absent `_meta.ui` is `{}`.
@@ -617,10 +631,7 @@ pub(crate) fn resource_result(
     let mut kept = map_of(content);
     kept.insert(Cow::Borrowed("uri"), Verbatim(published.as_bytes()));
     kept.insert(Cow::Borrowed("_meta"), Verbatim(meta.as_bytes()));
-    let contents = Raw::of(&[Verbatim(Raw::of(&kept).as_bytes())]);
-    let mut rewritten = map_of(result.as_bytes());
-    rewritten.insert(Cow::Borrowed("contents"), Verbatim(contents.as_bytes()));
-    Ok(Raw::of(&rewritten))
+    Ok(Raw::of(&kept))
 }
 
 /// Whether `expected` is `sha256:` then the SHA-256 of `bytes` in case-insensitive ASCII hex.

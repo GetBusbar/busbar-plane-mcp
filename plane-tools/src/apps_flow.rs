@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use busbar_contract::json::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::apps::{self, AppsCfg, Profile, Written};
+use crate::apps::{self, AppsCfg, Profile, ResourcePolicy, Written};
 use crate::ask::read::{elements, is_object, map_of, member, text, Verbatim};
 use crate::client::jsonrpc::{parse_response_id, OutboundRequest, RpcOutcome};
 use crate::raw::Raw;
@@ -304,34 +304,71 @@ fn project_tool<'x>(
     Ok(Some(with(tool, &[("_meta", Some(meta.as_bytes()))])))
 }
 
-/// The reference `uri` (a JSON string) of a reply, published when it is a `ui://` one the operator
-/// approved: `None` when it is left as it is.
-fn publish_reference(
-    uri: &[u8],
+/// Publish a UI reference with the policy for its original URI.
+fn publish_reference<'a>(
+    original: &str,
     server: &str,
     tool: &str,
-    cfg: &AppsCfg,
+    cfg: &'a AppsCfg,
     scope: Scope<'_>,
     effective: &Profile,
     mappings: &mut Vec<(String, Mapping)>,
-) -> Result<Option<Raw>, String> {
-    let Some(original) = text(uri).filter(|u| u.starts_with("ui://")) else {
-        return Ok(None);
-    };
-    if !cfg.resources.contains_key(&*original) {
-        return Err("Unmapped UI reference in tool reply".into());
-    }
-    let published = mapping_for(mappings, scope, effective, server, tool, &original)
+) -> Result<(String, &'a ResourcePolicy), String> {
+    let policy = cfg
+        .resources
+        .get(original)
+        .ok_or("Unmapped UI reference in tool reply")?;
+    let published = mapping_for(mappings, scope, effective, server, tool, original)
         .ok_or("The Apps resource could not be published.")?;
-    Ok(Some(Raw::of(&published)))
+    Ok((published, policy))
 }
 
-/// Whether a content item names a `ui://` resource (`uri`, else `resource.uri`).
-fn names_ui(item: &[u8]) -> bool {
-    member(item, "uri")
-        .or_else(|| member(item, "resource").and_then(|r| member(r, "uri")))
-        .and_then(text)
-        .is_some_and(|u| u.starts_with("ui://"))
+fn ui_uri(value: &[u8]) -> Option<Cow<'_, str>> {
+    text(value).filter(|u| u.starts_with("ui://"))
+}
+
+struct UiContent<'a> {
+    original: Cow<'a, str>,
+    embedded: Option<&'a [u8]>,
+}
+
+/// Only resource links and embedded resources have protocol-defined resource URIs.
+fn ui_content(item: &[u8]) -> Option<UiContent<'_>> {
+    let (container, embedded) = match member(item, "type").and_then(text).as_deref() {
+        Some("resource_link") => (item, None),
+        Some("resource") => {
+            let resource = member(item, "resource")?;
+            (resource, Some(resource))
+        }
+        _ => return None,
+    };
+    let original = ui_uri(member(container, "uri")?)?;
+    Some(UiContent { original, embedded })
+}
+
+/// The model view of a tool result, if it contains Apps fields to remove.
+pub(crate) fn project_model_result(result: &[u8]) -> Option<Raw> {
+    let meta = member(result, "_meta")
+        .filter(|m| member(m, "ui").is_some() || member(m, "ui/resourceUri").is_some())
+        .map(|m| with(m, &[("ui", None), ("ui/resourceUri", None)]));
+    let content = member(result, "content").and_then(|content| {
+        let mut kept = Vec::new();
+        let count = elements(content, |item| {
+            if ui_content(item).is_none() {
+                kept.push(Verbatim(item));
+            }
+        })?;
+        (kept.len() != count).then(|| Raw::of(&kept))
+    });
+    if meta.is_none() && content.is_none() {
+        return None;
+    }
+    Some(edited(
+        result,
+        [("_meta", meta.as_ref()), ("content", content.as_ref())]
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, Some(value.as_bytes())))),
+    ))
 }
 
 /// Rewrite only the protocol-defined resource references of a `tools/call` answer (`_meta.ui.resourceUri`, a
@@ -345,7 +382,6 @@ pub(crate) fn rewrite_reply(
     scope: Scope<'_>,
 ) -> Result<Rewritten, String> {
     let effective = scope.effective(cfg);
-    let enabled = effective.enabled();
     let wire = document(body, "Invalid Apps tool reply")?;
     let mut mappings = Vec::new();
     let Some(result) = member(wire.as_bytes(), "result").filter(|r| is_object(r)) else {
@@ -354,25 +390,40 @@ pub(crate) fn rewrite_reply(
             mappings,
         });
     };
+    if !effective.enabled() {
+        let body = match project_model_result(result) {
+            Some(result) => with(wire.as_bytes(), &[("result", Some(result.as_bytes()))]),
+            None => wire,
+        };
+        return Ok(Rewritten {
+            body: body.into_bytes(),
+            mappings,
+        });
+    }
     let mut result_edits: Vec<(&str, Option<Raw>)> = Vec::new();
     if let Some(meta) = member(result, "_meta").filter(|m| is_object(m)) {
-        if !enabled {
-            let meta = with(meta, &[("ui", None), ("ui/resourceUri", None)]);
+        if member(meta, "ui/resourceUri").is_some() {
+            return Err("Flat result UI metadata is unsupported".into());
+        }
+        let uri = member(meta, "ui").and_then(|ui| {
+            member(ui, "resourceUri")
+                .and_then(ui_uri)
+                .map(|uri| (ui, uri))
+        });
+        if let Some((ui, original)) = uri {
+            let (published, _) = publish_reference(
+                &original,
+                server,
+                tool,
+                cfg,
+                scope,
+                &effective,
+                &mut mappings,
+            )?;
+            let published = Raw::of(&published);
+            let ui = with(ui, &[("resourceUri", Some(published.as_bytes()))]);
+            let meta = with(meta, &[("ui", Some(ui.as_bytes()))]);
             result_edits.push(("_meta", Some(meta)));
-        } else {
-            if member(meta, "ui/resourceUri").is_some() {
-                return Err("Flat result UI metadata is unsupported".into());
-            }
-            let uri = member(meta, "ui").and_then(|ui| member(ui, "resourceUri").map(|u| (ui, u)));
-            if let Some((ui, uri)) = uri {
-                let published =
-                    publish_reference(uri, server, tool, cfg, scope, &effective, &mut mappings)?;
-                if let Some(published) = published {
-                    let ui = with(ui, &[("resourceUri", Some(published.as_bytes()))]);
-                    let meta = with(meta, &[("ui", Some(ui.as_bytes()))]);
-                    result_edits.push(("_meta", Some(meta)));
-                }
-            }
         }
     }
     if let Some(content) = member(result, "content").filter(|c| elements(c, |_| {}).is_some()) {
@@ -382,34 +433,35 @@ pub(crate) fn rewrite_reply(
             if failed.is_some() {
                 return;
             }
-            if !enabled {
-                if !names_ui(item) {
-                    items.push(Raw::from_written(item));
-                }
-                return;
-            }
-            let rewritten = match member(item, "type").and_then(text).as_deref() {
-                Some("resource_link") => member(item, "uri").map(|uri| {
-                    publish_reference(uri, server, tool, cfg, scope, &effective, &mut mappings)
-                        .map(|new| new.map(|new| with(item, &[("uri", Some(new.as_bytes()))])))
-                }),
-                Some("resource") => member(item, "resource")
-                    .and_then(|r| member(r, "uri").map(|uri| (r, uri)))
-                    .map(|(resource, uri)| {
-                        publish_reference(uri, server, tool, cfg, scope, &effective, &mut mappings)
-                            .map(|new| {
-                                new.map(|new| {
-                                    let resource = with(resource, &[("uri", Some(new.as_bytes()))]);
-                                    with(item, &[("resource", Some(resource.as_bytes()))])
-                                })
-                            })
-                    }),
-                _ => None,
-            };
+            let rewritten = ui_content(item).map(|ui| {
+                let (published, policy) = publish_reference(
+                    &ui.original,
+                    server,
+                    tool,
+                    cfg,
+                    scope,
+                    &effective,
+                    &mut mappings,
+                )?;
+                let (key, value) = match ui.embedded {
+                    Some(resource) => (
+                        "resource",
+                        apps::resource_content(
+                            resource,
+                            &ui.original,
+                            &published,
+                            cfg.max_resource_bytes,
+                            policy,
+                        )?,
+                    ),
+                    None => ("uri", Raw::of(&published)),
+                };
+                Ok(with(item, &[(key, Some(value.as_bytes()))]))
+            });
             match rewritten {
                 Some(Err(why)) => failed = Some(why),
-                Some(Ok(Some(new))) => items.push(new),
-                _ => items.push(Raw::from_written(item)),
+                Some(Ok(new)) => items.push(new),
+                None => items.push(Raw::from_written(item)),
             }
         });
         if let Some(why) = failed {

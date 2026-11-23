@@ -1935,7 +1935,7 @@ fn failure_reason(status: u32, outcome: &RpcOutcome) -> Option<String> {
 }
 
 /// What one round's far-end answer is to a TASK (SEP-2663's statuses, the served engine's task
-/// runner): the tool's own result, which the task inlines as it came; an upstream failure, which
+/// runner): the tool's own result for task settlement; an upstream failure, which
 /// fails the task; or an ask, which the rounds already judged.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Leg {

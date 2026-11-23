@@ -833,6 +833,19 @@ impl Mcp {
                 let end = match leg {
                     call::Leg::Done(result) => {
                         self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
+                        // Task retrieval is stateless. Apply the producing member's Apps policy while its
+                        // admitted identity is available, before retaining the result for retrieval.
+                        let result = if self
+                            .section
+                            .servers
+                            .get(&*admitted.entry.server)
+                            .is_some_and(|def| def.apps.enabled)
+                        {
+                            crate::apps_flow::project_model_result(result.as_bytes())
+                                .unwrap_or(result)
+                        } else {
+                            result
+                        };
                         End::Completed(result)
                     }
                     call::Leg::Failed(words) => End::Failed(words.into()),
