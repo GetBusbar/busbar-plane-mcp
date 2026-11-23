@@ -1204,7 +1204,11 @@ fn a_refused_or_failed_look_is_not_reused() {
         &[br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"down"}}"#],
         true,
     );
-    assert_eq!(failed.end(&mut core).status, Some(502));
+    // The look's listing is the attempt: the member's 500 fails it, and core's one-member walk ends on it.
+    assert_eq!(failed.told.attempts, 1, "the failed listing is the attempt");
+    assert!(failed.told.status.is_none(), "core decides, not the plane");
+    failed.exhausted(&mut core, 503);
+    assert_eq!(failed.end(&mut core).status, Some(503));
 
     let after = served_call(&mut core, &node);
     let listing = String::from_utf8_lossy(&after.told.up_bodies[0]).into_owned();
@@ -1297,7 +1301,9 @@ fn a_look_the_trust_book_refuses_sends_nothing() {
     assert_eq!(told.up_bodies.len(), 1, "only the tool list was asked for");
 }
 
-/// A look whose tool list could not be read refuses the call fail-closed: nothing of it is sent.
+/// A look whose tool list could not be read refuses the call fail-closed: nothing of it is sent. The listing is
+/// the call's attempt, so the member's failure is stated as the attempt's (core's breaker counts it, a failover
+/// pool moves on) and the caller gets core's exhausted walk: `503`, `-32030`, never a dispatch.
 #[test]
 fn a_failed_look_refuses_the_call_fail_closed() {
     let mut core = Core::new();
@@ -1315,13 +1321,14 @@ fn a_failed_look_refuses_the_call_fail_closed() {
         &[br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"down"}}"#],
         true,
     );
-    let told = flight.end(&mut core);
-    assert_eq!(
-        told.status,
-        Some(502),
-        "{}",
-        String::from_utf8_lossy(&told.body)
+    assert_eq!(flight.told.attempts, 1, "the failed listing is the attempt");
+    assert!(
+        flight.told.status.is_none(),
+        "core's walk decides, not the plane"
     );
+    flight.exhausted(&mut core, 503);
+    let told = flight.end(&mut core);
+    assert_core_refusal(&told, 503);
     assert!(told.exchanges.is_empty(), "no exchange carried the call");
     assert_eq!(told.up_bodies.len(), 1, "only the tool list was asked for");
 }
