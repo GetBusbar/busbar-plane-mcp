@@ -11,6 +11,8 @@ use busbar_contract::{config::UpstreamCreds, section::split_section};
 
 use serde::{Deserialize, Serialize};
 
+use crate::reads::MAX_READ_SELECTOR_BYTES;
+
 /// The separator between a server id and a tool name in the `{server}_{tool}` namespaced routing
 /// key. Stated once because it is the ROUTING KEY: the catalogue builds it, the scope
 /// grant `mcp_tool` names it, and dispatch parses nothing back out of it.
@@ -1275,6 +1277,8 @@ impl PublishedName {
 /// THE UNIQUENESS INVARIANT, once, over the WHOLE registry: one published wire name resolves to
 /// exactly one `(server, capability)`.
 ///
+/// Also checks that tools, prompts and concrete resources fit their request selector byte limits.
+///
 /// EVERY CAPABILITY, not only tools. A prompt, a resource and a resource template are published
 /// under `{server}_{name}` too, and each is admitted by an `mcp_tool:` grant on that published name
 /// (`catalogue::Catalogue::grants`): a tool published as `bar_greet` on server `foo` and a prompt
@@ -1329,8 +1333,25 @@ pub fn validate_published_names(cfg: &ToolsCfg) -> Result<(), String> {
         for (name, family, capability, overridden) in
             tools.chain(prompts).chain(resources).chain(templates)
         {
-            if family == TOOL_APPROVALS_KEY && name.len() > crate::call::MAX_TOOL_NAME_BYTES {
-                return Err(format!("`tools.{server}.{family}.{capability}` publishes a name of {} bytes, longer than the {} bytes `tools/call` accepts; shorten the name or set `publish_as`", name.len(), crate::call::MAX_TOOL_NAME_BYTES));
+            match family {
+                TOOL_APPROVALS_KEY if name.len() > crate::call::MAX_TOOL_NAME_BYTES => {
+                    return Err(format!("`tools.{server}.{family}.{capability}` publishes a name of {} bytes, longer than the {} bytes `tools/call` accepts; shorten the name or set `publish_as`", name.len(), crate::call::MAX_TOOL_NAME_BYTES));
+                }
+                "prompts_allow" if name.len() > MAX_READ_SELECTOR_BYTES => {
+                    return Err(format!(
+                        "`tools.{server}.{family}.{capability}` publishes a name of {} bytes, \
+                         longer than the {MAX_READ_SELECTOR_BYTES} bytes `prompts/get` accepts",
+                        name.len()
+                    ));
+                }
+                "resources_allow" if capability.len() > MAX_READ_SELECTOR_BYTES => {
+                    return Err(format!(
+                        "`tools.{server}.{family}.{capability}` has a URI of {} bytes, \
+                         longer than the {MAX_READ_SELECTOR_BYTES} bytes `resources/read` accepts",
+                        capability.len()
+                    ));
+                }
+                _ => {}
             }
             let claim = PublishedName {
                 server: server.clone(),
@@ -1484,6 +1505,14 @@ fn validate_uri_template<'t>(at: &str, template: &'t str) -> Result<Vec<&'t str>
     if rest.contains('}') {
         return Err(format!(
             "{at}: `resource_templates_allow.{template}` has a `}}` with no matching `{{`"
+        ));
+    }
+    // The matcher requires a nonempty binding. Each `{name}` can shrink to one byte.
+    let min_uri_bytes = template.len() - names.iter().map(|name| name.len() + 1).sum::<usize>();
+    if min_uri_bytes > MAX_READ_SELECTOR_BYTES {
+        return Err(format!(
+            "{at}: `resource_templates_allow.{template}` expands to at least {min_uri_bytes} bytes, \
+             longer than the {MAX_READ_SELECTOR_BYTES} bytes `resources/read` accepts"
         ));
     }
     Ok(names)

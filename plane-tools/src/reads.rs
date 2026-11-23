@@ -35,7 +35,7 @@ use crate::tools_config::PromptContentCfg;
 /// The status of a read that names nothing the caller may see.
 const STATUS_NOT_FOUND: u32 = 404;
 const MAX_RENDER_BYTES: usize = 8 * 1024 * 1024;
-const MAX_READ_SELECTOR_BYTES: usize = 8192;
+pub(crate) const MAX_READ_SELECTOR_BYTES: usize = 8192;
 
 fn render_refusal(id: &impl Serialize) -> Refusal {
     error(
