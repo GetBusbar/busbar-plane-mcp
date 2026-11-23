@@ -1700,6 +1700,53 @@ fn g3_a_dispatched_call_cut_by_its_timeout_is_answered_with_the_same_minus_32000
 const CONNECT_URL: &str =
     "https://gateway.example.com/auth/connect?id=q9Zx-3_kWm0aVb7cYd1eFg2hIj4kLm5n";
 
+/// A caller connection is required for verification too. Preserve core's consent URL before
+/// interpreting the failed exchange as a missing tool list; consent grants no tool approval.
+#[test]
+fn a_connection_required_during_the_first_look_preserves_core_s_consent_url() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let unsighted = ("fs".to_owned(), "read_file".to_owned());
+    core.distrust
+        .insert(unsighted.clone(), p::DISTRUST_UNSIGHTED);
+    let node = core.node("node-a");
+    let mut flight = unsighted_call(&mut core, &node);
+    flight.connect_required(&mut core, CONNECT_URL);
+    assert_eq!(flight.told.status, Some(200));
+    // Neither a duplicate refusal nor a late listing may answer twice or dispatch the call.
+    flight.connect_required(&mut core, CONNECT_URL);
+    flight.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+    let told = flight.end(&mut core);
+    assert_eq!(told.status, Some(200));
+    let answer = told.json();
+    assert_eq!(answer["error"]["code"], json!(-32042));
+    assert_eq!(
+        answer["error"]["data"]["elicitations"][0]["url"],
+        json!(CONNECT_URL)
+    );
+    assert_eq!(
+        answer["error"]["data"]["elicitations"][0]["mode"],
+        json!("url")
+    );
+    assert_eq!(
+        answer["error"]["data"]["elicitations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(answer.get("result").is_none());
+    assert!(told.exchanges.is_empty(), "no tool call is dispatched");
+    assert_eq!(told.up_bodies.len(), 1, "only verification was requested");
+    assert_eq!(core.distrust.get(&unsighted), Some(&p::DISTRUST_UNSIGHTED));
+    for (_, action, resource) in &told.audits {
+        assert!(!action.contains(CONNECT_URL) && !resource.contains(CONNECT_URL));
+    }
+    for (_, line) in &told.emitted {
+        assert!(!String::from_utf8_lossy(line).contains(CONNECT_URL));
+    }
+}
+
 impl Flight {
     /// Core's caller-mode binding holds no connection for the caller: the exchange fails with P_ERROR carrying
     /// REFUSAL `R_CONNECT_REQUIRED`, then `RF_CONNECT_URL` (core's `connections::connect_required`).
