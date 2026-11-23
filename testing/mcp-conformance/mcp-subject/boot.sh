@@ -1331,13 +1331,28 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
 
   # Answering, before anything asks it for a tool list. `000` is curl's "no connection"; a
   # reference server answers a bare POST with a 4xx, which is proof enough that it listens.
+  #
+  # Not so for a LIVE server (CM-6): the kit started it before it ran this command, and it records every
+  # message it receives as the client's and judges it (`wire-schema-valid`: "every JSON-RPC message the
+  # implementation sent"). A bare `{}` posted to it is no JSON-RPC message at all, so the probe itself
+  # failed that check on Busbar's behalf. The only listener this boot starts in front of it is the TLS
+  # front, and its readiness is observed on the front's own line, so nothing reaches the judged server
+  # before Busbar does except the operator's one look at what it serves (tool-digest.mjs below).
   local upstream_started=$SECONDS upstream_waited=0
-  until [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "https://127.0.0.1:$upstream_port/mcp")" != "000" ] \
-        && { [ -z "$kit" ] || [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "$kit_url")" != "502" ]; }; do
-    upstream_waited=$((SECONDS-upstream_started))
-    [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir"/upstream.log "$dir"/reference-upstream.log "$dir"/tls-front.log >&2 2>/dev/null; die "the upstream did not come up."; }
-    sleep 1
-  done
+  if [ -n "$live" ]; then
+    until grep -q "^tls front 127.0.0.1:$upstream_port " "$dir/tls-front.log" 2>/dev/null; do
+      upstream_waited=$((SECONDS-upstream_started))
+      [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir/tls-front.log" >&2 2>/dev/null; die "the TLS front before the kit's server did not come up."; }
+      sleep 1
+    done
+  else
+    until [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "https://127.0.0.1:$upstream_port/mcp")" != "000" ] \
+          && { [ -z "$kit" ] || [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "$kit_url")" != "502" ]; }; do
+      upstream_waited=$((SECONDS-upstream_started))
+      [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir"/upstream.log "$dir"/reference-upstream.log "$dir"/tls-front.log >&2 2>/dev/null; die "the upstream did not come up."; }
+      sleep 1
+    done
+  fi
 
   if [ -n "$kit" ]; then
     node testing/mcp-conformance/mcp-subject/tool-digest.mjs --selftest \
