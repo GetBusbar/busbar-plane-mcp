@@ -64,6 +64,7 @@ fn run_digest(params: &Value) -> String {
 /// The operations of a plan, as a list.
 #[derive(Debug, PartialEq)]
 enum Planned {
+    Unavailable,
     Unanswerable,
     Refused(String),
     Ack,
@@ -128,6 +129,7 @@ impl Ops for Recorder {
 fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Planned {
     let mut rec = Recorder::default();
     match super::plan_update(&mut rec, task, &Raw::of(responses), now_ms).expect("a recorder") {
+        Update::Unavailable => Planned::Unavailable,
         Update::Unanswerable => {
             assert!(rec.0.is_empty());
             Planned::Unanswerable
@@ -930,31 +932,79 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
     assert_eq!(park.params.tree(), json!({ "name": "fs_x" }));
 }
 
-/// A park document reads back whole, and a SHORTER document written over a LONGER one of the same park reads
-/// back as itself (the longer one's chunks past it are not read).
+/// A shorter document staged over a longer one leaves a mixed park until all slots agree.
 #[test]
-fn a_park_document_reads_back_whole_over_an_earlier_longer_one() {
-    let long = Park::asks(
-        1,
-        vec![elicitation("a")],
-        raw(json!({ "pad": "x".repeat(RESULT_CHUNK_BYTES * 13) })),
-        operator_binding(),
-    );
+fn a_legacy_park_with_trailing_chunks_cannot_supply_a_continuation() {
     let short = Park::asks(
         1,
         vec![elicitation("b")],
-        raw(json!({ "name": "fs_x" })),
+        raw(json!({"name":"fs_x"})),
         operator_binding(),
     );
-    let mut store = Store::default();
-    store.put_all(long.records(ID, 1).expect("kept"));
-    assert!(store.records.len() > 10);
-    store.put_all(short.records(ID, 1).expect("kept"));
-    let bytes: Vec<&[u8]> = store.records.values().map(Vec::as_slice).collect();
-    assert_eq!(
-        read_document(bytes.into_iter()).and_then(|doc| Park::read(doc.as_bytes())),
-        Some(short)
-    );
+    let mut bytes = short.kept().expect("kept");
+    bytes.extend_from_slice(b"{}");
+    assert!(Park::read(&bytes).is_none());
+    let mut task = started(&mut Store::default(), true);
+    task.state = task.state.moved(Status::InputRequired, T0);
+    assert_eq!(plan_update(&task, &Map::new(), T0), Planned::Unavailable);
+}
+
+#[test]
+fn historical_parks_require_every_saved_request_and_the_matching_relay_order() {
+    let valid = json!({
+        "digest":"original", "params":{"name":"fs_read"},
+        "relay":{"state":"sealed", "keys":["r","s"]}, "round":0,
+        "requests":[["r",{"method":"roots/list"}], ["s",{"method":"sampling/createMessage","params":{}}]]
+    });
+    assert!(Park::read(&crate::codec::json(&valid)).is_some());
+    for (field, value) in [
+        ("relay", json!(false)),
+        ("relay", json!({"state":"sealed","keys":["s","r"]})),
+        ("relay", json!({"state":"sealed","keys":["r", 2]})),
+        ("requests", json!([["r",{"method":"roots/list"}],["s"]])),
+        (
+            "requests",
+            json!([["r",{"method":"roots/list"}],["r",{"method":"roots/list"}]]),
+        ),
+        (
+            "requests",
+            json!([["r",{"method":"roots/list"},1],["s",{"method":"roots/list"}]]),
+        ),
+        ("requests", json!([["r",{}],["s",{"method":"roots/list"}]])),
+        (
+            "requests",
+            json!([["r",{"method":"roots/list","params":[]}],["s",{"method":"roots/list"}]]),
+        ),
+        ("operator_v1", json!(null)),
+        (
+            "operator_v1",
+            json!({"binding": {}, "params": {"name":"fs_read"}}),
+        ),
+    ] {
+        let mut broken = valid.clone();
+        broken[field] = value;
+        assert!(
+            Park::read(&crate::codec::json(&broken)).is_none(),
+            "{broken}"
+        );
+    }
+}
+
+#[test]
+fn stored_operator_requests_keep_their_opaque_required_params() {
+    let mut doc = json!({"digest":"","params":{"name":"fs_read"},"requests":[["r",{"method":"roots/list"}]],"round":0});
+    assert!(Park::read(&crate::codec::json(&doc)).is_none());
+    for params in [
+        json!({}),
+        json!(["original"]),
+        json!("value"),
+        json!(3),
+        json!(null),
+    ] {
+        doc["requests"][0][1]["params"] = params.clone();
+        let park = Park::read(&crate::codec::json(&doc)).expect("opaque operator params");
+        assert_eq!(park.requests[0].1.tree()["params"], params);
+    }
 }
 
 /// A park of one generation never reads as another's.
