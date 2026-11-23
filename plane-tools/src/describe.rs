@@ -262,6 +262,12 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // `auth` is core's (ARCH-X02), and no MCP entry is keyed, so the plane fills no outbound binding.
     d.item_text(tag::D_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL);
     d.item_text(tag::D_OUTPUT_CONTENT_TYPE, crate::output::CONTENT_TYPE);
+    // The protected resource this instance is (D_MOUNT): core binds every route to `<public_url>/mcp` unless the
+    // operator wrote the audience (`canonical_uri`, settled onto `routes.<id>.audience`). Since the route
+    // challenge left the plane (core answers the 401), this is what names the resource when no
+    // `canonical_uri` is written; without it the endpoint is served bound to no audience and every key minted
+    // for `<public_url>/mcp` is refused 401.
+    d.item_text(tag::D_MOUNT, DEFAULT_MOUNT);
     for (unit, class) in [
         (plane::UNIT_COUNT, "tool_calls"),
         (plane::UNIT_BYTES, "bytes"),

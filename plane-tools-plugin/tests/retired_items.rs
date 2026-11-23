@@ -120,3 +120,17 @@ fn the_provider_protocol_word_is_stated_in_the_successor_item() {
         .collect();
     assert_eq!(words, [b"mcp".to_vec()]);
 }
+
+/// The route challenge left the plane, so the plane names the resource it is by its mount (D_MOUNT, stated once,
+/// `/mcp`): core binds the endpoint to `<public_url>/mcp` when no `canonical_uri` is written. Without it the seat
+/// is bound to no audience and a key minted for `<public_url>/mcp` is refused 401 at the endpoint.
+#[test]
+fn the_describe_states_the_mcp_mount_once() {
+    let mounts: Vec<Vec<u8>> = described()
+        .into_iter()
+        .filter(|(t, _)| *t == tag::D_MOUNT)
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(mounts, [b"/mcp".to_vec()], "one D_MOUNT naming `/mcp`");
+    assert_eq!(tag::D_MOUNT, 0x01B4);
+}
