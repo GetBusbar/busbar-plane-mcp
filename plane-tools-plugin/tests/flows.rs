@@ -909,11 +909,11 @@ fn c_mcp_ask_a_b_c_d_an_ask_is_a_record_redeemed_once_by_its_own_caller() {
     let answer = asked.json();
     assert_eq!(answer["result"]["resultType"], "input_required", "{answer}");
     let state = find_str(&answer, "requestState").expect("a requestState");
+    assert!(state.starts_with("v2."));
+    let ask_key = ("alice".to_owned(), format!("ask2/{state}").into_bytes());
     assert!(
-        core.records
-            .keys()
-            .any(|(s, k)| s == "alice" && k == format!("ask/{state}").as_bytes()),
-        "the state is a record in alice's scope"
+        core.records.contains_key(&ask_key),
+        "the handle names a record in alice's scope"
     );
 
     let retry = tools_call(
@@ -933,8 +933,58 @@ fn c_mcp_ask_a_b_c_d_an_ask_is_a_record_redeemed_once_by_its_own_caller() {
     );
     assert!(resumed.forward, "the redeemed call goes out");
     assert_eq!(resumed.status, Some(200));
+    assert!(
+        !core.records.contains_key(&ask_key),
+        "the exact record was spent"
+    );
     let spent = one(&mut core, &node, "alice", &retry, None);
     assert_eq!(spent.status, Some(400), "a state is redeemed once");
+}
+
+/// The prior single-capability ordinary format uses the original key family and has no
+/// issued-key field. Its actual predecessor is spent through the regular lookup path.
+#[test]
+fn a_legacy_roots_free_tool_ask_spends_its_original_record() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let caps = json!({"elicitation": {}});
+    let asked = one(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call("fs_confirm", json!({}), json!({}), caps.clone()),
+        None,
+    );
+    let minted = find_str(&asked.json(), "requestState").unwrap();
+    let current_key = ("alice".to_owned(), format!("ask2/{minted}").into_bytes());
+    let encoded = core
+        .records
+        .remove(&current_key)
+        .expect("the current state");
+    let mut previous: Value = busbar_contract::json::parse(&encoded).unwrap();
+    assert!(previous.as_object_mut().unwrap().remove(&"k").is_some());
+    let key = ("alice".to_owned(), b"ask/legacy".to_vec());
+    core.records.insert(
+        key.clone(),
+        busbar_contract::json::to_vec(&previous).unwrap(),
+    );
+    let retry = tools_call(
+        "fs_confirm",
+        json!({}),
+        json!({"requestState":"legacy", "inputResponses":{"ok":{"action":"accept"}}}),
+        caps,
+    );
+    let completed = one(
+        &mut core,
+        &node,
+        "alice",
+        &retry,
+        Some(br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#),
+    );
+    assert!(completed.forward);
+    assert_eq!(completed.status, Some(200));
+    assert!(!core.records.contains_key(&key));
 }
 
 /// (f) a tampered or unknown requestState is refused the same way, without a store write.
@@ -987,6 +1037,9 @@ fn a_prompt_that_asks_its_caller_asks_then_renders() {
             && resource == "mcp_prompt:fs_careful"));
     let state = find_str(&answer, "requestState").expect("a requestState");
 
+    assert!(state.starts_with("v2."));
+    let ask_key = ("alice".to_owned(), format!("ask2/{state}").into_bytes());
+    assert!(core.records.contains_key(&ask_key));
     let retry = message(
         "prompts/get",
         json!({"name": "fs_careful", "requestState": state, "inputResponses": {"ok": {"action": "accept"}}}),
@@ -997,8 +1050,8 @@ fn a_prompt_that_asks_its_caller_asks_then_renders() {
     let answer = rendered.json();
     assert!(answer["result"]["messages"].is_array(), "{answer}");
     assert!(
-        !core.records.keys().any(|(_, k)| k.starts_with(b"ask/")),
-        "the state was redeemed"
+        !core.records.contains_key(&ask_key),
+        "the prompt spent its exact record"
     );
     let again = one(&mut core, &node, "alice", &retry, None);
     assert_eq!(again.status, Some(400), "and is spent");

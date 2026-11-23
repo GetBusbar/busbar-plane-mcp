@@ -126,5 +126,28 @@ fn only_the_roots_list_changed_notification_moves_the_epoch() {
 #[test]
 fn the_epoch_record_outlives_every_ask_state_sealed_under_the_one_before() {
     assert_eq!(KEY, "roots_epoch");
-    const { assert!(TTL_S >= 2 * crate::ask::DEFAULT_TTL_SECS) };
+    const { assert!(TTL_S > crate::tool_tasks::TASK_RELAY_TTL_SECS) };
+}
+
+#[test]
+fn dependent_asks_establish_and_refresh_the_same_positive_anchor() {
+    let first = Observed::Missing.bind(None, || Some([0; 8])).unwrap();
+    assert_eq!(first.expected, Predicate::Absent);
+    assert_ne!(first.epoch, 0);
+    let present = Observed::read(&first.epoch.to_le_bytes());
+    let renewed = present.bind(Some(first.epoch), || None).unwrap();
+    assert_eq!(
+        renewed.expected,
+        Predicate::Equals(first.epoch.to_le_bytes())
+    );
+    assert_eq!(renewed.epoch, first.epoch);
+    assert_eq!(
+        Observed::Missing.bind(Some(first.epoch), || None),
+        Err(Rejected::StaleRoots)
+    );
+    assert_eq!(present.bind(Some(7), || None), Err(Rejected::StaleRoots));
+    assert_eq!(
+        Observed::Malformed.bind(None, || None),
+        Err(Rejected::Unavailable)
+    );
 }

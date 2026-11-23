@@ -27,6 +27,8 @@ fn full_state() -> AskState {
         issued_at: 1_700_000_000,
         ttl_secs: 300,
         roots_epoch: Some(2),
+        issued: None,
+        retained_roots: false,
         upstream: Some(UpstreamLeg {
             member: "fs".to_string(),
             state: Some(Raw::of(&json!("s1"))),

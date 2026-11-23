@@ -11,7 +11,7 @@
 pub(crate) const KEY: &str = "roots_epoch";
 
 /// How long the record stands: past every ask state sealed under the epoch before it.
-pub(crate) const TTL_S: u64 = 2 * crate::ask::DEFAULT_TTL_SECS;
+pub(crate) const TTL_S: u64 = crate::tool_tasks::TASK_RELAY_TTL_SECS + crate::ask::DEFAULT_TTL_SECS;
 
 /// The caller-scoped roots row as observed during admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +32,36 @@ impl Observed {
             Self::Missing => Some(0),
             Self::Present(bytes) => Some(u64::from_le_bytes(bytes)),
             Self::Malformed => None,
+        }
+    }
+
+    /// Establish a fresh positive anchor on absence, or compare an inherited answer exactly.
+    pub(crate) fn bind(
+        self,
+        inherited: Option<u64>,
+        fresh: impl FnOnce() -> Option<[u8; 8]>,
+    ) -> Result<Binding, crate::ask::Rejected> {
+        use crate::ask::Rejected;
+        match self {
+            Self::Missing if inherited.is_none() => {
+                let epoch = u64::from_le_bytes(moved(fresh().ok_or(Rejected::Unavailable)?));
+                Ok(Binding {
+                    expected: Predicate::Absent,
+                    epoch,
+                })
+            }
+            Self::Present(bytes) => {
+                let epoch = u64::from_le_bytes(bytes);
+                if epoch == 0 || inherited.is_some_and(|old| old != epoch) {
+                    return Err(Rejected::StaleRoots);
+                }
+                Ok(Binding {
+                    expected: Predicate::Equals(bytes),
+                    epoch,
+                })
+            }
+            Self::Malformed => Err(Rejected::Unavailable),
+            Self::Missing => Err(Rejected::StaleRoots),
         }
     }
 
@@ -58,6 +88,32 @@ impl Observed {
 pub(crate) enum Predicate {
     Absent,
     Equals([u8; 8]),
+}
+
+/// Compare and renew this caller's marker in the same transaction as the dependent state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pub(crate) expected: Predicate,
+    pub(crate) epoch: u64,
+}
+
+impl Binding {
+    pub(crate) fn check(
+        self,
+        ops: &mut impl crate::tool_tasks::Ops,
+    ) -> Result<(), busbar_plugin_abi::fail::Fail> {
+        match self.expected {
+            Predicate::Absent => ops.pred_absent(format_args!("{KEY}")),
+            Predicate::Equals(bytes) => ops.pred_equals(format_args!("{KEY}"), &bytes),
+        }
+    }
+
+    pub(crate) fn renew(
+        self,
+        ops: &mut impl crate::tool_tasks::Ops,
+    ) -> Result<(), busbar_plugin_abi::fail::Fail> {
+        ops.put(format_args!("{KEY}"), &self.epoch.to_le_bytes(), TTL_S)
+    }
 }
 
 /// The record that moves the epoch, from eight random bytes (never zero: zero is "never moved").

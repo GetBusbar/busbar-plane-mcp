@@ -256,6 +256,10 @@ pub struct AdmittedCall {
     pub entry: std::sync::Arc<ToolEntry>,
     /// The arguments, with any declared answers merged in, as written.
     pub arguments: crate::raw::Raw,
+    /// Accepted operator answers carried into this call.
+    pub operator_answers: Option<Raw>,
+    /// The verified epoch of any retained operator roots answer.
+    pub roots_epoch: Option<u64>,
     /// The caller's request id, as written.
     pub id: crate::raw::Raw,
     /// The caller's own `progressToken`, as written, when it asked for progress.
@@ -766,18 +770,25 @@ pub fn admit_trusted<'a>(
 
     let mut relay = None;
     let mut answered = None;
+    let mut relayed_answers = None;
+    let mut roots_epoch = None;
     // Busbar's own ask is bound to the digest of the arguments as sent: computed once, above.
     match ask(entry, &sent_digest) {
         crate::ask::AskDecision::Proceed => {}
 
-        crate::ask::AskDecision::Answered(answers) => answered = Some(answers),
+        crate::ask::AskDecision::Answered(answers, epoch) => {
+            roots_epoch = epoch;
+            answered = Some(answers);
+        }
 
-        crate::ask::AskDecision::Relayed(leg) => {
+        crate::ask::AskDecision::Relayed(leg, epoch) => {
+            roots_epoch = epoch;
             if let Some(own) = &leg.answers {
                 if let Some(merged) = merged(arguments.as_bytes(), own.as_bytes()) {
                     arguments = merged;
                 }
             }
+            relayed_answers = leg.answers;
             let continuation = Continuation {
                 input_responses: params
                     .and_then(|p| member(p, "inputResponses"))
@@ -888,6 +899,8 @@ pub fn admit_trusted<'a>(
         capabilities,
         sent_digest,
         initial_input_responses,
+        operator_answers: answered.or(relayed_answers),
+        roots_epoch,
         relay,
     })
 }
@@ -948,51 +961,10 @@ impl Serialize for Merged<'_> {
     }
 }
 
-/// BUSBAR'S OWN ANSWERS `admitted` goes out with: its arguments under the keys its tool's
-/// `ask_caller` rounds declare, as merged, written as an object.
+/// Answers admitted from the operator exchange, in their original map.
 #[must_use]
 pub fn own_answers(admitted: &AdmittedCall) -> Option<Raw> {
-    let arguments = busbar_contract::spans::members(admitted.arguments.as_bytes(), 0)?;
-    let own = OwnAnswers {
-        rounds: &admitted.entry.ask_caller,
-        bytes: admitted.arguments.as_bytes(),
-        arguments: &arguments,
-    };
-    own.rounds
-        .iter()
-        .flat_map(|round| round.keys())
-        .any(|key| arguments.last(key).is_some())
-        .then(|| Raw::of(&own))
-}
-
-/// The arguments under the keys the rounds declare, as one map (a key two rounds declare once).
-struct OwnAnswers<'a> {
-    rounds: &'a [crate::tools_config::AskRoundCfg],
-    bytes: &'a [u8],
-    arguments: &'a busbar_contract::spans::Object,
-}
-
-impl Serialize for OwnAnswers<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{Error as _, SerializeMap as _};
-        let mut map = serializer.serialize_map(None)?;
-        for (at, round) in self.rounds.iter().enumerate() {
-            for key in round.keys() {
-                let declared_before = self.rounds[..at].iter().any(|r| r.contains_key(key));
-                let Some(answer) = self.arguments.last(key).filter(|_| !declared_before) else {
-                    continue;
-                };
-                let value = self
-                    .bytes
-                    .get(answer.value_start..answer.value_end)
-                    .ok_or_else(|| S::Error::custom("a member outside its object"))?;
-                let value: busbar_contract::json::LazyValue<'_> =
-                    busbar_contract::json::parse(value).map_err(S::Error::custom)?;
-                map.serialize_entry(key, &value)?;
-            }
-        }
-        map.end()
-    }
+    admitted.operator_answers.clone()
 }
 
 /// The argument guard ([`crate::argguard`]) on an admitted call: the arguments that go out (the

@@ -77,6 +77,19 @@ impl<'b> CommitWriter<'b> {
         }
     }
 
+    /// An intermediate ask must still be live when its successor is minted.
+    pub(crate) fn pred_present(&mut self, key: &str) -> Result<(), Fail> {
+        self.tail.put_pod_tail(
+            generic::REC_PRED,
+            &RecPredRec {
+                flags: commit::PRED_PRESENT | commit::REC_CALLER,
+                key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
+            },
+            key.as_bytes(),
+        )?;
+        Ok(())
+    }
+
     /// The operations written so far, as the COMMIT record's tail.
     #[cfg(test)]
     pub(crate) fn tail(&self) -> &[u8] {
