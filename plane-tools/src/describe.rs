@@ -12,7 +12,7 @@
 
 use busbar_plugin_abi::plane::{self, tag, RouteRec};
 use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::{Pod, Writer as _};
+use busbar_plugin_abi::records::{Pod, U32Rec, Writer as _};
 
 use crate::route_record::{self, Admission};
 use crate::statement::ADMIN_OPENAPI;
@@ -185,6 +185,23 @@ fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
     body
 }
 
+/// D168 (`plane::tag::D_ROUTE_EMPTY_WALK`): the Walk routes that serve with no configured member. MCP with no
+/// tool server still answers `initialize` and an empty catalogue at its endpoint (docs/mcp.md), so the
+/// endpoint route is mounted even when the `tools` block registers no server; caller verification, grants and
+/// money stay the route's own admission.
+pub(crate) const EMPTY_WALK_ROUTES: &[u32] = &[id::MCP];
+
+/// The body of one `D_ROUTE_EMPTY_WALK` item: a `U32Rec` (the route id, `_r` 0), no tail.
+pub(crate) fn empty_walk_item(route: u32) -> Vec<u8> {
+    body_of(
+        &U32Rec {
+            value: route,
+            _r: 0,
+        },
+        &[],
+    )
+}
+
 /// The body of `route`'s `D_ROUTE_CALLER` item: a `RouteCallerRec` (route, class), no tail.
 pub(crate) fn caller_item(route: &Route) -> Vec<u8> {
     let rec = plane::RouteCallerRec {
@@ -250,6 +267,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     for kind in CHECKED_KINDS {
         d.item(D_CHECKED_KIND, kind.as_bytes());
+    }
+    for route in EMPTY_WALK_ROUTES {
+        d.item(tag::D_ROUTE_EMPTY_WALK, &empty_walk_item(*route));
     }
     if let Some(body) = session_ceiling_item() {
         d.item(D_SESSION_CEILING_S, &body);

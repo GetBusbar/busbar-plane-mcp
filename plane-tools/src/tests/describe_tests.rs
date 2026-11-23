@@ -280,3 +280,28 @@ fn the_stored_oauth_bodies_are_the_bytes_the_facade_writes() {
         );
     }
 }
+
+/// THE ENDPOINT SERVES AN EMPTY WALK (D168): MCP with no tool server still answers `initialize` and an
+/// empty catalogue, so the endpoint route, and only it, is stated on `D_ROUTE_EMPTY_WALK`; the route is a
+/// Walk route (core refuses the fact on any other), and the item is the route id in a `U32Rec`, no tail.
+#[test]
+fn the_endpoint_route_alone_serves_an_empty_walk() {
+    use crate::describe::{empty_walk_item, EMPTY_WALK_ROUTES};
+    use crate::route_record::Scope;
+    assert_eq!(EMPTY_WALK_ROUTES, [id::MCP]);
+    for route in EMPTY_WALK_ROUTES {
+        let declared = ROUTES
+            .iter()
+            .find(|r| r.id == *route)
+            .expect("an empty-walk route is a declared route");
+        assert!(
+            matches!(declared.admission.scope, Scope::Walk(_)),
+            "{}: an empty-walk route is a Walk route",
+            declared.path
+        );
+    }
+    let mut want = id::MCP.to_le_bytes().to_vec();
+    want.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(empty_walk_item(id::MCP), want);
+    assert_eq!(plane::tag::D_ROUTE_EMPTY_WALK, 0x01BA);
+}
