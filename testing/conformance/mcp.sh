@@ -54,6 +54,26 @@ leg() { # <name> <command...>: run, tee to $out/<name>.log, record failure
 
 leg wire-baseline-format node --test "$here/testing/mcp-conformance/wire-baseline/baseline.test.mjs"
 
+# Inputs are offline artifacts supplied by the controller. The original pin is
+# reviewed source, never an environment-selected replacement or a freshly blessed
+# candidate. Missing capture inputs remain a failed leg; all public legs still run.
+wire_baseline() {
+  local name
+  for name in MCP_WIRE_ORIGINAL MCP_WIRE_ORIGINAL_EVIDENCE MCP_WIRE_CANDIDATE MCP_WIRE_CANDIDATE_EVIDENCE; do
+    if [ -z "${!name:-}" ] || [[ "${!name}" != /* ]] || [ ! -f "${!name}" ]; then
+      say "original CI artifact needed, or complete candidate missing: $name must name an absolute artifact file"
+      return 1
+    fi
+  done
+  node "$here/testing/mcp-conformance/wire-baseline/provenance.mjs" check \
+    "$here/plane-tools-plugin/tests/vendor_spec/xdialect/cells.tsv" \
+    "$here/testing/mcp-conformance/wire-baseline/original.pin.json" \
+    "$MCP_WIRE_ORIGINAL" "$MCP_WIRE_ORIGINAL_EVIDENCE" \
+    "$MCP_WIRE_CANDIDATE" "$MCP_WIRE_CANDIDATE_EVIDENCE" \
+    "${CONF_HEAD:-}" "${BUSBAR_PIN:-}"
+}
+leg wire-baseline wire_baseline
+
 leg official-control bash testing/mcp-conformance/mcp-conformance.sh --official-control
 leg battery-control  bash testing/mcp-conformance/mcp-conformance.sh --battery-control
 leg negative-control bash testing/mcp-conformance/scripts/negative-control.sh
