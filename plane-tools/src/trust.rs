@@ -249,16 +249,14 @@ impl<O> Sighting<O> {
     }
 }
 
-/// The view's state word. `Approved`: something is approved and the trust book holds no drift on
-/// what the server offers; `Quarantined`: it holds a tool drifted or quarantined, or the server
-/// offers what nothing approved.
+/// The registration's trust status, selected in the precedence order documented on [`state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// Nothing sighted or approved yet.
+    /// No tool is serving and none is demoted.
     Pending,
-    /// Serving.
+    /// A tool is serving, none is demoted, and no catalogue changes have been observed.
     Approved,
-    /// Drift or an unapproved offer.
+    /// A tool is demoted, or a tool is serving and the observed catalogue differs from its approvals.
     Quarantined,
     /// The last contact failed.
     Error,
