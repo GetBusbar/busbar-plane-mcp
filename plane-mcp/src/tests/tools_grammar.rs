@@ -341,6 +341,34 @@ fn an_exchanged_published_name_must_be_one_oauth_scope_token() {
     }
 }
 
+/// Core's scope marker has the same wire-name constraint as a legacy registration.
+#[test]
+fn core_scoped_requests_refuse_a_published_name_that_expands_the_grant() {
+    for published in [
+        "read admin",
+        "read\tadmin",
+        "read\"admin",
+        "read\\admin",
+        "readéadmin",
+    ] {
+        let section = json!({"fs": {
+            "core_upstream": true,
+            "exchanges_token": true,
+            "pin": {"mechanism": "unpinned"},
+            "tools_allow": {"read_file": {"schema_hash": "sha256:approved", "publish_as": published}}
+        }});
+        let error = grammar(section.clone())
+            .expect_err("one core-bound grant must not expand into malformed or multiple scopes");
+        assert!(error.contains("tools.fs"), "{error}");
+        assert!(
+            error.contains("tools_allow.read_file.publish_as"),
+            "{error}"
+        );
+        assert!(error.contains("scope token"), "{error}");
+        assert_eq!(door_validate(&section).unwrap_err(), error);
+    }
+}
+
 #[test]
 fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
     for published in ["read:admin", "!#[]~", "read%20admin"] {
