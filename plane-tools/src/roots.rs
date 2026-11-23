@@ -13,11 +13,51 @@ pub(crate) const KEY: &str = "roots_epoch";
 /// How long the record stands: past every ask state sealed under the epoch before it.
 pub(crate) const TTL_S: u64 = 2 * crate::ask::DEFAULT_TTL_SECS;
 
-/// The epoch a record holds: its first eight bytes; a missing or short record is epoch 0.
-pub(crate) fn epoch(record: &[u8]) -> u64 {
-    record
-        .first_chunk::<8>()
-        .map_or(0, |word| u64::from_le_bytes(*word))
+/// The caller-scoped roots row as observed during admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Observed {
+    Missing,
+    Present([u8; 8]),
+    Malformed,
+}
+
+impl Observed {
+    pub(crate) fn read(record: &[u8]) -> Self {
+        record.try_into().map_or(Self::Malformed, Self::Present)
+    }
+
+    /// A lookup miss can stand for epoch zero, subject to the commit's absence check.
+    pub(crate) fn epoch(self) -> Option<u64> {
+        match self {
+            Self::Missing => Some(0),
+            Self::Present(bytes) => Some(u64::from_le_bytes(bytes)),
+            Self::Malformed => None,
+        }
+    }
+
+    /// The predicate that pins the observed epoch through redemption.
+    pub(crate) fn predicate(
+        self,
+        sealed: Option<u64>,
+    ) -> Result<Option<Predicate>, crate::ask::Rejected> {
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        match self {
+            Self::Missing if sealed == 0 => Ok(Some(Predicate::Absent)),
+            Self::Present(bytes) if sealed == u64::from_le_bytes(bytes) => {
+                Ok(Some(Predicate::Equals(bytes)))
+            }
+            Self::Malformed => Err(crate::ask::Rejected::Unavailable),
+            _ => Err(crate::ask::Rejected::StaleRoots),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Predicate {
+    Absent,
+    Equals([u8; 8]),
 }
 
 /// The record that moves the epoch, from eight random bytes (never zero: zero is "never moved").

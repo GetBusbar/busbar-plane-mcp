@@ -392,6 +392,8 @@ pub enum Rejected {
     AlreadySpent,
     /// Sealed under a roots epoch the caller has since moved.
     StaleRoots,
+    /// The store could not verify the records needed by the exchange.
+    Unavailable,
 }
 
 impl Rejected {
@@ -405,6 +407,7 @@ impl Rejected {
             Rejected::WrongGeneration => "state_wrong_generation",
             Rejected::AlreadySpent => "state_already_spent",
             Rejected::StaleRoots => "state_stale_roots",
+            Rejected::Unavailable => "state_unavailable",
         }
     }
 }
@@ -412,6 +415,9 @@ impl Rejected {
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Rejected::Unavailable => {
+                f.write_str("The server could not verify the records for this input exchange.")
+            }
             Rejected::StaleRoots => f.write_str(
                 "`requestState` was minted before you sent `notifications/roots/list_changed`, and \
                  the exchange it continues includes a `roots/list` answer — which your notification \
@@ -607,7 +613,8 @@ impl AskRefusal {
     }
 
     /// The refusal as the caller is answered: `400` `-32602` for refused state, `400` `-32021`
-    /// naming the capabilities for an undeclared one, `403` `-32000` otherwise.
+    /// naming the capabilities for an undeclared one, `503` if the records are unavailable,
+    /// `403` `-32000` otherwise.
     #[must_use]
     pub fn refusal(
         &self,
@@ -618,6 +625,9 @@ impl AskRefusal {
             reason: self.audit_reason(),
         });
         let (status, code, data) = match self {
+            AskRefusal::StateRejected(Rejected::Unavailable) => {
+                (503, crate::codec::CODE_INTERNAL, reason)
+            }
             AskRefusal::StateRejected(_) => (400, crate::codec::CODE_INVALID_PARAMS, reason),
             AskRefusal::NoDeclaredCapability { required, .. } => {
                 let mut caps: BTreeMap<&str, EmptyObject> = BTreeMap::new();
@@ -1008,13 +1018,9 @@ pub fn decide_digesting<'d>(
     let Some(nonce) = seal.nonce() else {
         return no_sealer();
     };
-    let exchange_asks_roots = rounds
-        .iter()
-        .flat_map(|round| round.values())
-        .any(|cfg| cfg.method == ASK_ROOTS);
     let answered = (!answers.is_empty()).then(|| Raw::of(&answers));
     let Some(request_state) = seal.mint(&AskStateRef {
-        roots_epoch: exchange_asks_roots.then_some(bind.roots_epoch),
+        roots_epoch: exchange_asks_roots(rounds).then_some(bind.roots_epoch),
         answers: answered.as_ref(),
         ..AskStateRef::minted(bind, args_digest(), next_round, &nonce, DEFAULT_TTL_SECS)
     }) else {
@@ -1024,6 +1030,13 @@ pub fn decide_digesting<'d>(
         round: next_round,
         request_state,
     }
+}
+
+pub(crate) fn exchange_asks_roots(rounds: &[AskRoundCfg]) -> bool {
+    rounds
+        .iter()
+        .flat_map(|round| round.values())
+        .any(|cfg| cfg.method == ASK_ROOTS)
 }
 
 /// An `input_required` result (members in key order): the asks keyed as the operator keyed them, and
