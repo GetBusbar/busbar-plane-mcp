@@ -213,3 +213,31 @@ fn requests_and_notifications_keep_envelope_and_parameter_extensions() {
         }
     }
 }
+
+#[test]
+fn session_writers_refuse_stateless_per_request_client_info_and_logging_controls() {
+    for meta in [
+        r#""io.modelcontextprotocol/clientInfo":{"name":"up","version":"1"}"#,
+        r#""io.modelcontextprotocol/logLevel":"warning""#,
+    ] {
+        let bytes = format!(r#"{{"method":"tools/list","id":1,"params":{{"_meta":{{{meta}}}}}}}"#);
+        assert_round_trip(Revision::R2026_07_28, bytes.as_bytes());
+        let request = registry::read_request(Revision::R2026_07_28, bytes.as_bytes()).unwrap();
+        for revision in [
+            Revision::R2024_11_05,
+            Revision::R2025_06_18,
+            Revision::R2025_11_25,
+        ] {
+            let mut out = b"prefix".to_vec();
+            assert!(registry::write_request(revision, &request, None, &mut out).is_err());
+            assert_eq!(out, b"prefix");
+        }
+    }
+}
+
+#[test]
+fn task_status_requires_the_session_retention_field_even_when_unlimited() {
+    let missing = br#"{"method":"notifications/tasks/status","params":{"taskId":"t","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:00Z","status":"working"}}"#;
+    assert!(registry::read_request(Revision::R2025_11_25, missing).is_err());
+    assert_round_trip(Revision::R2025_11_25, br#"{"method":"notifications/tasks/status","params":{"taskId":"t","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:00Z","status":"working","ttl":null}}"#);
+}
