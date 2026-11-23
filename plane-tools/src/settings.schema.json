@@ -453,16 +453,36 @@
           "anyOf": [
             {
               "type": "object",
+              "description": "This member's TLS identity in core's upstream grammar (upstreams.<name>.tls): key pins, an operator CA for this upstream only, busbar's client certificate. ca_cert_pem is the 1.5.x spelling of trust.",
               "properties": {
+                "pin_spki": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(sha256:)?[0-9A-Fa-f]{64}$|^(sha256/)?[A-Za-z0-9+/]{43}=$"
+                  }
+                },
+                "trust": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
                 "ca_cert_pem": {
                   "type": "string",
                   "pattern": "\\S"
+                },
+                "client_identity": {
+                  "$ref": "#/$defs/secret",
+                  "writeOnly": true
                 }
               },
               "additionalProperties": false,
-              "required": [
-                "ca_cert_pem"
-              ]
+              "minProperties": 1,
+              "not": {
+                "required": [
+                  "trust",
+                  "ca_cert_pem"
+                ]
+              }
             },
             {
               "type": "null"
@@ -792,8 +812,25 @@
             }
           },
           "then": {
-            "required": [
-              "client_identity"
+            "anyOf": [
+              {
+                "required": [
+                  "client_identity"
+                ]
+              },
+              {
+                "required": [
+                  "tls"
+                ],
+                "properties": {
+                  "tls": {
+                    "type": "object",
+                    "required": [
+                      "client_identity"
+                    ]
+                  }
+                }
+              }
             ],
             "properties": {
               "client_identity": {

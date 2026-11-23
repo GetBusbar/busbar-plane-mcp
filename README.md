@@ -39,13 +39,19 @@ The following describes the older input shape accepted for boot migration:
     `local_program` identifies a host-launched stdio program as described below. `unpinned`
     declares no authenticity root and cannot approve tools. `pinned_pubkey` is refused because
     this build verifies no MCP manifest signature.
-  - `<id>.client_identity`: busbar's client certificate and key for that server (secret references).
-  - `<id>.tls.ca_cert_pem`: an optional public PEM certificate bundle added to the trust roots for
-    this HTTPS server only. The host validates it before boot or reload publishes the registration.
-    It does not replace public roots, certificate-chain/name/validity checks, `pin`, or mTLS.
-    Plaintext HTTP and stdio reject `tls:` rather than silently ignoring it. An absent `tls:` keeps
-    existing trust unchanged. `client_identity` stays at its existing sibling location; there is no
-    nested `tls.client_identity` spelling.
+  - `<id>.client_identity`: the 1.5.x spelling of busbar's client certificate (separate `cert` and
+    `key` references); the migration refuses it and names the current form, one secret reference
+    to the PEM chain and key at `tls.client_identity`.
+  - `<id>.tls`: this HTTPS server's TLS identity in core's upstream grammar
+    (`upstreams.<name>.tls`, the same keys on every plane): `pin_spki` (a list of SHA-256
+    SubjectPublicKeyInfo digests, any match passing, checked on top of chain/name/validity
+    verification, never instead of it), `trust` (a public PEM certificate bundle trusted for this
+    server only) and `client_identity` (one secret reference to the PEM chain and key busbar
+    presents). The migration hands them to core exactly as written; core validates them before boot
+    or reload publishes the registration. `ca_cert_pem` is the 1.5.x spelling of `trust` and a
+    `cert_spki`/`mtls` `pin.key` the 1.5.x spelling of one `pin_spki` entry: both are moved there,
+    and writing a value in both spellings is refused. Plaintext HTTP and stdio reject `tls:` rather
+    than silently ignoring it. An absent `tls:` keeps existing trust unchanged.
     The bundle does not widen the destination policy or another server's trust. Changing it on reload
     changes new connections; retained work keeps its previous generation's scoped trust until it ends.
   - `<id>.tools_allow`, `prompts_allow`, `resources_allow`, `resource_templates_allow`: what it may
