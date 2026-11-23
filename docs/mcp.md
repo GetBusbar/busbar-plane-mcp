@@ -527,6 +527,20 @@ Busbar spawns a local MCP server that has no URL — a filesystem, database or g
 3. **The environment is not inherited.** `env_clear()` runs first and only the named `env:` entries are put back. Busbar's own process environment holds provider API keys, store credentials and admin tokens; handing that set to an operator-configured child would make every stdio registration a credential-exfiltration primitive, silently. A value that is itself a secret is written as a secret reference. It is **resolved when the registration loads** (boot, and every config apply) and held in Busbar's own records, never in the config snapshot. A spawn — the first tool call, or a restart after the child exits — uses the held value and resolves nothing, because a secret source can block for its whole deadline and a spawn is serving a request. Busbar re-resolves held values off the request path every 60 seconds; this interval is fixed and there is no setting for it. **A rotated secret reaches the first NEW child after the next refresh**, so at most 60 seconds after the rotation, or at the next config apply. A running child keeps the environment it was spawned with. A reference that stops resolving at a refresh refuses every spawn after it; Busbar never hands a child a stale value (`crates/busbar-core-connector/src/spawn_env.rs`).
 4. **The arguments come from config only.** Nothing on the dispatch path can add to, reorder or substitute into them — a tool call's `arguments` reach the child as JSON on its stdin, which is data, and never as argv.
 
+In canonical format 2 the child is one `command:` object and its environment is `command.env`. Core treats every `env` value as a secret position: a literal is lifted out of the file, a reference stays a reference. The position is `/servers/<id>/command/env/<NAME>`, and `/servers/*/command/env/*` over every server. Not `/s/env/API_KEY`.
+
+```yaml
+tools:
+  format: 2
+  servers:
+    files:
+      command:
+        argv: [/usr/local/bin/files-mcp]
+        env:
+          API_KEY: { env: FILES_API_KEY }   # /servers/files/command/env/API_KEY
+      pin: { mechanism: unpinned }
+```
+
 > **Windows operators must name more variables than unix ones, and the reason is the OS.** On unix an empty environment is a working environment. On Windows the process environment is load-bearing for the platform itself (`SystemRoot`, `windir` during DLL resolution and Winsock init) and interpreter-based children want `PATH`, `TEMP`/`TMP` and often `APPDATA`. An `env_clear()`ed child on Windows can fail to start, or start and fail on its first socket. The posture is not relaxed — it is the same secret on both platforms — so a Windows `env:` block is explicit about the platform variables the child needs. This is reasoned rather than observed; see the note in [operations.md](/docs/operations/).
 
 **The child is long-lived, not a fire-and-forget spawn.** One child runs per registration; it is spawned on the first call that needs it, and every later call leases the same running process, its messages correlated by JSON-RPC id. Each spawn is a new *generation*, and the plane runs the MCP `initialize` handshake once per generation before it sends that child a call. A child that ends ends every call leased on it, and the next call spawns it anew. A registration that is removed or whose program changes takes no new lease, and its child is killed once its last lease closes (`crates/busbar-core-connector/src/program.rs`; `tool_program.rs`, `door_program.rs`).
