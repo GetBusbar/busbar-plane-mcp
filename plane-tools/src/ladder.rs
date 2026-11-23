@@ -131,6 +131,24 @@ pub(crate) fn begins(status: u32, raw: &[u8]) -> bool {
         .is_ok_and(|status| compat::stateless_outcome(status, raw) == StepOutcome::Refused4xx)
 }
 
+/// A correlated, successful first listing. An operator connect also discovers session support:
+/// older peers may answer tools/list before initialization, so success alone does not identify
+/// their revision. Refusals and malformed answers never authorize this discovery.
+pub(crate) fn listed(status: u32, raw: &[u8], sse: bool) -> bool {
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    let id = crate::raw::Raw::of(&crate::admin::LISTING_ID);
+    let body = crate::call::answer_body(raw, sse, &id);
+    let Ok(crate::client::jsonrpc::Answer::Result(result)) =
+        crate::client::jsonrpc::read_answer(&body, &id)
+    else {
+        return false;
+    };
+    crate::codec::wire_json::member(&body, result.start, "tools")
+        .is_some_and(|tools| tools.of(&body).first() == Some(&b'['))
+}
+
 fn request_of(call: &OutboundCall) -> OutboundRequest {
     OutboundRequest {
         url: call.target.clone().into_owned(),
@@ -282,7 +300,11 @@ impl Ladder {
             .then(|| compat::offered_revision(&body))
             .flatten();
         let Some(revision) = offered else {
-            if crate::link::tries(answer.status, &body) {
+            // A successful listing already established this HTTP endpoint. A peer that does
+            // not offer a session keeps that answer; it is not a reason to open a legacy stream.
+            if !listed(self.first.status, &self.first.raw, self.first.sse)
+                && crate::link::tries(answer.status, &body)
+            {
                 return Next::Link(crate::link::open_request(&self.template));
             }
             return Next::Settle(self.first.clone());

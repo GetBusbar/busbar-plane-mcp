@@ -1286,6 +1286,12 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   # The reference arrangement has no fixture operator: the shim only holds and attaches the credential.
   local kit="${MCP_SUBJECT_REFERENCE_UPSTREAM:-}" shim_listen=0 live="${MCP_SUBJECT_UPSTREAM_URL:-}"
   [ -z "$live" ] || kit="$live"
+  local client_initialize=0
+  if [ "${MCP_SUBJECT_CLIENT_OPERATION:-}" = initialize ]; then
+    [ -n "$live" ] && [ "${MCP_CONFORMANCE_SCENARIO:-}" = initialize ] \
+      || die "initialization-only boot requires the official initialize scenario's live upstream"
+    client_initialize=1
+  fi
   [ -n "${MCP_SUBJECT_PORT_BASE:-}" ] && shim_listen="$mcp_port"
   local -a operator=(MCP_OPERATOR_CONFIG="$dir/config.yaml" MCP_OPERATOR_ADMIN_PORT="$admin_port"
     MCP_OPERATOR_RECEIPT="$dir/operator-mutations.jsonl")
@@ -1372,21 +1378,43 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
 
   # Answering, before anything asks it for a tool list. `000` is curl's "no connection"; a
   # reference server answers a bare POST with a 4xx, which is proof enough that it listens.
+  #
+  # Not so for a LIVE server (CM-6): the kit started it before it ran this command, and it records every
+  # message it receives as the client's and judges it (`wire-schema-valid`: "every JSON-RPC message the
+  # implementation sent"). A bare `{}` posted to it is no JSON-RPC message at all, so the probe itself
+  # failed that check on Busbar's behalf. The only listener this boot starts in front of it is the TLS
+  # front, and its readiness is observed on the front's own line, so nothing reaches the judged server
+  # before Busbar does except the operator's one look at what it serves (tool-digest.mjs below).
   local upstream_started=$SECONDS upstream_waited=0
-  until [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "https://127.0.0.1:$upstream_port/mcp")" != "000" ] \
-        && { [ -z "$kit" ] || [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "$kit_url")" != "502" ]; }; do
-    upstream_waited=$((SECONDS-upstream_started))
-    [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir"/upstream.log "$dir"/reference-upstream.log "$dir"/tls-front.log >&2 2>/dev/null; die "the upstream did not come up."; }
-    sleep 1
-  done
+  if [ -n "$live" ]; then
+    until grep -q "^tls front 127.0.0.1:$upstream_port " "$dir/tls-front.log" 2>/dev/null; do
+      upstream_waited=$((SECONDS-upstream_started))
+      [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir/tls-front.log" >&2 2>/dev/null; die "the TLS front before the kit's server did not come up."; }
+      sleep 1
+    done
+  else
+    until [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "https://127.0.0.1:$upstream_port/mcp")" != "000" ] \
+          && { [ -z "$kit" ] || [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "$kit_url")" != "502" ]; }; do
+      upstream_waited=$((SECONDS-upstream_started))
+      [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir"/upstream.log "$dir"/reference-upstream.log "$dir"/tls-front.log >&2 2>/dev/null; die "the upstream did not come up."; }
+      sleep 1
+    done
+  fi
 
   if [ -n "$kit" ]; then
     node testing/mcp-conformance/mcp-subject/tool-digest.mjs --selftest \
       || die "tool-digest.mjs no longer agrees with busbar's digest layout; no approval it writes can be trusted."
     # A scenario server that serves no tools (or refuses the listing, as an OAuth scenario's does)
     # is registered with nothing approved: what Busbar then does with it is the result.
-    node testing/mcp-conformance/mcp-subject/tool-digest.mjs --registration "$kit_url" > "$dir/reference-registration.yaml" \
-      || { [ -n "$live" ] || die "could not read the reference server's served tool list."; : > "$dir/reference-registration.yaml"; }
+    if [ "$client_initialize" = 1 ]; then
+      # @modelcontextprotocol/conformance@0.2.0-alpha.11's initialize scenario serves
+      # tools:[] by contract. Approve nothing, and leave ALL upstream traffic to Busbar:
+      # the operator helper's initialize must not satisfy the kit's client handshake check.
+      : > "$dir/reference-registration.yaml"
+    else
+      node testing/mcp-conformance/mcp-subject/tool-digest.mjs --registration "$kit_url" > "$dir/reference-registration.yaml" \
+        || { [ -n "$live" ] || die "could not read the reference server's served tool list."; : > "$dir/reference-registration.yaml"; }
+    fi
     # The approvals of what it serves, as `test <tool> <digest>` (core's trust, `subject_write_trust`).
     SUBJECT_DIGESTS="$dir/digests.txt"
     : > "$SUBJECT_DIGESTS"
@@ -1471,6 +1499,8 @@ token to, and a made-up one would be refused."
   # ── THE FIRST LOOK, TAKEN BY THE OPERATOR, NOW ─────────────────────────────────────────────────
   #
   # `connect` every registration once, before any scenario runs, and REQUIRE it to land `approved`.
+  # The initialization-only client's empty registration must instead remain `pending`, with
+  # no approvals, observations, drift or failure; that scenario tests a handshake, not serving tools.
   # Two things this buys, and both are the honest version of something the rig used to get by
   # racing:
   #
@@ -1499,21 +1529,36 @@ token to, and a made-up one would be refused."
   for s in $connect_subjects; do
     view=$(subject_bootstrap_connect "$s" "$admin_port" "$admin_token" "$dir") \
       || die "the boot-time connect of '$s' did not complete within its actual admin mutation budget"
-    case "$view" in
-      *'"state":"approved"'*) ;;
-      *)
-        if [ -n "$kit" ] && ! grep -q '"state"' <<<"$view"; then
-          printf 'connect %s: HTTP %s %s\n' "$s" \
-            "$(awk 'NR==1 {print $2}' "$dir/bootstrap-connect-$s.headers")" "${view:0:400}" >> "$dir/connect-findings.txt"
-          say "   PRODUCT: the boot-time connect of '$s' failed ($(cat "$dir/connect-findings.txt" | tail -1)); the suite runs and judges what this product serves"
-          connect_failed=1
-          continue
-        fi
-        die "the boot-time connect of '$s' did not land approved — the rig's approvals disagree \
+    if [ "$client_initialize" = 1 ]; then
+      [ "$(awk 'NR==1 {print $2}' "$dir/bootstrap-connect-$s.headers")" = 200 ] \
+        || die "initialize connect must complete successfully at the admin boundary"
+      [ ! -s "$SUBJECT_DIGESTS" ] && [ ! -s "$dir/reference-registration.yaml" ] \
+        || die "initialization-only registration must have no approved tools"
+      node -e '
+        const v=JSON.parse(process.argv[1]);
+        const empty=k=>Array.isArray(v[k]) && v[k].length===0;
+        if(v.name!=="test" || v.state!=="pending" || v.observed_tools!==0 ||
+           v.failure!==null || v.pin_changed!==false || v.pin_mechanism!=="cert_spki" ||
+           !["added","changed","removed","capabilities"].every(empty)) process.exit(1);
+      ' "$view" || die "initialize must connect with an empty, pending, unchanged catalogue: $view"
+      say "   initialization-only upstream connected; its empty catalogue remains pending and unapproved"
+    else
+      case "$view" in
+        *'"state":"approved"'*) ;;
+        *)
+          if [ -n "$kit" ] && ! grep -q '"state"' <<<"$view"; then
+            printf 'connect %s: HTTP %s %s\n' "$s" \
+              "$(awk 'NR==1 {print $2}' "$dir/bootstrap-connect-$s.headers")" "${view:0:400}" >> "$dir/connect-findings.txt"
+            say "   PRODUCT: the boot-time connect of '$s' failed ($(cat "$dir/connect-findings.txt" | tail -1)); the suite runs and judges what this product serves"
+            connect_failed=1
+            continue
+          fi
+          die "the boot-time connect of '$s' did not land approved — the rig's approvals disagree \
 with what the fixture actually serves: $view" ;;
-    esac
+      esac
+    fi
   done
-  [ -n "$connect_failed" ] \
+  [ -n "$connect_failed" ] || [ "$client_initialize" = 1 ] \
     || say "   all $(echo "$connect_subjects" | wc -w | tr -d ' ') registrations connected and approved; next unattended re-check is refresh_ttl away"
 
   # The seam credential probe uses this boot's admitted token. Only the protected

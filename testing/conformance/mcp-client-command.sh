@@ -1,29 +1,80 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# THE CLIENT COMMAND THE OFFICIAL KIT ASKS FOR (CM-6): `client --command "bash testing/conformance/mcp-client-command.sh"`.
-# The kit starts a scenario server of its own and appends its URL as the one argument (it also sets
-# MCP_CONFORMANCE_SCENARIO, MCP_CONFORMANCE_PROTOCOL_VERSION and, for some scenarios, MCP_CONFORMANCE_CONTEXT).
-# Busbar is the MCP client to every upstream tool server, so this registers that URL as one tool server on a
-# Busbar of its own (boot.sh, MCP_SUBJECT_UPSTREAM_URL: registered as an operator registers one, connected, the
-# tools it serves approved, a grant for the caller key), then does the scenario's work THROUGH Busbar's own /mcp:
-# tools/list, then tools/call of the first tool with arguments built from its input schema. What the kit's
-# server judges is therefore Busbar's upstream wire. Bash and curl only; the answers go to stderr (the kit keeps it).
-# Needs, from testing/conformance/mcp.sh: MCP_SUBJECT_BUSBAR_BIN, MCP_CLIENT_OUT (evidence directory), cwd = harness root.
+# The official @modelcontextprotocol/conformance@0.2.0-alpha.11 client launcher.
+# The kit appends its live server URL and sets MCP_CONFORMANCE_SCENARIO. Register that
+# server on a real Busbar and drive the operation the scenario judges through Busbar.
+# initialize serves no tools; the other core/backcompat scenarios name specific tools.
+# Auth and SEP-1034 refusals remain failures, subject to their separate owner decisions.
 set -u
 url="${1:?the kit appends the scenario server URL}"; : "${MCP_CLIENT_OUT:?}"
-slug="$(printf '%s' "${MCP_CONFORMANCE_SCENARIO:-scenario}" | tr -c 'A-Za-z0-9\n' '_')-$$"
-export MCP_SUBJECT_UPSTREAM_URL="$url" MCP_SUBJECT_WORKDIR="$MCP_CLIENT_OUT/boot-$slug" MCP_DIGEST_SESSION_REVISION="${MCP_CONFORMANCE_PROTOCOL_VERSION:-2025-11-25}"
+say() { printf '%s\n' "$*" >&2; }
+die() { say "mcp-client-command: $*"; exit 1; }
+scenario="${MCP_CONFORMANCE_SCENARIO:?the kit names its scenario}"
+operation=call; tool=""; args='{}'
+case "$scenario" in
+  initialize) operation=initialize ;;
+  tools_call) tool=add_numbers; args='{"a":2,"b":2}' ;;
+  sse-retry) tool=test_reconnection ;;
+  elicitation-sep1034-client-defaults) tool=test_client_elicitation_defaults ;;
+  auth/*) tool=test-tool ;;
+  *) die "no operation defined for pinned-kit scenario $scenario" ;;
+esac
+slug="$(printf '%s' "$scenario" | tr -c 'A-Za-z0-9\n' '_')-$$"
+export MCP_SUBJECT_UPSTREAM_URL="$url" MCP_SUBJECT_WORKDIR="$MCP_CLIENT_OUT/boot-$slug"
+export MCP_DIGEST_SESSION_REVISION="${MCP_CONFORMANCE_PROTOCOL_VERSION:-2025-11-25}" MCP_SUBJECT_CLIENT_OPERATION="$operation"
 SUBJECT_PIDS=""; log="$MCP_CLIENT_OUT/boot-$slug.log"
 reap() { rc=$?; for p in $SUBJECT_PIDS; do kill "$p" 2>/dev/null; done; rm -f "$MCP_SUBJECT_WORKDIR/signing.key" "$MCP_SUBJECT_WORKDIR/seam-bearer" "$MCP_SUBJECT_WORKDIR"/tls/*.key; [ "$rc" -eq 0 ] || tail -30 "$log" >&2; }; trap reap EXIT
-say() { printf '%s\n' "$*" >&2; }; die() { say "mcp-client-command: $*"; exit 1; }
-. testing/mcp-conformance/mcp-subject/boot.sh; boot_busbar_subject >"$log" 2>&1 || die "Busbar subject boot failed for $url"
-set +e +o pipefail
+. testing/mcp-conformance/mcp-subject/boot.sh
+boot_busbar_subject >"$log" 2>&1 || die "Busbar subject boot failed for $url"
+set +e
+set -o pipefail
+
+post() {
+  local -a named=(); [ -z "${3:-}" ] || named=(-H "mcp-name: $3")
+  curl -sS --fail-with-body --max-time 60 -X POST "$SUBJECT_URL" \
+    -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+    -H "mcp-method: $2" -H 'mcp-protocol-version: 2026-07-28' ${named[@]+"${named[@]}"} -d "$1"
+}
+# Read the correlated JSON-RPC result from JSON or SSE, including multiline data
+# events. HTTP failures, RPC errors, missing responses and duplicate answers all fail.
+result() {
+  node -e '
+    const fs=require("fs"), text=fs.readFileSync(0,"utf8"), id=Number(process.argv[1]);
+    let messages;
+    try { messages=[JSON.parse(text)]; }
+    catch {
+      messages=text.replace(/\r\n/g,"\n").split("\n\n").map(event=>event.split("\n")
+        .filter(line=>line.startsWith("data:")).map(line=>line.slice(5).replace(/^ /,"")).join("\n"))
+        .filter(Boolean).map(data=>JSON.parse(data));
+    }
+    const replies=messages.filter(m=>m?.id===id);
+    if(replies.length!==1 || replies[0].jsonrpc!=="2.0" || replies[0].error ||
+       !replies[0].result || typeof replies[0].result!=="object") throw Error("no unique successful JSON-RPC response");
+    process.stdout.write(JSON.stringify(replies[0].result));
+  ' "$1"
+}
 env_json='"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}'
-post() { local -a n=(); [ -z "${3:-}" ] || n=(-H "mcp-name: $3"); curl -s --max-time 60 -X POST "$SUBJECT_URL" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H "mcp-method: $2" -H 'mcp-protocol-version: 2026-07-28' ${n[@]+"${n[@]}"} -d "$1"; }
-list="$(post "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$env_json}}" tools/list)"; say "tools/list: $list"
-tool="$(printf '%s' "$list" | grep -o '"name":"[^"]*"' | head -1 | cut -d'"' -f4)"
-[ -n "$tool" ] || die "no tool to call: Busbar published none for $url"
-args=""; for n in $(printf '%s' "$list" | grep -o -E '"[A-Za-z0-9_]+":\{[^{}]*"type":"(number|integer)"' | cut -d'"' -f2); do args="$args\"$n\":2,"; done
-for n in $(printf '%s' "$list" | grep -o -E '"[A-Za-z0-9_]+":\{[^{}]*"type":"string"' | cut -d'"' -f2); do args="$args\"$n\":\"test\","; done
-for n in $(printf '%s' "$list" | grep -o -E '"[A-Za-z0-9_]+":\{[^{}]*"type":"boolean"' | cut -d'"' -f2); do args="$args\"$n\":true,"; done
-say "tools/call: $(post "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{${args%,}},$env_json}}" tools/call "$tool")"
+list="$(post "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$env_json}}" tools/list)" \
+  || die "Busbar tools/list failed for $scenario: $list"
+say "tools/list: $list"
+listed="$(printf '%s' "$list" | result 1)" || die "invalid tools/list response for $scenario"
+if [ "$operation" = initialize ]; then
+  # Boot has driven a real operator connect, including Busbar's upstream handshake.
+  # The kit judges that handshake; these checks prove no tools or approval were invented.
+  node -e 'const r=JSON.parse(process.argv[1]); if(!Array.isArray(r.tools) || r.tools.length!==0 || r.nextCursor!=null) process.exit(1)' "$listed" \
+    || die "initialize must publish an empty, complete catalogue"
+  health="$(curl -sS --fail-with-body --max-time 60 "$SUBJECT_ADMIN_URL/api/v1/admin/tools/test/health" \
+    -H @/dev/fd/3 3<<<"authorization: Bearer $SUBJECT_ADMIN_TOKEN")" || die "could not read initialize registration health"
+  node -e 'const v=JSON.parse(process.argv[1]); if(v.name!=="test" || v.state!=="pending" || v.serving!==false || v.observed_tools!==0 || v.failure!==null) process.exit(1)' "$health" \
+    || die "empty initialize registration must remain pending and non-serving: $health"
+else
+  node -e 'const r=JSON.parse(process.argv[1]), name=process.argv[2]; if(!Array.isArray(r.tools) || r.tools.filter(t=>t.name===name).length!==1) process.exit(1)' "$listed" "$tool" \
+    || die "Busbar did not publish the required $scenario tool: $tool"
+  called="$(post "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args,$env_json}}" tools/call "$tool")" \
+    || die "Busbar tools/call failed for $scenario: $called"
+  say "tools/call: $called"
+  completed="$(printf '%s' "$called" | result 2)" || die "invalid tools/call response for $scenario"
+  node -e 'const r=JSON.parse(process.argv[1]); if(r.isError===true || !Array.isArray(r.content) || r.content.length===0 || r.resultType==="input_required") process.exit(1)' "$completed" \
+    || die "$scenario did not complete its required tool operation: $completed"
+fi
+say "completed $scenario through Busbar ($operation); the official kit judges the upstream wire"
