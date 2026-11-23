@@ -153,11 +153,27 @@ impl Mcp {
         match next {
             Next::Send(exchange) => Self::send_rung(s, &exchange, out),
             Next::Link(exchange) => {
-                s.link = s.ladder.as_ref().map(Ladder::link);
+                // A look's link holds its stream once the listing is answered: the call follows on it.
+                let look = Self::looking(s);
+                s.link = s.ladder.as_ref().map(Ladder::link).map(|link| {
+                    if look {
+                        link.keeping()
+                    } else {
+                        link
+                    }
+                });
                 Self::send_rung(s, &exchange, out)
             }
             Next::Settle(answer) => {
                 Self::keep_session(s, out)?;
+                if Self::looking(s) {
+                    // The look opened (or rode) the member's session: its further pages and the call go in it.
+                    s.kept = s
+                        .ladder
+                        .as_ref()
+                        .and_then(Ladder::kept)
+                        .map(|(revision, session)| (revision, crate::cold::text(session)));
+                }
                 s.status = answer.status;
                 s.sse = answer.sse;
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
@@ -197,7 +213,8 @@ impl Mcp {
         )?;
         out.put_text(generic::H_METHOD, exchange.call.verb)?;
         out.put_text(generic::H_PATH, &exchange.call.target)?;
-        if let Some(scope) = &s.up_scope {
+        // A look's rungs ask the scope its listing asked; the call's ask the call's.
+        if let Some(scope) = s.up_scope.as_ref().or(s.listing_scope.as_ref()) {
             out.put_text(tag::UP_SCOPE, scope)?;
         }
         for (name, value) in &exchange.call.fields {
@@ -267,13 +284,26 @@ impl Mcp {
             LinkStep::Wait => Ok(()),
             LinkStep::Send(exchange) => Self::send_rung(s, &exchange, out),
             LinkStep::Settle(answer) => {
-                crate::wire::up_cut(out)?;
+                // A held stream stays open for the message that follows (a look's call); any other is cut.
+                if !s.link.as_ref().is_some_and(link::Link::held) {
+                    crate::wire::up_cut(out)?;
+                }
                 s.status = answer.status;
                 s.sse = answer.sse;
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
             }
             LinkStep::Abandon => {
                 crate::wire::up_cut(out)?;
+                // A call carried on the stream a look held has no stateless answer of its own: its failure is
+                // the call's answer. (A look's page that fails falls back to the look's own first answer.)
+                if !Self::looking(s) && s.link.as_ref().is_some_and(link::Link::carried) {
+                    return self.fail_streaming(
+                        h,
+                        s,
+                        "the member's 2024-11-05 stream failed before it answered the call",
+                        out,
+                    );
+                }
                 let Some(first) = s.link.as_ref().map(link::Link::first) else {
                     return Ok(());
                 };
