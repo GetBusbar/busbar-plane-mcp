@@ -12,7 +12,8 @@
 
 use busbar_plugin_abi::plane::{self, tag, RouteRec};
 use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::{Pod, U32Rec, Writer as _};
+use busbar_plugin_abi::records::{Pod, Records, Reply, U32Rec, Writer as _};
+use busbar_plugin_abi::vocab::route1::{self, Has, WriteFault};
 
 use crate::route_record::{self, Admission};
 use crate::statement::ADMIN_OPENAPI;
@@ -51,14 +52,12 @@ const POST: u32 = 4;
 const DELETE: u32 = 32;
 
 /// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, who may
-/// call it and the path pattern.
+/// call it (its class; `RouteRec.auth` is always 0) and the path pattern.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Route {
     pub id: u32,
     pub methods: u32,
     pub flags: u32,
-    /// The legacy `RouteRec.auth` word is zero; core uses the caller class.
-    pub auth: u32,
     /// `D_ROUTE_CALLER` (D6): `CALLER_HOLDER` (a verified credential holder; an operator on a
     /// `ROUTE_ADMIN` route) or `CALLER_ANYONE`. How the caller is verified is core's binding of the
     /// route, never the plane's.
@@ -126,7 +125,6 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::MCP,
         methods: GET | POST | DELETE,
         flags: 0,
-        auth: 0,
         caller: plane::CALLER_HOLDER,
         path: DEFAULT_MOUNT,
         admission: SESSION,
@@ -135,7 +133,6 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::TASK_RUN,
         methods: POST,
         flags: 0,
-        auth: 0,
         caller: plane::CALLER_HOLDER,
         path: TASK_RUN_MOUNT,
         admission: SESSION,
@@ -144,7 +141,6 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::LINE,
         methods: POST,
         flags: plane::ROUTE_LINE,
-        auth: 0,
         caller: plane::CALLER_HOLDER,
         path: DEFAULT_MOUNT,
         admission: SESSION,
@@ -153,7 +149,6 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::ADMIN_CONNECT,
         methods: POST,
         flags: plane::ROUTE_ADMIN,
-        auth: 0,
         caller: plane::CALLER_HOLDER,
         path: "/tools/{name}/connect",
         admission: Admission::free(),
@@ -162,7 +157,6 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::ADMIN_CHANGES,
         methods: GET,
         flags: plane::ROUTE_ADMIN,
-        auth: 0,
         caller: plane::CALLER_HOLDER,
         path: "/tools/{name}/changes",
         admission: Admission::free(),
@@ -171,7 +165,6 @@ pub(crate) const ROUTES: &[Route] = &[
         id: id::ADMIN_HEALTH,
         methods: GET,
         flags: plane::ROUTE_ADMIN,
-        auth: 0,
         caller: plane::CALLER_HOLDER,
         path: "/tools/{name}/health",
         admission: Admission::free(),
@@ -202,13 +195,38 @@ pub(crate) fn empty_walk_item(route: u32) -> Vec<u8> {
     )
 }
 
-/// The body of `route`'s `D_ROUTE_CALLER` item: a `RouteCallerRec` (route, class), no tail.
-pub(crate) fn caller_item(route: &Route) -> Vec<u8> {
-    let rec = plane::RouteCallerRec {
-        route: route.id,
-        class: route.caller,
-    };
-    body_of(&rec, &[])
+/// What the route load rules need to know of this image: it implements `render` and declares `upstream`
+/// (`upstream_path`), and no route selects resources.
+pub(crate) const HAS: Has = Has {
+    render: METHODS & plane::M_RENDER != 0,
+    select_resources: false,
+    upstream: true,
+    selected_kinds: 0,
+    walk_kind: false,
+    method_get: GET,
+};
+
+/// `route`'s records in the one legal shape, written by the SDK's `route1::write_route` (DESIGN-REFINE R6):
+/// `D_ROUTE` (the record with `auth` 0, then the path), `D_ROUTE_ADMISSION` (the record, then the walk kind)
+/// and `D_ROUTE_CALLER` (the class). The writer judges the route by the loader's own rules first, so a route
+/// the loader would refuse is a `WriteFault` here, never a describe item.
+pub(crate) fn route_records(route: &Route) -> Result<Reply, WriteFault> {
+    let mut out = Reply::new();
+    route1::write_route(
+        &mut out,
+        &RouteRec {
+            route: route.id,
+            methods: route.methods,
+            flags: route.flags,
+            auth: 0,
+        },
+        route.path,
+        &route.admission.rec(route.id),
+        route.admission.walk_kind(),
+        route.caller,
+        HAS,
+    )?;
+    Ok(out)
 }
 
 /// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
@@ -248,19 +266,14 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         d.item(tag::D_USAGE_CLASS, &body);
     }
     for route in ROUTES {
-        let rec = RouteRec {
-            route: route.id,
-            methods: route.methods,
-            flags: route.flags,
-            auth: route.auth,
-        };
-        d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
-        // The route's record: every route states it, so none can be mounted unadmitted.
-        d.item(
-            route_record::D_ROUTE_ADMISSION,
-            &route.admission.item(route.id),
-        );
-        d.item(tag::D_ROUTE_CALLER, &caller_item(route));
+        // The route, its record and its class together: none can be mounted unadmitted or without a class.
+        // Every route of the table writes (`every_route_is_written_by_the_sdk_in_the_one_legal_shape`); one the
+        // load rules refused would be left out whole, never written half.
+        if let Ok(records) = route_records(route) {
+            for rec in Records::new(records.as_bytes()).flatten() {
+                d.item(rec.tag, rec.body);
+            }
+        }
         if let Some(challenge) = route.admission.challenge_item(route.id) {
             d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
         }

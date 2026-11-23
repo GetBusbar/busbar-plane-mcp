@@ -5,25 +5,20 @@
 //! whether money moves, whether the route keeps state per caller, and the challenge its
 //! protocol's specification requires on a 401. Every field is stated for every route; nothing is
 //! a default. Core refuses a plane whose route leaves one out, so a route cannot be declared
-//! without its admission. Who may call is the route's `D_ROUTE` caller class; what admits a
-//! caller is core's binding of the route, never the plane's.
+//! without its admission. Who may call is the route's `D_ROUTE_CALLER` class; what admits a
+//! caller is core's binding of the route, never the plane's. The SDK's `route1::write_route`
+//! writes the route, this record and the class together (`describe::route_records`).
 //!
 //! This file is the same in every plane: it is the wire layout, not the plane's choices. The
 //! choices are the plane's route table.
 
-/// `D_ROUTE_ADMISSION`: four little-endian words (route, scope, money, callers), then the walk
-/// kind as text (empty when the scope has no walk).
-pub(crate) const D_ROUTE_ADMISSION: u16 = 0x019A;
+use busbar_plugin_abi::vocab::route1::{
+    RouteAdmissionRec, CALLERS_DISTINCT, CALLERS_SHARED, MONEY_NONE, MONEY_UNIT, SCOPE_NONE,
+    SCOPE_WALK,
+};
+
 /// `D_ROUTE_CHALLENGE`: two words (route, zero), then the challenge text.
 pub(crate) const D_ROUTE_CHALLENGE: u16 = 0x019B;
-
-const SCOPE_NONE: u32 = 1;
-const SCOPE_WALK: u32 = 2;
-const MONEY_NONE: u32 = 1;
-const MONEY_UNIT: u32 = 2;
-const CALLERS_SHARED: u32 = 1;
-const CALLERS_DISTINCT: u32 = 2;
-
 /// What the key is judged against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
@@ -93,26 +88,31 @@ impl Admission {
         self
     }
 
-    /// The body of this route's `D_ROUTE_ADMISSION` item.
-    pub(crate) fn item(&self, route: u32) -> Vec<u8> {
-        let (scope, kind) = match self.scope {
-            Scope::None => (SCOPE_NONE, ""),
-            Scope::Walk(kind) => (SCOPE_WALK, kind),
-        };
-        let money = match self.money {
-            Money::None => MONEY_NONE,
-            Money::Unit => MONEY_UNIT,
-        };
-        let callers = match self.callers {
-            Callers::Shared => CALLERS_SHARED,
-            Callers::Distinct => CALLERS_DISTINCT,
-        };
-        let mut body = Vec::with_capacity(16 + kind.len());
-        for word in [route, scope, money, callers] {
-            body.extend_from_slice(&word.to_le_bytes());
+    /// The fixed record of this route's `D_ROUTE_ADMISSION` item (its tail is [`Self::walk_kind`]).
+    pub(crate) const fn rec(&self, route: u32) -> RouteAdmissionRec {
+        RouteAdmissionRec {
+            route,
+            scope: match self.scope {
+                Scope::None => SCOPE_NONE,
+                Scope::Walk(_) => SCOPE_WALK,
+            },
+            money: match self.money {
+                Money::None => MONEY_NONE,
+                Money::Unit => MONEY_UNIT,
+            },
+            callers: match self.callers {
+                Callers::Shared => CALLERS_SHARED,
+                Callers::Distinct => CALLERS_DISTINCT,
+            },
         }
-        body.extend_from_slice(kind.as_bytes());
-        body
+    }
+
+    /// The kind the walk is judged under: the `D_ROUTE_ADMISSION` tail, empty when the scope has no walk.
+    pub(crate) const fn walk_kind(&self) -> &'static str {
+        match self.scope {
+            Scope::None => "",
+            Scope::Walk(kind) => kind,
+        }
     }
 
     /// The body of this route's `D_ROUTE_CHALLENGE` item, when it declares one.
@@ -131,19 +131,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_admission_item_is_four_words_and_the_walk_kind() {
-        let body = Admission::walk("pool").item(7);
-        assert_eq!(&body[..4], &7u32.to_le_bytes());
-        assert_eq!(&body[4..8], &SCOPE_WALK.to_le_bytes());
-        assert_eq!(&body[8..12], &MONEY_UNIT.to_le_bytes());
-        assert_eq!(&body[12..16], &CALLERS_SHARED.to_le_bytes());
-        assert_eq!(&body[16..], b"pool");
-        let free = Admission::free().item(1);
-        assert_eq!(free.len(), 16);
-        assert_eq!(&free[4..8], &SCOPE_NONE.to_le_bytes());
-        assert_eq!(&free[8..12], &MONEY_NONE.to_le_bytes());
-        let stateful = Admission::walk("mcp_server").distinct().item(2);
-        assert_eq!(&stateful[12..16], &CALLERS_DISTINCT.to_le_bytes());
+    fn the_admission_record_is_four_words_and_the_walk_kind() {
+        let walk = Admission::walk("pool");
+        assert_eq!(
+            walk.rec(7),
+            RouteAdmissionRec {
+                route: 7,
+                scope: SCOPE_WALK,
+                money: MONEY_UNIT,
+                callers: CALLERS_SHARED,
+            }
+        );
+        assert_eq!(walk.walk_kind(), "pool");
+        let free = Admission::free();
+        assert_eq!(
+            free.rec(1),
+            RouteAdmissionRec {
+                route: 1,
+                scope: SCOPE_NONE,
+                money: MONEY_NONE,
+                callers: CALLERS_SHARED,
+            }
+        );
+        assert_eq!(free.walk_kind(), "");
+        let stateful = Admission::walk("mcp_server").distinct().rec(2);
+        assert_eq!(stateful.callers, CALLERS_DISTINCT);
     }
 
     #[test]

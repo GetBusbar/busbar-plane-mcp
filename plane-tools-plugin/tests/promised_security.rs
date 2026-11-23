@@ -83,11 +83,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use busbar_contract::json::{json, Value};
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane as p;
 use busbar_plugin_abi::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Records, Reply, Writer,
 };
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_abi::vocab::route1;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
@@ -96,6 +97,10 @@ use busbar_ports::codec::plane::{
 };
 use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
 use busbar_ports::{FactRef, PortError};
+
+/// What core writes in `PlaneReq.auth` for a verified holder on a data route: the mask its caller class
+/// stands for (`route1::caller_mask`, the one class-to-mask rule; the plane states classes, never a mask).
+const HOLDER_MASK: u32 = route1::caller_mask(p::CALLER_HOLDER, 0);
 
 /// `describe::id`: the endpoint.
 const ROUTE_MCP: u32 = 2;
@@ -679,7 +684,7 @@ impl Flight {
         let req = PlaneIn {
             route: ROUTE_MCP,
             flags: 0,
-            auth: AUTH_PRINCIPAL,
+            auth: HOLDER_MASK,
             method: "POST",
             path: "/mcp",
             query: "",

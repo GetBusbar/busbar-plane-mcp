@@ -8,11 +8,17 @@
 //! caller-scoped records, the trust book, COMMIT or CONNECT are `tests/flows.rs`.
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{AUTH_PRINCIPAL, AUTH_PUBLIC};
+use busbar_plugin_abi::plane::{CALLER_ANYONE, CALLER_HOLDER};
 use busbar_plugin_abi::types::{Bytes, Str};
+use busbar_plugin_abi::vocab::route1;
 use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::{self, MigrateExpect, Pair, PlaneCase, PlaneIn};
+
+/// What core writes in `PlaneReq.auth` for each caller class on a data route (`route1::caller_mask`, the one
+/// class-to-mask rule): the plane states classes, never a mask.
+const HOLDER_MASK: u32 = route1::caller_mask(CALLER_HOLDER, 0);
+const ANYONE_MASK: u32 = route1::caller_mask(CALLER_ANYONE, 0);
 
 /// The canonical bag: one registration, in the current shape, as an operator writes it. Core writes its own
 /// values (`public_url`, the caller-connection list) at the plane's declared paths before every open and
@@ -74,28 +80,28 @@ fn the_plane_suite() {
     let heads = headers();
     let cases = [
         PlaneCase {
-            req: arrival(RETIRED_DISCOVERY_ROUTE, "GET", "/mcp", AUTH_PUBLIC, &heads),
+            req: arrival(RETIRED_DISCOVERY_ROUTE, "GET", "/mcp", ANYONE_MASK, &heads),
             body: b"",
             upstream: &[],
             lookups: &[],
             expect_status: 501,
         },
         PlaneCase {
-            req: arrival(ROUTE_MCP, "POST", "/mcp", AUTH_PRINCIPAL, &heads),
+            req: arrival(ROUTE_MCP, "POST", "/mcp", HOLDER_MASK, &heads),
             body: PROMPTS_LIST,
             upstream: &[],
             lookups: &[],
             expect_status: 200,
         },
         PlaneCase {
-            req: arrival(ROUTE_MCP, "POST", "/mcp", AUTH_PRINCIPAL, &heads),
+            req: arrival(ROUTE_MCP, "POST", "/mcp", HOLDER_MASK, &heads),
             body: NOTICE,
             upstream: &[],
             lookups: &[],
             expect_status: 202,
         },
         PlaneCase {
-            req: arrival(ROUTE_MCP, "POST", "/mcp", AUTH_PRINCIPAL, &heads),
+            req: arrival(ROUTE_MCP, "POST", "/mcp", HOLDER_MASK, &heads),
             body: b"{ this is not json",
             upstream: &[],
             lookups: &[],
