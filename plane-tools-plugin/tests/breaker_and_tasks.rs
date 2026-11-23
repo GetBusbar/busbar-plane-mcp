@@ -267,10 +267,9 @@ struct Core {
 
 impl Core {
     fn new() -> Core {
-        let harness =
-            Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).unwrap_or_else(|refusal| {
-                panic!("breaker_and_tasks: the image was refused: {refusal:?}")
-            });
+        let harness = Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).unwrap_or_else(
+            |refusal| panic!("breaker_and_tasks: the image was refused: {refusal:?}"),
+        );
         Core {
             harness,
             records: BTreeMap::new(),
