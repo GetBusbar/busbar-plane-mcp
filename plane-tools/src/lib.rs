@@ -896,6 +896,14 @@ impl Open for Mcp {
 
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (a server's url is
     /// core-owned registration field and core's connector dials it).
+    fn check_settled(_h: &Host, config: &[u8], w: &mut Out<'_>) -> Result<(), Full> {
+        let converted = migrate::settle(config).map_err(|_| Full)?;
+        match converted.config {
+            Some(bag) => settled::config(w, &bag),
+            None => Ok(()),
+        }
+    }
+
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         migrate::settle(config).map(|_| ())
     }
