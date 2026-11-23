@@ -104,6 +104,10 @@ impl Ses {
         self.serving
     }
 
+    pub(super) fn mailbox(&self) -> bool {
+        self.serving && self.to_mailbox
+    }
+
     /// Whether the handshake still waits on core's grants.
     pub(super) fn opening(&self) -> bool {
         self.opening.is_some()
@@ -362,6 +366,9 @@ impl Mcp {
         call: &mut Call,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if call.output {
+            return super::refuse_unscreened(call, out);
+        }
         let Ok(raw) = h.random::<16>() else {
             return Self::unavailable(call, out, None);
         };

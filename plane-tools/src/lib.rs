@@ -304,6 +304,7 @@ mod describe;
         clippy::allow_attributes_without_reason
     )
 )]
+mod output;
 mod projection;
 /// One JSON value as its written bytes: what the request path keeps in place of a `Value` tree.
 // busbar:request-path

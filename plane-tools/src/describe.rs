@@ -217,6 +217,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // stating no protocol is taken by it (a single-word plane). The plane names no auth concept: the entry's
     // `auth` is core's (ARCH-X02), so no credential presentation row is declared.
     d.item_text(tag::D_DIALECT, UPSTREAM_DIALECT);
+    d.item_text(tag::D_OUTPUT_CONTENT_TYPE, crate::output::CONTENT_TYPE);
     for (unit, class) in [
         (plane::UNIT_COUNT, "tool_calls"),
         (plane::UNIT_BYTES, "bytes"),

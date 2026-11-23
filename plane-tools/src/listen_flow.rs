@@ -101,6 +101,9 @@ impl Mcp {
         s: &mut Call,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.output {
+            return crate::session::refuse_unscreened(s, out);
+        }
         let Some(Disposition::Request { id, .. }) = s.disposition.clone() else {
             return Ok(());
         };

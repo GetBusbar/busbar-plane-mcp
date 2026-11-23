@@ -144,6 +144,9 @@ impl Mcp {
         out: &mut Out<'_>,
         body: &[u8],
     ) -> Result<(), Fail> {
+        if s.output {
+            return crate::session::refuse_unscreened(s, out);
+        }
         if s.line && s.carrier != 0 {
             let parsed = crate::codec::wire_json::parse(body).ok();
             let result = parsed.as_ref().and_then(|v| v.get("result"));
