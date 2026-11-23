@@ -52,6 +52,8 @@ leg() { # <name> <command...>: run, tee to $out/<name>.log, record failure
     say "$name: FAIL (tail of $name.log follows)"; tail -40 "$out/$name.log" >&2; failed="$failed $name"; fi
 }
 
+leg wire-baseline-format node --test "$here/testing/mcp-conformance/wire-baseline/baseline.test.mjs"
+
 leg official-control bash testing/mcp-conformance/mcp-conformance.sh --official-control
 leg battery-control  bash testing/mcp-conformance/mcp-conformance.sh --battery-control
 leg negative-control bash testing/mcp-conformance/scripts/negative-control.sh

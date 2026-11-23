@@ -5,22 +5,22 @@
 //! the stateless `2026-07-28` revision, speaks `2025-11-25`, `2025-06-18` or `2024-11-05`. A request
 //! is built once, stateless, and LOWERED here ([`lower_request`]); the answers are read back for
 //! the ladder. Pure: no I/O, no clock, no randomness. A body is read where it lies and a lowered
-//! one is cut and spliced as bytes: no value is held as a tree.
+//! one passes through request IR and its destination writer.
 
-use std::borrow::Cow;
+use busbar_contract::spans;
 
-use busbar_contract::spans::{self, Edit, Span};
-
-use super::jsonrpc::{OutboundRequest, ProgressToken};
-use crate::adapt::H_SESSION_ID;
+use super::jsonrpc::OutboundRequest;
 use crate::codec::json;
 use crate::codec::wire_json::{at, int, is_object, member, raw_of, text, valid};
 use crate::codec::{
     CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST, CODE_METHOD_NOT_FOUND,
     CODE_MISSING_CLIENT_CAPABILITY, CODE_REFUSED, CODE_UNSUPPORTED_PROTOCOL_VERSION, H_MCP_METHOD,
-    H_MCP_NAME, H_PROTOCOL_VERSION, META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION,
+    H_MCP_NAME, H_PROTOCOL_VERSION,
 };
+#[cfg(test)]
+use crate::codec::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION};
 use crate::raw::Raw;
+use crate::registry::H_SESSION_ID;
 use crate::revision::{Revision, StepOutcome};
 
 /// The id busbar's own `initialize` carries: `2^53 - 1`, the largest integer a JavaScript peer
@@ -176,7 +176,7 @@ pub fn initialize_request(
     crate::cold::initialize_params(&mut out.body, asked.wire(), capabilities, client_version);
     let body = busbar_contract::jsonrpc::request_bytes(
         &json(&INITIALIZE_ID),
-        crate::adapt::METHOD_INITIALIZE,
+        crate::registry::METHOD_INITIALIZE,
         Some(&out.body),
     );
     session_envelope(out, template, url, body, None, None);
@@ -190,7 +190,8 @@ pub fn initialized_notification(
     revision: Revision,
     session: Option<&str>,
 ) {
-    let body = busbar_contract::jsonrpc::notification_bytes(crate::adapt::METHOD_INITIALIZED, None);
+    let body =
+        busbar_contract::jsonrpc::notification_bytes(crate::registry::METHOD_INITIALIZED, None);
     session_envelope(out, template, url, body, Some(revision), session);
 }
 
@@ -221,65 +222,18 @@ pub fn lower_request(
     session: Option<&str>,
     id: Option<u64>,
 ) {
-    // The body as the facade writes it (a body that is not JSON is `null`), cut and spliced where
-    // it lies, then written once more so a member put in is in key order.
-    let mut body: Vec<u8> = raw_of(&req.body).unwrap_or_default().into_bytes();
-    if let (Some(id), true) = (id, body.first() == Some(&b'{')) {
-        let token =
-            at(&body, "/params/_meta/progressToken").filter(|token| !is_null_at(&body, *token));
-        if let Some(meta) = token.and_then(|_| at(&body, "/params/_meta")) {
-            let token = json(&ProgressToken(&Raw::of(&id)));
-            body = edit(body, meta, &[Edit::Set("progressToken", Cow::Owned(token))]);
+    let mut body = std::mem::take(&mut out.body);
+    body.clear();
+    if let Ok(request) = crate::registry::read_request(Revision::R2026_07_28, &req.body) {
+        if crate::registry::write_request(revision, &request, id, &mut body).is_err() {
+            body.clear();
         }
-        body = edit_top(body, &[Edit::Set("id", Cow::Owned(json(&id)))]);
+    } else {
+        body.extend_from_slice(&req.body);
     }
-    if let Some(params) = at(&body, "/params").filter(|params| is_object(&body, *params)) {
-        let meta = member(&body, params.start, "_meta").filter(|meta| is_object(&body, *meta));
-        if let Some(meta) = meta {
-            let kept = spans::members(&body, meta.start).map_or(0, |object| {
-                object
-                    .members
-                    .iter()
-                    .filter(|m| m.key != META_PROTOCOL_VERSION && m.key != META_CLIENT_CAPABILITIES)
-                    .count()
-            });
-            body = edit(
-                body,
-                meta,
-                &[
-                    Edit::Remove(META_PROTOCOL_VERSION),
-                    Edit::Remove(META_CLIENT_CAPABILITIES),
-                ],
-            );
-            if kept == 0 {
-                if let Some(params) = at(&body, "/params") {
-                    body = edit(body, params, &[Edit::Remove("_meta")]);
-                }
-            }
-        }
-    }
+    // Retain the facade's canonical byte contract for application-owned members.
     let body = raw_of(&body).unwrap_or_default().into_bytes();
     session_envelope(out, req, url, body, Some(revision), session);
-}
-
-fn is_null_at(doc: &[u8], span: Span) -> bool {
-    crate::codec::wire_json::is_null(doc, span)
-}
-
-/// `doc` with `edits` made to the object at `object` (unchanged when there is nothing to change).
-fn edit(doc: Vec<u8>, object: Span, edits: &[Edit<'_>]) -> Vec<u8> {
-    match spans::members(&doc, object.start).and_then(|object| spans::apply(&doc, &object, edits)) {
-        Some(changed) => changed,
-        None => doc,
-    }
-}
-
-/// `doc` with `edits` made to its top-level object.
-fn edit_top(doc: Vec<u8>, edits: &[Edit<'_>]) -> Vec<u8> {
-    match spans::apply_top(&doc, edits) {
-        Some(changed) => changed,
-        None => doc,
-    }
 }
 
 /// The shared session-revision envelope: `template`'s headers without the stateless mirror, plus

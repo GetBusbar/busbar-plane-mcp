@@ -28,7 +28,7 @@ pub const RESULT_TYPE_INPUT_REQUIRED: &str = "input_required";
 
 /// THE STATELESS REVISION: the one the plane's dispatch is written against, and the one busbar
 /// speaks to an upstream first.
-pub const PROTOCOL_VERSION: &str = "2026-07-28";
+pub const PROTOCOL_VERSION: &str = crate::revision::Revision::R2026_07_28.wire();
 
 /// Invoke a tool by name, with arguments.
 pub const METHOD_TOOLS_CALL: &str = "tools/call";

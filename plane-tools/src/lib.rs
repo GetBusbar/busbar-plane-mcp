@@ -34,6 +34,11 @@
     )
 )]
 mod adapt;
+mod dialects;
+/// Plane-owned revision-neutral MCP facts.
+pub mod ir;
+/// Revision reader/writer registry.
+pub mod registry;
 // busbar:request-path
 #[cfg_attr(
     not(test),

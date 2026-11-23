@@ -619,27 +619,11 @@ pub fn parse_response_id<'a>(body: &'a [u8], sent_id: &impl Serialize) -> RpcOut
 /// `inputRequests`) and the MOST PRIVILEGED ask it names ([`ServerAsk::of_method`]). `result` is a
 /// value as [`Raw`] holds it.
 pub(crate) fn input_required_kind(result: &[u8]) -> Option<ServerAsk> {
-    let by_spec = member(result, 0, "resultType")
-        .and_then(|s| text(result, s))
-        .as_deref()
-        == Some("input_required");
-    let legacy = member(result, 0, "type")
-        .and_then(|s| text(result, s))
-        .as_deref()
-        == Some("input_required");
-    if !by_spec && !legacy {
-        return None;
-    }
-    let mut kind: Option<ServerAsk> = None;
-    if let Some(requests) = member(result, 0, "inputRequests") {
-        spans::scan(result, requests.start, |request| {
-            let method =
-                member(result, request.value_start, "method").and_then(|span| text(result, span));
-            let ask = ServerAsk::of_method(method.as_deref());
-            kind = kind.max(Some(ask));
-        });
-    }
-    Some(kind.unwrap_or(ServerAsk::Sampling))
+    crate::registry::input_required_kind(result).map(|kind| match kind {
+        crate::ir::AskKind::Roots => ServerAsk::Roots,
+        crate::ir::AskKind::Elicitation => ServerAsk::Elicitation,
+        crate::ir::AskKind::Sampling => ServerAsk::Sampling,
+    })
 }
 
 /// `tools.<server>.grants`: whether the operator lets a server put each ask to callers, consulted
