@@ -144,16 +144,15 @@ fn an_older_bag_converts_and_hands_its_url_to_core() {
     );
 }
 
-/// A 1.5.x registration bound to the token exchange (busbar's own subject token, a secret reference, and `aud`
-/// as the resource): core is handed the exchange as the member's `auth`, the reference written back as the
-/// operator wrote it, and the plane keeps only that the member exchanges its token.
+/// Core carries 1.5.x first: its migration converts the legacy registration into this `auth` form.
+/// Core is handed the exchange unchanged, the reference written back as the operator wrote it,
+/// and the plane keeps only that the member exchanges its token.
 #[test]
 fn an_older_token_exchange_registration_hands_its_exchange_to_core() {
     suites::migrate(
         &busbar_plane_tools::PLUGIN,
         br#"{"fs": {"url": "https://mcp.example.com/mcp", "pin": {"mechanism": "unpinned"},
-            "aud": "https://mcp.example.com",
-            "token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}}}}"#,
+            "auth": {"token_exchange": {"token_url": "https://as.example.com/token", "subject_token": {"module": "env", "settings": {"key": "BUSBAR_TOKEN"}}, "resource": "https://mcp.example.com"}}}}"#,
         FakeNeeds::new(),
         MigrateExpect::Settled {
             config: Some(
