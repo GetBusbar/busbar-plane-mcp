@@ -55,7 +55,7 @@ deny = [
     { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 1944075420bde5bdc6fe434b2637325a72aa48e8 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar ea504475690436f4110ed6c6fb5c56bdc8bc4161 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage and the busbar-ffi host boundary" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -220,12 +220,12 @@ skip = [
     { crate = "getrandom@0.4.3", reason = "busbar's own lock holds this duplicate" },
     { crate = "hashbrown@0.16.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "hashbrown@0.17.1", reason = "busbar's own lock holds this duplicate" },
-    { crate = "nom@7.1.3", reason = "busbar's own lock holds this duplicate" },
-    { crate = "nom@8.0.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@5.3.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@6.0.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "syn@2.0.117", reason = "busbar's own lock holds this duplicate" },
     { crate = "syn@3.0.3", reason = "busbar's own lock holds this duplicate" },
+    { crate = "untrusted@0.7.1", reason = "busbar's own lock holds this duplicate" },
+    { crate = "untrusted@0.9.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "windows-sys@0.52.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "windows-sys@0.61.2", reason = "busbar's own lock holds this duplicate" },
 ]
@@ -235,21 +235,22 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 1944075420bde5bdc6fe434b2637325a72aa48e8 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar ea504475690436f4110ed6c6fb5c56bdc8bc4161 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar",
     # The forge copy of core, where Cargo.toml must name it: a [patch.'https://github.com/GetBusbar/busbar']
     # row (cargo refuses a patch of its own URL), or a git dependency that names core on the forge.
     "https://github.com/GetBusbar/busbar.git",
     # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
     "https://github.com/MattJackson/http",
+    "https://github.com/MattJackson/hyper",
+    "https://github.com/MattJackson/hyper-util",
     # Adopted TLS output/ticket storage r2; immutable revision in consuming locks.
     "https://github.com/MattJackson/rustls",
     # YAML: busbar's opt-in serde_yaml-compatibility patches, offered upstream; exact revisions in
     # the root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/serde-saphyr",
     "https://github.com/MattJackson/granit-parser",
-    # JSON (SERDE-NUMBERS r17, SERDE-JSON-EXIT): exact numbers through foreign deserializers, and the
-    # canonical-JSON formatter with serde_json optional; offered upstream. Exact revisions in the
+    # JSON (SERDE-NUMBERS r17, SERDE-JSON-EXIT): exact numbers through foreign deserializers; offered upstream. Exact revisions in the
     # root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/sonic-rs",
     # END RENDERED by `busbar-release plugin heal`
