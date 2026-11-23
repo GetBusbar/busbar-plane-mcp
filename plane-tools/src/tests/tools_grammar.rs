@@ -369,6 +369,30 @@ fn core_scoped_requests_refuse_a_published_name_that_expands_the_grant() {
     }
 }
 
+/// The exchanged registration `fs` as core hands it to the plane (format 2: `core_upstream`, core's
+/// `exchanges_token` marker, the item's digest in the plane's `tools_allow` slot), publishing
+/// `read_file` as `published` (absent: the namespaced default).
+fn core_exchanged_published_name(published: Option<&str>) -> Value {
+    let read_file = match published {
+        Some(published) => json!({"schema_hash": "sha256:approved", "publish_as": published}),
+        None => json!({"schema_hash": "sha256:approved"}),
+    };
+    json!({"fs": {
+        "core_upstream": true,
+        "exchanges_token": true,
+        "pin": {"mechanism": "unpinned"},
+        "tools_allow": {"read_file": read_file}
+    }})
+}
+
+/// A legal RFC 6749 scope token is published and asked for byte for byte, and the namespaced
+/// default is one scope token too.
+///
+/// Through core's one-time conversion of a 1.5.5 section, the published name and the caller's
+/// down-scope keep their bytes; the 1.5.5 `schema_hash` does not reach the plane (busbar-migrate
+/// `migrate_1_6.rs` `carry_item_approvals`: at this unpinned registration 1.5.5 approved nothing,
+/// so the digest is removed and filed nowhere), so the door's own fetch asks for no tool there.
+/// The door's own scope bytes are proven over the registration as core hands it, digest in place.
 #[test]
 fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
     for published in ["read:admin", "!#[]~", "read%20admin"] {
@@ -376,8 +400,13 @@ fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
             .expect("RFC 6749 punctuation remains legal in a scope token");
         assert_eq!(published_names(&cfg), vec![published.to_string()]);
         assert_eq!(
+            cfg.servers["fs"].tools_allow["read_file"].schema_hash, None,
+            "core's conversion files no 1.5.5 digest at an unpinned registration"
+        );
+        assert_eq!(
             crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
-            published
+            "",
+            "an unpinned 1.5.5 registration approved nothing, so the door asks for no tool"
         );
         let catalogue = crate::catalogue::Catalogue::build(1, &cfg);
         for wildcard in [false, true] {
@@ -392,11 +421,23 @@ fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
                 published
             );
         }
+
+        let cfg = door_validate(&core_exchanged_published_name(Some(published)))
+            .expect("RFC 6749 punctuation remains legal in a core-bound scope token");
+        assert_eq!(published_names(&cfg), vec![published.to_string()]);
+        assert_eq!(
+            crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
+            published
+        );
     }
     let mut section = exchanged_published_name("unused");
     section["fs"]["tools_allow"]["read_file"] = json!({"schema_hash": "sha256:approved"});
     let cfg =
         legacy_door_validate(&section).expect("the namespaced default remains one scope token");
+    assert_eq!(published_names(&cfg), vec!["fs_read_file".to_string()]);
+
+    let cfg = door_validate(&core_exchanged_published_name(None))
+        .expect("the namespaced default remains one core-bound scope token");
     assert_eq!(published_names(&cfg), vec!["fs_read_file".to_string()]);
     assert_eq!(
         crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
@@ -1091,17 +1132,28 @@ fn a_section_passthrough_default_refuses_a_token_exchange_registration() {
 
 /// A REGISTRATION'S OWN `passthrough` IS REFUSED, alone or beside its own
 /// `token_exchange:`, naming the registration and the alternatives: it would present the
-/// caller's busbar credential to that server.
+/// caller's busbar credential to that server. Core's conversion judges it since the auth
+/// switchover (busbar-migrate `upstream_auth_1_5.rs` `refuse_passthrough`), and its refusal
+/// names the registration as the place it was written (`tools.fs: …`), where the section
+/// default's refusal lists the registrations it would reach as `` `tools.fs` ``.
 #[test]
 fn a_registrations_own_passthrough_is_refused_alone_and_beside_an_exchange() {
     for exchanged in [false, true] {
         let mut fs = registration(exchanged);
         fs["upstream_credentials"] = json!("passthrough");
         let err = legacy_grammar(json!({ "fs": fs })).expect_err("passthrough is refused");
-        assert_explained(&err, "fs");
-        if exchanged {
-            assert!(err.contains("token_exchange"), "{err}");
+        assert!(
+            err.contains("tools.fs: `upstream_credentials: passthrough` is refused"),
+            "the refusal names the registration: {err}"
+        );
+        for word in ["busbar credential", "`token_exchange:`", "`own`"] {
+            assert!(err.contains(word), "the refusal names {word}: {err}");
         }
+        assert_eq!(
+            err.contains("contradicts this registration's `token_exchange:`"),
+            exchanged,
+            "only a registration that states an exchange is told it contradicts it: {err}"
+        );
     }
 }
 
