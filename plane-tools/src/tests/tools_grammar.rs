@@ -1501,6 +1501,34 @@ fn core_converted_apps_settles_with_core_connection_input() {
     );
 }
 
+/// Core's legacy converter owns transport and OAuth validation before the plane opens the member.
+#[test]
+fn c11_a_caller_connection_requires_an_https_endpoint_and_issuer() {
+    let registration = |scheme: &str, issuer: &str| {
+        json!({"web":{
+            "url": format!("{scheme}://mcp.example.com/mcp"),
+            "upstream_credentials": "connection",
+            "pin": {"mechanism":"unpinned"},
+            "oauth": {
+                "issuer": format!("{issuer}://auth.example.com"),
+                "resource": "https://mcp.example.com/mcp", "client_id":"busbar-public",
+                "redirect_uri":"https://gateway.example.com/connections/callback",
+                "authorization_endpoint":"https://auth.example.com/authorize",
+                "token_endpoint":"https://auth.example.com/token", "scopes":["mcp.read"]
+            }
+        }})
+    };
+    legacy_door_validate(&registration("https", "https")).expect("the HTTPS registration is valid");
+    for (scheme, issuer, reason) in [
+        ("http", "https", "HTTPS endpoint"),
+        ("https", "http", "invalid `oauth:`"),
+    ] {
+        let error = legacy_door_validate(&registration(scheme, issuer))
+            .expect_err("core refuses plaintext");
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
 /// Legacy consent metadata must have been consumed by core before the plane's typed read.
 #[test]
 fn plane_grammar_refuses_legacy_oauth_registration_metadata() {
