@@ -230,6 +230,7 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
         log: None,
         subs: Vec::new(),
         caps: None,
+        apps_mime_types: None,
     };
     assert_eq!(odd.revision(), None);
     assert_eq!(
@@ -242,24 +243,24 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
 fn a_notification_and_a_client_response_are_accepted_and_ping_is_empty() {
     let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&note)), false),
+        step(Some(&crate::raw::Raw::of(&note)), false),
         Step::Accepted
     );
     let response = json!({"jsonrpc": "2.0", "id": 9, "result": {}});
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&response)), false),
+        step(Some(&crate::raw::Raw::of(&response)), false),
         Step::Accepted
     );
     let ping = json!({"jsonrpc": "2.0", "id": 4, "method": "ping"});
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&ping)), false),
+        step(Some(&crate::raw::Raw::of(&ping)), false),
         Step::Ping(json!(4))
     );
 }
 
 #[test]
 fn a_dispatched_message_is_raised_into_the_stateless_shape() {
-    let Step::Dispatch(raised) = step(Some(crate::raw::Raw::of(&list())), false) else {
+    let Step::Dispatch(raised) = step(Some(&crate::raw::Raw::of(&list())), false) else {
         panic!("tools/list is dispatched");
     };
     assert_eq!(
@@ -282,18 +283,21 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
 fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize_is_the_handshake()
 {
     let discover = json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover"});
-    let Step::Refuse(refusal) = step(Some(crate::raw::Raw::of(&discover)), false) else {
+    let Step::Refuse(refusal) = step(Some(&crate::raw::Raw::of(&discover)), false) else {
         panic!("not a session method");
     };
     assert_eq!(refusal.code, crate::codec::CODE_METHOD_NOT_FOUND);
     // initialize inside an endpoint session is not the handshake again.
     assert!(matches!(
-        step(Some(crate::raw::Raw::of(&init("2025-06-18"))), false),
+        step(Some(&crate::raw::Raw::of(&init("2025-06-18"))), false),
         Step::Refuse(_)
     ));
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&init("2024-11-05"))), true),
-        Step::Initialize { id: json!(1) }
+        step(Some(&crate::raw::Raw::of(&init("2024-11-05"))), true),
+        Step::Initialize {
+            id: json!(1),
+            caps: Some(Raw::empty_object())
+        }
     );
     assert!(matches!(step(None, false), Step::Refuse(r) if r.status == STATUS_BAD_REQUEST));
 }
@@ -379,6 +383,7 @@ fn initialize_answers_the_revision_asked_for_in_the_session_shape() {
         &crate::raw::Raw::of(&json!(1)),
         &discovery,
         Revision::R2025_06_18,
+        &Default::default(),
     )
     .expect("a result");
     let body: Value = busbar_contract::json::parse(&answer).expect("json");
@@ -389,9 +394,140 @@ fn initialize_answers_the_revision_asked_for_in_the_session_shape() {
     assert!(initialize_answer(
         &crate::raw::Raw::of(&json!(1)),
         b"{\"error\":{}}",
-        Revision::R2025_06_18
+        Revision::R2025_06_18,
+        &Default::default(),
     )
     .is_none());
+}
+
+#[test]
+fn http_initialization_advertises_the_configured_mime_intersection() {
+    use crate::apps::{AppsCfg, Profile, EXTENSION, MIME};
+    use crate::apps_flow::Scope;
+
+    let cfg = AppsCfg {
+        enabled: true,
+        ..AppsCfg::default()
+    };
+    let offered = json!({"sampling": {}, "extensions": {
+        EXTENSION: {"mimeTypes": ["application/example", MIME]}
+    }});
+    let discovery = crate::answer::discover(
+        &crate::catalogue::Catalogue::build(0, &crate::tools_config::ToolsCfg::default()),
+        &Raw::null(),
+        &crate::tests::everyone,
+    );
+    for (revision, carriage) in [
+        (Revision::R2024_11_05, Carriage::Address),
+        (Revision::R2024_11_05, Carriage::Endpoint),
+        (Revision::R2025_06_18, Carriage::Endpoint),
+        (Revision::R2025_11_25, Carriage::Endpoint),
+    ] {
+        let mut initialize = init(revision.wire());
+        initialize["params"]["capabilities"] = offered.clone();
+        let legacy = carriage == Carriage::Address;
+        let caps = if legacy {
+            let Step::Initialize { caps, .. } = step(Some(&Raw::of(&initialize)), legacy) else {
+                panic!("legacy initialize is a handshake");
+            };
+            caps
+        } else {
+            initialize_caps(&initialize)
+        };
+        assert_eq!(caps.as_ref(), Some(&Raw::of(&offered)));
+        let mut rec = SessionRec::new(revision, legacy);
+        assert!(rec.apps_session(ID.to_owned()).is_none());
+        let accepted = rec.initialize(caps, [&cfg].into_iter()).clone();
+        let answer = initialize_answer(&Raw::of(&1), &discovery, revision, &accepted).unwrap();
+        let answer: Value = busbar_contract::json::parse(&answer).unwrap();
+        assert_eq!(
+            answer["result"]["capabilities"]["extensions"],
+            json!({EXTENSION: {"mimeTypes": [MIME]}})
+        );
+
+        let rec = SessionRec::decode(&rec.encode()).unwrap();
+        assert_eq!(admits(&rec, carriage, None), Ok(revision));
+        let session = rec.apps_session(ID.to_owned());
+        let scope = Scope {
+            session: session.as_ref(),
+            principal: "caller",
+            generation: 1,
+        };
+        assert_eq!(scope.effective(&cfg), accepted);
+        assert!(!scope.effective(&AppsCfg::default()).enabled());
+
+        let Step::Dispatch(mut raised) = step(Some(&Raw::of(&list())), legacy) else {
+            panic!("dispatch");
+        };
+        with_session_caps(&mut raised, rec.caps.as_ref().unwrap());
+        assert_eq!(
+            raised["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+            json!({})
+        );
+    }
+
+    let unsupported =
+        Raw::of(&json!({"extensions": {EXTENSION: {"mimeTypes": ["application/example"]}}}));
+    for caps in [None, Some(&unsupported)] {
+        let profile = Profile::negotiate(caps, [&cfg].into_iter());
+        let answer =
+            initialize_answer(&Raw::of(&1), &discovery, Revision::R2025_11_25, &profile).unwrap();
+        let answer: Value = busbar_contract::json::parse(&answer).unwrap();
+        assert!(answer["result"]["capabilities"].get("extensions").is_none());
+    }
+}
+
+#[test]
+fn a_session_keeps_its_accepted_apps_mime_set_through_configuration_changes() {
+    use crate::apps::{AppsCfg, Profile, EXTENSION, MIME};
+    use crate::apps_flow::Scope;
+
+    let disabled = AppsCfg::default();
+    let enabled = AppsCfg {
+        enabled: true,
+        ..AppsCfg::default()
+    };
+    let offer = Raw::of(&json!({"extensions": {EXTENSION: {"mimeTypes": [MIME]}}}));
+    for legacy in [false, true] {
+        let revision = if legacy {
+            Revision::R2024_11_05
+        } else {
+            Revision::R2025_11_25
+        };
+        let mut rec = SessionRec::new(revision, legacy);
+
+        // Records predating the accepted MIME set remain usable with their original generic caps.
+        rec.caps = Some(offer.clone());
+        let mut old = SessionRec::decode(&rec.encode()).unwrap();
+        assert_eq!(old.apps_mime_types, None);
+        assert_eq!(old.caps.as_ref(), Some(&offer));
+        assert!(old.apps_session(ID.to_owned()).is_none());
+        if legacy {
+            assert!(old
+                .initialize(Some(offer.clone()), [&enabled].into_iter())
+                .enabled());
+        }
+
+        // A new handshake that agrees to no types records that outcome explicitly.
+        let mut rec = SessionRec::new(revision, legacy);
+        assert!(!rec
+            .initialize(Some(offer.clone()), [&disabled].into_iter())
+            .enabled());
+        let mut rec = SessionRec::decode(&rec.encode()).unwrap();
+        assert_eq!(rec.apps_mime_types, Some(Profile::default()));
+        assert_eq!(rec.caps.as_ref(), Some(&offer));
+        let session = rec.apps_session(ID.to_owned());
+        let scope = Scope {
+            session: session.as_ref(),
+            principal: "caller",
+            generation: 2,
+        };
+        assert!(!scope.effective(&enabled).enabled());
+        assert!(!rec
+            .initialize(Some(Raw::empty_object()), [&enabled].into_iter())
+            .enabled());
+        assert_eq!(rec.caps.as_ref(), Some(&offer));
+    }
 }
 
 #[test]
@@ -454,9 +590,8 @@ fn mailbox_keys_order_by_the_clock_then_the_sequence() {
     assert!(early.starts_with(&mailbox_prefix(ID)));
 }
 
-/// THE CAPABILITY PROFILE OF A SESSION is its `initialize`'s: every message raised in the session is decided
-/// under the capabilities its client declared there (an ask it can answer, the tasks extension, MCP Apps),
-/// unless the message declares its own. The record keeps them; a record without them reads as before.
+/// The generic capability fallback preserves an existing request declaration. Apps have their
+/// own session-bound profile.
 #[test]
 fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declared() {
     let caps = busbar_contract::json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});

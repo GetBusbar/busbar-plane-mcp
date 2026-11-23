@@ -202,7 +202,7 @@ pub(crate) enum Stage {
     Viewing,
     /// FORWARD answered; core drives upstream attempts.
     Forwarded,
-    /// Waiting on the session record (or the DELETE that ends it).
+    /// Waiting on a session record lookup or commit.
     Session,
     /// A task verb waits on its read of the task.
     TaskRead,
@@ -354,6 +354,8 @@ pub struct Call {
     look: Option<Look>,
     /// The `ui://` read in flight.
     apps: Option<AppsJob>,
+    /// Apps eligibility established by initialization of the admitted HTTP session.
+    apps_session: Option<crate::apps_flow::Session>,
     /// The caller's roots epoch, read with the first round of answers (0 = never moved).
     roots_epoch: u64,
     /// Head fields, lower-case names: every `mcp-` field after the others, from [`Self::mirrored_at`] on.
@@ -453,10 +455,19 @@ pub struct Call {
 }
 
 impl Call {
+    fn apps_scope(&self, generation: u64) -> crate::apps_flow::Scope<'_> {
+        crate::apps_flow::Scope {
+            session: self.apps_session.as_ref(),
+            principal: &self.principal,
+            generation,
+        }
+    }
+
     fn new(line: bool, principal: String) -> Self {
         Call {
             admin: None,
             apps: None,
+            apps_session: None,
             probe: None,
             look: None,
             roots_epoch: 0,
@@ -756,14 +767,6 @@ impl Seal for RecordSeal<'_> {
             None => false,
         }
     }
-}
-
-/// The request whose message the `tools/call` carries: its tool entry, if the name is published.
-fn called_entry<'a>(mcp: &'a Mcp, params: Option<&Raw>) -> Option<&'a ToolEntry> {
-    params
-        .and_then(|p| p.text_at("/name"))
-        .and_then(|name| mcp.catalogue.tool(&name))
-        .map(|entry| &**entry)
 }
 
 /// The registration `member` and the synthetic address its path rides on (none for a stdio member): the url
@@ -1071,7 +1074,7 @@ impl Plane for Mcp {
         };
         let mut proceed = |_: &ToolEntry, _: &str| AskDecision::Proceed;
         let admission = admit_trusted(
-            &self.catalogue,
+            |name| self.projected_tool(s, name),
             id,
             Some(&rewritten),
             &header,
@@ -2180,12 +2183,16 @@ impl Mcp {
             if let Some((uri, key)) =
                 uri.and_then(|u| crate::apps_flow::record_key(&u).map(|k| (u, k)))
             {
+                if call.apps_session.is_none() {
+                    return Self::apps_refused(call, out, "Unknown session UI resource.");
+                }
                 return self.apps_gather(call, out, key, uri);
             }
         }
         call.stage = Stage::Gathering;
         if row.op == OP_TOOL_CALL {
-            if let Some(entry) = called_entry(self, call.params.as_ref()) {
+            let name = call.params.as_ref().and_then(|p| p.text_at("/name"));
+            if let Some(entry) = name.and_then(|name| self.projected_tool(call, &name)) {
                 call.ask_grant(out, SCOPE, &entry.server)?;
                 call.ask_grant(out, SCOPE_TOOL, &entry.namespaced)?;
                 // A member bound to the token exchange states the scope its caller may reach: every tool
@@ -2456,6 +2463,23 @@ impl Mcp {
         self.section.servers.values().any(|d| d.apps.enabled)
     }
 
+    fn app_sees(&self, call: &Call, entry: &ToolEntry) -> bool {
+        self.section.servers.get(&*entry.server).is_some_and(|def| {
+            call.apps_scope(self.catalogue.generation())
+                .effective(&def.apps)
+                .enabled()
+        })
+    }
+
+    fn projected_tool<'a>(
+        &'a self,
+        call: &Call,
+        name: &str,
+    ) -> Option<&'a std::sync::Arc<ToolEntry>> {
+        self.catalogue
+            .tool_seen(name, |entry| self.app_sees(call, entry))
+    }
+
     /// A `resources/read` of a published `ui://` URI: its mapping record is read back first.
     fn apps_gather(
         &self,
@@ -2495,27 +2519,28 @@ impl Mcp {
     /// The mapping record is read: a published URI of this catalogue names a tool the caller must be granted
     /// and the trust book must still approve.
     fn apps_mapped(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
+        let Some((job, mapping)) = s
+            .apps
+            .as_ref()
+            .and_then(|job| Some((job, job.mapping.as_ref()?)))
+        else {
             return Self::apps_refused(s, out, "Unknown session UI resource.");
         };
-        let Some(entry) = self
-            .catalogue
-            .tool(&mapping.tool)
-            .filter(|e| *e.server == *mapping.server)
-        else {
+        let scope = s.apps_scope(self.catalogue.generation());
+        let entry = self.catalogue.tool(&mapping.tool).filter(|entry| {
+            self.section.servers.get(&*entry.server).is_some_and(|def| {
+                entry.visible_to(|entry| self.app_sees(s, entry))
+                    && scope.matches(&job.published, mapping, entry, &def.apps)
+            })
+        });
+        let Some(entry) = entry else {
             return Self::apps_refused(
                 s,
                 out,
                 "UI resource is not currently authorized in this session.",
             );
         };
-        if mapping.generation != self.catalogue.generation() {
-            return Self::apps_refused(
-                s,
-                out,
-                "UI resource is not currently authorized in this session.",
-            );
-        }
+        let mapping = mapping.clone();
         s.ask_grant(out, SCOPE, &mapping.server)?;
         s.ask_grant(out, SCOPE_TOOL, &mapping.tool)?;
         let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
@@ -2539,17 +2564,7 @@ impl Mcp {
             .tool(&mapping.tool)
             .and_then(|e| s.trusted.get(&e.key() as &dyn crate::catalogue::ToolPair))
             == Some(&u64::from(plane::DISTRUST_NONE));
-        let enabled = self.section.servers.get(&mapping.server).is_some_and(|d| {
-            crate::apps_flow::profile_of(s.params.as_ref())
-                .effective(&d.apps)
-                .enabled()
-                && d.apps.resources.contains_key(&mapping.original)
-        });
-        if !granted(SCOPE, &mapping.server)
-            || !granted(SCOPE_TOOL, &mapping.tool)
-            || !approved
-            || !enabled
-        {
+        if !granted(SCOPE, &mapping.server) || !granted(SCOPE_TOOL, &mapping.tool) || !approved {
             return Self::apps_refused(
                 s,
                 out,
@@ -2590,7 +2605,9 @@ impl Mcp {
             Some(Disposition::Request { id, .. }) => id.clone(),
             _ => Raw::null(),
         };
-        let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(&def.apps);
+        let effective = s
+            .apps_scope(self.catalogue.generation())
+            .effective(&def.apps);
         let request = crate::apps_flow::read_request(&url, &id, &mapping, &effective);
         out.put_text(generic::H_METHOD, "POST")?;
         out.put_text(generic::H_PATH, &crate::call::into_path(request.url))?;
@@ -2653,7 +2670,7 @@ impl Mcp {
         let Some(cfg) = self.section.servers.get(&mapping.server).map(|d| &d.apps) else {
             return Self::apps_refused(s, out, "UI resource read failed.");
         };
-        let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(cfg);
+        let effective = s.apps_scope(self.catalogue.generation()).effective(cfg);
         let request =
             crate::apps_flow::read_request("", &listing_channel_id(s.slot), &mapping, &effective);
         s.channel = Channel::Calling;
@@ -2715,12 +2732,9 @@ impl Mcp {
         if status != 200 || !self.apps_on() {
             return s.answer(out, status, body);
         }
-        let profile = crate::apps_flow::profile_of(s.params.as_ref());
         let projected = crate::apps_flow::project_list(
             body,
-            &profile,
-            &s.principal,
-            self.catalogue.generation(),
+            s.apps_scope(self.catalogue.generation()),
             |name| {
                 let entry = self.catalogue.tool(name)?;
                 let def = self.section.servers.get(&*entry.server)?;
@@ -2758,17 +2772,12 @@ impl Mcp {
         else {
             return Ok((status, body));
         };
-        let enabled = crate::apps_flow::profile_of(s.params.as_ref())
-            .effective(cfg)
-            .enabled();
         match crate::apps_flow::rewrite_reply(
             &body,
             &admitted.entry.server,
             &admitted.entry.namespaced,
             cfg,
-            enabled,
-            &s.principal,
-            self.catalogue.generation(),
+            s.apps_scope(self.catalogue.generation()),
         ) {
             Ok(done) => {
                 Self::apps_records(out, &mut s.scratch, &done.mappings)?;
@@ -2805,24 +2814,13 @@ impl Mcp {
                     .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                     .is_some_and(|verdict| admin::hides(*verdict))
             };
-            // A host that renders MCP Apps is listed the tools only its apps call (it keeps them from the model).
-            if row.op == OP_TOOLS_LIST && self.apps_on() {
-                let profile = crate::apps_flow::profile_of(s.params.as_ref());
-                let app_sees = |entry: &ToolEntry| {
-                    self.section
-                        .servers
-                        .get(&*entry.server)
-                        .is_some_and(|d| d.apps.enabled && profile.effective(&d.apps).enabled())
-                };
-                let body = self.catalogue.tools_list_seen(id, &admit, hidden, app_sees);
-                return self.apps_listing(s, out, 200, &body);
-            }
             let answered = answer(
                 &disposition,
                 s.params.as_ref(),
                 &self.catalogue,
                 &admit,
                 hidden,
+                |entry| self.app_sees(s, entry),
             );
             return match answered {
                 Answer::Here { status, body } => {
@@ -2919,7 +2917,7 @@ impl Mcp {
                 decision
             };
             admit_trusted(
-                &self.catalogue,
+                |name| self.projected_tool(s, name),
                 id,
                 params,
                 &header,
@@ -4197,6 +4195,18 @@ fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
 mod channel_record_tests {
     use super::*;
     use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn ordinary_http_and_line_calls_have_the_model_projection() {
+        let config = crate::apps::AppsCfg {
+            enabled: true,
+            ..crate::apps::AppsCfg::default()
+        };
+        for line in [false, true] {
+            let call = Call::new(line, "caller".into());
+            assert!(!call.apps_scope(1).effective(&config).enabled());
+        }
+    }
 
     #[test]
     fn selected_callback_matches_the_retained_request_before_emitting() {
