@@ -11,6 +11,34 @@ use busbar_contract::{config::UpstreamCreds, section::split_section};
 
 use serde::{Deserialize, Serialize};
 
+/// `tools.<server>.grants`: whether the operator lets a server put each ask to callers, consulted
+/// on every relay. All false at construction; deny-by-default is a property of the type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerRequestGrants {
+    /// The server may ask for `sampling/createMessage`: relayed to the caller, who runs the
+    /// completion or not; busbar runs none on its behalf.
+    #[serde(default)]
+    pub sampling: bool,
+    /// The server may ask for `elicitation/create`, relayed as `sampling`.
+    #[serde(default)]
+    pub elicitation: bool,
+    /// The server may ask for `roots/list`, relayed as `sampling`.
+    #[serde(default)]
+    pub roots: bool,
+}
+
+impl ServerRequestGrants {
+    /// Whether the operator lets this server put `ask` to callers.
+    pub fn allows(&self, ask: crate::ir::AskKind) -> bool {
+        match ask {
+            crate::ir::AskKind::Sampling => self.sampling,
+            crate::ir::AskKind::Elicitation => self.elicitation,
+            crate::ir::AskKind::Roots => self.roots,
+        }
+    }
+}
+
 /// The separator between a server id and a tool name in the `{server}_{tool}` namespaced routing
 /// key. Stated once because it is the ROUTING KEY: the catalogue builds it, the scope
 /// grant `mcp_tool` names it, and dispatch parses nothing back out of it.
@@ -552,7 +580,7 @@ pub struct McpServerDefCfg {
     pub transport: Option<ServerTransport>,
     /// The server-initiated request grants. Absent ⇒ all denied.
     #[serde(default)]
-    pub grants: crate::client::jsonrpc::ServerRequestGrants,
+    pub grants: ServerRequestGrants,
     /// The cap on input-required rounds per logical dispatch. Absent ⇒
     /// [`DEFAULT_MAX_INPUT_REQUIRED_ROUNDS`]. `0` is legal and means "never relay one".
     #[serde(default, skip_serializing_if = "Option::is_none")]

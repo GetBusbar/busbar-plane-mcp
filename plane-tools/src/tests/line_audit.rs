@@ -19,14 +19,18 @@ fn an_elicitation_response_without_a_response_fails_the_ask() {
         let line = json!({
             "jsonrpc": "2.0", "method": "notifications/elicitation/response", "params": params
         });
-        assert_eq!(reply(&line), Some(Reply::Failed(3)), "{line}");
+        assert_eq!(
+            reply(crate::registry::Revision::R2026_07_28, &line),
+            Some(Reply::Failed(3)),
+            "{line}"
+        );
     }
     let answered = json!({
         "jsonrpc": "2.0", "method": "notifications/elicitation/response",
         "params": { "requestId": "busbar:3", "response": { "action": "cancel" } }
     });
     assert_eq!(
-        reply(&answered),
+        reply(crate::registry::Revision::R2026_07_28, &answered),
         Some(Reply::Answered(3, json!({ "action": "cancel" })))
     );
 }
@@ -43,4 +47,15 @@ fn the_set_level_refusal_does_not_deny_the_session_revision_has_it() {
     let message = refusal["error"]["message"].as_str().expect("a message");
     assert!(!message.contains("this revision has no"), "{message}");
     assert!(message.contains("params._meta"), "{message}");
+}
+
+#[test]
+fn a_cancellation_only_changes_state_for_a_valid_notification() {
+    for cancel in [
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"reason":7}}),
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","id":5,"params":{"requestId":3}}),
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","result":{},"params":{"requestId":3}}),
+    ] {
+        assert_eq!(cancelled(Revision::R2025_11_25, &cancel), None);
+    }
 }

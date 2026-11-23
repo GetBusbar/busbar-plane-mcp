@@ -10,7 +10,6 @@
 use busbar_contract::spans;
 
 use super::jsonrpc::OutboundRequest;
-use crate::codec::json;
 use crate::codec::wire_json::{at, int, is_object, member, raw_of, text, valid};
 use crate::codec::{
     CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST, CODE_METHOD_NOT_FOUND,
@@ -161,7 +160,7 @@ pub fn initialize_request(
     url: &str,
     asked: Revision,
     client_version: &str,
-) {
+) -> Result<(), crate::ir::Error> {
     let body = &template.body;
     let capabilities = valid(body)
         .then(|| {
@@ -172,14 +171,19 @@ pub fn initialize_request(
         })
         .flatten()
         .map(|span| span.of(body));
-    out.body.clear();
-    crate::cold::initialize_params(&mut out.body, asked.wire(), capabilities, client_version);
-    let body = busbar_contract::jsonrpc::request_bytes(
-        &json(&INITIALIZE_ID),
-        crate::registry::METHOD_INITIALIZE,
-        Some(&out.body),
-    );
+    let capabilities = crate::apps::Profile::parse(capabilities)
+        .unwrap_or_default()
+        .capabilities();
+    let capabilities = crate::ir::Json::read(capabilities.as_bytes())
+        .map_err(|_| crate::ir::Error("capabilities"))?;
+    let body = crate::registry::initialize(
+        asked,
+        Raw::of(&INITIALIZE_ID).as_bytes(),
+        capabilities,
+        client_version,
+    )?;
     session_envelope(out, template, url, body, None, None);
+    Ok(())
 }
 
 /// `notifications/initialized`, completing the opening of `revision`'s session.
@@ -189,10 +193,10 @@ pub fn initialized_notification(
     url: &str,
     revision: Revision,
     session: Option<&str>,
-) {
-    let body =
-        busbar_contract::jsonrpc::notification_bytes(crate::registry::METHOD_INITIALIZED, None);
+) -> Result<(), crate::ir::Error> {
+    let body = crate::registry::initialized(revision)?;
     session_envelope(out, template, url, body, Some(revision), session);
+    Ok(())
 }
 
 /// The revision an `initialize` answer names, when this plane can carry it. `None` is an upstream
@@ -221,24 +225,41 @@ pub fn lower_request(
     revision: Revision,
     session: Option<&str>,
     id: Option<u64>,
-) {
-    let mut body = std::mem::take(&mut out.body);
-    body.clear();
-    if let Ok(request) = crate::registry::read_request(Revision::R2026_07_28, &req.body) {
-        if crate::registry::write_request(revision, &request, id, &mut body).is_err() {
-            body.clear();
+) -> Result<(), crate::ir::Error> {
+    let body = match crate::registry::read_request(Revision::R2026_07_28, &req.body) {
+        Ok(request) => {
+            let mut bytes = Vec::new();
+            crate::registry::write_request(revision, &request, id, &mut bytes)?;
+            raw_of(&bytes).ok_or(crate::ir::Error("request"))?
         }
-    } else {
-        body.extend_from_slice(&req.body);
-    }
-    // Retain the facade's canonical byte contract for application-owned members.
-    let body = raw_of(&body).unwrap_or_default().into_bytes();
-    session_envelope(out, req, url, body, Some(revision), session);
+        // Preserve the facade's historical handling of non-request documents.
+        Err(crate::ir::Error("request" | "method"))
+            if crate::ir::Json::read(&req.body)
+                .ok()
+                .and_then(|v| v.member("method"))
+                .and_then(crate::ir::Json::text)
+                .is_none() =>
+        {
+            raw_of(&req.body).unwrap_or_default()
+        }
+        Err(error) => return Err(error),
+    };
+    session_envelope(out, req, url, body.into_bytes(), Some(revision), session);
+    Ok(())
+}
+
+/// Correlate a destination codec's refusal to the original request.
+pub(crate) fn lowering_refusal(body: &[u8], error: crate::ir::Error) -> Vec<u8> {
+    let id = crate::ir::Json::read(body)
+        .ok()
+        .and_then(|request| request.member("id"))
+        .map_or(b"null".as_slice(), crate::ir::Json::bytes);
+    busbar_contract::jsonrpc::error_bytes(id, CODE_INVALID_PARAMS, error.0, None)
 }
 
 /// The shared session-revision envelope: `template`'s headers without the stateless mirror, plus
 /// the version and session headers `revision` and `session` call for.
-fn session_envelope(
+pub(crate) fn session_envelope(
     out: &mut OutboundRequest,
     template: &OutboundRequest,
     url: &str,

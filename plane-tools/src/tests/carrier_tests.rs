@@ -79,7 +79,11 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     assert!(n1.starts_with("busbar:"));
 
     let answered = |n: &str, result: Value| {
-        line::reply(&json!({ "jsonrpc": "2.0", "id": n, "result": result })).expect("an answer")
+        line::reply(
+            crate::registry::Revision::R2026_07_28,
+            &json!({ "jsonrpc": "2.0", "id": n, "result": result }),
+        )
+        .expect("an answer")
     };
     let Live::Ask(second) = carriers.replied(7, answered(&n1, json!({ "action": "accept" })), 200)
     else {
@@ -120,9 +124,12 @@ fn a_failed_ask_hands_the_caller_the_result_itself() {
         )
         .expect("a round");
     let n = line_of(&first)["id"].as_str().expect("an id").to_owned();
-    let failed = line::reply(&json!({
-        "jsonrpc": "2.0", "id": n, "error": { "code": -1, "message": "no" }
-    }))
+    let failed = line::reply(
+        crate::registry::Revision::R2026_07_28,
+        &json!({
+            "jsonrpc": "2.0", "id": n, "error": { "code": -1, "message": "no" }
+        }),
+    )
     .expect("an answer");
     assert_eq!(carriers.replied(1, failed, 1), Live::Fallback(fallback()));
 }

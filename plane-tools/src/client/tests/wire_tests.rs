@@ -13,7 +13,7 @@ fn tools_list(
     authorization: Option<&str>,
 ) -> crate::client::jsonrpc::OutboundRequest {
     let mut out = crate::client::jsonrpc::OutboundRequest::default();
-    crate::client::jsonrpc::tools_list(&mut out, url, request_id, authorization);
+    crate::client::jsonrpc::tools_list(&mut out, url, request_id, authorization).unwrap();
     out
 }
 
@@ -21,7 +21,7 @@ fn tools_call_id(
     call: &crate::client::jsonrpc::ToolsCall<'_>,
 ) -> crate::client::jsonrpc::OutboundRequest {
     let mut out = crate::client::jsonrpc::OutboundRequest::default();
-    crate::client::jsonrpc::tools_call_id(&mut out, call);
+    crate::client::jsonrpc::tools_call_id(&mut out, call).unwrap();
     out
 }
 

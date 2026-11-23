@@ -242,24 +242,40 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
 fn a_notification_and_a_client_response_are_accepted_and_ping_is_empty() {
     let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&note)), false),
+        step(
+            Some(crate::raw::Raw::of(&note)),
+            Revision::R2025_06_18,
+            false
+        ),
         Step::Accepted
     );
     let response = json!({"jsonrpc": "2.0", "id": 9, "result": {}});
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&response)), false),
+        step(
+            Some(crate::raw::Raw::of(&response)),
+            Revision::R2025_06_18,
+            false
+        ),
         Step::Accepted
     );
     let ping = json!({"jsonrpc": "2.0", "id": 4, "method": "ping"});
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&ping)), false),
+        step(
+            Some(crate::raw::Raw::of(&ping)),
+            Revision::R2025_06_18,
+            false
+        ),
         Step::Ping(json!(4))
     );
 }
 
 #[test]
 fn a_dispatched_message_is_raised_into_the_stateless_shape() {
-    let Step::Dispatch(raised) = step(Some(crate::raw::Raw::of(&list())), false) else {
+    let Step::Dispatch(raised) = step(
+        Some(crate::raw::Raw::of(&list())),
+        Revision::R2025_06_18,
+        false,
+    ) else {
         panic!("tools/list is dispatched");
     };
     assert_eq!(
@@ -282,20 +298,34 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
 fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize_is_the_handshake()
 {
     let discover = json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover"});
-    let Step::Refuse(refusal) = step(Some(crate::raw::Raw::of(&discover)), false) else {
+    let Step::Refuse(refusal) = step(
+        Some(crate::raw::Raw::of(&discover)),
+        Revision::R2025_06_18,
+        false,
+    ) else {
         panic!("not a session method");
     };
     assert_eq!(refusal.code, crate::codec::CODE_METHOD_NOT_FOUND);
     // initialize inside an endpoint session is not the handshake again.
     assert!(matches!(
-        step(Some(crate::raw::Raw::of(&init("2025-06-18"))), false),
+        step(
+            Some(crate::raw::Raw::of(&init("2025-06-18"))),
+            Revision::R2025_06_18,
+            false
+        ),
         Step::Refuse(_)
     ));
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&init("2024-11-05"))), true),
+        step(
+            Some(crate::raw::Raw::of(&init("2024-11-05"))),
+            Revision::R2024_11_05,
+            true
+        ),
         Step::Initialize { id: json!(1) }
     );
-    assert!(matches!(step(None, false), Step::Refuse(r) if r.status == STATUS_BAD_REQUEST));
+    assert!(
+        matches!(step(None, Revision::R2025_06_18, false), Step::Refuse(r) if r.status == STATUS_BAD_REQUEST)
+    );
 }
 
 #[test]
@@ -494,4 +524,22 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
     let mut reply = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
     with_session_caps(&mut reply, &crate::raw::Raw::of(&caps));
     assert!(reply.get("params").is_none());
+}
+
+#[test]
+fn completion_context_is_checked_against_the_negotiated_session_revision() {
+    let message = crate::raw::Raw::of(&json!({
+        "jsonrpc":"2.0", "method":"completion/complete", "id":9,
+        "params":{"argument":{"name":"name","value":"a"},"ref":{"type":"ref/prompt","name":"p"},
+                  "context":{"arguments":{"language":"en"}}}
+    }));
+    let Step::Refuse(refusal) = step(Some(message.clone()), Revision::R2024_11_05, true) else {
+        panic!("2024 does not define argument context");
+    };
+    assert_eq!(refusal.code, crate::codec::CODE_INVALID_PARAMS);
+    assert!(refusal.message.contains("params.context"));
+    assert!(matches!(
+        step(Some(message), Revision::R2025_06_18, false),
+        Step::Dispatch(_)
+    ));
 }

@@ -116,12 +116,12 @@ pub(crate) fn tries(status: u32, raw: &[u8]) -> bool {
 /// The GET that opens the stream: the template's credential and fields, the stateless mirror and the body gone.
 pub(crate) fn open_request(template: &OutboundCall) -> Exchange {
     let mut lowered = OutboundRequest::default();
-    compat::lower_request(
+    compat::session_envelope(
         &mut lowered,
         &request_of(template),
         &template.target,
-        Revision::R2024_11_05,
-        None,
+        Vec::new(),
+        Some(Revision::R2024_11_05),
         None,
     );
     lowered.headers.remove("content-type");
@@ -175,14 +175,14 @@ impl Link {
     /// A further message on a held link (`call`, the stateless request as the dialect builds it): it is
     /// POSTed to the stream's address, lowered, and its answer is read from the stream as the first one was.
     /// `keep` holds the stream again once it is answered. `None` when the link holds no stream.
-    pub(crate) fn carry(&mut self, call: &OutboundCall, keep: bool) -> Option<OutboundCall> {
+    pub(crate) fn carry(
+        &mut self,
+        call: &OutboundCall,
+        keep: bool,
+    ) -> Result<Option<OutboundCall>, crate::ir::Error> {
         if self.stage != Stage::Held {
-            return None;
+            return Ok(None);
         }
-        self.call_id = id_of(&call.body);
-        self.keep = keep;
-        self.stage = Stage::Calling;
-        self.carried = true;
         let mut request = OutboundRequest::default();
         compat::lower_request(
             &mut request,
@@ -191,8 +191,12 @@ impl Link {
             Revision::R2024_11_05,
             None,
             None,
-        );
-        Some(post(ladder::exchange::CALL, request).call)
+        )?;
+        self.call_id = id_of(&call.body);
+        self.keep = keep;
+        self.stage = Stage::Calling;
+        self.carried = true;
+        Ok(Some(post(ladder::exchange::CALL, request).call))
     }
 
     /// The stateless answer the call falls back to.
@@ -268,13 +272,18 @@ impl Link {
                 self.address = path;
                 self.stage = Stage::Initializing;
                 let mut request = OutboundRequest::default();
-                compat::initialize_request(
+                if let Err(error) = compat::initialize_request(
                     &mut request,
                     &request_of(&self.template),
                     &self.address,
                     Revision::R2024_11_05,
                     ladder::CLIENT_VERSION,
-                );
+                ) {
+                    return self.end(LinkStep::Settle(Answer::unrepresentable(
+                        &self.template.body,
+                        error,
+                    )));
+                }
                 LinkStep::Send(post(ladder::exchange::INITIALIZE, request))
             }
             Stage::Initializing if name.is_none() || name == Some("message") => {
@@ -282,13 +291,18 @@ impl Link {
                     Some(_) => {
                         self.stage = Stage::Notifying;
                         let mut request = OutboundRequest::default();
-                        compat::initialized_notification(
+                        if let Err(error) = compat::initialized_notification(
                             &mut request,
                             &request_of(&self.template),
                             &self.address,
                             Revision::R2024_11_05,
                             None,
-                        );
+                        ) {
+                            return self.end(LinkStep::Settle(Answer::unrepresentable(
+                                &self.template.body,
+                                error,
+                            )));
+                        }
                         LinkStep::Send(post(ladder::exchange::INITIALIZED, request))
                     }
                     // Another message (not initialize's answer), or an answer that is not an offer.
@@ -341,14 +355,19 @@ impl Link {
         if self.stage == Stage::Notifying && exchange == ladder::exchange::INITIALIZED {
             self.stage = Stage::Calling;
             let mut request = OutboundRequest::default();
-            compat::lower_request(
+            if let Err(error) = compat::lower_request(
                 &mut request,
                 &request_of(&self.template),
                 &self.address,
                 Revision::R2024_11_05,
                 None,
                 None,
-            );
+            ) {
+                return self.end(LinkStep::Settle(Answer::unrepresentable(
+                    &self.template.body,
+                    error,
+                )));
+            }
             return LinkStep::Send(post(ladder::exchange::CALL, request));
         }
         LinkStep::Wait

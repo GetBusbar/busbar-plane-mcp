@@ -74,6 +74,16 @@ pub(crate) struct Answer {
     pub sse: bool,
 }
 
+impl Answer {
+    pub(crate) fn unrepresentable(body: &[u8], error: crate::ir::Error) -> Self {
+        Self {
+            status: 400,
+            raw: compat::lowering_refusal(body, error),
+            sse: false,
+        }
+    }
+}
+
 /// What the ladder asks core to carry next: one request on exchange `exchange`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Exchange {
@@ -145,8 +155,10 @@ pub(crate) fn listed(status: u32, raw: &[u8], sse: bool) -> bool {
     else {
         return false;
     };
-    crate::codec::wire_json::member(&body, result.start, "tools")
-        .is_some_and(|tools| tools.of(&body).first() == Some(&b'['))
+    crate::ir::Json::read(result.of(&body))
+        .ok()
+        .and_then(|result| result.member("tools"))
+        .is_some_and(|tools| tools.bytes().starts_with(b"["))
 }
 
 fn request_of(call: &OutboundCall) -> OutboundRequest {
@@ -180,7 +192,11 @@ pub(crate) fn posted(request: OutboundRequest) -> OutboundCall {
 
 /// `call` lowered into the open session `session` that speaks `revision`: a further request in it (the call
 /// after a look, a look's next page), sent as its own exchange.
-pub(crate) fn in_session(call: &OutboundCall, revision: Revision, session: &str) -> OutboundCall {
+pub(crate) fn in_session(
+    call: &OutboundCall,
+    revision: Revision,
+    session: &str,
+) -> Result<OutboundCall, crate::ir::Error> {
     let mut lowered = OutboundRequest::default();
     compat::lower_request(
         &mut lowered,
@@ -189,13 +205,16 @@ pub(crate) fn in_session(call: &OutboundCall, revision: Revision, session: &str)
         revision,
         Some(session),
         None,
-    );
-    call_of("POST", lowered)
+    )?;
+    Ok(call_of("POST", lowered))
 }
 
 impl Ladder {
     /// Begin the climb from the stateless attempt `first` of `template`: the `initialize` to send.
-    pub(crate) fn start(template: OutboundCall, first: Answer) -> (Self, Exchange) {
+    pub(crate) fn start(
+        template: OutboundCall,
+        first: Answer,
+    ) -> Result<(Self, Exchange), crate::ir::Error> {
         let mut request = OutboundRequest::default();
         compat::initialize_request(
             &mut request,
@@ -203,7 +222,7 @@ impl Ladder {
             &template.target,
             ASKED,
             CLIENT_VERSION,
-        );
+        )?;
         let send = Exchange {
             exchange: exchange::INITIALIZE,
             call: call_of("POST", request),
@@ -218,7 +237,7 @@ impl Ladder {
             keep: false,
             resumed: false,
         };
-        (ladder, send)
+        Ok((ladder, send))
     }
 
     /// The climb keeps the session it opens for the caller's next call instead of closing it after this one.
@@ -233,8 +252,8 @@ impl Ladder {
         template: OutboundCall,
         revision: Revision,
         session: String,
-    ) -> (Self, OutboundCall) {
-        let lowered = in_session(&template, revision, &session);
+    ) -> Result<(Self, OutboundCall), crate::ir::Error> {
+        let lowered = in_session(&template, revision, &session)?;
         let ladder = Ladder {
             rung: Rung::Calling,
             template,
@@ -249,7 +268,7 @@ impl Ladder {
             keep: true,
             resumed: true,
         };
-        (ladder, lowered)
+        Ok((ladder, lowered))
     }
 
     /// Whether the call went out in a kept session and its answer is still to come.
@@ -271,9 +290,12 @@ impl Ladder {
     }
 
     /// A further page of this operation, carried in the session already negotiated for it.
-    pub(crate) fn lower(&self, request: OutboundRequest) -> OutboundRequest {
+    pub(crate) fn lower(
+        &self,
+        request: OutboundRequest,
+    ) -> Result<OutboundRequest, crate::ir::Error> {
         let Some(revision) = self.revision else {
-            return request;
+            return Ok(request);
         };
         let mut lowered = OutboundRequest::default();
         compat::lower_request(
@@ -283,8 +305,8 @@ impl Ladder {
             revision,
             self.session.as_deref(),
             None,
-        );
-        lowered
+        )?;
+        Ok(lowered)
     }
 
     /// `initialize` was answered (`session` = the `Mcp-Session-Id` its head carried): the member's
@@ -313,13 +335,15 @@ impl Ladder {
         self.session = session.filter(|s| !s.is_empty()).map(str::to_owned);
         self.rung = Rung::Initialized;
         let mut request = OutboundRequest::default();
-        compat::initialized_notification(
+        if let Err(error) = compat::initialized_notification(
             &mut request,
             &request_of(&self.template),
             &self.template.target,
             revision,
             self.session.as_deref(),
-        );
+        ) {
+            return self.refused_operation(error);
+        }
         Next::Send(Exchange {
             exchange: exchange::INITIALIZED,
             call: call_of("POST", request),
@@ -327,9 +351,8 @@ impl Ladder {
     }
 
     /// The notification was answered (or not: a member owes it nothing): the call, lowered.
-    pub(crate) fn notified(&mut self) -> Option<Exchange> {
-        let revision = self.revision?;
-        self.rung = Rung::Calling;
+    pub(crate) fn notified(&mut self) -> Result<Exchange, crate::ir::Error> {
+        let revision = self.revision.ok_or(crate::ir::Error("protocolVersion"))?;
         let mut request = OutboundRequest::default();
         compat::lower_request(
             &mut request,
@@ -338,11 +361,19 @@ impl Ladder {
             revision,
             self.session.as_deref(),
             None,
-        );
-        Some(Exchange {
+        )?;
+        self.rung = Rung::Calling;
+        Ok(Exchange {
             exchange: exchange::CALL,
             call: call_of("POST", request),
         })
+    }
+
+    /// A local lowering refusal ends the call and closes any session just opened for it.
+    pub(crate) fn refused_operation(&mut self, error: crate::ir::Error) -> Next {
+        let answer = Answer::unrepresentable(&self.template.body, error);
+        self.keep = false;
+        self.called(answer)
     }
 
     /// The lowered call was answered: the session is closed, then the answer is the call's.
@@ -355,13 +386,15 @@ impl Ladder {
             // The member no longer knows the kept session: climb afresh, and if the climb fails this answer
             // is the call's.
             let mut request = OutboundRequest::default();
-            compat::initialize_request(
+            if let Err(error) = compat::initialize_request(
                 &mut request,
                 &request_of(&self.template),
                 &self.template.target,
                 ASKED,
                 CLIENT_VERSION,
-            );
+            ) {
+                return self.refused_operation(error);
+            }
             self.revision = None;
             self.session = None;
             self.first = answer;
@@ -379,15 +412,14 @@ impl Ladder {
             return Next::Settle(answer);
         }
         let mut request = OutboundRequest::default();
-        compat::lower_request(
+        compat::session_envelope(
             &mut request,
             &request_of(&self.template),
             &self.template.target,
-            revision,
+            Vec::new(),
+            Some(revision),
             Some(session),
-            None,
         );
-        request.body.clear();
         request.headers.remove("content-type");
         self.held = Some(answer);
         self.rung = Rung::Closing;

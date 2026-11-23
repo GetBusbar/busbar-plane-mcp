@@ -4,6 +4,11 @@
 //! Plane-owned result facts. Content and asks are typed; only open application data and
 //! unknown extension members remain JSON. Borrowed data lives exactly as long as its input.
 
+pub(crate) mod operation;
+pub use operation::*;
+mod sampling;
+pub use sampling::*;
+
 use busbar_contract::{json, spans};
 use serde::{Serialize, Serializer};
 use std::borrow::Cow;
@@ -13,6 +18,9 @@ use std::borrow::Cow;
 pub struct Json<'a>(&'a [u8]);
 
 impl<'a> Json<'a> {
+    /// An empty parameter or capability object.
+    pub const EMPTY_OBJECT: Self = Self(b"{}");
+
     /// Validate one complete JSON value, borrowing its storage.
     pub fn read(bytes: &'a [u8]) -> Result<Self, json::Error> {
         json::parse::<json::LazyValue<'_>>(bytes)?;
@@ -236,23 +244,18 @@ impl std::error::Error for Error {}
 /// Request or notification facts, independent of the session carrier.
 #[derive(Debug)]
 pub struct Request<'a> {
+    /// Whether the source carried the JSON-RPC 2.0 marker.
+    pub has_jsonrpc: bool,
     /// Correlation id; absent on notifications.
-    pub id: Option<Json<'a>>,
-    /// Operation name, including extension operations unknown to this plane.
-    pub method: Cow<'a, str>,
-    /// Parameters, absent when the caller omitted them.
-    pub parameters: Option<Parameters<'a>>,
-    /// Envelope members such as the JSON-RPC version.
-    pub extensions: Extensions<'a>,
-}
-
-/// Request parameters with transport-independent metadata separated from application data.
-#[derive(Debug, Default)]
-pub struct Parameters<'a> {
-    /// Explicit metadata, including an explicitly empty object.
+    pub id: Option<Identifier<'a>>,
+    /// Operation and its method-specific parameters.
+    pub operation: Operation<'a>,
+    /// Preserve the difference between an omitted params member and an empty object.
+    pub has_parameters: bool,
+    /// Transport-independent request metadata.
     pub metadata: Option<Metadata<'a>>,
-    /// Method-specific members. Tool arguments and schemas remain application-owned JSON.
-    pub members: Extensions<'a>,
+    /// Envelope members other than id, method and params.
+    pub extensions: Extensions<'a>,
 }
 
 /// Per-operation facts that a session revision holds in its negotiated session instead.
@@ -262,6 +265,10 @@ pub struct RequestMetadata<'a> {
     pub revision: Option<Cow<'a, str>>,
     /// Caller capability declaration; distinct from its absence.
     pub capabilities: Option<Json<'a>>,
+    /// Self-reported client implementation on a stateless request.
+    pub client: Option<ClientInfo<'a>>,
+    /// Requested log threshold for this operation.
+    pub log_level: Option<Severity>,
     /// Progress correlation value, including an explicit null.
     pub progress: Option<Json<'a>>,
     /// Metadata unrelated to revision negotiation.
@@ -284,6 +291,8 @@ pub struct Elicitation<'a> {
     pub message: Cow<'a, str>,
     /// The interaction requested by the server.
     pub interaction: ElicitationMode<'a>,
+    /// Task execution options on the session task revision.
+    pub task: Option<TaskMetadata<'a>>,
     /// Open metadata and extension members.
     pub extensions: Extensions<'a>,
 }
@@ -302,21 +311,20 @@ pub enum ElicitationMode<'a> {
     Url {
         /// Destination presented to the human.
         url: Cow<'a, str>,
-        /// Correlation identifier for completion.
-        id: Cow<'a, str>,
+        /// Required by the session URL elicitation protocol.
+        id: Option<Cow<'a, str>>,
     },
 }
 
-/// Typed ask parameters. Sampling remains an explicit migration boundary until its message
-/// and tool model is migrated; unknown methods always require the strongest grant.
+/// Typed ask parameters. Unknown methods always require the strongest grant.
 #[derive(Debug)]
 pub enum AskParameters<'a> {
     /// Roots have no protocol parameters, only open metadata.
     Roots(Extensions<'a>),
     /// A form or URL request.
     Elicitation(Elicitation<'a>),
-    /// Sampling parameters, pending the sampling message codec.
-    Sampling(Json<'a>),
+    /// A model turn with optional tool definitions.
+    Sampling(Box<Sampling<'a>>),
     /// Unknown asks are preserved for refusal, never assigned a weaker grant.
     Unknown(Json<'a>),
 }
@@ -328,6 +336,12 @@ pub struct ToolCall<'a> {
     pub name: Cow<'a, str>,
     /// Application arguments; absent arguments mean an empty object.
     pub arguments: Option<Json<'a>>,
+    /// Answers supplied on a continuation.
+    pub input_responses: Option<Object<'a>>,
+    /// Opaque state echoed on a continuation.
+    pub request_state: Option<Cow<'a, str>>,
+    /// Request asynchronous task execution.
+    pub task: Option<TaskMetadata<'a>>,
     /// Metadata and open extension members.
     pub extensions: Extensions<'a>,
 }

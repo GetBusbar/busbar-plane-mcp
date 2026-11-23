@@ -221,7 +221,10 @@ fn read_ask_parameters<'a>(
     params: Option<Json<'a>>,
 ) -> Result<Option<AskParameters<'a>>, Error> {
     let Some(params) = params else {
-        return if method == Some("elicitation/create") {
+        return if matches!(
+            method,
+            Some("elicitation/create" | "sampling/createMessage")
+        ) {
             Err(Error("inputRequests[].params"))
         } else {
             Ok(None)
@@ -256,25 +259,32 @@ fn read_ask_parameters<'a>(
                             schema,
                             explicit: mode.is_some(),
                         },
-                        &["message", "mode", "requestedSchema"],
+                        &["message", "mode", "requestedSchema", "task"],
                     )
                 }
                 Some("url") => (
                     ElicitationMode::Url {
                         url: string(params, "url", "params.url")?,
-                        id: string(params, "elicitationId", "params.elicitationId")?,
+                        id: optional(params, "elicitationId")?,
                     },
-                    &["message", "mode", "url", "elicitationId"],
+                    &["message", "mode", "url", "elicitationId", "task"],
                 ),
                 _ => return Err(Error("params.mode")),
             };
-            AskParameters::Elicitation(Elicitation {
+            let elicitation = Elicitation {
                 message,
                 interaction,
+                task: optional(params, "task")?,
                 extensions: extensions(params, known),
-            })
+            };
+            elicitation_fits(&elicitation)?;
+            AskParameters::Elicitation(elicitation)
         }
-        Some("sampling/createMessage") => AskParameters::Sampling(params),
+        Some("sampling/createMessage") => {
+            let sampling = Sampling::decode(params, "params")?;
+            sampling_fits(&sampling)?;
+            AskParameters::Sampling(Box::new(sampling))
+        }
         _ => AskParameters::Unknown(params),
     };
     Ok(Some(parameters))
@@ -282,12 +292,9 @@ fn read_ask_parameters<'a>(
 
 pub(crate) fn read_tool_call(bytes: &[u8]) -> Result<crate::ir::ToolCall<'_>, Error> {
     let params = Json::read(bytes).map_err(|_| Error("params"))?;
-    object(params, "params")?;
-    Ok(crate::ir::ToolCall {
-        name: string(params, "name", "params.name")?,
-        arguments: params.member("arguments"),
-        extensions: extensions(params, &["name", "arguments"]),
-    })
+    let call = crate::ir::ToolCall::decode(params, "params")?;
+    tool_call_fits(&call)?;
+    Ok(call)
 }
 
 /// Authority facts are independent of parameter validation: an elicitation remains an

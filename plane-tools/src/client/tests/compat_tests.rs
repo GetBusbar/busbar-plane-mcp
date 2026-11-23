@@ -23,7 +23,7 @@ fn initialize_request(
     client_version: &str,
 ) -> OutboundRequest {
     let mut out = OutboundRequest::default();
-    super::initialize_request(&mut out, template, url, asked, client_version);
+    super::initialize_request(&mut out, template, url, asked, client_version).unwrap();
     out
 }
 
@@ -34,7 +34,7 @@ fn initialized_notification(
     session: Option<&str>,
 ) -> OutboundRequest {
     let mut out = OutboundRequest::default();
-    super::initialized_notification(&mut out, template, url, revision, session);
+    super::initialized_notification(&mut out, template, url, revision, session).unwrap();
     out
 }
 
@@ -46,7 +46,7 @@ fn lower_request(
     id: Option<u64>,
 ) -> OutboundRequest {
     let mut out = OutboundRequest::default();
-    super::lower_request(&mut out, req, url, revision, session, id);
+    super::lower_request(&mut out, req, url, revision, session, id).unwrap();
     out
 }
 use busbar_contract::json::{JsonValueTrait as _, Value};

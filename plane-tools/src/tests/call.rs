@@ -1003,7 +1003,12 @@ fn sampling_def(
 }
 
 /// One far-end answer asking `params` as a `sampling/createMessage`, settled under `def`.
-fn sampling_settle(def: &crate::tools_config::McpServerDefCfg, params: Value) -> Settled {
+fn sampling_settle(def: &crate::tools_config::McpServerDefCfg, mut params: Value) -> Settled {
+    // Each bounds fixture overrides one field of a complete sampling request.
+    params["maxTokens"] = json!(9);
+    if params.get("messages").is_none() {
+        params["messages"] = json!([]);
+    }
     let far = json!({ "jsonrpc": "2.0", "id": 0, "result": {
         "resultType": "input_required",
         "inputRequests": { "s": { "method": "sampling/createMessage", "params": params } },
@@ -1350,7 +1355,9 @@ fn sampling_max_prompt_bytes_counts_every_content_part() {
     for part in [
         json!({ "type": "image", "data": "x".repeat(100), "mimeType": "image/png" }),
         json!({ "type": "audio", "data": "x".repeat(100), "mimeType": "audio/wav" }),
-        json!({ "type": "resource", "resource": { "uri": "file:///a", "text": "x".repeat(100) } }),
+        json!({ "type": "tool_result", "toolUseId": "lookup", "content": [
+            { "type": "resource", "resource": { "uri": "file:///a", "text": "x".repeat(100) } }
+        ] }),
     ] {
         let settled = sampling_settle(
             &def,
@@ -1939,7 +1946,7 @@ fn schema_plan_built_once_per_generation() {
 /// A relay whose member was sent the token `busbar-1`.
 fn relay_sent_busbar_1() -> ProgressRelay {
     let mut relay = ProgressRelay::default();
-    relay.sent(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":"busbar-1"},"name":"t"}}"#);
+    relay.sent(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":"busbar-1"},"name":"t"}}"#, Revision::R2026_07_28, None);
     relay
 }
 
@@ -2060,7 +2067,11 @@ fn a_stream_read_piece_by_piece_gives_the_same_frames() {
         let whole = progress_frames(&body);
         assert_eq!(whole.len(), 3, "{}", String::from_utf8_lossy(&body));
         let mut relay = ProgressRelay::default();
-        relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-0"}}}"#);
+        relay.sent(
+            br#"{"params":{"_meta":{"progressToken":"busbar-0"}}}"#,
+            Revision::R2026_07_28,
+            None,
+        );
         let mut pieces: Vec<Vec<u8>> = Vec::new();
         for end in 1..=body.len() {
             let _: Result<(), ()> = progress_frames_bounded(
@@ -2093,18 +2104,33 @@ fn an_event_over_the_size_limit_is_not_read_and_later_ones_are() {
 #[test]
 fn a_token_is_remembered_from_the_request_sent() {
     let mut relay = ProgressRelay::default();
-    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#);
+    relay.sent(
+        br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#,
+        Revision::R2026_07_28,
+        None,
+    );
     assert_eq!(
-        relay.token.as_ref().map(Raw::as_text),
+        relay
+            .correlation
+            .as_ref()
+            .map(|(token, _, _)| token.as_text()),
         Some(r#""busbar-1""#)
     );
-    relay.sent(br#"{"params":{"name":"t"}}"#);
-    assert!(relay.token.is_none());
-    relay.sent(br#"{"params":{"_meta":{"progressToken":null}}}"#);
-    assert!(relay.token.is_none());
-    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-2"}}}"#);
-    relay.sent(b"");
-    assert!(relay.token.is_none());
+    relay.sent(br#"{"params":{"name":"t"}}"#, Revision::R2026_07_28, None);
+    assert!(relay.correlation.is_none());
+    relay.sent(
+        br#"{"params":{"_meta":{"progressToken":null}}}"#,
+        Revision::R2026_07_28,
+        None,
+    );
+    assert!(relay.correlation.is_none());
+    relay.sent(
+        br#"{"params":{"_meta":{"progressToken":"busbar-2"}}}"#,
+        Revision::R2026_07_28,
+        None,
+    );
+    relay.sent(b"", Revision::R2026_07_28, None);
+    assert!(relay.correlation.is_none());
 }
 
 #[test]
@@ -2133,4 +2159,43 @@ fn a_slot_is_read_from_busbars_own_token_only() {
     assert!(crate::client::jsonrpc::ProgressToken(&Raw::of(&"3.1"))
         .to_string()
         .starts_with(PROGRESS_TOKEN_PREFIX));
+}
+
+#[test]
+fn progress_with_a_matching_token_still_requires_a_numeric_measurement() {
+    let mut relay = ProgressRelay::default();
+    relay.sent(
+        br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#,
+        Revision::R2026_07_28,
+        None,
+    );
+    let caller = Raw::of(&42);
+    for message in [
+        &br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1"}}"#[..],
+        br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":"half"}}"#,
+    ] {
+        assert!(relay.frame(message, &caller, ProgressTo::Line(1)).is_none());
+    }
+}
+
+#[test]
+fn stateless_admission_refuses_session_task_control_before_asking() {
+    let mut asked = false;
+    let result = admit_call(
+        &catalogue(),
+        &json!(4),
+        Some(&json!({"name":"fs_read_file","task":{"ttl":1000}})),
+        &no_header,
+        &everyone,
+        &mut |_, _| {
+            asked = true;
+            crate::ask::AskDecision::Proceed
+        },
+    );
+    let Admission::Refused(refusal, _) = result else {
+        panic!("task control was lost")
+    };
+    assert_eq!(refusal.code, crate::codec::CODE_INVALID_PARAMS);
+    assert!(refusal.message.contains("params.task"));
+    assert!(!asked);
 }

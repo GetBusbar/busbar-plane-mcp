@@ -145,7 +145,9 @@ fn fields_of(body: &busbar_contract::json::Value) -> Vec<(String, String)> {
 fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
     let m = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"echo","arguments":{},"_meta":{"progressToken":7}}});
-    let m = raise(&Raw::of(&m)).expect("raised").to_value();
+    let m = raise(&Raw::of(&m), Revision::R2025_11_25)
+        .expect("raised")
+        .to_value();
     let mirror = fields_of(&m);
     let get = |n: &str| mirror.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     assert_eq!(get("mcp-protocol-version"), Some("2026-07-28"));
@@ -157,12 +159,17 @@ fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
     assert_eq!(meta["progressToken"], 7, "the client's own _meta survives");
 
     let bare = json!({"jsonrpc":"2.0","id":4,"method":"tools/list"});
-    let bare = raise(&Raw::of(&bare)).expect("raised").to_value();
+    let bare = raise(&Raw::of(&bare), Revision::R2025_11_25)
+        .expect("raised")
+        .to_value();
     assert!(fields_of(&bare).iter().all(|(k, _)| k != "mcp-name"));
     assert!(bare["params"]["_meta"].is_object());
 
     let bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":[1]});
-    assert_eq!(raise(&Raw::of(&bad)), None);
+    assert_eq!(
+        raise(&Raw::of(&bad), Revision::R2025_11_25),
+        Err(crate::ir::Error("params"))
+    );
 }
 
 #[test]

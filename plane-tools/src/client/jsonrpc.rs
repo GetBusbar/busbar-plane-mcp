@@ -8,7 +8,7 @@
 //! a request busbar sends satisfies the MUSTs busbar enforces. There is no session: every request
 //! is self-describing. `params.name` is the UN-namespaced tool (busbar's `{server}_{tool}` is its
 //! own). An upstream's `InputRequiredResult` is relayed to the caller only under the operator's
-//! per-server grant ([`ServerRequestGrants`], deny by default), re-read every round.
+//! per-server grant ([`crate::tools_config::ServerRequestGrants`], deny by default), re-read every round.
 //!
 //! No value is held as a tree here. A request's `params` is a borrowed struct written in key order
 //! (the order the facade writes an object in) around the bytes of the caller's arguments; an answer
@@ -19,10 +19,9 @@ use std::borrow::Cow;
 use crate::codec::wire_json::{int, member, raw_at, same_id, text, valid};
 use crate::codec::{H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::identity::ToolKey;
+use crate::ir::{self, Json, Operation};
 use crate::raw::Raw;
-use busbar_contract::json;
 use busbar_contract::spans::{self, Span};
-use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 
 /// The header rows of a request, name and value, in the order they are written. Rows keep their
@@ -202,63 +201,43 @@ struct Capabilities {
     sampling: Option<Declared>,
 }
 
-/// A request's `_meta`, its members in key order.
-#[derive(Serialize)]
-struct Meta<'a> {
-    #[serde(rename = "io.modelcontextprotocol/clientCapabilities")]
-    capabilities: Capabilities,
-    #[serde(rename = "io.modelcontextprotocol/protocolVersion")]
-    protocol_version: &'static str,
-    #[serde(rename = "progressToken", skip_serializing_if = "Option::is_none")]
-    progress_token: Option<ProgressToken<'a>>,
-}
-
-impl<'a> Meta<'a> {
-    fn of(advertise: AdvertisedCaps, request_id: &'a Raw) -> Self {
-        let declared = |on: bool| on.then_some(Declared {});
-        Self {
-            capabilities: Capabilities {
-                elicitation: declared(advertise.elicitation),
-                roots: declared(advertise.roots),
-                sampling: declared(advertise.sampling),
-            },
-            protocol_version: PROTOCOL_VERSION,
-            progress_token: advertise.progress.then_some(ProgressToken(request_id)),
-        }
-    }
-}
-
-/// The `params` of a `tools/call`, its members in key order (`_meta`, `arguments`,
-/// `inputResponses`, `name`, `requestState`): the object the facade writes for them.
-#[derive(Serialize)]
-struct CallParams<'a> {
-    #[serde(rename = "_meta")]
-    meta: Meta<'a>,
-    arguments: &'a Raw,
-    #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
-    input_responses: Option<Written<'a>>,
-    name: &'a str,
-    #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
-    request_state: Option<Written<'a>>,
-}
-
-/// The `params` of a `tools/list`: `_meta`, then the page's `cursor`.
-#[derive(Serialize)]
-struct ListParams<'a> {
-    #[serde(rename = "_meta")]
-    meta: Meta<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cursor: Option<&'a str>,
-}
-
-/// A value already written by the facade, written again as it is.
-struct Written<'a>(&'a [u8]);
-
-impl Serialize for Written<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let lazy: json::LazyValue<'_> = json::parse(self.0).map_err(S::Error::custom)?;
-        lazy.serialize(serializer)
-    }
+/// Write a stateless operation around the request id supplied by the caller.
+fn request_body(
+    operation: Operation<'_>,
+    advertise: AdvertisedCaps,
+    id: &Raw,
+) -> Result<Vec<u8>, ir::Error> {
+    let declared = |on: bool| on.then_some(Declared {});
+    let caps = Raw::of(&Capabilities {
+        elicitation: declared(advertise.elicitation),
+        roots: declared(advertise.roots),
+        sampling: declared(advertise.sampling),
+    });
+    let progress = advertise.progress.then(|| Raw::of(&ProgressToken(id)));
+    let metadata = ir::Metadata::Fields(ir::RequestMetadata {
+        revision: Some(Cow::Borrowed(PROTOCOL_VERSION)),
+        capabilities: Some(
+            Json::read(caps.as_bytes()).map_err(|_| ir::Error("clientCapabilities"))?,
+        ),
+        client: None,
+        log_level: None,
+        progress: progress
+            .as_ref()
+            .map(|token| Json::read(token.as_bytes()))
+            .transpose()
+            .map_err(|_| ir::Error("progressToken"))?,
+        extensions: Vec::new(),
+    });
+    let mut body = Vec::new();
+    crate::registry::originate(
+        crate::registry::Revision::R2026_07_28,
+        Some(Json::read(id.as_bytes()).map_err(|_| ir::Error("id"))?),
+        operation,
+        Some(metadata),
+        true,
+        &mut body,
+    )?;
+    Ok(body)
 }
 
 /// What a `tools/call` is built from.
@@ -283,27 +262,37 @@ pub struct ToolsCall<'a> {
 
 /// Build the `tools/call` of `call` into `out`. A call whose complete stdio identity may be a
 /// JSON-RPC string instead of a legacy number.
-pub fn tools_call_id(out: &mut OutboundRequest, call: &ToolsCall<'_>) {
+pub fn tools_call_id(out: &mut OutboundRequest, call: &ToolsCall<'_>) -> Result<(), ir::Error> {
     let name = call.key.tool();
-    let held = call.continuation.map(Raw::as_bytes);
-    let of = |member_name: &str| {
-        held.and_then(|doc| member(doc, 0, member_name).map(|span| Written(span.of(doc))))
+    let held = call
+        .continuation
+        .map(|raw| Json::read(raw.as_bytes()))
+        .transpose()
+        .map_err(|_| ir::Error("continuation"))?;
+    let input_responses = held
+        .and_then(|doc| doc.member("inputResponses"))
+        .map(|v| {
+            v.bytes()
+                .starts_with(b"{")
+                .then_some(ir::Object(v))
+                .ok_or(ir::Error("params.inputResponses"))
+        })
+        .transpose()?;
+    let request_state = held
+        .and_then(|doc| doc.member("requestState"))
+        .map(|v| v.text().ok_or(ir::Error("params.requestState")))
+        .transpose()?;
+    let params = ir::ToolCall {
+        name: Cow::Borrowed(name),
+        arguments: Some(
+            Json::read(call.arguments.as_bytes()).map_err(|_| ir::Error("params.arguments"))?,
+        ),
+        input_responses,
+        request_state,
+        task: None,
+        extensions: Vec::new(),
     };
-    let params = CallParams {
-        meta: Meta::of(call.advertise, call.request_id),
-        arguments: call.arguments,
-        input_responses: of("inputResponses"),
-        name,
-        request_state: of("requestState"),
-    };
-    // As `json(&params)`: a document that cannot be written is written as nothing.
-    out.body.clear();
-    json::to_writer(&mut out.body, &params).ok();
-    let body = busbar_contract::jsonrpc::request_bytes(
-        call.request_id.as_bytes(),
-        "tools/call",
-        Some(&out.body),
-    );
+    let body = request_body(Operation::CallTool(params), call.advertise, call.request_id)?;
     envelope(
         out,
         call.url,
@@ -312,6 +301,7 @@ pub fn tools_call_id(out: &mut OutboundRequest, call: &ToolsCall<'_>) {
         body,
         call.authorization,
     );
+    Ok(())
 }
 
 /// The progress token corresponding to the exact typed id sent to a child: `busbar-` and the id
@@ -343,8 +333,8 @@ pub fn tools_list(
     url: &str,
     request_id: u64,
     authorization: Option<&str>,
-) {
-    tools_list_id(out, url, &Raw::of(&request_id), authorization);
+) -> Result<(), ir::Error> {
+    tools_list_id(out, url, &request_id, authorization)
 }
 
 /// A `tools/list` whose correlation id may be a full ticket's JSON-RPC string id.
@@ -353,9 +343,10 @@ pub fn tools_list_id(
     url: &str,
     request_id: &impl Serialize,
     authorization: Option<&str>,
-) {
-    let body = list_body(out, &Raw::of(request_id), None);
+) -> Result<(), ir::Error> {
+    let body = list_body(&Raw::of(request_id), None)?;
     envelope(out, url, "tools/list", None, body, authorization);
+    Ok(())
 }
 
 /// The next page of a `tools/list`: the same request, asked from the member's own `cursor`.
@@ -364,20 +355,22 @@ pub fn tools_list_page(
     url: &str,
     request_id: &impl Serialize,
     cursor: &str,
-) {
-    let body = list_body(out, &Raw::of(request_id), Some(cursor));
+) -> Result<(), ir::Error> {
+    let body = list_body(&Raw::of(request_id), Some(cursor))?;
     envelope(out, url, "tools/list", None, body, None);
+    Ok(())
 }
 
-/// The body of a `tools/list`; `out.body` holds its `params` meanwhile.
-fn list_body(out: &mut OutboundRequest, request_id: &Raw, cursor: Option<&str>) -> Vec<u8> {
-    let params = ListParams {
-        meta: Meta::of(AdvertisedCaps::default(), request_id),
-        cursor,
+fn list_body(request_id: &Raw, cursor: Option<&str>) -> Result<Vec<u8>, ir::Error> {
+    let page = ir::Page {
+        cursor: cursor.map(Cow::Borrowed),
+        extensions: Vec::new(),
     };
-    out.body.clear();
-    json::to_writer(&mut out.body, &params).ok();
-    busbar_contract::jsonrpc::request_bytes(request_id.as_bytes(), "tools/list", Some(&out.body))
+    request_body(
+        Operation::ListTools(page),
+        AdvertisedCaps::default(),
+        request_id,
+    )
 }
 
 /// The shared envelope: the mirrored headers this revision REQUIRES, written from the same values
@@ -431,18 +424,9 @@ pub enum RpcOutcome<'a> {
     Uncorrelated(Cow<'a, str>),
 }
 
-/// The three things an upstream may ask for, in ORDER OF DANGER (what answering costs the caller):
-/// `roots` discloses filesystem structure, `elicitation` interrupts a human, `sampling` is an LLM
-/// completion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ServerAsk {
-    /// Disclose filesystem roots.
-    Roots,
-    /// Ask a human for input.
-    Elicitation,
-    /// `sampling/createMessage`: an LLM completion, which the caller runs if it answers.
-    Sampling,
-}
+pub use crate::ir::AskKind as ServerAsk;
+#[cfg(test)]
+pub use crate::tools_config::ServerRequestGrants;
 
 impl ServerAsk {
     /// The ask's grant key, as the registry and the refusal text spell it.
@@ -457,11 +441,7 @@ impl ServerAsk {
     /// The ask a request's `method` makes; one that names no method, or one this plane does not
     /// know, is judged as `sampling`, so the refusal lands on a grant set deliberately.
     pub fn of_method(method: Option<&str>) -> Self {
-        match method {
-            Some(crate::tools_config::ASK_ELICITATION) => ServerAsk::Elicitation,
-            Some(crate::tools_config::ASK_ROOTS) => ServerAsk::Roots,
-            _ => ServerAsk::Sampling,
-        }
+        crate::registry::ask_kind(method)
     }
 }
 
@@ -619,39 +599,7 @@ pub fn parse_response_id<'a>(body: &'a [u8], sent_id: &impl Serialize) -> RpcOut
 /// `inputRequests`) and the MOST PRIVILEGED ask it names ([`ServerAsk::of_method`]). `result` is a
 /// value as [`Raw`] holds it.
 pub(crate) fn input_required_kind(result: &[u8]) -> Option<ServerAsk> {
-    crate::registry::input_required_kind(result).map(|kind| match kind {
-        crate::ir::AskKind::Roots => ServerAsk::Roots,
-        crate::ir::AskKind::Elicitation => ServerAsk::Elicitation,
-        crate::ir::AskKind::Sampling => ServerAsk::Sampling,
-    })
-}
-
-/// `tools.<server>.grants`: whether the operator lets a server put each ask to callers, consulted
-/// on every relay. All false at construction; deny-by-default is a property of the type.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServerRequestGrants {
-    /// The server may ask for `sampling/createMessage`: relayed to the caller, who runs the
-    /// completion or not; busbar runs none on its behalf.
-    #[serde(default)]
-    pub sampling: bool,
-    /// The server may ask for `elicitation/create`, relayed as `sampling`.
-    #[serde(default)]
-    pub elicitation: bool,
-    /// The server may ask for `roots/list`, relayed as `sampling`.
-    #[serde(default)]
-    pub roots: bool,
-}
-
-impl ServerRequestGrants {
-    /// Whether the operator lets this server put `ask` to callers.
-    pub fn allows(&self, ask: ServerAsk) -> bool {
-        match ask {
-            ServerAsk::Sampling => self.sampling,
-            ServerAsk::Elicitation => self.elicitation,
-            ServerAsk::Roots => self.roots,
-        }
-    }
+    crate::registry::input_required_kind(result)
 }
 
 #[cfg(test)]

@@ -40,6 +40,7 @@ pub(crate) fn value_of<T: Serialize + ?Sized>(x: &T) -> Value {
 }
 
 /// `{}`.
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn empty_object() -> Value {
@@ -76,49 +77,6 @@ pub(crate) fn resource_updated(uri: &str) -> Value {
     Value::from(map)
 }
 
-/// The params of an `initialize` request (members in key order).
-#[derive(Serialize)]
-struct InitializeParams<'a> {
-    capabilities: &'a crate::raw::Raw,
-    #[serde(rename = "clientInfo")]
-    client_info: ClientInfo<'a>,
-    #[serde(rename = "protocolVersion")]
-    protocol_version: &'a str,
-}
-
-/// The sender of an `initialize` request.
-#[derive(Serialize)]
-struct ClientInfo<'a> {
-    name: &'static str,
-    version: &'a str,
-}
-
-/// The params of an `initialize` request, as the bytes written: the capabilities this side declares
-/// are the Apps extension the stateless request (`declared`, its `clientCapabilities` as written)
-/// carried, when it carried one this plane can carry.
-#[cold]
-#[inline(never)]
-pub(crate) fn initialize_params(
-    out: &mut Vec<u8>,
-    protocol_version: &str,
-    declared: Option<&[u8]>,
-    client_version: &str,
-) {
-    let apps = crate::apps::Profile::parse(declared).unwrap_or_default();
-    json::to_writer(
-        out,
-        &InitializeParams {
-            capabilities: &apps.capabilities(),
-            client_info: ClientInfo {
-                name: "busbar",
-                version: client_version,
-            },
-            protocol_version,
-        },
-    )
-    .ok();
-}
-
 /// `format!`, routed through [`fmt`]: the text is built in this module's cold fn from `format_args!`, so
 /// no `alloc::format` expansion is named at the call site.
 macro_rules! owned {
@@ -151,30 +109,4 @@ pub(crate) fn unserved_body(status: u32, description: &str) -> Vec<u8> {
         string(description),
     );
     json::to_vec(&doc).unwrap_or_default()
-}
-
-/// The `initialize` request busbar sends a stdio child on attach.
-#[cold]
-#[inline(never)]
-pub(crate) fn channel_initialize(id: String, protocol_version: &str, version: &str) -> Value {
-    let mut info = Map::new();
-    info.insert("name", string("busbar"));
-    info.insert("version", string(version));
-    let mut params = Map::new();
-    params.insert("protocolVersion", string(protocol_version));
-    params.insert("capabilities", empty_object());
-    params.insert("clientInfo", Value::from(info));
-    let mut map = Map::new();
-    map.insert("jsonrpc", string("2.0"));
-    map.insert("id", id.as_str());
-    map.insert("method", string("initialize"));
-    map.insert("params", Value::from(params));
-    Value::from(map)
-}
-
-/// The `notifications/initialized` notification busbar sends a stdio child once it answered.
-#[cold]
-#[inline(never)]
-pub(crate) fn channel_initialized(method: &str) -> Value {
-    object2("jsonrpc", string("2.0"), "method", string(method))
 }

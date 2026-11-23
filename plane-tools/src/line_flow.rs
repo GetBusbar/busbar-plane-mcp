@@ -85,7 +85,9 @@ impl Mcp {
         let Some(message) = value.as_mut() else {
             return Ok(false);
         };
-        if let Some(reply) = line::reply(message) {
+        let negotiated = self.carriers.revision(carrier);
+        let revision = negotiated.unwrap_or(crate::registry::Revision::R2026_07_28);
+        if let Some(reply) = line::reply(revision, message) {
             return match self.carriers.replied(carrier, reply, now) {
                 Live::Nothing => self.line_answer(call, out, &[]),
                 Live::Ask(ask) => {
@@ -95,14 +97,14 @@ impl Mcp {
                 Live::Fallback(body) => self.line_answer(call, out, &body),
                 Live::Retry(retry, round) => {
                     call.live_round = round;
-                    call.revision = self.carriers.revision(carrier);
+                    call.revision = negotiated;
                     call.original = Some(crate::raw::Raw::of(&retry));
                     *message = retry;
                     Ok(false)
                 }
             };
         }
-        if let Some(id) = line::cancelled(message) {
+        if let Some(id) = line::cancelled(revision, message) {
             self.carriers.cancel(carrier, &id);
         }
         match line::era(message) {
@@ -118,11 +120,29 @@ impl Mcp {
         let stateless = json::pointer(message, "/params/_meta")
             .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))
             .is_some();
-        if let Some(revision) = self.carriers.revision(carrier).filter(|_| !stateless) {
-            if let Some(raised) = adapt::raise(&crate::raw::Raw::of(message)) {
-                // seam (lane D): the raised line as the tree the session lane still reads.
-                *message = raised.to_value();
-                call.revision = Some(revision);
+        if let Some(revision) = negotiated.filter(|_| !stateless) {
+            let written = crate::raw::Raw::of(message);
+            match adapt::raise(&written, revision) {
+                Ok(raised) => {
+                    *message = raised.to_value();
+                    call.revision = Some(revision);
+                }
+                Err(error) => match crate::tool_arrival::request(&written) {
+                    Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
+                        let body = busbar_contract::jsonrpc::error_bytes(
+                            id.as_bytes(),
+                            crate::codec::CODE_INVALID_PARAMS,
+                            &crate::cold::owned!(
+                                "Cannot translate `{error}` from MCP {}.",
+                                revision.wire()
+                            ),
+                            None,
+                        );
+                        return self.line_answer(call, out, &body);
+                    }
+                    // Notifications and malformed envelopes retain the dispatcher's normal handling.
+                    _ => (),
+                },
             }
         }
         call.original = Some(crate::raw::Raw::of(message));

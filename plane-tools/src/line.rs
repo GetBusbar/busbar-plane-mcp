@@ -204,7 +204,7 @@ fn ask_of(id: &Value) -> Option<u64> {
 /// `notifications/elicitation/response`, whose `params.requestId` names the elicitation (admissible
 /// only because this one authenticated single-caller channel is the binding HTTP lacks).
 #[must_use]
-pub fn reply(value: &Value) -> Option<Reply> {
+pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
     let obj = value.as_object()?;
     if obj.get(&"jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return None;
@@ -221,15 +221,18 @@ pub fn reply(value: &Value) -> Option<Reply> {
             }
         }
         Some("notifications/elicitation/response") => {
-            if !matches!(
-                crate::tool_arrival::request(&crate::raw::Raw::of(value)),
-                Ok(crate::tool_arrival::Envelope::Notification { .. })
-            ) {
+            let bytes = crate::raw::Raw::of(value);
+            let crate::ir::Notification::ElicitationResponse(reply) =
+                notification(revision, &bytes)?
+            else {
                 return None;
-            }
-            let n = ask_of(json::pointer(value, "/params/requestId")?)?;
-            Some(match json::pointer(value, "/params/response") {
-                Some(response) if !response.is_null() => Reply::Answered(n, response.clone()),
+            };
+            let id = reply.id.json().text()?;
+            let n = id.strip_prefix(ASK_ID_PREFIX)?.parse().ok()?;
+            Some(match reply.response {
+                Some(response) if response.bytes() != b"null" => {
+                    Reply::Answered(n, json::parse(response.bytes()).ok()?)
+                }
                 _ => Reply::Failed(n),
             })
         }
@@ -239,11 +242,26 @@ pub fn reply(value: &Value) -> Option<Reply> {
 
 /// The request id a `notifications/cancelled` names.
 #[must_use]
-pub fn cancelled(value: &Value) -> Option<Value> {
-    (value.get("method").and_then(Value::as_str) == Some("notifications/cancelled"))
-        .then(|| json::pointer(value, "/params/requestId").cloned())
-        .flatten()
-        .filter(|i| i.is_str() || i.is_number())
+pub fn cancelled(revision: Revision, value: &Value) -> Option<Value> {
+    if value.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
+        return None;
+    }
+    let bytes = crate::raw::Raw::of(value);
+    let crate::ir::Notification::Cancelled(cancel) = notification(revision, &bytes)? else {
+        return None;
+    };
+    json::parse(cancel.id?.json().bytes()).ok()
+}
+
+fn notification(revision: Revision, body: &crate::raw::Raw) -> Option<crate::ir::Notification<'_>> {
+    let request = crate::registry::read_request(revision, body.as_bytes()).ok()?;
+    if !request.has_jsonrpc || request.id.is_some() {
+        return None;
+    }
+    match request.operation {
+        crate::ir::Operation::Notification(notification) => Some(notification),
+        _ => None,
+    }
 }
 
 /// A stable key for a JSON-RPC id: type-tagged, so the string `"1"` and the number `1` (which never

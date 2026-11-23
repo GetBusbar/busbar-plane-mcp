@@ -18,6 +18,13 @@ fn representable(result: &ResultData<'_>) -> Result<(), Error> {
             return Err(Error("resultType"));
         }
     }
+    for ask in result.asks.iter().flatten() {
+        match &ask.parameters {
+            Some(AskParameters::Sampling(params)) => sampling_fits(params)?,
+            Some(AskParameters::Elicitation(params)) => elicitation_fits(params)?,
+            _ => (),
+        }
+    }
     if !STRUCTURED && result.structured.is_some() {
         return Err(Error("structuredContent"));
     }
@@ -170,9 +177,8 @@ struct AskParametersWire<'r, 'a>(&'r AskParameters<'a>);
 impl Serialize for AskParametersWire<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let map = match self.0 {
-            AskParameters::Sampling(json) | AskParameters::Unknown(json) => {
-                return json.serialize(serializer)
-            }
+            AskParameters::Sampling(params) => return params.encode(serializer),
+            AskParameters::Unknown(json) => return json.serialize(serializer),
             AskParameters::Roots(extensions) => {
                 let mut map = serializer.serialize_map(None)?;
                 for (key, value) in extensions {
@@ -182,23 +188,7 @@ impl Serialize for AskParametersWire<'_, '_> {
             }
             AskParameters::Elicitation(elicitation) => {
                 let mut map = serializer.serialize_map(None)?;
-                for (key, value) in &elicitation.extensions {
-                    map.serialize_entry(key, value)?;
-                }
-                map.serialize_entry("message", &elicitation.message)?;
-                match &elicitation.interaction {
-                    ElicitationMode::Form { schema, explicit } => {
-                        if *explicit {
-                            map.serialize_entry("mode", "form")?;
-                        }
-                        map.serialize_entry("requestedSchema", schema)?;
-                    }
-                    ElicitationMode::Url { url, id } => {
-                        map.serialize_entry("mode", "url")?;
-                        map.serialize_entry("url", url)?;
-                        map.serialize_entry("elicitationId", id)?;
-                    }
-                }
+                elicitation.entries(&mut map)?;
                 map
             }
         };
@@ -206,24 +196,31 @@ impl Serialize for AskParametersWire<'_, '_> {
     }
 }
 
-struct ToolCallWire<'r, 'a>(&'r crate::ir::ToolCall<'a>);
-impl Serialize for ToolCallWire<'_, '_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        for (key, value) in &self.0.extensions {
-            map.serialize_entry(key, value)?;
+fn tool_call_fits(call: &crate::ir::ToolCall<'_>) -> Result<(), Error> {
+    for (key, _) in &call.extensions {
+        match key.as_ref() {
+            "task" => return Err(Error("params.task")),
+            "inputResponses" => return Err(Error("params.inputResponses")),
+            "requestState" => return Err(Error("params.requestState")),
+            _ => (),
         }
-        if let Some(arguments) = &self.0.arguments {
-            map.serialize_entry("arguments", arguments)?;
-        }
-        map.serialize_entry("name", &self.0.name)?;
-        map.end()
     }
+    if !MODERN && call.input_responses.is_some() {
+        return Err(Error("params.inputResponses"));
+    }
+    if !MODERN && call.request_state.is_some() {
+        return Err(Error("params.requestState"));
+    }
+    if !TASK && call.task.is_some() {
+        return Err(Error("params.task"));
+    }
+    Ok(())
 }
 
 pub(crate) fn write_tool_call(
     call: &crate::ir::ToolCall<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
-    busbar_contract::json::to_writer(out, &ToolCallWire(call)).map_err(|_| Error("params"))
+    tool_call_fits(call)?;
+    busbar_contract::json::to_writer(out, &Field(call)).map_err(|_| Error("params"))
 }

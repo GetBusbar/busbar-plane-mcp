@@ -49,7 +49,8 @@ impl Mcp {
         if exchange == 0 && s.ladder.is_none() && ladder::begins(status, &raw) {
             if let Some(template) = s.template.clone() {
                 let first = Answer { status, raw, sse };
-                let (climb, initialize) = Ladder::start(template, first);
+                let (climb, initialize) =
+                    Ladder::start(template, first).map_err(super::unrepresentable)?;
                 // The session it opens is kept for the caller's next call to this member.
                 s.ladder = Some(climb.keeping());
                 return Self::send_rung(s, &initialize, out);
@@ -86,7 +87,7 @@ impl Mcp {
                     generic::PAIR => {
                         if let Ok((name, value)) = rec.pair() {
                             let value = String::from_utf8_lossy(value);
-                            if name.eq_ignore_ascii_case(crate::adapt::H_SESSION_ID) {
+                            if name.eq_ignore_ascii_case(crate::registry::H_SESSION_ID) {
                                 s.rung_session = Some(crate::cold::text(&value));
                             } else if name.eq_ignore_ascii_case("content-type") {
                                 s.rung_sse = value
@@ -125,8 +126,8 @@ impl Mcp {
             let next = match climb.rung() {
                 Rung::Initializing => climb.initialized(&answer, session.as_deref()),
                 Rung::Initialized => match climb.notified() {
-                    Some(call) => Next::Send(call),
-                    None => Next::Settle(climb.first()),
+                    Ok(exchange) => Next::Send(exchange),
+                    Err(error) => climb.refused_operation(error),
                 },
                 Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
                 Rung::Calling => return Ok(()),
@@ -235,7 +236,7 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &exchange.call.body)?;
-        s.progress.sent(&exchange.call.body);
+        s.progress.sent_http(&exchange.call, s.revision);
         s.sent_bytes = s.sent_bytes.saturating_add(exchange.call.body.len() as u64);
         s.raw.clear();
         Ok(())

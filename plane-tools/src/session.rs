@@ -70,6 +70,10 @@ mod flows;
 mod rungs;
 mod streams;
 
+fn unrepresentable(error: crate::ir::Error) -> Fail {
+    Fail::refused_because(refused::R_INVALID, error.0)
+}
+
 /// How long busbar's own ask state lives (`ask/<id>`).
 const ASK_TTL_S: u64 = crate::ask::DEFAULT_TTL_SECS;
 /// The most of a member's answer the plane holds.
@@ -413,6 +417,8 @@ pub struct Call {
     pub(crate) failed: bool,
     pub(crate) responded: bool,
     pub(crate) channel: Channel,
+    /// Revision agreed with the attached stdio member.
+    channel_revision: crate::registry::Revision,
     pub(crate) slot: u64,
     pub(crate) sent_bytes: u64,
     pub(crate) now: u64,
@@ -489,6 +495,7 @@ impl Call {
             failed: false,
             responded: false,
             channel: Channel::None,
+            channel_revision: crate::ladder::ASKED,
             slot: 0,
             generation: 0,
             parked: None,
@@ -1568,7 +1575,8 @@ impl Mcp {
             return Err(Fail::unsupported());
         }
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut list, &url, admin::LISTING_ID, None);
+        crate::client::jsonrpc::tools_list(&mut list, &url, admin::LISTING_ID, None)
+            .map_err(unrepresentable)?;
         out.put_text(generic::H_METHOD, "POST")?;
         let path = crate::call::into_path(list.url);
         out.put_text(generic::H_PATH, &path)?;
@@ -1600,15 +1608,17 @@ impl Mcp {
         if s.channel != Channel::None {
             let id = crate::cold::owned!("{}.{}", s.slot, s.pages.next_id());
             let mut page = crate::client::jsonrpc::OutboundRequest::default();
-            crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor);
+            crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor)
+                .map_err(unrepresentable)?;
             return self.channel_write(out, &page.body, plane::MSG_TEXT | plane::MSG_ASK);
         }
         let id = s.pages.next_id();
         let mut page = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
+        crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor)
+            .map_err(unrepresentable)?;
         // A member listing's further page rides the session its climb negotiated; a look's is placed below.
         if let Some(climb) = s.ladder.as_ref().filter(|_| !Self::looking(s)) {
-            page = climb.lower(page);
+            page = climb.lower(page).map_err(unrepresentable)?;
         }
         // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
         let first = LOOK_PAGES - 1;
@@ -1628,7 +1638,7 @@ impl Mcp {
         let lowered = if !Self::looking(s) {
             None
         } else if let Some(link) = s.link.as_mut() {
-            let carried = link.carry(&page, true);
+            let carried = link.carry(&page, true).map_err(unrepresentable)?;
             if carried.is_none() {
                 s.link = None;
             }
@@ -1637,6 +1647,8 @@ impl Mcp {
             s.kept
                 .as_ref()
                 .map(|(revision, session)| crate::ladder::in_session(&page, *revision, session))
+                .transpose()
+                .map_err(unrepresentable)?
         };
         let page = lowered.as_ref().unwrap_or(&page);
         out.put_text(generic::H_METHOD, page.verb)?;
@@ -1711,7 +1723,8 @@ impl Mcp {
     /// The member's channel is attached: send the listing, its id `<slot>.1` (the id `demux` reads the slot from).
     fn channel_listing(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list_id(&mut list, "", &listing_channel_id(s.slot), None);
+        crate::client::jsonrpc::tools_list_id(&mut list, "", &listing_channel_id(s.slot), None)
+            .map_err(unrepresentable)?;
         s.channel = Channel::Calling;
         out.put_pod_tail(
             tag::EX_MSG,
@@ -1800,7 +1813,8 @@ impl Mcp {
                     let (climb, initialize) = crate::ladder::Ladder::start(
                         template,
                         crate::ladder::Answer { status, raw, sse },
-                    );
+                    )
+                    .map_err(unrepresentable)?;
                     s.ladder = Some(climb);
                     return Self::send_rung(s, &initialize, out);
                 }
@@ -1888,7 +1902,10 @@ impl Mcp {
         let carried = s
             .link
             .as_mut()
-            .and_then(|link| link.carry(&template, false));
+            .map(|link| link.carry(&template, false))
+            .transpose()
+            .map_err(unrepresentable)?
+            .flatten();
         let lowered;
         let call = if let Some(carried) = carried {
             lowered = carried;
@@ -1896,7 +1913,8 @@ impl Mcp {
         } else if let Some((revision, session)) = s.kept.clone().filter(|_| continuation.is_none())
         {
             let (climb, resumed) =
-                crate::ladder::Ladder::resume(template.clone(), revision, session);
+                crate::ladder::Ladder::resume(template.clone(), revision, session)
+                    .map_err(unrepresentable)?;
             s.ladder = Some(climb);
             lowered = resumed;
             &lowered
@@ -1923,7 +1941,7 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &call.body)?;
-        s.progress.sent(&call.body);
+        s.progress.sent_http(call, s.revision);
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
         // A member that refuses the stateless revision is climbed to with this request as the template.
         s.template = Some(template);
@@ -1950,7 +1968,8 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut list, url, admin::LISTING_ID, None);
+        crate::client::jsonrpc::tools_list(&mut list, url, admin::LISTING_ID, None)
+            .map_err(unrepresentable)?;
         let template = crate::ladder::posted(list);
         // The listing rides the member's session as the call would: in the session this caller's last call
         // kept, or stateless first, climbing the ladder (or opening the `2024-11-05` link) when the member
@@ -1961,7 +1980,8 @@ impl Mcp {
         let list = match s.kept.as_ref() {
             Some((revision, session)) => {
                 let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template.clone(), *revision, session.clone());
+                    crate::ladder::Ladder::resume(template.clone(), *revision, session.clone())
+                        .map_err(unrepresentable)?;
                 s.ladder = Some(climb);
                 lowered = resumed;
                 &lowered
@@ -3291,13 +3311,13 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let mut attach: Option<ChanAttach> = None;
+        let mut attach = None;
         for rec in Records::new(bytes).flatten() {
             if rec.tag == tag::CH_ATTACH {
-                attach = rec.pod::<ChanAttach>().ok();
+                attach = rec.pod_tail::<ChanAttach>().ok();
             }
         }
-        let Some(attach) = attach else {
+        let Some((attach, ready)) = attach else {
             return wire::attempt(
                 out,
                 plane::ATT_RETRY,
@@ -3306,6 +3326,14 @@ impl Mcp {
                 "the member's channel carried no attachment",
             );
         };
+        if attach.greet == 0 {
+            let revision = Records::new(ready)
+                .flatten()
+                .find(|r| r.tag == generic::TEXT)
+                .and_then(|r| crate::registry::initialized_revision(r.body))
+                .ok_or_else(|| unrepresentable(crate::ir::Error("protocolVersion")))?;
+            s.channel_revision = revision;
+        }
         s.slot = attach.slot;
         s.generation = attach.generation;
         // The caller's retry of a relayed child ask: its answers go to the child that asked, not a call.
@@ -3321,12 +3349,15 @@ impl Mcp {
             s.channel = Channel::Greeting;
             // `initialize` names the latest revision that has one (the stateless revision opens with no
             // handshake, so its schema defines no `initialize`): the latest session revision, as the ladder asks.
-            let init = crate::cold::channel_initialize(
-                crate::cold::owned!("{}.0", attach.slot),
-                crate::ladder::ASKED.wire(),
+            let id = Raw::of(&crate::cold::owned!("{}.0", attach.slot));
+            let init = crate::registry::initialize(
+                crate::ladder::ASKED,
+                id.as_bytes(),
+                crate::ir::Json::EMPTY_OBJECT,
                 env!("CARGO_PKG_VERSION"),
-            );
-            return self.channel_send(out, &init, plane::MSG_TEXT | plane::MSG_ASK);
+            )
+            .map_err(unrepresentable)?;
+            return self.channel_write(out, &init, plane::MSG_TEXT | plane::MSG_ASK);
         }
         self.channel_call(h, s, out)
     }
@@ -3509,9 +3540,11 @@ impl Mcp {
                 "the request could not be built for this member",
             );
         };
+        // Stdio keeps the original request bytes when the negotiated codec can carry them.
+        crate::registry::read_request(s.channel_revision, &call.body).map_err(unrepresentable)?;
         s.channel = Channel::Calling;
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
-        s.progress.sent(&call.body);
+        s.progress.sent(&call.body, s.channel_revision, s.revision);
         out.put_pod_tail(
             tag::EX_MSG,
             &ExMsg {
@@ -3752,8 +3785,11 @@ impl Mcp {
         match s.channel {
             Channel::Greeting => {
                 // The initialize answer: acknowledge it, open the channel to the others, then ask.
-                let ready = crate::cold::channel_initialized(crate::adapt::METHOD_INITIALIZED);
-                self.channel_send(out, &ready, plane::MSG_TEXT)?;
+                s.channel_revision = crate::registry::initialized_revision(bytes)
+                    .ok_or_else(|| unrepresentable(crate::ir::Error("protocolVersion")))?;
+                let ready =
+                    crate::registry::initialized(s.channel_revision).map_err(unrepresentable)?;
+                self.channel_write(out, &ready, plane::MSG_TEXT)?;
                 // CH_READY is a U32Rec naming the exchange, then the nested TEXT later attachers are handed:
                 // the initialize answer.
                 let mut handed = busbar_plugin_abi::records::Reply::new();
@@ -3818,7 +3854,12 @@ impl Mcp {
             return Ok(());
         };
         let member = &*admitted.entry.server;
-        match react(&message, member, self.section.servers.get(member)) {
+        match react(
+            &message,
+            member,
+            self.section.servers.get(member),
+            s.channel_revision,
+        ) {
             Reaction::Pass => Ok(()),
             Reaction::Reply(reply) => self.channel_write(out, &reply, plane::MSG_TEXT),
             Reaction::Relay(ask) => self.child_asked(h, s, &admitted, ask, out),

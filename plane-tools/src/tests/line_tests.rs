@@ -45,30 +45,40 @@ fn the_stdio_era_verbs_are_answered_here_and_others_go_to_the_dispatch() {
 fn a_line_answers_busbar_only_under_an_id_busbar_minted() {
     let answer = json!({ "jsonrpc": "2.0", "id": "busbar:4", "result": { "action": "accept" } });
     assert_eq!(
-        reply(&answer),
+        reply(crate::registry::Revision::R2026_07_28, &answer),
         Some(Reply::Answered(4, json!({ "action": "accept" })))
     );
     let error =
         json!({ "jsonrpc": "2.0", "id": "busbar:5", "error": { "code": -1, "message": "no" } });
-    assert_eq!(reply(&error), Some(Reply::Failed(5)));
+    assert_eq!(
+        reply(crate::registry::Revision::R2026_07_28, &error),
+        Some(Reply::Failed(5))
+    );
     let theirs = json!({ "jsonrpc": "2.0", "id": 4, "result": {} });
     assert_eq!(
-        reply(&theirs),
+        reply(crate::registry::Revision::R2026_07_28, &theirs),
         None,
         "an id busbar did not mint answers nothing of busbar's"
     );
     let request = json!({ "jsonrpc": "2.0", "id": "busbar:4", "method": "ping" });
-    assert_eq!(reply(&request), None, "a request is not an answer");
+    assert_eq!(
+        reply(crate::registry::Revision::R2026_07_28, &request),
+        None,
+        "a request is not an answer"
+    );
     let oob = json!({
         "jsonrpc": "2.0", "method": "notifications/elicitation/response",
         "params": { "requestId": "busbar:9", "response": { "action": "decline" } }
     });
     assert_eq!(
-        reply(&oob),
+        reply(crate::registry::Revision::R2026_07_28, &oob),
         Some(Reply::Answered(9, json!({ "action": "decline" })))
     );
     let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 3 } });
-    assert_eq!(cancelled(&cancel), Some(json!(3)));
+    assert_eq!(
+        cancelled(crate::registry::Revision::R2026_07_28, &cancel),
+        Some(json!(3))
+    );
     assert_ne!(id_key(&json!("1")), id_key(&json!(1)));
 }
 

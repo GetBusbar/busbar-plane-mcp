@@ -36,6 +36,7 @@ use crate::revision::Revision;
 /// The method that opens a session.
 pub use crate::registry::METHOD_INITIALIZE;
 /// The notification that completes the opening.
+#[cfg(test)]
 pub use crate::registry::METHOD_INITIALIZED;
 /// The liveness request every session revision defines.
 pub const METHOD_PING: &str = "ping";
@@ -147,10 +148,9 @@ pub fn session_method(method: Option<&str>, has_id: bool) -> SessionMethod {
 /// RAISES a session request (`message`, the bytes it is written as) into the stateless shape:
 /// `params._meta` gains the stateless revision and an EMPTY client-capability declaration (a session
 /// client's own capabilities would read as consent to an input-required answer it cannot receive).
-/// `None` for a message with no string `method` or a `params` (or `_meta`) that is no object.
-#[must_use]
-pub fn raise(message: &Raw) -> Option<Raw> {
-    Raw::built(|out| crate::registry::raise_session_request(message.as_bytes(), out)).ok()
+/// A malformed or unrepresentable operation names the member that prevented dispatch.
+pub fn raise(message: &Raw, revision: Revision) -> Result<Raw, crate::ir::Error> {
+    Raw::built(|out| crate::registry::raise_session_request(revision, message.as_bytes(), out))
 }
 
 /// How deep a chain of `properties` the annotation walk follows. A pinned schema is the operator's,

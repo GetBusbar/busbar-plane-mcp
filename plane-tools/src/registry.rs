@@ -3,7 +3,7 @@
 
 //! The sole entry point from core into revision implementations.
 use crate::dialects::{r2024_11_05, r2025_06_18, r2025_11_25, r2026_07_28};
-use crate::ir::{AskKind, Completion, Error, ResultData};
+use crate::ir::{AskKind, Completion, Error, Json, ResultData};
 /// Revisions served by the registry.
 pub use crate::revision::Revision;
 
@@ -31,6 +31,11 @@ pub fn write_result(
     }
 }
 
+/// The grant is determined by the method even when the accompanying payload is malformed.
+pub(crate) fn ask_kind(method: Option<&str>) -> AskKind {
+    r2026_07_28::ask_kind(method)
+}
+
 /// Classify the live upstream result through IR facts. A malformed input-required result still
 /// is classified by its method; unknown or absent methods require the strongest grant.
 pub(crate) fn input_required_kind(body: &[u8]) -> Option<AskKind> {
@@ -54,6 +59,16 @@ pub(crate) fn input_required_kind(body: &[u8]) -> Option<AskKind> {
             Revision::R2026_07_28 => r2026_07_28::input_required_kind(body),
         },
     }
+}
+
+/// The supported revision named in a channel greeting or its saved initialization answer.
+pub(crate) fn initialized_revision(answer: &[u8]) -> Option<Revision> {
+    let version = Json::read(answer)
+        .ok()?
+        .member("result")?
+        .member("protocolVersion")?
+        .text()?;
+    Revision::parse(&version)
 }
 
 /// Read tool invocation parameters through the source revision's codec.
@@ -90,6 +105,19 @@ pub fn read_request(revision: Revision, body: &[u8]) -> Result<crate::ir::Reques
     }
 }
 
+/// Check whether the operation can be relayed verbatim to the destination.
+pub(crate) fn check_operation(
+    revision: Revision,
+    operation: &crate::ir::Operation<'_>,
+) -> Result<(), Error> {
+    match revision {
+        Revision::R2024_11_05 => r2024_11_05::operation_fits(operation),
+        Revision::R2025_06_18 => r2025_06_18::operation_fits(operation),
+        Revision::R2025_11_25 => r2025_11_25::operation_fits(operation),
+        Revision::R2026_07_28 => r2026_07_28::operation_fits(operation),
+    }
+}
+
 /// Write a request's operation facts in the destination revision, optionally rebinding its id.
 pub fn write_request(
     revision: Revision,
@@ -97,11 +125,90 @@ pub fn write_request(
     id: Option<u64>,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
+    render_request(revision, request, request.id.map(|id| id.json()), id, out)
+}
+
+/// Write a locally originated JSON-RPC message. The facade supplies the correlation value
+/// as already-written JSON, including the historical byte contract for caller-supplied ids.
+pub(crate) fn originate(
+    revision: Revision,
+    id: Option<Json<'_>>,
+    operation: crate::ir::Operation<'_>,
+    metadata: Option<crate::ir::Metadata<'_>>,
+    has_parameters: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let request = crate::ir::Request {
+        has_jsonrpc: true,
+        id: None,
+        operation,
+        metadata,
+        has_parameters,
+        extensions: Vec::new(),
+    };
+    render_request(revision, &request, id, None, out)
+}
+
+/// Build the opening request for an HTTP or stdio session.
+pub(crate) fn initialize(
+    revision: Revision,
+    id: &[u8],
+    capabilities: Json<'_>,
+    client_version: &str,
+) -> Result<Vec<u8>, Error> {
+    use crate::ir::{ClientInfo, Initialization, Object, Operation};
+    let id = Json::read(id).map_err(|_| Error("id"))?;
+    let mut bytes = Vec::new();
+    originate(
+        revision,
+        Some(id),
+        Operation::Initialize(Initialization {
+            capabilities: Object(capabilities),
+            client: ClientInfo {
+                name: "busbar".into(),
+                version: client_version.into(),
+                title: None,
+                extensions: Vec::new(),
+            },
+            version: revision.wire().into(),
+            extensions: Vec::new(),
+        }),
+        None,
+        true,
+        &mut bytes,
+    )?;
+    Ok(bytes)
+}
+
+/// Acknowledge the negotiated session.
+pub(crate) fn initialized(revision: Revision) -> Result<Vec<u8>, Error> {
+    use crate::ir::{Empty, Notification, Operation};
+    let mut bytes = Vec::new();
+    originate(
+        revision,
+        None,
+        Operation::Notification(Notification::Initialized(Empty {
+            extensions: Vec::new(),
+        })),
+        None,
+        false,
+        &mut bytes,
+    )?;
+    Ok(bytes)
+}
+
+fn render_request(
+    revision: Revision,
+    request: &crate::ir::Request<'_>,
+    original_id: Option<Json<'_>>,
+    id: Option<u64>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
     match revision {
-        Revision::R2024_11_05 => r2024_11_05::write_request(request, id, out),
-        Revision::R2025_06_18 => r2025_06_18::write_request(request, id, out),
-        Revision::R2025_11_25 => r2025_11_25::write_request(request, id, out),
-        Revision::R2026_07_28 => r2026_07_28::write_request(request, id, out),
+        Revision::R2024_11_05 => r2024_11_05::write_request(request, original_id, id, out),
+        Revision::R2025_06_18 => r2025_06_18::write_request(request, original_id, id, out),
+        Revision::R2025_11_25 => r2025_11_25::write_request(request, original_id, id, out),
+        Revision::R2026_07_28 => r2026_07_28::write_request(request, original_id, id, out),
     }
 }
 
@@ -109,17 +216,19 @@ pub use r2026_07_28::{H_SESSION_ID, METHOD_INITIALIZE, METHOD_INITIALIZED};
 
 /// Supply session-held facts before dispatching a session operation. A session caller cannot
 /// consent to a stateless input-required result, even if its initialization advertised asks.
-pub(crate) fn raise_session_request(body: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-    let mut request = read_request(Revision::R2025_11_25, body)?;
+pub(crate) fn raise_session_request(
+    revision: Revision,
+    body: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let mut request = read_request(revision, body)?;
     let metadata = request
-        .parameters
-        .get_or_insert_with(Default::default)
         .metadata
         .get_or_insert_with(|| crate::ir::Metadata::Fields(Default::default()));
     let crate::ir::Metadata::Fields(metadata) = metadata else {
         return Err(Error("params._meta"));
     };
     metadata.revision = Some(std::borrow::Cow::Borrowed(Revision::R2026_07_28.wire()));
-    metadata.capabilities = Some(Json::read(b"{}").map_err(|_| Error("capabilities"))?);
+    metadata.capabilities = Some(Json::EMPTY_OBJECT);
     write_request(Revision::R2026_07_28, &request, None, out)
 }
