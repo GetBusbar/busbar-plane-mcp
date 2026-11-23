@@ -215,7 +215,10 @@ impl Told {
             PlaneOut::WakeAt(_) => self.woken = true,
             PlaneOut::Finish => self.finished = true,
             PlaneOut::UpCut => self.cut = true,
+            // Nor does it ask core for a credential, in the retired form (MINT) or its 1.6 successor
+            // (I_ISSUE_FOR_RESOURCE): the MCP plane issues nothing, so either fails every case.
             PlaneOut::Mint { .. } => self.unserved.push("MINT"),
+            PlaneOut::IssueForResource { .. } => self.unserved.push("I_ISSUE_FOR_RESOURCE"),
             PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Work { .. } => self.unserved.push("WORK"),
             PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),

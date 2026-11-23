@@ -204,7 +204,10 @@ impl Told {
                 .audits
                 .push((verdict, action.to_owned(), resource.to_owned())),
             PlaneOut::Emit { carrier, bytes } => self.emitted.push((carrier, bytes.to_vec())),
+            // Nor does it ask core for a credential, in the retired form (MINT) or its 1.6 successor
+            // (I_ISSUE_FOR_RESOURCE): the MCP plane issues nothing, so either fails every case.
             PlaneOut::Mint { .. } => self.unserved.push("MINT"),
+            PlaneOut::IssueForResource { .. } => self.unserved.push("I_ISSUE_FOR_RESOURCE"),
             PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Channel { exchange, .. } => self.channel = Some(exchange),
             PlaneOut::ExMsg { flags, bytes, .. } => self.sent.push((flags, bytes.to_vec())),

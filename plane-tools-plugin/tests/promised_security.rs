@@ -288,7 +288,10 @@ impl Told {
             }
             PlaneOut::ExMsg { flags, bytes, .. } => self.sent.push((flags, bytes.to_vec())),
             PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
+            // Nor does it ask core for a credential, in the retired form (MINT) or its 1.6 successor
+            // (I_ISSUE_FOR_RESOURCE): the MCP plane issues nothing, so either fails every case.
             PlaneOut::Mint { .. } => self.unserved.push("MINT"),
+            PlaneOut::IssueForResource { .. } => self.unserved.push("I_ISSUE_FOR_RESOURCE"),
             PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Work { .. } => self.unserved.push("WORK"),
             _ => {}

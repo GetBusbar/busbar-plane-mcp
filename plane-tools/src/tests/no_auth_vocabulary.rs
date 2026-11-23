@@ -15,6 +15,26 @@ const FORBIDDEN_WORDS: &[&str] = &["oauth", "token_exchange", "tokenexchange", "
 /// Interface paths of another kind a plane never names.
 const FORBIDDEN_PATHS: &[&str] = &["abi::auth", "kinds::auth"];
 
+/// Plane interface items the 1.6.0 retire removes that a plane could reach for to do auth or a caller's
+/// connection itself (matched exactly, as code): a route challenge or credential header (core answers the 401
+/// and reads the bound auth instance's carrier), a minted ticket (core issues), a CONNECT (core serves the
+/// consent; the plane only renders `RF_CONNECT_URL`).
+const FORBIDDEN_ITEMS: &[&str] = &[
+    "D_ROUTE_CHALLENGE",
+    "D_ROUTE_CRED_HEADER",
+    "tag::MINT",
+    "MINT_ONCE",
+    "P_MINTED",
+    "MT_SCOPE",
+    "MT_AUDIENCE",
+    "MT_PREFIX",
+    "MT_RECORD",
+    "tag::CONNECT",
+    "P_CONNECT",
+    "CN_UPSTREAM",
+    "CN_RETURN_TO",
+];
+
 /// The crate's `src/` directory.
 fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
@@ -73,7 +93,8 @@ fn violations(file: &str, text: &str, strip_comments: bool) -> Vec<String> {
         let lower = code.to_ascii_lowercase();
         let hit = auth_masks(code)
             || FORBIDDEN_WORDS.iter().any(|w| lower.contains(w))
-            || FORBIDDEN_PATHS.iter().any(|p| code.contains(p));
+            || FORBIDDEN_PATHS.iter().any(|p| code.contains(p))
+            || FORBIDDEN_ITEMS.iter().any(|i| code.contains(i));
         if hit {
             found.push(format!("{file}:{}: {}", n + 1, line.trim()));
         }
@@ -127,4 +148,19 @@ fn the_scan_sees_what_it_forbids() {
     assert_eq!(violations("f", "\"oauth_connection\": {}", false).len(), 1);
     assert!(violations("f", "// OAuth, AUTH_PUBLIC", true).is_empty());
     assert!(violations("f", "let x = P_AUTH_X; // OAuth", true).is_empty());
+    // A retired route, issue or connect item is found as code, never in a comment.
+    assert_eq!(
+        violations("f", "d.item(route_record::D_ROUTE_CHALLENGE, &c);", true).len(),
+        1
+    );
+    assert_eq!(
+        violations("f", "out.put_pod(tag::MINT, &rec)?;", true).len(),
+        1
+    );
+    assert_eq!(
+        violations("f", "if rec.tag == tag::CONNECT_ANS {", true).len(),
+        1
+    );
+    assert!(violations("f", "// states no CONNECT or MINT", true).is_empty());
+    assert!(violations("f", "rec.tag == tag::RF_CONNECT_URL", true).is_empty());
 }
