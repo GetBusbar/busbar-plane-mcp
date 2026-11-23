@@ -1386,8 +1386,7 @@ fn a_failed_look_refuses_the_call_fail_closed() {
     assert_eq!(told.up_bodies.len(), 1, "only the tool list was asked for");
 }
 
-/// A `transport: stdio` server is sighted by its probe and its operator's `connect`: an unsighted one is still
-/// refused `pending`, never FORWARDed.
+/// An unsighted stdio server is listed on its channel. A remaining refusal withholds the tool call.
 #[test]
 fn an_unsighted_stdio_server_is_still_refused() {
     let mut core = Core::new();
@@ -1396,39 +1395,57 @@ fn an_unsighted_stdio_server_is_still_refused() {
         .insert(("kid".to_owned(), "work".to_owned()), p::DISTRUST_UNSIGHTED);
     let node = core.node("node-a");
     let body = tools_call("kid_work", json!({}), json!({}), json!({}));
-    let told = one(&mut core, &node, "alice", &body, None);
-    assert!(!told.forward);
-    assert_eq!(told.status, Some(403));
+    let flight = stdio_look(&mut core, &node, &body);
+    assert_eq!(
+        flight.told.sent.len(),
+        3,
+        "the child received only its greeting, notification and list request"
+    );
+    assert_eq!(flight.told.status, Some(403));
+    flight.end(&mut core);
 }
 
 // ---- C-MCP-CHANNEL (IF section 14, round 18) ----
 
-/// The stdio call up to the member's child: FORWARD to `kid`, the channel attached, the greeting answered,
-/// and the call written to the child under `<slot>.1`.
-fn stdio_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
-    let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling": {}}));
-    let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
+/// Attach the child and answer the catalogue request. The fixture's trust verdict decides whether the tool follows.
+fn stdio_look(core: &mut Core, node: &Arc<dyn PlanePort>, body: &[u8]) -> Flight {
+    let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, body);
     assert_eq!(flight.told.member.as_deref(), Some("kid"));
     flight.channel(core);
-    assert!(
-        flight.told.channel.is_some(),
-        "a stdio member is reached on its channel"
-    );
     flight.attach(core, 3);
-    let greeting = String::from_utf8_lossy(&flight.told.sent[0].1).into_owned();
-    assert!(
-        greeting.contains("\"initialize\"") && greeting.contains("\"3.0\""),
-        "{greeting}"
-    );
+    let message =
+        |bytes: &[u8]| busbar_contract::json::parse::<Value>(bytes).expect("a child message");
+    assert_eq!(flight.told.sent.len(), 1);
+    let greeting = message(&flight.told.sent[0].1);
+    assert_eq!(greeting["method"], "initialize");
+    assert_eq!(greeting["id"], "3.0");
     flight.child(
         core,
-        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"child","version":"1"}}}"#,
     );
-    let call = String::from_utf8_lossy(&flight.told.sent.last().expect("the call").1).into_owned();
-    assert!(
-        call.contains("\"tools/call\"") && call.contains("\"3.1\""),
-        "{call}"
+    assert_eq!(flight.told.sent.len(), 3);
+    assert_eq!(
+        message(&flight.told.sent[1].1)["method"],
+        "notifications/initialized"
     );
+    let listing = message(&flight.told.sent[2].1);
+    assert_eq!(listing["method"], "tools/list");
+    let result = json!({"jsonrpc":"2.0","id":listing["id"].clone(),"result":{"tools":[{"name":"work","inputSchema":{"type":"object"}}]}});
+    flight.child(
+        core,
+        &busbar_contract::json::to_vec(&result).expect("a catalogue"),
+    );
+    flight
+}
+
+/// A served child receives the tool call after listing and trust verification.
+fn stdio_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
+    let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling": {}}));
+    let flight = stdio_look(core, node, &body);
+    assert_eq!(flight.told.sent.len(), 4);
+    let call: Value = busbar_contract::json::parse(&flight.told.sent[3].1).expect("a tool call");
+    assert_eq!(call["method"], "tools/call");
+    assert_eq!(call["id"], "3.1");
     flight
 }
 
@@ -2302,13 +2319,7 @@ fn progress_g_a_stdio_member_s_progress_reaches_the_caller() {
     everyone(&mut core, "alice");
     let node = core.node("node-a");
     let body = progress_call("kid_work", json!("tok-1"));
-    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
-    flight.channel(&mut core);
-    flight.attach(&mut core, 3);
-    flight.child(
-        &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
-    );
+    let mut flight = stdio_look(&mut core, &node, &body);
     let first = flight.child_step(&mut core, progress_json("\"busbar-3.1\"", 50).as_bytes());
     assert_eq!(first.status, Some(200));
     assert_eq!(first.body, event(&m("\"tok-1\"", 50)));
