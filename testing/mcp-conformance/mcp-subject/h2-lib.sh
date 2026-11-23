@@ -120,6 +120,7 @@ auth:
   signing_key: { file: ${H2_SIGNING_KEY} }
 ${groups_yaml}
 tools:
+${3:-}
   canonical_uri: "${H2_CANON}"
   authorization_servers:
     - "http://127.0.0.1:${H2_ADMIN_PORT}"

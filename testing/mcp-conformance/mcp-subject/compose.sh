@@ -21,6 +21,11 @@ checkout="${1:?busbar checkout}"; plane="${2:?plane crate dir}"; stage="${3:?sta
 plane="$(cd "$plane" && pwd)"
 rm -rf "$stage"; mkdir -p "$stage"
 tar -C "$checkout" --exclude=./target --exclude=./dist/default/target --exclude=./.git -cf - . | tar -C "$stage" -xf -
+if grep -Eq '^plane-mcp-door[[:space:]]*=[[:space:]]*"min3-images"' "$stage/dist/default/Cargo.toml"; then
+  node "$(dirname "$0")/compose-native.mjs" "$stage/dist/default" "$plane"
+  printf '%s\n' "$stage/dist/default/Cargo.toml"
+  exit 0
+fi
 "${PYTHON:-python3}" -I - "$stage/dist/default/Cargo.toml" "$plane" >&2 <<'PY'
 import json, os, re, sys, tomllib
 manifest, plane = sys.argv[1:3]
