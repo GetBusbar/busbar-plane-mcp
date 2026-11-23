@@ -179,19 +179,34 @@ const COMMIT_CHECK: u32 = 1;
 fn read_committed(bytes: &[u8]) -> (Option<CommittedRec>, bool) {
     let mut committed = None;
     let mut touched = false;
-    for rec in Records::new(bytes)
-        .flatten()
-        .filter(|rec| rec.tag == tag::COMMITTED)
-    {
-        if let Ok(done) = rec.pod::<CommittedRec>() {
-            match done.check {
-                COMMIT_CHECK => committed = Some(done),
-                flows::LEGACY_TOUCH_CHECK => touched = true,
-                _ => {}
+    let mut invalid = false;
+    for record in Records::new(bytes) {
+        let Ok(rec) = record else {
+            invalid = true;
+            continue;
+        };
+        if rec.tag != tag::COMMITTED {
+            continue;
+        }
+        let Ok(done) = rec.pod::<CommittedRec>() else {
+            invalid = true;
+            continue;
+        };
+        match done.check {
+            COMMIT_CHECK => {
+                if committed.replace(done).is_some() {
+                    invalid = true;
+                }
             }
+            flows::LEGACY_TOUCH_CHECK => touched = true,
+            _ => {}
         }
     }
-    (committed, touched)
+    if invalid {
+        (None, false)
+    } else {
+        (committed, touched)
+    }
 }
 
 fn ask_redeemed(committed: Option<CommittedRec>, roots_bound: bool) -> Result<(), Rejected> {
@@ -496,6 +511,11 @@ pub struct Call {
 }
 
 impl Call {
+    /// Native hook screening requests a projection. Journaling can set this flag as well.
+    pub(crate) fn may_screen_task_writes(&self) -> bool {
+        self.project
+    }
+
     fn apps_scope(&self, generation: u64) -> crate::apps_flow::Scope<'_> {
         crate::apps_flow::Scope {
             session: self.apps_session.as_ref(),
@@ -2488,10 +2508,15 @@ impl Mcp {
         }
         streams::absorb(s, bytes);
         let mut miss_lookup = flags & plane::P_LOOKUP != 0;
-        for rec in Records::new(bytes).flatten() {
+        for item in Records::new(bytes) {
+            let Ok(rec) = item else {
+                crate::task_flow::malformed_read(s);
+                continue;
+            };
             match rec.tag {
                 tag::LOOKUP_HIT => {
                     let Ok((head, tail)) = rec.pod_tail::<LookupHit>() else {
+                        crate::task_flow::malformed_read(s);
                         continue;
                     };
                     if crate::task_flow::hit(s, &head, tail) {
@@ -4440,6 +4465,26 @@ fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
 mod ask_redemption_tests {
     use super::*;
     use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn duplicate_awaited_commit_records_cannot_authorize_a_transition() {
+        let mut reply = Reply::new();
+        for outcome in [commit::CONFLICT, commit::APPLIED] {
+            reply
+                .put_pod(
+                    tag::COMMITTED,
+                    &CommittedRec {
+                        check: COMMIT_CHECK,
+                        outcome,
+                        failed: 0,
+                        status: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let (done, _) = read_committed(reply.as_bytes());
+        assert!(done.is_none());
+    }
 
     #[test]
     fn only_the_awaited_commit_reports_the_redemption_result() {

@@ -281,6 +281,7 @@ struct Core {
     harness: Harness,
     records: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     grants: BTreeSet<(String, String)>,
+    projected: bool,
     refuse_next_commit: bool,
     miss_lookup_once: Option<Vec<u8>>,
 }
@@ -294,6 +295,7 @@ impl Core {
             harness,
             records: BTreeMap::new(),
             grants: BTreeSet::new(),
+            projected: false,
             refuse_next_commit: false,
             miss_lookup_once: None,
         }
@@ -646,7 +648,7 @@ impl Flight {
         let heads = headers();
         let req = PlaneIn {
             route: ROUTE_MCP,
-            flags: 0,
+            flags: if core.projected { p::RQ_PROJECT } else { 0 },
             auth: AUTH_PRINCIPAL,
             method: "POST",
             path: "/mcp",
@@ -1164,6 +1166,233 @@ fn terminal_reads_use_the_committed_layout_with_older_rows_present() {
     let read = one(&mut core, &node, "alice", &get(legacy), None);
     assert_eq!(read.status, Some(200));
     assert_eq!(read.json()["result"]["result"]["content"], json!([]));
+}
+
+#[test]
+fn active_verbs_select_the_current_legacy_park_and_cancel_with_only_its_header() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    let id = "retained-forms";
+    let key = |tail: &str| ("alice".to_owned(), format!("task/{id}{tail}").into_bytes());
+    let verb = |name: &str| {
+        message(
+            name,
+            json!({"taskId":id}),
+            json!({"extensions": {TASKS: {}}}),
+        )
+    };
+    core.records
+        .insert(key(""), b"input_required.4.1700000000000.0".to_vec());
+    let meta = b"m1|01700000000000|retained";
+    core.records.insert(key("/meta"), meta.to_vec());
+    // Three complete earlier forms exceed the old 1,024-row task scan. The fourth form
+    // spans two hundred-index groups, including the join between chunks 0099 and 0100.
+    for generation in 1..=4 {
+        let name = format!("round-{generation}");
+        let description = "form ".repeat(if generation == 4 { 12_000 } else { 36_000 });
+        let park = json!({
+            "digest":"", "params":{"name":"fs_slow","arguments":{}}, "relay":null,
+            "requests":[[name, {"method":"elicitation/create","params":{"message":description}}]],
+            "round":generation-1
+        });
+        let bytes = busbar_contract::json::to_vec(&park).unwrap();
+        for (i, chunk) in bytes.chunks(480).enumerate() {
+            core.records
+                .insert(key(&format!("/q/{generation}/{i:04}")), chunk.to_vec());
+        }
+    }
+    let get = verb("tasks/get");
+    let visible = one(&mut core, &node, "alice", &get, None);
+    assert_eq!(visible.status, Some(200));
+    assert_eq!(
+        visible.json()["result"]["inputRequests"]["round-4"]["method"],
+        "elicitation/create"
+    );
+
+    core.records.remove(&key("/q/4/0100")).unwrap();
+    for name in ["tasks/get", "tasks/update"] {
+        let unavailable = one(&mut core, &node, "alice", &verb(name), None);
+        assert_eq!(unavailable.status, Some(503));
+        let error = unavailable.json();
+        assert_eq!(error["id"], 1);
+        assert_eq!(error["error"]["code"], -32603);
+        assert_eq!(error["error"]["data"]["reason"], "task_unavailable");
+    }
+    // Even wholesale loss of the current park leaves cancellation available.
+    core.records
+        .retain(|(_, k), _| !k.starts_with(&key("/q/4/").1));
+    let saved = core.records.clone();
+    let cancel = verb("tasks/cancel");
+    let ack = one(&mut core, &node, "alice", &cancel, None);
+    assert_eq!(ack.status, Some(200));
+    assert_eq!(core.records.get(&key("/meta")).unwrap().as_slice(), meta);
+    assert_ne!(core.records.get(&key("")), saved.get(&key("")));
+    let terminal = core.records.clone();
+    assert_eq!(
+        one(&mut core, &node, "alice", &cancel, None).status,
+        Some(200)
+    );
+    assert_eq!(core.records, terminal);
+}
+
+#[test]
+fn a_projected_get_uses_a_positive_inventory_and_recovery_checks_an_exact_lease() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    let id = "partially-visible";
+    let key = |tail: &str| ("alice".to_owned(), format!("task/{id}{tail}").into_bytes());
+    let get = message(
+        "tasks/get",
+        json!({"taskId":id}),
+        json!({"extensions":{TASKS:{}}}),
+    );
+    core.records
+        .insert(key(""), b"input_required.1.1700000000000.0".to_vec());
+    core.records
+        .insert(key("/meta"), b"m1|1700000000000|legacy".to_vec());
+    core.records.insert(key("/q/1/0000"), br#"{"digest":"","params":{"name":"fs_slow"},"requests":[["first",{"method":"roots/list","params":{}}],["second",{"method":"elicitation/create","params":{}}]],"round":0}"#.to_vec());
+    let hash = busbar_contract::redacted::sha256_hex(b"first");
+    let answered = key(&format!("/a/{}", &hash[..16]));
+    core.projected = true;
+    core.refuse_next_commit = true;
+    core.miss_lookup_once = Some(key("/a/").1);
+    core.records.insert(answered, br#"["first",{}]"#.to_vec());
+    let parked = one(&mut core, &node, "alice", &get, None);
+    assert_eq!(parked.status, Some(200));
+    let result = parked.json();
+    assert_eq!(
+        result["result"]["inputRequests"].as_object().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        result["result"]["inputRequests"]["second"]["method"],
+        "elicitation/create"
+    );
+
+    assert!(core.miss_lookup_once.is_none());
+    assert!(
+        core.refuse_next_commit,
+        "a projected parked GET issued no COMMIT"
+    );
+    core.records
+        .insert(key(""), b"working.2.1700000000000.0".to_vec());
+    core.records.insert(key("/lease"), Vec::new());
+    for projected in [true, false] {
+        core.projected = projected;
+        core.refuse_next_commit = projected;
+        core.miss_lookup_once = Some(key("/lease").1);
+        let working = one(&mut core, &node, "alice", &get, None);
+        assert_eq!(working.status, Some(200));
+        assert_eq!(working.json()["result"]["status"], "working");
+        assert!(core.miss_lookup_once.is_none());
+        assert_eq!(core.refuse_next_commit, projected);
+    }
+    core.projected = true;
+    core.refuse_next_commit = true;
+    core.records.remove(&key("/lease")).unwrap();
+    let unavailable = one(&mut core, &node, "alice", &get, None);
+    assert_eq!(unavailable.status, Some(503));
+    let response = unavailable.json();
+    assert_eq!(response["id"], 1);
+    assert_eq!(response["error"]["code"], -32603);
+    assert_eq!(response["error"]["data"]["reason"], "task_unavailable");
+    assert!(core.refuse_next_commit);
+    assert_eq!(
+        core.records.get(&key("")).unwrap().as_slice(),
+        b"working.2.1700000000000.0"
+    );
+}
+
+#[test]
+fn a_missed_populated_trailing_group_cannot_make_a_mixed_park_complete() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    let key = |tail: &str| ("alice".to_owned(), format!("task/mixed{tail}").into_bytes());
+    let get = message(
+        "tasks/get",
+        json!({"taskId":"mixed"}),
+        json!({"extensions":{TASKS:{}}}),
+    );
+    core.records
+        .insert(key(""), b"input_required.1.1000.0".to_vec());
+    core.records
+        .insert(key("/meta"), b"m1|1000|legacy".to_vec());
+    let doc = json!({"digest":"","params":{"name":"fs_slow"},"requests":[
+        ["key",{"method":"elicitation/create","params":{"message":"x".repeat(480*275)}}]
+    ],"round":0});
+    for (i, part) in busbar_contract::json::to_vec(&doc)
+        .unwrap()
+        .chunks(480)
+        .enumerate()
+    {
+        core.records
+            .insert(key(&format!("/q/1/{i:04}")), part.to_vec());
+    }
+    core.records.insert(key("/q/1/0400"), b"{}".to_vec());
+    for projected in [false, true] {
+        core.projected = projected;
+        core.miss_lookup_once = Some(key("/q/1/04").1);
+        core.refuse_next_commit = projected;
+        let response = one(&mut core, &node, "alice", &get, None);
+        assert!(core.miss_lookup_once.is_none());
+        assert_eq!(response.status, Some(503));
+        assert_eq!(response.json()["id"], 1);
+        assert_eq!(
+            response.json()["error"]["data"]["reason"],
+            "task_unavailable"
+        );
+        assert_eq!(core.refuse_next_commit, projected);
+    }
+}
+
+#[test]
+fn historical_evidence_that_exceeds_the_native_read_budget_gets_a_correlated_reply() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    let key = |tail: &str| {
+        (
+            "alice".to_owned(),
+            format!("task/history{tail}").into_bytes(),
+        )
+    };
+    core.records
+        .insert(key(""), b"input_required.49.1000.0".to_vec());
+    core.records
+        .insert(key("/meta"), b"m1|1000|legacy".to_vec());
+    for generation in 1..=49 {
+        let name = format!("ask-{generation}");
+        let doc = json!({"digest":"sent","params":{"name":"fs_slow"},
+            "relay":{"keys":[name.clone()],"state":"sealed"},
+            "requests":[[name.clone(),{"method":"roots/list"}]],"round":0});
+        core.records.insert(
+            key(&format!("/q/{generation}/0000")),
+            busbar_contract::json::to_vec(&doc).unwrap(),
+        );
+        if generation < 49 {
+            let hash = busbar_contract::redacted::sha256_hex(name.as_bytes());
+            core.records.insert(
+                key(&format!("/x/{}", &hash[..16])),
+                busbar_contract::json::to_vec(&(name, true)).unwrap(),
+            );
+        }
+    }
+    let update = message(
+        "tasks/update",
+        json!({"taskId":"history","inputResponses":{"ask-49":true}}),
+        json!({"extensions":{TASKS:{}}}),
+    );
+    let response = one(&mut core, &node, "alice", &update, None);
+    assert_eq!(response.status, Some(503));
+    assert_eq!(response.json()["id"], 1);
+    assert_eq!(
+        response.json()["error"]["data"]["reason"],
+        "task_unavailable"
+    );
+    assert!(!response.forward);
 }
 
 #[test]

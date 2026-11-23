@@ -42,7 +42,9 @@ use serde::{ser::SerializeMap as _, Deserialize, Serialize};
 
 use crate::ask::CallerAsk;
 use crate::catalogue::ToolEntry;
-use crate::checks::{elements, member, text_member, text_of};
+#[cfg(test)]
+use crate::checks::text_of;
+use crate::checks::{elements, member, text_member};
 use crate::raw::Raw;
 use crate::tools_config::{AskRoundCfg, TaskSupport};
 
@@ -91,9 +93,6 @@ pub const RUN_LEASE_MS: u64 = 300_000;
 
 /// How often a runner reads its task's record: a cancel from any replica stops it within one of these.
 pub const RUNNER_TICK_NS: u64 = 1_000_000_000;
-
-/// The most records one `LOOKUP` of a task's prefix reads.
-pub const READ_LIMIT: u32 = 1_024;
 
 /// The most bytes a task keeps in the records, its result or one park document.
 #[must_use]
@@ -219,6 +218,11 @@ impl State {
         parts.next().is_none().then_some(state)
     }
 
+    /// The caller-scoped lease used by this active state.
+    pub(crate) fn lease_key(self, id: &str) -> String {
+        crate::cold::owned!("task/{id}/lease")
+    }
+
     /// The record's time to live in seconds: a terminal task is kept for its retention, an active one until
     /// it is abandoned.
     #[must_use]
@@ -342,10 +346,9 @@ fn park_key(id: &str, gen: u64, n: u32) -> String {
 }
 
 /// [`AnswerKey`] as a `String`.
-#[cfg(test)]
 #[must_use]
-fn answer_key(id: &str, relay: bool, key: &str) -> String {
-    format!("{}", AnswerKey { id, relay, key })
+pub(crate) fn answer_key(id: &str, relay: bool, key: &str) -> String {
+    crate::cold::owned!("{}", AnswerKey { id, relay, key })
 }
 
 /// The record one answer is kept in: `[key, value]`, written by the facade.
@@ -467,6 +470,7 @@ pub fn result_chunks(id: &str, terminal: &impl Serialize) -> Result<Records, usi
 }
 
 /// The chunks' bytes as one buffer: the one chunk itself, or the chunks joined.
+#[cfg(test)]
 fn joined<'a>(mut chunks: impl Iterator<Item = &'a [u8]>) -> std::borrow::Cow<'a, [u8]> {
     let Some(first) = chunks.next() else {
         return std::borrow::Cow::Borrowed(&[]);
@@ -588,7 +592,7 @@ pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> 
 }
 /// What an upstream's ask a task is parked on keeps: busbar's sealed state the retry presents, and the keys
 /// the upstream asked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Relay {
     /// Busbar's sealed state the retry presents.
     pub state: String,
@@ -776,46 +780,99 @@ impl Park {
         document(&self.doc())
     }
 
-    /// A park read back from the document's bytes (the first document the chunks hold); `None` for a
-    /// document that is not one.
+    /// Decode one complete legacy or bound park. Each request and relay key participates in the
+    /// continuation, so accepting a subset would change which questions the caller must answer.
     #[must_use]
     pub fn read(document: &[u8]) -> Option<Self> {
-        let requests = elements(member(document, "requests")?)?
-            .filter_map(|pair| {
-                let mut pair = elements(pair)?;
-                let key = text_of(pair.next()?)?;
-                let value = json::parse::<Raw>(pair.next()?).ok()?;
-                Some((key.into_owned(), value))
-            })
-            .collect();
-        let relay = match member(document, "relay").filter(|r| r.first() == Some(&b'{')) {
-            Some(r) => Some(Relay {
-                state: text_member(r, "state")?.into_owned(),
-                keys: elements(member(r, "keys")?)?
-                    .filter_map(|k| text_of(k).map(std::borrow::Cow::into_owned))
-                    .collect(),
-            }),
-            _ => None,
-        };
-        let (params, operator) = match member(document, "operator_v1") {
-            Some(operator) => {
-                if member(document, "params").is_some() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StoredPark {
+            digest: String,
+            params: Option<Raw>,
+            operator_v1: Option<StoredOperator>,
+            relay: Option<Relay>,
+            requests: Vec<(String, Raw)>,
+            round: usize,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StoredOperator {
+            binding: OperatorBinding,
+            params: Raw,
+        }
+
+        if busbar_contract::spans::value_end(document, 0)? != document.len() {
+            return None;
+        }
+        let stored: StoredPark = json::parse(document).ok()?;
+        let (params, operator) = match (stored.params, stored.operator_v1) {
+            (Some(params), None) if member(document, "operator_v1").is_none() => (params, None),
+            (None, Some(bound)) if member(document, "params").is_none() => {
+                let binding = bound.binding;
+                if binding.server.is_empty()
+                    || binding.tool.is_empty()
+                    || binding.contract_digest.len() != 64
+                    || !binding
+                        .contract_digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
                     return None;
                 }
-                let binding = json::parse(member(operator, "binding")?).ok()?;
-                (member(operator, "params")?, Some(Arc::new(binding)))
+                (bound.params, Some(Arc::new(binding)))
             }
-            None => (member(document, "params")?, None),
+            _ => return None,
         };
+        let container = member(document, "operator_v1").unwrap_or(document);
+        let params_bytes = member(container, "params")?;
+        if !unique_object_members(params_bytes) {
+            return None;
+        }
+        if text_member(params_bytes, "name")?.is_empty()
+            || ["arguments", "_meta", "inputResponses"]
+                .iter()
+                .any(|key| member(params_bytes, key).is_some_and(|v| v.first() != Some(&b'{')))
+            || stored.requests.is_empty()
+        {
+            return None;
+        }
+        let mut names = std::collections::BTreeSet::new();
+        let mut pairs = elements(member(document, "requests")?)?;
+        for (key, _) in &stored.requests {
+            let mut pair = elements(pairs.next()?)?;
+            pair.next()?;
+            let bytes = pair.next()?;
+            if pair.next().is_some() || !unique_object_members(bytes) {
+                return None;
+            }
+            let method = text_member(bytes, "method")?;
+            if !names.insert(key)
+                || !crate::tools_config::ASK_METHODS.contains(&method.as_ref())
+                || match stored.relay {
+                    None => member(bytes, "params").is_none(),
+                    Some(_) => member(bytes, "params").is_some_and(|v| v.first() != Some(&b'{')),
+                }
+            {
+                return None;
+            }
+        }
+        if let Some(relay) = &stored.relay {
+            if relay.state.is_empty()
+                || stored.round != 0
+                || !relay
+                    .keys
+                    .iter()
+                    .eq(stored.requests.iter().map(|(key, _)| key))
+            {
+                return None;
+            }
+        }
         Some(Park {
-            requests,
-            relay,
-            round: std::str::from_utf8(member(document, "round")?)
-                .ok()?
-                .parse()
-                .ok()?,
-            params: json::parse::<Raw>(params).ok()?,
-            digest: text_member(document, "digest")?.into_owned(),
+            requests: stored.requests,
+            relay: stored.relay,
+            round: stored.round,
+            params,
+            digest: stored.digest,
             operator,
         })
     }
@@ -829,6 +886,19 @@ impl Park {
     pub fn records(&self, id: &str, gen: u64) -> Result<Records, usize> {
         chunked(|n| park_key(id, gen, n), &self.doc())
     }
+}
+
+/// A duplicate in the saved call or request must not select a different name or method when
+/// the JSON facade canonicalizes the value for continuation.
+fn unique_object_members(bytes: &[u8]) -> bool {
+    let Some(object) = busbar_contract::spans::members(bytes, 0) else {
+        return false;
+    };
+    let mut names = std::collections::BTreeSet::new();
+    object
+        .members
+        .iter()
+        .all(|field| names.insert(field.key.as_str()))
 }
 
 /// One ask of a park, as its document keeps it. Members in byte order.
@@ -936,6 +1006,7 @@ impl Serialize for Pairs<'_> {
 }
 
 /// What a read of task `id`'s records found, before it is judged.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct Rows<'a> {
     state_raw: Option<&'a [u8]>,
@@ -946,6 +1017,7 @@ pub struct Rows<'a> {
     relayed: BTreeMap<String, Raw>,
 }
 
+#[cfg(test)]
 impl<'a> Rows<'a> {
     /// The records one prefix `LOOKUP` of `task/<id>` answered, `(key, value)` each; the rows borrow them.
     #[must_use]
@@ -993,11 +1065,6 @@ impl<'a> Rows<'a> {
         rows
     }
 
-    /// Whether core returned the state key, including when its value cannot be decoded.
-    pub(crate) fn has_state(&self) -> bool {
-        self.state_raw.is_some()
-    }
-
     /// The task, if the records hold one.
     #[must_use]
     pub fn task(self, id: &str) -> Option<Task> {
@@ -1031,6 +1098,7 @@ impl<'a> Rows<'a> {
             leased: self.leased,
             terminal: None,
             park,
+            legacy_answer_proof: Vec::new(),
             own: self.own,
             relayed: self.relayed,
         })
@@ -1055,6 +1123,9 @@ pub struct Task {
     terminal: Option<Raw>,
     /// What it is parked on, when it is `input_required`.
     pub park: Option<Park>,
+    /// Original park chunks and proved answer slots for a historical park. More than MAX_OPS
+    /// entries means the complete snapshot cannot be compared in a single migration transaction.
+    pub(crate) legacy_answer_proof: Vec<(String, Option<Vec<u8>>)>,
     /// The answers to its own asks, by key.
     own: BTreeMap<String, Raw>,
     /// The answers to its upstream's ask, by key.
@@ -1062,6 +1133,60 @@ pub struct Task {
 }
 
 impl Task {
+    /// Decode the exact caller-scoped header, preserving the bytes used by comparisons and retention.
+    pub(crate) fn from_header(id: &str, raw: Vec<u8>, meta_raw: Vec<u8>) -> Option<Self> {
+        Some(Self {
+            id: String::from(id),
+            state: State::read(&raw)?,
+            meta: Meta::read(&meta_raw)?,
+            raw,
+            meta_raw,
+            leased: false,
+            terminal: None,
+            park: None,
+            legacy_answer_proof: Vec::new(),
+            own: BTreeMap::new(),
+            relayed: BTreeMap::new(),
+        })
+    }
+
+    /// Keep one entry beyond the native operation limit to distinguish an unpublishable snapshot.
+    pub(crate) fn keep_legacy_predicate(&mut self, key: String, bytes: Option<Vec<u8>>) -> bool {
+        if self.legacy_answer_proof.len() > busbar_plugin_abi::records::commit::MAX_OPS as usize {
+            return false;
+        }
+        self.legacy_answer_proof.push((key, bytes));
+        true
+    }
+
+    pub(crate) fn meta_matches(&self, bytes: &[u8]) -> bool {
+        self.meta_raw == bytes
+    }
+
+    pub(crate) fn has_relay_answer(&self, name: &str) -> bool {
+        self.relayed.contains_key(name)
+    }
+
+    pub(crate) fn set_leased(&mut self) {
+        self.leased = true;
+    }
+
+    /// Read an exact answer slot selected from the producing park or operator contract.
+    pub(crate) fn take_answer(&mut self, relay: bool, name: &str, bytes: &[u8]) -> bool {
+        if bytes.len() > RESULT_CHUNK_BYTES {
+            return false;
+        }
+        let Ok((stored, value)) = json::parse::<(String, Raw)>(bytes) else {
+            return false;
+        };
+        let held = if relay {
+            &mut self.relayed
+        } else {
+            &mut self.own
+        };
+        stored == name && held.len() < MAX_TASK_ANSWERS && held.insert(stored, value).is_none()
+    }
+
     /// A task as its creator holds it the moment it is created: no records read, nothing parked.
     #[must_use]
     pub fn new(id: &str, state: State, meta: Meta) -> Self {
@@ -1074,6 +1199,7 @@ impl Task {
             leased: true,
             terminal: None,
             park: None,
+            legacy_answer_proof: Vec::new(),
             own: BTreeMap::new(),
             relayed: BTreeMap::new(),
         }
@@ -1087,6 +1213,7 @@ impl Task {
             state,
             leased: false,
             terminal,
+            legacy_answer_proof: Vec::new(),
             park: None,
             ..self.clone()
         }
@@ -1562,6 +1689,8 @@ fn put_answers<'a>(
 /// What a `tasks/update` came to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
+    /// The observed park cannot be safely resumed.
+    Unavailable,
     /// A retained operator park can never fit its requested answers. The caller can cancel the task.
     Unanswerable,
     /// The words of an update refused whole.
@@ -1609,8 +1738,11 @@ pub(crate) fn plan_update(
         return Ok(Update::Ack);
     }
     let Some(park) = &task.park else {
-        return Ok(Update::Ack);
+        return Ok(Update::Unavailable);
     };
+    if park.requests.len() > MAX_TASK_ANSWERS {
+        return Ok(Update::Unanswerable);
+    }
     let relay = park.relay.is_some();
     let held = if relay { &task.relayed } else { &task.own };
     // Older configurations could publish more distinct operator questions than the store can retain.
@@ -1654,6 +1786,9 @@ pub(crate) fn plan_update(
         }
     }
     if accepted().next().is_none() {
+        if task.open_asks().next().is_none() {
+            return Ok(Update::Unavailable);
+        }
         return Ok(Update::Ack);
     }
     let id = task.id.as_str();
@@ -1664,7 +1799,9 @@ pub(crate) fn plan_update(
         .all(|(k, _)| given.iter().any(|m| m.key == *k));
     o.pred_equals(format_args!("task/{id}"), &task.raw)?;
     if complete {
-        let gen = task.state.gen + 1;
+        let Some(gen) = task.state.gen.checked_add(1) else {
+            return Ok(Update::Unavailable);
+        };
         let state = State::working(gen, now_ms);
         o.pred_absent(format_args!("task/{id}/run/{gen}"))?;
         put_answers(o, id, relay, accepted())?;

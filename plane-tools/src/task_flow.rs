@@ -25,6 +25,9 @@
 //!
 //! It drives the `session` module's [`Call`] and sits beside it, outside the request-path module tree.
 
+mod active_read;
+
+use active_read::{ActiveRead, AnswerRead, ParkTail};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -39,7 +42,7 @@ use crate::session::{wait, Call, Channel, Stage};
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{method_row_for, OP_TASK_GET, OP_TASK_UPDATE};
 use crate::tool_tasks::{
-    self as tasks, End, Meta, Next, OperatorBinding, Park, Rows, Settle, State, Status, Task,
+    self as tasks, End, Meta, Next, OperatorBinding, Park, Settle, State, Status, Task,
     TerminalLayout, TerminalRecord, Update, RUNNER_TICK_NS,
 };
 use crate::wire;
@@ -75,9 +78,14 @@ pub(crate) enum Resume {
 #[derive(Debug)]
 enum Then {
     /// A start: `parked` = the task was created parked on its own first round.
-    Start { parked: bool },
+    Start {
+        parked: bool,
+    },
     /// Return a recovered terminal task once its commit has landed.
     Recovered(Vec<u8>),
+    /// A caller-scoped read-only transaction verified a batch of legacy answer slots.
+    AnswerProof(Box<AnswerRead>),
+    ParkProof(Box<ParkTail>),
     /// A cancel: the empty acknowledgement and its audit row.
     Cancelled,
     /// An update: stay parked, or continue the task here.
@@ -97,15 +105,15 @@ enum Then {
 enum TaskRead {
     /// Exact lookups of the task's state, metadata and terminal layout.
     Header,
-    /// The active task's records, including its lease, park and answers.
-    Active,
+    /// The exact dependencies selected by the active header.
+    Active(Box<ActiveRead>),
     /// The selected terminal namespace and a confirmation of the state record.
     Terminal {
         task: Box<Task>,
         layout: TerminalLayout,
         chunks_left: u32,
         bytes_left: usize,
-        state_confirmed: bool,
+        state_confirmed: Option<bool>,
     },
 }
 
@@ -131,6 +139,10 @@ pub(crate) struct TaskCall {
     /// The records of the read in flight, `(key, value)`.
     hits: Vec<(Vec<u8>, Vec<u8>)>,
     read: TaskRead,
+    /// Shared across all legacy lookups, proofs and the one header restart.
+    read_rounds_left: u8,
+    read_bad: bool,
+    original_park: Option<u64>,
     retried: bool,
     then: Option<Then>,
     /// The task as this session last wrote it.
@@ -163,6 +175,9 @@ impl TaskCall {
             rpc_id,
             hits: Vec::new(),
             read: TaskRead::Header,
+            read_rounds_left: 48,
+            read_bad: false,
+            original_park: None,
             retried: false,
             then: None,
             local: None,
@@ -176,6 +191,17 @@ impl TaskCall {
             settling: false,
             lease_due_ns: 0,
         }
+    }
+
+    /// The native resolve stage permits 64 intent-bearing answers. Reserve 16 for entry,
+    /// mutation and re-admission (grants, redemption, destination checks, and forwarding).
+    /// Charge the completed lookup or proof before emitting any further intent.
+    fn charge_read_round(&mut self) -> bool {
+        if self.read_rounds_left == 0 {
+            return false;
+        }
+        self.read_rounds_left -= 1;
+        self.read_rounds_left > 0
     }
 
     /// An older relay without an operator binding can continue only if there is no evidence of
@@ -318,6 +344,10 @@ fn task_unavailable(id: &Raw, message: &'static str) -> Refusal {
         message: message.into(),
         data: Some(Raw::of(&UNAVAILABLE)),
     }
+}
+
+fn unreadable_task(id: &Raw) -> Refusal {
+    task_unavailable(id, "this task's records are unavailable; retry")
 }
 
 fn unreadable_result(id: &Raw) -> Refusal {
@@ -463,6 +493,7 @@ impl Mcp {
             return Ok(());
         };
         t.hits.clear();
+        t.read_bad = false;
         let key = tasks::key_prefix(&mut call.scratch, &t.id);
         wire::lookup_caller(out, key)?;
         wire::lookup_caller(out, &format!("{key}/meta"))?;
@@ -477,78 +508,142 @@ impl Mcp {
 
     /// The task is read: decide the verb.
     pub(crate) fn task_read_done(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let now = wall_ms(s);
         let Some(t) = s.task.as_mut() else {
             return Ok(());
         };
-        let hits = std::mem::take(&mut t.hits);
-        let (id, rpc_id, verb) = (t.id.clone(), t.rpc_id.clone(), t.verb);
-        let records = || hits.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
-        let read = match std::mem::replace(&mut t.read, TaskRead::Header) {
+        if !t.charge_read_round() {
+            let refusal = task_unavailable(
+                &t.rpc_id,
+                "this task exceeds the available read budget; start a new tool call",
+            );
+            return s.refuse(out, &refusal);
+        }
+        let mut hits = std::mem::take(&mut t.hits);
+        let bad = std::mem::take(&mut t.read_bad);
+        let (id, rpc_id) = (t.id.clone(), t.rpc_id.clone());
+        match std::mem::replace(&mut t.read, TaskRead::Header) {
             TaskRead::Terminal {
                 task,
                 layout,
                 state_confirmed,
                 ..
             } => {
-                if state_confirmed {
-                    if let Some(document) = layout.document(&id, task.state, records()) {
+                if !bad && state_confirmed == Some(false) {
+                    return self.task_read_retry(s, out);
+                }
+                if !bad && state_confirmed == Some(true) {
+                    let records = hits.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
+                    if let Some(document) = layout.document(&id, task.state, records) {
                         return answer_task(s, out, &rpc_id, &task.with_terminal(document));
                     }
                 }
-                return s.refuse(out, &unreadable_result(&rpc_id));
+                s.refuse(out, &unreadable_result(&rpc_id))
             }
-            read => read,
-        };
-        let rows = Rows::read(&id, records());
-        let found_state = rows.has_state();
-        let Some(task) = rows.task(&id) else {
-            let refusal = if found_state {
-                task_unavailable(&rpc_id, "this task's records are unavailable; retry")
-            } else {
-                call::task_verb(&rpc_id, s.params.as_ref())
-            };
-            return s.refuse(out, &refusal);
-        };
-        if matches!(read, TaskRead::Header) && !task.status().is_terminal() {
-            wire::lookup_prefix_caller(
-                out,
-                tasks::key_prefix(&mut s.scratch, &id),
-                tasks::READ_LIMIT,
-            )?;
-            t.read = TaskRead::Active;
-            s.waiting |= wait::LOOKUP;
+            TaskRead::Active(read) => self.active_read_done(s, out, *read, bad),
+            TaskRead::Header => {
+                let Some(index) = hits.iter().position(|(k, _)| tasks::is_prefix(k, &id)) else {
+                    if bad || t.retried {
+                        return s.refuse(out, &unreadable_task(&rpc_id));
+                    }
+                    let refusal = call::task_verb(&rpc_id, s.params.as_ref());
+                    return s.refuse(out, &refusal);
+                };
+                let (_, state) = hits.swap_remove(index);
+                let meta = hits
+                    .iter()
+                    .position(|(k, _)| k.ends_with(b"/meta"))
+                    .map(|i| hits.swap_remove(i).1);
+                let Some(task) = meta
+                    .and_then(|m| Task::from_header(&id, state, m))
+                    .filter(|_| !bad)
+                else {
+                    return s.refuse(out, &unreadable_task(&rpc_id));
+                };
+                self.task_header_ready(s, out, task, hits.first().map(|(_, v)| v.as_slice()))
+            }
+        }
+    }
+
+    fn task_read_retry(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(t) = s.task.as_mut() else {
             return Ok(());
+        };
+        if std::mem::replace(&mut t.retried, true) {
+            let refusal = unreadable_task(&t.rpc_id);
+            return s.refuse(out, &refusal);
+        }
+        self.task_read(s, out)
+    }
+
+    fn task_header_ready(
+        &self,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        task: Task,
+        marker: Option<&[u8]>,
+    ) -> Result<(), Fail> {
+        let Some(t) = s.task.as_mut() else {
+            return Ok(());
+        };
+        let verb = t.verb;
+        let id = &task.id;
+        if verb == Some(Verb::Update) {
+            if t.original_park.is_some_and(|generation| {
+                task.state.gen != generation && task.status() == Status::InputRequired
+            }) {
+                let refusal = busy(&t.rpc_id);
+                return s.refuse(out, &refusal);
+            }
+            if task.status() == Status::InputRequired {
+                t.original_park = Some(task.state.gen);
+            }
         }
         if verb == Some(Verb::Get) && matches!(task.status(), Status::Completed | Status::Failed) {
-            if matches!(read, TaskRead::Active) {
-                // It finished after the header lookup. Read its terminal layout by exact key.
-                return self.task_read(s, out);
-            }
-            let layout_key = format!("task/{id}/layout");
-            let marker = records().find_map(|(k, v)| (k == layout_key.as_bytes()).then_some(v));
             let Some(layout) = TerminalLayout::from_records(&task.raw, marker) else {
-                return s.refuse(out, &unreadable_result(&rpc_id));
+                let refusal = unreadable_result(&t.rpc_id);
+                return s.refuse(out, &refusal);
             };
             let Some(limit) = layout.limit(task.state) else {
-                return s.refuse(out, &unreadable_result(&rpc_id));
+                let refusal = unreadable_result(&t.rpc_id);
+                return s.refuse(out, &refusal);
             };
-            wire::lookup_prefix_caller(out, &layout.lookup_prefix(&id), limit)?;
-            wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, &id))?;
+            wire::lookup_prefix_caller(out, &layout.lookup_prefix(id), limit)?;
+            wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, id))?;
             t.read = TaskRead::Terminal {
                 task: Box::new(task),
                 layout,
                 chunks_left: limit,
                 bytes_left: tasks::kept_bytes(),
-                state_confirmed: false,
+                state_confirmed: None,
             };
             s.waiting |= wait::LOOKUP;
             return Ok(());
         }
+        match (verb, task.status()) {
+            (Some(Verb::Get), Status::Working) => ActiveRead::lease(s, out, task),
+            (Some(Verb::Get | Verb::Update), Status::InputRequired) => {
+                ActiveRead::park(s, out, task)
+            }
+            _ => self.task_read_ready(s, out, task),
+        }
+    }
+
+    fn task_read_ready(&self, s: &mut Call, out: &mut Out<'_>, task: Task) -> Result<(), Fail> {
+        let now = wall_ms(s);
+        let Some(t) = s.task.as_ref() else {
+            return Ok(());
+        };
+        let (verb, rpc_id) = (t.verb, t.rpc_id.clone());
+        let id = task.id.as_str();
         match verb {
             Some(Verb::Get) => {
                 if task.status() != Status::Working || task.leased() {
                     return answer_task(s, out, &rpc_id, &task);
+                }
+                if s.may_screen_task_writes() {
+                    // A lease lookup can be refused, and hook screening can reject an awaited
+                    // recovery before its predicates run. Re-select the task and lease once.
+                    return self.task_read_retry(s, out);
                 }
                 let end = End::Failed("the process running this task is gone".into());
                 let terminal = TerminalRecord::new(&task, now, &end)?;
@@ -565,7 +660,7 @@ impl Mcp {
                     return self.task_ack(s, out, true);
                 }
                 commit(out, &mut s.scratch, |w| {
-                    tasks::cancel_ops(w, &id, &task, now)
+                    tasks::cancel_ops(w, id, &task, now)
                 })?;
                 self.task_commit(s, Then::Cancelled, Some(task));
                 Ok(())
@@ -583,6 +678,7 @@ impl Mcp {
                     Ok::<_, Fail>(update)
                 })?;
                 match update {
+                    Update::Unavailable => s.refuse(out, &unreadable_task(&rpc_id)),
                     Update::Unanswerable => s.refuse(out, &Refusal {
                         status: 409,
                         id: Some(Raw::of(&rpc_id)),
@@ -662,7 +758,14 @@ impl Mcp {
             return Ok(());
         };
         let rpc_id = t.rpc_id.clone();
-        let retried = std::mem::replace(&mut t.retried, true);
+        if matches!(then, Then::AnswerProof(_) | Then::ParkProof(_)) && !t.charge_read_round() {
+            let refusal = task_unavailable(
+                &t.rpc_id,
+                "this task exceeds the available read budget; start a new tool call",
+            );
+            return s.refuse(out, &refusal);
+        }
+        let retried = t.retried;
         if committed != Some(outcome::APPLIED) {
             return match then {
                 // The id was taken or the store refused: nothing was started.
@@ -670,18 +773,33 @@ impl Mcp {
                     s.task = None;
                     s.refuse(out, &start_unavailable(rpc_id))
                 }
+                Then::AnswerProof(_) | Then::ParkProof(_)
+                    if committed == Some(outcome::CONFLICT) =>
+                {
+                    self.task_read_retry(s, out)
+                }
+                Then::AnswerProof(_) | Then::ParkProof(_) => {
+                    s.refuse(out, &unreadable_task(&rpc_id))
+                }
                 Then::Parked => respond_and_finish(s, out),
                 Then::Settled => finish_terminal(s, out, committed),
-                Then::Recovered(_) if committed != Some(outcome::CONFLICT) => s.refuse(
+                Then::Recovered(_) if committed == Some(outcome::CONFLICT) => {
+                    self.task_read_retry(s, out)
+                }
+                Then::Recovered(_) => s.refuse(
                     out,
                     &task_unavailable(&rpc_id, "this task's final state could not be retained"),
                 ),
                 // The task moved under the state this verb read: read it once more.
-                _ if !retried => self.task_read(s, out),
+                _ if !retried && committed == Some(outcome::CONFLICT) => {
+                    self.task_read_retry(s, out)
+                }
                 _ => s.refuse(out, &busy(&rpc_id)),
             };
         }
         match then {
+            Then::AnswerProof(read) => self.answer_batch_proved(s, out, *read),
+            Then::ParkProof(tail) => self.prove_park_tail(s, out, *tail),
             Then::Start { parked } => self.task_started(h, s, out, parked),
             Then::Recovered(body) => s.answer(out, 200, &body),
             Then::Cancelled => self.task_ack(s, out, true),
@@ -1133,6 +1251,15 @@ fn respond_and_finish(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     Ok(())
 }
 
+/// A malformed core record invalidates the in-flight task read, including an apparent lookup miss.
+pub(crate) fn malformed_read(s: &mut Call) {
+    if s.stage == Stage::TaskRead {
+        if let Some(t) = s.task.as_mut() {
+            t.read_bad = true;
+        }
+    }
+}
+
 /// One record of a LOOKUP answer, kept for the read in flight; whether a task read was waiting for it.
 pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
     // Only the task's own reads: an ask state's lookup, in a continued call's admission, is the ask's.
@@ -1140,33 +1267,66 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
     let Some(t) = s.task.as_mut().filter(|t| reading || t.live) else {
         return false;
     };
-    let n = usize::try_from(head.key_len).unwrap_or(usize::MAX);
-    if let Some((key, value)) = tail.split_at_checked(n) {
-        if let TaskRead::Terminal {
+    let Some((key, value)) = usize::try_from(head.key_len)
+        .ok()
+        .and_then(|n| tail.split_at_checked(n))
+    else {
+        t.read_bad = true;
+        return true;
+    };
+    if t.read_bad {
+        return true;
+    }
+    if !reading {
+        if head.lookup == 0 && tasks::is_prefix(key, &t.id) && t.hits.is_empty() {
+            t.hits.push((Vec::from(key), Vec::from(value)));
+        }
+        return true;
+    }
+    let accepted = match &mut t.read {
+        TaskRead::Header => {
+            let expected = match head.lookup {
+                0 => tasks::is_prefix(key, &t.id),
+                1 => key
+                    .strip_suffix(b"/meta")
+                    .is_some_and(|k| tasks::is_prefix(k, &t.id)),
+                2 if t.verb == Some(Verb::Get) => key
+                    .strip_suffix(b"/layout")
+                    .is_some_and(|k| tasks::is_prefix(k, &t.id)),
+                _ => false,
+            };
+            if expected && value.len() <= 65_536 && !t.hits.iter().any(|(k, _)| k == key) {
+                t.hits.push((Vec::from(key), Vec::from(value)));
+                true
+            } else {
+                false
+            }
+        }
+        TaskRead::Active(read) => read.hit(head.lookup, key, value),
+        TaskRead::Terminal {
             task,
             layout,
             chunks_left,
             bytes_left,
             state_confirmed,
-        } = &mut t.read
-        {
-            match head.lookup {
-                0 if *chunks_left > 0
-                    && value.len() <= layout.chunk_bytes()
-                    && value.len() <= *bytes_left =>
-                {
-                    *chunks_left -= 1;
-                    *bytes_left -= value.len();
-                }
-                1 => {
-                    *state_confirmed = tasks::is_prefix(key, &t.id) && value == task.raw.as_slice();
-                    return true;
-                }
-                _ => return true,
+        } => match head.lookup {
+            0 if *chunks_left > 0
+                && value.len() <= layout.chunk_bytes()
+                && value.len() <= *bytes_left
+                && key.starts_with(layout.lookup_prefix(&t.id).as_bytes()) =>
+            {
+                *chunks_left -= 1;
+                *bytes_left -= value.len();
+                t.hits.push((Vec::from(key), Vec::from(value)));
+                true
             }
-        }
-        t.hits.push((key.to_vec(), value.to_vec()));
-    }
+            1 if tasks::is_prefix(key, &t.id) => state_confirmed
+                .replace(value == task.raw.as_slice())
+                .is_none(),
+            _ => false,
+        },
+    };
+    t.read_bad = !accepted;
     true
 }
 
