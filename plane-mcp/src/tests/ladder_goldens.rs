@@ -143,3 +143,105 @@ fn the_adopted_root_lands_in_the_first_rung_and_is_frozen() {
         "the reserved key is no server"
     );
 }
+
+// Exercise the real describe/check/open entry points, including CONFIG and CORE_CFG framing.
+#[test]
+fn declared_formats_and_check_records_match_open_for_all_goldens() {
+    use busbar_plugin_abi::host::{Host, HostFns};
+    use busbar_plugin_abi::plugin::__rt::{
+        host::{OpenAnswer, OutLease},
+        image::Admitted,
+        kind,
+    };
+    use busbar_plugin_abi::plugin::OPEN_DRY_RUN;
+    use busbar_plugin_abi::records::{tag, Records, FMT_CHECK_SETTLES};
+    use busbar_plugin_abi::types::Status;
+
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
+    let mut out = OutLease::new(vec![0; 65536], 65536).expect("answer storage");
+    assert_eq!(image.describe(&HOST, &mut out), Status::OK);
+    let formats = out.with_answer(|bytes| {
+        Records::new(bytes)
+            .map(|r| r.expect("describe record"))
+            .find(|r| r.tag == tag::D_FORMATS)
+            .expect("D_FORMATS")
+            .body
+            .to_vec()
+    });
+    let words: Vec<u32> = formats
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().expect("format word")))
+        .collect();
+    assert_eq!(
+        words,
+        vec![
+            u32::try_from(FORMAT).unwrap(),
+            0,
+            0,
+            0,
+            FMT_CHECK_SETTLES,
+            0
+        ]
+    );
+    let declared: Vec<u64> = (u64::from(words[1])..u64::from(words[0]))
+        .filter(|format| *format != 1)
+        .collect();
+    assert_eq!(RUNGS.iter().map(|r| r.format).collect::<Vec<_>>(), declared);
+    assert_eq!(
+        settle(br#"{"format":1}"#)
+            .expect_err("format 1 never shipped")
+            .code(),
+        refused::R_VERSION
+    );
+
+    let records = |bytes: &[u8]| -> Vec<(u16, Vec<u8>)> {
+        Records::new(bytes)
+            .map(|r| r.expect("settled record"))
+            .filter(|r| matches!(r.tag, tag::CONFIG | tag::CORE_CFG))
+            .map(|r| (r.tag, r.body.to_vec()))
+            .collect()
+    };
+    for bag in RUNGS
+        .iter()
+        .map(|r| r.bag)
+        .chain(std::iter::once(golden(CURRENT_BAG)))
+    {
+        let mut checked = OutLease::new(vec![0; 65536], 65536).unwrap();
+        let OpenAnswer::Done(status, instance) =
+            image.open::<kind::Plane>(&HOST, bag.to_vec(), OPEN_DRY_RUN, &mut checked)
+        else {
+            panic!("check must perform no I/O")
+        };
+        assert_eq!(status, Status::OK, "check format {}", marker(bag));
+        assert!(instance.is_none());
+        let mut opened = OutLease::new(vec![0; 65536], 65536).unwrap();
+        let OpenAnswer::Done(status, instance) =
+            image.open::<kind::Plane>(&HOST, bag.to_vec(), 0, &mut opened)
+        else {
+            panic!("opening the golden needs no I/O")
+        };
+        assert_eq!(status, Status::OK, "open format {}", marker(bag));
+        assert!(instance.is_some());
+        assert_eq!(
+            checked.with_answer(records),
+            opened.with_answer(records),
+            "format {}",
+            marker(bag)
+        );
+        drop(instance);
+    }
+}
