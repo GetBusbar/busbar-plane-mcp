@@ -13,7 +13,9 @@ function capture() {
   return {
     format: 'busbar.mcp.wire-baseline/1', table_sha256: digest,
     source: { commit: 'f'.repeat(40), core_pin: 'e'.repeat(40) },
-    cells: keys.map(key => ({ key,
+    // A fresh key per capture: a test that mutates one capture's key must not rewrite the table
+    // keys every later capture is built from.
+    cells: keys.map(key => ({ key: [...key],
       caller: { disposition: 'traffic', events: [event('to-plane', '{ "id":1 }\r\n'), event('from-plane', '{"result":{}}\n')] },
       upstream: { disposition: 'traffic', events: [event('from-plane', '{"id":1}'), event('to-plane', '{"result":{}}')] },
     })),
@@ -87,6 +89,8 @@ test('stale table, invalid provenance, malformed base64 and unknown fields fail 
     mutate(broken);
     assert.throws(() => validate(broken, table));
   }
+  // A mutated capture leaves the next one whole: it still covers the current table.
+  validate(capture(), table);
 });
 
 // These synthetic values exercise rejection/plumbing only; they are never a real baseline.
