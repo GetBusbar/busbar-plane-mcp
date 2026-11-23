@@ -783,11 +783,6 @@ impl Plane for Mcp {
         call.wall_ns = h.now_ns();
         call.now = call.wall_ns / 1_000_000_000;
         match req.route {
-            route::METADATA => {
-                let doc = self.protected_resource();
-                wire::respond(out, 200, "application/json", &doc)?;
-                return Ok(call);
-            }
             route::MCP | route::LINE => {}
             route::ADMIN_CONNECT | route::ADMIN_CHANGES | route::ADMIN_HEALTH => {
                 return self.admin_request(req, call, out);
@@ -1979,22 +1974,6 @@ impl Mcp {
         let body = crate::cold::unserved_body(status, text);
         call.answer(out, status, &body)?;
         Ok(call)
-    }
-
-    /// The RFC 9728 protected-resource document: the resource is the public URL's endpoint.
-    fn protected_resource(&self) -> Vec<u8> {
-        let resource = self.public_url.as_deref().map(|base| {
-            crate::cold::owned!(
-                "{}{}",
-                base.trim_end_matches('/'),
-                crate::tool_claims::DEFAULT_MOUNT
-            )
-        });
-        crate::cold::protected_resource_body(
-            resource.as_deref(),
-            &self.resource.authorization_servers,
-            &self.resource.scopes_supported,
-        )
     }
 
     /// The projection a hook screens a `tools/call` on: size facts and the conversation (`RQ_PROJECT`).

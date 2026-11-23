@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! WHAT THE PLANE DECLARES (IF §8.6 describe, MIN-3): the routes it serves (the discovery document, the
+//! WHAT THE PLANE DECLARES (IF §8.6 describe, MIN-3): the routes it serves (the
 //! endpoint's verbs, the task-run continuation, the stdio line carrier of §12.23 and the three trust
 //! verbs as `ROUTE_ADMIN` routes with their OpenAPI fragment), the methods it implements and the error
 //! numbers its failures may carry. Every row is data in core's vocabulary: no auth plugin, no carrier
@@ -16,7 +16,7 @@ use busbar_plugin_abi::records::{Pod, Writer as _};
 
 use crate::route_record::{self, Admission};
 use crate::statement::ADMIN_OPENAPI;
-use crate::tool_claims::{DEFAULT_METADATA, DEFAULT_MOUNT, TASK_RUN_MOUNT};
+use crate::tool_claims::{DEFAULT_MOUNT, TASK_RUN_MOUNT};
 
 /// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
 /// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
@@ -57,10 +57,7 @@ pub(crate) struct Route {
     pub id: u32,
     pub methods: u32,
     pub flags: u32,
-    /// The `RouteRec.auth` word: 0, because the caller class says who may call (D6). Only the
-    /// discovery document still states its old public word beside its class: core serves a route
-    /// that no completion is bound to only under that word, so the RFC 9728 document stays served
-    /// until core serves a `CALLER_ANYONE` route unbound (E01 phase 2).
+    /// The legacy `RouteRec.auth` word is zero; core uses the caller class.
     pub auth: u32,
     /// `D_ROUTE_CALLER` (D6): `CALLER_HOLDER` (a verified credential holder; an operator on a
     /// `ROUTE_ADMIN` route) or `CALLER_ANYONE`. How the caller is verified is core's binding of the
@@ -73,8 +70,7 @@ pub(crate) struct Route {
 
 /// The route ids, one per surface (what `request` and `admin` switch on).
 pub(crate) mod id {
-    /// The OAuth protected-resource discovery document (open).
-    pub const METADATA: u32 = 1;
+    // Id 1 is retired; core owns discovery. Live ids must not be renumbered.
     /// The MCP endpoint: POST (a message), GET (the event stream), DELETE (end the session).
     pub const MCP: u32 = 2;
     /// Where a task's continuation arrives.
@@ -120,30 +116,12 @@ pub(crate) fn session_ceiling_item() -> Option<Vec<u8>> {
     SESSION_CEILING_S.map(|seconds| seconds.to_le_bytes().to_vec())
 }
 
-/// The challenge the MCP authorization specification requires on a 401: where the protected
-/// resource's metadata is (RFC 9728). Core writes this instance's public URL in at mount.
-pub(crate) const CHALLENGE: &str =
-    "Bearer resource_metadata=\"{public_url}/.well-known/oauth-protected-resource/mcp\"";
-
-/// A caller's MCP traffic: core's walk judges the server a call names against the key under
-/// `mcp_server`, a unit is opened, and the session it runs in is the caller's own, so the route is
-/// not served to a subject its callers share. Its 401 carries the specification's challenge.
-const SESSION: Admission = Admission::walk(KIND_SERVER)
-    .distinct()
-    .challenged(CHALLENGE);
+/// A caller's MCP traffic walks the server grant with a unit and keeps each caller's
+/// session distinct. Core supplies the authentication challenge.
+const SESSION: Admission = Admission::walk(KIND_SERVER).distinct();
 
 /// The routes, in id order.
 pub(crate) const ROUTES: &[Route] = &[
-    Route {
-        id: id::METADATA,
-        methods: GET,
-        flags: 0,
-        auth: plane::AUTH_PUBLIC,
-        caller: plane::CALLER_ANYONE,
-        path: DEFAULT_METADATA,
-        // RFC 9728 metadata is public by definition: nobody is verified, nothing is judged.
-        admission: Admission::free(),
-    },
     Route {
         id: id::MCP,
         methods: GET | POST | DELETE,
