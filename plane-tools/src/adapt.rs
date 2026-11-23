@@ -21,25 +21,26 @@
 //! writing them to a connection is the caller's.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use busbar_contract::spans::{members, Span};
 use serde::Serialize;
 
 use crate::codec::wire_json::{each_member, member, Part};
-use crate::codec::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION, PROTOCOL_VERSION};
+#[cfg(test)]
+use crate::codec::META_CLIENT_CAPABILITIES;
+use crate::codec::META_PROTOCOL_VERSION;
 use crate::raw::Raw;
 use crate::revision::Revision;
 
 /// The method that opens a session.
-pub const METHOD_INITIALIZE: &str = "initialize";
+pub use crate::registry::METHOD_INITIALIZE;
 /// The notification that completes the opening.
-pub const METHOD_INITIALIZED: &str = "notifications/initialized";
+pub use crate::registry::METHOD_INITIALIZED;
 /// The liveness request every session revision defines.
 pub const METHOD_PING: &str = "ping";
 /// The response header that names a session, and the request header that carries it back.
-pub const H_SESSION_ID: &str = "mcp-session-id";
+pub use crate::registry::H_SESSION_ID;
 /// The query member the `2024-11-05` message address carries the session in.
 pub(crate) const QUERY_SESSION_ID: &str = "sessionId";
 
@@ -149,25 +150,7 @@ pub fn session_method(method: Option<&str>, has_id: bool) -> SessionMethod {
 /// `None` for a message with no string `method` or a `params` (or `_meta`) that is no object.
 #[must_use]
 pub fn raise(message: &Raw) -> Option<Raw> {
-    let doc = message.as_bytes();
-    crate::codec::wire_json::text(doc, member(doc, 0, "method")?)?;
-    let mut top = Part::object_of(doc)?;
-    let mut params = match top.remove("params") {
-        Some(Part::Written(written)) => Part::object_of(written)?,
-        _ => BTreeMap::new(),
-    };
-    let mut meta = match params.remove("_meta") {
-        Some(Part::Written(written)) => Part::object_of(written)?,
-        _ => BTreeMap::new(),
-    };
-    meta.insert(
-        Cow::Borrowed(META_PROTOCOL_VERSION),
-        Part::Text(PROTOCOL_VERSION),
-    );
-    meta.insert(Cow::Borrowed(META_CLIENT_CAPABILITIES), Part::empty());
-    params.insert(Cow::Borrowed("_meta"), Part::Object(meta));
-    top.insert(Cow::Borrowed("params"), Part::Object(params));
-    Some(Raw::of(&Part::Object(top)))
+    Raw::built(|out| crate::registry::raise_session_request(message.as_bytes(), out)).ok()
 }
 
 /// How deep a chain of `properties` the annotation walk follows. A pinned schema is the operator's,

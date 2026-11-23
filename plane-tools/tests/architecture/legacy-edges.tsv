@@ -15,7 +15,6 @@ catalogue.rs	codec
 checks.rs	codec
 child.rs	client::peer
 child.rs	codec
-client/compat.rs	adapt
 client/compat.rs	client::jsonrpc
 client/compat.rs	codec
 client/jsonrpc.rs	codec

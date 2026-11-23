@@ -232,3 +232,47 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+/// Request or notification facts, independent of the session carrier.
+#[derive(Debug)]
+pub struct Request<'a> {
+    /// Correlation id; absent on notifications.
+    pub id: Option<Json<'a>>,
+    /// Operation name, including extension operations unknown to this plane.
+    pub method: Cow<'a, str>,
+    /// Parameters, absent when the caller omitted them.
+    pub parameters: Option<Parameters<'a>>,
+    /// Envelope members such as the JSON-RPC version.
+    pub extensions: Extensions<'a>,
+}
+
+/// Request parameters with transport-independent metadata separated from application data.
+#[derive(Debug, Default)]
+pub struct Parameters<'a> {
+    /// Explicit metadata, including an explicitly empty object.
+    pub metadata: Option<Metadata<'a>>,
+    /// Method-specific members. Tool arguments and schemas remain application-owned JSON.
+    pub members: Extensions<'a>,
+}
+
+/// Per-operation facts that a session revision holds in its negotiated session instead.
+#[derive(Debug, Default)]
+pub struct RequestMetadata<'a> {
+    /// Revision declared by a stateless request.
+    pub revision: Option<Cow<'a, str>>,
+    /// Caller capability declaration; distinct from its absence.
+    pub capabilities: Option<Json<'a>>,
+    /// Progress correlation value, including an explicit null.
+    pub progress: Option<Json<'a>>,
+    /// Metadata unrelated to revision negotiation.
+    pub extensions: Extensions<'a>,
+}
+
+/// Metadata read at the protocol boundary, retaining malformed input for the normal refusal path.
+#[derive(Debug)]
+pub enum Metadata<'a> {
+    /// Recognized per-operation facts.
+    Fields(RequestMetadata<'a>),
+    /// A non-object member, which the request validator will refuse.
+    Malformed(Json<'a>),
+}
