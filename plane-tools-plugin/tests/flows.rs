@@ -2125,3 +2125,94 @@ fn progress_j_a_session_caller_and_a_task_get_none() {
     assert!(!task_answer.contains("notifications/progress"));
     runner.end(&mut core);
 }
+
+/// OUTPUT-GATE-S3: the actual port answers a gated call with the result IR beside its client bytes.
+#[test]
+fn output_gate_tool_result_is_stated() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("output-node");
+    let who = identity("alice");
+    let heads = headers();
+    let req = PlaneIn {
+        route: ROUTE_MCP,
+        flags: p::RQ_OUTPUT,
+        auth: AUTH_PRINCIPAL,
+        method: "POST",
+        path: "/mcp",
+        query: "",
+        headers: &heads,
+        identity: &who,
+        request_id: 1,
+        carrier: 0,
+        work: "",
+        ticket_record: &[],
+    };
+    let body = tools_call("fs_read_file", json!({}), json!({}), json!({}));
+    let mut told = Told::default();
+    let mut session = node
+        .request(&req, &body, &mut |out| told.take(out))
+        .unwrap();
+    core.settle(&*node, &mut session, "alice", &mut told);
+    let mut flight = Flight {
+        port: Arc::clone(&node),
+        session: Some(session),
+        subject: "alice".into(),
+        told,
+    };
+    flight.upstream(&mut core);
+    let result = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"secret"}],"structuredContent":{"account":42}}}"#;
+    let mut head = Reply::new();
+    encode_upstream_head(&mut head, 200, &[], None, None).unwrap();
+    let mut output = Vec::new();
+    for (flags, bytes) in [
+        (p::P_HEAD, head.as_bytes()),
+        (p::P_BODY, &result[..]),
+        (p::P_END, &[][..]),
+    ] {
+        node.piece(
+            flight.session(),
+            p::FROM_UPSTREAM,
+            0,
+            flags,
+            bytes,
+            &mut |item| {
+                if let PlaneOut::Output {
+                    content_type,
+                    bytes,
+                } = item
+                {
+                    assert_eq!(content_type, "tool-result-json-seq");
+                    output.extend_from_slice(bytes);
+                }
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(output.first(), Some(&0x1e));
+    assert_eq!(output.last(), Some(&b'\n'));
+    let doc: Value = busbar_contract::json::parse(&output[1..output.len() - 1]).unwrap();
+    assert_eq!(doc["result"]["content"][0]["text"], "secret");
+    assert_eq!(doc["result"]["structuredContent"]["account"], 42);
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        403,
+        busbar_plugin_abi::fail::refused::R_POLICY,
+        "blocked",
+    )
+    .unwrap();
+    refusal.put(p::tag::BODY, &body).unwrap();
+    let mut rendered = Vec::new();
+    node.render(&req, p::RENDER_REFUSAL, refusal.as_bytes(), &mut |item| {
+        if let PlaneOut::Body(bytes) = item {
+            rendered.extend_from_slice(bytes);
+        }
+    })
+    .unwrap();
+    let error: Value = busbar_contract::json::parse(&rendered).unwrap();
+    assert_eq!(error["id"], 1);
+    assert_eq!(error["error"]["code"], -32000);
+    assert_eq!(error["error"]["data"]["reason"], "hook_rejected");
+    flight.end(&mut core);
+}
