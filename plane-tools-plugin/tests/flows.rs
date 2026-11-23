@@ -115,6 +115,13 @@ fn ops_of(ops: Records<'_>) -> Vec<Op> {
     owned
 }
 
+/// The member and tools in a SIGHT sent to the trust book.
+struct Sighting {
+    party: String,
+    has_catalog: bool,
+    items: Vec<String>,
+}
+
 /// What one answer (a request, an upstream, a piece or an end) told core to do, owned.
 #[derive(Default)]
 struct Told {
@@ -130,7 +137,8 @@ struct Told {
     judges: Vec<(u32, String)>,
     /// Every JUDGE the plane stated, answered or not.
     judged: usize,
-    trusts: Vec<(u32, String, Option<String>)>,
+    sightings: Vec<Sighting>,
+    trusts: Vec<(u32, u32, String, Option<String>)>,
     commits: Vec<(u32, Vec<Op>)>,
     exchanges: Vec<u32>,
     detached: bool,
@@ -176,10 +184,31 @@ impl Told {
                 self.judged += 1;
                 self.judges.push((check, dest.to_owned()));
             }
+            PlaneOut::Sight {
+                party,
+                catalog,
+                items,
+            } => self.sightings.push(Sighting {
+                party: party.to_owned(),
+                has_catalog: catalog.is_some(),
+                items: items
+                    .map(|record| {
+                        let record = record.expect("a sighting item record");
+                        assert_eq!(record.tag, p::tag::TR_ITEM);
+                        let (name, digest) = record.pair().expect("a sighting item pair");
+                        assert_eq!(digest.len(), 32, "a tool digest is SHA-256");
+                        name.to_owned()
+                    })
+                    .collect(),
+            }),
             PlaneOut::Trust {
-                check, party, item, ..
+                check,
+                op,
+                party,
+                item,
             } => self.trusts.push((
                 check,
+                op,
                 party.to_owned(),
                 item.map(|(name, _)| name.to_owned()),
             )),
@@ -224,6 +253,7 @@ impl Told {
         self.entitles.extend(next.entitles);
         self.judges.extend(next.judges);
         self.judged += next.judged;
+        self.sightings.extend(next.sightings);
         self.trusts.extend(next.trusts);
         self.commits.extend(next.commits);
         self.exchanges.extend(next.exchanges);
@@ -470,7 +500,7 @@ impl Core {
             let answers: Vec<TrustAnswer<'_>> = told
                 .trusts
                 .iter()
-                .map(|(check, party, item)| TrustAnswer {
+                .map(|(check, _, party, item)| TrustAnswer {
                     check: *check,
                     verdict: item
                         .as_ref()
@@ -716,20 +746,27 @@ impl Flight {
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
         for (flags, bytes) in steps {
-            let mut told = Told::default();
-            port.piece(
-                self.session(),
-                p::FROM_UPSTREAM,
-                exchange,
-                flags,
-                &bytes,
-                &mut |out| told.take(out),
-            )
-            .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
+            let mut told = self.upstream_piece(exchange, flags, &bytes);
             core.settle(&*port, self.session(), &subject, &mut told);
             all.absorb(told);
         }
         all
+    }
+
+    /// A single upstream piece, holding the plane's intents until core is ready to answer them.
+    fn upstream_piece(&mut self, exchange: u32, flags: u32, bytes: &[u8]) -> Told {
+        let port = Arc::clone(&self.port);
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_UPSTREAM,
+            exchange,
+            flags,
+            bytes,
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
+        told
     }
 
     /// Core attached the CHANNEL the plane asked for: the member's child (its generation 1) at `slot`, a fresh
@@ -1251,9 +1288,32 @@ fn an_unsighted_servers_first_call_sights_it_then_is_judged_then_sent() {
         .insert(unsighted.clone(), p::DISTRUST_UNSIGHTED);
     let node = core.node("node-a");
     let mut flight = unsighted_call(&mut core, &node);
-    // The trust book holds the sighting the plane is about to state: the tool now serves.
-    core.distrust.remove(&unsighted);
-    flight.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+    flight.feed(&mut core, 0, 200, &[FS_TOOLS], false);
+    let mut listed = flight.upstream_piece(0, p::P_END, &[]);
+    let [sighting] = listed.sightings.as_slice() else {
+        panic!("the completed look reports one sighting");
+    };
+    assert_eq!(sighting.party, unsighted.0);
+    assert!(sighting.has_catalog);
+    assert_eq!(sighting.items, [unsighted.1.as_str()]);
+    assert!(matches!(
+        listed.trusts.as_slice(),
+        [(_, p::TRUST_SERVES, party, Some(tool))] if (party, tool) == (&unsighted.0, &unsighted.1)
+    ));
+    assert!(flight.told.exchanges.is_empty() && listed.exchanges.is_empty());
+    assert_eq!(flight.told.up_bodies.len(), 1, "only the list was sent");
+    assert!(
+        listed.up_bodies.is_empty(),
+        "the call waits for the verdict"
+    );
+
+    // Like core, record the sighting before answering trust requests from the same piece.
+    assert_eq!(
+        core.distrust.remove(&unsighted),
+        Some(p::DISTRUST_UNSIGHTED)
+    );
+    core.settle(&*node, flight.session(), "alice", &mut listed);
+    flight.told.absorb(listed);
     assert_eq!(
         flight.told.exchanges,
         [LOOK_CALL],
