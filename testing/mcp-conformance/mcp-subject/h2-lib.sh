@@ -100,27 +100,30 @@ h2_boot() {
   cat >"$dir/providers.yaml" <<'YAML'
 {}
 YAML
+  # The 1.6 shape, stamped like boot.sh's header: the plane's block is its section `tools:`, flat
+  # (the 1.6 binary refuses `mcp:`, the instance name, as a key, BUSBAR-9007); no `models:` (a 1.5
+  # section 1.6 refuses) and no `pools:` (the LLM plane's; this subject needs none, like boot.sh's
+  # header). Stamped, so the boot reads this file as written and never migrates it: the helpers
+  # below re-read it (apply body, rate-card validate).
   cat >"$dir/config.yaml" <<YAML
+config_version: 1
 listen: "127.0.0.1:${H2_DATA_PORT}"
 admin_listen: "127.0.0.1:${H2_ADMIN_PORT}"
 # A config names its store (Q-STORE = (B), THE DESIGN §4): the compiled-in RAM store.
 store: { module: memory }
 providers: {}
-models: {}
-pools: {}
 identity-providers:
   admin-tokens: { module: admin-tokens, token: { env: BUSBAR_ADMIN_TOKEN } }
 auth:
   chain: [keys]
   admin_auth: [admin-tokens]
   signing_key: { file: ${H2_SIGNING_KEY} }
-mcp:
+${groups_yaml}
+tools:
   canonical_uri: "${H2_CANON}"
   authorization_servers:
     - "http://127.0.0.1:${H2_ADMIN_PORT}"
   scopes_supported: ["mcp:tools:list", "mcp:tools:call"]
-${groups_yaml}
-tools:
   fees: { per_request: 1 }
 ${H2_RATE_CARD_YAML:-$H2_RATE_CARD_DEFAULT}
   probe:
