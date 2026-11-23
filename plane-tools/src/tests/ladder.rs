@@ -157,6 +157,32 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
 }
 
 #[test]
+fn an_initialize_event_is_used_when_a_notification_follows_it() {
+    let mut raw = b"data: ".to_vec();
+    raw.extend_from_slice(&offer("2025-06-18").raw);
+    raw.extend_from_slice(b"\n\ndata: ");
+    raw.extend_from_slice(
+        br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"Ready"}}"#,
+    );
+    raw.extend_from_slice(b"\n\n");
+    let answer = Answer {
+        status: 200,
+        raw,
+        sse: true,
+    };
+    let (mut ladder, _) = Ladder::start(template(), refused());
+    let Next::Send(note) = ladder.initialized(&answer, Some(SESSION)) else {
+        panic!("the initialize response carries a supported revision");
+    };
+    assert_eq!(note.exchange, exchange::INITIALIZED);
+    assert_eq!(field(&note.call, "mcp-session-id"), Some(SESSION));
+    assert_eq!(
+        field(&note.call, "mcp-protocol-version"),
+        Some("2025-06-18")
+    );
+}
+
+#[test]
 fn the_session_is_closed_before_the_answer_is_the_calls() {
     let (mut ladder, _) = Ladder::start(template(), refused());
     ladder.initialized(&offer("2025-11-25"), Some(SESSION));

@@ -11,7 +11,7 @@
 //! and the dial are core's on every one. Pure: it reads what each exchange answered and says what is sent
 //! next, or which answer is the call's.
 
-use crate::call::{last_sse_data, OutboundCall};
+use crate::call::{answer_body, OutboundCall};
 use crate::client::compat;
 use crate::client::jsonrpc::OutboundRequest;
 use crate::revision::{Revision, StepOutcome};
@@ -290,11 +290,7 @@ impl Ladder {
     /// `initialize` was answered (`session` = the `Mcp-Session-Id` its head carried): the member's
     /// revision when it is one this plane speaks, else the stateless answer is the call's.
     pub(crate) fn initialized(&mut self, answer: &Answer, session: Option<&str>) -> Next {
-        let body = if answer.sse {
-            last_sse_data(&answer.raw)
-        } else {
-            std::borrow::Cow::Borrowed(answer.raw.as_slice())
-        };
+        let body = answer_body(&answer.raw, answer.sse, &compat::INITIALIZE_ID);
         let offered = (200..300)
             .contains(&answer.status)
             .then(|| compat::offered_revision(&body))
