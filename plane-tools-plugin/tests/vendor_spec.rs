@@ -338,7 +338,7 @@ struct Told {
     cut: bool,
     channel: Option<u32>,
     /// The messages written to a stdio child, in order.
-    sent: Vec<Vec<u8>>,
+    sent: Vec<(u32, Vec<u8>)>,
     ups: Vec<Up>,
 }
 
@@ -382,7 +382,7 @@ impl Told {
             PlaneOut::Detach { .. } => self.detached = true,
             PlaneOut::UpCut => self.cut = true,
             PlaneOut::Channel { exchange, .. } => self.channel = Some(exchange),
-            PlaneOut::ExMsg { bytes, .. } => self.sent.push(bytes.to_vec()),
+            PlaneOut::ExMsg { flags, bytes, .. } => self.sent.push((flags, bytes.to_vec())),
             PlaneOut::UpNew { exchange, .. } => self.ups.push(Up {
                 exchange,
                 ..Up::default()
@@ -1398,7 +1398,7 @@ fn one_line(message: &[u8]) -> Value {
 }
 
 /// The child link opens with `initialize` alone, naming a revision the plane supports that defines it (the
-/// latest), and only after the child's answer writes `notifications/initialized`, then the call; every
+/// latest), and only after the child's answer writes `notifications/initialized`, then the verification list and approved call; every
 /// message is one line and an instance of the agreed revision's schema.
 #[test]
 fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() {
@@ -1439,7 +1439,7 @@ fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() 
         1,
         "initialize goes alone, before anything else"
     );
-    let greeting = one_line(&flight.told.sent[0]);
+    let greeting = one_line(&flight.told.sent[0].1);
     assert_eq!(greeting["method"], "initialize", "{greeting}");
     let asked = greeting["params"]["protocolVersion"]
         .as_str()
@@ -1460,10 +1460,24 @@ fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() 
         "serverInfo": {"name": "child", "version": "1"}}});
     conforms(&asked, "InitializeResult", &answer, &["result"]);
     flight.child(&mut core, &json::to_vec(&answer).expect("a document"));
-    assert_eq!(flight.told.sent.len(), 3, "the notification, then the call");
-    let initialized = one_line(&flight.told.sent[1]);
+    assert_eq!(
+        flight.told.sent.len(),
+        3,
+        "initialization is followed by the catalogue request"
+    );
+    let (flags, bytes) = &flight.told.sent[1];
+    assert_eq!(flags & p::MSG_ASK, 0, "the notification expects no reply");
+    let initialized = one_line(bytes);
     conforms(&asked, "InitializedNotification", &initialized, &[]);
-    let call = one_line(&flight.told.sent[2]);
+    let listing = one_line(&flight.told.sent[2].1);
+    conforms(&asked, "ListToolsRequest", &listing, &[]);
+    let listed = json!({"jsonrpc": "2.0", "id": listing["id"].clone(), "result": {
+        "tools": [{"name": "work", "inputSchema": {"type": "object"}}]
+    }});
+    conforms(&asked, "ListToolsResult", &listed, &["result"]);
+    flight.child(&mut core, &json::to_vec(&listed).expect("a catalogue"));
+    assert_eq!(flight.told.sent.len(), 4);
+    let call = one_line(&flight.told.sent[3].1);
     conforms(&asked, "CallToolRequest", &call, &[]);
     assert_eq!(call["params"]["name"], "work", "{call}");
     let reply = json!({"jsonrpc": "2.0", "id": call["id"].clone(),
