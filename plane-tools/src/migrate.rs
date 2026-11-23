@@ -481,7 +481,7 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
             upstream.insert("upstream_credentials", json!(credentials));
         }
 
-        let exchanges_token = def.contains_key(&"auth")
+        let exchanges_token = upstream.contains_key(&"auth")
             && legacy.effective_upstream_credentials(name)
                 != Some(busbar_contract::config::UpstreamCreds::Connection);
         for key in CORE_OWNED {
@@ -613,7 +613,7 @@ fn upstream_of(def: &Map) -> Map {
         up.insert("allow_private", private.clone());
     }
 
-    if let Some(auth) = def.get(&"auth") {
+    if let Some(auth) = def.get(&"auth").filter(|auth| !auth.is_null()) {
         up.insert("auth", auth.clone());
     }
     up
@@ -657,6 +657,32 @@ mod declared_tests {
                 Some(UpstreamCreds::Own)
             );
             assert_eq!(second.config, Some(written));
+        }
+    }
+
+    #[test]
+    fn null_legacy_auth_is_absent_from_the_migrated_registration() {
+        for auth in [json!(null), Value::from("files-auth")] {
+            let source = json!({"files": {
+                "url": "https://mcp.example/mcp",
+                "pin": {"mechanism": "unpinned"},
+                "auth": auth.clone(),
+            }});
+            let settled = settle(&json::to_vec(&source).expect("JSON")).expect("legacy");
+            let exchanges_token = !auth.is_null();
+            assert_eq!(
+                settled.section.servers["files"].exchanges_token,
+                exchanges_token
+            );
+
+            let written = settled.config.expect("CONFIG");
+            let config: Value = json::parse(&written).expect("JSON");
+            let registration = &config["servers"]["files"];
+            assert_eq!(registration.get("auth"), exchanges_token.then_some(&auth));
+            assert_eq!(
+                registration.get("exchanges_token").and_then(Value::as_bool),
+                exchanges_token.then_some(true)
+            );
         }
     }
 
