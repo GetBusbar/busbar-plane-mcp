@@ -34,15 +34,47 @@ fn the_data_routes_serve_the_mount_and_the_task_run_path() {
     assert_eq!(ROUTES.iter().find(|r| r.id == 1).map(|r| r.caller), None);
 }
 
-/// Core owns discovery; every plane route states its caller class without an auth word.
+/// Core owns discovery; every plane route is written by the SDK in the one legal shape: `D_ROUTE` with
+/// `RouteRec.auth` 0 and the path, `D_ROUTE_ADMISSION` (the record, then the walk kind), `D_ROUTE_CALLER`
+/// (the route's class), those three records and no other, in that order. No route states an auth mask.
 #[test]
-fn every_route_but_the_discovery_document_states_no_auth_word() {
+fn every_route_is_written_by_the_sdk_in_the_one_legal_shape() {
+    use busbar_plugin_abi::records::Records;
     for route in ROUTES {
-        let word = 0;
-        assert_eq!(route.auth, word, "{}", route.path);
+        let records = crate::describe::route_records(route)
+            .unwrap_or_else(|fault| panic!("{}: the load rules refuse it: {fault:?}", route.path));
+        let recs: Vec<_> = Records::new(records.as_bytes())
+            .map(|rec| rec.expect("framed"))
+            .collect();
+        assert_eq!(
+            recs.iter().map(|rec| rec.tag).collect::<Vec<_>>(),
+            [
+                plane::tag::D_ROUTE,
+                plane::tag::D_ROUTE_ADMISSION,
+                plane::tag::D_ROUTE_CALLER
+            ],
+            "{}",
+            route.path
+        );
+        let (head, path) = recs[0].pod_tail::<plane::RouteRec>().expect("RouteRec");
+        assert_eq!(head.route, route.id, "{}", route.path);
+        assert_eq!(head.methods, route.methods, "{}", route.path);
+        assert_eq!(head.flags, route.flags, "{}", route.path);
+        assert_eq!(head.auth, 0, "{}: no auth mask", route.path);
+        assert_eq!(path, route.path.as_bytes());
+        let (admission, kind) = recs[1]
+            .pod_tail::<route1::RouteAdmissionRec>()
+            .expect("RouteAdmissionRec");
+        assert_eq!(admission, route.admission.rec(route.id), "{}", route.path);
+        assert_eq!(kind, route.admission.walk_kind().as_bytes());
+        let (caller, tail) = recs[2]
+            .pod_tail::<plane::RouteCallerRec>()
+            .expect("RouteCallerRec");
+        assert_eq!(caller.route, route.id, "{}", route.path);
+        assert_eq!(caller.class, route.caller, "{}", route.path);
+        assert!(tail.is_empty(), "{}", route.path);
     }
 }
-
 /// MCP traffic stays a principal's and trust verbs stay an operator's.
 #[test]
 fn every_route_states_the_caller_class_its_old_word_meant() {
@@ -60,10 +92,6 @@ fn every_route_states_the_caller_class_its_old_word_meant() {
             "{}",
             route.path
         );
-        let body = crate::describe::caller_item(route);
-        assert_eq!(body.len(), 8, "{}", route.path);
-        assert_eq!(&body[..4], &route.id.to_le_bytes());
-        assert_eq!(&body[4..], &class.to_le_bytes());
     }
     assert_eq!(
         ROUTES.iter().map(|route| route.id).collect::<Vec<_>>(),
@@ -192,12 +220,10 @@ fn every_route_states_a_record_that_fits_it() {
             assert_eq!(admission.scope, Scope::Walk(KIND_SERVER), "{}", route.path);
             assert_eq!(admission.money, Money::Unit, "{}", route.path);
             assert_eq!(admission.callers, Callers::Distinct, "{}", route.path);
-            assert_eq!(admission.challenge, None, "{}", route.path);
         } else {
             assert_eq!(admission.scope, Scope::None, "{}", route.path);
             assert_eq!(admission.money, Money::None, "{}", route.path);
             assert_eq!(admission.callers, Callers::Shared, "{}", route.path);
-            assert_eq!(admission.challenge, None, "{}", route.path);
         }
     }
     assert_eq!(ROUTES.len(), 6);
