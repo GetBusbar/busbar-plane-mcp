@@ -1752,6 +1752,10 @@ mod reported;
 #[test]
 fn incomplete_sse_events_are_discarded_and_bare_data_is_a_field() {
     assert!(event_stream_data("data: unfinished\n").is_empty());
+    let stream = String::from("data\n\n");
+    let bare = event_stream_events(&stream).last();
+    assert_eq!(bare.as_deref(), Some(""));
+    assert!(matches!(Found::of(&stream, bare), Found::Nothing));
     assert_eq!(
         event_stream_data("data: one\ndata\ndata: two\n\n"),
         vec!["one\n\ntwo"]
