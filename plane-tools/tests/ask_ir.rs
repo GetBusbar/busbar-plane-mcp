@@ -1,7 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_plane_tools::registry::{self, Revision};
+use busbar_plane_tools::{
+    ir::{Completion, Error},
+    registry::{self, Revision},
+};
+
+#[test]
+fn completion_distinguishes_absent_and_malformed_discriminators() {
+    let revision = Revision::R2026_07_28;
+    let legacy = registry::read_result(revision, br#"{}"#).unwrap();
+    assert_eq!(legacy.completion, Completion::Complete);
+    assert!(!legacy.explicit_completion);
+    let typed = registry::read_result(revision, br#"{"resultType":"complete"}"#).unwrap();
+    assert_eq!(typed.completion, Completion::Complete);
+    assert!(typed.explicit_completion);
+    for body in [br#"{"resultType":null}"#.as_slice(), br#"{"type":7}"#] {
+        assert_eq!(
+            registry::read_result(revision, body).unwrap_err(),
+            Error("resultType")
+        );
+    }
+    let ask = registry::read_result(
+        revision,
+        br#"{"resultType":"complete","type":"input_required"}"#,
+    )
+    .unwrap();
+    assert_eq!(ask.completion, Completion::InputRequired);
+}
 
 #[test]
 fn malformed_elicitation_is_refused_before_it_can_be_written() {
