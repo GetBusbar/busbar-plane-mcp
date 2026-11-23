@@ -954,7 +954,8 @@ impl Task {
     }
 
     /// The answers held on one side (`relay`: the upstream's, else its own) with those of `responses` (an
-    /// object as written) that name an ask still open added, an answer to a held key replacing it.
+    /// object as written) that name an ask still open. On the current park's side, previously accepted
+    /// answers keep their values.
     #[must_use]
     pub fn answered(&self, relay: bool, responses: &Raw) -> Raw {
         let held = if relay { &self.relayed } else { &self.own };
@@ -1358,8 +1359,8 @@ pub(crate) fn plan_update(
     let new_keys = accepted().filter(|(k, _)| !held.contains_key(*k)).count();
     if held.len() + new_keys > MAX_TASK_ANSWERS {
         return Ok(Update::Refused(crate::cold::owned!(
-            "this task already holds {} answer keys, the most one task retains. `inputResponses` may \
-             still update any of its existing keys, but adding a new one past that ceiling is refused.",
+            "This task already holds {} answers. Adding the requested answers would exceed the limit of \
+             {MAX_TASK_ANSWERS} distinct keys. Previously accepted answers remain in place.",
             held.len()
         )));
     }
