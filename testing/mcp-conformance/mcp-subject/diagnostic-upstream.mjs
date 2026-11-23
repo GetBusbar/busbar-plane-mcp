@@ -435,7 +435,10 @@ const SUBSETS = {
 };
 
 function toolListFor(url) {
-  const m = /^\/mcp\/([a-z_]+)(?:\?|$)/.exec(url || "");
+  // Core joins the plane's root path onto the registered endpoint. Both the
+  // operator's direct listing and that /mcp/<server>/ request address the same
+  // fixture registration, never the aggregate catalogue at /mcp.
+  const m = /^\/mcp\/([a-z_]+)\/?(?:\?|$)/.exec(url || "");
   const subset = m && SUBSETS[m[1]];
   if (!subset) return TOOL_LIST;
   return TOOL_LIST.filter((t) => subset.includes(t.name));
