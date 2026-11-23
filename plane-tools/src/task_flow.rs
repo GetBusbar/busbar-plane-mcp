@@ -221,9 +221,17 @@ fn well_formed(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The host's wall clock in Unix milliseconds, as this op read it at its entry.
+/// The host's wall clock in Unix milliseconds, read at the entry of the current callback.
 fn wall_ms(s: &Call) -> u64 {
     s.wall_ns / 1_000_000
+}
+
+/// A runner transition cannot move the task's timestamp backwards, even if the host clock did.
+fn runner_transition(local: &Task, status: Status, callback_ms: u64) -> State {
+    let at = callback_ms
+        .max(local.state.at_ms)
+        .max(local.meta.created_ms);
+    local.state.moved(status, at)
 }
 
 /// A `-32602` refusal.
@@ -276,7 +284,7 @@ fn commit(
 /// last wrote. The caller is answered now if it has not been. The commit's answer ends the session
 /// ([`Mcp::task_settled`]).
 pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), Fail> {
-    let at = s.now.saturating_mul(1000);
+    let at = wall_ms(s);
     let Some(t) = s.task.as_mut() else {
         return Ok(());
     };
@@ -292,7 +300,7 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
     };
     let next = State {
         chunks,
-        ..local.state.moved(end.status(), at)
+        ..runner_transition(local, end.status(), at)
     };
     commit(out, &mut s.scratch, |w| {
         tasks::transition_ops(w, &t.id, &t.own, next)
@@ -305,7 +313,7 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
 /// PARK the task this session runs: the document's chunks, then the commit to `input_required` predicated on
 /// the state it last wrote. The session ends when the commit is answered.
 pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<(), Fail> {
-    let at = s.now.saturating_mul(1000);
+    let at = wall_ms(s);
     let Some(t) = s.task.as_mut() else {
         return Ok(());
     };
@@ -321,7 +329,7 @@ pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<
     };
     t.settling = true;
     tasks::store_park(out, &mut s.scratch, &t.id, local.state.gen, &bytes)?;
-    let next = local.state.moved(Status::InputRequired, at);
+    let next = runner_transition(local, Status::InputRequired, at);
     commit(out, &mut s.scratch, |w| {
         tasks::transition_ops(w, &t.id, &t.own, next)
     })?;
@@ -1050,6 +1058,34 @@ mod update_tests {
             assert_eq!(refusal.status, 400);
             assert_eq!(refusal.code, crate::codec::CODE_INVALID_PARAMS);
             assert_eq!(refusal.id, Some(Raw::of(&1)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod runner_clock_tests {
+    use super::*;
+
+    #[test]
+    fn runner_transitions_keep_callback_precision_and_the_held_timestamp_floor() {
+        let created_ms = 1_250;
+        let meta = Meta {
+            created_ms,
+            digest: String::new(),
+        };
+        let running = Task::new("t", State::working(2, 1_600), meta.clone());
+        for status in [Status::InputRequired, Status::Completed, Status::Failed] {
+            let moved = runner_transition(&running, status, 2_345);
+            assert_eq!(moved.status, status);
+            assert_eq!(moved.gen, 2);
+            assert_eq!(moved.at_ms, 2_345);
+
+            let clock_went_back = runner_transition(&running, status, 1_500);
+            assert_eq!(clock_went_back.at_ms, 1_600);
+
+            let older_state = Task::new("t", State::working(2, 1_000), meta.clone());
+            let moved = runner_transition(&older_state, status, 1_100);
+            assert_eq!(moved.at_ms, created_ms);
         }
     }
 }
