@@ -279,7 +279,11 @@ impl Core {
 
     /// One plane instance (a node).
     fn node(&self) -> Arc<dyn PlanePort> {
-        let spec = self.harness.spec("node-a", CONFIG);
+        self.node_with("node-a", CONFIG)
+    }
+
+    fn node_with(&self, name: &str, config: &[u8]) -> Arc<dyn PlanePort> {
+        let spec = self.harness.spec(name, config);
         self.harness
             .block_on(self.harness.registry().open_plane(
                 &spec,
@@ -1025,6 +1029,80 @@ fn tasks_a_a_declared_caller_gets_a_task_reads_it_receives_its_result_and_can_ca
     assert_eq!(
         find_str(&read.json(), "status").as_deref(),
         Some("cancelled")
+    );
+}
+
+#[test]
+fn completed_tasks_use_the_producing_members_apps_policy() {
+    const URI: &str = "ui://dashboard/index.html";
+    let tasks = json!({"extensions": {TASKS: {}}});
+    let text = json!({"type": "text", "text": "Dashboard ready", "uri": URI});
+    let result = json!({
+        "content": [text, {"type": "resource", "resource": {
+            "uri": URI, "mimeType": "text/html;profile=mcp-app", "text": "<p>Dashboard ready</p>"
+        }}],
+        "_meta": {"ui": {"resourceUri": URI}, "keep": true},
+        "structuredContent": {"ready": true},
+        "isError": false
+    });
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    core.grant("alice", &["mcp_server:app", "mcp_tool:app_slow"]);
+
+    let complete = |core: &mut Core, node: &Arc<dyn PlanePort>, tool: &str, member: &str| {
+        let call = tools_call(tool, json!({}), json!({}), tasks.clone());
+        let mut runner = Flight::open(core, node, "alice", &call);
+        assert!(runner.told.forward);
+        assert_eq!(runner.told.member.as_deref(), Some(member));
+        runner.upstream(core);
+        let upstream: Value =
+            busbar_contract::json::parse(runner.told.up_bodies.last().expect("the upstream call"))
+                .unwrap();
+        let body = busbar_contract::json::to_vec(
+            &json!({"jsonrpc": "2.0", "id": upstream["id"], "result": result}),
+        )
+        .unwrap();
+        runner.feed(core, 200, &[body.as_slice()], true);
+        let ack = runner.end(core);
+        assert_eq!(ack.status, Some(200), "{}", ack.json());
+        find_str(&ack.json(), "taskId").expect("a CreateTaskResult")
+    };
+    let get = |core: &mut Core, node: &Arc<dyn PlanePort>, task: &str| {
+        let body = message("tasks/get", json!({"taskId": task}), tasks.clone());
+        let read = one(core, node, "alice", &body, None);
+        assert_eq!(read.status, Some(200), "{}", read.json());
+        let read = read.json();
+        assert_eq!(read["result"]["status"], "completed");
+        read["result"]["result"].clone()
+    };
+
+    let default = core.node();
+    let prior = complete(&mut core, &default, "fs_slow", "fs");
+    assert_eq!(get(&mut core, &default, &prior), result);
+
+    let mut config: Value = busbar_contract::json::parse(CONFIG).unwrap();
+    config["servers"]["app"] = json!({
+        "core_upstream": true,
+        "pin": {"mechanism": "unpinned"},
+        "upstream_credentials": "connection",
+        "apps": {"enabled": true, "resources": {URI: {"ui": {}}}},
+        "tools_allow": {"slow": {"schema_hash": "sha256:dd", "task_support": "optional"}}
+    });
+    let config = busbar_contract::json::to_vec(&config).unwrap();
+    let mixed = core.node_with("node-mixed", &config);
+    let ordinary = complete(&mut core, &mixed, "fs_slow", "fs");
+    let apps = complete(&mut core, &mixed, "app_slow", "app");
+    // The previous record has no producer policy and keeps its stored result on a mixed node.
+    assert_eq!(get(&mut core, &mixed, &prior), result);
+    assert_eq!(get(&mut core, &mixed, &ordinary), result);
+    assert_eq!(
+        get(&mut core, &mixed, &apps),
+        json!({
+            "content": [text],
+            "_meta": {"keep": true},
+            "structuredContent": {"ready": true},
+            "isError": false
+        })
     );
 }
 

@@ -294,13 +294,20 @@ fn a_caller_without_the_extension_sees_no_ui_metadata_and_no_mapping_is_made() {
 
 #[test]
 fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
-    let cfg = enabled_cfg();
+    let mut cfg = enabled_cfg();
+    let ui = json!({"prefersBorder": true});
+    cfg.resources.get_mut(ORIGINAL).unwrap().ui = crate::raw::Raw::of(&ui);
+    let html = "<p>Hi, 雪</p>\r\n";
+    let resource = json!({
+        "uri": ORIGINAL, "mimeType": MIME, "text": html,
+        "_meta": {"ui": ui, "upstream": "kept"}
+    });
     let reply = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
     "_meta": {"ui": {"resourceUri": ORIGINAL}},
     "content": [
         {"type": "text", "text": "ui://dashboard/index.html stays text"},
         {"type": "resource_link", "uri": ORIGINAL},
-        {"type": "resource", "resource": {"uri": ORIGINAL, "text": "x"}}
+        {"type": "resource", "resource": resource, "annotations": {"audience": ["user"]}}
     ]}}))
     .unwrap();
     let session = session("0123456789abcdef0123456789abcdef");
@@ -314,8 +321,28 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
         "ui://dashboard/index.html stays text"
     );
     assert_eq!(doc["result"]["content"][1]["uri"], uri);
-    assert_eq!(doc["result"]["content"][2]["resource"]["uri"], uri);
+    let embedded = &doc["result"]["content"][2];
+    assert_eq!(embedded["annotations"], json!({"audience": ["user"]}));
+    let served = &embedded["resource"];
+    assert_eq!(served["uri"], uri);
+    assert_eq!(served["text"].as_str().unwrap().as_bytes(), html.as_bytes());
+    assert_eq!(served["_meta"]["ui"], ui);
+    assert_eq!(served["_meta"]["upstream"], "kept");
+    assert_eq!(served["_meta"]["io.busbar/mutable"], true);
     assert_eq!(done.mappings.len(), 1, "one resource, one record");
+
+    let read = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 4,
+        "result": {"contents": [resource]}}))
+    .unwrap();
+    let read = finish_read(&read, false, &4, &mapping(), &uri, &cfg).unwrap();
+    let read: Value = busbar_contract::json::parse(&read).unwrap();
+    assert_eq!(served, &read["result"]["contents"][0]);
+
+    cfg.max_resource_bytes = html.len() - 1;
+    assert_eq!(
+        rewrite_reply(&reply, "files", "dash", &cfg, scope).unwrap_err(),
+        "UI resource needs exactly one bounded text or blob content"
+    );
 
     let stray = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
         "content": [{"type": "resource_link", "uri": "ui://other/x"}]}}))
@@ -333,17 +360,17 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
 #[test]
 fn a_caller_without_the_extension_gets_a_reply_with_the_ui_stripped() {
     let cfg = enabled_cfg();
+    let ordinary = json!({"type": "text", "text": "Dashboard ready", "uri": ORIGINAL});
     let reply = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
-        "_meta": {"ui": {"resourceUri": ORIGINAL}, "ui/resourceUri": ORIGINAL, "keep": 1},
-        "content": [{"type": "text", "text": "hi"}, {"type": "resource_link", "uri": ORIGINAL}]}}))
+    "_meta": {"ui": {"resourceUri": ORIGINAL}, "ui/resourceUri": ORIGINAL, "keep": 1},
+    "content": [ordinary, {"type": "resource_link", "uri": ORIGINAL}, {
+        "type": "resource", "resource": {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>Hi</p>"}
+    }]}}))
     .unwrap();
     let done = rewrite_reply(&reply, "files", "dash", &cfg, scope(None)).unwrap();
     let doc: Value = busbar_contract::json::parse(&done.body).unwrap();
     assert_eq!(doc["result"]["_meta"], json!({"keep": 1}));
-    assert_eq!(
-        doc["result"]["content"],
-        json!([{"type": "text", "text": "hi"}])
-    );
+    assert_eq!(doc["result"]["content"], json!([ordinary]));
     assert!(done.mappings.is_empty());
 }
 
@@ -647,7 +674,7 @@ mod reference {
 }
 
 #[test]
-fn the_byte_rewriters_answer_as_the_tree_rewriters_did() {
+fn unaffected_byte_rewrites_answer_as_the_tree_rewriters_did() {
     let cfg = enabled_cfg();
     let off = AppsCfg::default();
     let m = meta();
@@ -698,11 +725,11 @@ fn the_byte_rewriters_answer_as_the_tree_rewriters_did() {
         }
     }
     let replies = [
-        r#"{ "id":3, "result": { "content":[ {"type":"text","text":"ui://dashboard/index.html"}, {"type":"resource_link","uri":"ui://dashboard/index.html","name":"n"}, {"type":"resource","resource":{"uri":"ui://dashboard/index.html","text":"h"}}, {"type":"resource_link","uri":5}, {"type":"image","uri":"ui://dashboard/index.html"}, {"type":"resource","resource":5} ], "_meta":{"ui":{"resourceUri":"ui://dashboard/index.html"},"k":[1,2]}, "isError":false } }"#,
+        r#"{ "id":3, "result": { "content":[ {"type":"text","text":"ui://dashboard/index.html"}, {"type":"resource_link","uri":"ui://dashboard/index.html","name":"n"}, {"type":"resource","resource":{"uri":"https://docs.example/dashboard","text":"h"}}, {"type":"resource_link","uri":5}, {"type":"resource","resource":5} ], "_meta":{"ui":{"resourceUri":"ui://dashboard/index.html"},"k":[1,2]}, "isError":false } }"#,
         r#"{"result":{"_meta":{"ui/resourceUri":"ui://dashboard/index.html"}}}"#,
         r#"{"result":{"_meta":{"ui":{"resourceUri":"ui://other/x"}}}}"#,
         r#"{"result":{"content":[{"type":"resource_link","uri":"ui://other/x"}]}}"#,
-        r#"{"result":{"content":[{"uri":"ui://other/x"},{"resource":{"uri":"ui://dashboard/index.html"}},{"uri":3,"resource":{"uri":"ui://dashboard/index.html"}},{"type":"text"}]}}"#,
+        r#"{"result":{"content":[{"type":"text","uri":"https://docs.example/dashboard"},{"type":"text"}]}}"#,
         r#"{"result":{"content":"x","_meta":"y"}}"#,
         r#"{"result":{"_meta":{"ui":5}}}"#,
         r#"{"result":5}"#,

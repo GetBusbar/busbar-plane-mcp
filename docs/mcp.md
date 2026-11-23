@@ -300,6 +300,11 @@ The gateway does not execute HTML. Browser rendering, HTML interpretation and sa
 enforcement remain the host's responsibility. Protocol fixture coverage is not a claim of
 interoperability with an external rendering host.
 
+Stateless task results from an Apps-enabled member use the model projection when the task
+completes. Results from other members retain their ordinary tool content. Completed records
+written before this change carry no producer policy and are returned as stored until their
+five-minute terminal retention expires.
+
 ### Boot refusals: the `tools:` section
 
 All of these are checked by `validate_server` / `validate_endpoint`, which is called from **both** the config file's `Deserialize` and the admin write path, so the API refuses exactly what the file refuses (`tools_config.rs`).
