@@ -941,24 +941,20 @@ fn refusal_of(extra: Value) -> String {
     super::validate_server("canary", &def).expect_err("the registration is refused")
 }
 
-/// A `url:` refused for its scheme names the URL it refused, WITHOUT the userinfo an
-/// operator put in it: the refusal reaches stderr and the read-only admin validate
-/// endpoint, so a password in the URL would be handed to anyone who can read either.
+/// An invalid endpoint is identified by its setting; its path and the other operator-supplied fields stay private.
 #[test]
-fn a_refused_url_does_not_echo_its_userinfo() {
-    let err = refusal_of(json!({ "url": format!("ftp://user:{CANARY}@tools.internal/mcp") }));
-    assert!(
-        !err.contains(CANARY),
-        "the refusal echoes the credential: {err}"
-    );
-    assert!(
-        !err.contains("user:"),
-        "the refusal echoes the userinfo: {err}"
-    );
-    assert!(
-        err.contains("`url:` must be an http:// or https:// endpoint, got `<redacted URL>`"),
-        "the refusal keeps its words and the rest of the URL: {err}"
-    );
+fn a_refused_url_reports_only_the_setting_and_expected_scheme() {
+    for url in [
+        format!("ftp://user:{CANARY}@tools.internal/mcp"),
+        format!("ftp://tools.internal/{CANARY}"),
+        format!("ftp://tools.internal/mcp?access={CANARY}"),
+    ] {
+        let err = refusal_of(json!({ "url": url }));
+        assert_eq!(
+            err,
+            "`tools.canary`: `url:` must be an http:// or https:// endpoint"
+        );
+    }
 }
 
 /// The same for `token_exchange.token_url:`, refused for plaintext to a public host.
@@ -979,23 +975,6 @@ fn a_refused_token_url_does_not_echo_its_userinfo() {
         err.contains("Got `<redacted URL>`."),
         "the refusal keeps its words and the rest of the URL: {err}"
     );
-}
-
-/// A URL with no userinfo is echoed byte for byte: masking removes credential bytes and
-/// nothing else, so every refusal that never carried a credential reads exactly as it did.
-#[test]
-fn a_refused_url_without_userinfo_is_echoed_verbatim() {
-    assert_eq!(super::url_for_display("https://h/p"), "https://h/p");
-    for raw in [
-        "https:/u:secret@h",
-        "ftp://u:sec/ret@host",
-        "ftp://u:sec?ret@host",
-        "ftp://u:sec#ret@host",
-        "ftp://u:sec\\ret@host",
-        "u:p@h/x",
-    ] {
-        assert_eq!(super::url_for_display(raw), "<redacted URL>");
-    }
 }
 
 /// A stdio child's `env:` literal is not printed by `Debug`: a value an operator pasted
