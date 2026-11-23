@@ -849,7 +849,7 @@ fn validate_connection(
         };
     }
     if def.transport.is_some_and(ServerTransport::spawns_child)
-        || (!def.core_upstream && !secure_oauth_url(&def.url))
+        || ((!def.core_upstream || !def.url.is_empty()) && !secure_oauth_url(&def.url))
     {
         return Err(format!(
             "{at}: `upstream_credentials: connection` requires an HTTPS MCP endpoint"
