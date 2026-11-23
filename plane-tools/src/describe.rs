@@ -209,9 +209,11 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             flags: busbar_plugin_abi::records::FMT_CHECK_SETTLES,
             _r: 0,
         });
-    // Registration dial policy is consumed by core before the visible bag is bound. A caller's own upstream
-    // connection is core's too (`connect`): the plane asks for no list of the members bound to one.
-    d.upstream_path("/servers/*").public_url_path("/public_url");
+    // Core consumes each registration's dial and credential policy before the plane opens.
+    // Apps needs to know which members resolved to a caller-bound connection on this instance.
+    d.upstream_path("/servers/*")
+        .public_url_path("/public_url")
+        .caller_upstreams_path("/caller_upstreams");
     // Command environment references belong to core's registration settings after migration.
     // The one upstream dialect word: a `providers:` entry with `protocol: mcp` is this plane's, and an entry
     // stating no protocol is taken by it (a single-word plane). The plane names no auth concept: the entry's

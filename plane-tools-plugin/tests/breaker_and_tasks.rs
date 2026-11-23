@@ -301,11 +301,12 @@ impl Core {
 
     /// One plane instance (a node).
     fn node(&self) -> Arc<dyn PlanePort> {
-        self.node_with("node-a", CONFIG)
+        self.node_with("node-a", CONFIG, &[])
     }
 
-    fn node_with(&self, name: &str, config: &[u8]) -> Arc<dyn PlanePort> {
-        let spec = self.harness.spec(name, config);
+    fn node_with(&self, name: &str, config: &[u8], callers: &[Box<str>]) -> Arc<dyn PlanePort> {
+        let mut spec = self.harness.spec(name, config);
+        spec.caller_upstreams = callers;
         self.harness
             .block_on(self.harness.registry().open_plane(
                 &spec,
@@ -1321,12 +1322,11 @@ fn completed_tasks_use_the_producing_members_apps_policy() {
     config["servers"]["app"] = json!({
         "core_upstream": true,
         "pin": {"mechanism": "unpinned"},
-        "upstream_credentials": "connection",
         "apps": {"enabled": true, "resources": {URI: {"ui": {}}}},
         "tools_allow": {"slow": {"schema_hash": "sha256:dd", "task_support": "optional"}}
     });
     let config = busbar_contract::json::to_vec(&config).unwrap();
-    let mixed = core.node_with("node-mixed", &config);
+    let mixed = core.node_with("node-mixed", &config, &[Box::from("app")]);
     let ordinary = complete(&mut core, &mixed, "fs_slow", "fs");
     let apps = complete(&mut core, &mixed, "app_slow", "app");
     // The previous record has no producer policy and keeps its stored result on a mixed node.

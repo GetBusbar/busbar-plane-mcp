@@ -220,17 +220,78 @@ fn config() -> Vec<u8> {
       "kid": {"core_upstream": true, "transport": "stdio", "pin": {"mechanism": "unpinned"},
         "tools_allow": {"work": {"schema_hash": "sha256:ff", "input_schema": {"type": "object"}}}},
       "app": {
-        "url": "https://mcp.example/app",
+        "core_upstream": true,
         "pin": {"mechanism": "unpinned"},
-        "upstream_credentials": "connection",
-        "oauth": {"issuer": "https://issuer.test", "resource": "https://mcp.example/app", "client_id": "public",
-          "redirect_uri": "https://client.test/cb", "authorization_endpoint": "https://issuer.test/authorize",
-          "token_endpoint": "https://issuer.test/token"},
         "apps": {"enabled": true, "resources": {"ui://dash/index.html": {"ui": {
           "csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": true}}}},
         "tools_allow": {"view": {"schema_hash": apps_hash(), "input_schema": {"type": "object"},
           "meta": {"ui": {"resourceUri": "ui://dash/index.html"}}}}}}}))
     .expect("the configuration is written")
+}
+
+/// Core removes each member's endpoint, auth and credential override before binding the plane.
+#[test]
+fn apps_admission_uses_the_bindings_of_the_instance_being_checked_or_opened() {
+    let harness = Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).expect("MCP image");
+    let caller = [Box::<str>::from("files")];
+    for (instance, default, callers, expected) in [
+        ("member-only", None, caller.as_slice(), true),
+        ("own-default", Some("own"), &caller, true),
+        ("connection-default", Some("connection"), &[][..], false),
+        ("unbound", None, &[][..], false),
+    ] {
+        let mut visible = json!({"format": 2, "servers": {"files": {
+            "pin": {"mechanism":"unpinned"}, "apps": {"enabled":true}
+        }}});
+        if let Some(default) = default {
+            visible["upstream_credentials"] = json!(default);
+        }
+        let bytes = json::to_vec(&visible).unwrap();
+        let mut spec = harness.spec(instance, &bytes);
+        spec.caller_upstreams = callers;
+        assert_eq!(
+            harness.check_spec(&spec).is_ok(),
+            expected,
+            "{instance} check"
+        );
+        assert_eq!(
+            harness.open_spec(&spec).is_ok(),
+            expected,
+            "{instance} open"
+        );
+    }
+}
+
+#[test]
+fn a_resolved_caller_still_validates_the_authored_ownership_marker() {
+    let harness = Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).expect("MCP image");
+    let bytes = br#"{"format":2,"servers":{"files":{"core_upstream":"invalid","pin":{"mechanism":"unpinned"}}}}"#;
+    let callers = [Box::<str>::from("files")];
+    let mut spec = harness.spec("malformed-marker", bytes);
+    spec.caller_upstreams = &callers;
+    assert!(harness.check_spec(&spec).is_err());
+    assert!(harness.open_spec(&spec).is_err());
+}
+
+#[test]
+fn a_saved_caller_list_must_agree_with_the_current_host_binding() {
+    let harness = Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).expect("MCP image");
+    let bytes = br#"{"format":2,"caller_upstreams":["files"],"servers":{"files":{"core_upstream":true,"pin":{"mechanism":"unpinned"}}}}"#;
+    // Even with Apps disabled, the loader refuses a stale nonempty list before the plane reads it.
+    let spec = harness.spec("changed-binding", bytes);
+    let check = harness
+        .check_spec(&spec)
+        .expect_err("conflicting core value");
+    let open = harness
+        .open_spec(&spec)
+        .map(drop)
+        .expect_err("conflicting core value");
+    for error in [check, open] {
+        assert!(
+            format!("{error:?}").contains("core cannot write /caller_upstreams"),
+            "{error:?}"
+        );
+    }
 }
 
 /// The UI resource the `app` member declares, as it spells it.

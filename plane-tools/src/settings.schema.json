@@ -9,6 +9,7 @@
         "format": { "type": "integer" },
         "canonical_uri": { "type": "string" },
         "public_url": { "type": ["string", "null"] },
+        "caller_upstreams": { "$ref": "#/$defs/caller_upstreams" },
         "hooks": { "type": "array", "items": { "type": "string" } },
         "upstream_credentials": { "type": "string" },
         "resource": { "type": "object" },
@@ -24,6 +25,7 @@
     {
       "type": "object",
       "properties": {
+        "caller_upstreams": { "$ref": "#/$defs/caller_upstreams" },
         "tools": {
           "anyOf": [
             {
@@ -86,6 +88,12 @@
     }
   ],
   "$defs": {
+    "caller_upstreams": {
+      "description": "Core supplies this instance's resolved caller-bound member names before open and check.",
+      "type": "array",
+      "items": { "type": "string" },
+      "readOnly": true
+    },
     "endpoint": {
       "description": "The adopted 1.5.5 mcp: block (D_ADOPTS_ROOT mcp -> endpoint). canonical_uri becomes core's routes.<id>.audience.",
       "type": "object",
@@ -100,6 +108,8 @@
     "section": {
       "type": "object",
       "properties": {
+        "caller_upstreams": { "$ref": "#/$defs/caller_upstreams" },
+        "public_url": { "type": ["string", "null"] },
         "endpoint": {
           "$ref": "#/$defs/endpoint"
         },
@@ -162,7 +172,9 @@
             "enum": [
               "hooks",
               "upstream_credentials",
-              "pools"
+              "pools",
+              "caller_upstreams",
+              "public_url"
             ]
           },
           {
@@ -187,6 +199,8 @@
               "hooks": {},
               "upstream_credentials": {},
               "pools": {},
+              "caller_upstreams": {},
+              "public_url": {},
               "endpoint": {},
               "routes": {}
             },
@@ -214,6 +228,8 @@
               "hooks": {},
               "upstream_credentials": {},
               "pools": {},
+              "caller_upstreams": {},
+              "public_url": {},
               "endpoint": {},
               "routes": {}
             },
