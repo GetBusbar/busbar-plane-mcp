@@ -154,6 +154,8 @@ struct Told {
     demux: Option<(u64, u32)>,
     /// The bodies of the requests written to members (`UpBody`).
     up_bodies: Vec<Vec<u8>>,
+    /// Every EXPECT the plane stated beside a FORWARD: (class, amount, scale).
+    expects: Vec<(String, u64, u32)>,
     /// How many ATTEMPT records the plane stated.
     attempts: usize,
 }
@@ -216,6 +218,11 @@ impl Told {
             PlaneOut::Demux { slot, flags, .. } => self.demux = Some((slot, flags)),
             PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
             PlaneOut::Attempt { .. } => self.attempts += 1,
+            PlaneOut::Expect {
+                class,
+                amount,
+                scale,
+            } => self.expects.push((class.to_owned(), amount, scale)),
             _ => {}
         }
     }
@@ -248,6 +255,7 @@ impl Told {
         self.demux = next.demux.or(self.demux);
         self.up_bodies.extend(next.up_bodies);
         self.attempts += next.attempts;
+        self.expects.extend(next.expects);
     }
 
     fn wants_core(&self) -> bool {
@@ -2762,4 +2770,108 @@ fn output_gate_channel_refusal_ignores_late_result() {
     assert_eq!(late.status, None);
     assert!(!late.ended);
     flight.end(&mut core);
+}
+
+// ---- GENERIC UNITS: a tools/call states its expected tool call ----
+
+/// A budget on `tool_calls` reserves before the call goes out: the answer that FORWARDs a `tools/call` to
+/// its member states EXPECT `tool_calls` = 1 (scale 0; the loader accepts it only as `SRC_ESTIMATED` and
+/// only beside the FORWARD), once. A call that resumes busbar's own ask is forwarded the same way and
+/// expects the same.
+#[test]
+fn a_forwarded_tools_call_expects_one_tool_call() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call(
+        "fs_read_file",
+        json!({"url": "https://example.com/readme"}),
+        json!({}),
+        json!({}),
+    );
+    let told = one(
+        &mut core,
+        &node,
+        "alice",
+        &body,
+        Some(br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#),
+    );
+    assert!(told.forward);
+    assert_eq!(told.status, Some(200));
+    assert_eq!(told.expects, [("tool_calls".to_owned(), 1, 0)]);
+
+    // Busbar's own ask is answered here and states nothing; its redeemed retry goes out expecting one call.
+    let asked = one(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call(
+            "fs_confirm",
+            json!({}),
+            json!({}),
+            json!({"elicitation": {}}),
+        ),
+        None,
+    );
+    assert!(!asked.forward);
+    assert!(
+        asked.expects.is_empty(),
+        "an ask answered here expects no call"
+    );
+    let state = find_str(&asked.json(), "requestState").expect("a requestState");
+    let resumed = one(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call(
+            "fs_confirm",
+            json!({}),
+            json!({"requestState": state, "inputResponses": {"ok": {"action": "accept"}}}),
+            json!({"elicitation": {}}),
+        ),
+        Some(br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#),
+    );
+    assert!(resumed.forward);
+    assert_eq!(resumed.expects, [("tool_calls".to_owned(), 1, 0)]);
+}
+
+/// Nothing but a forwarded `tools/call` states an expectation: another method (a prompt rendered here), a call
+/// refused before it reached its member, and a call answered with busbar's own ask state no EXPECT.
+#[test]
+fn only_a_forwarded_tools_call_states_an_expectation() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    for body in [
+        message("prompts/get", json!({"name": "fs_greet"}), json!({})),
+        tools_call(
+            "fs_confirm",
+            json!({}),
+            json!({}),
+            json!({"elicitation": {}}),
+        ),
+    ] {
+        let told = one(&mut core, &node, "alice", &body, None);
+        assert!(
+            told.expects.is_empty(),
+            "{}: {:?}",
+            String::from_utf8_lossy(&body),
+            told.expects
+        );
+    }
+    core.refused.insert("10.0.0.5".to_owned());
+    let refused = one(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call(
+            "fs_read_file",
+            json!({"url": "http://10.0.0.5:8080/x"}),
+            json!({}),
+            json!({}),
+        ),
+        None,
+    );
+    assert!(!refused.forward);
+    assert!(refused.expects.is_empty(), "a refused call expects nothing");
 }

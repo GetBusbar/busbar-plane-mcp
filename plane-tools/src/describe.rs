@@ -297,13 +297,18 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
 }
 
+/// The class of one tool call: reported 1 when a request settles a call's answer, and expected 1 (EXPECT, on
+/// the FORWARD of every `tools/call` the plane sends to a member) so a budget on it can reserve.
+pub(crate) const CLASS_TOOL_CALLS: &str = "tool_calls";
+
 /// The usage classes this plane ledgers (D_USAGE_CLASS), each with its physical unit: one tool call, its bytes
 /// and the per-request fee, the three classes `usage` reports. Each is a unit in the one list, priced, limited
 /// and budgeted under its own name; no sum is declared. None states a finite `expected_units`: a request on the
 /// endpoint reports `tool_calls` only when it settles a call's answer (none for another method, an ask relayed
-/// to the caller, or a task run that does not complete), so its use per request is not known in advance.
+/// to the caller, or a task run that does not complete), so no default holds for every request. The request
+/// that forwards a `tools/call` states its own expectation instead (EXPECT `tool_calls` = 1).
 pub(crate) const USAGE_CLASSES: [(u32, &str); 3] = [
-    (plane::UNIT_COUNT, "tool_calls"),
+    (plane::UNIT_COUNT, CLASS_TOOL_CALLS),
     (plane::UNIT_BYTES, "bytes"),
     (plane::UNIT_COUNT, "per_request"),
 ];
