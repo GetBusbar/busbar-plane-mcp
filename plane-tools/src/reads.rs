@@ -215,7 +215,8 @@ impl Serialize for Messages<'_> {
 ///
 /// # Errors
 ///
-/// `400` + `-32602` when `params.name` is missing, is not a string, or exceeds the byte limit.
+/// `400` + `-32602` when `params.name` is missing, is not a string, or exceeds the byte limit,
+/// or when an exposed prompt's `params.arguments` is present and is not an object of strings.
 /// `404` + `-32602` when the prompt is absent or outside the caller's grants.
 pub fn prompt_named<'c>(
     catalogue: &'c Catalogue,
@@ -233,12 +234,28 @@ pub fn prompt_named<'c>(
         ));
     };
     check_selector(id, &name)?;
-    catalogue.prompt_for(admit, &name).ok_or_else(|| {
+    let prompt = catalogue.prompt_for(admit, &name).ok_or_else(|| {
         let message = crate::cold::fmt(format_args!(
             "`{name}` is not a prompt this server exposes."
         ));
         error(STATUS_NOT_FOUND, id, CODE_INVALID_PARAMS, message, None)
-    })
+    })?;
+    if let Some(args) = params.and_then(|p| member(p.as_bytes(), "arguments")) {
+        let mut all_strings = true;
+        let object = busbar_contract::spans::scan(args, 0, |m| {
+            all_strings &= args.get(m.value_start) == Some(&b'"');
+        });
+        if object.is_none() || !all_strings {
+            return Err(error(
+                crate::checks::STATUS,
+                id,
+                CODE_INVALID_PARAMS,
+                "`params.arguments` must be an object with string values.",
+                None,
+            ));
+        }
+    }
+    Ok(prompt)
 }
 
 /// `prompts/get`'s result. Members in byte order.
