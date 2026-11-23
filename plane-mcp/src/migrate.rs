@@ -937,7 +937,7 @@ mod injected_conversion_tests {
 #[cfg(test)]
 mod pin_grammar_tests {
     use super::core_spki_pin;
-    use busbar_contract::json::Value;
+    use busbar_contract::json::{JsonValueTrait as _, Value};
 
     const B64: &str = "uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
     const CORE: &str = "sha256:b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
