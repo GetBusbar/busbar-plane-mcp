@@ -19,10 +19,11 @@
 //! | key | value |
 //! |-----|-------|
 //! | `task/<id>` | [`State`]: status, generation, last update, result chunk count: exact, so a `PRED_EQUALS` on it is |
-//! | `task/<id>/meta` | [`Meta`]: created-at and the digest of the call it runs |
+//! | `task/<id>/meta` | [`Meta`]: created-at and the digest of the call it runs, retained with terminal state |
 //! | `task/<id>/lease` | present while a runner holds the task (ttl [`RUN_LEASE_MS`]) |
 //! | `task/<id>/run/<gen>` | the one-time run claim of generation `gen` (`PRED_ABSENT`) |
-//! | `task/<id>/r/<n>` | the terminal value, in chunks |
+//! | `task/<id>/layout` | the terminal result layout, absent on legacy records |
+//! | `task/<id>/r/!<n>` | the terminal value, in chunks committed with the state |
 //! | `task/<id>/q/<gen>/<n>` | the [`Park`] document of the park at `gen`, in chunks |
 //! | `task/<id>/a/<h>`, `task/<id>/x/<h>` | one answer to the task's own ask, or to its upstream's ask |
 //!
@@ -70,12 +71,16 @@ const RUN_CLAIM_TTL_MS: u64 = ACTIVE_TASK_ABANDON_MS + TASK_TTL_MS;
 /// stay parked on its caller, a human's answer included.
 pub const TASK_RELAY_TTL_SECS: u64 = ACTIVE_TASK_ABANDON_MS / 1000;
 
-/// The bytes of one record of a chunked value (a result, a park document).
+/// The bytes of one legacy result chunk, park chunk or answer record.
 pub const RESULT_CHUNK_BYTES: usize = 480;
 
 /// The most chunks one value is written in: a task whose result is longer settles `failed`, in words
 /// ([`kept_bytes`]), never held only in hand.
 pub const MAX_RESULT_CHUNKS: usize = 480;
+
+/// Terminal chunks share one COMMIT with the terminal state and fit its operation limit.
+const TERMINAL_CHUNK_BYTES: usize = 4_096;
+const TERMINAL_LAYOUT_MARKER: &[u8] = b"r1";
 
 /// How long a runner may go unheard from before another reader takes its task as left behind (the process
 /// running it gone): beyond its member's own timeout. Re-stored every third of it.
@@ -240,7 +245,6 @@ impl fmt::Display for Meta {
 
 impl Meta {
     /// The record's bytes ([`Meta`]'s `Display`): `m1|<created>|<digest>`.
-    #[cfg(test)]
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
         format!("{self}").into_bytes()
@@ -290,15 +294,6 @@ pub fn run_key(id: &str, gen: u64) -> String {
     format!("task/{id}/run/{gen}")
 }
 
-/// The key of chunk `n` of task `id`'s terminal value: ordered, so a listing reads them back in order.
-struct ChunkKey<'a>(&'a str, u32);
-
-impl fmt::Display for ChunkKey<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "task/{}/r/{:04}", self.0, self.1)
-    }
-}
-
 /// The key of chunk `n` of the park document of generation `gen`.
 struct ParkKey<'a>(&'a str, u64, u32);
 
@@ -333,7 +328,7 @@ impl fmt::Display for AnswerKey<'_> {
 #[cfg(test)]
 #[must_use]
 fn chunk_key(id: &str, n: u32) -> String {
-    format!("{}", ChunkKey(id, n))
+    format!("task/{id}/r/{n:04}")
 }
 
 /// [`ParkKey`] as a `String`.
@@ -402,20 +397,6 @@ pub fn document(value: &impl Serialize) -> Result<Vec<u8>, usize> {
         return Err(bytes.len());
     }
     Ok(bytes)
-}
-
-/// STORE the terminal document `bytes` of task `id` in chunks, in the caller's scope: the number of records.
-///
-/// # Errors
-///
-/// A record the host's buffer cannot take.
-pub(crate) fn store_result(
-    out: &mut Out<'_>,
-    buf: &mut Vec<u8>,
-    id: &str,
-    bytes: &[u8],
-) -> Result<u32, Fail> {
-    store_chunks(out, buf, bytes, |n| ChunkKey(id, n), TASK_TTL_MS / 1000)
 }
 
 /// STORE the park document `bytes` of generation `gen` of task `id` in chunks, in the caller's scope.
@@ -498,9 +479,105 @@ fn joined<'a>(mut chunks: impl Iterator<Item = &'a [u8]>) -> std::borrow::Cow<'a
     std::borrow::Cow::Owned(all)
 }
 
+/// The chunk layout selected by the terminal record's marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalLayout {
+    Legacy,
+    Atomic,
+}
+
+impl TerminalLayout {
+    pub(crate) fn from_records(state: &[u8], marker: Option<&[u8]>) -> Option<Self> {
+        // The numeric sign is accepted by older readers. It also prevents a missing marker from
+        // making an atomic publication look like a legacy record during a partial read.
+        let atomic = state.rsplit(|&byte| byte == b'.').next()?.starts_with(b"+");
+        match (atomic, marker) {
+            (false, None) => Some(Self::Legacy),
+            (true, Some(bytes)) if bytes == TERMINAL_LAYOUT_MARKER => Some(Self::Atomic),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lookup_prefix(self, id: &str) -> String {
+        let start = match self {
+            Self::Legacy => '0',
+            Self::Atomic => '!',
+        };
+        format!("task/{id}/r/{start}")
+    }
+
+    pub(crate) fn chunk_bytes(self) -> usize {
+        match self {
+            Self::Legacy => RESULT_CHUNK_BYTES,
+            Self::Atomic => TERMINAL_CHUNK_BYTES,
+        }
+    }
+
+    pub(crate) fn limit(self, state: State) -> Option<u32> {
+        let max = u32::try_from(kept_bytes().div_ceil(self.chunk_bytes())).ok()?;
+        (1..=max).contains(&state.chunks).then_some(state.chunks)
+    }
+
+    /// Read exactly the committed indices in the selected layout.
+    pub(crate) fn document<'a>(
+        self,
+        id: &str,
+        state: State,
+        hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Option<Raw> {
+        let expected = match state.status {
+            Status::Completed => "result",
+            Status::Failed => "error",
+            _ => return None,
+        };
+        let count = usize::try_from(self.limit(state)?).ok()?;
+        let prefix = self.lookup_prefix(id);
+        let digits = match self {
+            Self::Legacy => 3, // The lookup prefix includes the first zero.
+            Self::Atomic => 4,
+        };
+        let mut chunks = vec![None; count];
+        for (key, value) in hits {
+            let Some(suffix) = key.strip_prefix(prefix.as_bytes()) else {
+                continue;
+            };
+            if suffix.len() != digits || !suffix.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let index: usize = std::str::from_utf8(suffix).ok()?.parse().ok()?;
+            if let Some(chunk) = chunks.get_mut(index) {
+                if chunk.replace(value).is_some() {
+                    return None;
+                }
+            }
+        }
+        let chunk_bytes = self.chunk_bytes();
+        let mut document = Vec::with_capacity((count * chunk_bytes).min(kept_bytes()));
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let chunk = chunk?;
+            let remaining = kept_bytes() - document.len();
+            if chunk.is_empty()
+                || chunk.len() > chunk_bytes.min(remaining)
+                || (index + 1 < count && chunk.len() != chunk_bytes)
+            {
+                return None;
+            }
+            document.extend_from_slice(chunk);
+        }
+        let object = busbar_contract::spans::members(&document, 0)?;
+        if object.close + 1 != document.len()
+            || !matches!(object.members.as_slice(), [member] if member.key == expected)
+        {
+            return None;
+        }
+        json::parse::<Raw>(&document).ok()
+    }
+}
+
 /// The first JSON document the chunks' bytes hold (an earlier, longer value's chunks past it are not read),
 /// as the facade writes it; `None` when they hold none.
 #[must_use]
+#[cfg(test)]
 pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> {
     let bytes = joined(chunks);
     let end = busbar_contract::spans::value_end(&bytes, 0)?;
@@ -749,11 +826,9 @@ impl Serialize for Pairs<'_> {
 /// What a read of task `id`'s records found, before it is judged.
 #[derive(Clone, Debug, Default)]
 pub struct Rows<'a> {
-    state_raw: &'a [u8],
-    state: Option<State>,
-    meta: Option<Meta>,
+    state_raw: Option<&'a [u8]>,
+    meta_raw: Option<&'a [u8]>,
     leased: bool,
-    result: BTreeMap<&'a str, &'a [u8]>,
     park: BTreeMap<&'a str, &'a [u8]>,
     own: BTreeMap<String, Raw>,
     relayed: BTreeMap<String, Raw>,
@@ -773,11 +848,8 @@ impl<'a> Rows<'a> {
                 continue;
             };
             match rest {
-                "" => {
-                    rows.state = State::read(value);
-                    rows.state_raw = value;
-                }
-                "/meta" => rows.meta = Meta::read(value),
+                "" => rows.state_raw = Some(value),
+                "/meta" => rows.meta_raw = Some(value),
                 "/lease" => rows.leased = true,
                 _ => {
                     let Some(rest) = rest.strip_prefix('/') else {
@@ -785,9 +857,6 @@ impl<'a> Rows<'a> {
                     };
                     let (kind, tail) = rest.split_once('/').unwrap_or((rest, ""));
                     match kind {
-                        "r" => {
-                            rows.result.insert(tail, value);
-                        }
                         "q" => {
                             rows.park.insert(tail, value);
                         }
@@ -812,21 +881,18 @@ impl<'a> Rows<'a> {
         rows
     }
 
+    /// Whether core returned the state key, including when its value cannot be decoded.
+    pub(crate) fn has_state(&self) -> bool {
+        self.state_raw.is_some()
+    }
+
     /// The task, if the records hold one.
     #[must_use]
     pub fn task(self, id: &str) -> Option<Task> {
-        let state = self.state?;
-        let meta = self.meta?;
-        let terminal = if state.status.is_terminal() && state.chunks > 0 {
-            let chunks = self
-                .result
-                .values()
-                .take(usize::try_from(state.chunks).unwrap_or(usize::MAX))
-                .copied();
-            read_document(chunks)
-        } else {
-            None
-        };
+        let state_raw = self.state_raw?;
+        let state = State::read(state_raw)?;
+        let meta_raw = self.meta_raw?;
+        let meta = Meta::read(meta_raw)?;
         let park = if state.status == Status::InputRequired {
             let chunks = joined(
                 self.park
@@ -847,10 +913,11 @@ impl<'a> Rows<'a> {
         Some(Task {
             id: id.to_owned(),
             state,
-            raw: Vec::from(self.state_raw),
+            raw: state_raw.to_vec(),
             meta,
+            meta_raw: meta_raw.to_vec(),
             leased: self.leased,
-            terminal,
+            terminal: None,
             park,
             own: self.own,
             relayed: self.relayed,
@@ -869,6 +936,8 @@ pub struct Task {
     pub raw: Vec<u8>,
     /// What never changed.
     pub meta: Meta,
+    /// The validated metadata bytes, copied unchanged when the terminal record is retained.
+    meta_raw: Vec<u8>,
     leased: bool,
     /// The terminal value, `{"result": ...}` or `{"error": ...}`; `None` for a task with neither.
     terminal: Option<Raw>,
@@ -888,6 +957,7 @@ impl Task {
             id: id.to_owned(),
             raw: state.bytes(),
             state,
+            meta_raw: meta.bytes(),
             meta,
             leased: true,
             terminal: None,
@@ -908,6 +978,11 @@ impl Task {
             park: None,
             ..self.clone()
         }
+    }
+
+    pub(crate) fn with_terminal(mut self, document: Raw) -> Self {
+        self.terminal = Some(document);
+        self
     }
 
     /// Whether a runner holds it.
@@ -1098,58 +1173,95 @@ struct ErrorBody<'a> {
     message: &'a str,
 }
 
-impl End {
-    /// The terminal value its chunks carry: `{"result": ...}` or `{"error": ...}`.
-    #[must_use]
-    pub fn terminal(&self) -> Raw {
-        match self {
-            End::Completed(result) => Raw::of(&ResultTerminal { result }),
-            End::Failed(message) => Raw::of(&ErrorTerminal {
+fn failed_document(message: &str) -> Result<Raw, Fail> {
+    Raw::built(|bytes| {
+        json::to_writer(
+            bytes,
+            &ErrorTerminal {
                 error: ErrorBody {
                     code: TASK_PROTOCOL_ERROR_CODE,
-                    message: message.as_ref(),
+                    message,
                 },
-            }),
+            },
+        )
+    })
+    .map_err(|_| Fail::unsupported())
+}
+
+impl End {
+    /// The terminal value its chunks carry: `{"result": ...}` or `{"error": ...}`.
+    fn terminal(&self) -> Result<Raw, Fail> {
+        match self {
+            End::Completed(result) => {
+                Raw::built(|bytes| json::to_writer(bytes, &ResultTerminal { result }))
+                    .map_err(|_| Fail::unsupported())
+            }
+            End::Failed(message) => failed_document(message),
         }
     }
 
     /// The status it settles the task in.
     #[must_use]
-    pub fn status(&self) -> Status {
+    fn status(&self) -> Status {
         match self {
             End::Completed(_) => Status::Completed,
             End::Failed(_) => Status::Failed,
         }
     }
 
-    /// The end as the records keep it: a result longer than they keep settles the task `failed` in words, the
-    /// same on every node; a failure's words longer than they keep are cut to what they keep.
-    #[must_use]
-    pub fn kept(self) -> End {
-        match document(&self.terminal()) {
-            Ok(_) => self,
-            Err(bytes) => match self {
-                End::Completed(_) => End::Failed(not_kept("result", bytes).into()),
-                // A char is at most 4 UTF-8 bytes and 6 once JSON-escaped (`\u001f`): an eighth of the kept
-                // bytes in chars leaves room for the escaping and the error's envelope.
-                End::Failed(message) => {
-                    let cut = message
-                        .char_indices()
-                        .nth(kept_bytes() / 8)
-                        .map_or(message.len(), |(at, _)| at);
-                    End::Failed(match message {
-                        std::borrow::Cow::Borrowed(text) => {
-                            std::borrow::Cow::Borrowed(&text[..cut])
-                        }
-                        std::borrow::Cow::Owned(mut text) => {
-                            text.truncate(cut);
-                            std::borrow::Cow::Owned(text)
-                        }
-                    })
-                }
-            },
+    /// The end as the records keep it. Oversized results become protocol failures. Oversized failure
+    /// messages are truncated at a character boundary.
+    fn kept(&self) -> Result<(Status, Raw), Fail> {
+        let document = self.terminal()?;
+        let size = document.as_bytes().len();
+        if size <= kept_bytes() {
+            return Ok((self.status(), document));
         }
+        let words = match self {
+            End::Completed(_) => not_kept("result", size).into(),
+            End::Failed(message) => {
+                // A JSON-escaped character takes up to six bytes. Leave space for the error envelope.
+                let cut = message
+                    .char_indices()
+                    .nth(kept_bytes() / 8)
+                    .map_or(message.len(), |(at, _)| at);
+                std::borrow::Cow::Borrowed(&message[..cut])
+            }
+        };
+        Ok((Status::Failed, failed_document(&words)?))
     }
+}
+
+/// The state and serialized document to publish together.
+pub(crate) struct TerminalRecord {
+    pub(crate) state: State,
+    pub(crate) document: Raw,
+}
+
+impl TerminalRecord {
+    pub(crate) fn new(task: &Task, at_ms: u64, end: &End) -> Result<Self, Fail> {
+        if task.state.status != Status::Working {
+            return Err(Fail::unsupported());
+        }
+        let at_ms = at_ms.max(task.state.at_ms).max(task.meta.created_ms);
+        let (status, document) = end.kept()?;
+        let chunks = u32::try_from(document.as_bytes().len().div_ceil(TERMINAL_CHUNK_BYTES))
+            .map_err(|_| Fail::unsupported())?;
+        Ok(Self {
+            state: State {
+                chunks,
+                ..task.state.moved(status, at_ms)
+            },
+            document,
+        })
+    }
+}
+
+/// A runner can settle the state it owns. A recovery also requires the lease to be absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settle {
+    Runner,
+    MissingLease,
 }
 
 /// The words of a value the records do not keep.
@@ -1226,17 +1338,18 @@ pub(crate) fn start_ops(
 
 /// CANCEL a task read as `seen`: only if it still is, to `cancelled`, its lease dropped.
 pub(crate) fn cancel_ops(o: &mut impl Ops, id: &str, seen: &Task, now_ms: u64) -> Result<(), Fail> {
-    transition_ops(
-        o,
-        id,
-        &seen.raw,
-        seen.state.moved(Status::Cancelled, now_ms),
-    )
+    let state = seen.state.moved(Status::Cancelled, now_ms);
+    o.pred_equals(format_args!("task/{id}"), &seen.raw)?;
+    put_state(o, id, &state)?;
+    o.put(
+        format_args!("task/{id}/meta"),
+        &seen.meta_raw,
+        state.ttl_s(),
+    )?;
+    o.del(format_args!("task/{id}/lease"))
 }
 
-/// Move a task whose state record holds exactly `seen` to `next`, dropping its lease: a settle, a cancel or a
-/// park, whichever `next` says. The runner's own writes all go through here, so a cancel committed first
-/// always wins.
+/// Park a task whose state record holds exactly `seen`, dropping its lease.
 pub(crate) fn transition_ops(
     o: &mut impl Ops,
     id: &str,
@@ -1245,6 +1358,49 @@ pub(crate) fn transition_ops(
 ) -> Result<(), Fail> {
     o.pred_equals(format_args!("task/{id}"), seen)?;
     put_state(o, id, &next)?;
+    o.del(format_args!("task/{id}/lease"))
+}
+
+/// Publish every part of a terminal record in one caller-scoped commit.
+pub(crate) fn terminal_ops(
+    o: &mut impl Ops,
+    task: &Task,
+    expected: &[u8],
+    terminal: &TerminalRecord,
+    settle: Settle,
+) -> Result<(), Fail> {
+    let id = &task.id;
+    o.pred_equals(format_args!("task/{id}"), expected)?;
+    if settle == Settle::MissingLease {
+        o.pred_absent(format_args!("task/{id}/lease"))?;
+    }
+    let state = terminal.state;
+    let ttl_s = state.ttl_s();
+    let State {
+        status,
+        gen,
+        at_ms,
+        chunks,
+    } = state;
+    o.put_args(
+        format_args!("task/{id}"),
+        format_args!("{}.{gen}.{at_ms}.+{chunks}", status.token()),
+        ttl_s,
+    )?;
+    o.put(format_args!("task/{id}/meta"), &task.meta_raw, ttl_s)?;
+    o.put(
+        format_args!("task/{id}/layout"),
+        TERMINAL_LAYOUT_MARKER,
+        ttl_s,
+    )?;
+    for (index, chunk) in terminal
+        .document
+        .as_bytes()
+        .chunks(TERMINAL_CHUNK_BYTES)
+        .enumerate()
+    {
+        o.put(format_args!("task/{id}/r/!{index:04}"), chunk, ttl_s)?;
+    }
     o.del(format_args!("task/{id}/lease"))
 }
 

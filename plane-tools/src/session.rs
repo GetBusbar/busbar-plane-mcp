@@ -2498,27 +2498,26 @@ impl Mcp {
         }
         // A task this session runs, its call out: the runner's clock, its read of the task, its settle.
         if s.task.as_ref().is_some_and(|t| t.live) {
+            if flags & plane::P_COMMITTED != 0 {
+                return self.task_settled(s, out, committed);
+            }
             if flags & plane::P_TIMER != 0 {
                 return self.task_tick(h, s, out);
             }
             if flags & plane::P_LOOKUP != 0 {
                 return self.task_tick_read(h, s, out);
             }
-            if flags & plane::P_COMMITTED != 0 {
-                return self.task_settled(s, out);
-            }
             return Ok(());
         }
         if s.waiting != 0 {
             return Ok(());
         }
-        let committed = committed.map(|outcome| outcome == commit::APPLIED);
         match s.stage {
             Stage::TaskRead => self.task_read_done(s, out),
             Stage::TaskCommit => self.task_committed(h, s, committed, out),
             Stage::Gathering => self.evaluate(h, s, out),
             Stage::Redeeming => {
-                if committed == Some(true) {
+                if committed == Some(commit::APPLIED) {
                     self.judge_phase(h, s, out)
                 } else {
                     // CONFLICT: spent by another call (or another replica) first.
@@ -2527,7 +2526,7 @@ impl Mcp {
                 }
             }
             Stage::PromptRedeeming => {
-                if committed == Some(true) {
+                if committed == Some(commit::APPLIED) {
                     self.prompt_render(s, out)
                 } else {
                     let refusal = ask_refusal_for(s, Rejected::AlreadySpent);

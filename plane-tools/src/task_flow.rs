@@ -15,8 +15,8 @@
 //!   cancel committed first always wins.
 //! - **A park** (the task's own asks, or the upstream's relayed): COMMIT `input_required`, then the session
 //!   ends: no session waits on a human.
-//! - **`tasks/get`** reads the task (a prefix LOOKUP); a `working` task whose lease is gone is one whose
-//!   runner's process is gone, and the reader COMMITs `failed` under the state it read.
+//! - **`tasks/get`** reads the task's state and layout before fetching a terminal result. A `working` task
+//!   whose lease is gone can be settled `failed` if the state is unchanged and the lease is still absent.
 //! - **`tasks/cancel`** COMMITs `cancelled` under the state it read; a conflict re-reads once.
 //! - **`tasks/update`** COMMITs the answers; once every ask is answered the same commit takes the next
 //!   generation's run claim, and THIS session continues the task: the continued call is admitted again as a
@@ -29,7 +29,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, LookupHit};
-use busbar_plugin_abi::records::Out;
+use busbar_plugin_abi::records::{commit as outcome, Out};
 
 use crate::call::{self, AdmittedCall};
 use crate::raw::Raw;
@@ -37,7 +37,8 @@ use crate::session::{wait, Call, Channel, Stage};
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{method_row_for, OP_TASK_GET, OP_TASK_UPDATE};
 use crate::tool_tasks::{
-    self as tasks, End, Meta, Next, Park, Rows, State, Status, Task, Update, RUNNER_TICK_NS,
+    self as tasks, End, Meta, Next, Park, Rows, Settle, State, Status, Task, TerminalLayout,
+    TerminalRecord, Update, RUNNER_TICK_NS,
 };
 use crate::wire;
 use crate::Mcp;
@@ -73,8 +74,8 @@ pub(crate) enum Resume {
 enum Then {
     /// A start: `parked` = the task was created parked on its own first round.
     Start { parked: bool },
-    /// Answer the client with this body.
-    Answer(Vec<u8>),
+    /// Return a recovered terminal task once its commit has landed.
+    Recovered(Vec<u8>),
     /// A cancel: the empty acknowledgement and its audit row.
     Cancelled,
     /// An update: stay parked, or continue the task here.
@@ -86,6 +87,24 @@ enum Then {
     },
     /// Parked again before the call went out: acknowledge and end.
     Parked,
+    /// A runner's terminal result is being committed.
+    Settled,
+}
+
+#[derive(Debug)]
+enum TaskRead {
+    /// Exact lookups of the task's state, metadata and terminal layout.
+    Header,
+    /// The active task's records, including its lease, park and answers.
+    Active,
+    /// The selected terminal namespace and a confirmation of the state record.
+    Terminal {
+        task: Box<Task>,
+        layout: TerminalLayout,
+        chunks_left: u32,
+        bytes_left: usize,
+        state_confirmed: bool,
+    },
 }
 
 /// What a landed `tasks/update` resumes: the park, the state its commit wrote, the task as it now stands, and
@@ -109,6 +128,7 @@ pub(crate) struct TaskCall {
     pub rpc_id: Raw,
     /// The records of the read in flight, `(key, value)`.
     hits: Vec<(Vec<u8>, Vec<u8>)>,
+    read: TaskRead,
     retried: bool,
     then: Option<Then>,
     /// The task as this session last wrote it.
@@ -138,6 +158,7 @@ impl TaskCall {
             verb,
             rpc_id,
             hits: Vec::new(),
+            read: TaskRead::Header,
             retried: false,
             then: None,
             local: None,
@@ -268,6 +289,25 @@ fn busy(id: &impl serde::Serialize) -> Refusal {
     }
 }
 
+fn task_unavailable(id: &Raw, message: &'static str) -> Refusal {
+    Refusal {
+        status: 503,
+        id: Some(id.clone()),
+        code: tasks::TASK_PROTOCOL_ERROR_CODE,
+        message: message.into(),
+        data: Some(Raw::of(&UNAVAILABLE)),
+    }
+}
+
+fn unreadable_result(id: &Raw) -> Refusal {
+    task_unavailable(id, "this task's retained result is unavailable")
+}
+
+fn answer_task(s: &mut Call, out: &mut Out<'_>, id: &Raw, task: &Task) -> Result<(), Fail> {
+    let body = crate::answer::complete_typed(id, &task.detailed().complete());
+    s.answer(out, 200, &body)
+}
+
 /// A COMMIT of the operations `ops` writes, in the call's reused buffer `buf`.
 fn commit(
     out: &mut Out<'_>,
@@ -280,9 +320,8 @@ fn commit(
     })
 }
 
-/// SETTLE the task this session runs: the terminal value's chunks, then the commit predicated on the state it
-/// last wrote. The caller is answered now if it has not been. The commit's answer ends the session
-/// ([`Mcp::task_settled`]).
+/// SETTLE the task this session runs. Acknowledge the already committed start or update while the
+/// terminal commit is in flight.
 pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), Fail> {
     let at = wall_ms(s);
     let Some(t) = s.task.as_mut() else {
@@ -291,23 +330,17 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
     if t.settling {
         return Ok(());
     }
-    t.settling = true;
-    let end = end.kept();
-    let bytes = tasks::document(&end.terminal()).unwrap_or_default();
-    let chunks = tasks::store_result(out, &mut s.scratch, &t.id, &bytes)?;
     let Some(local) = t.local.as_ref() else {
         return Ok(());
     };
-    let next = State {
-        chunks,
-        ..runner_transition(local, end.status(), at)
-    };
+    let terminal = TerminalRecord::new(local, at, &end)?;
     commit(out, &mut s.scratch, |w| {
-        tasks::transition_ops(w, &t.id, &t.own, next)
+        tasks::terminal_ops(w, local, &t.own, &terminal, Settle::Runner)
     })?;
-    t.local = Some(local.moved(next, Some(end.terminal())));
-    answered_by_stage(s);
-    respond_ack(s, out)
+    t.settling = true;
+    let ack = respond_ack(s, out);
+    answered_by_stage(s, Then::Settled);
+    ack
 }
 
 /// PARK the task this session runs: the document's chunks, then the commit to `input_required` predicated on
@@ -334,17 +367,18 @@ pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<
         tasks::transition_ops(w, &t.id, &t.own, next)
     })?;
     t.local = Some(local.moved(next, None));
-    answered_by_stage(s);
-    respond_ack(s, out)
+    let ack = respond_ack(s, out);
+    answered_by_stage(s, Then::Parked);
+    ack
 }
 
 /// A settle or park commit is in flight: a session whose call has not gone out hears its answer through the
 /// stage (the verb's), one that is running through the runner's own path ([`Mcp::task_settled`]).
-fn answered_by_stage(s: &mut Call) {
+fn answered_by_stage(s: &mut Call, then: Then) {
     s.waiting |= wait::COMMIT;
     if let Some(t) = s.task.as_mut() {
+        t.then = Some(then);
         if !t.live {
-            t.then = Some(Then::Parked);
             s.stage = Stage::TaskCommit;
         }
     }
@@ -363,8 +397,7 @@ fn respond_ack(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
 }
 
 impl Mcp {
-    /// A `tasks/get`, `tasks/update` or `tasks/cancel`: the extension must be declared and the id well formed;
-    /// then the task is read, every record under its key at once.
+    /// A `tasks/get`, `tasks/update` or `tasks/cancel`: check the declaration and id before reading the task.
     pub(crate) fn task_gather(
         &self,
         call: &mut Call,
@@ -395,17 +428,19 @@ impl Mcp {
         self.task_read(call, out)
     }
 
-    /// LOOKUP of everything the task keeps.
+    /// Look up the small records shared by active and terminal tasks.
     fn task_read(&self, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(t) = call.task.as_mut() else {
             return Ok(());
         };
         t.hits.clear();
-        wire::lookup_prefix_caller(
-            out,
-            tasks::key_prefix(&mut call.scratch, &t.id),
-            tasks::READ_LIMIT,
-        )?;
+        let key = tasks::key_prefix(&mut call.scratch, &t.id);
+        wire::lookup_caller(out, key)?;
+        wire::lookup_caller(out, &format!("{key}/meta"))?;
+        if t.verb == Some(Verb::Get) {
+            wire::lookup_caller(out, &format!("{key}/layout"))?;
+        }
+        t.read = TaskRead::Header;
         call.stage = Stage::TaskRead;
         call.waiting |= wait::LOOKUP;
         Ok(())
@@ -418,34 +453,82 @@ impl Mcp {
             return Ok(());
         };
         let hits = std::mem::take(&mut t.hits);
-        let rows = Rows::read(
-            &t.id,
-            hits.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
-        );
         let (id, rpc_id, verb) = (t.id.clone(), t.rpc_id.clone(), t.verb);
-        let Some(task) = rows.task(&id) else {
-            return s.refuse(out, &call::task_verb(&rpc_id, s.params.as_ref()));
+        let records = || hits.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
+        let read = match std::mem::replace(&mut t.read, TaskRead::Header) {
+            TaskRead::Terminal {
+                task,
+                layout,
+                state_confirmed,
+                ..
+            } => {
+                if state_confirmed {
+                    if let Some(document) = layout.document(&id, task.state, records()) {
+                        return answer_task(s, out, &rpc_id, &task.with_terminal(document));
+                    }
+                }
+                return s.refuse(out, &unreadable_result(&rpc_id));
+            }
+            read => read,
         };
+        let rows = Rows::read(&id, records());
+        let found_state = rows.has_state();
+        let Some(task) = rows.task(&id) else {
+            let refusal = if found_state {
+                task_unavailable(&rpc_id, "this task's records are unavailable; retry")
+            } else {
+                call::task_verb(&rpc_id, s.params.as_ref())
+            };
+            return s.refuse(out, &refusal);
+        };
+        if matches!(read, TaskRead::Header) && !task.status().is_terminal() {
+            wire::lookup_prefix_caller(
+                out,
+                tasks::key_prefix(&mut s.scratch, &id),
+                tasks::READ_LIMIT,
+            )?;
+            t.read = TaskRead::Active;
+            s.waiting |= wait::LOOKUP;
+            return Ok(());
+        }
+        if verb == Some(Verb::Get) && matches!(task.status(), Status::Completed | Status::Failed) {
+            if matches!(read, TaskRead::Active) {
+                // It finished after the header lookup. Read its terminal layout by exact key.
+                return self.task_read(s, out);
+            }
+            let layout_key = format!("task/{id}/layout");
+            let marker = records().find_map(|(k, v)| (k == layout_key.as_bytes()).then_some(v));
+            let Some(layout) = TerminalLayout::from_records(&task.raw, marker) else {
+                return s.refuse(out, &unreadable_result(&rpc_id));
+            };
+            let Some(limit) = layout.limit(task.state) else {
+                return s.refuse(out, &unreadable_result(&rpc_id));
+            };
+            wire::lookup_prefix_caller(out, &layout.lookup_prefix(&id), limit)?;
+            wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, &id))?;
+            t.read = TaskRead::Terminal {
+                task: Box::new(task),
+                layout,
+                chunks_left: limit,
+                bytes_left: tasks::kept_bytes(),
+                state_confirmed: false,
+            };
+            s.waiting |= wait::LOOKUP;
+            return Ok(());
+        }
         match verb {
             Some(Verb::Get) => {
                 if task.status() != Status::Working || task.leased() {
-                    let body = crate::answer::complete_typed(&rpc_id, &task.detailed().complete());
-                    return s.answer(out, 200, &body);
+                    return answer_task(s, out, &rpc_id, &task);
                 }
-                // A working task whose lease is gone: its runner's process is gone.
-                let end = End::Failed("the process running this task is gone".into()).kept();
-                let bytes = tasks::document(&end.terminal()).unwrap_or_default();
-                let chunks = tasks::store_result(out, &mut s.scratch, &id, &bytes)?;
-                let next = State {
-                    chunks,
-                    ..task.state.moved(Status::Failed, now)
-                };
-                let after = task.moved(next, Some(end.terminal()));
-                let body = crate::answer::complete_typed(&rpc_id, &after.detailed().complete());
+                let end = End::Failed("the process running this task is gone".into());
+                let terminal = TerminalRecord::new(&task, now, &end)?;
                 commit(out, &mut s.scratch, |w| {
-                    tasks::transition_ops(w, &id, &task.raw, next)
+                    tasks::terminal_ops(w, &task, &task.raw, &terminal, Settle::MissingLease)
                 })?;
-                self.task_commit(s, Then::Answer(body), Some(task));
+                let after = task.moved(terminal.state, Some(terminal.document));
+                let body = crate::answer::complete_typed(&rpc_id, &after.detailed().complete());
+                self.task_commit(s, Then::Recovered(body), Some(task));
                 Ok(())
             }
             Some(Verb::Cancel) => {
@@ -528,12 +611,12 @@ impl Mcp {
         s.answer(out, 200, &done(&rpc_id))
     }
 
-    /// The commit a verb or a start wrote was answered (`committed` = APPLIED).
+    /// Core's outcome for the commit written by a verb or a task before forwarding.
     pub(crate) fn task_committed(
         &self,
         h: &Host,
         s: &mut Call,
-        committed: Option<bool>,
+        committed: Option<u32>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let Some(t) = s.task.as_mut() else {
@@ -544,7 +627,7 @@ impl Mcp {
         };
         let rpc_id = t.rpc_id.clone();
         let retried = std::mem::replace(&mut t.retried, true);
-        if committed != Some(true) {
+        if committed != Some(outcome::APPLIED) {
             return match then {
                 // The id was taken or the store refused: nothing was started.
                 Then::Start { .. } => {
@@ -561,6 +644,11 @@ impl Mcp {
                     )
                 }
                 Then::Parked => respond_and_finish(s, out),
+                Then::Settled => finish_terminal(s, out, committed),
+                Then::Recovered(_) if committed != Some(outcome::CONFLICT) => s.refuse(
+                    out,
+                    &task_unavailable(&rpc_id, "this task's final state could not be retained"),
+                ),
                 // The task moved under the state this verb read: read it once more.
                 _ if !retried => self.task_read(s, out),
                 _ => s.refuse(out, &busy(&rpc_id)),
@@ -568,9 +656,10 @@ impl Mcp {
         }
         match then {
             Then::Start { parked } => self.task_started(h, s, out, parked),
-            Then::Answer(body) => s.answer(out, 200, &body),
+            Then::Recovered(body) => s.answer(out, 200, &body),
             Then::Cancelled => self.task_ack(s, out, true),
             Then::Parked => respond_and_finish(s, out),
+            Then::Settled => finish_terminal(s, out, committed),
             Then::Update {
                 next,
                 answers,
@@ -953,11 +1042,35 @@ impl Mcp {
         Ok(())
     }
 
-    /// The runner's settle (or park) commit was answered, landed or not (a cancel that won leaves the task as
-    /// it moved it): the session is done.
-    pub(crate) fn task_settled(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        respond_and_finish(s, out)
+    /// The runner's settle or park commit was answered.
+    pub(crate) fn task_settled(
+        &self,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        committed: Option<u32>,
+    ) -> Result<(), Fail> {
+        match s.task.as_mut().and_then(|t| t.then.take()) {
+            Some(Then::Settled) => finish_terminal(s, out, committed),
+            Some(Then::Parked) => respond_and_finish(s, out),
+            _ => Ok(()),
+        }
     }
+}
+
+/// Report persistence failure separately from the acknowledgement of the caller's operation.
+fn finish_terminal(s: &mut Call, out: &mut Out<'_>, committed: Option<u32>) -> Result<(), Fail> {
+    if !matches!(committed, Some(outcome::APPLIED | outcome::CONFLICT)) {
+        if let Some(t) = s.task.as_ref() {
+            wire::audit(
+                out,
+                &mut s.scratch,
+                plane::AUDIT_REJECTED,
+                "mcp_task.settle",
+                format_args!("mcp_task:{}", t.id),
+            )?;
+        }
+    }
+    respond_and_finish(s, out)
 }
 
 /// The caller is answered if it has not been, and the session ends.
@@ -977,6 +1090,29 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
     };
     let n = usize::try_from(head.key_len).unwrap_or(usize::MAX);
     if let Some((key, value)) = tail.split_at_checked(n) {
+        if let TaskRead::Terminal {
+            task,
+            layout,
+            chunks_left,
+            bytes_left,
+            state_confirmed,
+        } = &mut t.read
+        {
+            match head.lookup {
+                0 if *chunks_left > 0
+                    && value.len() <= layout.chunk_bytes()
+                    && value.len() <= *bytes_left =>
+                {
+                    *chunks_left -= 1;
+                    *bytes_left -= value.len();
+                }
+                1 => {
+                    *state_confirmed = tasks::is_prefix(key, &t.id) && value == task.raw.as_slice();
+                    return true;
+                }
+                _ => return true,
+            }
+        }
         t.hits.push((key.to_vec(), value.to_vec()));
     }
     true

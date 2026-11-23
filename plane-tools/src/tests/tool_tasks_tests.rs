@@ -168,14 +168,30 @@ const ID: &str = "0123456789abcdef0123456";
 
 /// The records of one caller's scope, and core's commit over them.
 #[derive(Default)]
-struct Store(BTreeMap<String, Vec<u8>>);
+struct Store {
+    records: BTreeMap<String, Vec<u8>>,
+    expiries_ms: BTreeMap<String, u64>,
+    now_ms: u64,
+}
 
 impl Store {
+    fn advance_to(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.expiries_ms.retain(|key, expires_ms| {
+            if *expires_ms > now_ms {
+                true
+            } else {
+                self.records.remove(key);
+                false
+            }
+        });
+    }
+
     /// Apply a commit atomically: every predicate must hold, or nothing is written.
     fn commit(&mut self, ops: &[Op]) -> bool {
         for op in ops {
             if let Op::Pred(key, pred) = op {
-                let held = self.0.get(key);
+                let held = self.records.get(key);
                 let holds = match pred {
                     Pred::Absent => held.is_none(),
                     Pred::Equals(bytes) => held == Some(bytes),
@@ -187,11 +203,18 @@ impl Store {
         }
         for op in ops {
             match op {
-                Op::Put(key, value, _) => {
-                    self.0.insert(key.clone(), value.clone());
+                Op::Put(key, value, ttl_s) => {
+                    self.records.insert(key.clone(), value.clone());
+                    if *ttl_s == 0 {
+                        self.expiries_ms.remove(key);
+                    } else {
+                        self.expiries_ms
+                            .insert(key.clone(), self.now_ms + ttl_s * 1000);
+                    }
                 }
                 Op::Del(key) => {
-                    self.0.remove(key);
+                    self.records.remove(key);
+                    self.expiries_ms.remove(key);
                 }
                 Op::Pred(..) => {}
             }
@@ -200,20 +223,29 @@ impl Store {
     }
 
     fn put_all(&mut self, records: Records) {
-        self.0.extend(records);
+        self.records.extend(records);
     }
 
     /// One prefix `LOOKUP` of the task, read back.
     fn read(&self, id: &str) -> Option<Task> {
         let base = prefix(id);
-        Rows::read(
-            id,
-            self.0
+        let hits = || {
+            self.records
                 .iter()
                 .filter(|(k, _)| k.starts_with(&base))
-                .map(|(k, v)| (k.as_bytes(), v.as_slice())),
-        )
-        .task(id)
+                .map(|(k, v)| (k.as_bytes(), v.as_slice()))
+        };
+        let task = Rows::read(id, hits()).task(id)?;
+        if matches!(task.status(), Status::Completed | Status::Failed) {
+            let marker = self
+                .records
+                .get(&format!("{base}/layout"))
+                .map(Vec::as_slice);
+            let layout = TerminalLayout::from_records(&task.raw, marker)?;
+            let document = layout.document(id, task.state, hits())?;
+            return Some(task.with_terminal(document));
+        }
+        Some(task)
     }
 }
 
@@ -250,15 +282,14 @@ fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
 }
 
 fn finish(store: &mut Store, task: &Task, end: End) -> bool {
-    let end = end.kept();
-    let chunks = result_chunks(ID, &end.terminal()).expect("kept");
-    let count = u32::try_from(chunks.len()).expect("a count");
-    store.put_all(chunks);
-    let next = State {
-        chunks: count,
-        ..task.state.moved(end.status(), T0 + 9)
-    };
-    store.commit(&transition_ops(ID, &task.raw, next))
+    store.commit(&terminal_plan(task, &end, Settle::Runner))
+}
+
+fn terminal_plan(task: &Task, end: &End, settle: Settle) -> Vec<Op> {
+    let terminal = TerminalRecord::new(task, T0 + 9, end).expect("kept");
+    let mut recorder = Recorder::default();
+    terminal_ops(&mut recorder, task, &task.raw, &terminal, settle).expect("recorded");
+    recorder.0
 }
 
 /// A TOOL that ran and reported an error is `completed` with `result.isError`, NOT `failed`; a protocol
@@ -335,6 +366,26 @@ fn a_cancel_committed_first_wins_over_a_late_result() {
     let task = store.read(ID).expect("task");
     assert_eq!(task.status(), Status::Cancelled);
     assert!(!task.leased(), "the cancel dropped the lease");
+    assert!(!store
+        .records
+        .keys()
+        .any(|key| key.starts_with(&format!("task/{ID}/r/"))));
+}
+
+#[test]
+fn the_applied_completion_keeps_its_value() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let first = completed(json!({"content": [{"type": "text", "text": "first"}]}));
+    let other = completed(json!({"content": [{"type": "text", "text": "other"}]}));
+    assert!(finish(&mut store, &task, first));
+    assert!(!finish(&mut store, &task, other));
+    let done = store.read(ID).expect("the committed task");
+    assert_eq!(
+        done.detailed().tree()["result"]["content"][0]["text"],
+        "first"
+    );
+    assert!(!done.leased());
 }
 
 /// PARTIAL FULFILMENT: answering one key of a two-key round removes that key and leaves the task parked on the
@@ -426,7 +477,12 @@ fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
         "keys the task is not waiting on are IGNORED rather than refused"
     );
     let held: Map = busbar_contract::json::from_value(&json!({ "held": 1 })).expect("map");
-    assert!(finish(&mut store, &parked, completed(json!({}))));
+    let Planned::Commit { ops, .. } = plan_update(&parked, &held, T0 + 2) else {
+        panic!("the answer resumes the parked task");
+    };
+    assert!(store.commit(&ops));
+    let working = store.read(ID).expect("resumed");
+    assert!(finish(&mut store, &working, completed(json!({}))));
     let done = store.read(ID).expect("task");
     assert_eq!(plan_update(&done, &held, T0 + 1), Planned::Ack);
 }
@@ -621,13 +677,119 @@ fn a_result_is_written_in_ordered_chunks_and_read_back_whole() {
     assert!(result_chunks(ID, &huge).is_err());
     assert_eq!(read_document(std::iter::empty()), None);
 
-    let end =
+    let (status, document) =
         completed(json!({ "content": [{ "type": "text", "text": "y".repeat(kept_bytes()) }] }))
-            .kept();
-    let End::Failed(words) = end else {
-        panic!("a result the records do not keep settles failed");
-    };
-    assert!(words.contains("more than"));
+            .kept()
+            .expect("oversized results become protocol failures");
+    assert_eq!(status, Status::Failed);
+    assert!(document
+        .text_at("/error/message")
+        .expect("message")
+        .contains("more than"));
+}
+
+#[test]
+fn a_maximum_terminal_document_fits_one_commit() {
+    use busbar_plugin_abi::records::{commit, tag as generic, RecPutRec, Records};
+
+    let mut store = Store::default();
+    let working = started(&mut store, true);
+    let empty = completed(json!({"content": [{"type": "text", "text": ""}]}));
+    let overhead = empty.terminal().unwrap().as_bytes().len();
+    let max = completed(json!({
+        "content": [{"type": "text", "text": "x".repeat(kept_bytes() - overhead)}]
+    }));
+    let terminal = TerminalRecord::new(&working, T0 + 9, &max).expect("maximum document");
+    assert_eq!(terminal.document.as_bytes().len(), 230_400);
+    assert_eq!(terminal.state.chunks, 57);
+    let mut scratch = Vec::new();
+    crate::commit_writer::with_writer(&mut scratch, |writer| {
+        terminal_ops(
+            writer,
+            &working,
+            &working.raw,
+            &terminal,
+            Settle::MissingLease,
+        )
+        .unwrap();
+        let records = Records::new(writer.tail())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("the encoded commit");
+        assert_eq!(records.len(), 63);
+        assert!(records.len() <= commit::MAX_OPS as usize);
+        assert!(writer.tail().len() < 240 * 1024);
+        let meta_key = format!("task/{ID}/meta");
+        let mut retained_meta = None;
+        for record in records
+            .iter()
+            .filter(|record| record.tag == generic::REC_PUT)
+        {
+            let (put, body) = record.pod_tail::<RecPutRec>().unwrap();
+            assert_eq!(put.ttl_s, TASK_TTL_MS / 1000);
+            assert_eq!(put.flags, commit::REC_CALLER);
+            let (key, value) = body.split_at(put.key_len as usize);
+            if key == meta_key.as_bytes() {
+                retained_meta = Some(value);
+            }
+        }
+        assert_eq!(retained_meta, Some(working.meta.bytes().as_slice()));
+    });
+    assert!(finish(&mut store, &working, max));
+    assert_eq!(
+        store.read(ID).expect("committed").terminal,
+        Some(terminal.document)
+    );
+}
+
+#[test]
+fn a_late_completion_or_cancellation_retains_metadata_for_the_full_terminal_ttl() {
+    for status in [Status::Completed, Status::Cancelled] {
+        let mut store = Store::default();
+        store.advance_to(T0);
+        let task = started(&mut store, true);
+        park(&mut store, &task, vec![elicitation("confirm")]);
+        let original_expiry = T0 + ACTIVE_TASK_ABANDON_MS;
+        let terminal_at = original_expiry - 60_123;
+        store.advance_to(terminal_at);
+        let parked = store.read(ID).expect("parked near metadata expiry");
+        let ops = if status == Status::Completed {
+            let responses: Map =
+                busbar_contract::json::from_value(&json!({"confirm": 1})).expect("answers");
+            let Planned::Commit { ops, .. } = plan_update(&parked, &responses, terminal_at) else {
+                panic!("the answer resumes the task");
+            };
+            assert!(store.commit(&ops));
+            let working = store.read(ID).expect("working again");
+            let end = completed(json!({"content": []}));
+            let terminal = TerminalRecord::new(&working, terminal_at, &end).expect("result");
+            let mut writer = Recorder::default();
+            terminal_ops(
+                &mut writer,
+                &working,
+                &working.raw,
+                &terminal,
+                Settle::Runner,
+            )
+            .unwrap();
+            writer.0
+        } else {
+            cancel_ops(ID, &parked, terminal_at)
+        };
+        assert!(store.commit(&ops));
+
+        store.advance_to(terminal_at + TASK_TTL_MS - 1);
+        let terminal = store
+            .read(ID)
+            .expect("readable past the original metadata expiry");
+        assert_eq!(terminal.state.status, status);
+        assert_eq!(terminal.state.at_ms, terminal_at);
+        assert_eq!(terminal.meta, task.meta);
+        assert_eq!(terminal.meta_raw, task.meta_raw);
+
+        store.advance_to(terminal_at + TASK_TTL_MS);
+        assert!(store.read(ID).is_none());
+        assert!(!store.records.contains_key(&format!("task/{ID}/meta")));
+    }
 }
 
 /// The answers become arguments under the operator's keys, a clone and never over an admitted argument; the
@@ -770,9 +932,9 @@ fn a_park_document_reads_back_whole_over_an_earlier_longer_one() {
     let short = Park::asks(1, vec![elicitation("b")], raw(json!({ "name": "fs_x" })));
     let mut store = Store::default();
     store.put_all(long.records(ID, 1).expect("kept"));
-    assert!(store.0.len() > 10);
+    assert!(store.records.len() > 10);
     store.put_all(short.records(ID, 1).expect("kept"));
-    let bytes: Vec<&[u8]> = store.0.values().map(Vec::as_slice).collect();
+    let bytes: Vec<&[u8]> = store.records.values().map(Vec::as_slice).collect();
     assert_eq!(
         read_document(bytes.into_iter()).and_then(|doc| Park::read(doc.as_bytes())),
         Some(short)
@@ -799,19 +961,28 @@ fn a_working_task_with_no_lease_is_one_whose_runner_is_gone() {
     let mut store = Store::default();
     let task = started(&mut store, true);
     assert!(task.leased());
-    store.0.remove(&lease_key(ID));
+    store.records.remove(&lease_key(ID));
     let gone = store.read(ID).expect("task");
     assert!(!gone.leased() && gone.status() == Status::Working);
-    let failed = End::Failed("the process running this task is gone".into());
-    let next = State {
-        chunks: 1,
-        ..gone.state.moved(Status::Failed, T0 + 2)
-    };
-    store.put_all(result_chunks(ID, &failed.terminal()).expect("kept"));
-    assert!(store.commit(&transition_ops(ID, &gone.raw, next)));
+    let recovery = terminal_plan(
+        &gone,
+        &End::Failed("the process running this task is gone".into()),
+        Settle::MissingLease,
+    );
+    store.records.insert(lease_key(ID), Vec::new());
+    let renewed = store.records.clone();
+    assert!(!store.commit(&recovery));
+    assert_eq!(store.records, renewed);
+    store.records.remove(&lease_key(ID));
+    assert!(store.commit(&recovery));
     assert!(
-        !store.commit(&transition_ops(ID, &gone.raw, next)),
+        !store.commit(&recovery),
         "two readers settling the same gone runner: one lands"
+    );
+    let done = store.read(ID).expect("recovered");
+    assert_eq!(
+        done.detailed().tree()["error"]["message"],
+        "the process running this task is gone"
     );
 }
 
@@ -825,7 +996,9 @@ fn a_start_claims_its_id_once() {
     };
     assert!(store.commit(&start_ops(ID, &State::working(1, T0), &meta, true)));
     assert!(!store.commit(&start_ops(ID, &State::working(1, T0), &meta, true)));
-    assert!(store.0.contains_key(&run_key(ID, 1)) && store.0.contains_key(&lease_key(ID)));
+    assert!(
+        store.records.contains_key(&run_key(ID, 1)) && store.records.contains_key(&lease_key(ID))
+    );
 }
 
 /// A task is addressable only in the scope of the caller it was created for: another caller's records are
