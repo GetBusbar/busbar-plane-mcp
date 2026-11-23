@@ -348,14 +348,28 @@ fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
     mcp.section.servers.contains_key(server)
 }
 
-/// Whether a call to `server` the trust book serves (`verdict`, `DISTRUST_NONE`) at the reading `now` must look
-/// at the server's live tool list first: its last verification by this instance is `verify_ttl` old or older,
+/// Whether a call to `server` at the reading `now` must look at the server's live tool list first: the trust
+/// book serves the tool (`DISTRUST_NONE`) or holds it drifted from its approval (`DISTRUST_CHANGED`,
+/// `DISTRUST_QUARANTINED`), and this instance's last verification of the server is `verify_ttl` old or older,
 /// never happened, or cannot be compared with `now` (docs/mcp.md: within `verify_ttl` the last sighting is
-/// reused; a stale server is re-verified on the call that names it). A registration this instance does not hold
-/// is due.
+/// reused; a stale server is re-verified on the call that names it). A drifted tool is looked at too: the call
+/// is still refused unless the book serves the sighting, but each refusal rests on a live observation
+/// (`verify_ttl: 0s` re-verifies every call), and the first observation that agrees with the approval again
+/// clears the demotion on the call path. A registration this instance does not hold is due.
 fn stale_before_call(mcp: &Mcp, server: &str, verdict: u64, now: u64) -> bool {
-    verdict == u64::from(plane::DISTRUST_NONE)
-        && mcp.freshness.get(server).is_none_or(|fresh| fresh.due(now))
+    reverified_on_call(verdict) && mcp.freshness.get(server).is_none_or(|fresh| fresh.due(now))
+}
+
+/// The verdicts a stale server is re-verified under before the call is judged: served, or drifted from the
+/// approval. Every other verdict (not approved, unknown) is a person's to change, not an observation's.
+fn reverified_on_call(verdict: u64) -> bool {
+    [
+        plane::DISTRUST_NONE,
+        plane::DISTRUST_CHANGED,
+        plane::DISTRUST_QUARANTINED,
+    ]
+    .iter()
+    .any(|v| u64::from(*v) == verdict)
 }
 
 /// One MCP request in flight (the session type of IF 6.5).
@@ -1099,7 +1113,9 @@ impl Plane for Mcp {
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
             let on_look =
                 look.is_some_and(|look| *look.server == *entry.server && look.tool == entry.tool);
-            if on_look && verdict == u64::from(plane::DISTRUST_UNSIGHTED) {
+            if on_look
+                && (verdict == u64::from(plane::DISTRUST_UNSIGHTED) || reverified_on_call(verdict))
+            {
                 return Trust::Verdict(u64::from(plane::DISTRUST_NONE));
             }
             Trust::Verdict(verdict)

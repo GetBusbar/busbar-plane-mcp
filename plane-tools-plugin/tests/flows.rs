@@ -1024,7 +1024,8 @@ fn c_mcp_argguard_b_a_public_destination_reaches_the_member() {
     assert_eq!(told.status, Some(200));
 }
 
-/// A tool the trust book holds quarantined is refused before anything is judged or sent.
+/// A tool the trust book holds quarantined is refused fail-closed: its stale server is re-verified first (the
+/// look asks only for the live tool list), the book still refuses the sighting, and nothing of the call is sent.
 #[test]
 fn a_quarantined_tool_is_refused_fail_closed() {
     let mut core = Core::new();
@@ -1041,11 +1042,62 @@ fn a_quarantined_tool_is_refused_fail_closed() {
         json!({}),
     );
     let told = one(&mut core, &node, "alice", &body, None);
-    assert!(!told.forward);
     assert_eq!(
-        told.judged, 0,
-        "nothing is judged for a tool the trust book refuses"
+        told.status,
+        Some(403),
+        "{}",
+        String::from_utf8_lossy(&told.body)
     );
+    assert!(
+        String::from_utf8_lossy(&told.body).contains("quarantined"),
+        "the refusal names the quarantine: {}",
+        String::from_utf8_lossy(&told.body)
+    );
+    assert!(told.exchanges.is_empty(), "no exchange carried the call");
+    assert!(
+        told.up_bodies
+            .iter()
+            .all(|b| !String::from_utf8_lossy(b).contains("tools/call")),
+        "only the tool list was asked for"
+    );
+}
+
+/// A drifted tool is re-verified on every call under `verify_ttl: 0s` and refused each time: repeated calls
+/// never lift the refusal, and none of them is sent (docs/mcp.md "The trust lifecycle").
+#[test]
+fn a_drifted_tool_is_re_verified_and_refused_on_every_call() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let mut strict: Value = busbar_contract::json::parse(CONFIG).expect("CONFIG is one document");
+    strict["servers"]["fs"]["verify_ttl"] = json!("0s");
+    let strict = strict.to_string().into_bytes();
+    let node = core.open("node-a", &strict);
+    core.distrust.insert(
+        ("fs".to_owned(), "read_file".to_owned()),
+        p::DISTRUST_CHANGED,
+    );
+    for round in 0..2 {
+        let body = tools_call(
+            "fs_read_file",
+            json!({"url": "https://example.com/readme"}),
+            json!({}),
+            json!({}),
+        );
+        let told = one(&mut core, &node, "alice", &body, None);
+        assert_eq!(told.status, Some(403), "call {round}");
+        assert!(
+            told.up_bodies
+                .iter()
+                .any(|b| String::from_utf8_lossy(b).contains("tools/list")),
+            "call {round}: the drifted server's live tool list is read again"
+        );
+        assert!(
+            told.up_bodies
+                .iter()
+                .all(|b| !String::from_utf8_lossy(b).contains("tools/call")),
+            "call {round}: nothing of the call is sent"
+        );
+    }
 }
 
 // ---- VERIFY-ON-CALL (docs/mcp.md "The trust lifecycle") ----
