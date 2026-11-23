@@ -66,3 +66,37 @@ fn every_route_states_a_caller_class_and_no_auth_mask() {
         "a D_ROUTE_CALLER names a declared route"
     );
 }
+
+/// The describe tags 1.6.0 retires that a plane could state at the top level, by number (the names leave the
+/// ABI with the retire): `D_ROUTE_CRED_HEADER` 0x018E (a signed route's carrier is its bound auth instance's
+/// `D_CARRIER`), `D_ROUTE_CHALLENGE` 0x019B (core answers the 401 and serves the RFC 9728 document itself), and
+/// the `DA_*` rows 0x0187..=0x018D, which never stand alone. `D_DIALECT` 0x0181 and `D_DIALECT_AUTH` 0x0186 wait
+/// on the owner's ruling for their successor and are not judged here.
+const RETIRED_DESCRIBE_TAGS: &[(u16, &str)] = &[
+    (0x0187, "DA_KEY_HEADER"),
+    (0x0188, "DA_OWN_HEADER"),
+    (0x0189, "DA_PASSTHROUGH_HEADER"),
+    (0x018A, "DA_FAMILY"),
+    (0x018B, "DA_SIGN_SERVICE"),
+    (0x018C, "DA_REGION_AFTER"),
+    (0x018D, "DA_REGION_DEFAULT"),
+    (0x018E, "D_ROUTE_CRED_HEADER"),
+    (0x019B, "D_ROUTE_CHALLENGE"),
+];
+
+/// No route states a challenge or a credential header, and no retired describe tag appears at all: the 401 and
+/// its protected-resource document are core's.
+#[test]
+fn the_describe_states_no_retired_tag_and_no_route_challenge() {
+    let items = described();
+    for (number, name) in RETIRED_DESCRIBE_TAGS {
+        assert!(
+            items.iter().all(|(t, _)| t != number),
+            "the plane states the retired {name} ({number:#06x})"
+        );
+    }
+    assert!(
+        items.iter().any(|(t, _)| *t == tag::D_ROUTE),
+        "the scan reads the plane's routes"
+    );
+}

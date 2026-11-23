@@ -220,12 +220,10 @@ fn every_route_states_a_record_that_fits_it() {
             assert_eq!(admission.scope, Scope::Walk(KIND_SERVER), "{}", route.path);
             assert_eq!(admission.money, Money::Unit, "{}", route.path);
             assert_eq!(admission.callers, Callers::Distinct, "{}", route.path);
-            assert_eq!(admission.challenge, None, "{}", route.path);
         } else {
             assert_eq!(admission.scope, Scope::None, "{}", route.path);
             assert_eq!(admission.money, Money::None, "{}", route.path);
             assert_eq!(admission.callers, Callers::Shared, "{}", route.path);
-            assert_eq!(admission.challenge, None, "{}", route.path);
         }
     }
     assert_eq!(ROUTES.len(), 6);

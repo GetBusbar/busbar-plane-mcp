@@ -15,7 +15,7 @@ use busbar_plugin_abi::plugin::Describe;
 use busbar_plugin_abi::records::{Pod, Records, Reply, U32Rec, Writer as _};
 use busbar_plugin_abi::vocab::route1::{self, Has, WriteFault};
 
-use crate::route_record::{self, Admission};
+use crate::route_record::Admission;
 use crate::statement::ADMIN_OPENAPI;
 use crate::tool_claims::{DEFAULT_MOUNT, TASK_RUN_MOUNT};
 
@@ -63,7 +63,7 @@ pub(crate) struct Route {
     /// route, never the plane's.
     pub caller: u32,
     pub path: &'static str,
-    /// The route's record: scope, money, caller state, challenge (`route_record`).
+    /// The route's record: scope, money, caller state (`route_record`).
     pub admission: Admission,
 }
 
@@ -273,9 +273,6 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             for rec in Records::new(records.as_bytes()).flatten() {
                 d.item(rec.tag, rec.body);
             }
-        }
-        if let Some(challenge) = route.admission.challenge_item(route.id) {
-            d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
         }
     }
     for kind in CHECKED_KINDS {
