@@ -11,10 +11,14 @@ use busbar_contract::json::{json, Value};
 
 use crate::ask::ChildLeg;
 use crate::child::{
-    child_replies, judge_replies, out_key, out_pack, out_unpack, react, relayed_asks, unowned,
-    waiter_key, ChildAsk, Reaction,
+    child_replies, judge_replies, out_key, out_pack, out_unpack, relayed_asks, unowned, waiter_key,
+    ChildAsk, Reaction,
 };
 use crate::tools_config::McpServerDefCfg;
+
+fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>) -> Reaction {
+    crate::child::react(message, member, def, crate::registry::Revision::R2025_11_25)
+}
 
 fn def(grants: &str) -> McpServerDefCfg {
     let section = format!(

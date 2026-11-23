@@ -3,7 +3,7 @@
 
 use crate::ir::{
     ChoiceMode, ContextMode, Decimal, Identifier, Integer, MessageContent, ModelHint,
-    ModelPreferences, Object, Role, Sampling, SamplingBlock, SamplingMessage, SamplingTool,
+    ModelPreferences, Object, Role, Sampling, SamplingBlock, SamplingBlockKind, SamplingMessage, SamplingTool,
     TaskMetadata, ToolChoice, ToolResult, ToolUse,
 };
 

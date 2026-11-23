@@ -57,6 +57,7 @@ fn malformed_sampling_fields_are_not_measured_as_empty() {
         assert!(
             matches!(
                 judge_sampling_bounds(
+                    Revision::R2026_07_28,
                     "fs",
                     &SamplingBoundsCfg::default(),
                     [Raw::of(&request).as_bytes()]
@@ -66,8 +67,9 @@ fn malformed_sampling_fields_are_not_measured_as_empty() {
             "{request}"
         );
     }
-    let valid = json!({"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"systemPrompt":"hello","stopSequences":["stop"]}});
+    let valid = json!({"method":"sampling/createMessage","params":{"maxTokens":9,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"systemPrompt":"hello","stopSequences":["stop"]}});
     assert!(judge_sampling_bounds(
+        Revision::R2026_07_28,
         "fs",
         &SamplingBoundsCfg::default(),
         [Raw::of(&valid).as_bytes()]

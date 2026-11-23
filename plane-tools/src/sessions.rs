@@ -357,7 +357,7 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, revision: Revision, legacy:
                         status: STATUS_BAD_REQUEST,
                         id: Some(crate::raw::Raw::of(&id)),
                         code: crate::codec::CODE_INVALID_PARAMS,
-                        message: format!(
+                        message: crate::cold::owned!(
                             "Cannot translate `{error}` from MCP {}.",
                             revision.wire()
                         )

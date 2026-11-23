@@ -25,7 +25,7 @@ use std::ops::ControlFlow;
 
 use crate::answer::{complete_typed, TASKS_EXTENSION_ID};
 use crate::catalogue::{granted, Catalogue, ToolEntry};
-use crate::checks::{decode_sentinel, elements, member, text_member, text_of};
+use crate::checks::{decode_sentinel, member, text_member, text_of};
 use crate::client::jsonrpc::{self as wire, AdvertisedCaps, RpcOutcome};
 use crate::codec::wire_json::read_raw;
 use crate::codec::RESULT_TYPE_COMPLETE;
@@ -713,10 +713,6 @@ pub fn admit_trusted(
             )),
         );
     }
-    let mut arguments = params
-        .and_then(|p| member(p, "arguments"))
-        .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
-    let sent_digest = crate::ask::digest_written(&arguments);
 
     let Some(entry) = catalogue.tool(name) else {
         return Admission::Refused(
@@ -737,6 +733,22 @@ pub fn admit_trusted(
 
     let line =
         |reason: &'static str| Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason));
+    let call =
+        match crate::registry::read_tool_call(Revision::R2026_07_28, params.unwrap_or_default()) {
+            Ok(call) => call,
+            Err(error_path) => {
+                let message = crate::cold::owned!("Invalid tool call parameter `{}`.", error_path);
+                return Admission::Refused(
+                    error(STATUS_BAD_REQUEST, id, CODE_INVALID_PARAMS, message, None),
+                    line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
+                );
+            }
+        };
+    let mut arguments = call.arguments.map_or_else(
+        || Raw::from_written(b"{}"),
+        |args| Raw::from_written(args.bytes()),
+    );
+    let sent_digest = crate::ask::digest_written(&arguments);
     if arguments.as_bytes().first() != Some(&b'{') {
         return Admission::Refused(
             error(
@@ -779,9 +791,9 @@ pub fn admit_trusted(
                 }
             }
             let continuation = Continuation {
-                input_responses: params
-                    .and_then(|p| member(p, "inputResponses"))
-                    .map(Raw::from_written),
+                input_responses: call
+                    .input_responses
+                    .map(|v| Raw::from_written(v.json().bytes())),
                 request_state: leg.state.as_ref().and_then(|s| text_of(s.as_bytes())),
             };
             relay = Some(Box::new(RelayedRetry {
@@ -855,28 +867,13 @@ pub fn admit_trusted(
             );
         }
     }
-    let initial_input_responses = if relay.is_none()
-        && entry.ask_caller.is_empty()
-        && params.and_then(|p| member(p, "requestState")).is_none()
-    {
-        match params.and_then(|p| member(p, "inputResponses")) {
-            Some(value) if value.first() != Some(&b'{') => {
-                return Admission::Refused(
-                    error(
-                        STATUS_BAD_REQUEST,
-                        id,
-                        CODE_INVALID_PARAMS,
-                        "`params.inputResponses` must be an object.",
-                        None,
-                    ),
-                    line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
-                );
-            }
-            value => value.map(Raw::from_written),
-        }
-    } else {
-        None
-    };
+    let initial_input_responses =
+        if relay.is_none() && entry.ask_caller.is_empty() && call.request_state.is_none() {
+            call.input_responses
+                .map(|v| Raw::from_written(v.json().bytes()))
+        } else {
+            None
+        };
     Admission::Go(AdmittedCall {
         entry: entry.clone(),
         arguments,
@@ -898,7 +895,7 @@ pub fn admit_trusted(
 struct Continuation<'a> {
     #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
     input_responses: Option<Raw>,
-    #[serde(rename = "requestState")]
+    #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
     request_state: Option<Cow<'a, str>>,
 }
 
@@ -2038,6 +2035,7 @@ fn judge_ask(
         return Err(refusal);
     }
     judge_sampling_bounds(
+        Revision::R2026_07_28,
         &admitted.entry.server,
         &def.map(|d| d.sampling_bounds).unwrap_or_default(),
         requests
@@ -2076,6 +2074,7 @@ pub fn judge_input_response(
 /// as the facade writes it) whose `method` is `sampling/createMessage` is measured against the
 /// server's `sampling_bounds`, and the first bound it exceeds is returned as a named refusal.
 pub fn judge_sampling_bounds<'a>(
+    source: Revision,
     server: &str,
     bounds: &SamplingBoundsCfg,
     requests: impl IntoIterator<Item = &'a [u8]>,
@@ -2094,18 +2093,19 @@ pub fn judge_sampling_bounds<'a>(
         if text_member(request, "method").as_deref() != Some(crate::tools_config::ASK_SAMPLING) {
             continue;
         }
-        let params = member(request, "params")
-            .filter(|params| params.first() == Some(&b'{'))
-            .ok_or_else(|| malformed("sampling params is not an object"))?;
-        let messages = match member(params, "messages") {
-            None => None,
-            Some(messages) => Some(
-                elements(messages).ok_or_else(|| malformed("sampling messages is not an array"))?,
-            ),
+        let request = crate::registry::read_request(source, request).map_err(|error| {
+            if error.0 == "temperature" {
+                malformed("temperature is not a number")
+            } else {
+                malformed(error.0)
+            }
+        })?;
+        crate::registry::check_operation(Revision::R2026_07_28, &request.operation)
+            .map_err(|error| malformed(error.0))?;
+        let crate::ir::Operation::Sample(params) = request.operation else {
+            return Err(malformed("expected a sampling request"));
         };
-        let count = messages
-            .as_ref()
-            .map_or(0, |messages| messages.clone().count());
+        let count = params.messages.len();
         if count as u64 > u64::from(bounds.max_messages) {
             let refusal = refuse(
                 "max_messages",
@@ -2114,27 +2114,7 @@ pub fn judge_sampling_bounds<'a>(
             );
             return Err(refusal);
         }
-        let mut prompt_bytes = match member(params, "systemPrompt") {
-            None => 0,
-            Some(prompt) => text_of(prompt)
-                .ok_or_else(|| malformed("sampling systemPrompt is not a string"))?
-                .len(),
-        };
-        for message in messages.into_iter().flatten() {
-            if message.first() != Some(&b'{') {
-                return Err(malformed("a sampling message is not an object"));
-            }
-            let content = member(message, "content");
-            let many = content.and_then(elements);
-            let one = content.filter(|_| many.is_none());
-            for part in many.into_iter().flatten().chain(one) {
-                let bytes = match (text_member(part, "type"), text_member(part, "text")) {
-                    (Some(kind), Some(text)) if kind == "text" => text.len(),
-                    _ => part.len(),
-                };
-                prompt_bytes = prompt_bytes.saturating_add(bytes);
-            }
-        }
+        let prompt_bytes = params.prompt_bytes();
         if prompt_bytes as u64 > u64::from(bounds.max_prompt_bytes) {
             let refusal = refuse(
                 "max_prompt_bytes",
@@ -2143,13 +2123,8 @@ pub fn judge_sampling_bounds<'a>(
             );
             return Err(refusal);
         }
-        if let Some(stops) = member(params, "stopSequences") {
-            let stops = elements(stops)
-                .ok_or_else(|| malformed("sampling stopSequences is not an array"))?;
-            if stops.clone().any(|stop| stop.first() != Some(&b'"')) {
-                return Err(malformed("a sampling stop sequence is not a string"));
-            }
-            let stop_count = stops.clone().count();
+        if let Some(stops) = &params.stop_sequences {
+            let stop_count = stops.len();
             if stop_count as u64 > u64::from(bounds.max_stop_sequences) {
                 let refusal = refuse(
                     "max_stop_sequences",
@@ -2159,7 +2134,7 @@ pub fn judge_sampling_bounds<'a>(
                 return Err(refusal);
             }
             if let Some(longest) = stops
-                .filter_map(text_of)
+                .iter()
                 .map(|stop| stop.len())
                 .filter(|n| *n as u64 > u64::from(bounds.max_stop_sequence_bytes))
                 .max()
@@ -2172,7 +2147,8 @@ pub fn judge_sampling_bounds<'a>(
                 return Err(refusal);
             }
         }
-        if let Some(t) = member(params, "temperature") {
+        if let Some(t) = params.temperature {
+            let t = t.json().bytes();
             let temperature = busbar_contract::json::parse::<f64>(t)
                 .ok()
                 .filter(|v| v.is_finite())

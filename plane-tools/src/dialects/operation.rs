@@ -289,7 +289,7 @@ methods! {
     ElicitationResponse plain ElicitResponse => "notifications/elicitation/response",
 }
 
-fn operation_fits(op: &Operation<'_>) -> Result<(), Error> {
+pub(crate) fn operation_fits(op: &Operation<'_>) -> Result<(), Error> {
     use Notification as N;
     use Operation as O;
     match op {

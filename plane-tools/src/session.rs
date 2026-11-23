@@ -417,6 +417,8 @@ pub struct Call {
     pub(crate) failed: bool,
     pub(crate) responded: bool,
     pub(crate) channel: Channel,
+    /// Revision agreed with the attached stdio member.
+    channel_revision: crate::registry::Revision,
     pub(crate) slot: u64,
     pub(crate) sent_bytes: u64,
     pub(crate) now: u64,
@@ -493,6 +495,7 @@ impl Call {
             failed: false,
             responded: false,
             channel: Channel::None,
+            channel_revision: crate::ladder::ASKED,
             slot: 0,
             generation: 0,
             parked: None,
@@ -3302,13 +3305,13 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let mut attach: Option<ChanAttach> = None;
+        let mut attach = None;
         for rec in Records::new(bytes).flatten() {
             if rec.tag == tag::CH_ATTACH {
-                attach = rec.pod::<ChanAttach>().ok();
+                attach = rec.pod_tail::<ChanAttach>().ok();
             }
         }
-        let Some(attach) = attach else {
+        let Some((attach, ready)) = attach else {
             return wire::attempt(
                 out,
                 plane::ATT_RETRY,
@@ -3317,6 +3320,14 @@ impl Mcp {
                 "the member's channel carried no attachment",
             );
         };
+        if attach.greet == 0 {
+            let revision = Records::new(ready)
+                .flatten()
+                .find(|r| r.tag == generic::TEXT)
+                .and_then(|r| crate::registry::initialized_revision(r.body))
+                .ok_or_else(|| unrepresentable(crate::ir::Error("protocolVersion")))?;
+            s.channel_revision = revision;
+        }
         s.slot = attach.slot;
         s.generation = attach.generation;
         // The caller's retry of a relayed child ask: its answers go to the child that asked, not a call.
@@ -3520,13 +3531,11 @@ impl Mcp {
                 "the request could not be built for this member",
             );
         };
+        // Stdio keeps the original request bytes when the negotiated codec can carry them.
+        crate::registry::read_request(s.channel_revision, &call.body).map_err(unrepresentable)?;
         s.channel = Channel::Calling;
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
-        s.progress.sent(
-            &call.body,
-            crate::registry::Revision::R2026_07_28,
-            s.revision,
-        );
+        s.progress.sent(&call.body, s.channel_revision, s.revision);
         out.put_pod_tail(
             tag::EX_MSG,
             &ExMsg {
@@ -3767,6 +3776,8 @@ impl Mcp {
         match s.channel {
             Channel::Greeting => {
                 // The initialize answer: acknowledge it, open the channel to the others, then ask.
+                s.channel_revision = crate::registry::initialized_revision(bytes)
+                    .ok_or_else(|| unrepresentable(crate::ir::Error("protocolVersion")))?;
                 let ready = crate::cold::channel_initialized(crate::adapt::METHOD_INITIALIZED);
                 self.channel_send(out, &ready, plane::MSG_TEXT)?;
                 // CH_READY is a U32Rec naming the exchange, then the nested TEXT later attachers are handed:
@@ -3833,7 +3844,12 @@ impl Mcp {
             return Ok(());
         };
         let member = &*admitted.entry.server;
-        match react(&message, member, self.section.servers.get(member)) {
+        match react(
+            &message,
+            member,
+            self.section.servers.get(member),
+            s.channel_revision,
+        ) {
             Reaction::Pass => Ok(()),
             Reaction::Reply(reply) => self.channel_write(out, &reply, plane::MSG_TEXT),
             Reaction::Relay(ask) => self.child_asked(h, s, &admitted, ask, out),

@@ -130,7 +130,10 @@ impl Mcp {
                         let body = busbar_contract::jsonrpc::error_bytes(
                             id.as_bytes(),
                             crate::codec::CODE_INVALID_PARAMS,
-                            &format!("Cannot translate `{error}` from MCP {}.", revision.wire()),
+                            &crate::cold::owned!(
+                                "Cannot translate `{error}` from MCP {}.",
+                                revision.wire()
+                            ),
                             None,
                         );
                         return self.line_answer(call, out, &body);

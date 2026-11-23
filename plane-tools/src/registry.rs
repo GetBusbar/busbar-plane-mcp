@@ -61,6 +61,16 @@ pub(crate) fn input_required_kind(body: &[u8]) -> Option<AskKind> {
     }
 }
 
+/// The supported revision named in a channel greeting or its saved initialization answer.
+pub(crate) fn initialized_revision(answer: &[u8]) -> Option<Revision> {
+    let version = Json::read(answer)
+        .ok()?
+        .member("result")?
+        .member("protocolVersion")?
+        .text()?;
+    Revision::parse(&version)
+}
+
 /// Read tool invocation parameters through the source revision's codec.
 pub fn read_tool_call(revision: Revision, body: &[u8]) -> Result<crate::ir::ToolCall<'_>, Error> {
     match revision {
@@ -92,6 +102,19 @@ pub fn read_request(revision: Revision, body: &[u8]) -> Result<crate::ir::Reques
         Revision::R2025_06_18 => r2025_06_18::read_request(body),
         Revision::R2025_11_25 => r2025_11_25::read_request(body),
         Revision::R2026_07_28 => r2026_07_28::read_request(body),
+    }
+}
+
+/// Check whether the operation can be relayed verbatim to the destination.
+pub(crate) fn check_operation(
+    revision: Revision,
+    operation: &crate::ir::Operation<'_>,
+) -> Result<(), Error> {
+    match revision {
+        Revision::R2024_11_05 => r2024_11_05::operation_fits(operation),
+        Revision::R2025_06_18 => r2025_06_18::operation_fits(operation),
+        Revision::R2025_11_25 => r2025_11_25::operation_fits(operation),
+        Revision::R2026_07_28 => r2026_07_28::operation_fits(operation),
     }
 }
 

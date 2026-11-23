@@ -68,9 +68,18 @@ pub enum MessageContent<'a> {
     /// An ordered array of blocks.
     Multiple(Vec<SamplingBlock<'a>>),
 }
-/// The media or tool interaction carried by a sampling message.
+/// One decoded block and its contribution to the sampling prompt limit.
 #[derive(Debug)]
-pub enum SamplingBlock<'a> {
+pub struct SamplingBlock<'a> {
+    /// The media or tool interaction.
+    pub kind: SamplingBlockKind<'a>,
+    /// Decoded text bytes, or the original encoded length for all other blocks.
+    pub prompt_bytes: usize,
+}
+
+/// The content of a sampling block.
+#[derive(Debug)]
+pub enum SamplingBlockKind<'a> {
     /// Text, image, or audio.
     Media(Content<'a>),
     /// Model request to invoke a tool.
@@ -171,6 +180,26 @@ pub struct Sampling<'a> {
     pub tools: Option<Vec<SamplingTool<'a>>>,
     /// Additional members retained for the return trip.
     pub extensions: Extensions<'a>,
+}
+
+impl Sampling<'_> {
+    /// The prompt charge used by the plane's sampling bounds.
+    pub fn prompt_bytes(&self) -> usize {
+        self.messages.iter().flat_map(|m| m.content.blocks()).fold(
+            self.system_prompt.as_ref().map_or(0, |s| s.len()),
+            |total, block| total.saturating_add(block.prompt_bytes),
+        )
+    }
+}
+
+impl<'a> MessageContent<'a> {
+    /// Content in the order supplied by the sender.
+    pub fn blocks(&self) -> &[SamplingBlock<'a>] {
+        match self {
+            Self::Single(block) => std::slice::from_ref(block),
+            Self::Multiple(blocks) => blocks,
+        }
+    }
 }
 
 /// One conversation turn supplied to a model.

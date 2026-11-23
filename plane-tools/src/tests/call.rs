@@ -1003,7 +1003,12 @@ fn sampling_def(
 }
 
 /// One far-end answer asking `params` as a `sampling/createMessage`, settled under `def`.
-fn sampling_settle(def: &crate::tools_config::McpServerDefCfg, params: Value) -> Settled {
+fn sampling_settle(def: &crate::tools_config::McpServerDefCfg, mut params: Value) -> Settled {
+    // Each bounds fixture overrides one field of a complete sampling request.
+    params["maxTokens"] = json!(9);
+    if params.get("messages").is_none() {
+        params["messages"] = json!([]);
+    }
     let far = json!({ "jsonrpc": "2.0", "id": 0, "result": {
         "resultType": "input_required",
         "inputRequests": { "s": { "method": "sampling/createMessage", "params": params } },
@@ -1350,7 +1355,9 @@ fn sampling_max_prompt_bytes_counts_every_content_part() {
     for part in [
         json!({ "type": "image", "data": "x".repeat(100), "mimeType": "image/png" }),
         json!({ "type": "audio", "data": "x".repeat(100), "mimeType": "audio/wav" }),
-        json!({ "type": "resource", "resource": { "uri": "file:///a", "text": "x".repeat(100) } }),
+        json!({ "type": "tool_result", "toolUseId": "lookup", "content": [
+            { "type": "resource", "resource": { "uri": "file:///a", "text": "x".repeat(100) } }
+        ] }),
     ] {
         let settled = sampling_settle(
             &def,

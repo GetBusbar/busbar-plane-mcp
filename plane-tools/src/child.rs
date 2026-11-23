@@ -57,19 +57,26 @@ pub(crate) enum Reaction {
 }
 
 /// The reaction to `message`, a message member `member`'s child sent, under that registration's grants and bounds.
-pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>) -> Reaction {
+pub(crate) fn react(
+    message: &Value,
+    member: &str,
+    def: Option<&McpServerDefCfg>,
+    source: crate::registry::Revision,
+) -> Reaction {
     let grants = def.map(|d| d.grants).unwrap_or_default();
     let bounds = def.map(|d| d.sampling_bounds).unwrap_or_default();
-    match peer::classify(&crate::codec::json(message)) {
+    let written = crate::codec::json(message);
+    match peer::classify(&written) {
         None | Some(ServerMessage::Notification(_) | ServerMessage::UnknownNotification(_)) => {
             Reaction::Pass
         }
         Some(ServerMessage::Request { id, verb }) => match verb.ask() {
             Some(ask) if grants.allows(ask) => {
                 if let Err(refusal) = crate::call::judge_sampling_bounds(
+                    source,
                     member,
                     &bounds,
-                    [crate::raw::Raw::of(message).as_bytes()],
+                    [written.as_slice()],
                 ) {
                     return Reaction::Reply(peer::refused(
                         &id,

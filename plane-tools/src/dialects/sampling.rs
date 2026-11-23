@@ -76,33 +76,38 @@ impl Encode for Content<'_> {
 
 impl<'a> Decode<'a> for SamplingBlock<'a> {
     fn decode(value: Json<'a>, path: &'static str) -> Result<Self, Error> {
-        match value.member("type").and_then(Json::text).as_deref() {
+        let kind = match value.member("type").and_then(Json::text).as_deref() {
             Some("tool_use") => {
                 let mut call = ToolUse::decode(value, path)?;
                 call.extensions.retain(|(key, _)| key != "type");
-                Ok(Self::Use(call))
+                SamplingBlockKind::Use(call)
             }
             Some("tool_result") => {
                 let mut result = ToolResult::decode(value, path)?;
                 result.extensions.retain(|(key, _)| key != "type");
-                Ok(Self::Result(result))
+                SamplingBlockKind::Result(result)
             }
-            Some("text" | "image" | "audio") => content(value).map(Self::Media),
-            _ => Err(Error("messages[].content.type")),
-        }
+            Some("text" | "image" | "audio") => SamplingBlockKind::Media(content(value)?),
+            _ => return Err(Error("messages[].content.type")),
+        };
+        let prompt_bytes = match &kind {
+            SamplingBlockKind::Media(Content { kind: ContentKind::Text(text), .. }) => text.len(),
+            _ => value.bytes().len(),
+        };
+        Ok(Self { kind, prompt_bytes })
     }
 }
 impl Encode for SamplingBlock<'_> {
     fn encode<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let map = match self {
-            Self::Media(block) => return block.encode(serializer),
-            Self::Use(call) => {
+        let map = match &self.kind {
+            SamplingBlockKind::Media(block) => return block.encode(serializer),
+            SamplingBlockKind::Use(call) => {
                 let mut map = serializer.serialize_map(None)?;
                 call.entries(&mut map)?;
                 map.serialize_entry("type", "tool_use")?;
                 map
             }
-            Self::Result(result) => {
+            SamplingBlockKind::Result(result) => {
                 let mut map = serializer.serialize_map(None)?;
                 result.entries(&mut map)?;
                 map.serialize_entry("type", "tool_result")?;
@@ -157,20 +162,21 @@ fn sampling_fits(params: &Sampling<'_>) -> Result<(), Error> {
         }
     }
     for message in &params.messages {
-        let blocks = match &message.content {
-            MessageContent::Single(block) => std::slice::from_ref(block),
-            MessageContent::Multiple(blocks) if SAMPLING_TOOLS => blocks.as_slice(),
-            MessageContent::Multiple(_) => return Err(Error("messages[].content")),
-        };
-        for block in blocks {
-            match block {
-                SamplingBlock::Use(_) | SamplingBlock::Result(_) if !SAMPLING_TOOLS => {
+        if !SAMPLING_TOOLS && matches!(message.content, MessageContent::Multiple(_)) {
+            return Err(Error("messages[].content"));
+        }
+        for block in message.content.blocks() {
+            match &block.kind {
+                SamplingBlockKind::Use(_) | SamplingBlockKind::Result(_) if !SAMPLING_TOOLS => {
                     return Err(Error("messages[].content.type"))
                 }
-                SamplingBlock::Media(block)
+                SamplingBlockKind::Media(block)
                     if !AUDIO && matches!(block.kind, ContentKind::Audio { .. }) =>
                 {
                     return Err(Error("messages[].content.audio"))
+                }
+                SamplingBlockKind::Result(result) if TASK && result.structured.is_some_and(|v| !v.bytes().starts_with(b"{")) => {
+                    return Err(Error("messages[].content.structuredContent"))
                 }
                 _ => (),
             }
