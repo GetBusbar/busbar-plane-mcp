@@ -334,6 +334,9 @@ pub struct Call {
     pub(crate) stage: Stage,
     /// A hook screens this request on its projection (`RQ_PROJECT`).
     project: bool,
+    /// The answered attempt must state its output IR.
+    output: bool,
+    output_answer: Option<crate::output::Answer>,
     pub(crate) line: bool,
     pub(crate) principal: String,
     admin: Option<AdminJob>,
@@ -447,6 +450,8 @@ impl Call {
             look: None,
             roots_epoch: 0,
             project: false,
+            output: false,
+            output_answer: None,
             stage: Stage::Answered,
             line,
             principal,
@@ -520,6 +525,9 @@ impl Call {
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
+        if self.output {
+            crate::output::state(self.output_answer.take().as_ref(), out)?;
+        }
         self.stage = Stage::Answered;
         self.responded = true;
         if self.line {
@@ -780,6 +788,7 @@ impl Plane for Mcp {
     ) -> Result<Call, Fail> {
         let line = req.route == route::LINE;
         let mut call = Call::new(line, principal_of(req.identity.get()));
+        call.output = req.flags & plane::RQ_OUTPUT != 0;
         call.wall_ns = h.now_ns();
         call.now = call.wall_ns / 1_000_000_000;
         match req.route {
@@ -1295,6 +1304,28 @@ fn write_progress(
     }
 }
 
+/// Server-initiated records cannot use the carrier's out-of-band EMIT path under a gate.
+/// Refuse this call and cancel its upstream before any of those records can reach the caller.
+fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    s.failed = true;
+    s.output_answer = None;
+    let id = match &s.disposition {
+        Some(Disposition::Request { id, .. }) => Some(id.clone()),
+        _ => None,
+    };
+    let refusal = Refusal {
+        status: 403,
+        id,
+        code: crate::codec::CODE_REFUSED,
+        message: "the output gate cannot screen this server-initiated message".into(),
+        data: Some(Raw::of(
+            &busbar_contract::json::json!({"reason": "hook_rejected"}),
+        )),
+    };
+    s.refuse(out, &refusal)?;
+    wire::up_cut(out)
+}
+
 /// The progress messages the member's event-stream answer has completed so far, relayed in order.
 fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(to) = progress_to(s) else {
@@ -1303,10 +1334,20 @@ fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
         return Ok(());
     };
+    let gated = s.output;
+    let mut blocked = false;
     let mut begun = s.progress.streaming();
     crate::call::progress_frames_bounded(&s.raw, &mut s.progress, caller, to, &mut |frame| {
-        write_progress(out, to, &mut begun, frame)
+        if gated {
+            blocked = true;
+            Ok(())
+        } else {
+            write_progress(out, to, &mut begun, frame)
+        }
     })?;
+    if blocked {
+        return refuse_unscreened(s, out);
+    }
     if begun {
         s.progress.begin_stream();
     }
@@ -1322,6 +1363,9 @@ fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), 
         return Ok(());
     };
     let mut begun = s.progress.streaming();
+    if s.output {
+        return refuse_unscreened(s, out);
+    }
     if let Some(frame) = s.progress.frame(message, caller, to) {
         write_progress(out, to, &mut begun, frame)?;
     }
@@ -1346,7 +1390,14 @@ fn core_refusal(arg: &[u8]) -> (u32, Vec<u8>) {
         id,
         code: crate::codec::CODE_REFUSED,
         message: text.into(),
-        data: None,
+        data: Records::new(arg).flatten().find_map(|rec| {
+            if rec.tag != tag::REFUSAL {
+                return None;
+            }
+            let (head, _) = rec.pod_tail::<RefusalRec>().ok()?;
+            (head.code == refused::R_POLICY)
+                .then(|| Raw::of(&busbar_contract::json::json!({"reason": "hook_rejected"})))
+        }),
     };
     (status, refusal.body())
 }
@@ -3601,6 +3652,9 @@ impl Mcp {
         // The message is classified once. The member's answer (the usual message) is settled from its bytes:
         // only a request or notice of the child's own is read as a tree.
         let class = crate::client::peer::classify(bytes);
+        if s.output && class.is_some() {
+            return refuse_unscreened(s, out);
+        }
         if matches!(
             &class,
             Some(crate::client::peer::ServerMessage::Notification(n))
@@ -3811,6 +3865,10 @@ impl Mcp {
             .as_ref()
             .is_some_and(|t| t.runner)
             .then(|| sent_id.clone());
+        if s.output {
+            let body = crate::call::answer_body(raw, sse, &sent_id);
+            s.output_answer = crate::output::raise(&body);
+        }
         let settled = settle_call_as(&admitted, def, status, raw, sse, s.round, &sent_id);
         let bytes_in = raw.len() as u64;
         if let Some(sent_id) = task_leg {
@@ -3852,6 +3910,9 @@ impl Mcp {
         match settled {
             Settled::Answer { status, body, line } => {
                 self.record_line(out, &mut s.scratch, &line)?;
+                if s.output && (status != 200 || self.apps_on()) {
+                    s.output_answer = None;
+                }
                 let (status, body) = self.apps_reply(s, admitted, out, status, body)?;
                 if s.awaiting.take().is_some() {
                     // The caller's retry could not be carried to the child: its answer is this refusal.
