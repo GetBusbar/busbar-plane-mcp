@@ -624,6 +624,18 @@ impl Call {
         }
     }
 
+    /// Move the epoch in the caller's scope so root answers sealed under the old epoch become stale.
+    fn rotate_roots(&mut self, h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+        let epoch = crate::roots::moved(h.random::<8>().map_err(|_| Fail::unsupported())?);
+        wire::store_caller(
+            out,
+            &mut self.scratch,
+            crate::roots::KEY,
+            &epoch,
+            crate::roots::TTL_S,
+        )
+    }
+
     /// Refuse the request. A task this session runs is not refused to its caller, who has its answer already
     /// or is owed the task: it ends `failed`, in the refusal's words.
     pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
@@ -1468,16 +1480,7 @@ impl Mcp {
                 call.stage = Stage::Answered;
                 call.responded = true;
                 if *announces_roots {
-                    // The caller's roots moved: a fresh epoch, so every ask sealed under the old one is stale.
-                    let epoch =
-                        crate::roots::moved(h.random::<8>().map_err(|_| Fail::unsupported())?);
-                    wire::store_caller(
-                        out,
-                        &mut call.scratch,
-                        crate::roots::KEY,
-                        &epoch,
-                        crate::roots::TTL_S,
-                    )?;
+                    call.rotate_roots(h, out)?;
                 }
                 if line {
                     wire::respond_line(out, &[])?;

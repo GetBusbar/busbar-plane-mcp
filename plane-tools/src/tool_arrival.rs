@@ -229,7 +229,7 @@ pub fn decide<'a>(body: Option<&Raw>, field: impl Fn(&str) -> Option<&'a str>) -
     let (id, method) = match envelope {
         Envelope::Notification { method } => {
             return Disposition::Notice {
-                announces_roots: crate::roots::announces(&method),
+                announces_roots: crate::roots::announces(&method, body),
             };
         }
         Envelope::Request { id, method } => (id, method),

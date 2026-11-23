@@ -323,6 +323,8 @@ pub(crate) fn admits(
 pub(crate) enum Step {
     /// A notification or a client's response: accepted (`202`), never answered.
     Accepted,
+    /// The caller announced a change to its roots.
+    RootsChanged,
     /// `ping`: an empty result.
     Ping(Value),
     /// A request the one dispatch answers, already raised into the stateless shape.
@@ -366,7 +368,13 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool) -> Step {
     }
     let written = crate::raw::Raw::of(&value);
     let (id, method) = match crate::tool_arrival::request(&written) {
-        Ok(crate::tool_arrival::Envelope::Notification { .. }) => return Step::Accepted,
+        Ok(crate::tool_arrival::Envelope::Notification { method }) => {
+            return if crate::roots::announces(&method, &written) {
+                Step::RootsChanged
+            } else {
+                Step::Accepted
+            };
+        }
         Ok(crate::tool_arrival::Envelope::Request { id, method }) => (id.to_value(), method),
         Err(refusal) => return Step::Refuse(refusal),
     };

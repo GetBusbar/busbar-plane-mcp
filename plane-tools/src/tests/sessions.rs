@@ -259,6 +259,57 @@ fn a_notification_and_a_client_response_are_accepted_and_ping_is_empty() {
 }
 
 #[test]
+fn only_well_formed_roots_notifications_move_the_epoch() {
+    use crate::tool_arrival::{decide, Disposition};
+
+    let method = crate::ask::NOTIFY_ROOTS_LIST_CHANGED;
+    let plain = json!({"jsonrpc": "2.0", "method": method});
+    let metadata = json!({"jsonrpc": "2.0", "method": method, "params": {"_meta": {}}});
+    let invalid_params = json!({"jsonrpc": "2.0", "method": method, "params": []});
+    let invalid_metadata = json!({"jsonrpc": "2.0", "method": method, "params": {"_meta": null}});
+    let other = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+
+    for (notice, rotates) in [
+        (plain, true),
+        (metadata, true),
+        (invalid_params, false),
+        (invalid_metadata, false),
+        (other, false),
+    ] {
+        let notice = Raw::of(&notice);
+        for legacy in [false, true] {
+            let want = if rotates {
+                Step::RootsChanged
+            } else {
+                Step::Accepted
+            };
+            assert_eq!(step(Some(&notice), legacy), want);
+        }
+        assert_eq!(
+            decide(Some(&notice), |_| None),
+            Disposition::Notice {
+                announces_roots: rotates,
+            }
+        );
+    }
+
+    for invalid in [
+        json!({"jsonrpc": "2.0", "method": method, "id": 1}),
+        json!({"jsonrpc": "2.0", "method": method, "id": null}),
+        json!({"jsonrpc": "1.0", "method": method}),
+    ] {
+        let invalid = Raw::of(&invalid);
+        for legacy in [false, true] {
+            assert!(matches!(step(Some(&invalid), legacy), Step::Refuse(_)));
+        }
+        assert!(matches!(
+            decide(Some(&invalid), |_| None),
+            Disposition::Refused(_)
+        ));
+    }
+}
+
+#[test]
 fn a_dispatched_message_is_raised_into_the_stateless_shape() {
     let Step::Dispatch(raised) = step(Some(&crate::raw::Raw::of(&list())), false) else {
         panic!("tools/list is dispatched");
