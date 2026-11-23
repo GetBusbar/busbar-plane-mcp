@@ -180,7 +180,11 @@ pub(crate) fn posted(request: OutboundRequest) -> OutboundCall {
 
 /// `call` lowered into the open session `session` that speaks `revision`: a further request in it (the call
 /// after a look, a look's next page), sent as its own exchange.
-pub(crate) fn in_session(call: &OutboundCall, revision: Revision, session: &str) -> Result<OutboundCall, crate::ir::Error> {
+pub(crate) fn in_session(
+    call: &OutboundCall,
+    revision: Revision,
+    session: &str,
+) -> Result<OutboundCall, crate::ir::Error> {
     let mut lowered = OutboundRequest::default();
     compat::lower_request(
         &mut lowered,
@@ -271,7 +275,10 @@ impl Ladder {
     }
 
     /// A further page of this operation, carried in the session already negotiated for it.
-    pub(crate) fn lower(&self, request: OutboundRequest) -> Result<OutboundRequest, crate::ir::Error> {
+    pub(crate) fn lower(
+        &self,
+        request: OutboundRequest,
+    ) -> Result<OutboundRequest, crate::ir::Error> {
         let Some(revision) = self.revision else {
             return Ok(request);
         };

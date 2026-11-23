@@ -119,10 +119,25 @@ impl Mcp {
             .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))
             .is_some();
         if let Some(revision) = self.carriers.revision(carrier).filter(|_| !stateless) {
-            if let Some(raised) = adapt::raise(&crate::raw::Raw::of(message)) {
-                // seam (lane D): the raised line as the tree the session lane still reads.
-                *message = raised.to_value();
-                call.revision = Some(revision);
+            let written = crate::raw::Raw::of(message);
+            match adapt::raise(&written, revision) {
+                Ok(raised) => {
+                    *message = raised.to_value();
+                    call.revision = Some(revision);
+                }
+                Err(error) => match crate::tool_arrival::request(&written) {
+                    Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
+                        let body = busbar_contract::jsonrpc::error_bytes(
+                            id.as_bytes(),
+                            crate::codec::CODE_INVALID_PARAMS,
+                            &format!("Cannot translate `{error}` from MCP {}.", revision.wire()),
+                            None,
+                        );
+                        return self.line_answer(call, out, &body);
+                    }
+                    // Notifications and malformed envelopes retain the dispatcher's normal handling.
+                    _ => (),
+                },
             }
         }
         call.original = Some(crate::raw::Raw::of(message));

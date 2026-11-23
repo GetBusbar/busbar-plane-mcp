@@ -8,7 +8,6 @@ argguard.rs	codec
 ask.rs	codec
 call.rs	adapt
 call.rs	client::jsonrpc
-call.rs	client::peer
 call.rs	codec
 carrier.rs	codec
 catalogue.rs	codec
@@ -40,7 +39,6 @@ session.rs	codec
 session/flows.rs	adapt
 session/flows.rs	client::jsonrpc
 session/flows.rs	codec
-session/rungs.rs	adapt
 session/streams.rs	codec
 sessions.rs	adapt
 sessions.rs	codec

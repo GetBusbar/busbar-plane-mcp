@@ -523,7 +523,7 @@ impl Mcp {
             &rec.encode(),
             sessions::SESSION_TTL_S,
         )?;
-        match sessions::step(message, legacy) {
+        match sessions::step(message, revision, legacy) {
             Step::Accepted => s.direct(out, STATUS_ACCEPTED, &[]),
             Step::Ping(id) => {
                 s.serve(legacy);

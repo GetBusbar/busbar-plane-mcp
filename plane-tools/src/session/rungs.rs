@@ -86,7 +86,7 @@ impl Mcp {
                     generic::PAIR => {
                         if let Ok((name, value)) = rec.pair() {
                             let value = String::from_utf8_lossy(value);
-                            if name.eq_ignore_ascii_case(crate::adapt::H_SESSION_ID) {
+                            if name.eq_ignore_ascii_case(crate::registry::H_SESSION_ID) {
                                 s.rung_session = Some(crate::cold::text(&value));
                             } else if name.eq_ignore_ascii_case("content-type") {
                                 s.rung_sse = value
@@ -232,7 +232,7 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &exchange.call.body)?;
-        s.progress.sent(&exchange.call.body);
+        s.progress.sent_http(&exchange.call, s.revision);
         s.sent_bytes = s.sent_bytes.saturating_add(exchange.call.body.len() as u64);
         s.raw.clear();
         Ok(())

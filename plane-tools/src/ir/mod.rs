@@ -244,8 +244,10 @@ impl std::error::Error for Error {}
 /// Request or notification facts, independent of the session carrier.
 #[derive(Debug)]
 pub struct Request<'a> {
+    /// Whether the source carried the JSON-RPC 2.0 marker.
+    pub has_jsonrpc: bool,
     /// Correlation id; absent on notifications.
-    pub id: Option<Json<'a>>,
+    pub id: Option<Identifier<'a>>,
     /// Operation and its method-specific parameters.
     pub operation: Operation<'a>,
     /// Preserve the difference between an omitted params member and an empty object.

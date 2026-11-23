@@ -79,10 +79,16 @@ borrowed_field!(Integer, |v: &[u8]| v
     .unwrap_or(v)
     .iter()
     .all(u8::is_ascii_digit));
-borrowed_field!(Identifier, |v: &[u8]| matches!(
-    v.first(),
-    Some(b'"' | b'-' | b'0'..=b'9')
-));
+impl<'a> Decode<'a> for Identifier<'a> {
+    fn decode(value: Json<'a>, path: &'static str) -> Result<Self, Error> {
+        Self::from_json(value).ok_or(Error(path))
+    }
+}
+impl Encode for Identifier<'_> {
+    fn encode<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.json().serialize(serializer)
+    }
+}
 
 impl<'a, T: Decode<'a>> Decode<'a> for Vec<T> {
     fn decode(value: Json<'a>, path: &'static str) -> Result<Self, Error> {

@@ -1939,7 +1939,7 @@ fn schema_plan_built_once_per_generation() {
 /// A relay whose member was sent the token `busbar-1`.
 fn relay_sent_busbar_1() -> ProgressRelay {
     let mut relay = ProgressRelay::default();
-    relay.sent(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":"busbar-1"},"name":"t"}}"#);
+    relay.sent(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":"busbar-1"},"name":"t"}}"#, Revision::R2026_07_28, None);
     relay
 }
 
@@ -2060,7 +2060,11 @@ fn a_stream_read_piece_by_piece_gives_the_same_frames() {
         let whole = progress_frames(&body);
         assert_eq!(whole.len(), 3, "{}", String::from_utf8_lossy(&body));
         let mut relay = ProgressRelay::default();
-        relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-0"}}}"#);
+        relay.sent(
+            br#"{"params":{"_meta":{"progressToken":"busbar-0"}}}"#,
+            Revision::R2026_07_28,
+            None,
+        );
         let mut pieces: Vec<Vec<u8>> = Vec::new();
         for end in 1..=body.len() {
             let _: Result<(), ()> = progress_frames_bounded(
@@ -2093,18 +2097,33 @@ fn an_event_over_the_size_limit_is_not_read_and_later_ones_are() {
 #[test]
 fn a_token_is_remembered_from_the_request_sent() {
     let mut relay = ProgressRelay::default();
-    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#);
+    relay.sent(
+        br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#,
+        Revision::R2026_07_28,
+        None,
+    );
     assert_eq!(
-        relay.token.as_ref().map(Raw::as_text),
+        relay
+            .correlation
+            .as_ref()
+            .map(|(token, _, _)| token.as_text()),
         Some(r#""busbar-1""#)
     );
-    relay.sent(br#"{"params":{"name":"t"}}"#);
-    assert!(relay.token.is_none());
-    relay.sent(br#"{"params":{"_meta":{"progressToken":null}}}"#);
-    assert!(relay.token.is_none());
-    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-2"}}}"#);
-    relay.sent(b"");
-    assert!(relay.token.is_none());
+    relay.sent(br#"{"params":{"name":"t"}}"#, Revision::R2026_07_28, None);
+    assert!(relay.correlation.is_none());
+    relay.sent(
+        br#"{"params":{"_meta":{"progressToken":null}}}"#,
+        Revision::R2026_07_28,
+        None,
+    );
+    assert!(relay.correlation.is_none());
+    relay.sent(
+        br#"{"params":{"_meta":{"progressToken":"busbar-2"}}}"#,
+        Revision::R2026_07_28,
+        None,
+    );
+    relay.sent(b"", Revision::R2026_07_28, None);
+    assert!(relay.correlation.is_none());
 }
 
 #[test]
@@ -2138,7 +2157,11 @@ fn a_slot_is_read_from_busbars_own_token_only() {
 #[test]
 fn progress_with_a_matching_token_still_requires_a_numeric_measurement() {
     let mut relay = ProgressRelay::default();
-    relay.sent(br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#);
+    relay.sent(
+        br#"{"params":{"_meta":{"progressToken":"busbar-1"}}}"#,
+        Revision::R2026_07_28,
+        None,
+    );
     let caller = Raw::of(&42);
     for message in [
         &br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1"}}"#[..],

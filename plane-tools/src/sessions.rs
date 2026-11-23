@@ -321,7 +321,7 @@ pub(crate) enum Step {
 }
 
 /// Reads one message of a session. `legacy` = it arrived at the message address.
-pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
+pub(crate) fn step(message: Option<crate::raw::Raw>, revision: Revision, legacy: bool) -> Step {
     // The message was read and written by the facade when it arrived: it reads back.
     let Some(mut value) = message.and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok())
     else {
@@ -350,14 +350,21 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
         SessionMethod::Accept => Step::Accepted,
         SessionMethod::Ping => Step::Ping(id),
         SessionMethod::Dispatch => {
-            let Some(raised) = adapt::raise(&crate::raw::Raw::of(&value)) else {
-                return Step::Refuse(Refusal {
-                    status: STATUS_BAD_REQUEST,
-                    id: Some(crate::raw::Raw::of(&id)),
-                    code: crate::codec::CODE_INVALID_PARAMS,
-                    message: "`params` must be an object when present.".into(),
-                    data: None,
-                });
+            let raised = match adapt::raise(&written, revision) {
+                Ok(raised) => raised,
+                Err(error) => {
+                    return Step::Refuse(Refusal {
+                        status: STATUS_BAD_REQUEST,
+                        id: Some(crate::raw::Raw::of(&id)),
+                        code: crate::codec::CODE_INVALID_PARAMS,
+                        message: format!(
+                            "Cannot translate `{error}` from MCP {}.",
+                            revision.wire()
+                        )
+                        .into(),
+                        data: None,
+                    })
+                }
             };
             // seam (lane D): the raised message as the tree the session lane still dispatches.
             Step::Dispatch(Box::new(raised.to_value()))

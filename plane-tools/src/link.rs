@@ -177,7 +177,11 @@ impl Link {
     /// A further message on a held link (`call`, the stateless request as the dialect builds it): it is
     /// POSTed to the stream's address, lowered, and its answer is read from the stream as the first one was.
     /// `keep` holds the stream again once it is answered. `None` when the link holds no stream.
-    pub(crate) fn carry(&mut self, call: &OutboundCall, keep: bool) -> Result<Option<OutboundCall>, crate::ir::Error> {
+    pub(crate) fn carry(
+        &mut self,
+        call: &OutboundCall,
+        keep: bool,
+    ) -> Result<Option<OutboundCall>, crate::ir::Error> {
         if self.stage != Stage::Held {
             return Ok(None);
         }
@@ -350,7 +354,9 @@ impl Link {
                 Revision::R2024_11_05,
                 None,
                 None,
-            ) { return self.end(LinkStep::Refused(error)); }
+            ) {
+                return self.end(LinkStep::Refused(error));
+            }
             return LinkStep::Send(post(ladder::exchange::CALL, request));
         }
         LinkStep::Wait

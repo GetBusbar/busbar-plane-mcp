@@ -229,9 +229,15 @@ pub fn lower_request(
             raw_of(&bytes).ok_or(crate::ir::Error("request"))?
         }
         // Preserve the facade's historical handling of non-request documents.
-        Err(crate::ir::Error("request" | "method")) if
-            crate::ir::Json::read(&req.body).ok().and_then(|v| v.member("method")).and_then(crate::ir::Json::text).is_none() =>
-            raw_of(&req.body).unwrap_or_default(),
+        Err(crate::ir::Error("request" | "method"))
+            if crate::ir::Json::read(&req.body)
+                .ok()
+                .and_then(|v| v.member("method"))
+                .and_then(crate::ir::Json::text)
+                .is_none() =>
+        {
+            raw_of(&req.body).unwrap_or_default()
+        }
         Err(error) => return Err(error),
     };
     session_envelope(out, req, url, body.into_bytes(), Some(revision), session);

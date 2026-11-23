@@ -10,6 +10,13 @@ const REQUEST_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 pub(crate) fn read_request(bytes: &[u8]) -> Result<Request<'_>, Error> {
     let object = Json::read(bytes).map_err(|_| Error("request"))?;
     let name = string(object, "method", "method")?;
+    let version = object.member("jsonrpc");
+    if version.is_some_and(|v| v.text().as_deref() != Some("2.0")) {
+        return Err(Error("jsonrpc"));
+    }
+    if object.member("result").is_some() || object.member("error").is_some() {
+        return Err(Error("response"));
+    }
     let params = object.member("params");
     let has_parameters = params.is_some();
     let params = params.unwrap_or(Json::EMPTY_OBJECT);
@@ -39,18 +46,19 @@ pub(crate) fn read_request(bytes: &[u8]) -> Result<Request<'_>, Error> {
     let operation = operation(name, params)?;
     operation_fits(&operation)?;
     Ok(Request {
-        id: object.member("id"),
+        has_jsonrpc: version.is_some(),
+        id: optional(object, "id")?,
         operation,
         has_parameters,
         metadata,
-        extensions: extensions(object, &["id", "method", "params"]),
+        extensions: extensions(object, &["id", "jsonrpc", "method", "params"]),
     })
 }
 
 /// Rebinding an operation id also rebinds its non-null progress token. The id is numeric on
 /// the upstream session leg, as required by the session's monotonically allocated ids.
 enum RequestField<'r, 'a> {
-    Json(&'r Json<'a>),
+    Json(Json<'a>),
     Text(&'r str),
     Id(u64),
     Parameters(ParametersWire<'r, 'a>),
@@ -81,14 +89,14 @@ impl Serialize for MetadataWire<'_, '_> {
         let meta = self.metadata;
         let mut fields: BTreeMap<&str, RequestField<'_, '_>> = BTreeMap::new();
         for (key, value) in &meta.extensions {
-            fields.insert(key, RequestField::Json(value));
+            fields.insert(key, RequestField::Json(*value));
         }
         if MODERN {
             if let Some(revision) = &meta.revision {
                 fields.insert(REQUEST_REVISION, RequestField::Text(revision));
             }
             if let Some(capabilities) = &meta.capabilities {
-                fields.insert(REQUEST_CAPABILITIES, RequestField::Json(capabilities));
+                fields.insert(REQUEST_CAPABILITIES, RequestField::Json(*capabilities));
             }
         }
         let rebound;
@@ -97,7 +105,7 @@ impl Serialize for MetadataWire<'_, '_> {
                 rebound = format!("busbar-{id}");
                 fields.insert("progressToken", RequestField::Text(&rebound));
             } else {
-                fields.insert("progressToken", RequestField::Json(progress));
+                fields.insert("progressToken", RequestField::Json(*progress));
             }
         }
         fields.serialize(serializer)
@@ -138,12 +146,15 @@ impl Serialize for RequestWire<'_, '_> {
         let request = self.request;
         let mut fields: BTreeMap<&str, RequestField<'_, '_>> = BTreeMap::new();
         for (key, value) in &request.extensions {
-            fields.insert(key, RequestField::Json(value));
+            fields.insert(key, RequestField::Json(*value));
         }
         if let Some(id) = &self.id {
             fields.insert("id", RequestField::Id(*id));
         } else if let Some(id) = &request.id {
-            fields.insert("id", RequestField::Json(id));
+            fields.insert("id", RequestField::Json(id.json()));
+        }
+        if request.has_jsonrpc {
+            fields.insert("jsonrpc", RequestField::Text("2.0"));
         }
         fields.insert("method", RequestField::Text(method(&request.operation)));
         let parameters;

@@ -162,7 +162,8 @@ fn lowered(request: &OutboundRequest, id: Option<u64>, revision: Revision) -> St
         revision,
         Some("sid"),
         id,
-    ).unwrap();
+    )
+    .unwrap();
     format!(
         "{} {:?} {}",
         out.url,

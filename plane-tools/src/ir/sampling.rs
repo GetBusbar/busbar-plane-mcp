@@ -24,6 +24,13 @@ borrowed_value!(Integer, "An exact JSON integer.");
 borrowed_value!(Decimal, "An exact JSON number.");
 borrowed_value!(Identifier, "A string or number used for correlation.");
 
+impl<'a> Identifier<'a> {
+    /// Read a string or numeric correlation value without rounding its spelling.
+    pub(crate) fn from_json(value: Json<'a>) -> Option<Self> {
+        matches!(value.bytes().first(), Some(b'"' | b'-' | b'0'..=b'9')).then_some(Self(value))
+    }
+}
+
 /// The author of a sampling message.
 #[derive(Clone, Copy, Debug)]
 pub enum Role {

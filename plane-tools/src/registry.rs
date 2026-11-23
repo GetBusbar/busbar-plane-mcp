@@ -114,8 +114,12 @@ pub use r2026_07_28::{H_SESSION_ID, METHOD_INITIALIZE, METHOD_INITIALIZED};
 
 /// Supply session-held facts before dispatching a session operation. A session caller cannot
 /// consent to a stateless input-required result, even if its initialization advertised asks.
-pub(crate) fn raise_session_request(body: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-    let mut request = read_request(Revision::R2025_11_25, body)?;
+pub(crate) fn raise_session_request(
+    revision: Revision,
+    body: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let mut request = read_request(revision, body)?;
     let metadata = request
         .metadata
         .get_or_insert_with(|| crate::ir::Metadata::Fields(Default::default()));

@@ -68,11 +68,11 @@ use crate::Mcp;
 
 mod flows;
 mod rungs;
+mod streams;
 
 fn unrepresentable(error: crate::ir::Error) -> Fail {
     Fail::refused_because(refused::R_INVALID, error.0)
 }
-mod streams;
 
 /// How long busbar's own ask state lives (`ask/<id>`).
 const ASK_TTL_S: u64 = crate::ask::DEFAULT_TTL_SECS;
@@ -1641,7 +1641,8 @@ impl Mcp {
             s.kept
                 .as_ref()
                 .map(|(revision, session)| crate::ladder::in_session(&page, *revision, session))
-                .transpose().map_err(unrepresentable)?
+                .transpose()
+                .map_err(unrepresentable)?
         };
         let page = lowered.as_ref().unwrap_or(&page);
         out.put_text(generic::H_METHOD, page.verb)?;
@@ -1893,7 +1894,10 @@ impl Mcp {
         let carried = s
             .link
             .as_mut()
-            .map(|link| link.carry(&template, false)).transpose().map_err(unrepresentable)?.flatten();
+            .map(|link| link.carry(&template, false))
+            .transpose()
+            .map_err(unrepresentable)?
+            .flatten();
         let lowered;
         let call = if let Some(carried) = carried {
             lowered = carried;
@@ -1901,7 +1905,8 @@ impl Mcp {
         } else if let Some((revision, session)) = s.kept.clone().filter(|_| continuation.is_none())
         {
             let (climb, resumed) =
-                crate::ladder::Ladder::resume(template.clone(), revision, session).map_err(unrepresentable)?;
+                crate::ladder::Ladder::resume(template.clone(), revision, session)
+                    .map_err(unrepresentable)?;
             s.ladder = Some(climb);
             lowered = resumed;
             &lowered
@@ -1928,7 +1933,7 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &call.body)?;
-        s.progress.sent(&call.body);
+        s.progress.sent_http(call, s.revision);
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
         // A member that refuses the stateless revision is climbed to with this request as the template.
         s.template = Some(template);
@@ -1966,7 +1971,8 @@ impl Mcp {
         let list = match s.kept.as_ref() {
             Some((revision, session)) => {
                 let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template.clone(), *revision, session.clone()).map_err(unrepresentable)?;
+                    crate::ladder::Ladder::resume(template.clone(), *revision, session.clone())
+                        .map_err(unrepresentable)?;
                 s.ladder = Some(climb);
                 lowered = resumed;
                 &lowered
@@ -3516,7 +3522,11 @@ impl Mcp {
         };
         s.channel = Channel::Calling;
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
-        s.progress.sent(&call.body);
+        s.progress.sent(
+            &call.body,
+            crate::registry::Revision::R2026_07_28,
+            s.revision,
+        );
         out.put_pod_tail(
             tag::EX_MSG,
             &ExMsg {
