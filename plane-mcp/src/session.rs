@@ -1560,7 +1560,7 @@ impl Mcp {
         s.pages = admin::Pages::default();
         s.listing_url = url;
         s.listing_scope = None;
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+        if def.exchanges_token {
             let mut scope = String::new();
             crate::tool_scope::registration_scope(member, def, &mut scope);
             out.put_text(tag::UP_SCOPE, &scope)?;
@@ -1796,7 +1796,7 @@ impl Mcp {
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
         // The scope this call asks the member's token for (round 22): derived, never configured.
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+        if def.exchanges_token {
             let mut scope = s.up_scope.take().unwrap_or_default();
             crate::tool_scope::caller_downscope(
                 &self.catalogue,
@@ -1846,7 +1846,7 @@ impl Mcp {
         s.pages = admin::Pages::default();
         s.listing_url = crate::cold::text(url);
         s.listing_scope = None;
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+        if def.exchanges_token {
             let mut scope = String::new();
             crate::tool_scope::caller_downscope(
                 &self.catalogue,
@@ -2050,12 +2050,7 @@ impl Mcp {
                 // A member bound to the token exchange states the scope its caller may reach: every tool
                 // of the member the caller is granted.
                 let def = self.section.servers.get(&*entry.server);
-                if def.is_some_and(|d| {
-                    crate::tool_scope::exchanges(
-                        d,
-                        self.section.effective_upstream_credentials(&entry.server),
-                    )
-                }) {
+                if def.is_some_and(|d| d.exchanges_token) {
                     for twin in self.catalogue.tools_of(&entry.server) {
                         call.ask_grant(out, SCOPE_TOOL, &twin.namespaced)?;
                     }
