@@ -831,6 +831,16 @@ impl Open for Mcp {
         Ok(())
     }
 
+    /// Expose the same normalization to offline validation as to a converting open.
+    fn check_settled(_h: &Host, config: &[u8], w: &mut Out<'_>) -> Result<(), Full> {
+        // The SDK calls this only after `check` has accepted the identical bag.
+        let normalized = migrate::settle(config).map_err(|_| Full)?;
+        if let Some(config) = normalized.config {
+            settled::config(w, &config)?;
+        }
+        Ok(())
+    }
+
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (a server's url is
     /// core-owned registration field and core's connector dials it).
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
