@@ -832,7 +832,7 @@ impl Plane for Mcp {
                 ));
             }
         }
-        // The origin first: a browser origin neither loopback nor on the operator's list is refused (the
+        // The origin first: a browser origin not on the operator's list (loopback included) is refused (the
         // DNS-rebinding defence). A request with no `Origin` is not a browser's.
         let mut origins = call.fields.iter().filter(|(n, _)| n == "origin");
         let origin = origins.next().map(|(_, v)| v.as_str());

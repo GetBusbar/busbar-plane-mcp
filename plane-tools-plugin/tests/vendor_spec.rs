@@ -1105,6 +1105,29 @@ fn vendor_spec_m4_a_foreign_origin_opens_no_stream() {
     refused.end(&mut core);
 }
 
+/// A loopback `Origin` is never admitted implicitly, on any listener: with `allowed_origins` empty, a
+/// `localhost` or `127.0.0.1` page (a tunnel or a rebound name reaches a public listener the same way) is
+/// refused 403 and no stream opens. Operators list `http://localhost:PORT` to admit one.
+#[test]
+fn vendor_spec_m4_a_loopback_origin_not_listed_opens_no_stream() {
+    rests_on(
+        &TRANSPORTS_2024_11_05,
+        "1. Servers **MUST** validate the `Origin` header on all incoming connections to prevent DNS rebinding attacks",
+    );
+    let mut core = Core::new();
+    let node = core.node();
+    for origin in [
+        "http://localhost:6274",
+        "http://127.0.0.1:6274",
+        "http://[::1]:6274",
+    ] {
+        let refused = open_legacy_stream(&mut core, &node, Some(origin));
+        assert_eq!(refused.told.status, Some(403), "{origin}");
+        assert!(!refused.told.detached, "{origin}: no stream is held");
+        refused.end(&mut core);
+    }
+}
+
 /// Every message the plane writes on a `2024-11-05` stream after the address is a `message` event whose
 /// data is a JSON-RPC message of that revision: the `initialize` answer, a `ping`'s, a `tools/list`'s, and an
 /// unknown method's error, each an instance of the pinned schema's own definition.
