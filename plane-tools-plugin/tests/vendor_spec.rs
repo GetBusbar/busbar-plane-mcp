@@ -475,6 +475,9 @@ struct Told {
     finished: bool,
     cut: bool,
     channel: Option<u32>,
+    /// The last CHANNEL's framing and key.
+    channel_framing: u32,
+    channel_key: Option<String>,
     /// The messages written to a stdio child, in order.
     sent: Vec<ChildFrame>,
     ups: Vec<Up>,
@@ -525,7 +528,6 @@ impl Told {
             }
             PlaneOut::Finish => self.finished = true,
             PlaneOut::UpCut => self.cut = true,
-            PlaneOut::Channel { exchange, .. } => self.channel = Some(exchange),
             PlaneOut::ExMsg {
                 exchange,
                 flags,
@@ -537,6 +539,16 @@ impl Told {
                 stream,
                 bytes: bytes.to_vec(),
             }),
+            PlaneOut::Channel {
+                exchange,
+                framing,
+                key,
+                ..
+            } => {
+                self.channel = Some(exchange);
+                self.channel_framing = framing;
+                self.channel_key = Some(key.to_owned());
+            }
             PlaneOut::UpNew { exchange, .. } => self.ups.push(Up {
                 exchange,
                 ..Up::default()
@@ -567,6 +579,10 @@ impl Told {
         self.detach_keys.extend(next.detach_keys);
         self.finished |= next.finished;
         self.cut |= next.cut;
+        if next.channel.is_some() {
+            self.channel_framing = next.channel_framing;
+            self.channel_key = next.channel_key;
+        }
         self.channel = next.channel.or(self.channel);
         self.sent.extend(next.sent);
         self.ups.extend(next.ups);
@@ -2496,8 +2512,13 @@ fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() 
 // ---- M7: the client link to an upstream 2024-11-05 server ----
 
 /// The call to `fs` refused by the member on the stateless revision and on `initialize` (405 both), so the
-/// plane opens the member's `2024-11-05` event stream: the flight with the GET out on the link's exchange.
-fn linked_call(core: &mut Core, node: &Arc<dyn PlanePort>, verify_over_link: bool) -> Flight {
+/// plane holds the member's `2024-11-05` event stream: a GET core keeps open as the session's channel on the
+/// link's exchange (SSE framing, a key minted for this call), attached. Returns the flight and that exchange.
+fn linked_call(
+    core: &mut Core,
+    node: &Arc<dyn PlanePort>,
+    verify_over_link: bool,
+) -> (Flight, u32) {
     let body = stateless(
         "tools/call",
         7,
@@ -2521,20 +2542,48 @@ fn linked_call(core: &mut Core, node: &Arc<dyn PlanePort>, verify_over_link: boo
     let initialize = flight.told.ups.last().expect("the ladder's initialize");
     assert_eq!(initialize.method, "POST");
     let exchange = initialize.exchange;
+    let before = flight.told.ups.len();
     flight.head(core, exchange, 405, None);
     flight.finished(core, exchange);
-    let get = flight.told.ups.last().expect("the event stream's GET");
     assert_eq!(
-        get.method, "GET",
-        "a refused initialize opens the event stream"
+        flight.told.ups.len(),
+        before,
+        "a refused initialize opens the event stream as a channel, not as an exchange"
     );
-    flight
+    let link = flight
+        .told
+        .channel
+        .expect("a refused initialize holds the event stream");
+    assert_eq!(flight.told.channel_framing, p::CH_FRAME_SSE);
+    assert!(
+        flight
+            .told
+            .channel_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("busbar-2024-11-05:")),
+        "a key of the link's own: {:?}",
+        flight.told.channel_key
+    );
+    flight.attach(core, 1);
+    (flight, link)
+}
+
+/// One event core's SSE framing hands the plane: a `message` event's data alone, any other as
+/// `event: <name>\ndata: <data>`.
+fn framed(name: &str, data: &str) -> Vec<u8> {
+    if name == "message" {
+        data.as_bytes().to_vec()
+    } else {
+        format!("event: {name}\ndata: {data}").into_bytes()
+    }
 }
 
 /// An upstream `2024-11-05` server is reached as its stream says: every message to the address its first
 /// event, `endpoint`, names (a path on the member's own origin); `initialize` first, naming `2024-11-05`;
 /// `notifications/initialized` only after its answer arrived as a `message` event; then the call; and the
-/// call's answer read from the stream. Each message is an instance of the `2024-11-05` schema.
+/// call's answer read from the stream. Each message is an instance of the `2024-11-05` schema. All three go out
+/// as ordinary exchanges, one at a time, while the GET stays held: the channel is never cut, and the session ends
+/// (letting it go) only with the call's answer.
 #[test]
 fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_stream_names() {
     rests_on(
@@ -2551,20 +2600,9 @@ fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_st
     );
     let mut core = Core::new();
     let node = core.node();
-    let mut flight = linked_call(&mut core, &node, true);
-    let link = flight
-        .told
-        .ups
-        .last()
-        .map(|up| up.exchange)
-        .expect("the GET");
-    flight.head(&mut core, link, 200, Some("text/event-stream"));
+    let (mut flight, _link) = linked_call(&mut core, &node, true);
     let before = flight.told.ups.len();
-    flight.body(
-        &mut core,
-        link,
-        b"event: endpoint\ndata: /messages?sessionId=up-1\n\n",
-    );
+    flight.child(&mut core, &framed("endpoint", "/messages?sessionId=up-1"));
     assert_eq!(flight.told.ups.len(), before + 1, "initialize, alone");
     let (exchange, path, initialize) = {
         let up = &flight.told.ups[before];
@@ -2589,11 +2627,8 @@ fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_st
         "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
         "serverInfo": {"name": "old", "version": "1"}}});
     conforms("2024-11-05", "InitializeResult", &answer, &["result"]);
-    let event = format!(
-        "event: message\ndata: {}\n\n",
-        String::from_utf8(json::to_vec(&answer).expect("a document")).expect("UTF-8")
-    );
-    flight.body(&mut core, link, event.as_bytes());
+    let event = String::from_utf8(json::to_vec(&answer).expect("a document")).expect("UTF-8");
+    flight.child(&mut core, &framed("message", &event));
     assert_eq!(flight.told.ups.len(), before + 2, "the notification");
     let (exchange, path, initialized) = {
         let up = &flight.told.ups[before + 1];
@@ -2623,11 +2658,10 @@ fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_st
     let exchange = up.exchange;
     flight.head(&mut core, exchange, 202, None);
     flight.finished(&mut core, exchange);
-    let event = format!(
-        "event: message\ndata: {}\n\n",
-        String::from_utf8(result).expect("UTF-8")
+    flight.child(
+        &mut core,
+        &framed("message", &String::from_utf8(result).expect("UTF-8")),
     );
-    flight.body(&mut core, link, event.as_bytes());
     let (exchange, path, call) = {
         let up = flight.told.ups.last().expect("the verified call");
         assert_eq!(up.method, "POST");
@@ -2638,49 +2672,63 @@ fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_st
     assert_eq!(call["params"]["name"], "read_file", "{call}");
     flight.head(&mut core, exchange, 202, None);
     flight.finished(&mut core, exchange);
+    assert!(
+        !flight.told.cut && !flight.told.finished && flight.told.status.is_none(),
+        "initialize, initialized and the call all went out while the GET stayed held"
+    );
     let reply = json!({"jsonrpc": "2.0", "id": call["id"].clone(),
         "result": {"content": [{"type": "text", "text": "read"}]}});
     conforms("2024-11-05", "CallToolResult", &reply, &["result"]);
-    let event = format!(
-        "event: message\ndata: {}\n\n",
-        String::from_utf8(json::to_vec(&reply).expect("a document")).expect("UTF-8")
-    );
-    flight.body(&mut core, link, event.as_bytes());
+    let event = String::from_utf8(json::to_vec(&reply).expect("a document")).expect("UTF-8");
+    flight.child(&mut core, &framed("message", &event));
+    assert!(!flight.told.cut, "a held channel is no exchange to cut");
     assert!(
-        flight.told.cut,
-        "the stream is cut once the call is answered"
+        flight.told.finished,
+        "the session ends with the call's answer, and core lets the channel go"
     );
     assert_eq!(flight.told.status, Some(200));
     assert_eq!(flight.told.json()["result"]["content"][0]["text"], "read");
     flight.end(&mut core);
 }
 
-/// An `endpoint` event naming another origin is never followed: no message is posted, the stream is cut.
+/// An `endpoint` event naming another origin is never followed: no message is posted, the caller is answered
+/// with the stateless refusal and the session ends, letting the channel go.
 #[test]
 fn vendor_spec_m7_an_endpoint_on_another_origin_is_never_posted_to() {
     let mut core = Core::new();
     let node = core.node();
-    let mut flight = linked_call(&mut core, &node, false);
-    let link = flight
-        .told
-        .ups
-        .last()
-        .map(|up| up.exchange)
-        .expect("the GET");
-    flight.head(&mut core, link, 200, Some("text/event-stream"));
+    let (mut flight, _link) = linked_call(&mut core, &node, false);
     let before = flight.told.ups.len();
-    flight.body(
+    flight.child(
         &mut core,
-        link,
-        b"event: endpoint\ndata: https://elsewhere.example/messages?sessionId=up-1\n\n",
+        &framed(
+            "endpoint",
+            "https://elsewhere.example/messages?sessionId=up-1",
+        ),
     );
     assert_eq!(
         flight.told.ups.len(),
         before,
         "busbar's credential never follows an address on another origin"
     );
-    assert!(flight.told.cut);
+    assert!(
+        flight.told.finished,
+        "the session ends and the channel goes"
+    );
     assert!(flight.told.status.is_some(), "the caller is answered");
+    flight.end(&mut core);
+}
+
+/// The held stream failing before the call is answered (core's `P_ERROR` on the channel's exchange) leaves the
+/// stateless answer standing: the caller is answered and the session ends.
+#[test]
+fn vendor_spec_m7_a_channel_that_fails_answers_the_caller() {
+    let mut core = Core::new();
+    let node = core.node();
+    let (mut flight, link) = linked_call(&mut core, &node, false);
+    flight.piece(&mut core, p::FROM_CORE, link, p::P_ERROR, &[]);
+    assert!(flight.told.status.is_some(), "the caller is answered");
+    assert!(flight.told.finished);
     flight.end(&mut core);
 }
 

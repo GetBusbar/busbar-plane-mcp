@@ -5,26 +5,46 @@
 //! `initialize` on its endpoint may still be an HTTP+SSE server (revision `2024-11-05`): a GET on the endpoint
 //! opens an event stream whose first event, `endpoint`, names the address messages are POSTed to, and every
 //! answer arrives as a `message` event on that stream, not in the POST's response. This is the climb for that
-//! member, one call per link: GET the stream, read the address (refused when it names another origin than the
+//! member, one call per link: hold the stream (a GET core keeps open as the session's channel, `CHANNEL` on
+//! [`LINK`] with SSE framing: core delivers each event as a message, a named one as `event: <name>\ndata: <data>`),
+//! read the address (refused when it names another origin than the
 //! registered one: busbar's credential never follows it), POST `initialize`, read its answer from the stream,
-//! POST `notifications/initialized`, POST the call lowered, read the call's answer from the stream; the stream
-//! is cut when the call is answered. Each POST is one upstream exchange core carries (`UP_NEW`): the
-//! credential, the pin and the dial are core's on every one. Pure: it reads what each exchange answered and
+//! POST `notifications/initialized`, POST the call lowered, read the call's answer from the stream; the channel is let go when the session ends.
+//! Each POST is one upstream exchange core carries (`UP_NEW`), one at a time while the channel stays held: the
+//! credential, the pin and the dial are core's on every one, the held GET's included. Pure: it reads what each exchange answered and
 //! says what is sent next, or which answer is the call's.
 
 use busbar_contract::json::{JsonValueTrait as _, Value};
 
 use crate::call::OutboundCall;
-use crate::client::compat::{self, EventReader};
+use crate::client::compat;
 use crate::client::jsonrpc::OutboundRequest;
 use crate::ladder::{self, Answer, Exchange};
 use crate::revision::Revision;
 
-/// The exchange number of the held GET (the ladder's own are 1 to 4).
+/// The exchange number of the held GET's channel (the ladder's own are 1 to 4).
 pub(crate) const LINK: u32 = 5;
 
-/// The most of one unfinished event the link keeps.
-const EVENT_MAX: usize = 16 * 1024 * 1024;
+/// What every link's channel key begins with: the plane's `demux` routes such a channel's messages to its one
+/// attachment (a key is minted per call, so its generation has one slot, the first).
+pub(crate) const CHANNEL_KEY_PREFIX: &str = "busbar-2024-11-05:";
+
+/// The slot core numbers the one attachment of a link's channel with (its generation's first).
+pub(crate) const CHANNEL_SLOT: u64 = 1;
+
+/// The channel key of one call's link: the prefix, then `nonce` in hex.
+pub(crate) fn channel_key(nonce: &[u8]) -> String {
+    let mut key = String::from(CHANNEL_KEY_PREFIX);
+    for byte in nonce {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
+}
+
+/// Whether `key` names a link's channel.
+pub(crate) fn is_channel_key(key: &str) -> bool {
+    key.starts_with(CHANNEL_KEY_PREFIX)
+}
 
 /// The origin an address is resolved against: only its path and query leave this module.
 const PLACEHOLDER_ORIGIN: &str = "https://upstream.invalid";
@@ -63,9 +83,6 @@ enum Stage {
 #[derive(Debug)]
 pub(crate) struct Link {
     stage: Stage,
-    reader: EventReader,
-    /// The events the last chunk completed, kept for the next.
-    events: Vec<crate::client::compat::StreamEvent>,
     template: OutboundCall,
     first: Answer,
     address: String,
@@ -150,8 +167,6 @@ impl Link {
         let call_id = id_of(&template.body);
         Link {
             stage: Stage::Opening,
-            reader: EventReader::new(EVENT_MAX),
-            events: Vec::new(),
             template,
             first,
             address: String::new(),
@@ -233,15 +248,6 @@ impl Link {
         step
     }
 
-    /// The stream's head: it must be an event stream.
-    pub(crate) fn opened(&mut self, status: u32, event_stream: bool) -> LinkStep {
-        if (200..300).contains(&status) && event_stream {
-            LinkStep::Wait
-        } else {
-            self.end(LinkStep::Abandon)
-        }
-    }
-
     /// The stream ended, or an exchange failed, before the call was answered. A held stream that ends with no
     /// message in flight loses nothing: the link is over, and a further message cannot ride it.
     pub(crate) fn broken(&mut self) -> LinkStep {
@@ -252,26 +258,22 @@ impl Link {
         self.end(LinkStep::Abandon)
     }
 
-    /// Bytes of the stream: every event they complete is read in order.
-    pub(crate) fn feed(&mut self, chunk: &[u8]) -> LinkStep {
+    /// One event of the held stream, as core's SSE framing delivers it: an unnamed (or `message`) event as its
+    /// data, any other as `event: <name>\ndata: <data>`. One that is not UTF-8 gives the link up.
+    pub(crate) fn message(&mut self, message: &[u8]) -> LinkStep {
         if self.stage == Stage::Over {
             return LinkStep::Wait;
         }
-        self.events.clear();
-        self.reader.feed_into(chunk, &mut self.events);
-        if self.reader.overflowed() {
+        let Ok(text) = std::str::from_utf8(message) else {
             return self.end(LinkStep::Abandon);
+        };
+        match text
+            .strip_prefix("event: ")
+            .and_then(|rest| rest.split_once("\ndata: "))
+        {
+            Some((name, data)) => self.event(Some(name), data),
+            None => self.event(None, text),
         }
-        let events = std::mem::take(&mut self.events);
-        let mut step = LinkStep::Wait;
-        for event in &events {
-            step = self.event(event.event.as_deref(), &event.data);
-            if step != LinkStep::Wait {
-                break;
-            }
-        }
-        self.events = events;
-        step
     }
 
     fn event(&mut self, name: Option<&str>, data: &str) -> LinkStep {

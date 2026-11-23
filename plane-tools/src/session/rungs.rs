@@ -6,8 +6,8 @@
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{self, tag, UpNew};
-use busbar_plugin_abi::records::{tag as generic, Out, Records, U32Rec, Writer};
+use busbar_plugin_abi::plane::{self, tag, ChanRec, UpNew};
+use busbar_plugin_abi::records::{tag as generic, Out, Records, Reply, U32Rec, Writer};
 
 use super::{read_head, Call, ANSWER_MAX};
 use crate::ladder::{self, Answer, Exchange, Ladder, Next, Rung};
@@ -237,7 +237,7 @@ impl Mcp {
             ),
             Next::Link(exchange) => {
                 Self::open_legacy_link(s);
-                self.send_rung(h, s, &exchange, out)
+                Self::hold_link(h, s, &exchange, out)
             }
             Next::Settle(answer) => {
                 // Core's retry verdict restarts the whole member attempt. A verification
@@ -371,6 +371,54 @@ impl Mcp {
 }
 
 impl Mcp {
+    /// The link's GET (`open`, as [`link::open_request`] builds it), held as the session's channel on
+    /// [`link::LINK`]: core sends it to the member the walk chose (its credential and pin are core's), keeps it open
+    /// and delivers each event as `piece(FROM_UPSTREAM, LINK, P_TEXT | P_FIN)` while the POSTs go out as ordinary
+    /// exchanges, one at a time. The key is minted for this call, so the channel is this session's alone, and is
+    /// let go when the session ends.
+    fn hold_link(h: &Host, s: &mut Call, open: &Exchange, out: &mut Out<'_>) -> Result<(), Fail> {
+        let nonce = h.random::<16>().map_err(|_| Fail::unsupported())?;
+        let mut tail = Reply::new();
+        tail.put_text(generic::TEXT, &link::channel_key(&nonce))?;
+        tail.put_text(generic::H_METHOD, open.call.verb)?;
+        tail.put_text(generic::H_PATH, &open.call.target)?;
+        for (name, value) in &open.call.fields {
+            tail.put_pair(generic::PAIR, name, value.as_bytes())?;
+        }
+        out.put_pod_tail(
+            tag::CHANNEL,
+            &ChanRec {
+                exchange: link::LINK,
+                carrier: plane::CARRIER_DEFAULT,
+                flags: 0,
+                framing: plane::CH_FRAME_SSE,
+            },
+            tail.as_bytes(),
+        )?;
+        s.held_link = true;
+        Ok(())
+    }
+
+    /// Core's word on the link's channel (`piece(FROM_CORE, LINK)`): attached (`P_CHANNEL`), the stream is open and
+    /// its first event is awaited; failed or ended (`P_ERROR`), the link is broken.
+    pub(super) fn link_from_core(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        flags: u32,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(link) = s.link.as_mut().filter(|link| !link.over()) else {
+            return Ok(());
+        };
+        let step = if flags & plane::P_ERROR != 0 {
+            link.broken()
+        } else {
+            LinkStep::Wait
+        };
+        self.link_step(h, s, step, out)
+    }
+
     /// Core's pieces on the `2024-11-05` link: the stream's head and events (the address, then each answer),
     /// and the POSTs' own endings, whose answers say nothing but whether they were taken.
     pub(super) fn piece_from_link(
@@ -385,33 +433,24 @@ impl Mcp {
         let Some(link) = s.link.as_mut().filter(|link| !link.over()) else {
             return Ok(());
         };
-        let step = if flags & plane::P_HEAD != 0 {
-            let (status, content_type, _) = read_head(bytes, s.wall_ns);
-            let status = status.unwrap_or(0);
-            if exchange == link::LINK {
-                link.opened(status, content_type.starts_with("text/event-stream"))
+        // The held stream's events arrive on [`link::LINK`] as channel messages; the POSTs' replies on their own
+        // exchanges, whose answers say nothing but whether they were taken.
+        let step = if exchange == link::LINK {
+            if flags & plane::P_ERROR != 0 {
+                link.broken()
+            } else if flags & plane::P_TEXT != 0 {
+                link.message(bytes)
             } else {
-                link.post_head(exchange, status);
                 LinkStep::Wait
             }
+        } else if flags & plane::P_HEAD != 0 {
+            let (status, _, _) = read_head(bytes, s.wall_ns);
+            link.post_head(exchange, status.unwrap_or(0));
+            LinkStep::Wait
         } else if flags & plane::P_ERROR != 0 {
-            if exchange == link::LINK {
-                link.broken()
-            } else {
-                link.posted(exchange, 502)
-            }
-        } else if flags & plane::P_BODY != 0 {
-            if exchange == link::LINK {
-                link.feed(bytes)
-            } else {
-                LinkStep::Wait
-            }
+            link.posted(exchange, 502)
         } else if flags & plane::P_END != 0 {
-            if exchange == link::LINK {
-                link.broken()
-            } else {
-                link.post_end(exchange)
-            }
+            link.post_end(exchange)
         } else {
             LinkStep::Wait
         };
@@ -451,16 +490,12 @@ impl Mcp {
             LinkStep::Wait => Ok(()),
             LinkStep::Send(exchange) => self.send_rung(h, s, &exchange, out),
             LinkStep::Settle(answer) => {
-                // A held stream stays open for the message that follows (a look's call); any other is cut.
-                if !s.link.as_ref().is_some_and(link::Link::held) {
-                    crate::wire::up_cut(out)?;
-                }
                 s.status = answer.status;
                 s.sse = answer.sse;
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
             }
             LinkStep::Abandon => {
-                crate::wire::up_cut(out)?;
+                // The channel is let go when the session ends, which the call's answer ends.
                 // A partial listing cannot be replaced with the first page or the previous stateless result.
                 if s.pages.read() > 0 && (Self::looking(s) || s.listing_member().is_some()) {
                     return self.listing_done(
@@ -471,6 +506,8 @@ impl Mcp {
                         out,
                     );
                 }
+                // A call carried on the stream a look held has no stateless answer of its own: its failure is
+                // the call's answer. (A look's page that fails falls back to the look's own first answer.)
                 if !Self::looking(s) && s.link.as_ref().is_some_and(link::Link::carried) {
                     return self.fail_streaming(
                         h,

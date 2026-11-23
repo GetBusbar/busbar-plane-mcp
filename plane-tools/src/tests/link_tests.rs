@@ -2,9 +2,10 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The upstream `2024-11-05` link, as the old `an_http_sse_upstream_is_reached_through_its_event_stream`
-//! wanted it: GET the stream, read the address it names, `initialize`, `initialized`, the lowered call, and the
-//! call's answer read off the stream; an address on another origin, a head that is no event stream and a
-//! stream that ends early leave the stateless answer standing.
+//! wanted it: hold the stream (core's channel, which delivers each event as one message), read the address it
+//! names, `initialize`, `initialized`, the lowered call, and the call's answer read off the stream; an address on
+//! another origin, a channel that fails or ends early and a POST that is refused leave the stateless answer
+//! standing.
 
 use busbar_contract::json::{json, Value};
 
@@ -47,12 +48,14 @@ fn link() -> Link {
     Link::new(template(), refused())
 }
 
+/// A named event as core's SSE framing delivers it (CH_FRAME_SSE): `event: <name>\ndata: <data>`.
 fn event(name: &str, data: &str) -> Vec<u8> {
-    format!("event: {name}\ndata: {data}\n\n").into_bytes()
+    format!("event: {name}\ndata: {data}").into_bytes()
 }
 
+/// A `message` event as core delivers it: its data alone.
 fn message(value: &Value) -> Vec<u8> {
-    event("message", &value.to_string())
+    value.to_string().into_bytes()
 }
 
 fn sent(step: LinkStep) -> Exchange {
@@ -100,9 +103,8 @@ fn the_stream_is_opened_with_a_get_that_keeps_the_credential_and_asks_for_events
 #[test]
 fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stream() {
     let mut link = link();
-    assert_eq!(link.opened(200, true), LinkStep::Wait);
 
-    let init = sent(link.feed(&event("endpoint", "/messages?sessionId=abc")));
+    let init = sent(link.message(&event("endpoint", "/messages?sessionId=abc")));
     assert_eq!(init.exchange, ladder::exchange::INITIALIZE);
     assert_eq!(init.call.verb, "POST");
     assert_eq!(init.call.target, "/messages?sessionId=abc");
@@ -113,7 +115,7 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     // The POST's own answer is not the member's: it says nothing until the stream does.
     assert_eq!(link.posted(init.exchange, 202), LinkStep::Wait);
 
-    let initialized = sent(link.feed(&message(&offer())));
+    let initialized = sent(link.message(&message(&offer())));
     assert_eq!(initialized.exchange, ladder::exchange::INITIALIZED);
     assert_eq!(initialized.call.target, "/messages?sessionId=abc");
     let body: Value = busbar_contract::json::parse(&initialized.call.body).unwrap();
@@ -133,7 +135,7 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     assert_eq!(link.posted(call.exchange, 202), LinkStep::Wait);
 
     let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
-    let LinkStep::Settle(answer) = link.feed(&message(&result)) else {
+    let LinkStep::Settle(answer) = link.message(&message(&result)) else {
         panic!("the call's answer settles the link");
     };
     assert_eq!(answer.status, 200);
@@ -144,30 +146,29 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     );
     assert!(link.over());
     assert_eq!(
-        link.feed(&message(&result)),
+        link.message(&message(&result)),
         LinkStep::Wait,
         "nothing more is read"
     );
 }
 
 #[test]
-fn events_split_across_pieces_and_unrelated_messages_are_read_in_order() {
+fn unrelated_messages_are_read_in_order() {
     let mut link = link();
-    let bytes = event("endpoint", "/m?s=1");
-    let (first, rest) = bytes.split_at(9);
-    assert_eq!(link.feed(first), LinkStep::Wait);
-    sent(link.feed(rest));
+    // A stream event that is no endpoint names no address: the link still waits for one.
+    assert_eq!(link.message(b"event: ping\ndata: 1"), LinkStep::Wait);
+    sent(link.message(&event("endpoint", "/m?s=1")));
     // A notification the member sends first is not initialize's answer.
     let note = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {}});
-    assert_eq!(link.feed(&message(&note)), LinkStep::Wait);
-    sent(link.feed(&message(&offer())));
+    assert_eq!(link.message(&message(&note)), LinkStep::Wait);
+    sent(link.message(&message(&offer())));
 }
 
 #[test]
 fn an_address_on_another_origin_is_never_followed() {
     let mut link = link();
     assert_eq!(
-        link.feed(&event("endpoint", "https://elsewhere.example/messages")),
+        link.message(&event("endpoint", "https://elsewhere.example/messages")),
         LinkStep::Abandon
     );
     assert!(link.over());
@@ -175,12 +176,13 @@ fn an_address_on_another_origin_is_never_followed() {
 }
 
 #[test]
-fn a_bad_stream_abandons_the_link_and_a_failed_post_keeps_its_status() {
-    assert_eq!(link().opened(200, false), LinkStep::Abandon);
-    assert_eq!(link().opened(404, true), LinkStep::Abandon);
+fn a_failed_channel_or_bytes_that_are_no_text_abandon_the_link_and_a_failed_post_keeps_its_status()
+{
+    // The channel could not be attached, or ended before the call was answered (core's P_ERROR on LINK).
     assert_eq!(link().broken(), LinkStep::Abandon);
+    assert_eq!(link().message(&[0xff, 0xfe]), LinkStep::Abandon);
     let mut link = link();
-    sent(link.feed(&event("endpoint", "/m?s=1")));
+    sent(link.message(&event("endpoint", "/m?s=1")));
     assert_eq!(
         link.posted(ladder::exchange::INITIALIZE, 500),
         LinkStep::Settle(Answer::failure(500))
@@ -190,8 +192,8 @@ fn a_bad_stream_abandons_the_link_and_a_failed_post_keeps_its_status() {
 #[test]
 fn each_post_uses_its_own_acknowledgement() {
     let mut link = link();
-    sent(link.feed(&event("endpoint", "/messages")));
-    sent(link.feed(&message(&offer())));
+    sent(link.message(&event("endpoint", "/messages")));
+    sent(link.message(&message(&offer())));
     link.post_head(ladder::exchange::INITIALIZED, 202);
     link.post_head(ladder::exchange::INITIALIZE, 503);
     assert_eq!(link.post_end(ladder::exchange::INITIALIZE), LinkStep::Wait);
@@ -207,19 +209,18 @@ fn each_post_uses_its_own_acknowledgement() {
 #[test]
 fn an_initialize_the_member_refuses_abandons_the_link() {
     let mut link = link();
-    sent(link.feed(&event("endpoint", "/m?s=1")));
+    sent(link.message(&event("endpoint", "/m?s=1")));
     let refusal = json!({"jsonrpc": "2.0", "id": INITIALIZE_ID,
         "error": {"code": -32602, "message": "unsupported"}});
-    assert_eq!(link.feed(&message(&refusal)), LinkStep::Abandon);
+    assert_eq!(link.message(&message(&refusal)), LinkStep::Abandon);
 }
 
 #[test]
 fn a_members_message_ahead_of_the_calls_answer_is_kept_for_the_call_to_relay() {
     let mut link = link();
-    assert_eq!(link.opened(200, true), LinkStep::Wait);
-    let init = sent(link.feed(&event("endpoint", "/messages?sessionId=abc")));
+    let init = sent(link.message(&event("endpoint", "/messages?sessionId=abc")));
     assert_eq!(link.posted(init.exchange, 202), LinkStep::Wait);
-    let initialized = sent(link.feed(&message(&offer())));
+    let initialized = sent(link.message(&message(&offer())));
     // Nothing the member says before the call is out is the call's.
     assert!(link.take_notices().is_empty());
     let call = sent(link.posted(initialized.exchange, 202));
@@ -228,9 +229,8 @@ fn a_members_message_ahead_of_the_calls_answer_is_kept_for_the_call_to_relay() {
     let progress = json!({"jsonrpc": "2.0", "method": "notifications/progress",
         "params": {"progressToken": "busbar-1", "progress": 1, "total": 2}});
     let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
-    let mut chunk = message(&progress);
-    chunk.extend_from_slice(&message(&result));
-    let LinkStep::Settle(_) = link.feed(&chunk) else {
+    assert_eq!(link.message(&message(&progress)), LinkStep::Wait);
+    let LinkStep::Settle(_) = link.message(&message(&result)) else {
         panic!("the call's answer settles the link");
     };
     let notices = link.take_notices();

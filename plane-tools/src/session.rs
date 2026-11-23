@@ -581,6 +581,9 @@ pub struct Call {
     kept_cache: Option<crate::ladder::KeptCache>,
     /// The member's `2024-11-05` event stream, once its `initialize` was refused as one that may speak it.
     link: Option<crate::link::Link>,
+    /// The session holds a `2024-11-05` link's GET as its channel: core keeps the session (and the channel) until
+    /// it FINISHes, which the call's answer does.
+    held_link: bool,
     /// What the ladder's current exchange answered in its head.
     rung_status: u32,
     rung_session: Option<String>,
@@ -851,6 +854,7 @@ impl Call {
             kept: None,
             kept_cache: None,
             link: None,
+            held_link: false,
             rung_status: 0,
             rung_session: None,
             rung_sse: false,
@@ -885,6 +889,17 @@ impl Call {
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
+        self.answer_unheld(out, status, body)?;
+        // A session that holds a link's channel ends with its call's answer: core lets the channel go then.
+        if self.held_link && self.responded && self.task.is_none() {
+            self.held_link = false;
+            wire::finish(out)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::answer`], before a held link's channel is let go.
+    fn answer_unheld(&mut self, out: &mut Out<'_>, status: u32, body: &[u8]) -> Result<(), Fail> {
         if self.output
             && self
                 .ses
@@ -1586,6 +1601,10 @@ impl Plane for Mcp {
                 self.task_send_stopped(s, out)
             }
             plane::FROM_UPSTREAM => self.piece_from_upstream(h, s, exchange, flags, bytes, out),
+            // The link's channel: attached, or failed or ended.
+            plane::FROM_CORE if exchange == crate::link::LINK && s.held_link => {
+                self.link_from_core(h, s, flags, out)
+            }
             plane::FROM_CORE if flags & plane::P_CHANNEL != 0 && exchange != 1 => Ok(()),
             plane::FROM_CORE => {
                 let responded = s.responded;
@@ -1850,6 +1869,20 @@ impl Plane for Mcp {
         message: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // A `2024-11-05` link's held stream: its key was minted for one call, so every event it carries (the
+        // `endpoint`, each answer, a progress message) is that call's, in its generation's one slot. No ask is
+        // ever outstanding on it (a held request takes no writes), so none is completed.
+        if crate::link::is_channel_key(key.get()) {
+            out.put_pod(
+                tag::DEMUX,
+                &DemuxRec {
+                    slot: crate::link::CHANNEL_SLOT,
+                    flags: 0,
+                    _r: 0,
+                },
+            )?;
+            return Ok(());
+        }
         // The message as the facade writes it (what a reply to it echoes), read in place.
         let Some(message) = crate::codec::wire_json::raw_of(message.get()) else {
             return Ok(());
@@ -2493,7 +2526,7 @@ impl Mcp {
         let looking = Self::looking(s);
         if !looking {
             if let Some(link) = s.link.as_mut().filter(|link| link.held()) {
-                wire::up_cut(out)?;
+                // The held stream is the session's channel: core lets it go when the listing's session ends.
                 link.release();
                 return self.listing_done(s, sighting, out);
             }
@@ -3027,10 +3060,9 @@ impl Mcp {
         line: Option<&CallLine>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // A `2024-11-05` stream the look held for the call is let go: nothing of the call is sent.
-        if s.link.take().is_some_and(|link| link.held()) {
-            wire::up_cut(out)?;
-        }
+        // A `2024-11-05` stream the look held for the call is let go (its channel when the session ends, which
+        // the refusal ends): nothing of the call is sent.
+        s.link = None;
         if let Some(line) = line {
             self.record_line(out, &mut s.scratch, line)?;
         }
@@ -6073,14 +6105,13 @@ mod listing_page_transport_tests {
         });
         Mcp::open_legacy_link(&mut s);
         let link = s.link.as_mut().unwrap();
-        link.opened(200, true);
-        link.feed(b"event: endpoint\ndata: /messages?session=one\n\n");
+        link.message(b"event: endpoint\ndata: /messages?session=one");
         let offered = json::json!({"jsonrpc":"2.0","id":crate::client::compat::INITIALIZE_ID,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"member","version":"1"}}});
-        link.feed(format!("data: {offered}\n\n").as_bytes());
+        link.message(offered.to_string().as_bytes());
         link.posted(crate::ladder::exchange::INITIALIZED, 202);
         let page = json::json!({"jsonrpc":"2.0","id":admin::LISTING_ID,"result":{"tools":[],"nextCursor":"second"}});
         assert!(matches!(
-            link.feed(format!("data: {page}\n\n").as_bytes()),
+            link.message(page.to_string().as_bytes()),
             crate::link::LinkStep::Settle(_)
         ));
         assert!(link.held());
@@ -6095,8 +6126,7 @@ mod listing_page_transport_tests {
         let id = Mcp::sent_operation_id(&s).unwrap().clone();
         let final_page = json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}});
         let link = s.link.as_mut().unwrap();
-        let crate::link::LinkStep::Settle(answer) =
-            link.feed(format!("data: {final_page}\n\n").as_bytes())
+        let crate::link::LinkStep::Settle(answer) = link.message(final_page.to_string().as_bytes())
         else {
             panic!("second page")
         };
