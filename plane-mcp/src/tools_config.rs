@@ -1255,16 +1255,16 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
                 ));
             }
 
-            if def.token_exchange.is_some()
+            if (def.token_exchange.is_some() || def.exchanges_token)
                 && !publish_as
                     .bytes()
                     .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
             {
                 return Err(format!(
                     "{at}: `tools_allow.{tool}.publish_as: {publish_as:?}` must be one RFC 6749 \
-                     scope token when `token_exchange:` is configured. Use printable ASCII without \
+                     scope token when requests carry a derived scope. Use printable ASCII without \
                      spaces, double quotes or backslashes; the published name is sent unchanged \
-                     as one OAuth scope, so a space would request more than one scope."
+                     as one scope, so a space would request more than one scope."
                 ));
             }
         }
