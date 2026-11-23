@@ -430,6 +430,8 @@ pub struct Call {
     /// Where the listing's member is asked, and the scope its token is asked for, for the pages after the first.
     listing_url: String,
     listing_scope: Option<String>,
+    /// The complete sighting held until the listing's upstream session has been released.
+    listing_sighting: Option<Sighting>,
     /// The child generation this call's attachment is on.
     generation: u64,
     /// Set once this call relayed its stdio child's ask and answered its client.
@@ -503,6 +505,7 @@ impl Call {
             pages: admin::Pages::default(),
             listing_url: String::new(),
             listing_scope: None,
+            listing_sighting: None,
         }
     }
 
@@ -1556,7 +1559,8 @@ impl Mcp {
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
         crate::client::jsonrpc::tools_list(&mut list, &url, admin::LISTING_ID, None);
         out.put_text(generic::H_METHOD, "POST")?;
-        out.put_text(generic::H_PATH, &crate::call::into_path(list.url))?;
+        let path = crate::call::into_path(list.url);
+        out.put_text(generic::H_PATH, &path)?;
         s.pages = admin::Pages::default();
         s.listing_url = url;
         s.listing_scope = None;
@@ -1570,6 +1574,12 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &list.body)?;
+        s.template = Some(crate::call::OutboundCall {
+            verb: "POST",
+            target: path.into(),
+            fields: list.headers.into_rows(),
+            body: list.body,
+        });
         Ok(())
     }
 
@@ -1585,8 +1595,11 @@ impl Mcp {
         let id = s.pages.next_id();
         let mut page = crate::client::jsonrpc::OutboundRequest::default();
         crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
+        if let Some(climb) = &s.ladder {
+            page = climb.lower(page);
+        }
         // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
-        let first = if Self::looking(s) { LOOK_PAGES - 1 } else { 0 };
+        let first = LOOK_PAGES - 1;
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
@@ -1623,6 +1636,7 @@ impl Mcp {
     /// One page of a listing answered: the next asked for, or the listing's outcome.
     fn listing_page(
         &self,
+        h: &Host,
         s: &mut Call,
         status: u32,
         raw: &[u8],
@@ -1632,7 +1646,32 @@ impl Mcp {
         let sent = Self::listing_sent_id(s);
         match s.pages.take(status, raw, sse, &sent) {
             admin::Page::More(cursor) => self.listing_next(s, &cursor, out),
-            admin::Page::Done(sighting) => self.listing_done(s, sighting, out),
+            admin::Page::Done(sighting) => self.listing_finish(h, s, sighting, out),
+        }
+    }
+
+    /// Release the negotiated listing session before publishing its sighting, including a failed listing.
+    fn listing_finish(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        sighting: Sighting,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if let Some(climb) = s
+            .ladder
+            .as_mut()
+            .filter(|c| c.rung() == crate::ladder::Rung::Calling)
+        {
+            s.listing_sighting = Some(sighting);
+            let next = climb.called(crate::ladder::Answer {
+                status: s.status,
+                raw: Vec::new(),
+                sse: false,
+            });
+            self.after(h, s, next, out)
+        } else {
+            self.listing_done(s, sighting, out)
         }
     }
 
@@ -1657,6 +1696,7 @@ impl Mcp {
     /// the view's `error`, never a retry or a refusal), the fetch ends with its body.
     fn listing_piece(
         &self,
+        h: &Host,
         s: &mut Call,
         flags: u32,
         bytes: &[u8],
@@ -1666,7 +1706,8 @@ impl Mcp {
             let (status, content_type, _) = read_head(bytes);
             let Some(status) = status else {
                 s.failed = true;
-                return self.listing_done(
+                return self.listing_finish(
+                    h,
                     s,
                     Sighting::Failed(crate::cold::owned!("the upstream head carried no status")),
                     out,
@@ -1681,7 +1722,8 @@ impl Mcp {
         }
         if flags & plane::P_ERROR != 0 {
             s.failed = true;
-            return self.listing_done(
+            return self.listing_finish(
+                h,
                 s,
                 Sighting::Failed(crate::cold::owned!("the exchange with the member failed")),
                 out,
@@ -1690,7 +1732,8 @@ impl Mcp {
         if flags & plane::P_BODY != 0 {
             if s.raw.len().saturating_add(bytes.len()) > ANSWER_MAX {
                 s.failed = true;
-                return self.listing_done(
+                return self.listing_finish(
+                    h,
                     s,
                     Sighting::Failed(crate::cold::owned!(
                         "the member's answer is larger than this deployment reads"
@@ -1703,7 +1746,17 @@ impl Mcp {
         if flags & plane::P_END != 0 {
             let raw = std::mem::take(&mut s.raw);
             let (status, sse) = (s.status, s.sse);
-            return self.listing_page(s, status, &raw, sse, out);
+            if s.ladder.is_none() && crate::ladder::begins(status, &raw) {
+                if let Some(template) = s.template.take() {
+                    let (climb, initialize) = crate::ladder::Ladder::start(
+                        template,
+                        crate::ladder::Answer { status, raw, sse },
+                    );
+                    s.ladder = Some(climb);
+                    return Self::send_rung(s, &initialize, out);
+                }
+            }
+            return self.listing_page(h, s, status, &raw, sse, out);
         }
         Ok(())
     }
@@ -1842,7 +1895,8 @@ impl Mcp {
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
         crate::client::jsonrpc::tools_list(&mut list, url, admin::LISTING_ID, None);
         out.put_text(generic::H_METHOD, "POST")?;
-        out.put_text(generic::H_PATH, &crate::call::into_path(list.url))?;
+        let path = crate::call::into_path(list.url);
+        out.put_text(generic::H_PATH, &path)?;
         s.pages = admin::Pages::default();
         s.listing_url = crate::cold::text(url);
         s.listing_scope = None;
@@ -1863,6 +1917,12 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &list.body)?;
+        s.template = Some(crate::call::OutboundCall {
+            verb: "POST",
+            target: path.into(),
+            fields: list.headers.into_rows(),
+            body: list.body,
+        });
         Ok(())
     }
 
@@ -3374,8 +3434,17 @@ impl Mcp {
         }
         // A look's listing is read as a listing; while the trust book's word is owed, or once the look refused
         // the call, nothing the member sends is the call's.
-        if Self::looking(s) {
-            return self.listing_piece(s, flags, bytes, out);
+        if Self::looking(s) || s.listing_member().is_some() {
+            if s.link.is_some() {
+                return self.piece_from_link(h, s, exchange, flags, bytes, out);
+            }
+            if s.ladder
+                .as_ref()
+                .is_some_and(|c| c.rung() != crate::ladder::Rung::Calling)
+            {
+                return self.piece_from_rung(h, s, flags, bytes, out);
+            }
+            return self.listing_piece(h, s, flags, bytes, out);
         }
         if s.look
             .as_ref()
@@ -3393,9 +3462,6 @@ impl Mcp {
         } else {
             exchange
         };
-        if s.listing_member().is_some() {
-            return self.listing_piece(s, flags, bytes, out);
-        }
         if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
             return self.apps_piece(s, flags, bytes, out);
         }
@@ -3576,7 +3642,7 @@ impl Mcp {
                 self.channel_call(h, s, out)
             }
             Channel::Calling if s.listing_member().is_some() => {
-                self.listing_page(s, 200, bytes, false, out)
+                self.listing_page(h, s, 200, bytes, false, out)
             }
             Channel::Calling if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) => {
                 s.status = 200;
@@ -3797,6 +3863,13 @@ impl Mcp {
         sse: bool,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if let Some(sighting) = s.listing_sighting.take() {
+            s.ladder = None;
+            return self.listing_done(s, sighting, out);
+        }
+        if Self::looking(s) || s.listing_member().is_some() {
+            return self.listing_page(h, s, status, raw, sse, out);
+        }
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
