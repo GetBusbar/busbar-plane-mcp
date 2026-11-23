@@ -36,6 +36,7 @@ use crate::revision::Revision;
 /// The method that opens a session.
 pub use crate::registry::METHOD_INITIALIZE;
 /// The notification that completes the opening.
+#[cfg(test)]
 pub use crate::registry::METHOD_INITIALIZED;
 /// The liveness request every session revision defines.
 pub const METHOD_PING: &str = "ping";

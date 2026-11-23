@@ -40,8 +40,6 @@ pub(crate) enum LinkStep {
     Settle(Answer),
     /// The member is not a `2024-11-05` server (or it failed): the stateless answer stands, the stream is cut.
     Abandon,
-    /// The negotiated revision cannot carry a member of this operation.
-    Refused(crate::ir::Error),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,13 +272,18 @@ impl Link {
                 self.address = path;
                 self.stage = Stage::Initializing;
                 let mut request = OutboundRequest::default();
-                compat::initialize_request(
+                if let Err(error) = compat::initialize_request(
                     &mut request,
                     &request_of(&self.template),
                     &self.address,
                     Revision::R2024_11_05,
                     ladder::CLIENT_VERSION,
-                );
+                ) {
+                    return self.end(LinkStep::Settle(Answer::unrepresentable(
+                        &self.template.body,
+                        error,
+                    )));
+                }
                 LinkStep::Send(post(ladder::exchange::INITIALIZE, request))
             }
             Stage::Initializing if name.is_none() || name == Some("message") => {
@@ -288,13 +291,18 @@ impl Link {
                     Some(_) => {
                         self.stage = Stage::Notifying;
                         let mut request = OutboundRequest::default();
-                        compat::initialized_notification(
+                        if let Err(error) = compat::initialized_notification(
                             &mut request,
                             &request_of(&self.template),
                             &self.address,
                             Revision::R2024_11_05,
                             None,
-                        );
+                        ) {
+                            return self.end(LinkStep::Settle(Answer::unrepresentable(
+                                &self.template.body,
+                                error,
+                            )));
+                        }
                         LinkStep::Send(post(ladder::exchange::INITIALIZED, request))
                     }
                     // Another message (not initialize's answer), or an answer that is not an offer.
@@ -355,7 +363,10 @@ impl Link {
                 None,
                 None,
             ) {
-                return self.end(LinkStep::Refused(error));
+                return self.end(LinkStep::Settle(Answer::unrepresentable(
+                    &self.template.body,
+                    error,
+                )));
             }
             return LinkStep::Send(post(ladder::exchange::CALL, request));
         }

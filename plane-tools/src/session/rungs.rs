@@ -49,7 +49,8 @@ impl Mcp {
         if exchange == 0 && s.ladder.is_none() && ladder::begins(status, &raw) {
             if let Some(template) = s.template.clone() {
                 let first = Answer { status, raw, sse };
-                let (climb, initialize) = Ladder::start(template, first);
+                let (climb, initialize) =
+                    Ladder::start(template, first).map_err(super::unrepresentable)?;
                 // The session it opens is kept for the caller's next call to this member.
                 s.ladder = Some(climb.keeping());
                 return Self::send_rung(s, &initialize, out);
@@ -124,7 +125,10 @@ impl Mcp {
             };
             let next = match climb.rung() {
                 Rung::Initializing => climb.initialized(&answer, session.as_deref()),
-                Rung::Initialized => Next::Send(climb.notified().map_err(super::unrepresentable)?),
+                Rung::Initialized => match climb.notified() {
+                    Ok(exchange) => Next::Send(exchange),
+                    Err(error) => climb.refused_operation(error),
+                },
                 Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
                 Rung::Calling => return Ok(()),
             };
@@ -302,10 +306,6 @@ impl Mcp {
                 s.status = answer.status;
                 s.sse = answer.sse;
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
-            }
-            LinkStep::Refused(error) => {
-                crate::wire::up_cut(out)?;
-                Err(super::unrepresentable(error))
             }
             LinkStep::Abandon => {
                 crate::wire::up_cut(out)?;

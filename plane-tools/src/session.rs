@@ -1813,7 +1813,8 @@ impl Mcp {
                     let (climb, initialize) = crate::ladder::Ladder::start(
                         template,
                         crate::ladder::Answer { status, raw, sse },
-                    );
+                    )
+                    .map_err(unrepresentable)?;
                     s.ladder = Some(climb);
                     return Self::send_rung(s, &initialize, out);
                 }
@@ -3348,12 +3349,15 @@ impl Mcp {
             s.channel = Channel::Greeting;
             // `initialize` names the latest revision that has one (the stateless revision opens with no
             // handshake, so its schema defines no `initialize`): the latest session revision, as the ladder asks.
-            let init = crate::cold::channel_initialize(
-                crate::cold::owned!("{}.0", attach.slot),
-                crate::ladder::ASKED.wire(),
+            let id = Raw::of(&crate::cold::owned!("{}.0", attach.slot));
+            let init = crate::registry::initialize(
+                crate::ladder::ASKED,
+                id.as_bytes(),
+                crate::ir::Json::EMPTY_OBJECT,
                 env!("CARGO_PKG_VERSION"),
-            );
-            return self.channel_send(out, &init, plane::MSG_TEXT | plane::MSG_ASK);
+            )
+            .map_err(unrepresentable)?;
+            return self.channel_write(out, &init, plane::MSG_TEXT | plane::MSG_ASK);
         }
         self.channel_call(h, s, out)
     }
@@ -3783,8 +3787,9 @@ impl Mcp {
                 // The initialize answer: acknowledge it, open the channel to the others, then ask.
                 s.channel_revision = crate::registry::initialized_revision(bytes)
                     .ok_or_else(|| unrepresentable(crate::ir::Error("protocolVersion")))?;
-                let ready = crate::cold::channel_initialized(crate::adapt::METHOD_INITIALIZED);
-                self.channel_send(out, &ready, plane::MSG_TEXT)?;
+                let ready =
+                    crate::registry::initialized(s.channel_revision).map_err(unrepresentable)?;
+                self.channel_write(out, &ready, plane::MSG_TEXT)?;
                 // CH_READY is a U32Rec naming the exchange, then the nested TEXT later attachers are handed:
                 // the initialize answer.
                 let mut handed = busbar_plugin_abi::records::Reply::new();

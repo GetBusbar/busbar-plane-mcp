@@ -195,6 +195,14 @@ impl Serialize for AskParametersWire<'_, '_> {
 }
 
 fn tool_call_fits(call: &crate::ir::ToolCall<'_>) -> Result<(), Error> {
+    for (key, _) in &call.extensions {
+        match key.as_ref() {
+            "task" => return Err(Error("params.task")),
+            "inputResponses" => return Err(Error("params.inputResponses")),
+            "requestState" => return Err(Error("params.requestState")),
+            _ => (),
+        }
+    }
     if !MODERN && call.input_responses.is_some() {
         return Err(Error("params.inputResponses"));
     }

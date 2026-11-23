@@ -8,7 +8,7 @@
 //! a request busbar sends satisfies the MUSTs busbar enforces. There is no session: every request
 //! is self-describing. `params.name` is the UN-namespaced tool (busbar's `{server}_{tool}` is its
 //! own). An upstream's `InputRequiredResult` is relayed to the caller only under the operator's
-//! per-server grant ([`ServerRequestGrants`], deny by default), re-read every round.
+//! per-server grant ([`crate::tools_config::ServerRequestGrants`], deny by default), re-read every round.
 //!
 //! No value is held as a tree here. A request's `params` is a borrowed struct written in key order
 //! (the order the facade writes an object in) around the bytes of the caller's arguments; an answer
@@ -423,6 +423,7 @@ pub enum RpcOutcome<'a> {
 }
 
 pub use crate::ir::AskKind as ServerAsk;
+#[cfg(test)]
 pub use crate::tools_config::ServerRequestGrants;
 
 impl ServerAsk {

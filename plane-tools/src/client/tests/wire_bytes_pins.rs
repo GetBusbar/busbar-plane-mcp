@@ -28,7 +28,8 @@ fn initialize_request(
     client_version: &str,
 ) -> OutboundRequest {
     let mut out = OutboundRequest::default();
-    crate::client::compat::initialize_request(&mut out, template, url, asked, client_version);
+    crate::client::compat::initialize_request(&mut out, template, url, asked, client_version)
+        .unwrap();
     out
 }
 
@@ -39,7 +40,8 @@ fn initialized_notification(
     session: Option<&str>,
 ) -> OutboundRequest {
     let mut out = OutboundRequest::default();
-    crate::client::compat::initialized_notification(&mut out, template, url, revision, session);
+    crate::client::compat::initialized_notification(&mut out, template, url, revision, session)
+        .unwrap();
     out
 }
 

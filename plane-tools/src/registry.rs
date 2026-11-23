@@ -149,6 +149,54 @@ pub(crate) fn originate(
     render_request(revision, &request, id, None, out)
 }
 
+/// Build the opening request for an HTTP or stdio session.
+pub(crate) fn initialize(
+    revision: Revision,
+    id: &[u8],
+    capabilities: Json<'_>,
+    client_version: &str,
+) -> Result<Vec<u8>, Error> {
+    use crate::ir::{ClientInfo, Initialization, Object, Operation};
+    let id = Json::read(id).map_err(|_| Error("id"))?;
+    let mut bytes = Vec::new();
+    originate(
+        revision,
+        Some(id),
+        Operation::Initialize(Initialization {
+            capabilities: Object(capabilities),
+            client: ClientInfo {
+                name: "busbar".into(),
+                version: client_version.into(),
+                title: None,
+                extensions: Vec::new(),
+            },
+            version: revision.wire().into(),
+            extensions: Vec::new(),
+        }),
+        None,
+        true,
+        &mut bytes,
+    )?;
+    Ok(bytes)
+}
+
+/// Acknowledge the negotiated session.
+pub(crate) fn initialized(revision: Revision) -> Result<Vec<u8>, Error> {
+    use crate::ir::{Empty, Notification, Operation};
+    let mut bytes = Vec::new();
+    originate(
+        revision,
+        None,
+        Operation::Notification(Notification::Initialized(Empty {
+            extensions: Vec::new(),
+        })),
+        None,
+        false,
+        &mut bytes,
+    )?;
+    Ok(bytes)
+}
+
 fn render_request(
     revision: Revision,
     request: &crate::ir::Request<'_>,
