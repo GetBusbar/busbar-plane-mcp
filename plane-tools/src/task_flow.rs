@@ -501,6 +501,13 @@ impl Mcp {
                     Ok::<_, Fail>(update)
                 })?;
                 match update {
+                    Update::Unanswerable => s.refuse(out, &Refusal {
+                        status: 409,
+                        id: Some(Raw::of(&rpc_id)),
+                        code: tasks::TASK_PROTOCOL_ERROR_CODE,
+                        message: "This task requests more operator answers than it can retain. Cancel it and start a new task after correcting the tool's question configuration.".into(),
+                        data: None,
+                    }),
                     Update::Ack => self.task_ack(s, out, false),
                     Update::Refused(words) => s.refuse(out, &invalid(&rpc_id, words)),
                     Update::Commit { next } => {

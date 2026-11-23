@@ -64,6 +64,7 @@ fn run_digest(params: &Value) -> String {
 /// The operations of a plan, as a list.
 #[derive(Debug, PartialEq)]
 enum Planned {
+    Unanswerable,
     Refused(String),
     Ack,
     Commit { ops: Vec<Op>, next: Next },
@@ -127,6 +128,10 @@ impl Ops for Recorder {
 fn plan_update(task: &Task, responses: &Map, now_ms: u64) -> Planned {
     let mut rec = Recorder::default();
     match super::plan_update(&mut rec, task, &Raw::of(responses), now_ms).expect("a recorder") {
+        Update::Unanswerable => {
+            assert!(rec.0.is_empty());
+            Planned::Unanswerable
+        }
         Update::Refused(words) => Planned::Refused(words),
         Update::Ack => Planned::Ack,
         Update::Commit { next } => Planned::Commit { ops: rec.0, next },
@@ -444,49 +449,33 @@ fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
     assert_eq!(plan_update(&done, &held, T0 + 1), Planned::Ack);
 }
 
-/// THE ANSWER CEILING: a batch that would hold more than `MAX_TASK_ANSWERS` distinct keys is refused WHOLE,
-/// never truncated; a REPEAT of a key already answered does not count against it.
+/// A pre-existing operator park with more questions than can be retained refuses even a partial update.
 #[test]
-fn a_tasks_answer_map_is_capped_and_a_batch_over_the_ceiling_is_refused_whole() {
+fn an_oversized_legacy_operator_park_can_be_read_and_cancelled() {
     let mut store = Store::default();
     let task = started(&mut store, true);
-    let asks: Vec<CallerAsk> = (0..=MAX_TASK_ANSWERS)
+    let asks = (0..=MAX_TASK_ANSWERS)
         .map(|i| elicitation(&format!("k{i}")))
         .collect();
-    let mut task = park(&mut store, &task, asks);
-    for i in 0..MAX_TASK_ANSWERS {
-        let mut one = Map::new();
-        one.insert(&format!("k{i}"), i);
-        let Planned::Commit { ops, .. } = plan_update(&task, &one, T0 + 2) else {
-            panic!("key {i} must be accepted");
-        };
-        assert!(store.commit(&ops));
-        task = store.read(ID).expect("task");
-    }
-    assert_eq!(task.answers().len(), MAX_TASK_ANSWERS);
-    let repeat: Map = busbar_contract::json::from_value(&json!({ "k0": "again" })).expect("map");
+    let task = park(&mut store, &task, asks);
+    let answer = busbar_contract::json::from_value(&json!({"k0":1})).expect("an answer map");
+    assert_eq!(plan_update(&task, &answer, T0 + 2), Planned::Unanswerable);
+    assert_eq!(task.open_asks().count(), MAX_TASK_ANSWERS + 1);
+    store
+        .0
+        .insert(answer_key(ID, false, "k0"), answer_record("k0", &0));
+    let partial = store.read(ID).expect("partially answered legacy park");
+    assert_eq!(partial.open_asks().count(), MAX_TASK_ANSWERS);
     assert_eq!(
-        plan_update(&task, &repeat, T0 + 3),
-        Planned::Ack,
-        "a repeat of an answered key changes nothing"
+        plan_update(&partial, &answer, T0 + 2),
+        Planned::Unanswerable
     );
-    let mut over = Map::new();
-    over.insert("k0", "again");
-    over.insert(&format!("k{MAX_TASK_ANSWERS}"), "no");
-    assert!(
-        matches!(plan_update(&task, &over, T0 + 3), Planned::Refused(_)),
-        "the key past the ceiling refuses the whole batch"
-    );
-    assert_eq!(task.answers().len(), MAX_TASK_ANSWERS);
+    assert_eq!(partial.answers().get(&"k0"), Some(json!(0)));
+    assert!(store.commit(&cancel_ops(ID, &partial, T0 + 3)));
     assert_eq!(
-        task.answers().get(&"k0"),
-        Some(json!(0)),
-        "the first answer stands"
+        store.read(ID).expect("cancelled task").status(),
+        Status::Cancelled
     );
-    assert!(task
-        .answers()
-        .get(&format!("k{MAX_TASK_ANSWERS}"))
-        .is_none());
 }
 
 /// An update's commit fits one commit's operation bound at the answer ceiling.
@@ -506,6 +495,13 @@ fn the_largest_update_fits_one_commit() {
         panic!("a full set of answers commits");
     };
     assert!(ops.len() <= busbar_plugin_abi::records::commit::MAX_OPS as usize);
+    store
+        .0
+        .insert(answer_key(ID, false, "k0"), answer_record("k0", &0));
+    let partial = store.read(ID).expect("a park at the retained-key limit");
+    let repeated = busbar_contract::json::from_value(&json!({"k0":"again"})).expect("a map");
+    assert_eq!(plan_update(&partial, &repeated, T0 + 2), Planned::Ack);
+    assert_eq!(partial.answers().get(&"k0"), Some(json!(0)));
 }
 
 /// The CreateTaskResult is FLAT and carries none of the DetailedTask-only members.
