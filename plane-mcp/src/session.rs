@@ -3395,6 +3395,23 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // Core's missing caller connection applies to every exchange of the admitted call,
+        // including verification and session negotiation. Read it before those exchanges can
+        // turn the refusal into a generic upstream failure. Consent grants no trust approval.
+        if flags & plane::P_ERROR != 0 && !s.responded {
+            if let Some(url) = crate::connect::required_url(bytes) {
+                if let Some(admitted) = s.admitted.clone() {
+                    s.failed = true;
+                    if let Some(look) = s.look.as_mut() {
+                        look.step = LookStep::Done;
+                    }
+                    let elicitation =
+                        URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?);
+                    let settled = crate::call::connect_required(&admitted, url, &elicitation);
+                    return self.conclude(h, s, &admitted, settled, 0, out);
+                }
+            }
+        }
         if s.channel != Channel::None {
             return self.piece_from_channel(h, s, flags, bytes, out);
         }
@@ -3466,20 +3483,6 @@ impl Mcp {
             }
             // A task's caller has its answer once the member has taken the call.
             return self.task_respond(h, s, out);
-        }
-        // Core refused the exchange for want of the caller's own connection to the member's upstream: the call
-        // is answered `-32042` with core's consent address as core wrote it, under a fresh opaque elicitation
-        // id (MCP 2025-11-25 URL-mode elicitation). Nothing else of the exchange is read.
-        if flags & plane::P_ERROR != 0 && !s.responded {
-            if let Some(url) = crate::connect::required_url(bytes) {
-                if let Some(admitted) = s.admitted.clone() {
-                    s.failed = true;
-                    let elicitation =
-                        URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?);
-                    let settled = crate::call::connect_required(&admitted, url, &elicitation);
-                    return self.conclude(h, s, &admitted, settled, 0, out);
-                }
-            }
         }
         if flags & plane::P_ERROR != 0 && s.task.as_ref().is_some_and(|t| t.runner) && s.responded {
             let end = crate::tool_tasks::End::Failed(std::borrow::Cow::Borrowed(
