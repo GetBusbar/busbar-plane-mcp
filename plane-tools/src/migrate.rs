@@ -432,6 +432,7 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
     // Pools and the host-only accounting policy are core's.
     section.remove(&"pools");
     section.remove(&"usage_observations");
+    unpin_plaintext_key_pins(&mut section);
     // The whole legacy section is judged first, in its grammar's words.
     let mut legacy_section = section.clone();
     for (name, value) in &mut legacy_section {
@@ -538,6 +539,39 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
         public_url,
         resource,
     })
+}
+
+/// A 1.5.x registration that reaches its server over plaintext `http://` and names a TLS-key pin
+/// (`cert_spki`, `mtls`) with no TLS material of its own (`tls:`, `client_identity:`) never had a key to
+/// compare: a plaintext connection presents none, so that pin authenticated nothing. The current grammar
+/// refuses that pairing, so the conversion writes the root it really was, `unpinned` (no key, no
+/// `pin_spki` to core): registrable, never approvable, so nothing is served on trust that the pin claimed
+/// to protect. A registration that writes TLS material beside `http://` is left as written and refused.
+fn unpin_plaintext_key_pins(section: &mut Map) {
+    for (name, value) in &mut *section {
+        if matches!(name, "hooks" | "upstream_credentials") {
+            continue;
+        }
+        let Some(def) = value.as_object_mut() else {
+            continue;
+        };
+        let plaintext = def
+            .get(&"url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| url.trim_start().starts_with("http://"));
+        let tls_material = ["tls", "client_identity"]
+            .iter()
+            .any(|key| def.get(key).is_some_and(|v| !v.is_null()));
+        let key_pin = def
+            .get(&"pin")
+            .and_then(Value::as_object)
+            .and_then(|pin| pin.get(&"mechanism"))
+            .and_then(Value::as_str)
+            .is_some_and(|mechanism| matches!(mechanism, "cert_spki" | "mtls"));
+        if plaintext && key_pin && !tls_material {
+            def.insert("pin", json!({ "mechanism": "unpinned" }));
+        }
+    }
 }
 
 fn to_bytes(value: &Value) -> Result<Vec<u8>, Fail> {
@@ -724,6 +758,28 @@ mod declared_tests {
             tls,
             json!({"pin_spki": ["sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="], "trust": "CA PEM"})
         );
+    }
+
+    /// T37: a 1.5.x registration over plaintext `http://` with a `cert_spki` pin (a key no plaintext
+    /// connection presents) converts to `unpinned`: it loads, keeps its prompt, and hands core no pin.
+    /// One that writes TLS material beside `http://` is still refused.
+    #[test]
+    fn a_plaintext_registrations_key_pin_converts_to_unpinned() {
+        let settled = settle(
+            br#"{"ws":{"url":"http://127.0.0.1:9/mcp","allow_private":true,"pin":{"mechanism":"cert_spki","key":"sha256/UNUSED="},"prompts_allow":{"greet":{"description":"a greeting","template":"Hello."}}}}"#,
+        )
+        .unwrap_or_else(|e| panic!("the 1.5.x registration loads: {}", e.text()));
+        let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
+        let ws = &config["servers"]["ws"];
+        assert_eq!(ws["pin"], json!({"mechanism": "unpinned"}));
+        assert!(ws.get("tls").is_none(), "no pin reaches core: {ws:?}");
+        assert!(ws["prompts_allow"].get("greet").is_some(), "{ws:?}");
+
+        let error = settle(
+            br#"{"ws":{"url":"http://127.0.0.1:9/mcp","pin":{"mechanism":"cert_spki","key":"sha256/UNUSED="},"tls":{"ca_cert_pem":"CA PEM"}}}"#,
+        )
+        .expect_err("TLS material on http:// is refused");
+        assert!(error.text().contains("ws"), "{}", error.text());
     }
 
     #[test]
