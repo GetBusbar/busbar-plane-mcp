@@ -161,7 +161,8 @@ impl Ses {
                 _r: 0,
             },
             self.id.as_bytes(),
-        )
+        )?;
+        Ok(())
     }
 }
 
