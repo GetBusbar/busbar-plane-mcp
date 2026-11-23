@@ -32,9 +32,16 @@ fn moving_the_roots_writes_a_nonzero_epoch_that_reads_back() {
 
 #[test]
 fn only_the_roots_list_changed_notification_moves_the_epoch() {
-    assert!(announces("notifications/roots/list_changed"));
-    assert!(!announces("notifications/initialized"));
-    assert!(!announces("roots/list"));
+    for (method, expected) in [
+        ("notifications/roots/list_changed", true),
+        ("notifications/initialized", false),
+        ("roots/list", false),
+    ] {
+        let message = crate::raw::Raw::of(&busbar_contract::json::json!({
+            "jsonrpc":"2.0", "method":method
+        }));
+        assert_eq!(announces(method, &message), expected);
+    }
 }
 
 #[test]
