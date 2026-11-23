@@ -3,7 +3,7 @@
 
 //! The sole entry point from core into revision implementations.
 use crate::dialects::{r2024_11_05, r2025_06_18, r2025_11_25, r2026_07_28};
-use crate::ir::{AskKind, Completion, Error, ResultData};
+use crate::ir::{AskKind, Completion, Error, Json, ResultData};
 /// Revisions served by the registry.
 pub use crate::revision::Revision;
 

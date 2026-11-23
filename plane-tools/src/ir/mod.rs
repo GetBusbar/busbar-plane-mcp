@@ -4,6 +4,9 @@
 //! Plane-owned result facts. Content and asks are typed; only open application data and
 //! unknown extension members remain JSON. Borrowed data lives exactly as long as its input.
 
+mod sampling;
+pub use sampling::*;
+
 use busbar_contract::{json, spans};
 use serde::{Serialize, Serializer};
 use std::borrow::Cow;
@@ -307,16 +310,15 @@ pub enum ElicitationMode<'a> {
     },
 }
 
-/// Typed ask parameters. Sampling remains an explicit migration boundary until its message
-/// and tool model is migrated; unknown methods always require the strongest grant.
+/// Typed ask parameters. Unknown methods always require the strongest grant.
 #[derive(Debug)]
 pub enum AskParameters<'a> {
     /// Roots have no protocol parameters, only open metadata.
     Roots(Extensions<'a>),
     /// A form or URL request.
     Elicitation(Elicitation<'a>),
-    /// Sampling parameters, pending the sampling message codec.
-    Sampling(Json<'a>),
+    /// A model turn with optional tool definitions.
+    Sampling(Box<Sampling<'a>>),
     /// Unknown asks are preserved for refusal, never assigned a weaker grant.
     Unknown(Json<'a>),
 }
@@ -328,6 +330,12 @@ pub struct ToolCall<'a> {
     pub name: Cow<'a, str>,
     /// Application arguments; absent arguments mean an empty object.
     pub arguments: Option<Json<'a>>,
+    /// Answers supplied on a continuation.
+    pub input_responses: Option<Object<'a>>,
+    /// Opaque state echoed on a continuation.
+    pub request_state: Option<Cow<'a, str>>,
+    /// Request asynchronous task execution.
+    pub task: Option<TaskMetadata<'a>>,
     /// Metadata and open extension members.
     pub extensions: Extensions<'a>,
 }

@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Conversation and tool facts of a sampling request.
+use super::{Content, Extensions, Json};
+use std::borrow::Cow;
+
+/// A validated object, integer, number or request identifier borrows its exact wire spelling.
+macro_rules! borrowed_value {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, Debug)]
+        pub struct $name<'a>(pub(crate) Json<'a>);
+        impl<'a> $name<'a> {
+            /// The validated value, including its original numeric precision.
+            pub fn json(self) -> Json<'a> {
+                self.0
+            }
+        }
+    };
+}
+borrowed_value!(Object, "An application-defined JSON object.");
+borrowed_value!(Integer, "An exact JSON integer.");
+borrowed_value!(Decimal, "An exact JSON number.");
+borrowed_value!(Identifier, "A string or number used for correlation.");
+
+/// The author of a sampling message.
+#[derive(Clone, Copy, Debug)]
+pub enum Role {
+    User,
+    Assistant,
+}
+/// Which servers may contribute context.
+#[derive(Clone, Copy, Debug)]
+pub enum ContextMode {
+    None,
+    ThisServer,
+    AllServers,
+}
+/// How the model may use tools.
+#[derive(Clone, Copy, Debug)]
+pub enum ChoiceMode {
+    Auto,
+    None,
+    Required,
+}
+
+/// A single content block and an array of one block are distinct wire shapes.
+#[derive(Debug)]
+pub enum MessageContent<'a> {
+    Single(SamplingBlock<'a>),
+    Multiple(Vec<SamplingBlock<'a>>),
+}
+/// The media or tool interaction carried by a sampling message.
+#[derive(Debug)]
+pub enum SamplingBlock<'a> {
+    Media(Content<'a>),
+    Use(ToolUse<'a>),
+    Result(ToolResult<'a>),
+}
+
+/// Requested lifetime of a task.
+#[derive(Debug)]
+pub struct TaskMetadata<'a> {
+    /// The ttl member.
+    pub ttl: Option<Integer<'a>>,
+    /// Additional members retained for the return trip.
+    pub extensions: Extensions<'a>,
+}
+
+/// A sampling model name hint.
+#[derive(Debug)]
+pub struct ModelHint<'a> {
+    /// The name member.
+    pub name: Option<Cow<'a, str>>,
+    /// Additional members retained for the return trip.
+    pub extensions: Extensions<'a>,
+}
+
+/// Relative priorities and preferred model names.
+#[derive(Debug)]
+pub struct ModelPreferences<'a> {
+    /// The costPriority member.
+    pub cost: Option<Decimal<'a>>,
+    /// The hints member.
+    pub hints: Option<Vec<ModelHint<'a>>>,
+    /// The intelligencePriority member.
+    pub intelligence: Option<Decimal<'a>>,
+    /// The speedPriority member.
+    pub speed: Option<Decimal<'a>>,
+    /// Additional members retained for the return trip.
+    pub extensions: Extensions<'a>,
+}
+
+/// Policy for selecting a sampling tool.
+#[derive(Debug)]
+pub struct ToolChoice<'a> {
+    /// The mode member.
+    pub mode: Option<ChoiceMode>,
+    /// Additional members retained for the return trip.
+    pub extensions: Extensions<'a>,
+}
+
+/// A tool the sampled model may invoke.
+#[derive(Debug)]
+pub struct SamplingTool<'a> {
+    /// The annotations member.
+    pub annotations: Option<Object<'a>>,
+    /// The description member.
+    pub description: Option<Cow<'a, str>>,
+    /// The execution member.
+    pub execution: Option<Object<'a>>,
+    /// The icons member.
+    pub icons: Option<Vec<Object<'a>>>,
+    /// The inputSchema member.
+    pub input_schema: Object<'a>,
+    /// The name member.
+    pub name: Cow<'a, str>,
+    /// The outputSchema member.
+    pub output_schema: Option<Object<'a>>,
+    /// The title member.
+    pub title: Option<Cow<'a, str>>,
+    /// Additional members retained for the return trip.
+    pub extensions: Extensions<'a>,
+}
+
+/// A request for model output.
+#[derive(Debug)]
+pub struct Sampling<'a> {
+    /// The includeContext member.
+    pub context: Option<ContextMode>,
+    /// The maxTokens member.
+    pub max_tokens: Integer<'a>,
+    /// The messages member.
+    pub messages: Vec<SamplingMessage<'a>>,
+    /// The metadata member.
+    pub metadata: Option<Object<'a>>,
+    /// The modelPreferences member.
+    pub preferences: Option<ModelPreferences<'a>>,
+    /// The stopSequences member.
+    pub stop_sequences: Option<Vec<Cow<'a, str>>>,
+    /// The systemPrompt member.
+    pub system_prompt: Option<Cow<'a, str>>,
+    /// The task member.
+    pub task: Option<TaskMetadata<'a>>,
+    /// The temperature member.
+    pub temperature: Option<Decimal<'a>>,
+    /// The toolChoice member.
+    pub tool_choice: Option<ToolChoice<'a>>,
+    /// The tools member.
+    pub tools: Option<Vec<SamplingTool<'a>>>,
+    /// Additional members retained for the return trip.
+    pub extensions: Extensions<'a>,
+}
+
+/// One conversation turn supplied to a model.
+#[derive(Debug)]
+pub struct SamplingMessage<'a> {
+    /// The content member.
+    pub content: MessageContent<'a>,
+    /// The role member.
+    pub role: Role,
+    /// Additional members retained for the return trip.
+    pub extensions: Extensions<'a>,
+}
+
+/// A tool invocation requested by the sampled model.
+#[derive(Debug)]
+pub struct ToolUse<'a> {
+    /// The id member.
+    pub id: Cow<'a, str>,
+    /// The input member.
+    pub input: Object<'a>,
+    /// The name member.
+    pub name: Cow<'a, str>,
+    /// Additional members retained for the return trip.
+    pub extensions: Extensions<'a>,
+}
+
+/// The result of a tool invocation in a sampling conversation.
+#[derive(Debug)]
+pub struct ToolResult<'a> {
+    /// The content member.
+    pub content: Vec<Content<'a>>,
+    /// The isError member.
+    pub is_error: Option<bool>,
+    /// The structuredContent member.
+    pub structured: Option<Json<'a>>,
+    /// The toolUseId member.
+    pub tool_use_id: Cow<'a, str>,
+    /// Additional members retained for the return trip.
+    pub extensions: Extensions<'a>,
+}
