@@ -1597,7 +1597,7 @@ fn c_mcp_tasks_another_callers_cancel_finds_nothing() {
     assert!(!runner.told.cut && !runner.told.finished);
 }
 
-// ---- #389 breaker refusal rendering (DES-breaker-refusal-rendering r3 §4, G1 and G3) ----
+// ---- #389 breaker refusal rendering (G1 and G3), in the shape docs/mcp.md promises (PS-7) ----
 
 /// The text core writes for an exhausted walk (`refused_row(R_NO_ROUTE)` in core's `refusal.rs`).
 const NO_ROUTE_TEXT: &str = "no upstream is available for this request";
@@ -1630,28 +1630,37 @@ impl Flight {
     }
 }
 
-/// The answer the client got for an exhausted walk: core's status, one JSON-RPC error `-32000` carrying core's
-/// text, no `data` and no `result` (an error, never a tool result with `isError: true`).
+/// The answer the client got for an exhausted walk: core's status, one JSON-RPC error `-32030` naming the server and
+/// carrying core's text, `data` {reason, server} (no `retry_after_ms`: this walk states no wait) and no `result`
+/// (an error, never a tool result with `isError: true`).
 fn assert_core_refusal(told: &Told, status: u16) {
     assert_eq!(told.status, Some(status), "core's status is the client's");
     let answer: Value =
         busbar_contract::json::parse(&told.body).expect("the refusal is one JSON-RPC object");
     let error = answer.get("error").expect("the answer has an error member");
     assert!(answer.get("result").is_none(), "no result member: {answer}");
-    assert_eq!(error.get("code"), Some(&json!(-32000)), "{answer}");
-    assert_eq!(
-        error.get("message"),
-        Some(&json!(NO_ROUTE_TEXT)),
+    assert_eq!(error.get("code"), Some(&json!(-32030)), "{answer}");
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("MCP server `fs` is unavailable"),
         "{answer}"
     );
-    assert!(error.get("data").is_none(), "no data member: {answer}");
+    assert!(message.contains(NO_ROUTE_TEXT), "{answer}");
+    assert_eq!(
+        error.get("data"),
+        Some(&json!({"reason": "upstream_unavailable", "server": "fs"})),
+        "{answer}"
+    );
 }
 
 /// G1: a tripped server with no member left. The plane FORWARDs, core's walk refuses before any socket (no
 /// `upstream`), and the client is answered with core's `503`. Core stamps `Retry-After` onto that head
 /// (core: `an_exhausted_walk_s_wait_rides_on_the_refusal_the_client_gets`).
 #[test]
-fn g1_a_tripped_server_is_answered_with_core_s_status_and_a_minus_32000_error_without_data() {
+fn g1_a_tripped_server_is_answered_with_core_s_status_and_a_minus_32030_error_naming_it() {
     let mut core = Core::new();
     everyone(&mut core, "alice");
     let node = core.node("node-a");
@@ -1673,9 +1682,9 @@ fn g1_a_tripped_server_is_answered_with_core_s_status_and_a_minus_32000_error_wi
 }
 
 /// G3: a dispatched call the walk cut at its `timeout:` (the member reached by `upstream`, no answer read). The
-/// plane renders core's refusal exactly as for a trip: the status core chose, `-32000`, no `data`, no `result`.
+/// plane renders core's refusal exactly as for a trip: the status core chose, `-32030`, the same `data`, no `result`.
 #[test]
-fn g3_a_dispatched_call_cut_by_its_timeout_is_answered_with_the_same_minus_32000_error() {
+fn g3_a_dispatched_call_cut_by_its_timeout_is_answered_with_the_same_minus_32030_error() {
     let mut core = Core::new();
     everyone(&mut core, "alice");
     let node = core.node("node-a");

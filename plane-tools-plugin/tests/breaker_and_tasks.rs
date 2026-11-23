@@ -1,0 +1,1092 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! PS-7 (PRODUCT C76, MCP half; C72): what the site and `docs/mcp.md` ("What a tripped upstream returns", the
+//! error-code table, the tasks extension, the interactive asks) promise of this plane, driven through the SDK's
+//! safe test host as `tests/flows.rs` drives it: the plane image is admitted and opened by
+//! `busbar_plugin_test::suites::harness::Harness` and driven through its `PlanePort` exactly as the kernel's
+//! session task drives it. No `unsafe`.
+//!
+//! The breaker is core's (one FSM, a cell per tool server, consulted before any socket). This file plays the
+//! rest of core, its breaker cell included, so the plane's half is what is proven: a tool server's failing
+//! answers are stated as failed attempts, and once core's walk refuses a call for want of an available server
+//! the client is answered `503` with JSON-RPC `-32030` and `data` {`reason`, `server`, `retry_after_ms`}, the
+//! seconds being the ones core's exhausted piece carries (the plane reads no clock and keeps no breaker state).
+//! Core stamps `Retry-After` onto that head from the same wait (core:
+//! `an_exhausted_walk_s_wait_rides_on_the_refusal_the_client_gets`). The played cell uses core's pool defaults
+//! (`busbar-kernel` `config/pools.rs`: `DEFAULT_BREAKER_CONSECUTIVE_N` 3, `DEFAULT_BREAKER_BASE_COOLDOWN_SECS`
+//! 15) and the clock is the test's input.
+//!
+//! Cases: (1) [`breaker_a_a_tripped_server_answers_503_and_minus_32030_with_its_data_and_is_not_dialled`];
+//! (2) [`breaker_b_a_missing_client_capability_stays_minus_32021_while_the_server_is_tripped`];
+//! (3) [`breaker_c_after_the_cooldown_one_probe_goes_out_and_a_healthy_server_serves_again`];
+//! (4) [`tasks_a_a_declared_caller_gets_a_task_reads_it_receives_its_result_and_can_cancel_it`];
+//! (5) [`asks_a_a_granted_elicitation_reaches_the_caller_and_its_answer_reaches_the_server_under_its_own_key`].
+//! The deny side of the asks is `tests/promised_security.rs` (C13).
+
+use busbar_contract::json::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use busbar_contract::json::{json, Value};
+use busbar_plugin_abi::fail::{fact, refused};
+use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::records::{
+    commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Records, Reply, Writer,
+};
+use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_test::fake_needs::FakeNeeds;
+use busbar_plugin_test::suites::harness::Harness;
+use busbar_ports::codec::plane::{
+    encode_committed, encode_entitle_answers, encode_judged, encode_lookup_hits, encode_refusal,
+    encode_trust_answers, encode_upstream_head,
+};
+use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
+use busbar_ports::{FactRef, PortError};
+
+/// `describe::id`: the endpoint.
+const ROUTE_MCP: u32 = 2;
+
+/// The members: `fs` (core's upstream) with a plain tool, a tool that may run as a task and one that must;
+/// `eli`, granted the elicitation ask.
+const CONFIG: &[u8] = br#"{"format": 2, "servers": {
+  "fs": {"core_upstream": true, "pin": {"mechanism": "unpinned"},
+    "tools_allow": {
+      "read_file": {"schema_hash": "sha256:aa"},
+      "slow": {"schema_hash": "sha256:dd", "task_support": "optional"},
+      "must": {"schema_hash": "sha256:de", "task_support": "required"}}},
+  "eli": {"core_upstream": true, "pin": {"mechanism": "unpinned"}, "grants": {"elicitation": true},
+    "tools_allow": {"work": {"schema_hash": "sha256:b2"}}}}}"#;
+
+/// The tasks extension a caller declares to be answered with a task.
+const TASKS: &str = "io.modelcontextprotocol/tasks";
+
+/// The member's answer to a call: an empty tool result.
+const RESULT_JSON: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
+
+/// The text core writes for an exhausted walk (`refused_row(R_NO_ROUTE)` in core's `refusal.rs`).
+const NO_ROUTE_TEXT: &str = "no upstream is available for this request";
+
+/// The code `docs/mcp.md` promises a tripped server answers with.
+const CODE_UPSTREAM_UNAVAILABLE: i64 = -32030;
+/// MCP `MissingRequiredClientCapability`.
+const CODE_MISSING_CLIENT_CAPABILITY: i64 = -32021;
+
+// ---- the core this file plays ----
+
+/// One COMMIT operation, owned.
+enum Op {
+    Pred {
+        flags: u32,
+        key: Vec<u8>,
+        expected: Vec<u8>,
+    },
+    Put {
+        flags: u32,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Del {
+        flags: u32,
+        key: Vec<u8>,
+    },
+}
+
+fn ops_of(ops: Records<'_>) -> Vec<Op> {
+    let mut owned = Vec::new();
+    for rec in ops.flatten() {
+        match rec.tag {
+            generic::REC_PRED => {
+                let (head, tail) = rec.pod_tail::<RecPredRec>().expect("a predicate");
+                let (key, expected) = tail.split_at(head.key_len as usize);
+                owned.push(Op::Pred {
+                    flags: head.flags,
+                    key: key.to_vec(),
+                    expected: expected.to_vec(),
+                });
+            }
+            generic::REC_PUT => {
+                let (head, tail) = rec.pod_tail::<RecPutRec>().expect("a put");
+                let (key, value) = tail.split_at(head.key_len as usize);
+                owned.push(Op::Put {
+                    flags: head.flags,
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                });
+            }
+            generic::REC_DEL => {
+                let (head, tail) = rec.pod_tail::<RecDelRec>().expect("a delete");
+                owned.push(Op::Del {
+                    flags: head.flags,
+                    key: tail.to_vec(),
+                });
+            }
+            other => panic!("breaker_and_tasks: a COMMIT carried record {other:#x}"),
+        }
+    }
+    owned
+}
+
+/// What one answer (a request, an upstream, a piece or an end) told core to do, owned.
+#[derive(Default)]
+struct Told {
+    status: Option<u16>,
+    body: Vec<u8>,
+    forward: bool,
+    member: Option<String>,
+    lookups: Vec<(u32, Vec<u8>)>,
+    stores: Vec<(u32, Vec<u8>, Vec<u8>)>,
+    deletes: Vec<(u32, Vec<u8>)>,
+    entitles: Vec<(u32, String)>,
+    judges: Vec<(u32, String)>,
+    trusts: Vec<u32>,
+    commits: Vec<(u32, Vec<Op>)>,
+    detached: bool,
+    woken: bool,
+    finished: bool,
+    cut: bool,
+    unserved: Vec<&'static str>,
+    /// The bodies of the requests written to members (`UpBody`).
+    up_bodies: Vec<Vec<u8>>,
+    /// How many ATTEMPT records the plane stated.
+    attempts: usize,
+}
+
+impl Told {
+    fn take(&mut self, out: PlaneOut<'_>) {
+        match out {
+            PlaneOut::Respond { status } => self.status = Some(status),
+            PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
+            PlaneOut::Forward { .. } => self.forward = true,
+            PlaneOut::Want(code, FactRef::Text(member))
+            | PlaneOut::Fact(code, FactRef::Text(member))
+                if code == p::W_UPSTREAM =>
+            {
+                self.member = Some(member.to_owned());
+            }
+            PlaneOut::Lookup { flags, key, .. } => self.lookups.push((flags, key.to_vec())),
+            PlaneOut::Store {
+                flags, key, value, ..
+            } => self.stores.push((flags, key.to_vec(), value.to_vec())),
+            PlaneOut::Delete { flags, key } => self.deletes.push((flags, key.to_vec())),
+            PlaneOut::Entitle { check, grant } => self.entitles.push((check, grant.to_owned())),
+            PlaneOut::Judge { check, dest, .. } => self.judges.push((check, dest.to_owned())),
+            PlaneOut::Trust { check, .. } => self.trusts.push(check),
+            PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
+            // A caller's upstream connection is core's: a plane that states CONNECT fails every case.
+            PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
+            PlaneOut::Detach { .. } => self.detached = true,
+            PlaneOut::WakeAt(_) => self.woken = true,
+            PlaneOut::Finish => self.finished = true,
+            PlaneOut::UpCut => self.cut = true,
+            PlaneOut::Mint { .. } => self.unserved.push("MINT"),
+            PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
+            PlaneOut::Work { .. } => self.unserved.push("WORK"),
+            PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
+            PlaneOut::Attempt { .. } => self.attempts += 1,
+            _ => {}
+        }
+    }
+
+    fn absorb(&mut self, next: Told) {
+        self.status = next.status.or(self.status);
+        self.body.extend(next.body);
+        self.forward |= next.forward;
+        self.member = next.member.or(self.member.take());
+        self.lookups.extend(next.lookups);
+        self.stores.extend(next.stores);
+        self.deletes.extend(next.deletes);
+        self.entitles.extend(next.entitles);
+        self.judges.extend(next.judges);
+        self.trusts.extend(next.trusts);
+        self.commits.extend(next.commits);
+        self.detached |= next.detached;
+        self.woken |= next.woken;
+        self.finished |= next.finished;
+        self.cut |= next.cut;
+        self.unserved.extend(next.unserved);
+        self.up_bodies.extend(next.up_bodies);
+        self.attempts += next.attempts;
+    }
+
+    fn wants_core(&self) -> bool {
+        !(self.lookups.is_empty()
+            && self.entitles.is_empty()
+            && self.judges.is_empty()
+            && self.trusts.is_empty()
+            && self.commits.is_empty())
+    }
+
+    /// The client's answer as JSON (the last line of an event stream, or the body).
+    fn json(&self) -> Value {
+        let text = String::from_utf8_lossy(&self.body);
+        let data = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .next_back()
+            .map(str::to_owned)
+            .unwrap_or_else(|| text.into_owned());
+        busbar_contract::json::parse_str(&data).unwrap_or_default()
+    }
+}
+
+/// The first string under `key` anywhere in `value`.
+fn find_str(value: &Value, key: &str) -> Option<String> {
+    if let Some(map) = value.as_object() {
+        map.get(&key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| map.iter().find_map(|(_, v)| find_str(v, key)))
+    } else if let Some(items) = value.as_array() {
+        items.iter().find_map(|v| find_str(v, key))
+    } else {
+        None
+    }
+}
+
+/// Whether `hay` holds `needle`.
+fn holds(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// The scope a record lives in: the verified subject's for LK_CALLER / REC_CALLER, the instance's otherwise.
+fn scope(caller: bool, subject: &str) -> String {
+    if caller {
+        subject.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// The rest of core: one store under the node, the grants. Every destination is allowed and every tool trusted.
+struct Core {
+    harness: Harness,
+    records: BTreeMap<(String, Vec<u8>), Vec<u8>>,
+    grants: BTreeSet<(String, String)>,
+}
+
+impl Core {
+    fn new() -> Core {
+        let harness =
+            Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).unwrap_or_else(|refusal| {
+                panic!("breaker_and_tasks: the image was refused: {refusal:?}")
+            });
+        Core {
+            harness,
+            records: BTreeMap::new(),
+            grants: BTreeSet::new(),
+        }
+    }
+
+    /// One plane instance (a node).
+    fn node(&self) -> Arc<dyn PlanePort> {
+        let spec = self.harness.spec("node-a", CONFIG);
+        self.harness
+            .block_on(self.harness.registry().open_plane(
+                &spec,
+                &self.harness.needs_arc(),
+                &self.harness.refs_arc(),
+            ))
+            .unwrap_or_else(|error| panic!("breaker_and_tasks: open: {error:?}"))
+    }
+
+    fn grant(&mut self, subject: &str, grants: &[&str]) {
+        for grant in grants {
+            self.grants
+                .insert((subject.to_owned(), (*grant).to_owned()));
+        }
+    }
+
+    fn apply_writes(&mut self, subject: &str, told: &mut Told) {
+        for (flags, key, value) in told.stores.drain(..) {
+            // An LK_CHAIN append belongs to the audit chain, which no case here reads.
+            if flags & p::LK_CHAIN != 0 {
+                continue;
+            }
+            self.records
+                .insert((scope(flags & p::LK_CALLER != 0, subject), key), value);
+        }
+        for (flags, key) in told.deletes.drain(..) {
+            let at = scope(flags & p::LK_CALLER != 0, subject);
+            if flags & p::LK_PREFIX != 0 {
+                self.records
+                    .retain(|(s, k), _| !(*s == at && k.starts_with(&key)));
+            } else {
+                self.records.remove(&(at, key));
+            }
+        }
+    }
+
+    fn commit(&mut self, subject: &str, ops: &[Op]) -> u32 {
+        let at = |flags: u32| scope(flags & commit::REC_CALLER != 0, subject);
+        for op in ops {
+            if let Op::Pred {
+                flags,
+                key,
+                expected,
+            } = op
+            {
+                let held = self.records.get(&(at(*flags), key.clone()));
+                let holds = match flags & commit::PRED_MASK {
+                    commit::PRED_ABSENT => held.is_none(),
+                    commit::PRED_PRESENT => held.is_some(),
+                    commit::PRED_EQUALS => held.is_some_and(|v| v == expected),
+                    other => panic!("breaker_and_tasks: predicate {other}"),
+                };
+                if !holds {
+                    return commit::CONFLICT;
+                }
+            }
+        }
+        for op in ops {
+            match op {
+                Op::Put { flags, key, value } => {
+                    self.records
+                        .insert((at(*flags), key.clone()), value.clone());
+                }
+                Op::Del { flags, key } => {
+                    self.records.remove(&(at(*flags), key.clone()));
+                }
+                Op::Pred { .. } => {}
+            }
+        }
+        commit::APPLIED
+    }
+
+    /// Answer every intent `told` holds with one FROM_CORE piece, after applying its writes.
+    fn answer(
+        &mut self,
+        port: &dyn PlanePort,
+        session: &mut PlaneSession,
+        subject: &str,
+        told: &mut Told,
+    ) -> Told {
+        self.apply_writes(subject, told);
+        let mut flags = 0u32;
+        let mut reply = Reply::new();
+        if !told.lookups.is_empty() {
+            flags |= p::P_LOOKUP;
+            let mut hits: Vec<(u32, Vec<u8>, Vec<u8>)> = Vec::new();
+            for (index, (lookup_flags, key)) in told.lookups.iter().enumerate() {
+                let at = scope(lookup_flags & p::LK_CALLER != 0, subject);
+                let index = index as u32;
+                for ((s, k), v) in &self.records {
+                    let hit = *s == at
+                        && if lookup_flags & p::LK_PREFIX != 0 {
+                            k.starts_with(key)
+                        } else {
+                            k == key
+                        };
+                    if hit {
+                        hits.push((index, k.clone(), v.clone()));
+                    }
+                }
+            }
+            let borrowed: Vec<(u32, &[u8], &[u8])> = hits
+                .iter()
+                .map(|(i, k, v)| (*i, k.as_slice(), v.as_slice()))
+                .collect();
+            encode_lookup_hits(&mut reply, &borrowed).expect("hits fit");
+        }
+        if !told.entitles.is_empty() {
+            flags |= p::P_ENTITLE;
+            let answers: Vec<(u32, bool)> = told
+                .entitles
+                .iter()
+                .map(|(check, grant)| {
+                    (
+                        *check,
+                        self.grants.contains(&(subject.to_owned(), grant.clone())),
+                    )
+                })
+                .collect();
+            encode_entitle_answers(&mut reply, &answers).expect("answers fit");
+        }
+        if !told.judges.is_empty() {
+            flags |= p::P_JUDGED;
+            let answers: Vec<(u32, u32)> = told
+                .judges
+                .iter()
+                .map(|(check, _)| (*check, p::DEST_ALLOWED))
+                .collect();
+            encode_judged(&mut reply, &answers).expect("verdicts fit");
+        }
+        if !told.trusts.is_empty() {
+            flags |= p::P_TRUST;
+            let answers: Vec<TrustAnswer<'_>> = told
+                .trusts
+                .iter()
+                .map(|check| TrustAnswer {
+                    check: *check,
+                    verdict: p::DISTRUST_NONE,
+                    // A verdict-only answer: this core keeps no catalogue digest beside it.
+                    catalog: None,
+                    items: &[],
+                    named: "",
+                })
+                .collect();
+            encode_trust_answers(&mut reply, &answers).expect("verdicts fit");
+        }
+        if !told.commits.is_empty() {
+            flags |= p::P_COMMITTED;
+            let commits = std::mem::take(&mut told.commits);
+            let answers: Vec<(u32, u32, u32, u32)> = commits
+                .iter()
+                .map(|(check, ops)| (*check, self.commit(subject, ops), 0, 0))
+                .collect();
+            encode_committed(&mut reply, &answers).expect("answers fit");
+        }
+        told.lookups.clear();
+        told.entitles.clear();
+        told.judges.clear();
+        told.trusts.clear();
+        let mut next = Told::default();
+        port.piece(
+            session,
+            p::FROM_CORE,
+            0,
+            flags,
+            reply.as_bytes(),
+            &mut |out| next.take(out),
+        )
+        .unwrap_or_else(|error| panic!("breaker_and_tasks: piece(FROM_CORE): {}", why(&error)));
+        next
+    }
+
+    /// Serve core's intents until the plane asks for nothing more.
+    fn settle(
+        &mut self,
+        port: &dyn PlanePort,
+        session: &mut PlaneSession,
+        subject: &str,
+        told: &mut Told,
+    ) {
+        for _ in 0..64 {
+            if !told.wants_core() {
+                self.apply_writes(subject, told);
+                return;
+            }
+            let next = self.answer(port, session, subject, told);
+            told.absorb(next);
+        }
+        panic!("breaker_and_tasks: the plane kept asking core after 64 rounds");
+    }
+
+    /// Whether any task record is held.
+    fn holds_a_task(&self) -> bool {
+        self.records.keys().any(|(_, k)| k.starts_with(b"task/"))
+    }
+}
+
+fn why(error: &PortError) -> String {
+    match error {
+        PortError::Refused { code, text, .. } => format!("REFUSED {code}: {text}"),
+        PortError::Failed { code, text, .. } => format!("FAILED {code}: {text}"),
+        PortError::Call(error) => format!("call error: {error:?}"),
+    }
+}
+
+// ---- core's breaker cell for one tool server, as the played core keeps it ----
+
+/// Core's pool default `DEFAULT_BREAKER_CONSECUTIVE_N`: consecutive failures that open the cell.
+const TRIP_AFTER: u32 = 3;
+/// Core's pool default `DEFAULT_BREAKER_BASE_COOLDOWN_SECS`: how long an opened cell refuses before a probe.
+const COOLDOWN_S: u64 = 15;
+
+/// One cell: Closed (no `open_until_s`), Open (before it), HalfOpen (after it: one probe at a time).
+#[derive(Default)]
+struct Cell {
+    failures: u32,
+    open_until_s: Option<u64>,
+    probing: bool,
+}
+
+/// What the cell says before any socket.
+enum Admit {
+    Dial,
+    /// Refused; the remaining cooldown, when there is one.
+    Refuse(Option<u64>),
+}
+
+impl Cell {
+    fn admit(&mut self, now_s: u64) -> Admit {
+        match self.open_until_s {
+            None => Admit::Dial,
+            Some(until) if now_s < until => Admit::Refuse(Some(until - now_s)),
+            Some(_) if self.probing => Admit::Refuse(None),
+            Some(_) => {
+                self.probing = true;
+                Admit::Dial
+            }
+        }
+    }
+
+    fn failed(&mut self, now_s: u64) {
+        self.failures += 1;
+        if self.probing || self.failures >= TRIP_AFTER {
+            self.open_until_s = Some(now_s + COOLDOWN_S);
+            self.probing = false;
+        }
+    }
+
+    fn served(&mut self) {
+        *self = Cell::default();
+    }
+
+    /// The wait a walk ending now states: the remaining cooldown of an open cell.
+    fn wait(&self, now_s: u64) -> Option<u64> {
+        self.open_until_s
+            .filter(|until| *until > now_s)
+            .map(|until| until - now_s)
+    }
+}
+
+/// The stub tool server `fs` behind core: its cell and every connection made to it.
+#[derive(Default)]
+struct Server {
+    cell: Cell,
+    dials: u32,
+}
+
+// ---- requests ----
+
+fn identity(subject: &str) -> Vec<u8> {
+    let mut who = Reply::new();
+    who.put_text(generic::ID_SUBJECT, subject)
+        .expect("the identity fits");
+    who.as_bytes().to_vec()
+}
+
+fn headers() -> [Pair<'static>; 2] {
+    [
+        Pair {
+            name: Str::new("content-type"),
+            value: Bytes::new(b"application/json"),
+        },
+        Pair {
+            name: Str::new("mcp-protocol-version"),
+            value: Bytes::new(b"2026-07-28"),
+        },
+    ]
+}
+
+/// One JSON-RPC request with `params` (its `_meta` added).
+fn message(method: &str, mut params: Value, capabilities: Value) -> Vec<u8> {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": capabilities,
+    });
+    busbar_contract::json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+    )
+    .expect("a document")
+}
+
+fn tools_call(name: &str, arguments: Value, extra: Value, capabilities: Value) -> Vec<u8> {
+    let mut params = json!({"name": name, "arguments": arguments});
+    if let (Some(into), Some(from)) = (params.as_object_mut(), extra.as_object()) {
+        for (key, value) in from {
+            into.insert(key, value.clone());
+        }
+    }
+    message("tools/call", params, capabilities)
+}
+
+/// One session in flight.
+struct Flight {
+    port: Arc<dyn PlanePort>,
+    session: Option<PlaneSession>,
+    subject: String,
+    told: Told,
+}
+
+impl Flight {
+    /// One POST to the endpoint, as `subject`.
+    fn open(core: &mut Core, port: &Arc<dyn PlanePort>, subject: &str, body: &[u8]) -> Flight {
+        let who = identity(subject);
+        let heads = headers();
+        let req = PlaneIn {
+            route: ROUTE_MCP,
+            flags: 0,
+            auth: AUTH_PRINCIPAL,
+            method: "POST",
+            path: "/mcp",
+            query: "",
+            headers: &heads,
+            identity: &who,
+            request_id: 1,
+            carrier: 0,
+            work: "",
+            ticket_record: &[],
+        };
+        let mut told = Told::default();
+        let opened = port.request(&req, body, &mut |out| told.take(out));
+        let mut session = match opened {
+            Ok(session) => session,
+            Err(error) => panic!(
+                "breaker_and_tasks: request refused with no session: {}",
+                why(&error)
+            ),
+        };
+        core.settle(&**port, &mut session, subject, &mut told);
+        Flight {
+            port: Arc::clone(port),
+            session: Some(session),
+            subject: subject.to_owned(),
+            told,
+        }
+    }
+
+    fn session(&mut self) -> &mut PlaneSession {
+        self.session.as_mut().expect("the session is open")
+    }
+
+    /// Core's walk reached the member the plane named: `upstream` for attempt 0.
+    fn upstream(&mut self, core: &mut Core) {
+        let member = self.told.member.clone().expect("FORWARD named a member");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "",
+            model: "",
+            base_path: "",
+            upstream: &member,
+            provider: "",
+            params: &[],
+            admission: &[],
+        };
+        let port = Arc::clone(&self.port);
+        let mut told = Told::default();
+        port.upstream(self.session(), &target, &mut |out| told.take(out))
+            .unwrap_or_else(|error| panic!("breaker_and_tasks: upstream: {}", why(&error)));
+        let subject = self.subject.clone();
+        core.settle(&*port, self.session(), &subject, &mut told);
+        self.told.absorb(told);
+    }
+
+    /// One piece on `exchange` from `side`, absorbed.
+    fn piece(&mut self, core: &mut Core, side: u32, flags: u32, bytes: &[u8]) {
+        let port = Arc::clone(&self.port);
+        let subject = self.subject.clone();
+        let mut told = Told::default();
+        port.piece(self.session(), side, 0, flags, bytes, &mut |out| {
+            told.take(out)
+        })
+        .unwrap_or_else(|error| panic!("breaker_and_tasks: piece({flags:#x}): {}", why(&error)));
+        core.settle(&*port, self.session(), &subject, &mut told);
+        self.told.absorb(told);
+    }
+
+    /// The member's answer on exchange 0: a head with `status`, then `pieces` as body, then (with `end`) its end.
+    fn feed(&mut self, core: &mut Core, status: u16, pieces: &[&[u8]], end: bool) {
+        let mut head = Reply::new();
+        encode_upstream_head(&mut head, status, &[], None, None).expect("a head fits");
+        self.piece(core, p::FROM_UPSTREAM, p::P_HEAD, head.as_bytes());
+        for piece in pieces {
+            self.piece(core, p::FROM_UPSTREAM, p::P_BODY, piece);
+        }
+        if end {
+            self.piece(core, p::FROM_UPSTREAM, p::P_END, &[]);
+        }
+    }
+
+    /// Core's walk found no member left: one REFUSAL (`503`, R_NO_ROUTE, core's text) under P_EXHAUSTED, then the
+    /// walk's wait as `FACT_RETRY_AFTER_S` when it has one.
+    fn exhausted(&mut self, core: &mut Core, wait_s: Option<u64>) {
+        let mut refusal = Reply::new();
+        encode_refusal(&mut refusal, 503, refused::R_NO_ROUTE, NO_ROUTE_TEXT)
+            .expect("a refusal fits");
+        if let Some(wait_s) = wait_s {
+            refusal
+                .put_fact(fact::FACT_RETRY_AFTER_S, wait_s)
+                .expect("the wait fits");
+        }
+        self.piece(core, p::FROM_CORE, p::P_EXHAUSTED, refusal.as_bytes());
+    }
+
+    /// The session's WAKE_AT time passed.
+    fn timer(&mut self, core: &mut Core) {
+        self.piece(core, p::FROM_CORE, p::P_TIMER, &[]);
+    }
+
+    /// The request is over: `end`, and what the plane asked for in it.
+    fn end(mut self, core: &mut Core) -> Told {
+        let session = self.session.take().expect("the session is open");
+        let mut last = Told::default();
+        self.port
+            .end(session, &mut |out| last.take(out))
+            .unwrap_or_else(|error| panic!("breaker_and_tasks: end: {}", why(&error)));
+        core.apply_writes(&self.subject, &mut last);
+        self.told.absorb(last);
+        assert!(
+            self.told.unserved.is_empty(),
+            "breaker_and_tasks: the plane asked core for {:?}",
+            self.told.unserved
+        );
+        self.told
+    }
+}
+
+/// One whole stateless request: its member (if FORWARDed) answers exchange 0 with `answer`.
+fn one(
+    core: &mut Core,
+    port: &Arc<dyn PlanePort>,
+    subject: &str,
+    body: &[u8],
+    answer: Option<&[u8]>,
+) -> Told {
+    let mut flight = Flight::open(core, port, subject, body);
+    if flight.told.forward && flight.told.status.is_none() {
+        flight.upstream(core);
+        if let Some(answer) = answer {
+            flight.feed(core, 200, &[answer], true);
+        }
+    }
+    flight.end(core)
+}
+
+fn everyone(core: &mut Core, subject: &str) {
+    core.grant(
+        subject,
+        &[
+            "mcp_server:fs",
+            "mcp_tool:fs_read_file",
+            "mcp_tool:fs_slow",
+            "mcp_tool:fs_must",
+            "mcp_server:eli",
+            "mcp_tool:eli_work",
+        ],
+    );
+}
+
+/// One `tools/call` to `fs_read_file` walked as core walks it: the cell first (a refusal is the exhausted piece
+/// before any socket), then the dial; the stub answers `200` with a result when `healthy`, else `503`, which the
+/// plane states as a failed attempt and core's one-member walk ends on.
+fn call_fs(
+    core: &mut Core,
+    node: &Arc<dyn PlanePort>,
+    fs: &mut Server,
+    now_s: u64,
+    healthy: bool,
+) -> Told {
+    let body = tools_call("fs_read_file", json!({}), json!({}), json!({}));
+    let mut flight = Flight::open(core, node, "alice", &body);
+    assert!(flight.told.forward, "the call is forwarded to core's walk");
+    assert_eq!(flight.told.member.as_deref(), Some("fs"));
+    assert!(
+        flight.told.status.is_none(),
+        "nothing is answered before the walk"
+    );
+    match fs.cell.admit(now_s) {
+        Admit::Refuse(wait_s) => flight.exhausted(core, wait_s),
+        Admit::Dial => {
+            fs.dials += 1;
+            flight.upstream(core);
+            if healthy {
+                flight.feed(core, 200, &[RESULT_JSON], true);
+                fs.cell.served();
+            } else {
+                let before = flight.told.attempts;
+                flight.feed(core, 503, &[], false);
+                assert_eq!(
+                    flight.told.attempts,
+                    before + 1,
+                    "the plane states the server's 503 as a failed attempt"
+                );
+                assert!(flight.told.status.is_none(), "core decides, not the plane");
+                fs.cell.failed(now_s);
+                let wait_s = fs.cell.wait(now_s);
+                flight.exhausted(core, wait_s);
+            }
+        }
+    }
+    flight.end(core)
+}
+
+/// The fixture: a core granting alice everything, one node, the stub `fs` driven to its trip at 0..3 s.
+fn tripped() -> (Core, Arc<dyn PlanePort>, Server, u64) {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    let mut fs = Server::default();
+    let mut now_s = 0;
+    for _ in 0..TRIP_AFTER {
+        let failed = call_fs(&mut core, &node, &mut fs, now_s, false);
+        assert_eq!(failed.status, Some(503), "{}", failed.json());
+        now_s += 1;
+    }
+    assert_eq!(fs.dials, TRIP_AFTER, "each failure was a connection");
+    assert!(fs.cell.open_until_s.is_some(), "the cell is open");
+    (core, node, fs, now_s)
+}
+
+/// The documented shape of an unavailable server's answer: `503`, an error (never a result) `-32030` whose `data`
+/// names the reason and the server. Returns `data`.
+fn assert_unavailable(told: &Told) -> Value {
+    assert_eq!(told.status, Some(503), "core's status is the client's");
+    let answer = told.json();
+    assert!(answer.get("result").is_none(), "no result member: {answer}");
+    assert_eq!(
+        answer["error"]["code"],
+        json!(CODE_UPSTREAM_UNAVAILABLE),
+        "{answer}"
+    );
+    let data = answer["error"]["data"].clone();
+    assert_eq!(data["reason"], "upstream_unavailable", "{answer}");
+    assert_eq!(data["server"], "fs", "{answer}");
+    data
+}
+
+// ---- (1)-(3) the breaker ----
+
+/// (1) The stub fails until its cell trips; the next `tools/call` is refused by core before any socket and the
+/// client is answered `503`, `-32030`, `data` {reason, server, retry_after_ms} with the remaining cooldown core's
+/// refusal carries (greater than 0), and the stub records no new connection.
+#[test]
+fn breaker_a_a_tripped_server_answers_503_and_minus_32030_with_its_data_and_is_not_dialled() {
+    let (mut core, node, mut fs, now_s) = tripped();
+    let remaining_s = fs.cell.wait(now_s).expect("the cell is still open");
+    assert!(remaining_s > 0);
+    let told = call_fs(&mut core, &node, &mut fs, now_s, true);
+    assert_eq!(fs.dials, TRIP_AFTER, "the stub records no new connection");
+    assert!(told.up_bodies.is_empty(), "nothing was written to a member");
+    let data = assert_unavailable(&told);
+    let wait_ms = data["retry_after_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("retry_after_ms is a number: {data}"));
+    assert!(wait_ms > 0);
+    assert_eq!(
+        wait_ms,
+        remaining_s * 1000,
+        "the seconds are core's, as milliseconds"
+    );
+}
+
+/// (2) A caller that did not declare the tasks extension a `task_support: required` tool needs is answered
+/// `-32021` (`400`), its own code, even while the server's cell is open; nothing is forwarded or dialled.
+#[test]
+fn breaker_b_a_missing_client_capability_stays_minus_32021_while_the_server_is_tripped() {
+    let (mut core, node, fs, _now_s) = tripped();
+    let told = one(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call("fs_must", json!({}), json!({}), json!({})),
+        None,
+    );
+    assert!(!told.forward, "refused before the walk");
+    assert_eq!(told.status, Some(400), "{}", told.json());
+    let answer = told.json();
+    assert_eq!(
+        answer["error"]["code"],
+        json!(CODE_MISSING_CLIENT_CAPABILITY),
+        "{answer}"
+    );
+    assert_eq!(fs.dials, TRIP_AFTER);
+    assert!(!core.holds_a_task());
+}
+
+/// (3) After the cooldown (the test moves the clock input) one probe goes out; a call that arrives while it is in
+/// flight is refused `-32030` and, core having no wait to state, carries no `retry_after_ms`; the healthy server
+/// answers the probe, the caller gets its result, and the next call is served again.
+#[test]
+fn breaker_c_after_the_cooldown_one_probe_goes_out_and_a_healthy_server_serves_again() {
+    let (mut core, node, mut fs, _) = tripped();
+    let now_s = fs.cell.open_until_s.expect("the cell is open");
+
+    let body = tools_call("fs_read_file", json!({}), json!({}), json!({}));
+    let mut probe = Flight::open(&mut core, &node, "alice", &body);
+    assert!(probe.told.forward);
+    assert!(matches!(fs.cell.admit(now_s), Admit::Dial), "one probe");
+    fs.dials += 1;
+    probe.upstream(&mut core);
+
+    let meanwhile = call_fs(&mut core, &node, &mut fs, now_s, true);
+    assert_eq!(fs.dials, TRIP_AFTER + 1, "only the probe went out");
+    let data = assert_unavailable(&meanwhile);
+    assert!(
+        data.get("retry_after_ms").is_none(),
+        "no wait is invented: {data}"
+    );
+
+    probe.feed(&mut core, 200, &[RESULT_JSON], true);
+    fs.cell.served();
+    let probed = probe.end(&mut core);
+    assert_eq!(probed.status, Some(200), "{}", probed.json());
+    assert_eq!(probed.json()["result"]["content"], json!([]));
+
+    let served = call_fs(&mut core, &node, &mut fs, now_s + 1, true);
+    assert_eq!(fs.dials, TRIP_AFTER + 2);
+    assert_eq!(served.status, Some(200), "{}", served.json());
+    assert_eq!(served.json()["result"]["content"], json!([]));
+}
+
+// ---- (4) the tasks extension (SEP-2663) ----
+
+/// (4) A caller that declared the tasks extension gets a task for a long call, reads its state, receives its
+/// result through `tasks/get`, and can cancel another; a caller that did not declare it gets `-32021` and no task
+/// is created; caller B reading caller A's task gets the one not-found a task that never existed gets.
+#[test]
+fn tasks_a_a_declared_caller_gets_a_task_reads_it_receives_its_result_and_can_cancel_it() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    everyone(&mut core, "bob");
+    let node = core.node();
+    let tasks = json!({"extensions": {TASKS: {}}});
+    let get = |task: &str| message("tasks/get", json!({"taskId": task}), tasks.clone());
+
+    let undeclared = one(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call("fs_must", json!({}), json!({}), json!({})),
+        None,
+    );
+    assert_eq!(undeclared.status, Some(400), "{}", undeclared.json());
+    assert_eq!(
+        undeclared.json()["error"]["code"],
+        json!(CODE_MISSING_CLIENT_CAPABILITY)
+    );
+    assert!(!undeclared.forward, "nothing goes out");
+    assert!(!core.holds_a_task(), "no task is created");
+
+    let mut runner = Flight::open(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call("fs_slow", json!({}), json!({}), tasks.clone()),
+    );
+    assert!(runner.told.forward, "the task's call goes out");
+    runner.upstream(&mut core);
+    runner.feed(&mut core, 200, &[], false);
+    assert_eq!(runner.told.status, Some(200));
+    assert!(runner.told.detached && runner.told.woken);
+    let task = find_str(&runner.told.json(), "taskId").expect("a CreateTaskResult");
+    assert!(core.holds_a_task());
+
+    let read = one(&mut core, &node, "alice", &get(&task), None);
+    assert_eq!(read.status, Some(200), "{}", read.json());
+    assert_eq!(find_str(&read.json(), "status").as_deref(), Some("working"));
+
+    let foreign = one(&mut core, &node, "bob", &get(&task), None);
+    let mut never = task.clone().into_bytes();
+    let last = never.last_mut().expect("a task id is not empty");
+    *last = if *last == b'A' { b'B' } else { b'A' };
+    let never = String::from_utf8(never).expect("still text");
+    let missing = one(&mut core, &node, "bob", &get(&never), None);
+    assert_ne!(foreign.status, Some(200), "{}", foreign.json());
+    assert_eq!(foreign.status, missing.status);
+    assert_eq!(
+        foreign.json()["error"]["code"],
+        missing.json()["error"]["code"],
+        "one not-found: {} / {}",
+        foreign.json(),
+        missing.json()
+    );
+    assert!(!holds(&foreign.body, "working"), "{}", foreign.json());
+
+    runner.piece(&mut core, p::FROM_UPSTREAM, p::P_BODY, RESULT_JSON);
+    runner.piece(&mut core, p::FROM_UPSTREAM, p::P_END, &[]);
+    runner.end(&mut core);
+    let done = one(&mut core, &node, "alice", &get(&task), None);
+    assert_eq!(done.status, Some(200), "{}", done.json());
+    let done = done.json();
+    assert_eq!(
+        find_str(&done, "status").as_deref(),
+        Some("completed"),
+        "{done}"
+    );
+    assert_eq!(done["result"]["result"]["content"], json!([]), "{done}");
+
+    let mut second = Flight::open(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call("fs_slow", json!({}), json!({}), tasks.clone()),
+    );
+    second.upstream(&mut core);
+    second.feed(&mut core, 200, &[], false);
+    let other = find_str(&second.told.json(), "taskId").expect("a CreateTaskResult");
+    assert_ne!(other, task);
+    let cancelled = one(
+        &mut core,
+        &node,
+        "alice",
+        &message("tasks/cancel", json!({"taskId": other}), tasks.clone()),
+        None,
+    );
+    assert_eq!(cancelled.status, Some(200), "{}", cancelled.json());
+    second.timer(&mut core);
+    assert!(
+        second.told.cut && second.told.finished,
+        "the runner stops spending"
+    );
+    second.end(&mut core);
+    let read = one(&mut core, &node, "alice", &get(&other), None);
+    assert_eq!(
+        find_str(&read.json(), "status").as_deref(),
+        Some("cancelled")
+    );
+}
+
+// ---- (5) the interactive asks, the positive side ----
+
+/// (5) With the registration granting elicitation, the server's elicitation ask reaches the caller (relayed as
+/// sent, under busbar's requestState), and the caller's answer reaches the same server under the server's own key,
+/// with the server's own requestState, verbatim.
+#[test]
+fn asks_a_a_granted_elicitation_reaches_the_caller_and_its_answer_reaches_the_server_under_its_own_key(
+) {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    let capable = json!({"elicitation": {}});
+    let asked = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "resultType": "input_required",
+        "inputRequests": {"e": {"method": "elicitation/create", "params": {
+            "message": "sure?", "requestedSchema": {"type": "object", "properties": {}}}}},
+        "requestState": "upstream-own"}}))
+    .expect("a document");
+
+    let relayed = one(
+        &mut core,
+        &node,
+        "alice",
+        &tools_call("eli_work", json!({}), json!({}), capable.clone()),
+        Some(asked.as_slice()),
+    );
+    assert!(relayed.forward, "the call itself is sent");
+    assert_eq!(relayed.status, Some(200), "{}", relayed.json());
+    let answer = relayed.json();
+    assert_eq!(answer["result"]["resultType"], "input_required", "{answer}");
+    let sent: Value = busbar_contract::json::parse(&asked).expect("json");
+    assert_eq!(
+        answer["result"]["inputRequests"], sent["result"]["inputRequests"],
+        "the ask reaches the caller as the server sent it"
+    );
+    let state = find_str(&answer, "requestState").expect("a requestState");
+    assert_ne!(state, "upstream-own", "the caller holds busbar's state");
+
+    let reply = json!({"action": "accept", "content": {}});
+    let retry = tools_call(
+        "eli_work",
+        json!({}),
+        json!({"requestState": state, "inputResponses": {"e": reply.clone()}}),
+        capable,
+    );
+    let redeemed = one(&mut core, &node, "alice", &retry, Some(RESULT_JSON));
+    assert!(redeemed.forward, "{}", redeemed.json());
+    assert_eq!(
+        redeemed.member.as_deref(),
+        Some("eli"),
+        "back to the server that asked"
+    );
+    assert_eq!(redeemed.status, Some(200), "{}", redeemed.json());
+    let up: Value =
+        busbar_contract::json::parse(&redeemed.up_bodies.concat()).expect("one JSON-RPC request");
+    assert_eq!(
+        up["params"]["inputResponses"]["e"], reply,
+        "the caller's answer, under the server's own key: {up}"
+    );
+    assert_eq!(up["params"]["requestState"], "upstream-own", "{up}");
+}
