@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::ir::{Metadata, Parameters, Request, RequestMetadata};
+use crate::ir::{Metadata, Request, RequestMetadata};
 use std::collections::BTreeMap;
 
 const REQUEST_REVISION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -9,42 +9,40 @@ const REQUEST_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 
 pub(crate) fn read_request(bytes: &[u8]) -> Result<Request<'_>, Error> {
     let object = Json::read(bytes).map_err(|_| Error("request"))?;
-    let parameters = object
-        .member("params")
-        .map(|params| {
-            if !params.bytes().starts_with(b"{") {
-                return Err(Error("params"));
+    let name = string(object, "method", "method")?;
+    let params = object.member("params");
+    let has_parameters = params.is_some();
+    let params = params.unwrap_or(Json::EMPTY_OBJECT);
+    if !params.bytes().starts_with(b"{") {
+        return Err(Error("params"));
+    }
+    let metadata = params
+        .member("_meta")
+        .map(|meta| -> Result<Metadata<'_>, Error> {
+            if !meta.bytes().starts_with(b"{") {
+                return Ok(Metadata::Malformed(meta));
             }
-            let metadata = params
-                .member("_meta")
-                .map(|meta| -> Result<Metadata<'_>, Error> {
-                    if !meta.bytes().starts_with(b"{") {
-                        return Ok(Metadata::Malformed(meta));
-                    }
-                    Ok(Metadata::Fields(RequestMetadata {
-                        revision: meta
-                            .member(REQUEST_REVISION)
-                            .map(|v| v.text().ok_or(Error("params._meta.protocolVersion")))
-                            .transpose()?,
-                        capabilities: meta.member(REQUEST_CAPABILITIES),
-                        progress: meta.member("progressToken"),
-                        extensions: extensions(
-                            meta,
-                            &[REQUEST_REVISION, REQUEST_CAPABILITIES, "progressToken"],
-                        ),
-                    }))
-                })
-                .transpose()?;
-            Ok(Parameters {
-                metadata,
-                members: extensions(params, &["_meta"]),
-            })
+            Ok(Metadata::Fields(RequestMetadata {
+                revision: meta
+                    .member(REQUEST_REVISION)
+                    .map(|v| v.text().ok_or(Error("params._meta.protocolVersion")))
+                    .transpose()?,
+                capabilities: meta.member(REQUEST_CAPABILITIES),
+                progress: meta.member("progressToken"),
+                extensions: extensions(
+                    meta,
+                    &[REQUEST_REVISION, REQUEST_CAPABILITIES, "progressToken"],
+                ),
+            }))
         })
         .transpose()?;
+    let operation = operation(name, params)?;
+    operation_fits(&operation)?;
     Ok(Request {
         id: object.member("id"),
-        method: string(object, "method", "method")?,
-        parameters,
+        operation,
+        has_parameters,
+        metadata,
         extensions: extensions(object, &["id", "method", "params"]),
     })
 }
@@ -56,7 +54,6 @@ enum RequestField<'r, 'a> {
     Text(&'r str),
     Id(u64),
     Parameters(ParametersWire<'r, 'a>),
-    Metadata(MetadataWire<'r, 'a>),
 }
 impl Serialize for RequestField<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -65,7 +62,6 @@ impl Serialize for RequestField<'_, '_> {
             Self::Text(value) => value.serialize(serializer),
             Self::Id(value) => value.serialize(serializer),
             Self::Parameters(value) => value.serialize(serializer),
-            Self::Metadata(value) => value.serialize(serializer),
         }
     }
 }
@@ -109,35 +105,31 @@ impl Serialize for MetadataWire<'_, '_> {
 }
 
 struct ParametersWire<'r, 'a> {
-    parameters: &'r Parameters<'a>,
+    request: &'r Request<'a>,
     id: Option<u64>,
 }
 impl Serialize for ParametersWire<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut fields: BTreeMap<&str, RequestField<'_, '_>> = BTreeMap::new();
-        for (key, value) in &self.parameters.members {
-            fields.insert(key, RequestField::Json(value));
-        }
-        if let Some(meta) = &self.parameters.metadata {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(meta) = &self.request.metadata {
             match meta {
                 Metadata::Fields(meta)
                     if MODERN || meta.progress.is_some() || !meta.extensions.is_empty() =>
                 {
-                    fields.insert(
+                    map.serialize_entry(
                         "_meta",
-                        RequestField::Metadata(MetadataWire {
+                        &MetadataWire {
                             metadata: meta,
                             id: self.id,
-                        }),
-                    );
+                        },
+                    )?;
                 }
                 Metadata::Fields(_) => (),
-                Metadata::Malformed(value) => {
-                    fields.insert("_meta", RequestField::Json(value));
-                }
+                Metadata::Malformed(value) => map.serialize_entry("_meta", value)?,
             }
         }
-        fields.serialize(serializer)
+        self.request.operation.entries(&mut map)?;
+        map.end()
     }
 }
 
@@ -153,11 +145,11 @@ impl Serialize for RequestWire<'_, '_> {
         } else if let Some(id) = &request.id {
             fields.insert("id", RequestField::Json(id));
         }
-        fields.insert("method", RequestField::Text(&request.method));
+        fields.insert("method", RequestField::Text(method(&request.operation)));
         let parameters;
-        if let Some(params) = &request.parameters {
+        if request.has_parameters || request.metadata.is_some() {
             parameters = ParametersWire {
-                parameters: params,
+                request,
                 id: self.id,
             };
             fields.insert("params", RequestField::Parameters(parameters));
@@ -171,6 +163,7 @@ pub(crate) fn write_request(
     id: Option<u64>,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
+    operation_fits(&request.operation)?;
     busbar_contract::json::to_writer(out, &RequestWire { request, id })
         .map_err(|_| Error("request"))
 }

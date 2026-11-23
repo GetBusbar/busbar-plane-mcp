@@ -431,18 +431,8 @@ pub enum RpcOutcome<'a> {
     Uncorrelated(Cow<'a, str>),
 }
 
-/// The three things an upstream may ask for, in ORDER OF DANGER (what answering costs the caller):
-/// `roots` discloses filesystem structure, `elicitation` interrupts a human, `sampling` is an LLM
-/// completion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ServerAsk {
-    /// Disclose filesystem roots.
-    Roots,
-    /// Ask a human for input.
-    Elicitation,
-    /// `sampling/createMessage`: an LLM completion, which the caller runs if it answers.
-    Sampling,
-}
+pub use crate::ir::AskKind as ServerAsk;
+pub use crate::tools_config::ServerRequestGrants;
 
 impl ServerAsk {
     /// The ask's grant key, as the registry and the refusal text spell it.
@@ -457,11 +447,7 @@ impl ServerAsk {
     /// The ask a request's `method` makes; one that names no method, or one this plane does not
     /// know, is judged as `sampling`, so the refusal lands on a grant set deliberately.
     pub fn of_method(method: Option<&str>) -> Self {
-        match method {
-            Some(crate::tools_config::ASK_ELICITATION) => ServerAsk::Elicitation,
-            Some(crate::tools_config::ASK_ROOTS) => ServerAsk::Roots,
-            _ => ServerAsk::Sampling,
-        }
+        crate::registry::ask_kind(method)
     }
 }
 
@@ -619,39 +605,7 @@ pub fn parse_response_id<'a>(body: &'a [u8], sent_id: &impl Serialize) -> RpcOut
 /// `inputRequests`) and the MOST PRIVILEGED ask it names ([`ServerAsk::of_method`]). `result` is a
 /// value as [`Raw`] holds it.
 pub(crate) fn input_required_kind(result: &[u8]) -> Option<ServerAsk> {
-    crate::registry::input_required_kind(result).map(|kind| match kind {
-        crate::ir::AskKind::Roots => ServerAsk::Roots,
-        crate::ir::AskKind::Elicitation => ServerAsk::Elicitation,
-        crate::ir::AskKind::Sampling => ServerAsk::Sampling,
-    })
-}
-
-/// `tools.<server>.grants`: whether the operator lets a server put each ask to callers, consulted
-/// on every relay. All false at construction; deny-by-default is a property of the type.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServerRequestGrants {
-    /// The server may ask for `sampling/createMessage`: relayed to the caller, who runs the
-    /// completion or not; busbar runs none on its behalf.
-    #[serde(default)]
-    pub sampling: bool,
-    /// The server may ask for `elicitation/create`, relayed as `sampling`.
-    #[serde(default)]
-    pub elicitation: bool,
-    /// The server may ask for `roots/list`, relayed as `sampling`.
-    #[serde(default)]
-    pub roots: bool,
-}
-
-impl ServerRequestGrants {
-    /// Whether the operator lets this server put `ask` to callers.
-    pub fn allows(&self, ask: ServerAsk) -> bool {
-        match ask {
-            ServerAsk::Sampling => self.sampling,
-            ServerAsk::Elicitation => self.elicitation,
-            ServerAsk::Roots => self.roots,
-        }
-    }
+    crate::registry::input_required_kind(result)
 }
 
 #[cfg(test)]

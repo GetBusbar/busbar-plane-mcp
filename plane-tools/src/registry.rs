@@ -31,6 +31,11 @@ pub fn write_result(
     }
 }
 
+/// The grant is determined by the method even when the accompanying payload is malformed.
+pub(crate) fn ask_kind(method: Option<&str>) -> AskKind {
+    r2026_07_28::ask_kind(method)
+}
+
 /// Classify the live upstream result through IR facts. A malformed input-required result still
 /// is classified by its method; unknown or absent methods require the strongest grant.
 pub(crate) fn input_required_kind(body: &[u8]) -> Option<AskKind> {
@@ -112,14 +117,12 @@ pub use r2026_07_28::{H_SESSION_ID, METHOD_INITIALIZE, METHOD_INITIALIZED};
 pub(crate) fn raise_session_request(body: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     let mut request = read_request(Revision::R2025_11_25, body)?;
     let metadata = request
-        .parameters
-        .get_or_insert_with(Default::default)
         .metadata
         .get_or_insert_with(|| crate::ir::Metadata::Fields(Default::default()));
     let crate::ir::Metadata::Fields(metadata) = metadata else {
         return Err(Error("params._meta"));
     };
     metadata.revision = Some(std::borrow::Cow::Borrowed(Revision::R2026_07_28.wire()));
-    metadata.capabilities = Some(Json::read(b"{}").map_err(|_| Error("capabilities"))?);
+    metadata.capabilities = Some(Json::EMPTY_OBJECT);
     write_request(Revision::R2026_07_28, &request, None, out)
 }

@@ -32,22 +32,22 @@ fn optional<'a, T: Decode<'a>>(object: Json<'a>, key: &'static str) -> Result<Op
 }
 
 macro_rules! scalar {
-    ($ty:ty, $read:expr) => {
+    ($ty:ty, $encoded:ty, $read:expr) => {
         impl<'a> Decode<'a> for $ty {
             fn decode(value: Json<'a>, path: &'static str) -> Result<Self, Error> {
                 ($read)(value).ok_or(Error(path))
             }
         }
-        impl<'a> Encode for $ty {
+        impl Encode for $encoded {
             fn encode<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 self.serialize(serializer)
             }
         }
     };
 }
-scalar!(Cow<'a, str>, Json::text);
-scalar!(Json<'a>, Some);
-scalar!(bool, |v: Json<'_>| match v.bytes() {
+scalar!(Cow<'a, str>, Cow<'_, str>, Json::text);
+scalar!(Json<'a>, Json<'_>, Some);
+scalar!(bool, bool, |v: Json<'_>| match v.bytes() {
     b"true" => Some(true),
     b"false" => Some(false),
     _ => None,

@@ -18,7 +18,6 @@ child.rs	codec
 client/compat.rs	client::jsonrpc
 client/compat.rs	codec
 client/jsonrpc.rs	codec
-client/peer.rs	client::jsonrpc
 client/peer.rs	codec
 codec.rs	client::jsonrpc
 held.rs	codec
@@ -52,5 +51,4 @@ tool_arrival.rs	adapt
 tool_arrival.rs	codec
 tool_tasks.rs	codec
 tools_config.rs	adapt
-tools_config.rs	client::jsonrpc
 trust.rs	codec

@@ -14,6 +14,7 @@ macro_rules! revision {
             include!("reader.rs");
             include!("fields.rs");
             include!("sampling.rs");
+            include!("operation.rs");
             include!("writer.rs");
             include!("request.rs");
             $($($item)*)?

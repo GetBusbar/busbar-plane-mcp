@@ -4,6 +4,8 @@
 //! Plane-owned result facts. Content and asks are typed; only open application data and
 //! unknown extension members remain JSON. Borrowed data lives exactly as long as its input.
 
+pub(crate) mod operation;
+pub use operation::*;
 mod sampling;
 pub use sampling::*;
 
@@ -16,6 +18,9 @@ use std::borrow::Cow;
 pub struct Json<'a>(&'a [u8]);
 
 impl<'a> Json<'a> {
+    /// An empty parameter or capability object.
+    pub const EMPTY_OBJECT: Self = Self(b"{}");
+
     /// Validate one complete JSON value, borrowing its storage.
     pub fn read(bytes: &'a [u8]) -> Result<Self, json::Error> {
         json::parse::<json::LazyValue<'_>>(bytes)?;
@@ -241,21 +246,14 @@ impl std::error::Error for Error {}
 pub struct Request<'a> {
     /// Correlation id; absent on notifications.
     pub id: Option<Json<'a>>,
-    /// Operation name, including extension operations unknown to this plane.
-    pub method: Cow<'a, str>,
-    /// Parameters, absent when the caller omitted them.
-    pub parameters: Option<Parameters<'a>>,
-    /// Envelope members such as the JSON-RPC version.
-    pub extensions: Extensions<'a>,
-}
-
-/// Request parameters with transport-independent metadata separated from application data.
-#[derive(Debug, Default)]
-pub struct Parameters<'a> {
-    /// Explicit metadata, including an explicitly empty object.
+    /// Operation and its method-specific parameters.
+    pub operation: Operation<'a>,
+    /// Preserve the difference between an omitted params member and an empty object.
+    pub has_parameters: bool,
+    /// Transport-independent request metadata.
     pub metadata: Option<Metadata<'a>>,
-    /// Method-specific members. Tool arguments and schemas remain application-owned JSON.
-    pub members: Extensions<'a>,
+    /// Envelope members other than id, method and params.
+    pub extensions: Extensions<'a>,
 }
 
 /// Per-operation facts that a session revision holds in its negotiated session instead.

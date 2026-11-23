@@ -186,23 +186,7 @@ impl Serialize for AskParametersWire<'_, '_> {
             }
             AskParameters::Elicitation(elicitation) => {
                 let mut map = serializer.serialize_map(None)?;
-                for (key, value) in &elicitation.extensions {
-                    map.serialize_entry(key, value)?;
-                }
-                map.serialize_entry("message", &elicitation.message)?;
-                match &elicitation.interaction {
-                    ElicitationMode::Form { schema, explicit } => {
-                        if *explicit {
-                            map.serialize_entry("mode", "form")?;
-                        }
-                        map.serialize_entry("requestedSchema", schema)?;
-                    }
-                    ElicitationMode::Url { url, id } => {
-                        map.serialize_entry("mode", "url")?;
-                        map.serialize_entry("url", url)?;
-                        map.serialize_entry("elicitationId", id)?;
-                    }
-                }
+                elicitation.entries(&mut map)?;
                 map
             }
         };

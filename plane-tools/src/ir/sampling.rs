@@ -27,35 +27,48 @@ borrowed_value!(Identifier, "A string or number used for correlation.");
 /// The author of a sampling message.
 #[derive(Clone, Copy, Debug)]
 pub enum Role {
+    /// Caller-authored message.
     User,
+    /// Model-authored message.
     Assistant,
 }
 /// Which servers may contribute context.
 #[derive(Clone, Copy, Debug)]
 pub enum ContextMode {
+    /// Exclude server context.
     None,
+    /// Include this server.
     ThisServer,
+    /// Include all servers.
     AllServers,
 }
 /// How the model may use tools.
 #[derive(Clone, Copy, Debug)]
 pub enum ChoiceMode {
+    /// Let the model choose.
     Auto,
+    /// Disable tool calls.
     None,
+    /// Require a tool call.
     Required,
 }
 
 /// A single content block and an array of one block are distinct wire shapes.
 #[derive(Debug)]
 pub enum MessageContent<'a> {
+    /// One content object.
     Single(SamplingBlock<'a>),
+    /// An ordered array of blocks.
     Multiple(Vec<SamplingBlock<'a>>),
 }
 /// The media or tool interaction carried by a sampling message.
 #[derive(Debug)]
 pub enum SamplingBlock<'a> {
+    /// Text, image, or audio.
     Media(Content<'a>),
+    /// Model request to invoke a tool.
     Use(ToolUse<'a>),
+    /// Response to a model tool invocation.
     Result(ToolResult<'a>),
 }
 
