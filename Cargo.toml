@@ -62,12 +62,12 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "32d80575b30000d9ecf89710efbae4937abc8db9" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "cff66fc7c9d6283ca323273440de553fd2a42786" }
 # The host-side plane port vocabulary and its codecs (dev-only): the flows drive the plane's port as
 # core's session task does.
-busbar-ports = { git = "https://github.com/GetBusbar/busbar", rev = "32d80575b30000d9ecf89710efbae4937abc8db9" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "32d80575b30000d9ecf89710efbae4937abc8db9" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "32d80575b30000d9ecf89710efbae4937abc8db9" }
+busbar-ports = { git = "https://github.com/GetBusbar/busbar", rev = "cff66fc7c9d6283ca323273440de553fd2a42786" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "cff66fc7c9d6283ca323273440de553fd2a42786" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "cff66fc7c9d6283ca323273440de553fd2a42786" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
 foldhash = "0.2"
@@ -82,7 +82,7 @@ percent-encoding = "2"
 
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "32d80575b30000d9ecf89710efbae4937abc8db9", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "cff66fc7c9d6283ca323273440de553fd2a42786", version = "=1.6.0" }
 
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar cd197d58219f573fa55505d22ccc37a435809ea0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
