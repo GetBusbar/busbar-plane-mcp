@@ -80,11 +80,14 @@ const server = createServer((req, res) => {
     if (!Object.hasOwn(body, 'id')) { res.writeHead(202).end(); return; }
     const id = body.id ?? null;
     const method = body.method;
-    if (req.method !== 'POST') return send(res, 404, { error: 'GET not served' });
+    if (req.method !== 'POST' || req.url !== '/mcp') return send(res, 404, { error: 'unknown endpoint' });
     if (method === 'tools/list') {
       return send(res, 200, { jsonrpc: '2.0', id, result: { resultType: 'complete', tools: TOOLS } });
     }
     if (method === 'tools/call') {
+      if (body.params?.name !== 'ping') {
+        return send(res, 400, { jsonrpc: '2.0', id, error: { code: -32602, message: 'unknown tool' } });
+      }
       const args = body.params?.arguments ?? {};
       return send(res, 200, {
         jsonrpc: '2.0', id,

@@ -58,9 +58,8 @@ h2_arm() {
   h2-oracle:
     limits:
       - { budget: 1000000, per: day }" >/dev/null 2>&1 || { echo "boot-failed"; exit 0; }
-    read -r kid tok <<<"$(h2_mint h2-oracle)"
-    [ -n "$tok" ] || { echo "mint-failed"; exit 0; }
-    bound="$(h2_bind "$tok")"
+    read -r kid bound <<<"$(h2_mint h2-oracle)"
+    [ -n "$bound" ] || { echo "mint-failed"; exit 0; }
     read -r st _ <<<"$(h2_call "$bound" "ledger")"
     # The metering write is write-behind (`usage_flush_interval_ms`, 100ms), so the read waits a
     # flush cadence with margin rather than racing it.

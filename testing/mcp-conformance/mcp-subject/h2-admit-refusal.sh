@@ -30,9 +30,8 @@ h2_boot "$WORK" "$H2_GROUPS_YAML" || { echo "FAIL	boot failed, see $WORK/busbar.
 failures=0
 detail=""
 
-read -r kid tok <<<"$(h2_mint h2-broke)"
-[ -n "$tok" ] || { h2_verdict FAIL "mint failed"; exit 1; }
-bound="$(h2_bind "$tok")"
+read -r kid bound <<<"$(h2_mint h2-broke)"
+[ -n "$bound" ] || { h2_verdict FAIL "mint failed"; exit 1; }
 
 # First call: within budget, admitted, dispatched.
 egress_before="$(h2_egress_count)" || h2_verdict FAIL "egress observer failed"
