@@ -290,9 +290,13 @@ upstream URI stays separate across members, users, sessions, effective MIME prof
 public tool names and approval generations. After a mapping format update, fetch its
 tool listing or tool reply again to obtain the current address. Dynamic reads use MCP
 `resources/read` through the member's governed per-user connection. The gateway checks
-grants and tool trust before forwarding and preserves HTML bytes and approved CSP and
-permissions. Resource policies admit exact HTTPS/WSS origins and supported permission
-names; drift, unsupported MIME, invalid base64, non-UTF-8 or oversized content is refused.
+the caller's grants for the mapped server and public tool, and the underlying tool's trust
+verdict, before forwarding. It asks for all three decisions again after validating the reply
+and releases the HTML only when all three allow it. The release uses the session admitted at
+the start of the read. Core governs upstream OAuth credentials when making the fetch. The
+gateway preserves HTML bytes and approved CSP and permissions. Resource policies admit exact
+HTTPS/WSS origins and supported permission names. The gateway refuses drift, unsupported MIME,
+invalid base64, non-UTF-8 or oversized content.
 Resources without a content pin carry `_meta["io.busbar/mutable"]: true`. UI-only resources
 are discovered through tool metadata and may be omitted from `resources/list`.
 

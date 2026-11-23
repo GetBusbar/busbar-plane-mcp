@@ -870,13 +870,20 @@ impl Flight {
         flags: u32,
         bytes: &[u8],
     ) -> Told {
+        let mut told = self.unsettled(from, exchange, flags, bytes);
+        let port = Arc::clone(&self.port);
+        core.settle(&*port, self.session(), SUBJECT, &mut told);
+        told
+    }
+
+    /// Capture one callback's output before the test host answers its intents.
+    fn unsettled(&mut self, from: u32, exchange: u32, flags: u32, bytes: &[u8]) -> Told {
         let port = Arc::clone(&self.port);
         let mut told = Told::default();
         port.piece(self.session(), from, exchange, flags, bytes, &mut |out| {
             told.take(out)
         })
         .unwrap_or_else(|error| panic!("vendor_spec: piece: {}", why(&error)));
-        core.settle(&*port, self.session(), SUBJECT, &mut told);
         told
     }
 
@@ -1703,6 +1710,11 @@ fn app_read(core: &mut Core, node: &Arc<dyn PlanePort>) -> (Flight, String) {
 
 /// The member's whole answer to the relayed read, its `contents[0]` being `content`.
 fn answer_read(core: &mut Core, flight: &mut Flight, content: &Value) {
+    send_read_content(core, flight, content);
+    flight.finished(core, 0);
+}
+
+fn send_read_content(core: &mut Core, flight: &mut Flight, content: &Value) {
     let up = flight.told.ups.last().expect("the read went to the member");
     let request = parsed(&up.body);
     conforms(STATELESS, "ReadResourceRequest", &request, &[]);
@@ -1711,7 +1723,161 @@ fn answer_read(core: &mut Core, flight: &mut Flight, content: &Value) {
         "result": {"contents": [content.clone()], "cacheScope": "private", "resultType": "complete", "ttlMs": 0}});
     flight.head(core, 0, 200, Some("application/json"));
     flight.body(core, 0, &json::to_vec(&answer).expect("a document"));
-    flight.finished(core, 0);
+}
+
+const RELEASE_HTML: &str = "<p>Release decisions</p>";
+
+fn apps_release_round(core: &mut Core, node: &Arc<dyn PlanePort>) -> (Flight, Told) {
+    let (mut flight, _) = app_read(core, node);
+    assert!(flight.told.forward);
+    assert_eq!(flight.told.ups.len(), 1);
+    send_read_content(
+        core,
+        &mut flight,
+        &json!({
+            "uri": ORIGINAL, "mimeType": APP_MIME, "text": RELEASE_HTML,
+            "_meta": {"ui": {"csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": true}}
+        }),
+    );
+    let pending = flight.unsettled(p::FROM_UPSTREAM, 0, p::P_END, &[]);
+    assert!(pending.status.is_none() && pending.body.is_empty());
+    assert!(!pending.forward && pending.ups.is_empty());
+    assert_eq!(
+        pending
+            .entitles
+            .iter()
+            .map(|(_, grant)| grant.as_str())
+            .collect::<Vec<_>>(),
+        ["mcp_server:app", "mcp_tool:app_view"]
+    );
+    assert!(
+        matches!(pending.trusts.as_slice(), [(_, party, Some(item))] if party == "app" && item == "view")
+    );
+    (flight, pending)
+}
+
+fn apps_verdict(check: u32, verdict: u32) -> Reply {
+    let mut trust = Reply::new();
+    encode_trust_answers(
+        &mut trust,
+        &[TrustAnswer {
+            check,
+            verdict,
+            catalog: None,
+            items: &[],
+            named: "",
+        }],
+    )
+    .expect("trust fits");
+    trust
+}
+
+fn apps_release_answers(
+    pending: &Told,
+    denied_grant: Option<&str>,
+    verdict: u32,
+) -> (Reply, Reply) {
+    let mut grants = Reply::new();
+    let answers: Vec<_> = pending
+        .entitles
+        .iter()
+        .map(|(id, grant)| (*id, denied_grant != Some(grant.as_str())))
+        .collect();
+    encode_entitle_answers(&mut grants, &answers).expect("grants fit");
+    (grants, apps_verdict(pending.trusts[0].0, verdict))
+}
+
+#[test]
+fn apps_read_releases_once_after_both_current_answer_classes() {
+    for trust_first in [false, true] {
+        let mut core = Core::new();
+        let node = core.node();
+        let (mut flight, pending) = apps_release_round(&mut core, &node);
+        let (grants, trust) = apps_release_answers(&pending, None, p::DISTRUST_NONE);
+        let mut replies = [
+            (p::P_ENTITLE, grants.as_bytes()),
+            (p::P_TRUST, trust.as_bytes()),
+        ];
+        if trust_first {
+            replies.reverse();
+        }
+        let first = flight.unsettled(p::FROM_CORE, 0, replies[0].0, replies[0].1);
+        assert!(first.status.is_none() && first.body.is_empty() && !first.forward);
+        flight.reach(&mut core, false);
+        assert_eq!(flight.told.ups.len(), 1);
+        let late = flight.unsettled(p::FROM_UPSTREAM, 0, p::P_END, &[]);
+        assert!(late.status.is_none() && late.body.is_empty() && !late.wants_core());
+        let delivered = flight.unsettled(p::FROM_CORE, 0, replies[1].0, replies[1].1);
+        assert_eq!(delivered.status, Some(200));
+        assert_eq!(
+            delivered.json()["result"]["contents"][0]["text"],
+            RELEASE_HTML
+        );
+        assert!(!delivered.forward);
+        let duplicate = flight.unsettled(p::FROM_CORE, 0, replies[1].0, replies[1].1);
+        assert!(duplicate.status.is_none() && duplicate.body.is_empty() && !duplicate.forward);
+        let exhausted = flight.unsettled(p::FROM_CORE, 0, p::P_EXHAUSTED, &[]);
+        assert!(exhausted.status.is_none() && exhausted.body.is_empty());
+        flight.end(&mut core);
+    }
+}
+
+#[test]
+fn apps_read_discards_pending_content_on_refusal_or_departure() {
+    for (reason, denied_grant) in [
+        ("server grant denied", Some("mcp_server:app")),
+        ("public tool grant denied", Some("mcp_tool:app_view")),
+        ("untrusted", None),
+        ("missing", None),
+        ("stale", None),
+        ("exhausted", None),
+        ("departed", None),
+    ] {
+        let mut core = Core::new();
+        let node = core.node();
+        let (mut flight, pending) = apps_release_round(&mut core, &node);
+        let (grants, trust) = apps_release_answers(
+            &pending,
+            denied_grant,
+            if reason == "untrusted" {
+                p::DISTRUST_CHANGED
+            } else {
+                p::DISTRUST_NONE
+            },
+        );
+        let refused = match reason {
+            "exhausted" => flight.unsettled(p::FROM_CORE, 0, p::P_EXHAUSTED, &[]),
+            "departed" => flight.unsettled(p::FROM_CORE, 0, p::P_CLIENT_GONE, &[]),
+            _ => {
+                let first = flight.unsettled(p::FROM_CORE, 0, p::P_ENTITLE, grants.as_bytes());
+                assert!(first.status.is_none() && first.body.is_empty());
+                let admission_trust = apps_verdict(0, p::DISTRUST_NONE);
+                let verdict = match reason {
+                    "missing" => &[][..],
+                    "stale" => admission_trust.as_bytes(),
+                    _ => trust.as_bytes(),
+                };
+                flight.unsettled(p::FROM_CORE, 0, p::P_TRUST, verdict)
+            }
+        };
+        if reason == "departed" {
+            assert!(refused.status.is_none() && refused.body.is_empty());
+        } else {
+            assert_eq!(refused.status, Some(200), "{reason}");
+            let answer = refused.json();
+            assert!(answer.get("error").is_some(), "{reason}: {answer}");
+            assert!(answer.get("result").is_none(), "{reason}: {answer}");
+        }
+        let (grants, trust) = apps_release_answers(&pending, None, p::DISTRUST_NONE);
+        for (flag, bytes) in [
+            (p::P_ENTITLE, grants.as_bytes()),
+            (p::P_TRUST, trust.as_bytes()),
+        ] {
+            let late = flight.unsettled(p::FROM_CORE, 0, flag, bytes);
+            assert!(late.status.is_none() && late.body.is_empty() && !late.forward);
+        }
+        flight.end(&mut core);
+    }
 }
 
 /// A `ui://` resource is answered with the MIME type the Apps document requires, its HTML as `text`, its

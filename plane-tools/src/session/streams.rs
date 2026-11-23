@@ -67,14 +67,17 @@ fn scope_kind(kind: &str) -> Option<&'static str> {
 
 /// Take the grant answers and trust verdicts a piece carries.
 pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
+    absorb_access(s, bytes, 0, wait::ENTITLE | wait::TRUST);
+}
+
+/// Take the requested answer classes using the current round's first check number.
+pub(super) fn absorb_access(s: &mut Call, bytes: &[u8], start: u32, classes: u8) {
+    let index = |check: u32| usize::try_from(check.checked_sub(start)?).ok();
     for rec in Records::new(bytes).flatten() {
         match rec.tag {
-            tag::ENTITLE_ANS => {
+            tag::ENTITLE_ANS if classes & wait::ENTITLE != 0 => {
                 if let Ok(ans) = rec.pod::<plane::EntitleAns>() {
-                    let Some(grant) = usize::try_from(ans.check)
-                        .ok()
-                        .and_then(|i| s.grants.get_mut(i))
-                    else {
+                    let Some(grant) = index(ans.check).and_then(|i| s.grants.get_mut(i)) else {
                         continue;
                     };
                     // The grant was asked as `kind:name`: its name moves into the answers (no copy); the list
@@ -91,12 +94,9 @@ pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
                         .insert(name, ans.granted == 1);
                 }
             }
-            tag::TRUST_ANS => {
+            tag::TRUST_ANS if classes & wait::TRUST != 0 => {
                 if let Ok(ans) = rec.pod::<plane::TrustAns>() {
-                    if let Some(pair) = usize::try_from(ans.check)
-                        .ok()
-                        .and_then(|i| s.trusts.get(i))
-                    {
+                    if let Some(pair) = index(ans.check).and_then(|i| s.trusts.get(i)) {
                         std::sync::Arc::make_mut(&mut s.trusted)
                             .insert(pair.clone(), u64::from(ans.verdict));
                     }
@@ -125,10 +125,7 @@ impl Mcp {
     /// Begin a round: forget the last round's answers and ask core for the caller's grants again (the live
     /// resolution of its principal) and, with `trust`, the trust book's verdict on every tool.
     pub(crate) fn reask(&self, s: &mut Call, out: &mut Out<'_>, trust: bool) -> Result<(), Fail> {
-        s.grants.clear();
-        super::cleared(&mut s.entitled);
-        s.trusts.clear();
-        super::cleared(&mut s.trusted);
+        s.clear_access_checks();
         for (kind, name) in self.catalogue.grants() {
             s.ask_grant(out, kind, name)?;
         }

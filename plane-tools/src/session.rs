@@ -198,6 +198,12 @@ pub(crate) enum Stage {
     AppsMap,
     /// A published `ui://` read waits on the grants and the trust verdict of its tool.
     AppsGrant,
+    /// Apps admission issued FORWARD and core has yet to open its exchange.
+    AppsForwarded,
+    /// An approved Apps response is held until the release grants and trust verdict arrive.
+    AppsRelease,
+    /// The Apps read has answered or its caller has departed.
+    AppsDone,
     /// An admin verb waits on the trust book's state, to render its view.
     Viewing,
     /// FORWARD answered; core drives upstream attempts.
@@ -270,7 +276,11 @@ struct AppsJob {
     key: String,
     published: String,
     mapping: Option<crate::apps_flow::Mapping>,
+    pending: Option<Vec<u8>>,
 }
+
+/// Separate the release grant and trust check numbers from the initial checks.
+const APPS_RELEASE_CHECK_START: u32 = 2;
 
 /// A health probe in flight: the member it asks and what its listing answered.
 #[derive(Debug)]
@@ -366,11 +376,11 @@ pub struct Call {
     /// The request's `params`, as written.
     pub(crate) params: Option<Raw>,
     pub(crate) waiting: u8,
-    /// `ENTITLE` check number -> grant text.
+    /// Grant text in check-number order within the current round.
     pub(crate) grants: Vec<String>,
     /// The grant answers, shared (a copy handed to a reader is a reference count, not the map).
     pub(crate) entitled: std::sync::Arc<Grants>,
-    /// `TRUST` check number -> (server, tool).
+    /// (Server, tool) in trust check-number order within the current round.
     pub(crate) trusts: Vec<(String, String)>,
     /// (server, tool) -> the trust book's verdict, shared as `entitled` is.
     pub(crate) trusted: std::sync::Arc<BTreeMap<(String, String), u64>>,
@@ -463,6 +473,19 @@ impl Call {
         }
     }
 
+    fn apps_read(&self) -> bool {
+        self.apps.is_some() || self.stage == Stage::AppsDone
+    }
+
+    fn close_apps(&mut self) {
+        self.stage = Stage::AppsDone;
+        self.apps = None;
+        self.raw = Vec::new();
+        self.channel = Channel::None;
+        self.waiting = 0;
+        self.clear_access_checks();
+    }
+
     fn new(line: bool, principal: String) -> Self {
         Call {
             admin: None,
@@ -546,7 +569,11 @@ impl Call {
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
-        self.stage = Stage::Answered;
+        if self.apps.is_some() {
+            self.close_apps();
+        } else {
+            self.stage = Stage::Answered;
+        }
         self.responded = true;
         if self.line {
             let body = crate::line_flow::one_line(body);
@@ -613,10 +640,7 @@ impl Call {
     /// Forget what the admission of one call gathered, so a continued call is admitted afresh.
     pub(crate) fn reset_for_admission(&mut self) {
         self.waiting = 0;
-        self.grants.clear();
-        cleared(&mut self.entitled);
-        self.trusts.clear();
-        cleared(&mut self.trusted);
+        self.clear_access_checks();
         self.loaded = None;
         self.minted.clear();
         self.redeemed = None;
@@ -627,12 +651,29 @@ impl Call {
         self.look = None;
     }
 
+    fn clear_access_checks(&mut self) {
+        self.grants.clear();
+        cleared(&mut self.entitled);
+        self.trusts.clear();
+        cleared(&mut self.trusted);
+    }
+
     /// Ask core about grant `kind:name`, once a call: not when it is answered already or still asked.
     pub(crate) fn ask_grant(
         &mut self,
         out: &mut Out<'_>,
         kind: &str,
         name: &str,
+    ) -> Result<(), Fail> {
+        self.ask_grant_at(out, kind, name, 0)
+    }
+
+    fn ask_grant_at(
+        &mut self,
+        out: &mut Out<'_>,
+        kind: &str,
+        name: &str,
+        start: u32,
     ) -> Result<(), Fail> {
         if self
             .entitled
@@ -645,7 +686,10 @@ impl Call {
         if self.grants.contains(&grant) {
             return Ok(());
         }
-        let check = u32::try_from(self.grants.len()).map_err(|_| Fail::unsupported())?;
+        let check = u32::try_from(self.grants.len())
+            .ok()
+            .and_then(|i| start.checked_add(i))
+            .ok_or_else(Fail::unsupported)?;
         wire::entitle(out, check, &grant)?;
         self.grants.push(grant);
         self.waiting |= wait::ENTITLE;
@@ -681,6 +725,9 @@ fn selected_channel(
 ) -> Result<(), Fail> {
     let member = target.upstream.get();
     let expected = s.listing_member().or_else(|| {
+        if s.stage != Stage::AppsForwarded {
+            return None;
+        }
         s.apps
             .as_ref()
             .and_then(|a| a.mapping.as_ref())
@@ -712,7 +759,11 @@ fn selected_channel(
     s.link = None;
     s.template = None;
     s.up_scope = None;
-    attach_channel(s, member, out)
+    attach_channel(s, member, out)?;
+    if s.stage == Stage::AppsForwarded {
+        s.stage = Stage::Forwarded;
+    }
+    Ok(())
 }
 
 /// The principal a request is for: the auth answer's subject, or the ungoverned chain's.
@@ -896,6 +947,9 @@ impl Plane for Mcp {
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.apps_read() {
+            return self.apps_upstream(s, target, out);
+        }
         s.failed = false;
         s.raw.clear();
         s.status = 0;
@@ -905,9 +959,6 @@ impl Plane for Mcp {
         s.up_scope = None;
         if let Some(member) = s.listing_member() {
             return self.listing_upstream(s, &member, target, out);
-        }
-        if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
-            return self.apps_upstream(s, target, out);
         }
         let Some(admitted) = s.admitted.clone() else {
             return wire::attempt(
@@ -2266,6 +2317,13 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.stage == Stage::AppsDone {
+            return Ok(());
+        }
+        if s.apps.is_some() && flags & plane::P_CLIENT_GONE != 0 {
+            s.close_apps();
+            return Ok(());
+        }
         // A held stream, an HTTP subscription or a line subscription's watcher: its own timer, announcements
         // and re-asked grants.
         if s.hold.is_some() || s.listen.is_some() || s.watch.is_some() {
@@ -2308,6 +2366,9 @@ impl Mcp {
             };
             let refusal = crate::call::exhausted(bytes, server.as_deref(), id);
             return s.refuse(out, &refusal);
+        }
+        if s.apps.is_some() && s.stage != Stage::AppsMap {
+            return self.apps_core(h, s, flags, bytes, out);
         }
         if flags & plane::P_CHANNEL != 0 {
             return self.channel_attached(h, s, bytes, out);
@@ -2452,8 +2513,7 @@ impl Mcp {
             }
             Stage::Judging => self.after_judge(h, s, out),
             Stage::Viewing => self.render_view(s, out),
-            Stage::AppsMap => self.apps_mapped(s, out),
-            Stage::AppsGrant => self.apps_granted(s, out),
+            Stage::AppsMap => self.apps_check_access(s, out, Stage::AppsGrant),
             _ => Ok(()),
         }
     }
@@ -2495,6 +2555,7 @@ impl Mcp {
             key,
             published,
             mapping: None,
+            pending: None,
         });
         Ok(())
     }
@@ -2505,7 +2566,6 @@ impl Mcp {
             Some(Disposition::Request { id, .. }) => id.clone(),
             _ => Raw::null(),
         };
-        s.apps = None;
         let refusal = crate::call::error(
             403,
             &id,
@@ -2516,22 +2576,105 @@ impl Mcp {
         s.refuse(out, &refusal)
     }
 
-    /// The mapping record is read: a published URI of this catalogue names a tool the caller must be granted
-    /// and the trust book must still approve.
-    fn apps_mapped(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some((job, mapping)) = s
-            .apps
-            .as_ref()
-            .and_then(|job| Some((job, job.mapping.as_ref()?)))
-        else {
-            return Self::apps_refused(s, out, "Unknown session UI resource.");
-        };
+    /// The mapped tool must still be visible in this session and match the published identity.
+    fn apps_entry(&self, s: &Call) -> Option<&ToolEntry> {
+        let job = s.apps.as_ref()?;
+        let mapping = job.mapping.as_ref()?;
         let scope = s.apps_scope(self.catalogue.generation());
-        let entry = self.catalogue.tool(&mapping.tool).filter(|entry| {
-            self.section.servers.get(&*entry.server).is_some_and(|def| {
-                entry.visible_to(|entry| self.app_sees(s, entry))
-                    && scope.matches(&job.published, mapping, entry, &def.apps)
-            })
+        let entry = self.catalogue.tool(&mapping.tool)?;
+        let def = self.section.servers.get(&*entry.server)?;
+        (entry.visible_to(|entry| self.app_sees(s, entry))
+            && scope.matches(&job.published, mapping, entry, &def.apps))
+        .then_some(entry.as_ref())
+    }
+
+    /// Ask core about just the mapped server, public tool, and underlying tool's trust verdict.
+    fn apps_check_access(&self, s: &mut Call, out: &mut Out<'_>, stage: Stage) -> Result<(), Fail> {
+        if s.apps
+            .as_ref()
+            .and_then(|job| job.mapping.as_ref())
+            .is_none()
+        {
+            return Self::apps_refused(s, out, "Unknown session UI resource.");
+        }
+        let Some(entry) = self.apps_entry(s) else {
+            return Self::apps_refused(
+                s,
+                out,
+                "UI resource is not currently authorized in this session.",
+            );
+        };
+        s.clear_access_checks();
+        let start = if stage == Stage::AppsRelease {
+            APPS_RELEASE_CHECK_START
+        } else {
+            0
+        };
+        let requested = (|| {
+            s.ask_grant_at(out, SCOPE, &entry.server, start)?;
+            s.ask_grant_at(out, SCOPE_TOOL, &entry.namespaced, start)?;
+            wire::trust_serves(out, start, &entry.server, &entry.tool)
+        })();
+        if let Err(error) = requested {
+            s.close_apps();
+            return Err(error);
+        }
+        s.trusts
+            .push((entry.server.to_string(), entry.tool.clone()));
+        s.waiting |= wait::TRUST;
+        s.stage = stage;
+        Ok(())
+    }
+
+    /// The Apps read only consumes callback classes owed in its current stage.
+    fn apps_core(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if s.stage == Stage::Forwarded && s.channel == Channel::Attaching {
+            if flags & plane::P_ERROR != 0 {
+                return Self::apps_refused(s, out, "UI resource read failed.");
+            }
+            if flags & plane::P_CHANNEL != 0 {
+                return self.channel_attached(h, s, bytes, out);
+            }
+        }
+        let start = match s.stage {
+            Stage::AppsGrant => 0,
+            Stage::AppsRelease => APPS_RELEASE_CHECK_START,
+            _ => return Ok(()),
+        };
+        let mut completed = 0;
+        if flags & plane::P_ENTITLE != 0 {
+            completed |= wait::ENTITLE;
+        }
+        if flags & plane::P_TRUST != 0 {
+            completed |= wait::TRUST;
+        }
+        completed &= s.waiting;
+        if completed == 0 {
+            return Ok(());
+        }
+        streams::absorb_access(s, bytes, start, completed);
+        s.waiting &= !completed;
+        if s.waiting == 0 {
+            return self.apps_granted(s, out);
+        }
+        Ok(())
+    }
+
+    /// Forward once at admission, or release a validated body once both fresh verdict classes arrive.
+    fn apps_granted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let entry = self.apps_entry(s).filter(|entry| {
+            granted(&s.entitled, SCOPE, &entry.server)
+                && granted(&s.entitled, SCOPE_TOOL, &entry.namespaced)
+                && s.trusted
+                    .get(&entry.key() as &dyn crate::catalogue::ToolPair)
+                    == Some(&u64::from(plane::DISTRUST_NONE))
         });
         let Some(entry) = entry else {
             return Self::apps_refused(
@@ -2540,39 +2683,17 @@ impl Mcp {
                 "UI resource is not currently authorized in this session.",
             );
         };
-        let mapping = mapping.clone();
-        s.ask_grant(out, SCOPE, &mapping.server)?;
-        s.ask_grant(out, SCOPE_TOOL, &mapping.tool)?;
-        let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
-        wire::trust_serves(out, check, &entry.server, &entry.tool)?;
-        s.trusts
-            .push((entry.server.to_string(), entry.tool.clone()));
-        s.waiting |= wait::TRUST;
-        s.stage = Stage::AppsGrant;
-        Ok(())
-    }
-
-    /// The grants and the trust verdict are in: the read goes to the member only if the caller declared the
-    /// extension, the member is enabled and the URI is one the operator approved.
-    fn apps_granted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
-            return Ok(());
-        };
-        let granted = |kind: &str, name: &str| granted(&s.entitled, kind, name);
-        let approved = self
-            .catalogue
-            .tool(&mapping.tool)
-            .and_then(|e| s.trusted.get(&e.key() as &dyn crate::catalogue::ToolPair))
-            == Some(&u64::from(plane::DISTRUST_NONE));
-        if !granted(SCOPE, &mapping.server) || !granted(SCOPE_TOOL, &mapping.tool) || !approved {
-            return Self::apps_refused(
-                s,
-                out,
-                "UI resource is not currently authorized in this session.",
-            );
+        if s.stage == Stage::AppsRelease {
+            let Some(body) = s.apps.as_mut().and_then(|job| job.pending.take()) else {
+                return Self::apps_refused(s, out, "UI resource read failed.");
+            };
+            return s.answer(out, 200, &body);
         }
-        wire::forward(out, &mapping.server, false)?;
-        s.stage = Stage::Forwarded;
+        if let Err(error) = wire::forward(out, &entry.server, false) {
+            s.close_apps();
+            return Err(error);
+        }
+        s.stage = Stage::AppsForwarded;
         Ok(())
     }
 
@@ -2583,8 +2704,19 @@ impl Mcp {
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
-            return Ok(());
+        let Some(mapping) = s
+            .apps
+            .as_ref()
+            .and_then(|a| a.mapping.as_ref())
+            .filter(|_| s.stage == Stage::AppsForwarded)
+        else {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "this UI resource read is not awaiting an exchange",
+            );
         };
         let member = target.upstream.get();
         let def = member_def(self, member, target.base_path.get());
@@ -2608,17 +2740,18 @@ impl Mcp {
         let effective = s
             .apps_scope(self.catalogue.generation())
             .effective(&def.apps);
-        let request = crate::apps_flow::read_request(&url, &id, &mapping, &effective);
+        let request = crate::apps_flow::read_request(&url, &id, mapping, &effective);
         out.put_text(generic::H_METHOD, "POST")?;
         out.put_text(generic::H_PATH, &crate::call::into_path(request.url))?;
         for (name, value) in &request.headers {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &request.body)?;
+        s.stage = Stage::Forwarded;
         Ok(())
     }
 
-    /// The member's HTTP answer to the relayed read, piece by piece; its end judges and answers it.
+    /// The member's HTTP answer to the relayed read, piece by piece; its end validates it for release.
     fn apps_piece(
         &self,
         s: &mut Call,
@@ -2678,7 +2811,7 @@ impl Mcp {
     }
 
     /// The member's whole answer to the relayed read (`sent` = the id it was asked under): judged against the
-    /// approved policy and answered under the published URI, or refused.
+    /// approved policy and held under the published URI for the final access decision, or refused.
     fn apps_finish(
         &self,
         s: &mut Call,
@@ -2687,10 +2820,10 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         const FAILED: &str = "UI resource read failed.";
-        let Some(job) = s.apps.take() else {
+        let Some(job) = s.apps.as_ref() else {
             return Ok(());
         };
-        let (Some(mapping), true) = (job.mapping, (200..300).contains(&s.status)) else {
+        let (Some(mapping), true) = (job.mapping.as_ref(), (200..300).contains(&s.status)) else {
             return Self::apps_refused(s, out, FAILED);
         };
         let id = match &s.disposition {
@@ -2701,9 +2834,15 @@ impl Mcp {
             return Self::apps_refused(s, out, FAILED);
         };
         let read =
-            crate::apps_flow::finish_read_as(raw, s.sse, &sent, &id, &mapping, &job.published, cfg);
+            crate::apps_flow::finish_read_as(raw, s.sse, sent, &id, mapping, &job.published, cfg);
         match read {
-            Ok(body) => s.answer(out, 200, &body),
+            Ok(body) => {
+                self.apps_check_access(s, out, Stage::AppsRelease)?;
+                if let Some(job) = s.apps.as_mut() {
+                    job.pending = Some(body);
+                }
+                Ok(())
+            }
             Err(why) => Self::apps_refused(s, out, &why),
         }
     }
@@ -3533,6 +3672,15 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.apps_read() {
+            return match (s.stage, s.channel, exchange) {
+                (Stage::Forwarded, Channel::None, 0) => self.apps_piece(s, flags, bytes, out),
+                (Stage::Forwarded, _, 1) if s.channel != Channel::None => {
+                    self.piece_from_channel(h, s, flags, bytes, out)
+                }
+                _ => Ok(()),
+            };
+        }
         // Core's missing caller connection applies to every exchange of the admitted call,
         // including verification and session negotiation. Read it before those exchanges can
         // turn the refusal into a generic upstream failure. Consent grants no trust approval.
@@ -3598,9 +3746,6 @@ impl Mcp {
         } else {
             exchange
         };
-        if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
-            return self.apps_piece(s, flags, bytes, out);
-        }
         if s.link.is_some() {
             return self.piece_from_link(h, s, exchange, flags, bytes, out);
         }
