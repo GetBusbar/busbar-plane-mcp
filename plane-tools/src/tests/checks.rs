@@ -63,6 +63,27 @@ fn a_well_formed_request_passes_every_check() {
 }
 
 #[test]
+fn client_capabilities_must_be_an_object() {
+    let (mut v, f) = well_formed("tools/list");
+    for capabilities in [json!({}), json!({ "roots": {} })] {
+        v["params"]["_meta"][META_CLIENT_CAPABILITIES] = capabilities;
+        assert_eq!(check(&v, "tools/list", &f), Ok(()));
+    }
+    for capabilities in [
+        json!(null),
+        json!([]),
+        json!(false),
+        json!(1),
+        json!("roots"),
+    ] {
+        v["params"]["_meta"][META_CLIENT_CAPABILITIES] = capabilities;
+        let refused = check(&v, "tools/list", &f).unwrap_err();
+        assert_eq!(refused.code, CODE_INVALID_PARAMS);
+        assert!(refused.message.ends_with("must be an object."));
+    }
+}
+
+#[test]
 fn a_missing_meta_or_member_is_a_400_invalid_params_in_the_served_words() {
     let (mut v, f) = well_formed("tools/list");
     v["params"].as_object_mut().unwrap().remove(&"_meta");
