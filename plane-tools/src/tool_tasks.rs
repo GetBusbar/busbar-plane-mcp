@@ -623,7 +623,7 @@ impl OperatorBinding {
         let bytes = json::to_vec(&OperatorContract {
             ask_caller: OrderedRounds(&entry.ask_caller),
             caller_ask_cap: (!entry.ask_caller.is_empty()).then_some(caller_ask_cap),
-            input_schema: lazy(entry.guarded_schema())?,
+            input_schema: lazy(entry.configured_schema())?,
             schema_hash: entry.schema_hash.as_deref(),
             task_ask_caller: OrderedRounds(&entry.task_ask_caller),
             task_support: entry.task_support,

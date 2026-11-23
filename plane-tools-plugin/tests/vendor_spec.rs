@@ -1238,6 +1238,11 @@ fn vendor_spec_m4_every_message_on_a_2024_11_05_stream_is_a_message_event_its_sc
     );
     rests_on(&TRANSPORTS_2024_11_05, "JSON in the event data.");
     let mut core = Core::new();
+    let mut cfg = parsed(&core.config);
+    let tool = &mut cfg["servers"]["fs"]["tools_allow"]["read_file"];
+    tool["input_schema"] = json!({"properties": {"path": true}});
+    tool["output_schema"] = json!({"type": "object"});
+    core.config = json::to_vec(&cfg).unwrap();
     let node = core.node();
     let mut stream = open_legacy_stream(&mut core, &node, None);
     let address = events(&stream.told.body)[0].1.clone();
@@ -1315,6 +1320,19 @@ fn vendor_spec_m4_every_message_on_a_2024_11_05_stream_is_a_message_event_its_sc
             assert_eq!(message["error"]["code"], -32601, "{data}");
         } else {
             conforms("2024-11-05", def, &message, &["result"]);
+        }
+        if *def == "ListToolsResult" {
+            let tool = message["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "fs_read_file")
+                .unwrap();
+            assert_eq!(
+                tool["inputSchema"],
+                json!({"type":"object","properties":{"path":{}}})
+            );
+            assert!(tool.get("outputSchema").is_none());
         }
         if *def == "InitializeResult" {
             assert_eq!(message["result"]["protocolVersion"], "2024-11-05");
