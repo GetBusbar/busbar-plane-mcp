@@ -1147,6 +1147,22 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
             ));
         }
 
+        // Each operator answer becomes one named argument and is retained across all task rounds.
+        let mut task_keys = std::collections::BTreeSet::new();
+        for key in allow.task_ask_caller.iter().flat_map(|round| round.keys()) {
+            if !task_keys.insert(key) {
+                return Err(format!(
+                    "{at}: `tools_allow.{tool}.task_ask_caller` repeats answer key `{key}`; give each question a distinct key"
+                ));
+            }
+            if task_keys.len() > crate::tool_tasks::MAX_TASK_ANSWERS {
+                return Err(format!(
+                    "{at}: `tools_allow.{tool}.task_ask_caller` exceeds the limit of {} answer keys per task",
+                    crate::tool_tasks::MAX_TASK_ANSWERS
+                ));
+            }
+        }
+
         if let Some(publish_as) = &allow.publish_as {
             if publish_as.trim().is_empty() {
                 return Err(format!(

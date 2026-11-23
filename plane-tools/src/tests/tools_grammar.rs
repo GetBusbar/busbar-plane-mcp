@@ -1587,3 +1587,30 @@ fn a_registration_without_url_or_command_is_core_upstream_implicitly() {
             .unwrap_or_else(|e| panic!("core_upstream flag {flag:?}: refused: {e}"));
     }
 }
+
+#[test]
+fn configured_task_questions_have_distinct_keys_and_fit_the_answer_store() {
+    let config = |rounds: Vec<Value>| {
+        grammar(json!({"server": {
+            "url": "https://example.com/mcp", "pin": {"mechanism": "unpinned"},
+            "tools_allow": {"run": {"task_support": "optional", "task_ask_caller": rounds}}
+        }}))
+    };
+    let mut round = json!({});
+    for i in 0..crate::tool_tasks::MAX_TASK_ANSWERS {
+        round[format!("key{i}").as_str()] = json!({"method":"roots/list"});
+    }
+    config(vec![round.clone()]).expect("all configured answers can be retained");
+    let duplicate = config(vec![
+        round.clone(),
+        json!({"key0":{"method":"elicitation/create"}}),
+    ])
+    .expect_err("a later question needs its own key");
+    assert!(
+        duplicate.contains("repeats answer key `key0`"),
+        "{duplicate}"
+    );
+    let oversized = config(vec![round, json!({"extra":{"method":"roots/list"}})])
+        .expect_err("the task can never collect this many answers");
+    assert!(oversized.contains("answer keys per task"), "{oversized}");
+}
