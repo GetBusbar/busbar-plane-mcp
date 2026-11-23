@@ -295,24 +295,18 @@ fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy(
         "apps":{"enabled":true,"resources":{ORIGINAL:{"ui":{}}}},
         "tools_allow":{"refresh":{"schema_hash":hash,"input_schema":schema,"meta":meta}}
     }});
-    assert!(
-        busbar_contract::json::from_value::<crate::tools_config::ToolsCfg>(&cfg.clone()).is_ok()
-    );
+    assert!(crate::tests::core_migration::grammar(&cfg).is_ok());
     let mut legacy_hash = cfg.clone();
     legacy_hash["s"]["tools_allow"]["refresh"]["schema_hash"] = busbar_contract::json::Value::from(
         crate::trust::tool_digest("refresh", "", &schema).as_str(),
     );
-    assert!(
-        busbar_contract::json::from_value::<crate::tools_config::ToolsCfg>(&legacy_hash).is_err()
-    );
+    assert!(crate::tests::core_migration::grammar(&legacy_hash).is_err());
     let mut no_policy = cfg.clone();
     no_policy["s"]["apps"]["resources"] = json!({});
-    assert!(
-        busbar_contract::json::from_value::<crate::tools_config::ToolsCfg>(&no_policy).is_err()
-    );
+    assert!(crate::tests::core_migration::grammar(&no_policy).is_err());
     let mut disabled = cfg;
     disabled["s"]["apps"]["enabled"] = false.into();
-    assert!(busbar_contract::json::from_value::<crate::tools_config::ToolsCfg>(&disabled).is_err());
+    assert!(crate::tests::core_migration::grammar(&disabled).is_err());
 }
 
 #[test]

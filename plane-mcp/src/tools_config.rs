@@ -161,7 +161,7 @@ pub struct ToolAllowCfg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
     /// The wire name busbar publishes (and `mcp_tool:` grants name); absent = `{server}_{tool}`.
-    /// With `token_exchange:`, this must also be one RFC 6749 scope token.
+    /// When core requests a derived scope, this must also be one RFC 6749 scope token.
     /// Uniqueness is [`validate_published_names`]'s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_as: Option<String>,
@@ -513,19 +513,9 @@ pub struct McpServerDefCfg {
     /// The transport this registration speaks; absent = streamable HTTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<ServerTransport>,
-    /// The RFC 8707 audience of an OUTBOUND token for this server (not busbar's own audience).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aud: Option<String>,
     /// The server-initiated request grants. Absent ⇒ all denied.
     #[serde(default)]
     pub grants: crate::client::jsonrpc::ServerRequestGrants,
-    /// RFC 8693 token exchange for this upstream; absent = no credential. The scope is derived per call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_exchange: Option<TokenExchangeCfg>,
-    /// Public upstream registration for per-user OAuth authorization-code enrollment with PKCE.
-    /// Required exactly when the effective `upstream_credentials` mode is `connection`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth: Option<McpOAuthCfg>,
     /// The cap on input-required rounds per logical dispatch. Absent ⇒
     /// [`DEFAULT_MAX_INPUT_REQUIRED_ROUNDS`]. `0` is legal and means "never relay one".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,67 +537,9 @@ pub struct McpServerDefCfg {
     /// `upstreams:` config (`CORE_CFG(UPSTREAM)`), so the plane neither holds nor validates them.
     #[serde(default)]
     pub core_upstream: bool,
-    /// Set by `open`'s conversion for an entry that carried a `token_exchange:`: its credential is core's
-    /// (`upstreams.<server>.auth`), and the plane states the derived scope on each call.
+    /// Core requests derived scopes for this upstream; the plane states them on each call.
     #[serde(default)]
     pub exchanges_token: bool,
-}
-
-/// Explicit public-client registration at one upstream OAuth issuer. Endpoints are operator
-/// configured; metadata discovery and confidential-client authentication are not implied.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct McpOAuthCfg {
-    /// Exact authorization-server issuer (HTTPS, no query or fragment).
-    pub issuer: String,
-    /// Exact OAuth resource indicator, which may differ from the configured MCP request URL.
-    pub resource: String,
-    /// Public client's registered upstream identifier.
-    pub client_id: String,
-    /// Exact registered redirect URI; HTTPS or an HTTP loopback redirect.
-    pub redirect_uri: String,
-    /// Operator-pinned HTTPS browser authorization endpoint.
-    pub authorization_endpoint: String,
-    /// Operator-pinned HTTPS token endpoint.
-    pub token_endpoint: String,
-    /// OAuth scope tokens shown to the user for explicit consent.
-    #[serde(default)]
-    pub scopes: std::collections::BTreeSet<String>,
-}
-
-impl McpOAuthCfg {
-    /// The exact public consent binding consumed by the connection lifecycle.
-    pub fn binding(&self) -> crate::connections::AuthorizationBinding {
-        crate::connections::AuthorizationBinding {
-            issuer: self.issuer.clone(),
-            resource: self.resource.clone(),
-            client_id: self.client_id.clone(),
-            redirect_uri: self.redirect_uri.clone(),
-        }
-    }
-}
-
-/// `tools.<server>.token_exchange`: the RFC 8693 exchange busbar performs before it calls this
-/// upstream. No `scope:`: it is derived from the caller's grant.
-///
-/// Consumer configuration retains opaque secret custody and cannot be serialized.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TokenExchangeCfg {
-    /// The operator's authorization server token endpoint (HTTPS, or HTTP to a loopback host, vetted at boot).
-    pub token_url: String,
-    /// BUSBAR'S OWN token, the subject of the exchange, never the caller's.
-    pub subject_token: busbar_contract::secret_ref::SecretRef,
-    /// RFC 8693 section 2.1 `subject_token_type`; defaults to an access token.
-    #[serde(default = "default_subject_token_type")]
-    pub subject_token_type: String,
-}
-
-/// `Eq` asserted: `SecretRef` derives only `PartialEq`, and no field is a float.
-impl Eq for TokenExchangeCfg {}
-
-fn default_subject_token_type() -> String {
-    "urn:ietf:params:oauth:token-type:access_token".to_string()
 }
 
 /// `tools.<server>.transport` — the MCP transport generation.
@@ -692,68 +624,6 @@ pub(crate) fn url_for_display(url: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// THE REFUSAL OF `upstream_credentials: passthrough` ON THIS PLANE, as the section default (the
-/// Statement tail's `caller_credential_refusal`: the kernel reads that reserved key and emits this
-/// sentence verbatim).
-///
-/// `passthrough` lends the caller's VERIFIED front-door credential (the one the auth gate took
-/// from the caller: their busbar virtual key, or a token whose audience is busbar) to the
-/// registration's outbound auth call, presented as its bearer. That credential authenticates the
-/// caller TO busbar; handed to an MCP server it is a working busbar credential in a third party's
-/// hands, which is the token-passthrough pattern the MCP authorization spec forbids. The word stays
-/// reserved (the vocabulary is the same on every plane); the value is refused, never accepted and
-/// quietly turned into something else.
-const REFUSE_PASSTHROUGH_SECTION: &str =
-    "`tools.upstream_credentials: passthrough` is refused: it would present each caller's own \
-     busbar credential (the virtual key or busbar-audience token they authenticated to busbar \
-     with) to every MCP server that does not spell its own mode, and a caller's busbar credential \
-     never travels upstream. Use `token_exchange:` on a registration (busbar exchanges its own \
-     subject token for a down-scoped token bound to that server's `aud:`), or `own` (the default: \
-     busbar presents no caller credential).";
-
-/// The refusal of a registration's own `passthrough` (at `at`), naming the exchange it sits
-/// beside when it states one.
-fn refuse_passthrough(at: &str, exchanged: bool) -> String {
-    let beside = if exchanged {
-        " It also contradicts this registration's `token_exchange:`, which mints busbar's own \
-         down-scoped credential: the two are never combined, and neither is silently dropped."
-    } else {
-        ""
-    };
-    format!(
-        "{at}: `upstream_credentials: passthrough` is refused: it would present the caller's own \
-         busbar credential (the virtual key or busbar-audience token they authenticated to busbar \
-         with) to this MCP server, and a caller's busbar credential never travels upstream.{beside} \
-         Use `token_exchange:` (busbar exchanges its own subject token for a down-scoped token \
-         bound to this server's `aud:`), or `own` (the default: busbar presents no caller \
-         credential)."
-    )
-}
-
-/// The refusal of a section-level `passthrough` default, naming every registration it would lend
-/// the caller's credential to, and every `token_exchange:` it would have overridden.
-fn refuse_section_passthrough(lent: &[&str], exchanging: &[&str]) -> String {
-    let named = |names: &[&str]| {
-        names
-            .iter()
-            .map(|n| format!("`tools.{n}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut text = REFUSE_PASSTHROUGH_SECTION.to_string();
-    if !lent.is_empty() {
-        text.push_str(&format!(" It would apply to {}.", named(lent)));
-    }
-    if !exchanging.is_empty() {
-        text.push_str(&format!(
-            " It would also override the `token_exchange:` of {}: a section default never \
-             silently drops a registration's exchange.",
-            named(exchanging)
-        ));
-    }
-    text
-}
-
 /// The top-level `tools:` map, carrying the two `RESERVED_SECTION_KEYS`
 /// alongside the servers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -789,25 +659,6 @@ impl<'de> Deserialize<'de> for ToolsCfg {
             validate_server,
         )?;
 
-        if section.upstream_credentials == Some(UpstreamCreds::Passthrough) {
-            let exchanging: Vec<&str> = section
-                .entries
-                .iter()
-                .filter(|(_, d)| d.token_exchange.is_some() && d.upstream_credentials.is_none())
-                .map(|(n, _)| n.as_str())
-                .collect();
-            let lent: Vec<&str> = section
-                .entries
-                .iter()
-                .filter(|(_, d)| d.upstream_credentials.is_none())
-                .map(|(n, _)| n.as_str())
-                .collect();
-            return Err(serde::de::Error::custom(refuse_section_passthrough(
-                &lent,
-                &exchanging,
-            )));
-        }
-
         for (name, def) in &section.entries {
             validate_connection(
                 name,
@@ -831,52 +682,39 @@ fn validate_connection(
     mode: Option<UpstreamCreds>,
 ) -> Result<(), String> {
     let at = format!("tools.{name}");
-    if mode != Some(UpstreamCreds::Connection) {
-        return if def.oauth.is_some() {
-            Err(format!(
-                "{at}: `oauth:` requires effective `upstream_credentials: connection`"
-            ))
-        } else {
-            Ok(())
-        };
+    if def.apps.enabled
+        && (def.transport.is_some_and(ServerTransport::spawns_child)
+            || mode != Some(UpstreamCreds::Connection))
+    {
+        return Err(format!(
+            "{at}: Apps currently requires an HTTP per-user connection"
+        ));
     }
-    if def.transport.is_some_and(ServerTransport::spawns_child) || !secure_oauth_url(&def.url) {
+    if mode != Some(UpstreamCreds::Connection) {
+        return Ok(());
+    }
+    if def.transport.is_some_and(ServerTransport::spawns_child)
+        || ((!def.core_upstream || !def.url.is_empty())
+            && !url::Url::parse(&def.url).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+            }))
+    {
         return Err(format!(
             "{at}: `upstream_credentials: connection` requires an HTTPS MCP endpoint"
         ));
     }
-    if def.token_exchange.is_some() {
+    if !def.core_upstream {
         return Err(format!(
-            "{at}: `upstream_credentials: connection` cannot be combined with `token_exchange:`"
+            "{at}: a per-user connection requires a core-owned upstream registration"
         ));
     }
-    let oauth = def.oauth.as_ref().ok_or_else(|| format!("{at}: `upstream_credentials: connection` requires `oauth:` public registration metadata"))?;
-    if !crate::connections::valid_binding(&oauth.binding())
-        || !secure_oauth_url(&oauth.authorization_endpoint)
-        || !secure_oauth_url(&oauth.token_endpoint)
-        || oauth
-            .scopes
-            .iter()
-            .any(|scope| !crate::connections::valid_scope(scope))
-    {
-        return Err(format!(
-            "{at}: invalid `oauth:` issuer, resource, redirect, client, endpoints or scope tokens"
-        ));
-    }
-    if def.aud.as_ref().is_some_and(|aud| aud != &oauth.resource) {
-        return Err(format!("{at}: `aud:` must exactly match `oauth.resource:`"));
-    }
+    // Core has already judged and consumed the consent registration. The plane checks only
+    // the effective mode and transport needed for its Apps policy.
     Ok(())
-}
-
-fn secure_oauth_url(value: &str) -> bool {
-    url::Url::parse(value).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.fragment().is_none()
-    })
 }
 
 /// Which endpoint keys this registration may carry: the two transports take disjoint halves of the
@@ -966,27 +804,11 @@ fn validate_endpoint(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
         }
     }
 
-    for (set, why) in [
-        (
-            def.token_exchange.is_some(),
-            "`token_exchange:` has no carrier on `transport: stdio` — a pipe has no header \
-             block to put a bearer token in. Give the child its credential through `env:`, which is \
-             the channel a child process actually reads one from.",
-        ),
-        (
-            def.aud.is_some(),
-            "`aud:` is the RFC 8707 resource indicator for an OUTBOUND token, and \
-             `transport: stdio` mints none. Drop it.",
-        ),
-        (
-            def.upstream_credentials.is_some(),
-            "`upstream_credentials:` selects how busbar credentials a NETWORK hop, and \
-             `transport: stdio` makes none. A child process's credential belongs in `env:`.",
-        ),
-    ] {
-        if set {
-            return Err(format!("{at}: {why}"));
-        }
+    if def.upstream_credentials.is_some() {
+        return Err(format!(
+            "{at}: `upstream_credentials:` selects how busbar credentials a NETWORK hop, and \
+             `transport: stdio` makes none. A child process's credential belongs in `env:`."
+        ));
     }
     if def.client_identity.is_some() {
         return Err(format!(
@@ -1130,12 +952,6 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
     {
         return Err(format!("{at}: Apps UI resources require exact apps.resources policies, not local resources or URI templates"));
     }
-    if def.apps.enabled && (def.transport == Some(ServerTransport::Stdio) || def.oauth.is_none()) {
-        return Err(format!(
-            "{at}: Apps currently requires an HTTP per-user connection"
-        ));
-    }
-
     if name.contains(NAMESPACE_SEP) {
         return Err(format!(
             "{at}: an MCP server id may not contain `{NAMESPACE_SEP}`. The id is the first half of \
@@ -1170,10 +986,6 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
     }
     if !def.core_upstream {
         validate_tls(&at, def)?;
-    }
-
-    if def.upstream_credentials == Some(UpstreamCreds::Passthrough) {
-        return Err(refuse_passthrough(&at, def.token_exchange.is_some()));
     }
 
     for (tool, allow) in &def.tools_allow {
@@ -1246,16 +1058,16 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
                 ));
             }
 
-            if def.token_exchange.is_some()
+            if def.exchanges_token
                 && !publish_as
                     .bytes()
                     .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
             {
                 return Err(format!(
                     "{at}: `tools_allow.{tool}.publish_as: {publish_as:?}` must be one RFC 6749 \
-                     scope token when `token_exchange:` is configured. Use printable ASCII without \
+                     scope token when requests carry a derived scope. Use printable ASCII without \
                      spaces, double quotes or backslashes; the published name is sent unchanged \
-                     as one OAuth scope, so a space would request more than one scope."
+                     as one scope, so a space would request more than one scope."
                 ));
             }
         }
@@ -1301,44 +1113,6 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
                      parameter."
                 ));
             }
-        }
-    }
-
-    if let Some(tx) = &def.token_exchange {
-        if !(tx.token_url.starts_with("https://") || http_to_loopback(&tx.token_url)) {
-            return Err(format!(
-                "{at}: `token_exchange.token_url:` must be https (it receives busbar's own subject \
-                 token); plaintext http is permitted only to a loopback host (`localhost`, \
-                 `127.0.0.1`, `[::1]`). Got `{}`.",
-                url_for_display(&tx.token_url)
-            ));
-        }
-
-        if def.aud.is_none() {
-            return Err(format!(
-                "{at}: `token_exchange:` requires `aud:` — the RFC 8707 resource indicator the \
-                 exchanged token is audience-bound to. A token minted for one upstream must not be \
-                 spendable at another."
-            ));
-        }
-    }
-
-    if let Some(aud) = def.aud.as_deref() {
-        let valid = url::Url::parse(aud).is_ok_and(|uri| {
-            matches!(uri.scheme(), "https" | "http")
-                && uri.host_str().is_some()
-                && uri.fragment().is_none()
-                && uri.username().is_empty()
-                && uri.password().is_none()
-        }) && (aud.starts_with("https://") || aud.starts_with("http://"))
-            && !aud
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '\\');
-        if !valid {
-            return Err(format!(
-                "{at}: `aud:` is an RFC 8707 resource indicator and must be an absolute http(s) \
-                 URI without a fragment or userinfo"
-            ));
         }
     }
 
