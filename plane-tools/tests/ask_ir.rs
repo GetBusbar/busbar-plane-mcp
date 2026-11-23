@@ -51,3 +51,84 @@ fn elicitation_forms_urls_and_roots_roundtrip_without_losing_extensions() {
         assert_eq!(written, original);
     }
 }
+
+#[test]
+fn sampling_requires_typed_messages_and_tool_definitions() {
+    for params in [
+        r#"{}"#,
+        r#"{"messages":[],"maxTokens":"80"}"#,
+        r#"{"messages":[{"role":"system","content":{"type":"text","text":"x"}}],"maxTokens":80}"#,
+        r#"{"messages":[{"role":"assistant","content":{"type":"tool_use","name":"lookup","input":{}}}],"maxTokens":80}"#,
+        r#"{"messages":[],"maxTokens":80,"tools":[{"name":"lookup"}]}"#,
+    ] {
+        let body = format!(
+            r#"{{"inputRequests":{{"ask":{{"method":"sampling/createMessage","params":{params}}}}}}}"#
+        );
+        assert!(
+            registry::read_result(Revision::R2026_07_28, body.as_bytes()).is_err(),
+            "{params}"
+        );
+    }
+}
+
+#[test]
+fn tool_controls_are_refused_before_writing_any_envelope_bytes() {
+    for (source, control, unsupported) in [
+        (
+            Revision::R2026_07_28,
+            r#""inputResponses":{}"#,
+            &[
+                Revision::R2024_11_05,
+                Revision::R2025_06_18,
+                Revision::R2025_11_25,
+            ][..],
+        ),
+        (
+            Revision::R2026_07_28,
+            r#""requestState":"s""#,
+            &[
+                Revision::R2024_11_05,
+                Revision::R2025_06_18,
+                Revision::R2025_11_25,
+            ][..],
+        ),
+        (
+            Revision::R2025_11_25,
+            r#""task":{"ttl":1000}"#,
+            &[
+                Revision::R2024_11_05,
+                Revision::R2025_06_18,
+                Revision::R2026_07_28,
+            ][..],
+        ),
+    ] {
+        let params = format!(r#"{{"name":"lookup",{control},"vendor":true}}"#);
+        let call = registry::read_tool_call(source, params.as_bytes()).unwrap();
+        let body = format!(r#"{{"method":"tools/call","id":1,"params":{params}}}"#);
+        let request = registry::read_request(source, body.as_bytes()).unwrap();
+        for &revision in unsupported {
+            let mut out = b"prefix".to_vec();
+            assert!(registry::write_tool_call(revision, &call, &mut out).is_err());
+            assert!(registry::write_request(revision, &request, None, &mut out).is_err());
+            assert_eq!(out, b"prefix");
+        }
+    }
+}
+
+#[test]
+fn older_sampling_requests_refuse_new_message_shapes() {
+    let body = br#"{"id":"ask","method":"sampling/createMessage","params":{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"u","name":"lookup","input":{}}]}],"maxTokens":10}}"#;
+    let request = registry::read_request(Revision::R2025_11_25, body).unwrap();
+    for revision in [Revision::R2024_11_05, Revision::R2025_06_18] {
+        let mut out = Vec::new();
+        assert!(registry::write_request(revision, &request, None, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn malformed_known_notification_parameters_are_refused() {
+    let body =
+        br#"{"method":"notifications/progress","params":{"progressToken":"p","progress":"half"}}"#;
+    assert!(registry::read_request(Revision::R2026_07_28, body).is_err());
+}
