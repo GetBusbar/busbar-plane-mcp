@@ -37,8 +37,11 @@ impl ResultBody {
         self.content.as_ref().is_some_and(|items| {
             items.iter().any(|item| {
                 match item.text_at("/type").as_deref() {
-                    Some("text" | "resource_link") => false,
-                    Some("resource") => item.text_at("/resource/text").is_none(),
+                    Some("text") => item.text_at("/text").is_none(),
+                    Some("resource_link") => item.text_at("/uri").is_none(),
+                    Some("resource") => {
+                        item.has("/resource/blob") || item.text_at("/resource/text").is_none()
+                    }
                     // Binary content and future content kinds cannot be screened as text.
                     _ => true,
                 }

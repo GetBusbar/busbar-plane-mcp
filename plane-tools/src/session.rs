@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_contract::json::{self, JsonValueTrait as _, Value};
-use busbar_plugin_abi::fail::{fact, refused, Fail};
+use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, ChanAttach, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq,
@@ -349,6 +349,7 @@ pub struct Call {
     /// The answered attempt must state its output IR.
     output: bool,
     output_answer: Option<crate::output::Answer>,
+    gated_stream: GatedStream,
     pub(crate) line: bool,
     pub(crate) principal: String,
     admin: Option<AdminJob>,
@@ -466,6 +467,7 @@ impl Call {
             project: false,
             output: false,
             output_answer: None,
+            gated_stream: GatedStream::Reading,
             stage: Stage::Answered,
             line,
             principal,
@@ -1317,10 +1319,20 @@ fn write_progress(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum GatedStream {
+    Reading,
+    /// A complete result arrived before EOF. Core may yet refuse its held window.
+    Settled,
+    /// An unsolicited server message was refused before delivery.
+    Refused,
+}
+
 /// Server-initiated records cannot use the carrier's out-of-band EMIT path under a gate.
 /// Refuse this call and cancel its upstream before any of those records can reach the caller.
 pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     s.failed = true;
+    s.gated_stream = GatedStream::Refused;
     s.output_answer = None;
     // A blocked upstream event stream still answers in the stream's dialect. Begin it only
     // when no session owns the response, before answer() writes the terminal error event.
@@ -1334,7 +1346,13 @@ pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), F
         Some(Disposition::Request { id, .. }) => Some(id.clone()),
         _ => None,
     };
-    let refusal = Refusal {
+    let refusal = unscreened_refusal(id);
+    s.refuse(out, &refusal)?;
+    wire::up_cut(out)
+}
+
+fn unscreened_refusal(id: Option<Raw>) -> Refusal {
+    Refusal {
         status: 403,
         id,
         code: crate::codec::CODE_REFUSED,
@@ -1342,9 +1360,7 @@ pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), F
         data: Some(Raw::of(
             &busbar_contract::json::json!({"reason": "hook_rejected"}),
         )),
-    };
-    s.refuse(out, &refusal)?;
-    wire::up_cut(out)
+    }
 }
 
 /// The progress messages the member's event-stream answer has completed so far, relayed in order.
@@ -1355,20 +1371,10 @@ fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
         return Ok(());
     };
-    let gated = s.output;
-    let mut blocked = false;
     let mut begun = s.progress.streaming();
     crate::call::progress_frames_bounded(&s.raw, &mut s.progress, caller, to, &mut |frame| {
-        if gated {
-            blocked = true;
-            Ok(())
-        } else {
-            write_progress(out, to, &mut begun, frame)
-        }
+        write_progress(out, to, &mut begun, frame)
     })?;
-    if blocked {
-        return refuse_unscreened(s, out);
-    }
     if begun {
         s.progress.begin_stream();
     }
@@ -1401,41 +1407,62 @@ fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), 
 /// request by its id, JSON-RPC 2.0 section 5; else, and for a body whose id cannot be read, the id
 /// is null.
 fn core_refusal(arg: &[u8]) -> (u32, Vec<u8>) {
-    let (status, text) = refusal_of(arg);
     let id = Records::new(arg)
         .flatten()
         .find(|rec| rec.tag == tag::BODY)
         .and_then(|rec| crate::tool_arrival::echoed_id(rec.body));
-    let refusal = Refusal {
-        status,
-        id,
-        code: crate::codec::CODE_REFUSED,
-        message: text.into(),
-        data: Records::new(arg).flatten().find_map(|rec| {
-            if rec.tag != tag::REFUSAL {
-                return None;
-            }
-            let (head, _) = rec.pod_tail::<RefusalRec>().ok()?;
-            (head.code == refused::R_POLICY)
-                .then(|| Raw::of(&busbar_contract::json::json!({"reason": "hook_rejected"})))
-        }),
+    let refusal = match refusal_record(arg) {
+        Some((head, text)) => core_refusal_for(&head, text, id),
+        None => Refusal {
+            status: 503,
+            id,
+            code: crate::codec::CODE_REFUSED,
+            message: "the request could not be served".into(),
+            data: None,
+        },
     };
-    (status, refusal.body())
+    (refusal.status, refusal.body())
 }
 
-/// A REFUSAL record's status and text (a core decision, IF 8.6); 503 when the bytes are not one.
-fn refusal_of(bytes: &[u8]) -> (u32, String) {
-    for rec in Records::new(bytes).flatten() {
-        if rec.tag == tag::REFUSAL {
-            if let Ok((head, text)) = rec.pod_tail::<RefusalRec>() {
-                return (
-                    head.status.clamp(400, 599),
-                    crate::cold::owned!("{}", String::from_utf8_lossy(text)),
-                );
-            }
-        }
+fn refusal_record(bytes: &[u8]) -> Option<(RefusalRec, &[u8])> {
+    Records::new(bytes).flatten().find_map(|record| {
+        (record.tag == tag::REFUSAL)
+            .then(|| record.pod_tail::<RefusalRec>().ok())
+            .flatten()
+    })
+}
+
+fn core_refusal_for(head: &RefusalRec, text: &[u8], id: Option<Raw>) -> Refusal {
+    Refusal {
+        status: head.status.clamp(400, 599),
+        id,
+        code: crate::codec::CODE_REFUSED,
+        message: crate::cold::owned!("{}", String::from_utf8_lossy(text)).into(),
+        data: (head.code == refused::R_POLICY)
+            .then(|| Raw::of(&busbar_contract::json::json!({"reason": "hook_rejected"}))),
     }
-    (503, crate::cold::owned!("the request could not be served"))
+}
+
+/// A refusal of a window after the response head went out. Even the terminal result
+/// may still have been held: discard it and finish with one error on the caller's id.
+fn end_blocked_stream(
+    s: &mut Call,
+    head: &RefusalRec,
+    text: &[u8],
+    out: &mut Out<'_>,
+) -> Result<(), Fail> {
+    let id = s.admitted.as_ref().map(|call| call.id.clone());
+    let refusal = if s.gated_stream == GatedStream::Refused && head.code == failed::F_UNAVAILABLE {
+        unscreened_refusal(id)
+    } else {
+        core_refusal_for(head, text, id)
+    };
+    wire::body(out, s.progress.last_event(&refusal.body()))?;
+    out.put(tag::END, &[])?;
+    s.progress.end_stream();
+    s.failed = true;
+    s.responded = true;
+    wire::up_cut(out)
 }
 
 impl Mcp {
@@ -3597,9 +3624,17 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.output && s.progress.streaming() && flags & plane::P_ERROR != 0 {
+            if let Some((head, text)) = refusal_record(bytes).filter(|(head, _)| {
+                head.code == refused::R_POLICY
+                    || (head.code == failed::F_UNAVAILABLE && head.status == 503)
+            }) {
+                return end_blocked_stream(s, &head, text, out);
+            }
+        }
         // UP_CUT cannot recall pieces already queued by the transport. A gated refusal is
         // terminal on both HTTP exchanges and shared channels, including their late heads.
-        if s.output && s.failed && s.responded {
+        if s.output && ((s.failed && s.responded) || s.gated_stream == GatedStream::Settled) {
             return Ok(());
         }
         // Core's missing caller connection applies to every exchange of the admitted call,
@@ -3709,6 +3744,24 @@ impl Mcp {
                     &crate::cold::owned!("the member answered {status}"),
                 );
             }
+            // Open the negotiated SSE response while the member is live. The first window
+            // contains only our own keepalive; no bytes from the member are copied into it.
+            if s.output
+                && s.sse
+                && status == 200
+                && matches!(progress_to(s), Some(crate::call::ProgressTo::Stream))
+                && s.field("accept").is_some_and(|accept| {
+                    accept
+                        .split(',')
+                        .any(|t| t.trim().eq_ignore_ascii_case("text/event-stream"))
+                })
+                && !s.progress.streaming()
+            {
+                wire::respond_stream(out)?;
+                wire::body(out, b": keepalive\n\n")?;
+                out.put(tag::OUTPUT, b"\x1e{\"event\":\"keepalive\"}\n")?;
+                s.progress.begin_stream();
+            }
             // A task's caller has its answer once the member has taken the call.
             return self.task_respond(h, s, out);
         }
@@ -3756,11 +3809,23 @@ impl Mcp {
             }
             s.raw.extend_from_slice(bytes);
             if s.sse && s.status == 200 {
-                relay_stream(s, out)?;
-                // BODY and END can arrive together. A refusal emitted while reading BODY
-                // must not be followed by settling the result from that same piece.
-                if s.failed {
-                    return Ok(());
+                if s.output {
+                    use crate::call::GatedEvents;
+                    match s.progress.gated_events(&s.raw, s.round) {
+                        GatedEvents::Refuse => return refuse_unscreened(s, out),
+                        GatedEvents::Answered if s.ladder.is_none() && s.task.is_none() => {
+                            let raw = std::mem::take(&mut s.raw);
+                            self.answered(h, s, exchange, raw, out)?;
+                            if s.responded {
+                                s.gated_stream = GatedStream::Settled;
+                                return wire::up_cut(out);
+                            }
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                } else {
+                    relay_stream(s, out)?;
                 }
             }
         }

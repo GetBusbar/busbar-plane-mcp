@@ -6,22 +6,34 @@ source "$here/h2-lib.sh"
 trap h2_stop EXIT
 export MCP_OUTPUT_FIXTURE=1
 work="${H2_WORK:-$here/../../../target/h2-scratch/output-gate.$$}"
-groups='groups:
-  screened: {}
-  relay: {}
-hooks:
+hooks='hooks:
   screen:
     module: mcp-output-witness
     kind: gate
     phase: [output]
     prompt: ro
-    groups: [screened]
     expose_message: true
-    timeout_ms: 1000
-    output_window_bytes: 1'
-h2_boot "$work" "$groups" '  hooks: [screen]'
-read -r _ screened <<<"$(h2_mint screened)"
-read -r _ relay <<<"$(h2_mint relay)"
-[[ -n "$screened" && -n "$relay" ]]
-node "$here/output-client.mjs" "$H2_CANON" "$H2_UPSTREAM_PORT" "$MCP_FIXTURE_CA_FILE" \
-  3<<<"$(h2_bind "$screened")" 4<<<"$(h2_bind "$relay")"
+    timeout_ms: 1000'
+status=0
+for mode in plain strict first-window permit-unread; do
+  definition="$hooks
+    output_window_bytes: 1"
+  attachment='  hooks: [screen]'
+  case "$mode" in
+    plain) definition=''; attachment='' ;;
+    first-window) definition=$hooks ;;
+    permit-unread) attachment+='
+  routes:
+    "2": { allow_unread_output: true }' ;;
+  esac
+  h2_boot "$work/$mode" "$definition" "$attachment"
+  read -r _ token <<<"$(h2_mint '')"
+  [[ -n "$token" ]]
+  bound="$(h2_bind "$token")"
+  node "$here/output-client.mjs" "$H2_CANON" "$H2_UPSTREAM_PORT" "$MCP_FIXTURE_CA_FILE" "$mode" \
+    3<<<"$bound" || status=1
+  h2_stop
+  H2_BUSBAR_PID=''
+  H2_UPSTREAM_PID=''
+done
+exit "$status"

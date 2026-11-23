@@ -26,13 +26,18 @@ impl Open for Witness {
         d.methods(hook::M_ON)
             .facts(hook::FB_WANTS_PROMPT)
             .schema(r#"{"type":"object","additionalProperties":false}"#);
-        let points = hook::Points { mask: 1 << hook::POINT_ROUTE, _r: 0 };
+        let points = hook::Points {
+            mask: 1 << hook::POINT_ROUTE,
+            _r: 0,
+        };
         d.item_pod_nested(hook::tag::D_POINTS, &points, |_| Ok(()));
     }
 }
 
 fn blocked(document: &[u8]) -> Result<bool, Fail> {
-    let entries = document.strip_prefix(&[0x1e]).ok_or_else(Fail::unsupported)?;
+    let entries = document
+        .strip_prefix(&[0x1e])
+        .ok_or_else(Fail::unsupported)?;
     let mut reject = false;
     for entry in entries.split(|byte| *byte == 0x1e) {
         let entry = entry.strip_suffix(b"\n").ok_or_else(Fail::unsupported)?;
@@ -44,7 +49,8 @@ fn blocked(document: &[u8]) -> Result<bool, Fail> {
             result["structuredContent"]["classification"].as_str(),
             part["resource"]["text"].as_str(),
             part["uri"].as_str(),
-        ].iter().any(|value| *value == Some("urn:fixture:restricted"));
+        ]
+        .contains(&Some("urn:fixture:restricted"));
     }
     Ok(reject)
 }
@@ -64,7 +70,9 @@ impl Hook for Witness {
                     }
                 }
                 tag::FACT_TEXT => {
-                    let (fact, text) = record.pod_tail::<FactTextRec>().map_err(|_| Fail::unsupported())?;
+                    let (fact, text) = record
+                        .pod_tail::<FactTextRec>()
+                        .map_err(|_| Fail::unsupported())?;
                     if fact.key == hook::S_CONTENT_TYPE {
                         media_type = Some(text);
                     }
@@ -73,19 +81,30 @@ impl Hook for Witness {
                 _ => {}
             }
         }
-        if point != hook::POINT_ROUTE || stage != Some(hook::STAGE_OUTPUT)
-            || media_type != Some(b"tool-result-json-seq".as_slice()) {
+        if point != hook::POINT_ROUTE
+            || stage != Some(hook::STAGE_OUTPUT)
+            || media_type != Some(b"tool-result-json-seq".as_slice())
+        {
             return Err(Fail::unsupported());
         }
         let reject = blocked(content.ok_or_else(Fail::unsupported)?)?;
         let verdict = if reject {
-            hook::Verdict { verb: hook::VERB_REJECT, reject_status: 451 }
+            hook::Verdict {
+                verb: hook::VERB_REJECT,
+                reject_status: 451,
+            }
         } else {
-            hook::Verdict { verb: hook::VERB_ABSTAIN, reject_status: 0 }
+            hook::Verdict {
+                verb: hook::VERB_ABSTAIN,
+                reject_status: 0,
+            }
         };
         out.put_pod(hook::tag::VERDICT, &verdict)?;
         if reject {
-            out.put_text(hook::tag::MESSAGE, "output witness matched restricted content")?;
+            out.put_text(
+                hook::tag::MESSAGE,
+                "output witness matched restricted content",
+            )?;
         }
         Ok(())
     }

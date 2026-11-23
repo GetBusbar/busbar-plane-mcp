@@ -11,6 +11,7 @@ const results = {
   audio: content({ type: 'audio', mimeType: 'audio/wav', data: media }),
   embeddedText: content({ type: 'resource', resource: { uri: 'urn:fixture:doc', text: restricted } }),
   embeddedBlob: content({ type: 'resource', resource: { uri: 'urn:fixture:doc', blob: media } }),
+  embeddedMixed: content({ type: 'resource', resource: { uri: 'urn:fixture:doc', text: 'public', blob: media } }),
   link: content({ type: 'resource_link', name: 'fixture', uri: restricted }),
 };
 const sideband = {
@@ -20,6 +21,8 @@ const sideband = {
   elicitation: { id: 'member-elicit', method: 'elicitation/create',
     params: { message: restricted, requestedSchema: { type: 'object', properties: {} } } },
 };
+
+results.mixed = { content: [...results.text.content, ...results.image.content] };
 
 let held;
 const closed = new Set();
@@ -42,11 +45,11 @@ export function answer(body, res) {
     return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply(results[label])));
   }
   if (label === 'wire') {
-    const raw = '{"id":' + JSON.stringify(body.id) +
-      ',"jsonrpc":"2.0","result":{ "resultType":"complete", "content":[{"type":"text","text":"a\\u0062"}], "structuredContent":{"n":1.00} }}';
+    if (body.id !== 1) return res.writeHead(400).end();
+    const raw = '{"id":1,"jsonrpc":"2.0","result":{ "resultType":"complete", "content":[{"type":"text","text":"a\\u0062"}], "structuredContent":{"n":1.00} }}';
     return res.writeHead(200, { 'content-type': 'application/json' }).end(raw);
   }
-  if (!Object.hasOwn(sideband, label) && label !== 'stream') return res.writeHead(400).end();
+  if (!Object.hasOwn(sideband, label) && label !== 'stream' && label !== 'held-result') return res.writeHead(400).end();
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.on('close', () => {
     if (!res.writableEnded) closed.add(label);
@@ -57,7 +60,7 @@ export function answer(body, res) {
     held = { label, write: () => event(reply(results.text)) };
     res.write(': keepalive\n\n');
   } else {
-    event({ jsonrpc: '2.0', ...sideband[label] });
+    event(label === 'held-result' ? reply(results.text) : { jsonrpc: '2.0', ...sideband[label] });
   }
   // The peer deliberately never ends its response. Only Busbar can cancel it.
 }
