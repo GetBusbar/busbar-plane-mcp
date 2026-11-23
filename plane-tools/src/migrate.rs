@@ -17,6 +17,8 @@
 //! bare `tools:` section, or wrapped as `{tools, mcp}`). Pools are core's top-level `pools:`; the host used
 //! to inject them into this section and they are dropped here.
 
+use std::collections::BTreeSet;
+
 use busbar_contract::json::{
     self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
 };
@@ -294,6 +296,15 @@ fn parse_section(mut section: Map) -> Result<ToolsCfg, Fail> {
     Ok(cfg)
 }
 
+/// The loader compares this position against its own resolved bindings before the plane sees it.
+fn take_caller_upstreams(top: &mut Map) -> Result<Option<BTreeSet<String>>, Fail> {
+    top.remove(&"caller_upstreams")
+        .as_ref()
+        .map(json::from_value::<BTreeSet<String>>)
+        .transpose()
+        .map_err(|_| config_error("caller_upstreams must be a list of member names"))
+}
+
 fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
     match format {
         Some(FORMAT) => {}
@@ -312,6 +323,7 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
             ));
         }
     }
+    let callers = take_caller_upstreams(&mut top)?;
     // Written by core at D_PUBLIC_URL_PATH before every open; the plane reads it, never writes it back: core
     // refuses an operator config that already holds that position.
     let public_url = top
@@ -380,11 +392,34 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
             "the mcp plane's settings: unknown key `{unknown}`"
         )));
     }
+    let connection_default =
+        top.get(&"upstream_credentials").and_then(Value::as_str) == Some("connection");
     let mut section = top;
     for (name, def) in &servers {
         check_name(name)?;
-        if matches!(name, ENDPOINT_KEY | ROUTES_KEY) || section.insert(name, def.clone()).is_some()
-        {
+        // Project the native binding only onto the typed policy copy. CONFIG must leave the
+        // consumed registration fields absent so core can reattach the original values.
+        let mut def = def.clone();
+        if let (Some(callers), Some(fields)) = (&callers, def.as_object_mut()) {
+            if callers.contains(name) {
+                // The binding supplies ownership for an unmarked provider reference. Leave a
+                // malformed authored marker in place for the ordinary typed validation.
+                if fields
+                    .get(&"core_upstream")
+                    .is_none_or(|value| value.as_bool().is_some())
+                {
+                    fields.insert("core_upstream", true);
+                }
+                fields.insert("upstream_credentials", "connection");
+            } else if fields
+                .get(&"upstream_credentials")
+                .and_then(Value::as_str)
+                .map_or(connection_default, |mode| mode == "connection")
+            {
+                fields.insert("upstream_credentials", "own");
+            }
+        }
+        if matches!(name, ENDPOINT_KEY | ROUTES_KEY) || section.insert(name, def).is_some() {
             return Err(config_error(format!(
                 "servers.{name}: the name is reserved for a section key"
             )));
@@ -399,6 +434,9 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
 }
 
 fn older(mut top: Map) -> Result<Settled, Fail> {
+    // No legacy registrations live at /servers/* yet. Core still injects a list, but the
+    // migration must judge and retain the modes authored on the old registrations.
+    take_caller_upstreams(&mut top)?;
     // IF §12.7 writes this core value before open, including a legacy bag.
     let public_url = top
         .remove(&"public_url")
@@ -1133,6 +1171,60 @@ mod reboot_tests {
 
 #[cfg(test)]
 mod injected_conversion_tests {
+    use super::*;
+    use busbar_contract::config::UpstreamCreds;
+
+    #[test]
+    fn a_native_binding_changes_only_the_served_member_mode() {
+        for (default, callers, expected) in [
+            ("own", json!(["files"]), UpstreamCreds::Connection),
+            ("connection", json!([]), UpstreamCreds::Own),
+        ] {
+            let visible = json!({"format":2, "upstream_credentials":default, "servers":{
+                "files":{"pin":{"mechanism":"unpinned"}}
+            }});
+            let mut bound = visible.clone();
+            bound["caller_upstreams"] = callers;
+            let settled = settle(&json::to_vec(&bound).unwrap()).expect("native view");
+            assert_eq!(
+                settled.section.effective_upstream_credentials("files"),
+                Some(expected)
+            );
+            let normalized: Value = json::parse(&settled.config.unwrap()).unwrap();
+            assert_eq!(normalized, visible);
+        }
+    }
+
+    #[test]
+    fn an_empty_injection_on_legacy_input_preserves_the_authored_mode() {
+        let legacy = json!({"caller_upstreams":[], "tools":{"files":{
+            "core_upstream":true, "url":"https://mcp.example/mcp",
+            "upstream_credentials":"connection", "pin":{"mechanism":"unpinned"},
+            "auth":{"connection":{
+                "issuer":"https://issuer.example", "resource":"https://mcp.example/mcp",
+                "client_id":"files", "redirect_uri":"https://client.example/callback",
+                "authorization_endpoint":"https://issuer.example/authorize",
+                "token_endpoint":"https://issuer.example/token"
+            }},
+            "apps":{"enabled":true}
+        }}});
+        let settled = settle(&json::to_vec(&legacy).unwrap()).expect("legacy caller");
+        assert_eq!(
+            settled.section.effective_upstream_credentials("files"),
+            Some(UpstreamCreds::Connection)
+        );
+        let normalized: Value = json::parse(&settled.config.unwrap()).unwrap();
+        assert!(normalized.get("caller_upstreams").is_none());
+        assert_eq!(
+            normalized["servers"]["files"]["auth"],
+            legacy["tools"]["files"]["auth"]
+        );
+        assert_eq!(
+            normalized["servers"]["files"]["upstream_credentials"],
+            "connection"
+        );
+    }
+
     #[test]
     fn host_values_are_not_legacy_registrations() {
         let settled = super::settle(br#"{"public_url":"https://gateway.example","tools":{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}}"#).expect("wrapped legacy with host values");
