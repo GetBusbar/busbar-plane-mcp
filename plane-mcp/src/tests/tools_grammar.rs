@@ -332,12 +332,12 @@ fn an_exchanged_published_name_must_be_one_oauth_scope_token() {
         "readéadmin",
     ] {
         let section = exchanged_published_name(published);
-        let err = grammar(section.clone())
+        let err = legacy_grammar(section.clone())
             .expect_err("one MCP grant must not become multiple or malformed OAuth scopes");
         assert!(err.contains("tools.fs"), "{err}");
         assert!(err.contains("tools_allow.read_file.publish_as"), "{err}");
         assert!(err.contains("scope token"), "{err}");
-        assert_eq!(door_validate(&section).unwrap_err(), err);
+        assert_eq!(legacy_door_validate(&section).unwrap_err(), err);
     }
 }
 
@@ -372,7 +372,7 @@ fn core_scoped_requests_refuse_a_published_name_that_expands_the_grant() {
 #[test]
 fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
     for published in ["read:admin", "!#[]~", "read%20admin"] {
-        let cfg = door_validate(&exchanged_published_name(published))
+        let cfg = legacy_door_validate(&exchanged_published_name(published))
             .expect("RFC 6749 punctuation remains legal in a scope token");
         assert_eq!(published_names(&cfg), vec![published.to_string()]);
         assert_eq!(
@@ -395,7 +395,8 @@ fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
     }
     let mut section = exchanged_published_name("unused");
     section["fs"]["tools_allow"]["read_file"] = json!({"schema_hash": "sha256:approved"});
-    let cfg = door_validate(&section).expect("the namespaced default remains one scope token");
+    let cfg =
+        legacy_door_validate(&section).expect("the namespaced default remains one scope token");
     assert_eq!(published_names(&cfg), vec!["fs_read_file".to_string()]);
     assert_eq!(
         crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
@@ -418,9 +419,9 @@ fn an_exchanged_default_name_cannot_hide_a_scope_separator() {
                 "tools_allow": { tool: { "schema_hash": "sha256:approved" } }
             }
         });
-        let err = grammar(section.clone())
+        let err = legacy_grammar(section.clone())
             .expect_err("the server and tool identity rules already refuse embedded spaces");
-        assert_eq!(door_validate(&section).unwrap_err(), err);
+        assert_eq!(legacy_door_validate(&section).unwrap_err(), err);
     }
 }
 
@@ -438,7 +439,7 @@ fn ordinary_published_names_keep_their_non_oauth_spelling() {
             .as_object_mut()
             .unwrap()
             .remove(&"token_exchange");
-        let cfg = door_validate(&section)
+        let cfg = legacy_door_validate(&section)
             .expect("an ordinary MCP published name need not be an OAuth scope token");
         assert_eq!(published_names(&cfg), vec![published.to_string()]);
     }
@@ -887,13 +888,13 @@ fn a_refused_url_does_not_echo_its_userinfo() {
 /// The same for `token_exchange.token_url:`, refused for plaintext to a public host.
 #[test]
 fn a_refused_token_url_does_not_echo_its_userinfo() {
-    let err = refusal_of(json!({
+    let err = legacy_grammar(json!({"canary": {
         "url": "https://tools.internal/mcp",
         "token_exchange": {
             "token_url": format!("http://busbar:{CANARY}@auth.example.com/token"),
             "subject_token": {"module": "fixture-env-source", "settings": {"name": "BUSBAR_SUBJECT"}},
         },
-    }));
+    }})).expect_err("the token endpoint is refused by core");
     assert!(
         !err.contains(CANARY),
         "the refusal echoes the credential: {err}"
@@ -989,17 +990,18 @@ fn assert_explained(err: &str, server: &str) {
 #[test]
 fn a_section_passthrough_default_refuses_a_token_exchange_registration() {
     let section = json!({ "upstream_credentials": "passthrough", "fs": registration(true) });
-    let err = grammar(section.clone()).expect_err("the exchange is never silently dropped");
+    let err = legacy_grammar(section.clone()).expect_err("the exchange is never silently dropped");
     assert_explained(&err, "fs");
     assert!(err.contains("token_exchange"), "{err}");
-    let err = door_validate(&section).expect_err("the door's validate refuses it too");
+    let err = legacy_door_validate(&section).expect_err("the door's validate refuses it too");
     assert_explained(&err, "fs");
 
-    let err = grammar(json!({ "upstream_credentials": "passthrough", "fs": registration(false) }))
-        .expect_err("a section passthrough default is refused");
+    let err =
+        legacy_grammar(json!({ "upstream_credentials": "passthrough", "fs": registration(false) }))
+            .expect_err("a section passthrough default is refused");
     assert_explained(&err, "fs");
 
-    grammar(json!({ "upstream_credentials": "own", "fs": registration(true) }))
+    legacy_grammar(json!({ "upstream_credentials": "own", "fs": registration(true) }))
         .expect("an exchange under the `own` default is accepted");
 }
 
@@ -1011,7 +1013,7 @@ fn a_registrations_own_passthrough_is_refused_alone_and_beside_an_exchange() {
     for exchanged in [false, true] {
         let mut fs = registration(exchanged);
         fs["upstream_credentials"] = json!("passthrough");
-        let err = grammar(json!({ "fs": fs })).expect_err("passthrough is refused");
+        let err = legacy_grammar(json!({ "fs": fs })).expect_err("passthrough is refused");
         assert_explained(&err, "fs");
         if exchanged {
             assert!(err.contains("token_exchange"), "{err}");
@@ -1026,7 +1028,7 @@ fn a_registrations_own_passthrough_is_refused_alone_and_beside_an_exchange() {
 fn per_user_connection_settings_never_degrade_to_shared_authorization() {
     const CANARY: &str = "upstream-user-credential-must-not-appear-in-refusals";
     let control = json!({"fs": registration(true)});
-    door_validate(&control).expect("the existing operator-owned exchange remains supported");
+    legacy_door_validate(&control).expect("the existing operator-owned exchange remains supported");
 
     for (field, value) in [
         ("per_user_discovery", json!(true)),
@@ -1035,7 +1037,7 @@ fn per_user_connection_settings_never_degrade_to_shared_authorization() {
     ] {
         let mut section = control.clone();
         section["fs"][field] = value;
-        let error = door_validate(&section)
+        let error = legacy_door_validate(&section)
             .expect_err("unsupported per-user semantics must refuse, not use the shared token");
         assert!(
             error.contains(field),
@@ -1049,7 +1051,7 @@ fn per_user_connection_settings_never_degrade_to_shared_authorization() {
 
     let mut section = control;
     section["fs"]["token_exchange"]["subject_token_from_caller"] = json!(true);
-    let error = door_validate(&section)
+    let error = legacy_door_validate(&section)
         .expect_err("a caller-token exchange cannot be silently replaced by the operator token");
     assert!(error.contains("subject_token_from_caller"));
     assert!(!error.contains(CANARY));
@@ -1203,7 +1205,7 @@ fn secret_bearing_consumer_configs_cannot_serialize() {
     impl<T: ?Sized + serde::Serialize> AmbiguousIfSerialize<Serializable> for T {}
     let _ = <super::ClientIdentityCfg as AmbiguousIfSerialize<_>>::check;
     let _ = <super::McpServerDefCfg as AmbiguousIfSerialize<_>>::check;
-    let _ = <super::TokenExchangeCfg as AmbiguousIfSerialize<_>>::check;
+    let _ = <super::ToolsCfg as AmbiguousIfSerialize<_>>::check;
     let _ = <super::ChildEnvValue as AmbiguousIfSerialize<_>>::check;
 }
 
@@ -1246,7 +1248,7 @@ fn a_plaintext_token_url_is_admitted_only_to_loopback() {
         "http://[::1]:9/token",
         "https://as.internal/token",
     ] {
-        assert!(door_validate(&with(loopback)).is_ok(), "{loopback}");
+        assert!(legacy_door_validate(&with(loopback)).is_ok(), "{loopback}");
     }
     for refused in [
         "http://\x310.0.0.5/token",
@@ -1254,7 +1256,7 @@ fn a_plaintext_token_url_is_admitted_only_to_loopback() {
         "http://as.example.com/token",
         "http://localhost.evil.test/token",
     ] {
-        let err = door_validate(&with(refused)).expect_err(refused);
+        let err = legacy_door_validate(&with(refused)).expect_err(refused);
         assert!(
             err.contains("plaintext http is permitted only to a loopback host"),
             "{refused}: {err}"
@@ -1422,4 +1424,22 @@ fn plane_grammar_refuses_legacy_oauth_registration_metadata() {
     }});
     let error = grammar(section).expect_err("core consumes the legacy consent metadata");
     assert!(error.contains("unknown field `oauth`"), "{error}");
+}
+
+/// Legacy auth fixtures pass through core before either plane reader.
+fn legacy_grammar(section: Value) -> Result<ToolsCfg, String> {
+    crate::tests::core_migration::grammar(&section)
+}
+
+fn legacy_door_validate(section: &Value) -> Result<ToolsCfg, String> {
+    door_validate(&crate::tests::core_migration::converted(section)?)
+}
+
+#[test]
+fn plane_grammar_refuses_legacy_token_exchange_registration_metadata() {
+    let mut def = registration(true);
+    def.as_object_mut().unwrap().remove(&"aud");
+    let error = grammar(json!({"fs": def}))
+        .expect_err("core must consume the legacy exchange before calling the plane");
+    assert!(error.contains("unknown field `token_exchange`"), "{error}");
 }
