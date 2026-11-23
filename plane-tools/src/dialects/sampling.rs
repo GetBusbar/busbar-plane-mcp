@@ -115,7 +115,10 @@ impl<'a> Decode<'a> for SamplingBlock<'a> {
             _ => return Err(Error("messages[].content.type")),
         };
         let prompt_bytes = match &kind {
-            SamplingBlockKind::Media(Content { kind: ContentKind::Text(text), .. }) => text.len(),
+            SamplingBlockKind::Media(Content {
+                kind: ContentKind::Text(text),
+                ..
+            }) => text.len(),
             _ => value.bytes().len(),
         };
         Ok(Self { kind, prompt_bytes })
@@ -181,9 +184,11 @@ fn sampling_fits(params: &Sampling<'_>) -> Result<(), Error> {
         {
             return Err(Error("params.tools[].inputSchema.type"));
         }
-        if TASK && tool.output_schema.is_some_and(|schema| {
-            schema.json().member("type").and_then(Json::text).as_deref() != Some("object")
-        }) {
+        if TASK
+            && tool.output_schema.is_some_and(|schema| {
+                schema.json().member("type").and_then(Json::text).as_deref() != Some("object")
+            })
+        {
             return Err(Error("params.tools[].outputSchema.type"));
         }
         if !TASK && tool.execution.is_some() {
@@ -204,7 +209,12 @@ fn sampling_fits(params: &Sampling<'_>) -> Result<(), Error> {
                 {
                     return Err(Error("messages[].content.audio"))
                 }
-                SamplingBlockKind::Result(result) if TASK && result.structured.is_some_and(|v| !v.bytes().starts_with(b"{")) => {
+                SamplingBlockKind::Result(result)
+                    if TASK
+                        && result
+                            .structured
+                            .is_some_and(|v| !v.bytes().starts_with(b"{")) =>
+                {
                     return Err(Error("messages[].content.structuredContent"))
                 }
                 _ => (),

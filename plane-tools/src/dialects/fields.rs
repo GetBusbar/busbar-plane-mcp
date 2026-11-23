@@ -3,8 +3,8 @@
 
 use crate::ir::{
     ChoiceMode, ContextMode, Decimal, Identifier, Integer, MessageContent, ModelHint,
-    ModelPreferences, Object, Role, Sampling, SamplingBlock, SamplingBlockKind, SamplingMessage, SamplingTool,
-    TaskMetadata, ToolChoice, ToolResult, ToolUse,
+    ModelPreferences, Object, Role, Sampling, SamplingBlock, SamplingBlockKind, SamplingMessage,
+    SamplingTool, TaskMetadata, ToolChoice, ToolResult, ToolUse,
 };
 
 /// Codecs for object fields. Each revision uses these for both nested asks and request params.

@@ -48,12 +48,22 @@ pub(crate) fn read_request(bytes: &[u8]) -> Result<Request<'_>, Error> {
                     .map(|v| v.text().ok_or(Error("params._meta.protocolVersion")))
                     .transpose()?,
                 capabilities: meta.member(REQUEST_CAPABILITIES),
+                client: optional(meta, REQUEST_CLIENT)?,
+                log_level: optional(meta, REQUEST_LOG_LEVEL)?,
                 progress: meta.member("progressToken"),
                 extensions: extensions(
                     meta,
-                    &[REQUEST_REVISION, REQUEST_CAPABILITIES, "progressToken"],
+                    &[
+                        REQUEST_REVISION,
+                        REQUEST_CAPABILITIES,
+                        REQUEST_CLIENT,
+                        REQUEST_LOG_LEVEL,
+                        "progressToken",
+                    ],
                 ),
-            }))
+            };
+            metadata_fits(&metadata)?;
+            Ok(Metadata::Fields(metadata))
         })
         .transpose()?;
     let operation = operation(name, params)?;
@@ -83,6 +93,8 @@ impl Serialize for RequestField<'_, '_> {
         match self {
             Self::Json(value) => value.serialize(serializer),
             Self::Text(value) => value.serialize(serializer),
+            Self::Client(value) => value.encode(serializer),
+            Self::Level(value) => value.encode(serializer),
             Self::Id(value) => value.serialize(serializer),
             Self::Parameters(value) => value.serialize(serializer),
         }
@@ -108,6 +120,12 @@ impl Serialize for MetadataWire<'_, '_> {
             fields.insert(key, RequestField::Json(*value));
         }
         if MODERN {
+            if let Some(client) = &meta.client {
+                fields.insert(REQUEST_CLIENT, RequestField::Client(client));
+            }
+            if let Some(level) = meta.log_level {
+                fields.insert(REQUEST_LOG_LEVEL, RequestField::Level(level));
+            }
             if let Some(revision) = &meta.revision {
                 fields.insert(REQUEST_REVISION, RequestField::Text(revision));
             }
@@ -192,6 +210,16 @@ pub(crate) fn write_request(
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     operation_fits(&request.operation)?;
-    busbar_contract::json::to_writer(out, &RequestWire { request, original_id, id })
-        .map_err(|_| Error("request"))
+    if let Some(Metadata::Fields(metadata)) = &request.metadata {
+        metadata_fits(metadata)?;
+    }
+    busbar_contract::json::to_writer(
+        out,
+        &RequestWire {
+            request,
+            original_id,
+            id,
+        },
+    )
+    .map_err(|_| Error("request"))
 }

@@ -304,7 +304,10 @@ fn elicitation_fits(elicitation: &Elicitation<'_>) -> Result<(), Error> {
     }
     match &elicitation.interaction {
         ElicitationMode::Url { .. } | ElicitationMode::Form { explicit: true, .. }
-            if !SAMPLING_TOOLS => Err(Error("params.mode")),
+            if !SAMPLING_TOOLS =>
+        {
+            Err(Error("params.mode"))
+        }
         ElicitationMode::Url { id: None, .. } if TASK => Err(Error("params.elicitationId")),
         _ => Ok(()),
     }
