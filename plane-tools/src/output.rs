@@ -63,7 +63,8 @@ pub(crate) fn raise(body: &[u8]) -> Option<Answer> {
 
 pub(crate) fn state(answer: Option<&Answer>, out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(answer) = answer else {
-        return out.put(tag::OUTPUT_UNREAD, &[]);
+        out.put(tag::OUTPUT_UNREAD, &[])?;
+        return Ok(());
     };
     if answer.result.as_ref().is_some_and(ResultBody::unread) {
         out.put(tag::OUTPUT_UNREAD, &[])?;
@@ -74,5 +75,6 @@ pub(crate) fn state(answer: Option<&Answer>, out: &mut Out<'_>) -> Result<(), Fa
         .map_err(|_| Fail::unsupported())?;
     busbar_contract::json::to_writer(&mut document, answer).map_err(|_| Fail::unsupported())?;
     document.write_all(b"\n").map_err(|_| Fail::unsupported())?;
-    out.put(tag::OUTPUT, &document)
+    out.put(tag::OUTPUT, &document)?;
+    Ok(())
 }

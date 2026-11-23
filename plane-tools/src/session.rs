@@ -351,7 +351,7 @@ pub struct Call {
     /// A hook screens this request on its projection (`RQ_PROJECT`).
     project: bool,
     /// The answered attempt must state its output IR.
-    output: bool,
+    pub(crate) output: bool,
     output_answer: Option<crate::output::Answer>,
     gated_stream: GatedStream,
     pub(crate) line: bool,
