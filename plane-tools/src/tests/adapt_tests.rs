@@ -10,7 +10,12 @@ fn classify_post(body: &Value, session: Option<&str>, at: Option<&str>) -> PostK
 }
 
 fn initialize_result(discovery: &Value, revision: Revision) -> Value {
-    super::initialize_result(&crate::codec::json(discovery), revision).to_value()
+    super::initialize_result(
+        &crate::codec::json(discovery),
+        revision,
+        &Default::default(),
+    )
+    .to_value()
 }
 
 fn validate_param_annotations(schema: Option<&Value>) -> Result<(), &'static str> {

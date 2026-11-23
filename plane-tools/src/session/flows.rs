@@ -5,7 +5,7 @@
 //! session, the session's DELETE, the legacy `2024-11-05` event stream (a detached response that collects
 //! its answers from a mailbox of records). The rules and words are `sessions`; this writes the records.
 
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
+use busbar_contract::json::{JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
@@ -19,6 +19,7 @@ use crate::raw::Raw;
 use crate::revision::{self, Revision};
 use crate::sessions::{self, Arrival, Carriage, SessionRec, Step, Then};
 use crate::tool_arrival::Refusal;
+use crate::tool_tasks::Ops as _;
 use crate::wire;
 use crate::Mcp;
 
@@ -27,10 +28,17 @@ use crate::Mcp;
 struct Opening {
     id: Raw,
     revision: Revision,
-    /// A new session is opened for it (the endpoint), rather than the legacy session it arrived in.
-    mint: bool,
+    /// The existing record on the legacy message address. Endpoint initialization mints a record.
+    legacy: Option<(SessionRec, Vec<u8>)>,
     /// The capabilities the client declared, as written, kept on the session it opens.
     caps: Option<Raw>,
+}
+
+/// The next step once the legacy session's record is updated.
+#[derive(Debug)]
+enum LegacyNext {
+    Message(Step),
+    Answer(Result<Vec<u8>, Refusal>),
 }
 
 /// A legacy stream held open: whether its poll timer is set.
@@ -49,6 +57,8 @@ pub(super) struct Ses {
     /// The message the session record is being read for, as written.
     message: Option<Raw>,
     opening: Option<Opening>,
+    legacy_next: Option<(LegacyNext, SessionRec)>,
+    legacy_retries: u8,
     /// The record was found and this is its message: answers are lowered into the revision's shape.
     serving: bool,
     /// Answers go to the legacy stream's mailbox, not to this request's response.
@@ -70,6 +80,8 @@ impl Ses {
             then: Then::Message,
             message: None,
             opening: None,
+            legacy_next: None,
+            legacy_retries: 0,
             serving: true,
             to_mailbox: false,
             salt: String::new(),
@@ -87,6 +99,8 @@ impl Ses {
             then: Then::Message,
             message: None,
             opening: None,
+            legacy_next: None,
+            legacy_retries: 0,
             serving: false,
             to_mailbox: false,
             salt: h
@@ -243,12 +257,8 @@ impl Mcp {
                 ses.opening = Some(Opening {
                     id: Raw::of(&id),
                     revision: revision::negotiate(requested.as_deref()),
-                    mint: true,
-                    caps: value
-                        .as_ref()
-                        .and_then(|v| json::pointer(v, "/params/capabilities"))
-                        .filter(|c| c.is_object())
-                        .map(Raw::of),
+                    legacy: None,
+                    caps: value.as_ref().and_then(sessions::initialize_caps),
                 });
                 call.ses = Some(ses);
                 self.gather_open(h, call, out)?;
@@ -304,19 +314,26 @@ impl Mcp {
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| super::granted(&entitled, kind, name);
         let discovery = crate::answer::discover(&self.catalogue, &Raw::null(), &admit);
-        let Some(body) = sessions::initialize_answer(&opening.id, &discovery, opening.revision)
+        let (mut rec, expected) = match opening.legacy {
+            Some((rec, expected)) => (rec, Some(expected)),
+            None => (SessionRec::new(opening.revision, false), None),
+        };
+        let apps = rec.initialize(
+            opening.caps,
+            self.section.servers.values().map(|def| &def.apps),
+        );
+        let Some(body) =
+            sessions::initialize_answer(&opening.id, &discovery, opening.revision, apps)
         else {
             return Self::unavailable(s, out, Some(opening.id));
         };
-        if !opening.mint {
-            return s.answer(out, 200, &body);
+        if let Some(expected) = expected {
+            return Self::legacy_store(s, out, rec, &expected, LegacyNext::Answer(Ok(body)));
         }
         let Ok(raw) = h.random::<16>() else {
             return Self::unavailable(s, out, Some(opening.id));
         };
         let id = sessions::hex(&raw);
-        let mut rec = SessionRec::new(opening.revision, false);
-        rec.caps = opening.caps;
         wire::handle(out, &id)?;
         wire::store_caller(
             out,
@@ -435,21 +452,29 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let id = ses_id(s);
+        let key = sessions::session_key(&id);
         let mut found = None;
         let mut committed = None;
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
                 tag::LOOKUP_HIT => {
                     if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
-                        let value = usize::try_from(head.key_len)
+                        if let Some((name, value)) = usize::try_from(head.key_len)
                             .ok()
-                            .and_then(|n| tail.get(n..));
-                        found = value.and_then(SessionRec::decode);
+                            .and_then(|n| tail.split_at_checked(n))
+                        {
+                            if name == key.as_bytes() {
+                                found = SessionRec::decode(value).map(|rec| (rec, value));
+                            }
+                        }
                     }
                 }
                 tag::COMMITTED => {
                     if let Ok(done) = rec.pod::<CommittedRec>() {
-                        committed = Some(done.outcome == commit::APPLIED);
+                        if done.check == 1 {
+                            committed = Some(done.outcome);
+                        }
                     }
                 }
                 _ => {}
@@ -457,8 +482,29 @@ impl Mcp {
         }
         if flags & plane::P_COMMITTED != 0 {
             s.waiting &= !wait::COMMIT;
-            // APPLIED = this call ended it; CONFLICT = it was already gone.
-            return if committed == Some(true) {
+            if let Some((next, rec)) = s.ses.as_mut().and_then(|ses| ses.legacy_next.take()) {
+                match committed {
+                    Some(commit::APPLIED) => {
+                        return match next {
+                            LegacyNext::Message(step) => self.session_step(h, s, step, rec, out),
+                            LegacyNext::Answer(Ok(body)) => s.answer(out, 200, &body),
+                            LegacyNext::Answer(Err(refusal)) => s.refuse(out, &refusal),
+                        };
+                    }
+                    Some(commit::CONFLICT) => {
+                        // A concurrent write changed the record. Retry from the current record.
+                        if let Some(ses) = s.ses.as_mut().filter(|ses| ses.legacy_retries < 3) {
+                            ses.legacy_retries += 1;
+                            s.waiting |= wait::SESSION;
+                            return wire::lookup_caller(out, &key);
+                        }
+                    }
+                    _ => {}
+                }
+                return Self::unavailable(s, out, s.message_id());
+            }
+            // A DELETE applied, or the session was already gone.
+            return if committed == Some(commit::APPLIED) {
                 s.direct(out, 200, &[])
             } else {
                 self.session_refused(s, sessions::STATUS_NOT_FOUND, out)
@@ -468,27 +514,27 @@ impl Mcp {
             return Ok(());
         }
         s.waiting &= !wait::SESSION;
-        let Some(rec) = found else {
+        let Some((rec, expected)) = found else {
             return self.session_refused(s, sessions::STATUS_NOT_FOUND, out);
         };
-        let Some((carriage, header, then, id)) = s
+        let Some((carriage, header, then)) = s
             .ses
             .as_ref()
-            .map(|x| (x.carriage, x.header.clone(), x.then, x.id.clone()))
+            .map(|x| (x.carriage, x.header.as_deref(), x.then))
         else {
             return Ok(());
         };
-        let revision = match sessions::admits(&rec, carriage, header.as_deref()) {
+        let revision = match sessions::admits(&rec, carriage, header) {
             Ok(revision) => revision,
             Err(status) => return self.session_refused(s, status, out),
         };
         match then {
             Then::Delete => {
-                wire::commit_redeem(out, 1, &sessions::session_key(&id))?;
+                wire::commit_redeem(out, 1, &key)?;
                 s.waiting |= wait::COMMIT;
                 Ok(())
             }
-            Then::Message => self.session_message(h, s, rec, revision, out),
+            Then::Message => self.session_message(h, s, rec, expected, revision, out),
             Then::Stream => self.stream_open(h, s, &id, &rec, out),
         }
     }
@@ -499,23 +545,76 @@ impl Mcp {
         s.direct(out, status, &refusal.body())
     }
 
-    /// The session's message, found in its session: the record's idle clock renewed, then read.
+    /// A legacy record's capabilities change at initialization. Compare the whole record on
+    /// every write so a concurrent idle renewal or state verb cannot undo that handshake.
+    fn legacy_store(
+        s: &mut Call,
+        out: &mut Out<'_>,
+        rec: SessionRec,
+        expected: &[u8],
+        next: LegacyNext,
+    ) -> Result<(), Fail> {
+        let Some(ses) = s.ses.as_mut() else {
+            return Ok(());
+        };
+        let mut writer = crate::commit_writer::CommitWriter::new(&mut s.scratch);
+        writer.pred_equals(format_args!("ses/{}", ses.id), expected)?;
+        writer.put_json(
+            format_args!("ses/{}", ses.id),
+            &rec,
+            sessions::SESSION_TTL_S,
+        )?;
+        writer.finish(out, 1)?;
+        ses.legacy_next = Some((next, rec));
+        s.stage = Stage::Session;
+        s.waiting |= wait::COMMIT;
+        Ok(())
+    }
+
+    /// The session's message, found in its session. Process it under the loaded record and renew
+    /// that record's idle clock.
     fn session_message(
         &self,
         h: &Host,
         s: &mut Call,
-        rec: SessionRec,
+        mut rec: SessionRec,
+        expected: &[u8],
         revision: Revision,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let Some((message, id)) = s
-            .ses
-            .as_mut()
-            .map(|ses| (ses.message.take(), ses.id.clone()))
-        else {
-            return Ok(());
-        };
-        let legacy = rec.legacy;
+        let step = sessions::step(
+            s.ses.as_ref().and_then(|ses| ses.message.as_ref()),
+            rec.legacy,
+        );
+        if rec.legacy {
+            let next = match step {
+                Step::Initialize { id, caps } => {
+                    s.serve(true);
+                    if let Some(ses) = s.ses.as_mut() {
+                        ses.opening = Some(Opening {
+                            id: Raw::of(&id),
+                            revision,
+                            legacy: Some((rec, Vec::from(expected))),
+                            caps,
+                        });
+                    }
+                    return self.gather_open(h, s, out);
+                }
+                Step::State { id, method, params } => {
+                    s.serve(true);
+                    LegacyNext::Answer(sessions::state_verb(
+                        &mut rec,
+                        &id,
+                        &method,
+                        params.as_ref(),
+                    ))
+                }
+                step => LegacyNext::Message(step),
+            };
+            return Self::legacy_store(s, out, rec, expected, next);
+        }
+
+        let id = ses_id(s);
         wire::store_caller(
             out,
             &mut s.scratch,
@@ -523,27 +622,29 @@ impl Mcp {
             &rec.encode(),
             sessions::SESSION_TTL_S,
         )?;
-        match sessions::step(message, legacy) {
+        self.session_step(h, s, step, rec, out)
+    }
+
+    fn session_step(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        step: Step,
+        mut rec: SessionRec,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let legacy = rec.legacy;
+        if let Some(ses) = s.ses.as_mut() {
+            ses.message = None;
+        }
+        match step {
             Step::Accepted => s.direct(out, STATUS_ACCEPTED, &[]),
             Step::Ping(id) => {
                 s.serve(legacy);
                 s.answer(out, 200, &sessions::empty_result(&id))
             }
-            Step::Initialize { id } => {
-                s.serve(legacy);
-                if let Some(ses) = s.ses.as_mut() {
-                    ses.opening = Some(Opening {
-                        id: Raw::of(&id),
-                        revision,
-                        mint: false,
-                        caps: None,
-                    });
-                }
-                self.gather_open(h, s, out)
-            }
             Step::State { id, method, params } => {
                 s.serve(legacy);
-                let mut rec = rec;
                 match sessions::state_verb(&mut rec, &id, &method, params.as_ref()) {
                     Ok(body) => {
                         let key = sessions::session_key(&ses_id(s));
@@ -565,12 +666,14 @@ impl Mcp {
             }
             Step::Dispatch(value) => {
                 s.serve(legacy);
+                s.apps_session = rec.apps_session(ses_id(s));
                 let mut value = *value;
                 if let Some(caps) = rec.caps.as_ref() {
                     sessions::with_session_caps(&mut value, caps);
                 }
                 self.dispatch_in_session(h, s, &Raw::of(&value), out)
             }
+            Step::Initialize { .. } => Err(Fail::unsupported()),
         }
     }
 
@@ -587,7 +690,7 @@ impl Mcp {
         if message.text_at("/method").as_deref() == Some(crate::codec::METHOD_TOOLS_CALL) {
             let name = message.text_at("/params/name");
             let schema = name
-                .and_then(|name| self.catalogue.tool(&name))
+                .and_then(|name| self.projected_tool(s, &name))
                 .and_then(|entry| entry.input_raw.as_ref());
             crate::adapt::param_mirror(
                 schema,

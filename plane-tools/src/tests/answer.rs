@@ -54,6 +54,16 @@ fn request(method: &str, params: Value) -> (Disposition, Value) {
     (d, params)
 }
 
+fn answer(
+    disposition: &Disposition,
+    params: Option<&Raw>,
+    catalogue: &Catalogue,
+    admit: &impl Fn(&str, &str) -> bool,
+    hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
+) -> Answer {
+    super::answer(disposition, params, catalogue, admit, hidden, |_| false)
+}
+
 fn run(method: &str, params: Value) -> Answer {
     let (d, params) = request(method, params);
     answer(&d, Some(&Raw::of(&params)), &catalogue(), &everyone, |_| {

@@ -54,6 +54,12 @@ pub struct ToolEntry {
 }
 
 impl ToolEntry {
+    /// Whether the caller's projection contains this tool. The authenticated host enforces app origin.
+    pub(crate) fn visible_to(&self, app_sees: impl FnOnce(&Self) -> bool) -> bool {
+        crate::apps::model_visible(self.meta.as_ref(), true)
+            || (app_sees(self) && crate::apps::app_visible(self.meta.as_ref()))
+    }
+
     /// The `(server, tool)` pair this entry is keyed by in the trust and hide sets, borrowed: look
     /// it up as `&entry.key() as &dyn ToolPair`, so no owned key is built per lookup.
     pub(crate) fn key(&self) -> (&str, &str) {
@@ -442,6 +448,16 @@ impl Catalogue {
         self.tools.get(published)
     }
 
+    /// A published tool in the caller's projection.
+    pub(crate) fn tool_seen(
+        &self,
+        published: &str,
+        app_sees: impl FnOnce(&ToolEntry) -> bool,
+    ) -> Option<&std::sync::Arc<ToolEntry>> {
+        self.tool(published)
+            .filter(|entry| entry.visible_to(app_sees))
+    }
+
     /// Every tool registration `server` publishes, whoever asks, in published-name order: the items
     /// a live re-fetch of that server sights on the kernel's trust book.
     pub fn tools_of<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a ToolEntry> + 'a {
@@ -543,11 +559,10 @@ impl Catalogue {
         hidden: impl Fn(&ToolEntry) -> bool,
         app_sees: impl Fn(&ToolEntry) -> bool,
     ) -> Vec<u8> {
-        let tools = self.tools_for(admit).into_iter().filter(|t| {
-            !hidden(t)
-                && (crate::apps::model_visible(t.meta.as_ref(), true)
-                    || (app_sees(t) && crate::apps::app_visible(t.meta.as_ref())))
-        });
+        let tools = self
+            .tools_for(admit)
+            .into_iter()
+            .filter(|tool| !hidden(tool) && tool.visible_to(&app_sees));
         listing(id, "tools", tools.map(ToolEntry::render))
     }
 

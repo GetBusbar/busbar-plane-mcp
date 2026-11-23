@@ -70,7 +70,7 @@ fn an_observations_keys_and_digests_are_released_with_it() {
 #[test]
 fn a_published_uri_and_its_mapping_are_released_with_the_rewritten_listing() {
     use crate::apps::{AppsCfg, Profile, ResourcePolicy, EXTENSION, MIME};
-    use crate::apps_flow::{project_list, Listed};
+    use crate::apps_flow::{project_list, Listed, Scope, Session};
     const ORIGINAL: &str = "ui://dashboard/index.html";
     let cfg = AppsCfg {
         enabled: true,
@@ -86,10 +86,16 @@ fn a_published_uri_and_its_mapping_are_released_with_the_rewritten_listing() {
         ..AppsCfg::default()
     };
     let meta: Value = json!({ "ui": { "resourceUri": ORIGINAL } });
-    let profile = Profile::parse(Some(
-        &json!({ "extensions": { EXTENSION: { "mimeTypes": [MIME] } } }),
-    ))
-    .expect("a profile");
+    let capabilities =
+        crate::raw::Raw::of(&json!({ "extensions": { EXTENSION: { "mimeTypes": [MIME] } } }));
+    let accepted = Profile::negotiate(Some(&capabilities), [&cfg].into_iter());
+    let session = Session::initialized("0123456789abcdef0123456789abcdef".into(), &accepted)
+        .expect("an Apps session");
+    let scope = Scope {
+        session: Some(&session),
+        principal: "bob",
+        generation: 7,
+    };
     let listing = busbar_contract::json::to_vec(&json!({ "result": { "tools": [
         { "name": "dash", "_meta": { "ui": { "resourceUri": ORIGINAL } } }
     ] } }))
@@ -97,7 +103,7 @@ fn a_published_uri_and_its_mapping_are_released_with_the_rewritten_listing() {
     released(
         "the rewritten listing (published URI, mapping record)",
         || {
-            let done = project_list(&listing, &profile, "bob", 7, |name| {
+            let done = project_list(&listing, scope, |name| {
                 (name == "dash").then_some(Listed {
                     server: "files",
                     apps: &cfg,

@@ -729,6 +729,12 @@ struct Flight {
 
 impl Flight {
     fn open(core: &mut Core, port: &Arc<dyn PlanePort>, req: &Req<'_>) -> Flight {
+        let mut flight = Self::begin(port, req);
+        flight.settle_core(core);
+        flight
+    }
+
+    fn begin(port: &Arc<dyn PlanePort>, req: &Req<'_>) -> Flight {
         let mut who = Reply::new();
         who.put_text(generic::ID_SUBJECT, SUBJECT)
             .expect("the identity fits");
@@ -756,19 +762,29 @@ impl Flight {
         };
         let mut told = Told::default();
         let opened = port.request(&input, req.body, &mut |out| told.take(out));
-        let mut session = match opened {
+        let session = match opened {
             Ok(session) => session,
             Err(error) => panic!(
                 "vendor_spec: request refused with no session: {}",
                 why(&error)
             ),
         };
-        core.settle(&**port, &mut session, SUBJECT, &mut told);
         Flight {
             port: Arc::clone(port),
             session: Some(session),
             told,
         }
+    }
+
+    fn settle_core(&mut self, core: &mut Core) {
+        let session = self.session.as_mut().expect("the session is open");
+        core.settle(&*self.port, session, SUBJECT, &mut self.told);
+    }
+
+    fn answer_core(&mut self, core: &mut Core) {
+        let session = self.session.as_mut().expect("the session is open");
+        let next = core.answer(&*self.port, session, SUBJECT, &mut self.told);
+        self.told.absorb(next);
     }
 
     /// One stateless POST to the endpoint.
@@ -1224,10 +1240,93 @@ fn vendor_spec_m4_every_message_on_a_2024_11_05_stream_is_a_message_event_its_sc
     stream.end(&mut core);
 }
 
-/// The answered revision of an `initialize` that asked for `requested`, and the answer.
-fn initialize(core: &mut Core, node: &Arc<dyn PlanePort>, requested: &str) -> Value {
+#[test]
+fn vendor_spec_m4_legacy_initialization_and_idle_renewal_keep_the_accepted_mime_set() {
+    let mut core = Core::new();
+    let node = core.node();
+    let mut stream = open_legacy_stream(&mut core, &node, None);
+    let address = events(&stream.told.body)[0].1.clone();
+    let query = address.split_once('?').unwrap().1;
+    let session_id = query.strip_prefix("sessionId=").unwrap();
+    let record_key = (SUBJECT.to_owned(), format!("ses/{session_id}").into_bytes());
+    let begin = |message: Value| {
+        let body = json::to_vec(&message).expect("a document");
+        Flight::begin(
+            &node,
+            &Req {
+                method: "POST",
+                path: "/mcp",
+                query,
+                headers: &[("content-type", "application/json")],
+                body: &body,
+            },
+        )
+    };
+    let initialize = |id, capabilities| {
+        json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{
+            "protocolVersion":"2024-11-05","capabilities":capabilities,
+            "clientInfo":{"name":"vendor-spec","version":"1"}
+        }})
+    };
+    let mut accepted = begin(initialize(1, app_host()));
+    let mut repeated = begin(initialize(2, json!({})));
+    let mut renewal = begin(json!({"jsonrpc":"2.0","id":3,"method":"ping"}));
+
+    // Each request loads the same row. Hold their commits until all three have read it.
+    for flight in [&mut accepted, &mut repeated] {
+        flight.answer_core(&mut core);
+        flight.answer_core(&mut core);
+        assert_eq!(flight.told.commits.len(), 1);
+        assert_eq!(flight.told.status, None);
+    }
+    renewal.answer_core(&mut core);
+    assert_eq!(renewal.told.commits.len(), 1);
+    assert_eq!(renewal.told.status, None);
+
+    accepted.settle_core(&mut core);
+    assert_eq!(accepted.end(&mut core).status, Some(202));
+    stream.timer(&mut core);
+    for flight in [&mut repeated, &mut renewal] {
+        flight.answer_core(&mut core);
+        assert_eq!(
+            flight.told.lookups.len(),
+            1,
+            "reread the current session row"
+        );
+        assert_eq!(flight.told.status, None);
+    }
+    for mut flight in [repeated, renewal] {
+        flight.settle_core(&mut core);
+        assert_eq!(flight.end(&mut core).status, Some(202));
+        stream.timer(&mut core);
+    }
+    let record = parsed(core.records.get(&record_key).expect("session record"));
+    assert_eq!(record["apps_mime_types"], json!([APP_MIME]));
+    assert_eq!(record["caps"], app_host());
+    let replies = events(&stream.told.body);
+    for (id, reply) in (1..=3).zip(&replies[1..]) {
+        let reply = parsed(reply.1.as_bytes());
+        assert_eq!(reply["id"], json!(id));
+        if id < 3 {
+            assert_eq!(
+                reply["result"]["capabilities"]["extensions"],
+                app_host()["extensions"]
+            );
+        }
+    }
+    assert_eq!(replies.len(), 4);
+    stream.end(&mut core);
+}
+
+/// Open an endpoint session with the requested revision and capabilities.
+fn initialize_with_caps(
+    core: &mut Core,
+    node: &Arc<dyn PlanePort>,
+    requested: &str,
+    capabilities: Value,
+) -> Told {
     let message = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": requested, "capabilities": {},
+        "protocolVersion": requested, "capabilities": capabilities,
         "clientInfo": {"name": "vendor-spec", "version": "1"}}});
     let body = json::to_vec(&message).expect("a document");
     let answered = Flight::open(
@@ -1246,7 +1345,7 @@ fn initialize(core: &mut Core, node: &Arc<dyn PlanePort>, requested: &str) -> Va
     )
     .end(core);
     assert_eq!(answered.status, Some(200), "initialize {requested}");
-    answered.json()
+    answered
 }
 
 /// An `initialize` naming a revision the plane implements is answered with that revision; one naming a
@@ -1269,12 +1368,12 @@ fn vendor_spec_m4_initialize_is_answered_with_a_revision_the_plane_supports() {
     let mut core = Core::new();
     let node = core.node();
     for requested in ["2024-11-05", "2025-06-18", "2025-11-25"] {
-        let answer = initialize(&mut core, &node, requested);
+        let answer = initialize_with_caps(&mut core, &node, requested, json!({})).json();
         assert_eq!(answer["result"]["protocolVersion"], requested, "{answer}");
         conforms(requested, "InitializeResult", &answer, &["result"]);
     }
     let latest = latest_defining("InitializeResult");
-    let answer = initialize(&mut core, &node, "2025-03-26");
+    let answer = initialize_with_caps(&mut core, &node, "2025-03-26", json!({})).json();
     assert_eq!(answer["result"]["protocolVersion"], latest, "{answer}");
     conforms(latest, "InitializeResult", &answer, &["result"]);
 }
@@ -1526,6 +1625,8 @@ fn vendor_spec_m7_an_endpoint_on_another_origin_is_never_posted_to() {
 
 // ---- M9: MCP Apps UI resources ----
 
+const APPS_SESSION_REVISION: &str = "2025-11-25";
+
 /// The capabilities of a caller whose host renders MCP Apps.
 fn app_host() -> Value {
     json!({"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [APP_MIME]}}})
@@ -1534,11 +1635,51 @@ fn app_host() -> Value {
 /// The `app_view` tool is listed to an Apps host with its UI resource under a published `ui://` URI; the read
 /// of that URI goes to the member as the member's own; returns the flight with the member's read out.
 fn app_read(core: &mut Core, node: &Arc<dyn PlanePort>) -> (Flight, String) {
-    let list = stateless("tools/list", 1, json!({}), app_host());
-    let listed = Flight::post(core, node, &list).end(core);
+    let initialized = initialize_with_caps(core, node, APPS_SESSION_REVISION, app_host());
+    assert_eq!(
+        initialized.json()["result"]["capabilities"]["extensions"],
+        app_host()["extensions"]
+    );
+    let session = initialized
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
+        .map(|(_, value)| std::str::from_utf8(value).expect("a session id"))
+        .expect("initialize opens an HTTP session");
+    let post = |core: &mut Core, message: Value| {
+        let body = json::to_vec(&message).expect("a document");
+        Flight::open(
+            core,
+            node,
+            &Req {
+                method: "POST",
+                path: "/mcp",
+                query: "",
+                headers: &[
+                    ("content-type", "application/json"),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-session-id", session),
+                    ("mcp-protocol-version", APPS_SESSION_REVISION),
+                ],
+                body: &body,
+            },
+        )
+    };
+    let notice = post(
+        core,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .end(core);
+    assert_eq!(notice.status, Some(202));
+    let listed = post(core, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).end(core);
     assert_eq!(listed.status, Some(200));
     let listing = listed.json();
-    conforms(STATELESS, "ListToolsResult", &listing, &["result"]);
+    conforms(
+        APPS_SESSION_REVISION,
+        "ListToolsResult",
+        &listing,
+        &["result"],
+    );
     let tools = listing["result"]["tools"].as_array().expect("a tool list");
     let view = tools
         .iter()
@@ -1549,13 +1690,12 @@ fn app_read(core: &mut Core, node: &Arc<dyn PlanePort>) -> (Flight, String) {
         .map(str::to_owned)
         .unwrap_or_else(|| panic!("app_view names its UI resource: {view}"));
     assert!(published.starts_with("ui://"), "{published}");
-    let read = stateless(
-        "resources/read",
-        2,
-        json!({"uri": published.as_str()}),
-        app_host(),
+    let mut flight = post(
+        core,
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":published.as_str()}
+        }),
     );
-    let mut flight = Flight::post(core, node, &read);
     assert_eq!(flight.told.member.as_deref(), Some("app"));
     flight.reach(core, false);
     (flight, published)
@@ -1576,7 +1716,7 @@ fn answer_read(core: &mut Core, flight: &mut Flight, content: &Value) {
 
 /// A `ui://` resource is answered with the MIME type the Apps document requires, its HTML as `text`, its
 /// `_meta.ui` the approved metadata, under the URI it was published as; the answer is an instance of the
-/// stateless revision's `ReadResourceResult`.
+/// negotiated session revision's `ReadResourceResult`.
 #[test]
 fn vendor_spec_m9_an_apps_ui_resource_is_answered_with_the_mime_type_and_meta_the_apps_document_requires(
 ) {
@@ -1604,7 +1744,12 @@ fn vendor_spec_m9_an_apps_ui_resource_is_answered_with_the_mime_type_and_meta_th
     let told = flight.end(&mut core);
     assert_eq!(told.status, Some(200));
     let answer = told.json();
-    conforms(STATELESS, "ReadResourceResult", &answer, &["result"]);
+    conforms(
+        APPS_SESSION_REVISION,
+        "ReadResourceResult",
+        &answer,
+        &["result"],
+    );
     let contents = answer["result"]["contents"].as_array().expect("contents");
     assert_eq!(contents.len(), 1, "{answer}");
     let content = &contents[0];
@@ -1635,7 +1780,7 @@ fn vendor_spec_m9_a_ui_resource_of_another_mime_type_is_refused() {
     let answer = told.json();
     assert!(answer.get("result").is_none(), "{answer}");
     assert!(answer.get("error").is_some(), "{answer}");
-    conforms(STATELESS, "JSONRPCErrorResponse", &answer, &[]);
+    conforms(APPS_SESSION_REVISION, "JSONRPCErrorResponse", &answer, &[]);
     assert!(
         !String::from_utf8_lossy(&told.body).contains("not an app"),
         "the HTML never reaches the caller"

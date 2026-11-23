@@ -21,7 +21,7 @@ fn admit_call(
     ask: &mut dyn FnMut(&ToolEntry, &str) -> crate::ask::AskDecision,
 ) -> Admission {
     admit_trusted(
-        catalogue,
+        |name| catalogue.tool_seen(name, |_| false),
         id,
         params.map(Raw::of).as_ref(),
         header,
@@ -217,10 +217,11 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             Some((403, "not_serving")),
         ),
     ];
+    let catalogue = catalogue();
     for (trust, want) in cases {
         let mut asked = Vec::new();
         let admission = admit_trusted(
-            &catalogue(),
+            |name| catalogue.tool_seen(name, |_| false),
             &json!(1),
             Some(&Raw::of(&params("fs_draft", json!({})))),
             &no_header,
@@ -261,8 +262,9 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
 /// the kernel is asked anything.
 #[test]
 fn the_verdict_is_asked_only_after_the_grants() {
+    let catalogue = catalogue();
     let (r, _) = refused(admit_trusted(
-        &catalogue(),
+        |name| catalogue.tool_seen(name, |_| false),
         &json!(1),
         Some(&Raw::of(&params("fs_draft", json!({})))),
         &no_header,

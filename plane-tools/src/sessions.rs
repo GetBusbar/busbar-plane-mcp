@@ -17,6 +17,8 @@ use busbar_contract::json::{
 use serde::{Deserialize, Serialize};
 
 use crate::adapt::{self, PostKind, SessionMethod};
+use crate::apps::{AppsCfg, Profile};
+use crate::raw::Raw;
 use crate::revision::{self, Revision};
 use crate::tool_arrival::Refusal;
 
@@ -109,10 +111,13 @@ pub(crate) struct SessionRec {
     /// The resources `resources/subscribe` named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subs: Vec<String>,
-    /// The capabilities the client declared in its `initialize`: what every message of the session is decided
-    /// under when it declares none of its own (an ask the client can answer, the tasks extension, MCP Apps).
+    /// The client's initialize declaration for the generic session request adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caps: Option<crate::raw::Raw>,
+    pub caps: Option<Raw>,
+    /// The accepted Apps MIME set. An empty set is a completed decision. A missing one is an
+    /// older record or a legacy stream whose client has yet to initialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps_mime_types: Option<Profile>,
 }
 
 impl SessionRec {
@@ -124,12 +129,32 @@ impl SessionRec {
             log: None,
             subs: Vec::new(),
             caps: None,
+            apps_mime_types: None,
         }
     }
 
     /// The revision, `None` for a record naming one this plane does not implement.
     pub(crate) fn revision(&self) -> Option<Revision> {
         Revision::parse(&self.v)
+    }
+
+    /// Record the handshake once. A repeated legacy initialize returns the accepted profile.
+    pub(crate) fn initialize<'a>(
+        &mut self,
+        offered_caps: Option<Raw>,
+        members: impl Iterator<Item = &'a AppsCfg>,
+    ) -> &Profile {
+        let stored_caps = &mut self.caps;
+        self.apps_mime_types.get_or_insert_with(|| {
+            let accepted = Profile::negotiate(offered_caps.as_ref(), members);
+            *stored_caps = offered_caps;
+            accepted
+        })
+    }
+
+    /// The Apps state for a call after its HTTP session record is admitted.
+    pub(crate) fn apps_session(&self, id: String) -> Option<crate::apps_flow::Session> {
+        crate::apps_flow::Session::initialized(id, self.apps_mime_types.as_ref()?)
     }
 
     /// The record's value.
@@ -306,6 +331,8 @@ pub(crate) enum Step {
     Initialize {
         /// The request id.
         id: Value,
+        /// The capabilities declared at initialization.
+        caps: Option<Raw>,
     },
     /// A verb of the session's own state.
     State {
@@ -321,7 +348,7 @@ pub(crate) enum Step {
 }
 
 /// Reads one message of a session. `legacy` = it arrived at the message address.
-pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
+pub(crate) fn step(message: Option<&Raw>, legacy: bool) -> Step {
     // The message was read and written by the facade when it arrived: it reads back.
     let Some(mut value) = message.and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok())
     else {
@@ -344,7 +371,10 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
         Err(refusal) => return Step::Refuse(refusal),
     };
     if legacy && method == adapt::METHOD_INITIALIZE {
-        return Step::Initialize { id };
+        return Step::Initialize {
+            id,
+            caps: initialize_caps(&value),
+        };
     }
     match adapt::session_method(Some(&method), true) {
         SessionMethod::Accept => Step::Accepted,
@@ -434,18 +464,26 @@ pub(crate) fn empty_result(id: &Value) -> Vec<u8> {
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), b"{}")
 }
 
+/// A client's initialize capabilities as written, when supplied as an object.
+pub(crate) fn initialize_caps(value: &Value) -> Option<Raw> {
+    json::pointer(value, "/params/capabilities")
+        .filter(|caps| caps.is_object())
+        .map(Raw::of)
+}
+
 /// The `initialize` answer for `id`, at `revision`, from the discovery answer's bytes: `None` when
 /// that answer is not a result.
 pub(crate) fn initialize_answer(
     id: &crate::raw::Raw,
     discovery: &[u8],
     revision: Revision,
+    apps: &crate::apps::Profile,
 ) -> Option<Vec<u8>> {
     if !crate::codec::wire_json::valid(discovery) {
         return None;
     }
     let result = crate::codec::wire_json::at(discovery, "/result")?;
-    let result = adapt::initialize_result(result.of(discovery), revision);
+    let result = adapt::initialize_result(result.of(discovery), revision, apps);
     Some(busbar_contract::jsonrpc::result_bytes(
         id.as_bytes(),
         result.as_bytes(),

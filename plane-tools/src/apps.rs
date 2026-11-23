@@ -126,7 +126,8 @@ impl AppsCfg {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub(crate) struct Profile(pub BTreeSet<Cow<'static, str>>);
 
 /// `{"extensions": {EXTENSION: {"mimeTypes": [..]}}}` (members in key order).
@@ -198,6 +199,19 @@ impl Profile {
         }
         Self(kept)
     }
+    /// The types this host and at least one configured Apps member have in common.
+    pub(crate) fn negotiate<'a>(
+        capabilities: Option<&Raw>,
+        members: impl Iterator<Item = &'a AppsCfg>,
+    ) -> Self {
+        let offered = Self::parse(capabilities).unwrap_or_default();
+        let mut negotiated = Self::default();
+        for cfg in members {
+            negotiated.0.extend(offered.effective(cfg).0);
+        }
+        negotiated
+    }
+
     pub(crate) fn enabled(&self) -> bool {
         self.0.contains(MIME)
     }
@@ -205,14 +219,22 @@ impl Profile {
         if self.0.is_empty() {
             return empty_object();
         }
-        let mut extensions = BTreeMap::new();
-        extensions.insert(
+        Raw::of(&Capabilities {
+            extensions: self.declarations(),
+        })
+    }
+
+    pub(crate) fn extensions(&self) -> Option<Raw> {
+        (!self.0.is_empty()).then(|| Raw::of(&self.declarations()))
+    }
+
+    fn declarations(&self) -> BTreeMap<&'static str, MimeTypes<'_>> {
+        BTreeMap::from([(
             EXTENSION,
             MimeTypes {
                 mime_types: &self.0,
             },
-        );
-        Raw::of(&Capabilities { extensions })
+        )])
     }
 }
 

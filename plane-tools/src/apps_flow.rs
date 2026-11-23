@@ -5,7 +5,8 @@
 //! published URI back to the member's own, the read relayed to the member, and the references a tool reply
 //! carries. The gateway is off unless a member's `apps.enabled` is set and the caller declared the extension.
 //!
-//! A published URI is `ui://busbar/<sha256 of (caller, catalogue generation, member, original)>`: derived,
+//! A published URI is a hash of the caller, catalogue generation, HTTP session, effective MIME profile,
+//! member, published tool and original URI: derived,
 //! never random, so a reply can name one without a lookup, and it reveals no principal, member or path. The
 //! mapping record (`app/<hash>`, the caller's scope) is what a `resources/read` of it is judged against: it is
 //! written when the URI is published, read back by the read, and a record of another generation is stale.
@@ -50,6 +51,74 @@ pub(crate) const RECORD_PREFIX: &str = "app/";
 /// How long a mapping record lives in the caller's scope.
 pub(crate) const RECORD_TTL_S: u64 = 3_600;
 
+/// The Apps profile accepted during initialization of an admitted HTTP session.
+#[derive(Debug)]
+pub(crate) struct Session {
+    id: String,
+    profile: Profile,
+}
+
+impl Session {
+    pub(crate) fn initialized(id: String, profile: &Profile) -> Option<Self> {
+        profile.enabled().then(|| Self {
+            id,
+            profile: profile.clone(),
+        })
+    }
+}
+
+/// The caller and catalogue on whose behalf this HTTP session publishes resources.
+#[derive(Clone, Copy)]
+pub(crate) struct Scope<'a> {
+    pub session: Option<&'a Session>,
+    pub principal: &'a str,
+    pub generation: u64,
+}
+
+impl Scope<'_> {
+    pub(crate) fn effective(self, cfg: &AppsCfg) -> Profile {
+        self.session
+            .map_or_else(Profile::default, |session| session.profile.effective(cfg))
+    }
+
+    /// Both publication and authorization use the same identity tuple, including the public tool name.
+    pub(crate) fn published(self, mapping: &Mapping, effective: &Profile) -> Option<String> {
+        let session = self.session.filter(|_| effective.enabled())?;
+        let tuple = crate::codec::json(&(
+            "mcp-apps-uri-v3",
+            self.principal,
+            self.generation,
+            &session.id,
+            &effective.0,
+            &mapping.server,
+            &mapping.tool,
+            &mapping.original,
+        ));
+        let mut uri = String::from(PUBLIC_PREFIX);
+        let _ = write!(
+            uri,
+            "{}",
+            crate::ask::Hex(busbar_contract::crypto::sha256(&tuple).as_ref())
+        );
+        Some(uri)
+    }
+
+    /// A loaded row is usable only for its current catalogue entry, app policy, and session.
+    pub(crate) fn matches(
+        self,
+        uri: &str,
+        mapping: &Mapping,
+        entry: &crate::catalogue::ToolEntry,
+        cfg: &AppsCfg,
+    ) -> bool {
+        mapping.generation == self.generation
+            && mapping.server == entry.server.as_ref()
+            && mapping.tool == entry.namespaced.as_ref()
+            && cfg.resources.contains_key(&mapping.original)
+            && self.published(mapping, &self.effective(cfg)).as_deref() == Some(uri)
+    }
+}
+
 /// One published URI's meaning, the record a read is judged against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Mapping {
@@ -62,33 +131,11 @@ pub(crate) struct Mapping {
     pub generation: u64,
 }
 
-/// The URI published for `original` of `server`, to `principal`, under `generation`.
-pub(crate) fn published(principal: &str, generation: u64, server: &str, original: &str) -> String {
-    // The tuple as a compact array: what a canonical tree of it was written as.
-    let tuple = crate::codec::json(&("mcp-apps-uri-v2", principal, generation, server, original));
-    let mut uri = String::from(PUBLIC_PREFIX);
-    // Writing to a String cannot fail.
-    let _ = write!(
-        uri,
-        "{}",
-        crate::ask::Hex(busbar_contract::crypto::sha256(&tuple).as_ref())
-    );
-    uri
-}
-
 /// The record key of a published URI; any other `ui://` URI (or malformed hash) names none.
 pub(crate) fn record_key(uri: &str) -> Option<String> {
     let hash = uri.strip_prefix(PUBLIC_PREFIX)?;
     (hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .then(|| format!("{RECORD_PREFIX}{hash}"))
-}
-
-/// What the caller declared in this request's `_meta`; absent or malformed is the empty profile (off).
-pub(crate) fn profile_of(params: Option<&Raw>) -> Profile {
-    let capabilities = params
-        .and_then(|p| member(p.as_bytes(), "_meta"))
-        .and_then(|m| member(m, crate::codec::META_CLIENT_CAPABILITIES));
-    Profile::parse(capabilities).unwrap_or_default()
 }
 
 /// A listed tool, as the catalogue and the member's registration hold it.
@@ -108,24 +155,22 @@ pub(crate) struct Rewritten {
 
 pub(crate) fn mapping_for(
     mappings: &mut Vec<(String, Mapping)>,
-    principal: &str,
-    generation: u64,
+    scope: Scope<'_>,
+    effective: &Profile,
     server: &str,
     tool: &str,
     original: &str,
 ) -> Option<String> {
-    let uri = published(principal, generation, server, original);
+    let mapping = Mapping {
+        server: crate::cold::text(server),
+        tool: crate::cold::text(tool),
+        original: crate::cold::text(original),
+        generation: scope.generation,
+    };
+    let uri = scope.published(&mapping, effective)?;
     let key = record_key(&uri)?;
     if !mappings.iter().any(|(k, _)| *k == key) {
-        mappings.push((
-            key,
-            Mapping {
-                server: server.to_owned(),
-                tool: tool.to_owned(),
-                original: original.to_owned(),
-                generation,
-            },
-        ));
+        mappings.push((key, mapping));
     }
     Some(uri)
 }
@@ -175,9 +220,7 @@ fn document(body: &[u8], what: &'static str) -> Result<Raw, String> {
 /// stripped when it did not. A tool of a member that is not enabled is left as it is.
 pub(crate) fn project_list<'x>(
     body: &[u8],
-    profile: &Profile,
-    principal: &str,
-    generation: u64,
+    scope: Scope<'_>,
     tool_of: impl Fn(&str) -> Option<Listed<'x>>,
 ) -> Result<Rewritten, String> {
     let wire = document(body, "Invalid Apps tool list")?;
@@ -191,14 +234,7 @@ pub(crate) fn project_list<'x>(
                 replaced.push(None);
                 return;
             }
-            match project_tool(
-                tool,
-                profile,
-                principal,
-                generation,
-                &tool_of,
-                &mut mappings,
-            ) {
+            match project_tool(tool, scope, &tool_of, &mut mappings) {
                 Ok(new) => replaced.push(new),
                 Err(why) => {
                     failed = Some(why);
@@ -229,9 +265,7 @@ pub(crate) fn project_list<'x>(
 /// One listed tool, rewritten: `None` when it is left as it is.
 fn project_tool<'x>(
     tool: &[u8],
-    profile: &Profile,
-    principal: &str,
-    generation: u64,
+    scope: Scope<'_>,
     tool_of: &impl Fn(&str) -> Option<Listed<'x>>,
     mappings: &mut Vec<(String, Mapping)>,
 ) -> Result<Option<Raw>, String> {
@@ -244,7 +278,8 @@ fn project_tool<'x>(
     let Some(meta) = member(tool, "_meta").filter(|m| is_object(m)) else {
         return Ok(None);
     };
-    if !profile.effective(listed.apps).enabled() {
+    let effective = scope.effective(listed.apps);
+    if !effective.enabled() {
         let meta = with(meta, &[("ui", None), ("ui/resourceUri", None)]);
         return Ok(Some(with(tool, &[("_meta", Some(meta.as_bytes()))])));
     }
@@ -253,15 +288,8 @@ fn project_tool<'x>(
     };
     let ui = match apps::resource_uri(&ui) {
         Some(original) => {
-            let uri = mapping_for(
-                mappings,
-                principal,
-                generation,
-                listed.server,
-                &name,
-                &original,
-            )
-            .ok_or("The Apps resource could not be published.")?;
+            let uri = mapping_for(mappings, scope, &effective, listed.server, &name, &original)
+                .ok_or("The Apps resource could not be published.")?;
             with(
                 ui.as_bytes(),
                 &[("resourceUri", Some(Raw::of(&uri).as_bytes()))],
@@ -283,8 +311,8 @@ fn publish_reference(
     server: &str,
     tool: &str,
     cfg: &AppsCfg,
-    principal: &str,
-    generation: u64,
+    scope: Scope<'_>,
+    effective: &Profile,
     mappings: &mut Vec<(String, Mapping)>,
 ) -> Result<Option<Raw>, String> {
     let Some(original) = text(uri).filter(|u| u.starts_with("ui://")) else {
@@ -293,7 +321,7 @@ fn publish_reference(
     if !cfg.resources.contains_key(&*original) {
         return Err("Unmapped UI reference in tool reply".into());
     }
-    let published = mapping_for(mappings, principal, generation, server, tool, &original)
+    let published = mapping_for(mappings, scope, effective, server, tool, &original)
         .ok_or("The Apps resource could not be published.")?;
     Ok(Some(Raw::of(&published)))
 }
@@ -314,10 +342,10 @@ pub(crate) fn rewrite_reply(
     server: &str,
     tool: &str,
     cfg: &AppsCfg,
-    enabled: bool,
-    principal: &str,
-    generation: u64,
+    scope: Scope<'_>,
 ) -> Result<Rewritten, String> {
+    let effective = scope.effective(cfg);
+    let enabled = effective.enabled();
     let wire = document(body, "Invalid Apps tool reply")?;
     let mut mappings = Vec::new();
     let Some(result) = member(wire.as_bytes(), "result").filter(|r| is_object(r)) else {
@@ -337,15 +365,8 @@ pub(crate) fn rewrite_reply(
             }
             let uri = member(meta, "ui").and_then(|ui| member(ui, "resourceUri").map(|u| (ui, u)));
             if let Some((ui, uri)) = uri {
-                let published = publish_reference(
-                    uri,
-                    server,
-                    tool,
-                    cfg,
-                    principal,
-                    generation,
-                    &mut mappings,
-                )?;
+                let published =
+                    publish_reference(uri, server, tool, cfg, scope, &effective, &mut mappings)?;
                 if let Some(published) = published {
                     let ui = with(ui, &[("resourceUri", Some(published.as_bytes()))]);
                     let meta = with(meta, &[("ui", Some(ui.as_bytes()))]);
@@ -369,27 +390,19 @@ pub(crate) fn rewrite_reply(
             }
             let rewritten = match member(item, "type").and_then(text).as_deref() {
                 Some("resource_link") => member(item, "uri").map(|uri| {
-                    publish_reference(uri, server, tool, cfg, principal, generation, &mut mappings)
+                    publish_reference(uri, server, tool, cfg, scope, &effective, &mut mappings)
                         .map(|new| new.map(|new| with(item, &[("uri", Some(new.as_bytes()))])))
                 }),
                 Some("resource") => member(item, "resource")
                     .and_then(|r| member(r, "uri").map(|uri| (r, uri)))
                     .map(|(resource, uri)| {
-                        publish_reference(
-                            uri,
-                            server,
-                            tool,
-                            cfg,
-                            principal,
-                            generation,
-                            &mut mappings,
-                        )
-                        .map(|new| {
-                            new.map(|new| {
-                                let resource = with(resource, &[("uri", Some(new.as_bytes()))]);
-                                with(item, &[("resource", Some(resource.as_bytes()))])
+                        publish_reference(uri, server, tool, cfg, scope, &effective, &mut mappings)
+                            .map(|new| {
+                                new.map(|new| {
+                                    let resource = with(resource, &[("uri", Some(new.as_bytes()))]);
+                                    with(item, &[("resource", Some(resource.as_bytes()))])
+                                })
                             })
-                        })
                     }),
                 _ => None,
             };

@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 use crate::answer::{complete_typed, TASKS_EXTENSION_ID};
-use crate::catalogue::{granted, Catalogue, ToolEntry};
+use crate::catalogue::{granted, ToolEntry};
 use crate::checks::{decode_sentinel, elements, member, text_member, text_of};
 use crate::client::jsonrpc::{self as wire, AdvertisedCaps, RpcOutcome};
 use crate::codec::wire_json::read_raw;
@@ -675,8 +675,8 @@ fn trust_answer(
 /// kernel's Approve said of it ([`Trust`], `trust.serves` over the tool's registration and trust
 /// key after the door's re-fetch sighted it), rendered by [`trust_answer`]. `params` is the
 /// request's `params` as the facade writes it, read in place.
-pub fn admit_trusted(
-    catalogue: &Catalogue,
+pub fn admit_trusted<'a>(
+    tool: impl FnOnce(&str) -> Option<&'a std::sync::Arc<ToolEntry>>,
     id: &impl Serialize,
     params: Option<&Raw>,
     header: &impl Fn(&str) -> Option<String>,
@@ -718,7 +718,7 @@ pub fn admit_trusted(
         .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
     let sent_digest = crate::ask::digest_written(&arguments);
 
-    let Some(entry) = catalogue.tool(name) else {
+    let Some(entry) = tool(name) else {
         return Admission::Refused(
             not_granted(id, name),
             Some(CallLine::asked(name, REASON_UNKNOWN_TOOL)),

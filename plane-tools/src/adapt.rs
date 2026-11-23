@@ -541,6 +541,8 @@ struct Capabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     completions: Option<Declared>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<Raw>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     logging: Option<Declared>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompts: Option<Group>,
@@ -578,9 +580,14 @@ enum ServerInfo<'a> {
 /// Builds the `initialize` result from the stateless discovery document's `result` (the bytes it
 /// is written as), for `revision`: only the capability groups the session revisions define and
 /// discovery declared (`tools`, `prompts`, `resources` with `subscribe`, `logging`, and from
-/// `2025-06-18` `completions`); no list-changed notifications are offered.
+/// `2025-06-18` `completions`), plus the negotiated HTTP Apps extension. List-changed
+/// notifications are disabled.
 #[must_use]
-pub fn initialize_result(discovery: &[u8], revision: Revision) -> Raw {
+pub(crate) fn initialize_result(
+    discovery: &[u8],
+    revision: Revision,
+    apps: &crate::apps::Profile,
+) -> Raw {
     let has = |group: &str| {
         crate::codec::wire_json::at(discovery, "/capabilities")
             .and_then(|caps| member(discovery, caps.start, group))
@@ -594,6 +601,7 @@ pub fn initialize_result(discovery: &[u8], revision: Revision) -> Raw {
     let declared = |name: &str| has(name).then_some(Declared {});
     let capabilities = Capabilities {
         completions: declared("completions").filter(|_| revision != Revision::R2024_11_05),
+        extensions: apps.extensions(),
         logging: declared("logging"),
         prompts: group("prompts"),
         resources: has("resources").then_some(ResourcesGroup {

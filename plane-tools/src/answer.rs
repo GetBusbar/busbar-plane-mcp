@@ -58,7 +58,7 @@ pub fn discover(
     id: &impl Serialize,
     admit: &impl Fn(&str, &str) -> bool,
 ) -> Vec<u8> {
-    discover_visible(catalogue, id, admit, |_| false)
+    discover_visible(catalogue, id, admit, |_| false, |_| false)
 }
 
 fn discover_visible(
@@ -66,13 +66,14 @@ fn discover_visible(
     id: &impl Serialize,
     admit: &impl Fn(&str, &str) -> bool,
     hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
+    app_sees: impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> Vec<u8> {
     let listed = catalogue.tools_for(admit);
     let tools = || {
         listed
             .iter()
             .copied()
-            .filter(|tool| !hidden(tool) && crate::apps::model_visible(tool.meta.as_ref(), true))
+            .filter(|tool| !hidden(tool) && tool.visible_to(&app_sees))
     };
     let prompts = catalogue.prompts_for(admit);
     let resources = catalogue.resources_for(admit);
@@ -273,6 +274,7 @@ pub fn answer(
     catalogue: &Catalogue,
     admit: &impl Fn(&str, &str) -> bool,
     hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
+    app_sees: impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> Answer {
     match disposition {
         Disposition::Refused(refusal) => Answer::refused(refusal),
@@ -283,7 +285,7 @@ pub fn answer(
         Disposition::Request { row, id, .. } => {
             let op = row.op;
             if op == OP_TOOLS_LIST {
-                Answer::ok(catalogue.tools_list(id, admit, hidden))
+                Answer::ok(catalogue.tools_list_seen(id, admit, hidden, app_sees))
             } else if op == OP_PROMPTS_LIST {
                 Answer::ok(catalogue.prompts_list(id, admit))
             } else if op == OP_RESOURCES_LIST {
@@ -313,7 +315,7 @@ pub fn answer(
             } else if op == OP_COMPLETION {
                 Answer::ok(complete_typed(id, &NO_COMPLETION))
             } else if op == OP_DISCOVER {
-                Answer::ok(discover_visible(catalogue, id, admit, hidden))
+                Answer::ok(discover_visible(catalogue, id, admit, hidden, app_sees))
             } else {
                 Answer::Far
             }

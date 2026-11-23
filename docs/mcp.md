@@ -251,8 +251,12 @@ tools:
 Each HTTP member may enable the [2026-01-26 Apps extension](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx)
 with `apps.enabled: true`. Set `upstream_credentials: connection` for Apps alongside the member's
 OAuth registration. Downstream clients negotiate `io.modelcontextprotocol/ui` in an HTTP
-session's `initialize` capabilities; stateless and line clients keep the model projection.
-The gateway advertises only configured types the client supports. Defaults are:
+session's `initialize` capabilities, including on the 2024-11-05 message address.
+Stateless and line clients keep the model projection. The HTTP `initialize` response
+advertises the MIME types shared by the client and enabled members. The gateway records
+that decision for the session and applies current member policy on each request. Older
+session records use the model projection. To negotiate Apps, open a new HTTP session or
+initialize again on an existing 2024-11-05 message address. Defaults are:
 
 ```yaml
 apps:
@@ -282,10 +286,12 @@ non-Apps tool hashes remain unchanged. The deprecated flat resource key is accep
 with the explicit compatibility setting; conflicting old/new resource identities fail.
 
 UI resource addresses are opaque, session-specific `ui://busbar/...` mappings. The same
-upstream URI on two members, users, capability profiles or approval generations remains
-separate. Dynamic reads use MCP `resources/read` through the member's governed per-user
-connection, recheck authorization after the response, and preserve HTML bytes and approved
-CSP/permissions. Resource policies admit exact HTTPS/WSS origins and supported permission
+upstream URI stays separate across members, users, sessions, effective MIME profiles,
+public tool names and approval generations. After a mapping format update, fetch its
+tool listing or tool reply again to obtain the current address. Dynamic reads use MCP
+`resources/read` through the member's governed per-user connection. The gateway checks
+grants and tool trust before forwarding and preserves HTML bytes and approved CSP and
+permissions. Resource policies admit exact HTTPS/WSS origins and supported permission
 names; drift, unsupported MIME, invalid base64, non-UTF-8 or oversized content is refused.
 Resources without a content pin carry `_meta["io.busbar/mutable"]: true`. UI-only resources
 are discovered through tool metadata and may be omitted from `resources/list`.

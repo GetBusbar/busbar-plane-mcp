@@ -114,7 +114,7 @@ fn the_argument_guard_releases_its_working_text_with_the_call() {
             "nested": {"target": "http://public.example/x", "peer": "https://[2001:db8::1]:8443/"}
         }}));
         let admission = crate::call::admit_trusted(
-            &catalogue,
+            |name| catalogue.tool_seen(name, |_| false),
             &json!(7),
             Some(&params),
             &|_: &str| None,

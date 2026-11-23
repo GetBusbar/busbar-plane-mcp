@@ -274,6 +274,55 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
     assert_eq!(listed(false, false), vec!["fs_read"]);
     assert_eq!(listed(true, false), vec!["fs_dash", "fs_read"]);
     assert_eq!(listed(true, true), vec!["fs_read"]);
+    let call_params = crate::raw::Raw::of(&json!({"name": "fs_dash", "arguments": {}}));
+    for app_sees in [false, true] {
+        let params = crate::raw::Raw::empty_object();
+        let discovery_op =
+            crate::tool_ops::method_row_for("server/discover").expect("discovery operation");
+        let discovery = crate::tool_arrival::Disposition::Request {
+            row: discovery_op,
+            id: crate::raw::Raw::of(&1),
+        };
+        let crate::answer::Answer::Here { body, .. } = crate::answer::answer(
+            &discovery,
+            Some(&params),
+            &c,
+            &everyone,
+            |_| false,
+            |_| app_sees,
+        ) else {
+            panic!("discovery is answered locally");
+        };
+        let doc = read(body);
+        assert_eq!(
+            doc["result"]["counts"]["tools"],
+            json!(listed(app_sees, false).len())
+        );
+
+        let mut checked = false;
+        let call = crate::call::admit_trusted(
+            |name| c.tool_seen(name, |_| app_sees),
+            &1,
+            Some(&call_params),
+            &|_| None,
+            &everyone,
+            &mut |_| {
+                checked = true;
+                crate::call::Trust::Verdict(u64::from(busbar_plugin_abi::plane::DISTRUST_NONE))
+            },
+            &mut |_, _| crate::ask::AskDecision::Proceed,
+        );
+        assert_eq!(checked, app_sees);
+        if app_sees {
+            assert!(matches!(call, crate::call::Admission::Go(_)));
+        } else {
+            let crate::call::Admission::Refused(refusal, _) = call else {
+                panic!("app-only tool is hidden");
+            };
+            assert_eq!(refusal.status, 404);
+        }
+    }
+
     assert_eq!(
         names(
             &read(c.tools_list(&json!(1), &everyone, |_| false)),
