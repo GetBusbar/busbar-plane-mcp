@@ -2216,3 +2216,46 @@ fn output_gate_tool_result_is_stated() {
     assert_eq!(error["error"]["data"]["reason"], "hook_rejected");
     flight.end(&mut core);
 }
+
+/// A gated line must never turn input_required into an out-of-band ask.
+#[test]
+fn output_gate_input_required_cannot_emit_on_the_carrier() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("output-line");
+    let who = identity("alice");
+    let heads = headers();
+    let req = PlaneIn {
+        route: ROUTE_LINE,
+        flags: p::RQ_OUTPUT,
+        auth: AUTH_PRINCIPAL,
+        method: "POST",
+        path: "/mcp",
+        query: "",
+        headers: &heads,
+        identity: &who,
+        request_id: 17,
+        carrier: 7,
+        work: "",
+        ticket_record: &[],
+    };
+    let body = tools_call(
+        "fs_confirm",
+        json!({}),
+        json!({}),
+        json!({"elicitation": {}}),
+    );
+    let mut told = Told::default();
+    let mut session = node
+        .request(&req, &body, &mut |out| told.take(out))
+        .unwrap();
+    core.settle(&*node, &mut session, "alice", &mut told);
+    assert_eq!(told.emitted.len(), 0);
+    assert!(!told.detached);
+    assert!(told.ended);
+    assert!(told.cut);
+    let error = told.json();
+    assert_eq!(error["id"], 1);
+    assert_eq!(error["error"]["data"]["reason"], "hook_rejected");
+    node.end(session, &mut |_| {}).unwrap();
+}
