@@ -137,3 +137,62 @@ fn member_schema_states_cores_tls_grammar() {
         "mtls presenting core's tls.client_identity"
     );
 }
+
+#[test]
+fn configured_schema_envelopes_agree_with_the_published_settings_schema() {
+    let tool = schema_at("#/$defs/tool");
+    for (field, value, accepted) in [
+        ("input_schema", json!(null), true),
+        ("input_schema", json!({"properties": {"path": true}}), true),
+        ("input_schema", json!({"type": "array"}), false),
+        ("input_schema", json!({"type": null}), false),
+        ("input_schema", json!({"type": ["object"]}), false),
+        ("output_schema", json!({"type": ["array", "string"]}), true),
+        ("output_schema", json!({"type": 42}), false),
+        ("output_schema", json!({"type": "list"}), false),
+        ("output_schema", json!({"type": []}), false),
+        (
+            "output_schema",
+            json!({"type": ["number", "number"]}),
+            false,
+        ),
+        (
+            "output_schema",
+            json!({"$ref":"#/$defs/result","$defs":{"result":{}}}),
+            true,
+        ),
+    ] {
+        let allow = json!({field: value});
+        assert_eq!(accepts(&tool, &allow), accepted, "{allow}");
+        let mut registration = server();
+        registration["tools_allow"] = json!({"read": allow});
+        let wire = json::to_vec(&json!({"s": registration})).unwrap();
+        assert_eq!(
+            crate::statement::test_support::read_tools_section(&wire).is_ok(),
+            accepted,
+            "{allow}"
+        );
+    }
+    for field in ["input_schema", "output_schema"] {
+        for value in [
+            json!(true),
+            json!([]),
+            json!("object"),
+            json!({"$schema": 4}),
+            json!({"properties": []}),
+            json!({"properties": {"name": 5}}),
+            json!({"required": [17]}),
+        ] {
+            let allow = json!({field: value});
+            assert!(!accepts(&tool, &allow), "{allow}");
+            let mut registration = server();
+            registration["tools_allow"] = json!({"read": allow});
+            let wire = json::to_vec(&json!({"s": registration})).unwrap();
+            let error = crate::statement::test_support::read_tools_section(&wire).unwrap_err();
+            assert!(
+                error.contains(&format!("tools_allow.read.{field}")),
+                "{error}"
+            );
+        }
+    }
+}

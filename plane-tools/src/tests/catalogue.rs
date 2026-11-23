@@ -81,6 +81,78 @@ fn the_whole_catalogue_is_listed_under_published_names_pending_included() {
     assert_eq!(c.tool("file_stat").map(|t| t.tool.as_str()), Some("stat"));
 }
 
+#[test]
+fn configured_schemas_are_published_for_the_negotiated_revision() {
+    let input = json!({"properties": {"yes": true, "no": false}, "required": ["yes"]});
+    let outputs = [
+        json!({"type": "object", "properties": {"yes": true}}),
+        json!({"type": "array"}),
+        json!({"oneOf": [{"type": "number"}, {"type": "string"}]}),
+    ];
+    for output in outputs {
+        let section = json!({"fs": {"url": "https://mcp.example/fs", "pin": {"mechanism":"unpinned"},
+            "tools_allow": {"read": {"input_schema": input, "output_schema": output}}}});
+        let catalogue = catalogue(1, &crate::codec::json(&section));
+        let mut normalized = input.clone();
+        normalized["type"] = json!("object");
+        let entry = catalogue.tool("fs_read").unwrap();
+        assert_eq!(
+            busbar_contract::json::parse::<Value>(entry.guarded_schema()).unwrap(),
+            normalized
+        );
+        for &revision in crate::revision::ALL {
+            let listing =
+                read(catalogue.tools_list_seen(&1, revision, &everyone, |_| false, |_| false));
+            let tool = &listing["result"]["tools"][0];
+            let mut expected = normalized.clone();
+            if revision.has_sessions() {
+                expected["properties"] = json!({"yes": {}, "no": {"not": {}}});
+            }
+            assert_eq!(tool["inputSchema"], expected, "{revision:?}");
+            match revision {
+                Revision::R2026_07_28 => assert_eq!(tool["outputSchema"], output),
+                Revision::R2025_06_18 | Revision::R2025_11_25 if output["type"] == "object" => {
+                    assert_eq!(
+                        tool["outputSchema"],
+                        json!({"type": "object", "properties": {"yes": {}}})
+                    );
+                }
+                _ => assert!(tool.get("outputSchema").is_none(), "{revision:?}"),
+            }
+        }
+    }
+}
+
+/// This stored park carries the v1 digest from before input schemas gained a root type at publication.
+#[test]
+fn a_stored_operator_park_still_matches_its_configured_schema() {
+    let bytes = br#"{"digest":"","operator_v1":{"binding":{"contract_digest":"d4be11a62f21b3130da8691ef0ad47ffb3b49c4c669ed0c7df69c12881a5fb38","server":"fs","tool":"read"},"params":{"name":"fs_read","arguments":{}}},"relay":null,"requests":[["where",{"method":"roots/list","params":{}}]],"round":0}"#;
+    let binding = crate::tool_tasks::Park::read(bytes)
+        .unwrap()
+        .operator
+        .unwrap();
+    let mut section = json!({"fs":{"url":"https://mcp.example/fs","pin":{"mechanism":"unpinned"},
+        "tools_allow":{"read":{"schema_hash":"sha256:aa","input_schema":{"properties":{"path":{"type":"string"}}},
+        "task_support":"required","task_ask_caller":[{"where":{"method":"roots/list","params":{}}}]}}}});
+    let unchanged = catalogue(1, &crate::codec::json(&section));
+    let entry = unchanged.tool("fs_read").unwrap();
+    assert!(binding.matches(entry, 1));
+    assert_eq!(
+        crate::tool_tasks::OperatorBinding::capture(entry, 1).as_ref(),
+        Some(binding.as_ref())
+    );
+
+    // An explicit root type is a different configured v1 contract even though its wire schema is identical.
+    section["fs"]["tools_allow"]["read"]["input_schema"]["type"] = json!("object");
+    let changed = catalogue(2, &crate::codec::json(&section));
+    let explicit = changed.tool("fs_read").unwrap();
+    assert_eq!(
+        entry.render(Revision::R2026_07_28),
+        explicit.render(Revision::R2026_07_28)
+    );
+    assert!(!binding.matches(explicit, 1));
+}
+
 /// Every listing is a complete, cacheable result: the id echoed, `resultType`, and both hints.
 #[test]
 fn every_listing_is_a_complete_cacheable_result() {
@@ -263,6 +335,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
         names(
             &read(c.tools_list_seen(
                 &json!(1),
+                Revision::R2026_07_28,
                 &everyone,
                 |t: &ToolEntry| hide_dash && t.tool == "dash",
                 |_: &ToolEntry| app_sees,
@@ -285,6 +358,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
         };
         let crate::answer::Answer::Here { body, .. } = crate::answer::answer(
             &discovery,
+            Revision::R2026_07_28,
             Some(&params),
             &c,
             &everyone,

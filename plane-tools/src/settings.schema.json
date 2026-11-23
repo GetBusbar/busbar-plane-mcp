@@ -979,6 +979,26 @@
         }
       ]
     },
+    "tool_schema_type": {
+      "enum": ["null", "boolean", "object", "array", "number", "string", "integer"]
+    },
+    "tool_schema": {
+      "type": ["object", "null"],
+      "properties": {
+        "$schema": { "type": "string" },
+        "type": {
+          "anyOf": [
+            { "$ref": "#/$defs/tool_schema_type" },
+            { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/tool_schema_type" } }
+          ]
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": { "type": ["object", "boolean"] }
+        },
+        "required": { "type": "array", "items": { "type": "string" } }
+      }
+    },
     "tool": {
       "type": "object",
       "properties": {
@@ -1003,10 +1023,13 @@
           ]
         },
         "input_schema": {
-          "description": "Operator-approved tool input JSON Schema; schema annotations are also validated by the lifecycle."
+          "$ref": "#/$defs/tool_schema",
+          "properties": { "type": { "const": "object" } },
+          "description": "Approved input JSON Schema. A missing root type is published as object. The lifecycle also validates parameter-header annotations."
         },
         "output_schema": {
-          "description": "Opaque operator-supplied output JSON Schema."
+          "$ref": "#/$defs/tool_schema",
+          "description": "Operator-supplied output JSON Schema. Both 2025 revisions publish only object-typed output schemas. The 2024 revision omits outputSchema."
         },
         "publish_as": {
           "anyOf": [

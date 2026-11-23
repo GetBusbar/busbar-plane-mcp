@@ -270,6 +270,7 @@ const NO_COMPLETION: CompletionResult = CompletionResult {
 /// `hidden` is the kernel's trust verdict for a listed tool: `true` hides it.
 pub fn answer(
     disposition: &Disposition,
+    revision: crate::revision::Revision,
     params: Option<&Raw>,
     catalogue: &Catalogue,
     admit: &impl Fn(&str, &str) -> bool,
@@ -285,7 +286,7 @@ pub fn answer(
         Disposition::Request { row, id, .. } => {
             let op = row.op;
             if op == OP_TOOLS_LIST {
-                Answer::ok(catalogue.tools_list_seen(id, admit, hidden, app_sees))
+                Answer::ok(catalogue.tools_list_seen(id, revision, admit, hidden, app_sees))
             } else if op == OP_PROMPTS_LIST {
                 Answer::ok(catalogue.prompts_list(id, admit))
             } else if op == OP_RESOURCES_LIST {

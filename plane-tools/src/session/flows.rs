@@ -703,6 +703,7 @@ impl Mcp {
                 s.refuse(out, &refusal)
             }
             Step::Dispatch(value) => {
+                s.revision = rec.revision();
                 s.serve(legacy);
                 s.apps_session = rec.apps_session(ses_id(s));
                 let mut value = *value;

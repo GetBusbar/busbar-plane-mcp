@@ -482,7 +482,7 @@ pub struct Call {
     pub(crate) original: Option<crate::raw::Raw>,
     /// The live ask round this request is the retry of.
     pub(crate) live_round: u32,
-    /// The session revision the carrier negotiated, which this request's answer is lowered into.
+    /// The negotiated downstream revision for line and HTTP session requests.
     pub(crate) revision: Option<crate::revision::Revision>,
     /// The subscription this session is, on HTTP.
     pub(crate) listen: Option<crate::listen_flow::ListenCall>,
@@ -3134,6 +3134,7 @@ impl Mcp {
             };
             let answered = answer(
                 &disposition,
+                s.revision.unwrap_or(crate::revision::Revision::R2026_07_28),
                 s.params.as_ref(),
                 &self.catalogue,
                 &admit,
