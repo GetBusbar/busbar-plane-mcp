@@ -27,9 +27,8 @@ arm_off="$(
   h2-oracle:
     limits:
       - { budget: 1000000, per: day }" >/dev/null 2>&1 || { echo "boot-failed"; exit 0; }
-    read -r kid tok <<<"$(h2_mint h2-oracle)"
-    [ -n "$tok" ] || { echo "mint-failed"; exit 0; }
-    bound="$(h2_bind "$tok")"
+    read -r kid bound <<<"$(h2_mint h2-oracle)"
+    [ -n "$bound" ] || { echo "mint-failed"; exit 0; }
     read -r st _ <<<"$(h2_call "$bound" "billing-off")"
     printf "%s %s\n" "$st" "$(h2_usage_field "$kid" spend_cents)"
   ' _ "$here" "${WORK_ROOT}/off"
@@ -48,9 +47,8 @@ arm_on="$(
   h2-oracle:
     limits:
       - { budget: 1000000, per: day }" >/dev/null 2>&1 || { echo "boot-failed"; exit 0; }
-    read -r kid tok <<<"$(h2_mint h2-oracle)"
-    [ -n "$tok" ] || { echo "mint-failed"; exit 0; }
-    bound="$(h2_bind "$tok")"
+    read -r kid bound <<<"$(h2_mint h2-oracle)"
+    [ -n "$bound" ] || { echo "mint-failed"; exit 0; }
     read -r st _ <<<"$(h2_call "$bound" "billing-on-unpriced")"
     [ "$st" = 200 ] || { echo "call-failed $st"; exit 0; }
     usage_status="$(curl -sS -m 10 -o "$work/usage.json" -w "%{http_code}" \

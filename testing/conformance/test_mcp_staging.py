@@ -88,27 +88,53 @@ class McpStaging(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("built binary missing", result.stderr)
 
-    def fixture(self, extra=""):
+    def fixture(self, extra="", *, legacy=False):
         checkout = self.base / "core"
         manifest = checkout / "dist/default/Cargo.toml"
         manifest.parent.mkdir(parents=True)
-        manifest.write_text(
+        legacy_manifest = (
             '[package.metadata.busbar.linked-entry]\n'
             'plane-mcp-door = "busbar_plane_tools::plane_door"\n'
             '[package.metadata.busbar.linked-declares]\n'
             'plane-mcp-door = "busbar_plane_tools::DECLARES"\n'
             '[workspace.dependencies]\n'
             f'busbar-plane-tools = {{git = "{SOURCE}", rev = "pinned"}}\n'
-            + extra
         )
+        pinned_manifest = (
+            '[dependencies]\nbusbar-plane-mcp = { workspace = true }\n'
+            '[dev-dependencies]\nbusbar-plane-mcp = { workspace = true }\n'
+            '[package.metadata.busbar.linked]\nplane-mcp-door = "busbar-plane-mcp"\n'
+            '[package.metadata.busbar.linked-axes]\nplane-mcp-door = "min3-images"\n'
+            '[package.metadata.busbar.linked-entry]\nplane-mcp-door = "busbar_plane_mcp"\n'
+            '[workspace.dependencies]\n'
+            'busbar-plane-mcp = { git = "https://github.com/GetBusbar/busbar-plane-mcp", '
+            'rev = "5d214fe67fe3888e42e3b983863e189aa66120eb" }\n'
+        )
+        manifest.write_text((legacy_manifest if legacy else pinned_manifest) + extra)
         plane = self.base / "original candidate" / "plane-tools"
         (plane / "src").mkdir(parents=True)
+        (plane / "Cargo.toml").write_text('[package]\nname = "busbar-plane-tools"\n')
         (plane / "src/lib.rs").write_text("pub use plane_door::door;\n")
         (plane / "declares.json").write_text("{}\n")
         return checkout, manifest, plane
 
-    def test_composition_persists_original_candidate_patch_without_changing_core(self):
+    def test_composition_retains_pinned_min3_alias_for_the_candidate(self):
         checkout, original, plane = self.fixture()
+        before = original.read_bytes()
+        result = subprocess.run(
+            ["bash", str(COMPOSE), str(checkout), str(plane), str(self.base / "staged")],
+            check=True, text=True, capture_output=True,
+        )
+        staged = tomllib.loads(Path(result.stdout.strip()).read_text())
+        expected = tomllib.loads(before.decode())
+        expected["workspace"]["dependencies"]["busbar-plane-mcp"] = {
+            "package": "busbar-plane-tools", "path": str(plane),
+        }
+        self.assertEqual(staged, expected)
+        self.assertEqual(original.read_bytes(), before)
+
+    def test_composition_persists_original_candidate_patch_without_changing_core(self):
+        checkout, original, plane = self.fixture(legacy=True)
         before = original.read_bytes()
         result = subprocess.run(
             ["bash", str(COMPOSE), str(checkout), str(plane), str(self.base / "staged")],
@@ -125,7 +151,7 @@ class McpStaging(unittest.TestCase):
                       staged["package"]["metadata"]["busbar"]["linked-declares"]["plane-mcp-door"])
 
     def test_composition_refuses_an_existing_patch_instead_of_overriding_it(self):
-        checkout, _, plane = self.fixture(f'\n[patch."{SOURCE}"]\nother = {{path = "elsewhere"}}\n')
+        checkout, _, plane = self.fixture(f'\n[patch."{SOURCE}"]\nother = {{path = "elsewhere"}}\n', legacy=True)
         result = subprocess.run(
             ["bash", str(COMPOSE), str(checkout), str(plane), str(self.base / "staged")],
             text=True, capture_output=True,
