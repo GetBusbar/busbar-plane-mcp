@@ -201,6 +201,9 @@ auth:
   signing_key: { file: $dir/signing.key }
 tools:
   canonical_uri: "$(subject_canonical_uri "$mcp_port")"
+  # The suite sends its endpoint's origin in the valid DNS-rebinding probe.
+  # Admit only this boot's held suite listener; the shim preserves Origin.
+  allowed_origins: ["http://127.0.0.1:$mcp_port"]
   authorization_servers:
     - "http://127.0.0.1:$admin_port"
   scopes_supported: ["mcp:tools:list", "mcp:tools:call"]
