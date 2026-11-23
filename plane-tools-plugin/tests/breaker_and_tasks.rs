@@ -1242,12 +1242,18 @@ fn terminal_write_refusal_is_reported_separately_from_the_task_ack() {
         find_str(&before.json(), "status").as_deref(),
         Some("working")
     );
-    core.records
-        .remove(&(
-            "alice".to_owned(),
-            format!("task/{task}/lease").into_bytes(),
-        ))
-        .expect("the runner's lease");
+    let state = &core.records[&("alice".to_owned(), format!("task/{task}").into_bytes())];
+    let nonce = std::str::from_utf8(state)
+        .expect("working header")
+        .strip_prefix("v2.")
+        .and_then(|v| v.split('.').next())
+        .expect("incarnation");
+    let lease = (
+        "alice".to_owned(),
+        format!("task/{task}/v2/{nonce}/lease").into_bytes(),
+    );
+    assert_eq!(core.records.get(&lease), Some(state));
+    core.records.remove(&lease).expect("the runner's lease");
     core.refuse_next_commit = true;
     let refused = one(&mut core, &node, "alice", &get, None);
     assert_eq!(refused.status, Some(503));

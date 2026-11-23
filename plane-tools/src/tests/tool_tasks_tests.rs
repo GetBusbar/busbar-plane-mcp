@@ -560,6 +560,99 @@ fn the_largest_update_fits_one_commit() {
     assert_eq!(partial.answers().get(&"k0"), Some(json!(0)));
 }
 
+#[test]
+fn versioned_operator_parks_preserve_opaque_configured_parameters() {
+    for params in [json!(7), json!(["choice"]), json!(null)] {
+        let ask = CallerAsk::from_config(
+            "question",
+            &AskEntryCfg {
+                method: "elicitation/create".into(),
+                params: Some(params.clone()),
+            },
+        );
+        let park = Park::asks(
+            0,
+            vec![ask],
+            raw(json!({"name":"read"})),
+            operator_binding(),
+        );
+        let local = Task::new(
+            ID,
+            State::new_active(T0, [3; 16]),
+            Meta {
+                created_ms: T0,
+                digest: "test".into(),
+            },
+        );
+        let bundle = ParkBundle::encode(&park, None).expect("configured operator document");
+        let parked = local.parked(T0, park, bundle).expect("park");
+        let mut ops = Recorder::default();
+        parked.publish_start(&mut ops).expect("start");
+        let mut store = Store::default();
+        assert!(store.commit(&ops.0));
+        let mut read = ParkRead::new(parked).expect("versioned park");
+        let keys = read.keys().map(String::from).collect::<Vec<_>>();
+        for (index, key) in keys.iter().enumerate() {
+            read.hit(index, key.as_bytes(), &store.records[key]);
+        }
+        let held = read.finish().expect("complete document").remaining();
+        assert_eq!(held[0].1.tree()["params"], params);
+    }
+}
+
+#[test]
+fn versioned_progress_advances_at_equal_wall_time_and_stops_at_the_last_generation() {
+    let state = State::new_active(T0, [7; 16]);
+    let local = Task::new(
+        ID,
+        state,
+        Meta {
+            created_ms: T0,
+            digest: "test".into(),
+        },
+    );
+    let park = Park::asks(
+        0,
+        vec![elicitation("first"), elicitation("second")],
+        raw(json!({"name":"read"})),
+        operator_binding(),
+    );
+    let bundle = ParkBundle::encode(&park, None).expect("two questions");
+    let mut parked = local.parked(T0, park, bundle).expect("park");
+    let mut store = Store::default();
+    let mut start = Recorder::default();
+    parked.publish_start(&mut start).expect("start");
+    assert!(store.commit(&start.0));
+    let mut first = Recorder::default();
+    assert!(matches!(
+        parked.progress(&mut first, &raw(json!({"first":1})), T0),
+        Ok(Progress::Partial)
+    ));
+    assert!(store.commit(&first.0));
+    assert!(!store.commit(&first.0));
+    let saved = State::read(&store.records[&prefix(ID)]).expect("versioned state");
+    assert_eq!(saved.at_ms, T0);
+    assert_eq!(saved.gen, 1);
+    assert_ne!(saved, parked.state);
+
+    parked.state.gen = u64::MAX;
+    parked.raw = parked.state.bytes();
+    let mut final_round = Recorder::default();
+    assert!(matches!(
+        parked.progress(&mut final_round, &raw(json!({"first":1,"second":2})), T0),
+        Ok(Progress::Unavailable)
+    ));
+    assert!(final_round.0.is_empty());
+    parked.state.active = None;
+    parked.raw = parked.state.bytes();
+    assert!(parked.prepare_legacy([9; 16], None));
+    assert!(matches!(
+        parked.progress(&mut final_round, &raw(json!({"first":1,"second":2})), T0),
+        Ok(Progress::Unavailable)
+    ));
+    assert!(final_round.0.is_empty());
+}
+
 /// The CreateTaskResult is FLAT and carries none of the DetailedTask-only members.
 #[test]
 fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
@@ -638,6 +731,7 @@ fn the_state_and_meta_records_round_trip_and_anything_else_reads_as_none() {
         gen: 3,
         at_ms: T0,
         chunks: 7,
+        active: None,
     };
     assert_eq!(State::read(&state.bytes()), Some(state));
     assert!(State::read(b"working.1.2").is_none());
