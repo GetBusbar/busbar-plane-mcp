@@ -80,8 +80,9 @@ if (process.argv[2] === '--selftest') {
 
 // `--registration <url>`: the operator's approval of everything the upstream serves, as the
 // `tools_allow:` entries of one registration (YAML flow mappings, indented under `tools_allow:`):
-// each tool published under its own name, approved at its served digest, with the upstream's own
-// description, input schema and output schema, verbatim.
+// each tool published under its own name, with the upstream's own description, input schema and
+// output schema, verbatim. Its approval is core's (`trust.tools.<server>.items.<tool>`), written from
+// the plain mode's `<tool> <digest>` lines: a current registration's `schema_hash` approves nothing.
 const registration = process.argv[2] === '--registration';
 const url = registration ? process.argv[3] : process.argv[2];
 if (!url) {
@@ -144,7 +145,6 @@ for (const t of tools) {
   if (registration) {
     const entry = {
       publish_as: t.name,
-      schema_hash: toolDigest(t.name, t.description ?? '', t.inputSchema ?? {}),
     };
     if (t.description !== undefined) entry.description = t.description;
     if (t.inputSchema !== undefined) entry.input_schema = t.inputSchema;
