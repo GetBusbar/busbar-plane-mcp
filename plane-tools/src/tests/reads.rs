@@ -16,7 +16,9 @@ const SECTION: &[u8] = br#"{
       "greet": {"description": "Greets.", "template": "Hello {who}<script>x</script> {missing}"},
       "typed": {"messages": [
         {"role": "assistant", "content": {"type": "text", "text": "Hi {who}"}},
-        {"content": {"type": "image", "data": "aGk=", "mime_type": "image/png"}}
+        {"content": {"type": "image", "data": "aGk=", "mime_type": "image/png"}},
+        {"content": {"type": "resource", "resource": {"uri": "file:///note/{who}"}}},
+        {"content": {"type": "resource", "resource": {"uri": "file:///data", "blob": "aGk="}}}
       ]}
     },
     "resources_allow": {"file:///shared": {"text": "fs copy"}},
@@ -103,7 +105,9 @@ fn a_typed_prompt_renders_each_message_and_leaves_media_untouched() {
         v["result"]["messages"],
         json!([
             {"role": "assistant", "content": {"type": "text", "text": "Hi Ann"}},
-            {"role": "user", "content": {"type": "image", "data": "aGk=", "mimeType": "image/png"}}
+            {"role": "user", "content": {"type": "image", "data": "aGk=", "mimeType": "image/png"}},
+            {"role": "user", "content": {"type": "resource", "resource": {"uri": "file:///note/Ann", "text": ""}}},
+            {"role": "user", "content": {"type": "resource", "resource": {"uri": "file:///data", "blob": "aGk="}}}
         ])
     );
     assert!(v["result"].get("description").is_none());
