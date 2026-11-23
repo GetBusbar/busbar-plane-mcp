@@ -73,6 +73,15 @@ fn a_line_answers_busbar_only_under_an_id_busbar_minted() {
 }
 
 #[test]
+fn an_ask_id_requires_the_minted_decimal_spelling() {
+    assert_eq!(ask_of(&json!("busbar:42")), Some(42));
+    assert_eq!(ask_of(&json!("busbar:0")), Some(0));
+    assert_eq!(ask_of(&json!("busbar:042")), None);
+    assert_eq!(ask_of(&json!("busbar:00")), None);
+    assert_eq!(ask_of(&json!("busbar:+42")), None);
+}
+
+#[test]
 fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_the_state() {
     let original = json!({
         "jsonrpc": "2.0", "id": "call-0", "method": "prompts/get",

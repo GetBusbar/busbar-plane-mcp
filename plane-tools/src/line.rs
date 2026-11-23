@@ -196,7 +196,11 @@ pub enum Reply {
 
 /// The ask number busbar spelled into an id it minted.
 fn ask_of(id: &Value) -> Option<u64> {
-    id.as_str()?.strip_prefix(ASK_ID_PREFIX)?.parse().ok()
+    let suffix = id.as_str()?.strip_prefix(ASK_ID_PREFIX)?;
+    match suffix.as_bytes() {
+        b"0" | [b'1'..=b'9', ..] => suffix.parse().ok(),
+        _ => None,
+    }
 }
 
 /// Whether a line answers one of busbar's own requests, and which: a JSON-RPC RESPONSE (no
