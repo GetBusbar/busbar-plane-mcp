@@ -1209,6 +1209,44 @@ fn every_advertised_tool_name_fits_the_existing_call_limit() {
 }
 
 #[test]
+fn advertised_reads_fit_the_existing_selector_limit() {
+    let max = crate::reads::MAX_READ_SELECTOR_BYTES;
+    let prefix = "file:///";
+    for length in [max, max + 1] {
+        let prompt = format!("{}é", "p".repeat(length - "fs_".len() - "é".len()));
+        let uri = format!("{prefix}{}", "r".repeat(length - prefix.len()));
+        let template = format!(
+            "{prefix}{}{{parameter}}",
+            "t".repeat(length - prefix.len() - 1)
+        );
+        for (family, key, allow, method) in [
+            ("prompts_allow", prompt, json!({}), "prompts/get"),
+            (
+                "resources_allow",
+                uri,
+                json!({"name": "n".repeat(max + 1)}),
+                "resources/read",
+            ),
+            (
+                "resource_templates_allow",
+                template,
+                json!({"text": "Note {parameter}"}),
+                "resources/read",
+            ),
+        ] {
+            let section = json!({"fs": {"url": "https://mcp.example/rpc", "pin": {"mechanism": "unpinned"}, (family): {(key): allow}}});
+            let result = door_validate(&section);
+            if length == max {
+                result.expect("selector at the byte limit is readable");
+            } else {
+                let error = result.expect_err("selector past the byte limit is unreachable");
+                assert!(error.contains(family) && error.contains(method), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_uri_template_rejects_unmatched_closing_braces_in_every_literal_segment() {
     for template in [
         "file:///a}b/{name}",
