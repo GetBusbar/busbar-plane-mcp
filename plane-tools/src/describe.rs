@@ -248,10 +248,10 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // connection is core's too (`connect`): the plane asks for no list of the members bound to one.
     d.upstream_path("/servers/*").public_url_path("/public_url");
     // Command environment references belong to core's registration settings after migration.
-    // The one upstream dialect word: a `providers:` entry with `protocol: mcp` is this plane's, and an entry
+    // The one provider protocol word: a `providers:` entry with `protocol: mcp` is this plane's, and an entry
     // stating no protocol is taken by it (a single-word plane). The plane names no auth concept: the entry's
-    // `auth` is core's (ARCH-X02), so no credential presentation row is declared.
-    d.item_text(tag::D_DIALECT, UPSTREAM_DIALECT);
+    // `auth` is core's (ARCH-X02), and no MCP entry is keyed, so the plane fills no outbound binding.
+    d.item_text(tag::D_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL);
     d.item_text(tag::D_OUTPUT_CONTENT_TYPE, crate::output::CONTENT_TYPE);
     for (unit, class) in [
         (plane::UNIT_COUNT, "tool_calls"),
@@ -295,8 +295,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
 }
 
-/// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
-pub(crate) const UPSTREAM_DIALECT: &str = "mcp";
+/// `D_PROVIDER_PROTOCOL`: the one provider-entry `protocol` word this plane serves, the word a library entry it
+/// owns names.
+pub(crate) const PROVIDER_PROTOCOL: &str = "mcp";
 
 /// `D_ROOT_TERM`: the one root config key this plane owns; core hands the whole `tools:` block over.
 pub(crate) const ROOT_TERM: &str = "tools";
