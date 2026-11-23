@@ -591,9 +591,6 @@ fn upstream_of(def: &Map) -> Map {
     if let (Some("cert_spki" | "mtls"), Some(key)) = (mechanism, key.clone()) {
         tls.insert("pin_spki", json!([key]));
     }
-    if let Some(identity) = def.get(&"client_identity") {
-        tls.insert("client_identity", identity.clone());
-    }
     if !tls.is_empty() {
         up.insert("tls", Value::from(tls));
     }
@@ -711,6 +708,17 @@ mod declared_tests {
             json!({"module": "file", "settings": {"path": "/client.pem"}})
         );
         assert_eq!(tls["pin_spki"], json!([HEX]));
+    }
+
+    #[test]
+    fn a_null_legacy_identity_leaves_the_canonical_identity_intact() {
+        let tls = converted_tls(
+            r#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"},"client_identity":null,"tls":{"client_identity":{"module":"file","settings":{"path":"/client.pem"}}}}}"#,
+        );
+        assert_eq!(
+            tls["client_identity"],
+            json!({"module": "file", "settings": {"path": "/client.pem"}})
+        );
     }
 
     /// MCP-CORE-TLS: the 1.5.x spellings are moved onto core's: `ca_cert_pem` is `trust`, and a `cert_spki` key
