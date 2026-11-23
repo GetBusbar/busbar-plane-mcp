@@ -64,6 +64,10 @@ const TASKS: &str = "io.modelcontextprotocol/tasks";
 /// The member's answer to a call: an empty tool result.
 const RESULT_JSON: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
 
+/// Each member's live tool list for verify-on-call.
+const FS_TOOLS: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}},{"name":"slow","inputSchema":{"type":"object"}},{"name":"must","inputSchema":{"type":"object"}}]}}"#;
+const ELI_TOOLS: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"work","inputSchema":{"type":"object"}}]}}"#;
+
 /// The text core writes for an exhausted walk (`refused_row(R_NO_ROUTE)` in core's `refusal.rs`).
 const NO_ROUTE_TEXT: &str = "no upstream is available for this request";
 
@@ -148,8 +152,10 @@ struct Told {
     unserved: Vec<&'static str>,
     /// The bodies of the requests written to members (`UpBody`).
     up_bodies: Vec<Vec<u8>>,
-    /// How many ATTEMPT records the plane stated.
-    attempts: usize,
+    /// Exchanges opened after the attempt's initial exchange.
+    exchanges: Vec<u32>,
+    /// The verdict and failure class of each ATTEMPT record.
+    attempts: Vec<(u32, u32)>,
 }
 
 impl Told {
@@ -183,7 +189,8 @@ impl Told {
             PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Work { .. } => self.unserved.push("WORK"),
             PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
-            PlaneOut::Attempt { .. } => self.attempts += 1,
+            PlaneOut::UpNew { exchange, .. } => self.exchanges.push(exchange),
+            PlaneOut::Attempt { verdict, class, .. } => self.attempts.push((verdict, class)),
             _ => {}
         }
     }
@@ -206,7 +213,8 @@ impl Told {
         self.cut |= next.cut;
         self.unserved.extend(next.unserved);
         self.up_bodies.extend(next.up_bodies);
-        self.attempts += next.attempts;
+        self.exchanges.extend(next.exchanges);
+        self.attempts.extend(next.attempts);
     }
 
     fn wants_core(&self) -> bool {
@@ -597,6 +605,7 @@ struct Flight {
     session: Option<PlaneSession>,
     subject: String,
     told: Told,
+    call_exchange: u32,
 }
 
 impl Flight {
@@ -633,6 +642,7 @@ impl Flight {
             session: Some(session),
             subject: subject.to_owned(),
             told,
+            call_exchange: 0,
         }
     }
 
@@ -640,7 +650,7 @@ impl Flight {
         self.session.as_mut().expect("the session is open")
     }
 
-    /// Core's walk reached the member the plane named: `upstream` for attempt 0.
+    /// Core's walk reached the named member. Serve any verification before driving the call exchange.
     fn upstream(&mut self, core: &mut Core) {
         let member = self.told.member.clone().expect("FORWARD named a member");
         let target = TargetIn {
@@ -660,15 +670,45 @@ impl Flight {
             .unwrap_or_else(|error| panic!("breaker_and_tasks: upstream: {}", why(&error)));
         let subject = self.subject.clone();
         core.settle(&*port, self.session(), &subject, &mut told);
+        let [request] = told.up_bodies.as_slice() else {
+            panic!("one request reached the member on exchange 0");
+        };
+        let request: Value =
+            busbar_contract::json::parse(request).expect("one JSON-RPC request reached the member");
         self.told.absorb(told);
+        let call = if request["method"].as_str() == Some("tools/list") {
+            let listing = match member.as_str() {
+                "fs" => FS_TOOLS,
+                "eli" => ELI_TOOLS,
+                other => panic!("no tool list fixture for {other}"),
+            };
+            self.feed(core, 200, &[listing], true);
+            let [exchange] = self.told.exchanges.as_slice() else {
+                panic!("the verified call opens one exchange");
+            };
+            assert_ne!(*exchange, 0, "the call has its own exchange");
+            self.call_exchange = *exchange;
+            let [_, call] = self.told.up_bodies.as_slice() else {
+                panic!("the member received the list request and the call");
+            };
+            busbar_contract::json::parse(call).expect("the call is one JSON-RPC request")
+        } else {
+            request
+        };
+        assert_eq!(call["method"].as_str(), Some("tools/call"));
     }
 
-    /// One piece on `exchange` from `side`, absorbed.
+    /// One piece on the active upstream exchange or core's exchange 0, absorbed.
     fn piece(&mut self, core: &mut Core, side: u32, flags: u32, bytes: &[u8]) {
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
+        let exchange = if side == p::FROM_UPSTREAM {
+            self.call_exchange
+        } else {
+            0
+        };
         let mut told = Told::default();
-        port.piece(self.session(), side, 0, flags, bytes, &mut |out| {
+        port.piece(self.session(), side, exchange, flags, bytes, &mut |out| {
             told.take(out)
         })
         .unwrap_or_else(|error| panic!("breaker_and_tasks: piece({flags:#x}): {}", why(&error)));
@@ -676,7 +716,7 @@ impl Flight {
         self.told.absorb(told);
     }
 
-    /// The member's answer on exchange 0: a head with `status`, then `pieces` as body, then (with `end`) its end.
+    /// The member's answer: a head with `status`, then `pieces` as body, then (with `end`) its end.
     fn feed(&mut self, core: &mut Core, status: u16, pieces: &[&[u8]], end: bool) {
         let mut head = Reply::new();
         encode_upstream_head(&mut head, status, &[], None, None).expect("a head fits");
@@ -726,7 +766,7 @@ impl Flight {
     }
 }
 
-/// One whole stateless request: its member (if FORWARDed) answers exchange 0 with `answer`.
+/// One whole stateless request: its member (if FORWARDed) answers the call with `answer`.
 fn one(
     core: &mut Core,
     port: &Arc<dyn PlanePort>,
@@ -785,12 +825,11 @@ fn call_fs(
                 flight.feed(core, 200, &[RESULT_JSON], true);
                 fs.cell.served();
             } else {
-                let before = flight.told.attempts;
                 flight.feed(core, 503, &[], false);
                 assert_eq!(
                     flight.told.attempts,
-                    before + 1,
-                    "the plane states the server's 503 as a failed attempt"
+                    [(p::ATT_RETRY, p::FC_OVERLOADED)],
+                    "the plane reports the call's 503 as retryable overload"
                 );
                 assert!(flight.told.status.is_none(), "core decides, not the plane");
                 fs.cell.failed(now_s);
@@ -1081,8 +1120,13 @@ fn asks_a_a_granted_elicitation_reaches_the_caller_and_its_answer_reaches_the_se
         "back to the server that asked"
     );
     assert_eq!(redeemed.status, Some(200), "{}", redeemed.json());
-    let up: Value =
-        busbar_contract::json::parse(&redeemed.up_bodies.concat()).expect("one JSON-RPC request");
+    let up: Value = busbar_contract::json::parse(
+        redeemed
+            .up_bodies
+            .last()
+            .expect("the member received a call"),
+    )
+    .expect("one JSON-RPC request");
     assert_eq!(
         up["params"]["inputResponses"]["e"], reply,
         "the caller's answer, under the server's own key: {up}"
