@@ -169,6 +169,8 @@ fn nothing_sighted_is_never_contacted() {
 
 #[test]
 fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
+    use crate::admin::{Page, Pages};
+
     let body = busbar_contract::json::to_vec(&json!({
         "jsonrpc": "2.0", "id": 1,
         "result": { "tools": [ { "name": "read", "description": "reads" } ] }
@@ -195,7 +197,15 @@ fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
     assert!(failed(200, b"not json").contains("not a JSON-RPC response"));
     let err = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such method"}}"#;
     assert!(failed(200, err).contains("-32601"));
+    assert!(failed(503, err).contains("-32601"));
     assert!(failed(302, b"").contains("redirect"));
+    assert!(failed(503, &body).contains("HTTP 503"));
+    let mut pages = Pages::default();
+    assert!(matches!(
+        pages.take(503, &body, false, &json!(1)),
+        Page::Done(Sighting::Failed(reason)) if reason.contains("HTTP 503")
+    ));
+    assert_eq!(pages.read(), 0);
     let duplicate = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a"},{"name":"a"}]}}"#;
     assert!(failed(200, duplicate).contains("repeats"));
     let paged =

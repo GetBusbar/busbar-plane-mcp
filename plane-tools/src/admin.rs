@@ -265,6 +265,11 @@ pub(crate) fn listing_sighting(
     }
     let body = crate::call::answer_body(raw, sse, sent_id);
     match parse_response_id(&body, sent_id) {
+        RpcOutcome::Result(_) if !(200..300).contains(&status) => {
+            Sighting::Failed(crate::cold::owned!(
+                "the upstream returned HTTP {status} for `tools/list`"
+            ))
+        }
         RpcOutcome::Result(value)
             if member(value.as_bytes(), "nextCursor").is_some_and(|c| c != b"null") =>
         {
@@ -377,8 +382,8 @@ impl Pages {
     }
 
     /// THE NEXT PAGE's answer (`sent_id` the id it was asked under): its tools are gathered and either the next
-    /// page is asked for or the whole listing is the sighting. Anything but a tool list (an error, a redirect, a
-    /// malformed or uncorrelated answer, an ask) fails the listing in [`listing_sighting`]'s words.
+    /// page is asked for or the whole listing is the sighting. A non-2xx status or an answer that is
+    /// not a tool list fails the listing in [`listing_sighting`]'s words.
     pub(crate) fn take(
         &mut self,
         status: u32,
@@ -386,7 +391,7 @@ impl Pages {
         sse: bool,
         sent_id: &impl serde::Serialize,
     ) -> Page {
-        if (300..400).contains(&status) {
+        if !(200..300).contains(&status) {
             return Page::Done(listing_sighting(status, raw, sse, sent_id));
         }
         let body = crate::call::answer_body(raw, sse, sent_id);
