@@ -1293,6 +1293,8 @@ fn put_answers<'a>(
 /// What a `tasks/update` came to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
+    /// A retained operator park can never fit its requested answers. The caller can cancel the task.
+    Unanswerable,
     /// The words of an update refused whole.
     Refused(String),
     /// Nothing to change: the task is terminal, or not parked, or no answer names an ask it holds.
@@ -1342,6 +1344,17 @@ pub(crate) fn plan_update(
     };
     let relay = park.relay.is_some();
     let held = if relay { &task.relayed } else { &task.own };
+    // Older configurations could publish more distinct operator questions than the store can retain.
+    if !relay {
+        let outstanding = park
+            .requests
+            .iter()
+            .filter(|(key, _)| !held.contains_key(key))
+            .count();
+        if held.len().saturating_add(outstanding) > MAX_TASK_ANSWERS {
+            return Ok(Update::Unanswerable);
+        }
+    }
     let open = |key: &str| {
         park.requests
             .iter()
