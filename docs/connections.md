@@ -6,20 +6,21 @@ not yet qualified on the selected 1.6 candidate. See
 [connection qualification](connection-qualification.md) for source pins, CI evidence,
 the verification-refusal correction and remaining owner dependencies.
 
-A registration with `upstream_credentials: connection` reaches its upstream with each
-caller's own connection: the caller consents once, at Busbar, and Busbar keeps the
-grant (PKCE, the code exchange, refresh and revocation) for that verified caller only.
-The `oauth` block names the upstream authorization server: `issuer`, `resource`,
-`client_id`, `redirect_uri`, `authorization_endpoint`, `token_endpoint` and `scopes`.
+Configure `auth.connection` on the core-owned upstream registration under `servers.<id>`.
+This binding selects per-caller mode. You can omit `upstream_credentials` or set it to
+`connection`. The caller consents at Busbar, which keeps the grant for that verified
+caller only and handles PKCE, the code exchange, refresh and revocation. The block carries
+`issuer`, `resource`, `client_id`, `redirect_uri`, `authorization_endpoint`, `token_endpoint`
+and `scopes`.
 The MCP and authorization endpoints must use HTTPS (a registered loopback HTTP redirect
 is allowed). A connection registration excludes stdio and cannot be combined with token
 exchange on the same registration.
 
 ## How a caller connects
 
-Core owns the connection, not the MCP plane. A `tools/call` to a connection
-registration whose caller holds no connection is answered with the MCP 2025-11-25
-`URLElicitationRequiredError`:
+Core owns the connection. When a caller has yet to connect, Busbar answers
+`tools/call` with HTTP `200` and the MCP 2025-11-25 `URLElicitationRequiredError`
+(`-32042`), including on the first verification attempt.
 
 ```json
 {

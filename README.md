@@ -24,6 +24,9 @@ Canonical format 2 places registrations under `servers`. This image declares `/s
 The authored registration carries core's `url` or `command: {argv, env?, cwd?, pin?}`, `tls`, `auth`,
 `upstream_credentials`, and optional boolean `allow_private` (default false). Core consumes these fields
 before validating or opening the plane. The remaining fields describe MCP protocol policy.
+When an HTTP registration omits `upstream_credentials`, core uses the auth binding's style.
+`auth.connection` selects the caller's own upstream connection. Shared credentials and token exchange
+use `own`. An explicit mode must agree with the binding.
 There is no top-level core `upstreams:` section. `allow_private` is inapplicable to stdio;
 network permission applies only to that registration and never admits metadata or arbitrary tool URLs.
 A client identity is one secret reference containing the certificate chain and private key PEM;
@@ -66,9 +69,9 @@ The following describes the older input shape accepted for boot migration:
   - Private destinations: per-registration `allow_private` is a core-owned boolean, absent = false. A host a tool argument names is always judged strictly:
     it is never admitted to a private, loopback or cloud-metadata address. `token_exchange.token_url`
     is `https://`, or `http://` to a loopback host only.
-  - `tools.hooks`: hooks attached to every server; `tools.upstream_credentials: own`: the default
-    credential mode. `passthrough` is refused both here and per server: upstream access must use
-    the server's own credential or its configured token exchange.
+  - `tools.hooks` attaches hooks to every server. A legacy registration without its own credential
+    mode inherits `tools.upstream_credentials` when the section supplies it. MCP accepts `own` and
+    `connection` and refuses `passthrough`.
 - `mcp:` (owned beside it, and it selects the plane on its own): the endpoint block.
   - `canonical_uri`: the endpoint's RFC 8707 resource URI (its path is `/mcp`).
   - `authorization_servers`: the issuers that may mint tokens for it (optional; empty is no refusal, a malformed entry is).
@@ -82,7 +85,7 @@ and refuses a malformed one, but keeps the endpoint `open` read.
 ### MCP Apps gateway
 
 Each HTTP member may enable the [2026-01-26 Apps extension](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx)
-with `apps.enabled: true`. It requires `upstream_credentials: connection` and the member's
+with `apps.enabled: true`. Set `upstream_credentials: connection` for Apps alongside the member's
 OAuth registration. Downstream clients negotiate `io.modelcontextprotocol/ui` in an HTTP
 session's `initialize` capabilities; stateless and line clients keep the model projection.
 The gateway advertises only configured types the client supports. Defaults are:
@@ -187,7 +190,7 @@ previously spent approvals.
 ## Build
 
 ```bash
-cargo build --release -p busbar-plane-tools-plugin
+cargo build --release -p busbar-plane-tools-plugin --features dropped-in
 ```
 
 ## Tests
