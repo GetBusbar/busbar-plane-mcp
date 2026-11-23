@@ -25,7 +25,7 @@ use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::records::Out;
 
 use crate::adapt::{self, Lowered};
-use crate::carrier::Live;
+use crate::carrier::{Carriers, Live};
 use crate::line::{self, Era};
 use crate::revision::Revision;
 use crate::session::Call;
@@ -68,6 +68,26 @@ pub(crate) fn lowered<'a>(
     }
 }
 
+/// Answer a stdio-era verb, recording a negotiated revision before acknowledging it.
+fn line_era_reply(carriers: &Carriers, carrier: u64, message: &Value) -> Option<Value> {
+    match line::era(message) {
+        Era::Dispatch => None,
+        Era::Answer(answer) => Some(answer),
+        Era::Opened(revision, answer) => {
+            if carriers.set_revision(carrier, revision) {
+                Some(answer)
+            } else {
+                Some(busbar_contract::jsonrpc::error_body(
+                    answer["id"].clone(),
+                    crate::codec::CODE_INTERNAL,
+                    "The line carrier table is full.",
+                    None,
+                ))
+            }
+        }
+    }
+}
+
 impl Mcp {
     /// READ ONE LINE of carrier `carrier` before the dispatch decides on it. `Ok(true)` = the line is answered
     /// (its answer, or nothing, written); `Ok(false)` = `value` is the request the dispatch decides on, the
@@ -105,15 +125,8 @@ impl Mcp {
         if let Some(id) = line::cancelled(message) {
             self.carriers.cancel(carrier, &id);
         }
-        match line::era(message) {
-            Era::Dispatch => {}
-            Era::Answer(answer) => {
-                return self.line_answer(call, out, &crate::codec::json(&answer));
-            }
-            Era::Opened(revision, answer) => {
-                self.carriers.set_revision(carrier, revision);
-                return self.line_answer(call, out, &crate::codec::json(&answer));
-            }
+        if let Some(answer) = line_era_reply(&self.carriers, carrier, message) {
+            return self.line_answer(call, out, &crate::codec::json(&answer));
         }
         let stateless = json::pointer(message, "/params/_meta")
             .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))

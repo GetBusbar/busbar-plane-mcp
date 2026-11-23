@@ -233,7 +233,7 @@ fn a_cancel_drops_the_asks_of_its_request() {
 fn a_carrier_keeps_the_revision_it_negotiated() {
     let carriers = Carriers::default();
     assert_eq!(carriers.revision(9), None);
-    carriers.set_revision(9, Revision::R2025_06_18);
+    assert!(carriers.set_revision(9, Revision::R2025_06_18));
     assert_eq!(carriers.revision(9), Some(Revision::R2025_06_18));
     assert_eq!(carriers.revision(10), None);
 }
@@ -352,15 +352,18 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
 #[test]
 fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
     let carriers = Carriers::default();
-    carriers.set_revision(1, Revision::R2024_11_05);
-    carriers.set_revision(2, Revision::R2025_11_25);
+    assert!(carriers.set_revision(1, Revision::R2024_11_05));
+    assert!(carriers.set_revision(2, Revision::R2025_11_25));
     carriers.end(1);
     assert_eq!(carriers.revision(1), None);
     assert_eq!(carriers.revision(2), Some(Revision::R2025_11_25));
     carriers.end(1);
-    for id in 100..(100 + MAX_CARRIERS as u64) {
-        carriers.set_revision(id, Revision::R2025_06_18);
+    for id in 100..(100 + (MAX_CARRIERS - 1) as u64) {
+        assert!(carriers.set_revision(id, Revision::R2025_06_18));
     }
+    assert!(!carriers.set_revision(1_000_000, Revision::R2025_06_18));
+    assert!(carriers.set_revision(2, Revision::R2025_06_18));
+    assert_eq!(carriers.revision(2), Some(Revision::R2025_06_18));
     assert_eq!(
         carriers.revision(1_000_000),
         None,
@@ -375,7 +378,7 @@ fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
         )
         .is_none());
     carriers.end(100);
-    carriers.set_revision(1_000_000, Revision::R2025_06_18);
+    assert!(carriers.set_revision(1_000_000, Revision::R2025_06_18));
     assert_eq!(carriers.revision(1_000_000), Some(Revision::R2025_06_18));
 }
 
