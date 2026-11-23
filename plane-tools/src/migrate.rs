@@ -1002,3 +1002,50 @@ mod injected_conversion_tests {
         assert!(settled.section.servers.contains_key("files"));
     }
 }
+
+/// MCP-PIN-GRAMMAR (rehomed by D243): a documented `pin.key` reaches core's `tls.pin_spki` exactly as
+/// written, every spelling alike. Core's `spki_digest` (`upstreams/entry.rs`) reads each spelling as the
+/// one digest, so the plane re-spells nothing and a value that is not one digest is left for core to refuse.
+#[cfg(test)]
+mod pin_grammar_tests {
+    use super::settle;
+    use busbar_contract::json::{self, json, JsonValueTrait as _, Value};
+
+    const B64: &str = "uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+
+    fn pin_spki_of(written: &str) -> Value {
+        let bag = json::to_vec(&json!({"files": {
+            "url": "https://mcp.example/mcp",
+            "pin": {"mechanism": "cert_spki", "key": written},
+        }}))
+        .expect("JSON");
+        let settled = settle(&bag).unwrap_or_else(|e| panic!("converts: {}", e.text()));
+        let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
+        config["servers"]["files"]["tls"]["pin_spki"].clone()
+    }
+
+    #[test]
+    fn every_documented_pin_spelling_reaches_core_as_written() {
+        for written in [
+            format!("sha256/{B64}"),
+            B64.to_owned(),
+            format!("  sha256/{B64}\n"),
+            format!(" {B64} "),
+        ] {
+            let got = pin_spki_of(&written);
+            assert_eq!(
+                got[0].as_str(),
+                Some(written.as_str()),
+                "spelling {written:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_that_is_not_one_digest_is_carried_unchanged_for_core_to_refuse() {
+        for written in ["sha256/PIN==", "sha256:b93f", "", "sha256/"] {
+            let got = pin_spki_of(written);
+            assert_eq!(got[0].as_str(), Some(written));
+        }
+    }
+}
