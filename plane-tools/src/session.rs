@@ -55,6 +55,7 @@ use crate::child::{
 use crate::describe::id as route;
 use crate::projection;
 use crate::raw::Raw;
+use crate::roots::Observed as RootsEpoch;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 use crate::tool_arrival::{decide, Disposition, Refusal};
 use crate::tool_ops::{
@@ -132,7 +133,7 @@ struct Standing<'a> {
     now: u64,
     /// A task's continuation: its state is not bound to the configuration generation.
     task_mode: bool,
-    roots_epoch: u64,
+    roots_epoch: RootsEpoch,
 }
 
 /// Where a request's `params` carry the client's declared capabilities (RFC 6901: the key's `/` is `~1`).
@@ -172,6 +173,40 @@ fn ask_key(id: &str) -> String {
     crate::cold::owned!("ask/{id}")
 }
 
+/// The awaited commit's check. Optional session maintenance uses a separate check.
+const COMMIT_CHECK: u32 = 1;
+
+fn read_committed(bytes: &[u8]) -> (Option<CommittedRec>, bool) {
+    let mut committed = None;
+    let mut touched = false;
+    for rec in Records::new(bytes)
+        .flatten()
+        .filter(|rec| rec.tag == tag::COMMITTED)
+    {
+        if let Ok(done) = rec.pod::<CommittedRec>() {
+            match done.check {
+                COMMIT_CHECK => committed = Some(done),
+                flows::LEGACY_TOUCH_CHECK => touched = true,
+                _ => {}
+            }
+        }
+    }
+    (committed, touched)
+}
+
+fn ask_redeemed(committed: Option<CommittedRec>, roots_bound: bool) -> Result<(), Rejected> {
+    let Some(done) = committed.filter(|done| done.check == COMMIT_CHECK && done.status == 0) else {
+        return Err(Rejected::Unavailable);
+    };
+    // The ask must be present first. A bound ask's roots predicate is next.
+    match (done.outcome, done.failed) {
+        (commit::APPLIED, _) => Ok(()),
+        (commit::CONFLICT, 0) => Err(Rejected::AlreadySpent),
+        (commit::CONFLICT, 1) if roots_bound => Err(Rejected::StaleRoots),
+        _ => Err(Rejected::Unavailable),
+    }
+}
+
 /// What a call is waiting on, one bit per kind of core answer.
 pub(crate) mod wait {
     pub(crate) const ENTITLE: u8 = 1;
@@ -188,10 +223,8 @@ pub(crate) enum Stage {
     Answered,
     /// Waiting on the first round of core answers (grants, trust, a presented state).
     Gathering,
-    /// Waiting on the redeeming COMMIT of a completed ask.
-    Redeeming,
-    /// A `prompts/get` whose caller answered busbar's ask waits on the redeeming COMMIT, then renders.
-    PromptRedeeming,
+    /// Waiting on the redeeming COMMIT of a completed tool or prompt ask.
+    Redeeming { prompt: bool, roots_bound: bool },
     /// Waiting on the destination verdicts.
     Judging,
     /// A published `ui://` read waits on its mapping record.
@@ -366,8 +399,8 @@ pub struct Call {
     apps: Option<AppsJob>,
     /// Apps eligibility established by initialization of the admitted HTTP session.
     apps_session: Option<crate::apps_flow::Session>,
-    /// The caller's roots epoch, read with the first round of answers (0 = never moved).
-    roots_epoch: u64,
+    /// The caller's roots row, read with the first round of answers.
+    roots_epoch: RootsEpoch,
     /// Head fields, lower-case names: every `mcp-` field after the others, from [`Self::mirrored_at`] on.
     pub(crate) fields: Vec<(String, String)>,
     /// Where the `mcp-` head fields (the stateless revision's mirrors) start in [`Self::fields`].
@@ -491,7 +524,7 @@ impl Call {
             apps_session: None,
             probe: None,
             look: None,
-            roots_epoch: 0,
+            roots_epoch: RootsEpoch::Missing,
             project: false,
             stage: Stage::Answered,
             line,
@@ -636,6 +669,32 @@ impl Call {
         )
     }
 
+    /// Spend the validated ask before using its answers for admission or rendering.
+    fn redeem_ask(&mut self, out: &mut Out<'_>, id: &str, prompt: bool) -> Result<(), Fail> {
+        let Some((_, state)) = self
+            .loaded
+            .as_ref()
+            .filter(|(loaded, _)| loaded.as_str() == id)
+        else {
+            let refusal = ask_refusal_for(self, Rejected::AlreadySpent);
+            return self.refuse(out, &refusal);
+        };
+        let roots = match self.roots_epoch.predicate(state.roots_epoch) {
+            Ok(roots) => roots,
+            Err(why) => {
+                let refusal = ask_refusal_for(self, why);
+                return self.refuse(out, &refusal);
+            }
+        };
+        wire::commit_redeem(out, COMMIT_CHECK, &ask_key(id), roots)?;
+        self.waiting |= wait::COMMIT;
+        self.stage = Stage::Redeeming {
+            prompt,
+            roots_bound: roots.is_some(),
+        };
+        Ok(())
+    }
+
     /// Refuse the request. A task this session runs is not refused to its caller, who has its answer already
     /// or is owed the task: it ends `failed`, in the refusal's words.
     pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
@@ -654,6 +713,7 @@ impl Call {
         self.waiting = 0;
         self.clear_access_checks();
         self.loaded = None;
+        self.roots_epoch = RootsEpoch::Missing;
         self.minted.clear();
         self.redeemed = None;
         self.admission = None;
@@ -2225,6 +2285,7 @@ impl Mcp {
 
     /// State what core must answer before the request can be: grants, trust, a presented ask state.
     pub(crate) fn gather(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        call.roots_epoch = RootsEpoch::Missing;
         let Some(Disposition::Request { row, id }) = call.disposition.clone() else {
             return Ok(());
         };
@@ -2325,19 +2386,8 @@ impl Mcp {
     ) -> Result<(), Fail> {
         let mut committed = None;
         if flags & plane::P_COMMITTED != 0 {
-            let mut touched = false;
-            for rec in Records::new(bytes)
-                .flatten()
-                .filter(|rec| rec.tag == tag::COMMITTED)
-            {
-                if let Ok(done) = rec.pod::<CommittedRec>() {
-                    match done.check {
-                        1 => committed = Some(done.outcome),
-                        flows::LEGACY_TOUCH_CHECK => touched = true,
-                        _ => {}
-                    }
-                }
-            }
+            let touched;
+            (committed, touched) = read_committed(bytes);
             if touched && committed.is_none() {
                 flags &= !plane::P_COMMITTED;
                 if flags == 0 {
@@ -2381,7 +2431,7 @@ impl Mcp {
             }
         }
         if s.stage == Stage::Session {
-            return self.session_core(h, s, flags, committed, bytes, out);
+            return self.session_core(h, s, flags, committed.map(|done| done.outcome), bytes, out);
         }
         if flags & plane::P_EXHAUSTED != 0 {
             let server = s
@@ -2441,31 +2491,33 @@ impl Mcp {
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
                 tag::LOOKUP_HIT => {
-                    if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
-                        if crate::task_flow::hit(s, &head, tail) {
-                            continue;
-                        }
-                        let value = usize::try_from(head.key_len)
-                            .ok()
-                            .and_then(|n| tail.get(n..));
-                        let key = usize::try_from(head.key_len)
-                            .ok()
-                            .and_then(|n| tail.get(..n));
-                        if key == Some(crate::roots::KEY.as_bytes()) {
-                            s.roots_epoch = value.map_or(0, crate::roots::epoch);
-                        } else if key.is_some_and(|k| k.starts_with(b"ups/")) {
-                            s.kept = value.and_then(crate::ladder::kept_of);
-                        } else if let (Some(value), Some(job)) = (
-                            value,
-                            s.apps.as_mut().filter(|j| key == Some(j.key.as_bytes())),
-                        ) {
-                            job.mapping = json::parse(value).ok();
-                        } else if let (Some(value), Some((id, _))) = (value, s.loaded.as_ref()) {
-                            if let Ok(state) = json::parse::<AskState>(value) {
-                                let id = id.clone();
-                                s.loaded = Some((id, state));
-                                miss_lookup = false;
-                            }
+                    let Ok((head, tail)) = rec.pod_tail::<LookupHit>() else {
+                        continue;
+                    };
+                    if crate::task_flow::hit(s, &head, tail) {
+                        continue;
+                    }
+                    let Some((key, value)) = usize::try_from(head.key_len)
+                        .ok()
+                        .and_then(|n| tail.split_at_checked(n))
+                    else {
+                        continue;
+                    };
+                    if key == crate::roots::KEY.as_bytes() {
+                        s.roots_epoch = RootsEpoch::read(value);
+                    } else if key.starts_with(b"ups/") {
+                        s.kept = crate::ladder::kept_of(value);
+                    } else if let Some(job) = s.apps.as_mut().filter(|j| key == j.key.as_bytes()) {
+                        job.mapping = json::parse(value).ok();
+                    } else if let Some((id, _)) = s
+                        .loaded
+                        .as_ref()
+                        .filter(|(id, _)| key.strip_prefix(b"ask/") == Some(id.as_bytes()))
+                    {
+                        if let Ok(state) = json::parse::<AskState>(value) {
+                            let id = id.clone();
+                            s.loaded = Some((id, state));
+                            miss_lookup = false;
                         }
                     }
                 }
@@ -2512,28 +2564,26 @@ impl Mcp {
         if s.waiting != 0 {
             return Ok(());
         }
-        let committed = committed.map(|outcome| outcome == commit::APPLIED);
         match s.stage {
             Stage::TaskRead => self.task_read_done(s, out),
-            Stage::TaskCommit => self.task_committed(h, s, committed, out),
+            Stage::TaskCommit => self.task_committed(
+                h,
+                s,
+                committed.map(|done| done.outcome == commit::APPLIED),
+                out,
+            ),
             Stage::Gathering => self.evaluate(h, s, out),
-            Stage::Redeeming => {
-                if committed == Some(true) {
-                    self.judge_phase(h, s, out)
-                } else {
-                    // CONFLICT: spent by another call (or another replica) first.
-                    let refusal = ask_refusal_for(s, Rejected::AlreadySpent);
+            Stage::Redeeming {
+                prompt,
+                roots_bound,
+            } => match ask_redeemed(committed, roots_bound) {
+                Ok(()) if prompt => self.prompt_render(s, out),
+                Ok(()) => self.judge_phase(h, s, out),
+                Err(why) => {
+                    let refusal = ask_refusal_for(s, why);
                     s.refuse(out, &refusal)
                 }
-            }
-            Stage::PromptRedeeming => {
-                if committed == Some(true) {
-                    self.prompt_render(s, out)
-                } else {
-                    let refusal = ask_refusal_for(s, Rejected::AlreadySpent);
-                    s.refuse(out, &refusal)
-                }
-            }
+            },
             Stage::Judging => self.after_judge(h, s, out),
             Stage::Viewing => self.render_view(s, out),
             Stage::AppsMap => self.apps_check_access(s, out, Stage::AppsGrant),
@@ -3107,10 +3157,7 @@ impl Mcp {
             go @ Admission::Go(_) => {
                 s.admission = Some(go);
                 if let Some(state) = s.redeemed.clone() {
-                    wire::commit_redeem(out, 1, &ask_key(&state))?;
-                    s.waiting |= wait::COMMIT;
-                    s.stage = Stage::Redeeming;
-                    return Ok(());
+                    return s.redeem_ask(out, &state, false);
                 }
                 self.judge_phase(h, s, out)
             }
@@ -3191,6 +3238,15 @@ impl Mcp {
             responses: responses.as_ref(),
             state: state.as_deref(),
         };
+        let roots_unavailable =
+            || AskDecision::Refuse(crate::ask::AskRefusal::StateRejected(Rejected::Unavailable));
+        if roots_epoch == RootsEpoch::Malformed
+            && seal.loaded.is_some_and(|(id, state)| {
+                retry.state == Some(id.as_str()) && state.roots_epoch.is_some()
+            })
+        {
+            return roots_unavailable();
+        }
         let bind = Bind {
             principal,
             method: asked.method,
@@ -3202,9 +3258,9 @@ impl Mcp {
                 self.catalogue.generation()
             },
             now,
-            roots_epoch,
+            roots_epoch: roots_epoch.epoch().unwrap_or(0),
         };
-        crate::ask::decide_digesting(
+        let decision = crate::ask::decide_digesting(
             asked.rounds,
             cap,
             &capabilities,
@@ -3212,7 +3268,15 @@ impl Mcp {
             bind,
             &|| std::borrow::Cow::Borrowed(args_digest),
             Some(seal as &mut dyn Seal),
-        )
+        );
+        if roots_epoch == RootsEpoch::Malformed
+            && matches!(decision, AskDecision::Ask { .. })
+            && crate::ask::exchange_asks_roots(asked.rounds)
+        {
+            seal.minted.clear();
+            return roots_unavailable();
+        }
+        decision
     }
 
     /// `prompts/get` of a prompt whose operator asks its caller first (or a retry presenting the state of that
@@ -3259,10 +3323,7 @@ impl Mcp {
         match decision {
             AskDecision::Proceed | AskDecision::Answered(_) => {
                 if let Some(state) = redeemed {
-                    wire::commit_redeem(out, 1, &ask_key(&state))?;
-                    s.waiting |= wait::COMMIT;
-                    s.stage = Stage::PromptRedeeming;
-                    return Ok(());
+                    return s.redeem_ask(out, &state, true);
                 }
                 self.prompt_render(s, out)
             }
@@ -4303,7 +4364,7 @@ impl Mcp {
                 self.catalogue.generation()
             },
             now: s.now,
-            roots_epoch: s.roots_epoch,
+            roots_epoch: s.roots_epoch.epoch().unwrap_or(0),
         };
         let ttl = if task_mode {
             crate::tool_tasks::TASK_RELAY_TTL_SECS
@@ -4359,6 +4420,82 @@ fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
         _ => Raw::null(),
     };
     crate::ask::AskRefusal::StateRejected(why).refusal("", &id)
+}
+
+#[cfg(test)]
+mod ask_redemption_tests {
+    use super::*;
+    use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn only_the_awaited_commit_reports_the_redemption_result() {
+        let mut reply = Reply::new();
+        reply
+            .put_pod(
+                tag::COMMITTED,
+                &CommittedRec {
+                    check: flows::LEGACY_TOUCH_CHECK,
+                    outcome: commit::APPLIED,
+                    failed: 0,
+                    status: 0,
+                },
+            )
+            .unwrap();
+        let (done, touched) = read_committed(reply.as_bytes());
+        assert!(touched);
+        assert!(done.is_none());
+        assert_eq!(
+            ask_redeemed(
+                Some(CommittedRec {
+                    check: flows::LEGACY_TOUCH_CHECK,
+                    outcome: commit::APPLIED,
+                    failed: 0,
+                    status: 0,
+                }),
+                true,
+            ),
+            Err(Rejected::Unavailable)
+        );
+
+        reply
+            .put_pod(
+                tag::COMMITTED,
+                &CommittedRec {
+                    check: COMMIT_CHECK,
+                    outcome: commit::CONFLICT,
+                    failed: 1,
+                    status: 0,
+                },
+            )
+            .unwrap();
+        let (done, touched) = read_committed(reply.as_bytes());
+        assert!(touched);
+        assert_eq!(ask_redeemed(done, true), Err(Rejected::StaleRoots));
+    }
+
+    #[test]
+    fn redemption_requires_applied_and_checks_conflict_indices() {
+        for (outcome, failed, status, roots_bound, expected) in [
+            (commit::APPLIED, 0, 0, true, Ok(())),
+            (commit::APPLIED, 0, 0, false, Ok(())),
+            (commit::CONFLICT, 0, 0, true, Err(Rejected::AlreadySpent)),
+            (commit::CONFLICT, 1, 0, true, Err(Rejected::StaleRoots)),
+            (commit::CONFLICT, 1, 0, false, Err(Rejected::Unavailable)),
+            (commit::CONFLICT, 2, 0, true, Err(Rejected::Unavailable)),
+            (commit::APPLIED, 0, 1, true, Err(Rejected::Unavailable)),
+            (commit::CONFLICT, 0, 1, true, Err(Rejected::Unavailable)),
+            (0, 0, 1, false, Err(Rejected::Unavailable)),
+        ] {
+            let done = CommittedRec {
+                check: COMMIT_CHECK,
+                outcome,
+                failed,
+                status,
+            };
+            assert_eq!(ask_redeemed(Some(done), roots_bound), expected);
+        }
+        assert_eq!(ask_redeemed(None, false), Err(Rejected::Unavailable));
+    }
 }
 
 #[cfg(test)]

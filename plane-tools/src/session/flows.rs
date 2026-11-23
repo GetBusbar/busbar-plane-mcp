@@ -558,7 +558,7 @@ impl Mcp {
         };
         match then {
             Then::Delete => {
-                wire::commit_redeem(out, 1, &key)?;
+                wire::commit_redeem(out, super::COMMIT_CHECK, &key, None)?;
                 s.waiting |= wait::COMMIT;
                 Ok(())
             }

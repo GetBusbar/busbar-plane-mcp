@@ -190,8 +190,13 @@ pub(crate) fn store_caller(
     Ok(())
 }
 
-/// COMMIT: redeem `key` once, in the caller's scope: the record must be present, and is deleted with it.
-pub(crate) fn commit_redeem(out: &mut Out<'_>, check: u32, key: &str) -> Result<(), Fail> {
+/// COMMIT: delete a present caller-scoped record once, with a roots predicate for a bound ask.
+pub(crate) fn commit_redeem(
+    out: &mut impl Writer,
+    check: u32,
+    key: &str,
+    roots: Option<crate::roots::Predicate>,
+) -> Result<(), Fail> {
     let mut tail = Reply::new();
     tail.put_pod_tail(
         generic::REC_PRED,
@@ -201,6 +206,24 @@ pub(crate) fn commit_redeem(out: &mut Out<'_>, check: u32, key: &str) -> Result<
         },
         key.as_bytes(),
     )?;
+    if let Some(roots) = roots {
+        let key = crate::roots::KEY.as_bytes();
+        let (flags, value): (u32, &[u8]) = match &roots {
+            crate::roots::Predicate::Absent => (commit::PRED_ABSENT, &[]),
+            crate::roots::Predicate::Equals(bytes) => (commit::PRED_EQUALS, bytes),
+        };
+        let mut body = Vec::with_capacity(key.len() + value.len());
+        body.extend_from_slice(key);
+        body.extend_from_slice(value);
+        tail.put_pod_tail(
+            generic::REC_PRED,
+            &RecPredRec {
+                flags: flags | commit::REC_CALLER,
+                key_len: len32(key.len())?,
+            },
+            &body,
+        )?;
+    }
     tail.put_pod_tail(
         generic::REC_DEL,
         &RecDelRec {
