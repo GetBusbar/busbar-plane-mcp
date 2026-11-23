@@ -22,7 +22,7 @@ use busbar_contract::json::{
 };
 use busbar_plugin_abi::fail::{refused, Fail};
 
-use crate::tools_config::ToolsCfg;
+use crate::tools_config::{LegacyToolsCfg, ToolsCfg};
 
 /// The settings format this plugin writes and reads as current.
 pub(crate) const FORMAT: u64 = 2;
@@ -275,7 +275,7 @@ fn has_server_pin(value: &Value) -> bool {
 }
 
 /// The section's text for `ToolsCfg`: reserved keys and the servers, one object.
-fn parse_section(mut section: Map) -> Result<ToolsCfg, Fail> {
+fn parse_section(mut section: Map, migrating_legacy: bool) -> Result<ToolsCfg, Fail> {
     // Core owns this opaque member in both the older and canonical registration shapes.
     // Keep it in CONFIG, but never deserialize it as plane policy.
     for (name, value) in &mut section {
@@ -284,12 +284,21 @@ fn parse_section(mut section: Map) -> Result<ToolsCfg, Fail> {
         }
         if let Some(def) = value.as_object_mut() {
             def.remove(&"auth");
+            if migrating_legacy && def.get(&"exchanges_token").is_some_and(Value::is_boolean) {
+                // The served pass validates derived scope names after assigning the effective mode.
+                def.remove(&"exchanges_token");
+            }
         }
     }
     // ToolsCfg reads each registration through the section split (a foreign YAML value): numbers reach
     // it through `parse_foreign`, in binary64, never as the facade's exact-number token map.
     let text = json::to_vec(&Value::from(section)).map_err(|e| config_error(e.to_string()))?;
-    let cfg = json::parse_foreign::<ToolsCfg>(&text).map_err(|e| config_error(e.to_string()))?;
+    let cfg = if migrating_legacy {
+        json::parse_foreign::<LegacyToolsCfg>(&text).map(|legacy| legacy.0)
+    } else {
+        json::parse_foreign::<ToolsCfg>(&text)
+    }
+    .map_err(|e| config_error(e.to_string()))?;
     crate::tools_config::validate_published_names(&cfg).map_err(config_error)?;
     Ok(cfg)
 }
@@ -392,7 +401,7 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
     }
     Ok(Settled {
         config: Some(normalized),
-        section: parse_section(section)?,
+        section: parse_section(section, false)?,
         public_url,
         resource,
     })
@@ -490,7 +499,7 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
             }
         }
     }
-    let legacy = parse_section(legacy_section)?;
+    let legacy = parse_section(legacy_section, true)?;
 
     let block = match (block, flat.is_empty()) {
         (block, true) => block,
@@ -532,6 +541,10 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
         def.insert("core_upstream", true);
         if exchanges_token {
             def.insert("exchanges_token", true);
+        } else if legacy.effective_upstream_credentials(name)
+            == Some(busbar_contract::config::UpstreamCreds::Connection)
+        {
+            def.remove(&"exchanges_token");
         }
         let mut authored = def.clone();
         authored.append(&mut upstream);
@@ -565,7 +578,7 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
     // The state the instance serves is the canonical shape's, so both load paths run one reader.
     let mut served = canonical;
     served.append(&mut servers);
-    let section = parse_section(served)?;
+    let section = parse_section(served, false)?;
     Ok(Settled {
         config,
         section,
@@ -696,6 +709,37 @@ mod declared_tests {
                 Some(UpstreamCreds::Own)
             );
             assert_eq!(second.config, Some(written));
+        }
+    }
+
+    #[test]
+    fn an_authored_connection_retains_core_custody_after_migration() {
+        let auth = json!({"connection": {
+            "issuer": "https://auth.example", "resource": "https://mcp.example/mcp",
+            "client_id": "files", "redirect_uri": "https://client.example/callback",
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": "https://auth.example/token"
+        }});
+        let mut source = json!({"upstream_credentials":"connection", "files": {
+            "url":"https://mcp.example/mcp", "auth":auth.clone(), "pin":{"mechanism":"unpinned"},
+            "exchanges_token":true, "tools_allow":{"list":{"publish_as":"List Files"}}
+        }});
+        let first = settle(&json::to_vec(&source).expect("JSON")).expect("legacy connection");
+        let written = first.config.expect("CONFIG");
+        let config: Value = json::parse(&written).expect("JSON");
+        assert_eq!(config["servers"]["files"]["auth"], auth);
+        assert!(config["servers"]["files"].get("exchanges_token").is_none());
+        assert_eq!(config["servers"]["files"]["core_upstream"], true);
+        assert_eq!(
+            config["servers"]["files"]["upstream_credentials"],
+            "connection"
+        );
+        assert!(!first.section.servers["files"].exchanges_token);
+        let second = settle(&written).expect("canonical connection");
+        assert_eq!(second.config, Some(written));
+        for invalid in ["http://localhost/mcp", "https://mcp.example/mcp#part", ""] {
+            source["files"]["url"] = json!(invalid);
+            assert!(settle(&json::to_vec(&source).expect("JSON")).is_err());
         }
     }
 

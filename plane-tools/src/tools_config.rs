@@ -681,34 +681,51 @@ impl<'de> Deserialize<'de> for ToolsCfg {
     where
         D: serde::Deserializer<'de>,
     {
-        let section = split_section::<D, McpServerDefCfg>(
-            deserializer,
-            SECTION,
-            SUBJECT_NOUN,
-            validate_server,
-        )?;
-
-        for (name, def) in &section.entries {
-            validate_connection(
-                name,
-                def,
-                def.upstream_credentials.or(section.upstream_credentials),
-            )
-            .map_err(serde::de::Error::custom)?;
-        }
-
-        Ok(ToolsCfg {
-            all_server_hooks: section.hooks,
-            all_server_upstream_credentials: section.upstream_credentials,
-            servers: section.entries,
-        })
+        read_section(deserializer, false)
     }
+}
+
+/// The older authored section is checked before the migration adds core's ownership marker.
+pub(crate) struct LegacyToolsCfg(pub ToolsCfg);
+
+impl<'de> Deserialize<'de> for LegacyToolsCfg {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        read_section(deserializer, true).map(Self)
+    }
+}
+
+fn read_section<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    migrating_legacy: bool,
+) -> Result<ToolsCfg, D::Error> {
+    let section =
+        split_section::<D, McpServerDefCfg>(deserializer, SECTION, SUBJECT_NOUN, validate_server)?;
+
+    for (name, def) in &section.entries {
+        validate_connection(
+            name,
+            def,
+            def.upstream_credentials.or(section.upstream_credentials),
+            migrating_legacy,
+        )
+        .map_err(serde::de::Error::custom)?;
+    }
+
+    Ok(ToolsCfg {
+        all_server_hooks: section.hooks,
+        all_server_upstream_credentials: section.upstream_credentials,
+        servers: section.entries,
+    })
 }
 
 fn validate_connection(
     name: &str,
     def: &McpServerDefCfg,
     mode: Option<UpstreamCreds>,
+    migrating_legacy: bool,
 ) -> Result<(), String> {
     let at = format!("tools.{name}");
     if def.apps.enabled
@@ -723,7 +740,7 @@ fn validate_connection(
         return Ok(());
     }
     if def.transport.is_some_and(ServerTransport::spawns_child)
-        || ((!def.core_upstream || !def.url.is_empty())
+        || ((migrating_legacy || !def.core_upstream || !def.url.is_empty())
             && !url::Url::parse(&def.url).is_ok_and(|url| {
                 url.scheme() == "https"
                     && url.host_str().is_some()
@@ -736,7 +753,7 @@ fn validate_connection(
             "{at}: `upstream_credentials: connection` requires an HTTPS MCP endpoint"
         ));
     }
-    if !def.core_upstream {
+    if !migrating_legacy && !def.core_upstream {
         return Err(format!(
             "{at}: a per-user connection requires a core-owned upstream registration"
         ));
