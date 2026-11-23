@@ -240,10 +240,16 @@ pub fn reply(value: &Value) -> Option<Reply> {
 /// The request id a `notifications/cancelled` names.
 #[must_use]
 pub fn cancelled(value: &Value) -> Option<Value> {
-    (value.get("method").and_then(Value::as_str) == Some("notifications/cancelled"))
-        .then(|| json::pointer(value, "/params/requestId").cloned())
-        .flatten()
-        .filter(|i| i.is_str() || i.is_number())
+    let obj = value.as_object()?;
+    if obj.get(&"jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || obj.get(&"method").and_then(Value::as_str) != Some("notifications/cancelled")
+        || obj.contains_key(&"id")
+    {
+        return None;
+    }
+    let params = obj.get(&"params")?.as_object()?;
+    let id = params.get(&"requestId")?;
+    (id.is_str() || id.is_number()).then(|| id.clone())
 }
 
 /// A stable key for a JSON-RPC id: type-tagged, so the string `"1"` and the number `1` (which never
