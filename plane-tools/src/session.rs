@@ -525,6 +525,9 @@ impl Call {
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
+        if self.output && self.ses.as_ref().is_some_and(flows::Ses::mailbox) {
+            return refuse_unscreened(self, out);
+        }
         if self.output {
             crate::output::state(self.output_answer.take().as_ref(), out)?;
         }
@@ -1306,9 +1309,11 @@ fn write_progress(
 
 /// Server-initiated records cannot use the carrier's out-of-band EMIT path under a gate.
 /// Refuse this call and cancel its upstream before any of those records can reach the caller.
-fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     s.failed = true;
     s.output_answer = None;
+    // Refusals themselves must answer this request, never enter an unscreened mailbox.
+    s.ses = None;
     let id = match &s.disposition {
         Some(Disposition::Request { id, .. }) => Some(id.clone()),
         _ => None,
