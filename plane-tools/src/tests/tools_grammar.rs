@@ -961,7 +961,10 @@ fn a_refused_url_does_not_echo_its_userinfo() {
     );
 }
 
-/// The same for `token_exchange.token_url:`, refused for plaintext to a public host.
+/// The same for a 1.5.5 `token_exchange.token_url:`, refused for plaintext to a public host. The
+/// exchange is core's since the auth switchover: core's one-time conversion judges it before the
+/// plane reads anything, and its refusal names the rule without echoing the URL at all, so neither
+/// the userinfo nor the credential in it reaches stderr or the admin validate endpoint.
 #[test]
 fn a_refused_token_url_does_not_echo_its_userinfo() {
     let err = legacy_grammar(json!({"canary": {
@@ -976,8 +979,13 @@ fn a_refused_token_url_does_not_echo_its_userinfo() {
         "the refusal echoes the credential: {err}"
     );
     assert!(
-        err.contains("Got `<redacted URL>`."),
-        "the refusal keeps its words and the rest of the URL: {err}"
+        !err.contains("busbar:"),
+        "the refusal echoes the userinfo: {err}"
+    );
+    assert!(
+        err.contains("`token_exchange.token_url:` must be https")
+            && err.contains("plaintext http is permitted only to a loopback host"),
+        "core's refusal keeps its words: {err}"
     );
 }
 
@@ -1131,6 +1139,79 @@ fn per_user_connection_settings_never_degrade_to_shared_authorization() {
         .expect_err("a caller-token exchange cannot be silently replaced by the operator token");
     assert!(error.contains("subject_token_from_caller"));
     assert!(!error.contains(CANARY));
+}
+
+/// C11 (`pages/planes/mcp.astro:548-549`: "Connections require an authorized HTTPS registration [...] and
+/// cannot be combined with token exchange on the same registration"), the half core owns since the auth
+/// switchover: the consent registration (`oauth:` in 1.5.5, core's `auth.connection` now) is judged by
+/// core's one-time conversion, never by the plane, so its HTTPS rule is proven here through that conversion.
+/// A connection-bound registration opens only when its endpoint, issuer and token endpoint are all HTTPS, and
+/// never beside a `token_exchange:`. The plane's half (an HTTPS MCP endpoint, no stdio) is
+/// `promised_security.rs` `c11_a_connection_registration_that_is_not_https_never_opens` and
+/// `core_converted_connection_refuses_stdio`.
+#[test]
+fn c11_a_connection_consent_registration_that_is_not_https_is_refused_by_core() {
+    const HTTPS_URL: &str = "https://mcp.example.com/mcp";
+    const HTTPS_ISSUER: &str = "https://auth.example.com";
+    const HTTPS_TOKEN: &str = "https://auth.example.com/token";
+    let connection = |url: &str, issuer: &str, token_endpoint: &str| {
+        json!({"web": {
+            "url": url,
+            "pin": {"mechanism": "unpinned"},
+            "upstream_credentials": "connection",
+            "oauth": {
+                "issuer": issuer,
+                "resource": "https://mcp.example.com/mcp",
+                "client_id": "busbar-public",
+                "redirect_uri": "https://gateway.example.com/connections/callback",
+                "authorization_endpoint": "https://auth.example.com/authorize",
+                "token_endpoint": token_endpoint,
+                "scopes": ["mcp.read"]
+            },
+            "tools_allow": {"search": {}}
+        }})
+    };
+    let read = legacy_grammar(connection(HTTPS_URL, HTTPS_ISSUER, HTTPS_TOKEN));
+    let cfg = read.unwrap_or_else(|e| panic!("the HTTPS registration converts and reads: {e}"));
+    assert_eq!(
+        cfg.effective_upstream_credentials("web"),
+        Some(busbar_contract::config::UpstreamCreds::Connection)
+    );
+    assert!(
+        cfg.servers["web"].core_upstream && !cfg.servers["web"].exchanges_token,
+        "core owns the connection; the plane states no exchange for it"
+    );
+
+    let err = legacy_grammar(connection(
+        "http://mcp.example.com/mcp",
+        HTTPS_ISSUER,
+        HTTPS_TOKEN,
+    ))
+    .expect_err("a plaintext MCP endpoint never opens");
+    assert!(
+        err.contains("`upstream_credentials: connection` requires an HTTPS"),
+        "{err}"
+    );
+    for (issuer, token_endpoint) in [
+        ("http://auth.example.com", HTTPS_TOKEN),
+        (HTTPS_ISSUER, "http://auth.example.com/token"),
+    ] {
+        let err = legacy_grammar(connection(HTTPS_URL, issuer, token_endpoint))
+            .expect_err("a plaintext authorization server never opens");
+        assert!(err.contains("invalid `oauth:` issuer"), "{issuer}: {err}");
+    }
+
+    let mut exchanged = connection(HTTPS_URL, HTTPS_ISSUER, HTTPS_TOKEN);
+    exchanged["web"]["aud"] = json!("https://mcp.example.com/mcp");
+    exchanged["web"]["token_exchange"] = json!({
+        "token_url": "https://as.internal/token",
+        "subject_token": {"module": "fixture-env-source", "settings": {"name": "BUSBAR_WEB_SUBJECT"}}
+    });
+    let err = legacy_grammar(exchanged).expect_err("a connection never rides beside an exchange");
+    assert!(
+        err.contains("cannot be combined with `token_exchange:`"),
+        "{err}"
+    );
 }
 
 #[test]
