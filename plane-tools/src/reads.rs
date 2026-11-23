@@ -215,8 +215,8 @@ impl Serialize for Messages<'_> {
 ///
 /// # Errors
 ///
-/// `400` + `-32602` without a string `params.name`; `404` + `-32000` for a prompt that does not
-/// exist or is not the caller's, in one sentence.
+/// `400` + `-32602` when `params.name` is missing, is not a string, or exceeds the byte limit.
+/// `404` + `-32602` when the prompt is absent or outside the caller's grants.
 pub fn prompt_named<'c>(
     catalogue: &'c Catalogue,
     id: &impl Serialize,
