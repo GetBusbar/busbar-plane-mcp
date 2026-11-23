@@ -175,10 +175,15 @@ fn routes_of(top: &mut Map) -> Result<Map, Fail> {
 
 /// An RFC 9728 issuer identifier as docs/mcp.md admits one: an absolute http(s) URI naming an authority.
 fn issuer(uri: &str) -> bool {
+    // Check the written authority before URL parsing, which can repair missing authority separators.
     uri.strip_prefix("https://")
         .or_else(|| uri.strip_prefix("http://"))
         .and_then(|rest| rest.split(['/', '?', '#']).next())
         .is_some_and(|authority| !authority.is_empty())
+        && !uri
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || matches!(byte, b' ' | b'\\'))
+        && url::Url::parse(uri).is_ok_and(|url| url.host_str().is_some())
 }
 
 fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
@@ -193,14 +198,20 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
             return Err(config_error(format!("mcp: unknown key `{key}`")));
         }
     }
-    let authorization_servers = string_list(
+    let mut authorization_servers = string_list(
         map.get(&"authorization_servers"),
         "mcp.authorization_servers",
     )?;
-    if let Some(entry) = authorization_servers.iter().find(|entry| !issuer(entry)) {
-        return Err(config_error(format!(
-            "mcp.authorization_servers: the entry `{entry}` is not an absolute http(s) URI"
-        )));
+    for (index, entry) in authorization_servers.iter_mut().enumerate() {
+        let trimmed = entry.trim_ascii();
+        if !issuer(trimmed) {
+            return Err(config_error(format!(
+                "mcp.authorization_servers[{index}] must be an absolute http(s) URI with a host"
+            )));
+        }
+        if trimmed.len() != entry.len() {
+            *entry = trimmed.to_owned();
+        }
     }
     let scopes_supported = string_list(map.get(&"scopes_supported"), "mcp.scopes_supported")?;
     let allowed_origins = string_list(map.get(&"allowed_origins"), "mcp.allowed_origins")?;
@@ -340,11 +351,19 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         }
         top.insert(ROUTES_KEY, Value::from(routes));
     }
+    let resource = resource_of(top.get(&"resource"))?;
+    if let Some(issuers) = top
+        .get_mut(&"resource")
+        .and_then(|block| block.get_mut("authorization_servers"))
+        .filter(|issuers| issuers.is_array())
+    {
+        *issuers = json!(resource.authorization_servers);
+    }
     let normalized = to_bytes(&Value::from(top.clone()))?;
     top.remove(&"format");
     // Core's route bindings (D6, incl. the audience): read by core, never by the plane.
     top.remove(&ROUTES_KEY);
-    let resource = resource_of(top.remove(&"resource").as_ref())?;
+    top.remove(&"resource");
     let servers = match top.remove(&"servers") {
         None => Map::new(),
         Some(servers) if servers.is_null() => Map::new(),
@@ -883,6 +902,51 @@ mod documented_block_tests {
         let s = settle(br#"{"canonical_uri":"https://gateway.example.com/mcp","authorization_servers":["https://login.example.com"]}"#)
             .expect("canonical_uri");
         assert!(s.section.servers.is_empty());
+    }
+
+    #[test]
+    fn issuer_validation_keeps_valid_paths_and_names_the_invalid_list_position() {
+        let good = "http://[::1]:9100/issuer";
+        let settled =
+            settle(&json::to_vec(&json!({"authorization_servers": [good]})).expect("JSON"))
+                .expect("a loopback issuer with a path");
+        assert_eq!(
+            settled.resource.authorization_servers,
+            vec![good.to_owned()]
+        );
+
+        for bad in [
+            "https://login.example.com:invalid/issuer",
+            "https://login.example.com/issuer name",
+        ] {
+            let error = settle(
+                &json::to_vec(&json!({"authorization_servers": [good, bad]})).expect("JSON"),
+            )
+            .expect_err("an invalid issuer");
+            assert_eq!(error.code(), refused::R_CONFIG);
+            assert_eq!(
+                error.text(),
+                "mcp.authorization_servers[1] must be an absolute http(s) URI with a host"
+            );
+        }
+    }
+
+    #[test]
+    fn issuer_whitespace_is_trimmed_in_legacy_and_current_settings() {
+        let issuer = "https://login.example.com/issuer";
+        let scope = " tools.read ";
+        let block = json!({
+            "authorization_servers": [format!(" \t{issuer}\r\n ")],
+            "scopes_supported": [scope],
+        });
+        for bag in [block.clone(), json!({"format": FORMAT, "resource": block})] {
+            let open = settle(&json::to_vec(&bag).expect("JSON")).expect("padded issuer");
+            assert_eq!(open.resource.authorization_servers, vec![issuer.to_owned()]);
+            assert_eq!(open.resource.scopes_supported, vec![scope.to_owned()]);
+            let config: Value = json::parse(&open.config.expect("CONFIG")).expect("JSON");
+            assert_eq!(config["resource"]["authorization_servers"], json!([issuer]));
+            assert_eq!(config["resource"]["scopes_supported"], json!([scope]));
+        }
     }
 
     /// NEEDS MIN3-REDS (196): the format-2 bag the migrator writes back carries core's `canonical_uri` beside
