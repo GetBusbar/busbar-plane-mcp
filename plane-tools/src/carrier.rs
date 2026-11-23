@@ -82,7 +82,7 @@ pub enum Live {
     Ask(Vec<u8>),
     /// Every ask is answered: the request, retried with the answers, and the round it is.
     Retry(Value, u32),
-    /// The ask failed (the caller answered it with an error): the caller is handed the `input_required`
+    /// The ask expired or was answered with an error: the caller is handed the `input_required`
     /// result as the answer of the request it asked for.
     Fallback(Vec<u8>),
 }
@@ -160,6 +160,9 @@ impl Carriers {
             let Some(mut ask) = c.asks.remove(&n) else {
                 return Live::Nothing;
             };
+            if ask.lapsed(now_ns) {
+                return Live::Fallback(ask.fallback);
+            }
             match reply {
                 Reply::Failed(_) => Live::Fallback(ask.fallback),
                 Reply::Answered(_, response) => {

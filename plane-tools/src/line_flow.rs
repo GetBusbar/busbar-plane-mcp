@@ -100,13 +100,11 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<bool, Fail> {
         let carrier = call.carrier;
-        let now = h.mono_ns();
-        call.now_ns = now;
         let Some(message) = value.as_mut() else {
             return Ok(false);
         };
         if let Some(reply) = line::reply(message) {
-            return match self.carriers.replied(carrier, reply, now) {
+            return match self.carriers.replied(carrier, reply, h.mono_ns()) {
                 Live::Nothing => self.line_answer(call, out, &[]),
                 Live::Ask(ask) => {
                     wire::emit(out, carrier, &ask)?;
@@ -153,6 +151,7 @@ impl Mcp {
     /// the request's answer as it is.
     pub(crate) fn answer_input_required(
         &self,
+        h: &Host,
         s: &mut Call,
         out: &mut Out<'_>,
         body: &[u8],
@@ -163,7 +162,7 @@ impl Mcp {
             let original = s.original.clone();
             if let (Some(original), Some(result)) = (original, result) {
                 let held = (original, body.to_vec(), s.live_round);
-                if let Some(first) = self.carriers.liven(s.carrier, held, result, s.now_ns) {
+                if let Some(first) = self.carriers.liven(s.carrier, held, result, h.mono_ns()) {
                     wire::emit(out, s.carrier, &first)?;
                     return s.answer(out, 200, &[]);
                 }

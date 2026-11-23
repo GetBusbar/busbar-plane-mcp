@@ -435,8 +435,6 @@ pub struct Call {
     pub(crate) task: Option<crate::task_flow::TaskCall>,
     /// The line carrier this request is a line of (0 = not a line).
     pub(crate) carrier: u64,
-    /// The host's monotonic clock when the line arrived.
-    pub(crate) now_ns: u64,
     /// The request as the line carried it (after being raised), as written: what a livened ask retries.
     pub(crate) original: Option<crate::raw::Raw>,
     /// The live ask round this request is the retry of.
@@ -541,7 +539,6 @@ impl Call {
             rung_sse: false,
             task: None,
             carrier: 0,
-            now_ns: 0,
             original: None,
             live_round: 0,
             revision: None,
@@ -3078,7 +3075,7 @@ impl Mcp {
             Admission::Asked(body, line) => {
                 self.write_minted(s, out)?;
                 self.record_line(out, &mut s.scratch, &line)?;
-                self.answer_input_required(s, out, &body)
+                self.answer_input_required(h, s, out, &body)
             }
             go @ Admission::Go(_) => {
                 s.admission = Some(go);
@@ -3287,7 +3284,7 @@ impl Mcp {
                     .map_or_else(Vec::new, |cfg| {
                         crate::ask::input_required_result(&id, cfg, &capabilities, &request_state)
                     });
-                self.answer_input_required(s, out, &body)
+                self.answer_input_required(h, s, out, &body)
             }
         }
     }
@@ -4231,7 +4228,7 @@ impl Mcp {
                             }
                             Ok(())
                         } else {
-                            self.answer_input_required(s, out, &body)
+                            self.answer_input_required(h, s, out, &body)
                         }
                     }
                     Err(refusal) => {
