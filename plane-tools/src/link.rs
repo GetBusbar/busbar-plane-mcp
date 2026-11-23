@@ -76,6 +76,9 @@ pub(crate) struct Link {
     /// The message in flight was carried on a held stream ([`Link::carry`]): it has no stateless answer of
     /// its own to fall back to.
     carried: bool,
+    /// The member's own messages (not the answer) the stream carried while the call was out, in order,
+    /// for the call to relay (a `notifications/progress` naming busbar's token); taken after each chunk.
+    notices: Vec<String>,
 }
 
 fn request_of(call: &OutboundCall) -> OutboundRequest {
@@ -153,6 +156,7 @@ impl Link {
             call_id,
             keep: false,
             carried: false,
+            notices: Vec::new(),
         }
     }
 
@@ -202,6 +206,11 @@ impl Link {
     /// The stateless answer the call falls back to.
     pub(crate) fn first(&self) -> Answer {
         self.first.clone()
+    }
+
+    /// The member's messages the last chunk carried while the call was out, in order (see `notices`).
+    pub(crate) fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
     }
 
     /// Whether the link has settled or been abandoned (later pieces of its exchanges are ignored).
@@ -323,6 +332,17 @@ impl Link {
                     return answer;
                 }
                 self.end(answer)
+            }
+            // Another message of the member while the call is out: kept for the call to relay, bounded as
+            // the relay itself is.
+            Stage::Calling
+                if (name.is_none() || name == Some("message"))
+                    && data.len() <= crate::call::PROGRESS_FRAME_MAX
+                    && u32::try_from(self.notices.len())
+                        .is_ok_and(|n| n < crate::call::PROGRESS_MAX) =>
+            {
+                self.notices.push(data.to_owned());
+                LinkStep::Wait
             }
             _ => LinkStep::Wait,
         }

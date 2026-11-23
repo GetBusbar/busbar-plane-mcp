@@ -599,6 +599,17 @@ impl Call {
                 _ => wire::respond_line(out, &body),
             }
         } else if let Some(ses) = self.ses.as_mut().filter(|s| s.serving()) {
+            if self.progress.streaming() && !ses.mailbox() {
+                // The session caller's response began as an event stream with the first relayed
+                // progress message: the answer, lowered into the session's shape, is its last event.
+                let (_, lowered) = crate::sessions::lowered(status, body);
+                let event = self.progress.last_event(&lowered);
+                if !event.is_empty() {
+                    wire::body(out, event)?;
+                }
+                out.put(tag::END, &[])?;
+                return Ok(());
+            }
             ses.deliver(out, &mut self.scratch, status, body)
         } else if self.progress.streaming() {
             // The response began as an event stream with the first relayed progress message: the
@@ -1322,7 +1333,10 @@ fn is_notification(message: &Raw) -> bool {
 }
 
 /// Where this call's progress goes, or `None` when it has nowhere to go: the caller has its answer,
-/// the call is a task's, or the request is in a session.
+/// or the call is a task's. A session caller is written it as the stateless caller is (its POST's
+/// answer becomes an event stream), or, when its messages are POSTed to a `2024-11-05` stream's
+/// address, as entries of that stream's mailbox ahead of the answer; a request whose session is not
+/// yet serving it has nowhere to go.
 fn progress_to(s: &Call) -> Option<crate::call::ProgressTo> {
     if s.responded || s.task.is_some() {
         return None;
@@ -1330,18 +1344,26 @@ fn progress_to(s: &Call) -> Option<crate::call::ProgressTo> {
     if s.line {
         return (s.carrier != 0).then_some(crate::call::ProgressTo::Line(s.carrier));
     }
-    if s.ses.is_some() {
-        return None;
+    if let Some(ses) = s.ses.as_ref() {
+        // Under an output gate a session caller's answer is the gate's alone: no progress is relayed.
+        if !ses.serving() || s.output {
+            return None;
+        }
+        if ses.mailbox() {
+            return Some(crate::call::ProgressTo::Mailbox);
+        }
     }
     Some(crate::call::ProgressTo::Stream)
 }
 
-/// One relayed message, written: a line on the caller's carrier, or one event of its response,
-/// which the first one begins.
+/// One relayed message, written: a line on the caller's carrier, one event of its response, which
+/// the first one begins, or one entry of its legacy stream's mailbox (`ses`, written through `buf`).
 fn write_progress(
     out: &mut Out<'_>,
     to: crate::call::ProgressTo,
     begun: &mut bool,
+    ses: Option<&mut flows::Ses>,
+    buf: &mut Vec<u8>,
     frame: &[u8],
 ) -> Result<(), Fail> {
     match to {
@@ -1353,6 +1375,10 @@ fn write_progress(
             }
             wire::body(out, frame)
         }
+        crate::call::ProgressTo::Mailbox => match ses {
+            Some(ses) => ses.post(out, buf, frame),
+            None => Ok(()),
+        },
     }
 }
 
@@ -1410,7 +1436,7 @@ fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     };
     let mut begun = s.progress.streaming();
     crate::call::progress_frames_bounded(&s.raw, &mut s.progress, caller, to, &mut |frame| {
-        write_progress(out, to, &mut begun, frame)
+        write_progress(out, to, &mut begun, s.ses.as_mut(), &mut s.scratch, frame)
     })?;
     if begun {
         s.progress.begin_stream();
@@ -1418,7 +1444,8 @@ fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     Ok(())
 }
 
-/// One message of a stdio member that is a progress notification, relayed when it is this call's.
+/// One message of a stdio member (or of a `2024-11-05` member's stream) that is a progress notification,
+/// relayed when it is this call's.
 fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(to) = progress_to(s) else {
         return Ok(());
@@ -1431,7 +1458,7 @@ fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), 
         return refuse_unscreened(s, out);
     }
     if let Some(frame) = s.progress.frame(message, caller, to) {
-        write_progress(out, to, &mut begun, frame)?;
+        write_progress(out, to, &mut begun, s.ses.as_mut(), &mut s.scratch, frame)?;
     }
     if begun {
         s.progress.begin_stream();
@@ -4538,9 +4565,24 @@ mod progress_to_tests {
     }
 
     #[test]
-    fn a_session_caller_is_written_no_progress() {
+    fn a_session_caller_is_written_progress_as_its_response_stream() {
         let mut call = Call::new(false, String::new());
         call.ses = Some(flows::Ses::in_session());
+        assert_eq!(progress_to(&call), Some(ProgressTo::Stream));
+    }
+
+    #[test]
+    fn a_legacy_session_caller_is_written_progress_in_its_streams_mailbox() {
+        let mut call = Call::new(false, String::new());
+        call.ses = Some(flows::Ses::in_legacy_session());
+        assert_eq!(progress_to(&call), Some(ProgressTo::Mailbox));
+    }
+
+    #[test]
+    fn a_gated_session_caller_is_written_no_progress() {
+        let mut call = Call::new(false, String::new());
+        call.ses = Some(flows::Ses::in_session());
+        call.output = true;
         assert_eq!(progress_to(&call), None);
     }
 

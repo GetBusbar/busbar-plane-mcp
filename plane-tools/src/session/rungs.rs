@@ -284,6 +284,27 @@ impl Mcp {
         } else {
             LinkStep::Wait
         };
+        // The member's own messages ahead of the call's answer (its progress): relayed to the caller as a
+        // stdio member's are. A look's listing carries no token of the caller's, so nothing of it is.
+        let notices = s
+            .link
+            .as_mut()
+            .map(link::Link::take_notices)
+            .unwrap_or_default();
+        if !notices.is_empty() && !Self::looking(s) {
+            let answered = s.responded;
+            for notice in &notices {
+                super::relay_message(s, notice.as_bytes(), out)?;
+            }
+            // The output gate refused a relayed message: that refusal is the call's answer, and nothing
+            // more the link reads is (its stream was cut with the refusal).
+            if !answered && s.responded {
+                if let Some(link) = s.link.as_mut() {
+                    let _abandoned = link.broken();
+                }
+                return Ok(());
+            }
+        }
         self.link_step(h, s, step, out)
     }
 

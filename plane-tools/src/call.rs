@@ -1440,6 +1440,9 @@ pub(crate) enum ProgressTo {
     Stream,
     /// One line on this line carrier, written with EMIT.
     Line(u64),
+    /// A `2024-11-05` session caller, whose messages are POSTed to its stream's address: one entry of
+    /// that stream's mailbox, ahead of the answer's own.
+    Mailbox,
 }
 
 /// THE PROGRESS RELAY of one call: the token busbar sent the member, how many messages went to the

@@ -79,6 +79,15 @@ impl Ses {
         }
     }
 
+    /// A message posted to a `2024-11-05` stream's address, as `progress_to` sees it (tests).
+    #[cfg(test)]
+    pub(super) fn in_legacy_session() -> Self {
+        Ses {
+            to_mailbox: true,
+            ..Self::in_session()
+        }
+    }
+
     fn new(h: &Host, now_ns: u64) -> Self {
         Ses {
             id: String::new(),
@@ -127,9 +136,22 @@ impl Ses {
         if !self.to_mailbox {
             return wire::respond(out, status, "application/json", &body);
         }
+        self.post(out, buf, &body)?;
+        wire::respond(out, STATUS_ACCEPTED, "application/json", &[])
+    }
+
+    /// One message, as the session's client is written it, as the next entry of the legacy stream's
+    /// mailbox (a relayed progress message ahead of the answer, or the answer itself); the stream is
+    /// signalled to collect it.
+    pub(super) fn post(
+        &mut self,
+        out: &mut Out<'_>,
+        buf: &mut Vec<u8>,
+        message: &[u8],
+    ) -> Result<(), Fail> {
         let key = sessions::mailbox_key(&self.id, self.now_ns, &self.salt, self.seq);
         self.seq = self.seq.saturating_add(1);
-        sessions::message_event(&body, |event| {
+        sessions::message_event(message, |event| {
             wire::store_caller(out, buf, &key, event, sessions::MAILBOX_TTL_S)
         })?;
         out.put_pod_tail(
@@ -139,8 +161,7 @@ impl Ses {
                 _r: 0,
             },
             self.id.as_bytes(),
-        )?;
-        wire::respond(out, STATUS_ACCEPTED, "application/json", &[])
+        )
     }
 }
 
@@ -572,6 +593,8 @@ impl Mcp {
             }
             Step::Dispatch(value) => {
                 s.serve(legacy);
+                // A progress message relayed to this client is written in the session's revision.
+                s.revision = Some(revision);
                 let mut value = *value;
                 if let Some(caps) = rec.caps.as_ref() {
                     sessions::with_session_caps(&mut value, caps);

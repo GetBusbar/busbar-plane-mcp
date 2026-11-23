@@ -2492,10 +2492,10 @@ fn progress_i_a_member_that_fails_after_progress_is_answered_in_the_stream() {
 }
 
 /// 10: a task's call relays nothing: its caller has its task answer, the member's progress writes nothing.
-/// (The session caller's half of design test 10 needs a session flight this file has no helper for; its rule,
-/// `progress_to` refusing a session call, is held by the unit tests with the session code.)
+/// (A session caller is relayed progress as the stateless caller is, or through its `2024-11-05` stream's
+/// mailbox: `progress_to` and its unit tests with the session code hold that rule.)
 #[test]
-fn progress_j_a_session_caller_and_a_task_get_none() {
+fn progress_j_a_task_gets_none() {
     let mut core = Core::new();
     everyone(&mut core, "alice");
     let node = core.node("node-a");

@@ -195,3 +195,30 @@ fn an_initialize_the_member_refuses_abandons_the_link() {
         "error": {"code": -32602, "message": "unsupported"}});
     assert_eq!(link.feed(&message(&refusal)), LinkStep::Abandon);
 }
+
+#[test]
+fn a_members_message_ahead_of_the_calls_answer_is_kept_for_the_call_to_relay() {
+    let mut link = link();
+    assert_eq!(link.opened(200, true), LinkStep::Wait);
+    let init = sent(link.feed(&event("endpoint", "/messages?sessionId=abc")));
+    assert_eq!(link.posted(init.exchange, 202), LinkStep::Wait);
+    let initialized = sent(link.feed(&message(&offer())));
+    // Nothing the member says before the call is out is the call's.
+    assert!(link.take_notices().is_empty());
+    let call = sent(link.posted(initialized.exchange, 202));
+    assert_eq!(link.posted(call.exchange, 202), LinkStep::Wait);
+
+    let progress = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+        "params": {"progressToken": "busbar-1", "progress": 1, "total": 2}});
+    let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
+    let mut chunk = message(&progress);
+    chunk.extend_from_slice(&message(&result));
+    let LinkStep::Settle(_) = link.feed(&chunk) else {
+        panic!("the call's answer settles the link");
+    };
+    let notices = link.take_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let kept: Value = busbar_contract::json::parse(notices[0].as_bytes()).unwrap();
+    assert_eq!(kept, progress);
+    assert!(link.take_notices().is_empty(), "taken once");
+}
