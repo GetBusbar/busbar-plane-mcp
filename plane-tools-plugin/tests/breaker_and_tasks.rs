@@ -838,6 +838,21 @@ fn assert_unavailable(told: &Told) -> Value {
 
 // ---- (1)-(3) the breaker ----
 
+#[test]
+fn a_server_can_serve_the_next_call_after_one_sub_threshold_failure() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node();
+    assert_ne!(node.facts() & p::FB_TRIP_ONLY, 0);
+
+    let mut fs = Server::default();
+    let failed = call_fs(&mut core, &node, &mut fs, 0, false);
+    assert_eq!(failed.status, Some(503));
+    let served = call_fs(&mut core, &node, &mut fs, 0, true);
+    assert_eq!(fs.dials, 2);
+    assert_eq!(served.status, Some(200));
+}
+
 /// (1) The stub fails until its cell trips; the next `tools/call` is refused by core before any socket and the
 /// client is answered `503`, `-32030`, `data` {reason, server, retry_after_ms} with the remaining cooldown core's
 /// refusal carries (greater than 0), and the stub records no new connection.

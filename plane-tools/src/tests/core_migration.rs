@@ -21,7 +21,7 @@ pub(crate) fn converted(section: &Value) -> Result<Value, String> {
     let source = busbar_contract::yaml::to_string(&json::to_yaml(&source).unwrap()).unwrap();
     std::fs::write(&path, source).unwrap();
     std::fs::write(scratch.0.join("providers.yaml"), "{}\n").unwrap();
-    let mut facts = busbar_migrate::Facts::of_process(Vec::new(), Vec::new());
+    let mut facts = busbar_migrate::Facts::of_process(Vec::new(), Vec::new(), "BUSBAR_PROVIDERS");
     facts.env = |_| None;
     facts.cwd.clone_from(&scratch.0);
     let plan = busbar_migrate::plan(&busbar_migrate::Inputs::new(&path, &facts, &|_, _| Ok(())))
