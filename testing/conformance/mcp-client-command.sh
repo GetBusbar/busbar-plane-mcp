@@ -16,13 +16,13 @@ export MCP_SUBJECT_UPSTREAM_URL="$url" MCP_SUBJECT_WORKDIR="$MCP_CLIENT_OUT/boot
 SUBJECT_PIDS=""; log="$MCP_CLIENT_OUT/boot-$slug.log"
 reap() { rc=$?; for p in $SUBJECT_PIDS; do kill "$p" 2>/dev/null; done; rm -f "$MCP_SUBJECT_WORKDIR/signing.key" "$MCP_SUBJECT_WORKDIR/seam-bearer" "$MCP_SUBJECT_WORKDIR"/tls/*.key; [ "$rc" -eq 0 ] || tail -30 "$log" >&2; }; trap reap EXIT
 say() { printf '%s\n' "$*" >&2; }; die() { say "mcp-client-command: $*"; exit 1; }
-. testing/mcp-conformance/mcp-subject/boot.sh; boot_busbar_subject >"$log" 2>&1
+. testing/mcp-conformance/mcp-subject/boot.sh; boot_busbar_subject >"$log" 2>&1 || die "Busbar subject boot failed for $url"
 set +e +o pipefail
 env_json='"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}'
 post() { local -a n=(); [ -z "${3:-}" ] || n=(-H "mcp-name: $3"); curl -s --max-time 60 -X POST "$SUBJECT_URL" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H "mcp-method: $2" -H 'mcp-protocol-version: 2026-07-28' ${n[@]+"${n[@]}"} -d "$1"; }
 list="$(post "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$env_json}}" tools/list)"; say "tools/list: $list"
 tool="$(printf '%s' "$list" | grep -o '"name":"[^"]*"' | head -1 | cut -d'"' -f4)"
-[ -n "$tool" ] || { say "no tool to call: Busbar published none for $url"; exit 0; }
+[ -n "$tool" ] || die "no tool to call: Busbar published none for $url"
 args=""; for n in $(printf '%s' "$list" | grep -o -E '"[A-Za-z0-9_]+":\{[^{}]*"type":"(number|integer)"' | cut -d'"' -f2); do args="$args\"$n\":2,"; done
 for n in $(printf '%s' "$list" | grep -o -E '"[A-Za-z0-9_]+":\{[^{}]*"type":"string"' | cut -d'"' -f2); do args="$args\"$n\":\"test\","; done
 for n in $(printf '%s' "$list" | grep -o -E '"[A-Za-z0-9_]+":\{[^{}]*"type":"boolean"' | cut -d'"' -f2); do args="$args\"$n\":true,"; done

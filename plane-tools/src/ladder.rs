@@ -252,6 +252,23 @@ impl Ladder {
         self.rung
     }
 
+    /// A further page of this operation, carried in the session already negotiated for it.
+    pub(crate) fn lower(&self, request: OutboundRequest) -> OutboundRequest {
+        let Some(revision) = self.revision else {
+            return request;
+        };
+        let mut lowered = OutboundRequest::default();
+        compat::lower_request(
+            &mut lowered,
+            &request,
+            &request.url,
+            revision,
+            self.session.as_deref(),
+            None,
+        );
+        lowered
+    }
+
     /// `initialize` was answered (`session` = the `Mcp-Session-Id` its head carried): the member's
     /// revision when it is one this plane speaks, else the stateless answer is the call's.
     pub(crate) fn initialized(&mut self, answer: &Answer, session: Option<&str>) -> Next {

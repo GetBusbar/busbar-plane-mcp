@@ -149,7 +149,13 @@ impl Mcp {
     }
 
     /// What the ladder came to: the next exchange to carry, or the answer that is the call's.
-    fn after(&self, h: &Host, s: &mut Call, next: Next, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(super) fn after(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        next: Next,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
         match next {
             Next::Send(exchange) => Self::send_rung(s, &exchange, out),
             Next::Link(exchange) => {
@@ -201,7 +207,11 @@ impl Mcp {
 
     /// Ask core to carry one exchange on the call's member: its head, the scope its token is asked for
     /// and its body. The credential, the pin and the dial are core's on every exchange.
-    fn send_rung(s: &mut Call, exchange: &Exchange, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(super) fn send_rung(
+        s: &mut Call,
+        exchange: &Exchange,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
@@ -213,8 +223,12 @@ impl Mcp {
         )?;
         out.put_text(generic::H_METHOD, exchange.call.verb)?;
         out.put_text(generic::H_PATH, &exchange.call.target)?;
-        // A look's rungs ask the scope its listing asked; the call's ask the call's.
-        if let Some(scope) = s.up_scope.as_ref().or(s.listing_scope.as_ref()) {
+        let scope = if Self::looking(s) || s.listing_member().is_some() {
+            &s.listing_scope
+        } else {
+            &s.up_scope
+        };
+        if let Some(scope) = scope {
             out.put_text(tag::UP_SCOPE, scope)?;
         }
         for (name, value) in &exchange.call.fields {
