@@ -126,7 +126,7 @@ impl std::fmt::Display for ArgWhy {
             ),
             ArgWhy::DepthExceeded => write!(
                 f,
-                "the tool arguments nest deeper than {MAX_VALUE_DEPTH} levels, which is refused \
+                "the input schema or tool arguments nest deeper than {MAX_VALUE_DEPTH} levels, which is refused \
                  rather than walked partially"
             ),
             ArgWhy::WorkExceeded => write!(f, "the schema and arguments exceed the inspection work budget"),
@@ -176,7 +176,8 @@ impl std::fmt::Display for ArgRefusal {
             ),
             None if matches!(
                 self.why,
-                ArgWhy::SchemaPattern
+                ArgWhy::DepthExceeded
+                    | ArgWhy::SchemaPattern
                     | ArgWhy::SchemaDepth
                     | ArgWhy::SchemaRef(_)
                     | ArgWhy::WorkExceeded
@@ -465,17 +466,25 @@ fn weigh_written(value: &[u8], depth: usize, nodes: &mut usize) -> Result<(), Ar
     }
     match value.first() {
         Some(b'{') => {
-            let object = busbar_contract::spans::members(value, 0).ok_or(ArgWhy::WorkExceeded)?;
-            for member in &object.members {
-                *nodes = nodes.saturating_add(member.key.len());
-                if *nodes > MAX_INSPECTION_WORK {
-                    return Err(ArgWhy::WorkExceeded);
+            // The wire scanner borrows one member at a time, including after the budget fails.
+            let mut result = Ok(());
+            busbar_contract::spans::scan(value, 0, |member| {
+                if result.is_err() {
+                    return;
                 }
-                let child = value
-                    .get(member.value_start..member.value_end)
-                    .ok_or(ArgWhy::WorkExceeded)?;
-                weigh_written(child, depth + 1, nodes)?;
-            }
+                let Some(key) = text_of(member.raw_key) else {
+                    result = Err(ArgWhy::WorkExceeded);
+                    return;
+                };
+                *nodes = nodes.saturating_add(key.len());
+                result = if *nodes > MAX_INSPECTION_WORK {
+                    Err(ArgWhy::WorkExceeded)
+                } else {
+                    weigh_written(member.value().of(value), depth + 1, nodes)
+                };
+            })
+            .ok_or(ArgWhy::WorkExceeded)?;
+            result?;
         }
         Some(b'[') => {
             for child in elements(value).into_iter().flatten() {
@@ -1102,18 +1111,14 @@ fn expand_into(
     seen: &mut std::collections::BTreeSet<usize>,
     budget: usize,
 ) -> Result<(), ArgWhy> {
-    if budget == 0 {
-        return if schemas.is_empty() {
-            Ok(())
-        } else {
-            Err(ArgWhy::SchemaDepth)
-        };
-    }
     let doc = inspect.doc;
     let references = inspect.references;
     for &node in schemas {
         if !is_object(doc, node) || !seen.insert(node.start) {
             continue;
+        }
+        if budget == 0 {
+            return Err(ArgWhy::SchemaDepth);
         }
         out.push(node);
         inspect.work.nodes(|applied| {
