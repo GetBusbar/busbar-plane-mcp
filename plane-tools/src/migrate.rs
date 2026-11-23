@@ -12,10 +12,10 @@
 //! - the plane keeps what is protocol policy: the allow-lists (tools, prompts, resources, templates), asks,
 //!   sampling bounds, the pin mechanism word, timeouts, transport word, hooks and the `mcp:` block's resource facts.
 //!
-//! The marker is `format`: absent = the 1.5.x shape (the bare `tools:` section, or wrapped as `{tools, mcp}`);
-//! `2` = current (normalized CONFIG is returned); anything newer is refused R_VERSION, text starting NEWER, and
-//! nothing is written. Pools are core's top-level `pools:`; the host used to inject them into this section and
-//! they are dropped here.
+//! A `format` version marker selects the current grammar. Format `2` returns normalized CONFIG. Anything
+//! newer is refused R_VERSION with text starting NEWER. A bag without a marker uses the 1.5.x shape (the
+//! bare `tools:` section, or wrapped as `{tools, mcp}`). Pools are core's top-level `pools:`; the host used
+//! to inject them into this section and they are dropped here.
 
 use busbar_contract::json::{
     self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
@@ -238,10 +238,29 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
             }
         }
     };
-    match top.get(&"format").map(Value::as_u64) {
+    // Legacy registrations may be named `format`, `servers`, or `resource`. A current-shaped
+    // servers or resource block still calls for a version marker.
+    let format = top
+        .get(&"format")
+        .filter(|marker| {
+            !has_server_pin(marker)
+                || ["servers", "resource"]
+                    .iter()
+                    .any(|key| top.get(key).is_some_and(|value| !has_server_pin(value)))
+        })
+        .map(Value::as_u64);
+    match format {
         Some(format) => current(top, format),
         None => older(top),
     }
+}
+
+/// The required discriminator of a server definition. The typed reader validates the definition.
+fn has_server_pin(value: &Value) -> bool {
+    value
+        .get("pin")
+        .and_then(|pin| pin.get("mechanism"))
+        .is_some_and(Value::is_str)
 }
 
 /// The section's text for `ToolsCfg`: reserved keys and the servers, one object.
@@ -377,12 +396,13 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
         }
     }
     // The 1.5.x bag is the section itself; a host that wrapped it as `{tools: <section>, mcp: <block>}` is read
-    // the same way. A server named `tools` is told apart by its `pin`.
+    // the same way. A server named `tools` or `mcp` has its own pin mechanism.
     let wrapped = !top.is_empty()
         && top.iter().all(|(k, _)| k == "tools" || k == "mcp")
         && top
             .get(&"tools")
-            .is_none_or(|t| t.is_null() || (t.is_object() && t.get("pin").is_none()));
+            .is_none_or(|t| t.is_null() || (t.is_object() && !has_server_pin(t)))
+        && top.get(&"mcp").is_none_or(|mcp| !has_server_pin(mcp));
     let (mut section, block): (Map, Option<Value>) = if wrapped {
         let section = match top.remove(&"tools") {
             None => Map::new(),
@@ -1022,6 +1042,68 @@ mod injected_conversion_tests {
             Some("https://gateway.example")
         );
         assert!(settled.section.servers.contains_key("files"));
+    }
+}
+
+#[cfg(test)]
+mod legacy_name_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_registrations_keep_names_that_double_as_settings_keys() {
+        let registration = json!({
+            "url": "https://mcp.example/mcp",
+            "pin": {"mechanism": "unpinned"}
+        });
+        for (bag, names) in [
+            (json!({"mcp": registration.clone()}), &["mcp"][..]),
+            (json!({"tools": registration.clone()}), &["tools"][..]),
+            (
+                json!({"tools": {"pin": registration.clone()}}),
+                &["pin"][..],
+            ),
+            (json!({"format": registration.clone()}), &["format"][..]),
+            (
+                json!({
+                    "format": registration.clone(),
+                    "servers": registration.clone(),
+                    "resource": registration,
+                }),
+                &["format", "servers", "resource"][..],
+            ),
+        ] {
+            let settled = settle(&json::to_vec(&bag).expect("JSON")).expect("legacy registrations");
+            let written = settled.config.expect("CONFIG");
+            let canonical = settle(&written).expect("canonical registrations");
+            assert_eq!(canonical.section.servers.len(), names.len());
+            for name in names {
+                assert!(settled.section.servers.contains_key(*name), "{name}");
+                assert!(canonical.section.servers.contains_key(*name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn versioned_settings_refuse_malformed_markers_and_mixed_shapes() {
+        for bag in [
+            &br#"{"format":"2","servers":{}}"#[..],
+            br#"{"format":null}"#,
+            br#"{"format":{}}"#,
+            br#"{"format":{"pin":{"mechanism":"unpinned"}},"servers":{}}"#,
+            br#"{"format":{"pin":{"mechanism":"unpinned"}},"resource":{"authorization_servers":[]}}"#,
+        ] {
+            assert_eq!(
+                settle(bag).expect_err("malformed marker").code(),
+                refused::R_VERSION
+            );
+        }
+        let newer = settle(br#"{"format":3,"servers":{}}"#).expect_err("newer marker");
+        assert_eq!(newer.code(), refused::R_VERSION);
+        assert!(newer.text().starts_with("NEWER:"));
+        let mixed =
+            settle(br#"{"format":2,"servers":{},"files":{"pin":{"mechanism":"unpinned"}}}"#)
+                .expect_err("a legacy registration next to a valid marker");
+        assert_eq!(mixed.code(), refused::R_CONFIG);
     }
 }
 
