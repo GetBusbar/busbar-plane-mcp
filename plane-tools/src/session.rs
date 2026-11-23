@@ -630,6 +630,9 @@ impl Call {
     /// Refuse the request. A task this session runs is not refused to its caller, who has its answer already
     /// or is owed the task: it ends `failed`, in the refusal's words.
     pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
+        if let Some(ses) = self.ses.as_mut() {
+            ses.legacy_touch = None;
+        }
         if self.task.as_ref().is_some_and(|t| t.runner) {
             let end = crate::tool_tasks::End::Failed(refusal.message.clone());
             return crate::task_flow::end_task(self, out, end);
@@ -1037,7 +1040,14 @@ impl Plane for Mcp {
         let bytes = bytes.get();
         match from {
             plane::FROM_UPSTREAM => self.piece_from_upstream(h, s, exchange, flags, bytes, out),
-            plane::FROM_CORE => self.piece_from_core(h, s, flags, bytes, out),
+            plane::FROM_CORE => {
+                let responded = s.responded;
+                self.piece_from_core(h, s, flags, bytes, out)?;
+                if !responded && s.responded && s.waiting == 0 {
+                    s.touch_legacy(out);
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1493,8 +1503,10 @@ impl Mcp {
         }
         call.params = message.and_then(|m| m.at("/params"));
         call.disposition = Some(disposition);
-        if call.project {
-            self.project(call, out)?;
+        if call.project
+            && matches!(&call.disposition, Some(Disposition::Request { row, .. }) if row.op == OP_TOOL_CALL)
+        {
+            Self::project(call.params.as_ref(), out)?;
         }
         self.gather(h, call, out)?;
         Ok(())
@@ -2193,14 +2205,8 @@ impl Mcp {
     }
 
     /// The projection a hook screens a `tools/call` on: size facts and the conversation (`RQ_PROJECT`).
-    fn project(&self, call: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(Disposition::Request { row, .. }) = &call.disposition else {
-            return Ok(());
-        };
-        if row.op != OP_TOOL_CALL {
-            return Ok(());
-        }
-        let Some(params) = call.params.as_ref() else {
+    fn project(params: Option<&Raw>, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(params) = params else {
             return Ok(());
         };
         projection::project(params, |p, conversation| -> Result<(), Fail> {
@@ -2313,10 +2319,32 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        flags: u32,
+        mut flags: u32,
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let mut committed = None;
+        if flags & plane::P_COMMITTED != 0 {
+            let mut touched = false;
+            for rec in Records::new(bytes)
+                .flatten()
+                .filter(|rec| rec.tag == tag::COMMITTED)
+            {
+                if let Ok(done) = rec.pod::<CommittedRec>() {
+                    match done.check {
+                        1 => committed = Some(done.outcome),
+                        flows::LEGACY_TOUCH_CHECK => touched = true,
+                        _ => {}
+                    }
+                }
+            }
+            if touched && committed.is_none() {
+                flags &= !plane::P_COMMITTED;
+                if flags == 0 {
+                    return Ok(());
+                }
+            }
+        }
         if s.stage == Stage::AppsDone {
             return Ok(());
         }
@@ -2353,7 +2381,7 @@ impl Mcp {
             }
         }
         if s.stage == Stage::Session {
-            return self.session_core(h, s, flags, bytes, out);
+            return self.session_core(h, s, flags, committed, bytes, out);
         }
         if flags & plane::P_EXHAUSTED != 0 {
             let server = s
@@ -2410,7 +2438,6 @@ impl Mcp {
         }
         streams::absorb(s, bytes);
         let mut miss_lookup = flags & plane::P_LOOKUP != 0;
-        let mut committed: Option<bool> = None;
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
                 tag::LOOKUP_HIT => {
@@ -2440,11 +2467,6 @@ impl Mcp {
                                 miss_lookup = false;
                             }
                         }
-                    }
-                }
-                tag::COMMITTED => {
-                    if let Ok(done) = rec.pod::<CommittedRec>() {
-                        committed = Some(done.outcome == commit::APPLIED);
                     }
                 }
                 tag::JUDGE_ANS => {
@@ -2490,6 +2512,7 @@ impl Mcp {
         if s.waiting != 0 {
             return Ok(());
         }
+        let committed = committed.map(|outcome| outcome == commit::APPLIED);
         match s.stage {
             Stage::TaskRead => self.task_read_done(s, out),
             Stage::TaskCommit => self.task_committed(h, s, committed, out),
@@ -2694,6 +2717,7 @@ impl Mcp {
             return Err(error);
         }
         s.stage = Stage::AppsForwarded;
+        s.touch_legacy(out);
         Ok(())
     }
 
@@ -3385,6 +3409,7 @@ impl Mcp {
                 }
                 s.admitted = Some(std::sync::Arc::new(admitted));
                 s.stage = Stage::Forwarded;
+                s.touch_legacy(out);
                 Ok(())
             }
             other => {
