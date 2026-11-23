@@ -26,13 +26,6 @@ pub fn json(value: &impl serde::Serialize) -> Vec<u8> {
 /// The discriminator on a result that asks the caller for something first.
 pub const RESULT_TYPE_INPUT_REQUIRED: &str = "input_required";
 
-/// THE DISCOVERY PATH FOR A GIVEN MOUNT (RFC 9728: the well-known segment, then the mount).
-#[cfg(test)]
-pub fn protected_resource_metadata_path(mount_path: &str) -> String {
-    let path: String = format!("/.well-known/oauth-protected-resource{mount_path}");
-    path
-}
-
 /// THE STATELESS REVISION: the one the plane's dispatch is written against, and the one busbar
 /// speaks to an upstream first.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
@@ -163,3 +156,10 @@ mod wire_json_tests;
 #[cfg(test)]
 #[path = "tests/allocation_release.rs"]
 pub(crate) mod allocation_release;
+
+#[cfg(test)]
+#[path = "tests/metadata_path.rs"]
+mod metadata_path;
+
+#[cfg(test)]
+pub use metadata_path::*;
