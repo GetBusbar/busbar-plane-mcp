@@ -183,6 +183,46 @@ fn a_call_and_an_asking_prompt_go_on() {
     );
 }
 
+#[test]
+fn malformed_prompt_arguments_are_refused_before_rendering_or_asking() {
+    for name in ["fs_greet", "fs_confirm"] {
+        for args in [
+            json!(null),
+            json!([]),
+            json!("loose text"),
+            json!({"who": 5}),
+            json!({"who": {"text": "Ann"}}),
+        ] {
+            let a = run("prompts/get", json!({"name": name, "arguments": args}));
+            assert!(matches!(a, Answer::Here { status: 400, .. }));
+            let v = body(&a);
+            assert_eq!(v["id"], 9);
+            assert_eq!(v["error"]["code"], -32602);
+        }
+    }
+    for args in [json!({}), json!({"who": "Ann"})] {
+        let a = run(
+            "prompts/get",
+            json!({"name": "fs_confirm", "arguments": args}),
+        );
+        assert_eq!(a, Answer::Far);
+    }
+}
+
+#[test]
+fn malformed_prompt_arguments_preserve_the_refusal_for_hidden_names() {
+    let (d, params) = request(
+        "prompts/get",
+        json!({"name": "fs_confirm", "arguments": {"who": null}}),
+    );
+    let params = Raw::of(&params);
+    let hidden = answer(&d, Some(&params), &catalogue(), &|_, _| false, |_| false);
+    let empty = Catalogue::build(1, &Default::default());
+    let absent = answer(&d, Some(&params), &empty, &everyone, |_| false);
+    assert!(matches!(hidden, Answer::Here { status: 404, .. }));
+    assert_eq!(hidden, absent);
+}
+
 /// A local refusal is answered with its own status and body.
 #[test]
 fn a_local_refusal_answers_its_own_status() {
