@@ -85,7 +85,7 @@ percent-encoding = "2"
 busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "cff66fc7c9d6283ca323273440de553fd2a42786", version = "=1.6.0" }
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar cd197d58219f573fa55505d22ccc37a435809ea0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 2a0d23519c301e47fbefc0cd6e8536df003af63c Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "02181ad51e81f9cb33a0648117b03039274716a3" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
