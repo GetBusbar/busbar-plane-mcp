@@ -2554,7 +2554,7 @@ impl Mcp {
         })
     }
 
-    fn projected_tool<'a>(
+    pub(crate) fn projected_tool<'a>(
         &'a self,
         call: &Call,
         name: &str,
@@ -3010,6 +3010,18 @@ impl Mcp {
                 }
             };
         }
+        // A legacy relay can carry earlier ordinary operator answers in its sealed leg even
+        // when the task has no records of its own operator rounds.
+        if s.task
+            .as_ref()
+            .is_some_and(crate::task_flow::TaskCall::unbound_relay)
+            && s.loaded
+                .as_ref()
+                .and_then(|(_, state)| state.upstream.as_ref())
+                .is_some_and(|leg| leg.answers.is_some())
+        {
+            return crate::task_flow::reject_changed_operator_task(s, out);
+        }
         // The admission reads the call's own head fields, params, presented state and principal where they
         // are: nothing of the call is copied to decide it.
         let fields = &s.fields;
@@ -3154,6 +3166,15 @@ impl Mcp {
         self.decide_ask_for(&asked, params, args_digest, standing, seal)
     }
 
+    /// The server's effective limit for ordinary caller asks.
+    pub(crate) fn caller_ask_cap(&self, server: &str) -> u32 {
+        self.section
+            .servers
+            .get(server)
+            .and_then(|d| d.max_caller_ask_rounds)
+            .unwrap_or(crate::tools_config::DEFAULT_MAX_CALLER_ASK_ROUNDS)
+    }
+
     /// busbar's own ask before `asked` (a tool's call, or a prompt's rendering): the pure decision, over records.
     fn decide_ask_for(
         &self,
@@ -3169,12 +3190,7 @@ impl Mcp {
             task_mode,
             roots_epoch,
         } = *standing;
-        let cap = self
-            .section
-            .servers
-            .get(asked.server)
-            .and_then(|d| d.max_caller_ask_rounds)
-            .unwrap_or(crate::tools_config::DEFAULT_MAX_CALLER_ASK_ROUNDS);
+        let cap = self.caller_ask_cap(asked.server);
         let capabilities = params
             .and_then(|p| p.at(CLIENT_CAPABILITIES_POINTER))
             .unwrap_or_else(Raw::null);

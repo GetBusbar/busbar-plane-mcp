@@ -1674,6 +1674,438 @@ fn c_mcp_tasks_another_callers_cancel_finds_nothing() {
     assert!(!runner.told.cut && !runner.told.finished);
 }
 
+const WORKSHEET_TASK: &str = r#"{"format":2,"servers":{
+  "files":{"core_upstream":true,"pin":{"mechanism":"unpinned"},"grants":{"elicitation":true},"tools_allow":{
+    "edit_sheet":{"publish_as":"worksheet","schema_hash":"sha256:aa","task_support":"optional",
+      "task_ask_caller":[
+        {"layout":{"method":"elicitation/create","params":{"message":"Choose a layout"}}},
+        {"title":{"method":"elicitation/create","params":{"message":"Choose a title"}}}
+      ]},
+    "read_note":{"schema_hash":"sha256:bb"}
+  }}
+}}"#;
+
+fn worksheet_tasks() -> Value {
+    json!({"extensions": {TASKS: {}}, "elicitation": {}})
+}
+
+fn worksheet_start(core: &mut Core, node: &Arc<dyn PlanePort>) -> String {
+    worksheet_start_with(core, node, json!({}))
+}
+
+fn worksheet_start_with(core: &mut Core, node: &Arc<dyn PlanePort>, extra: Value) -> String {
+    let created = one(
+        core,
+        node,
+        "alice",
+        &tools_call("worksheet", json!({}), extra, worksheet_tasks()),
+        None,
+    );
+    assert!(!created.forward);
+    assert_eq!(
+        find_str(&created.json(), "status").as_deref(),
+        Some("input_required")
+    );
+    find_str(&created.json(), "taskId").expect("a parked task")
+}
+
+fn worksheet_answer(task: &str, key: &str, answer: &str) -> Vec<u8> {
+    let mut responses = json!({});
+    responses[key] = json!({"action":"accept","content":{"choice":answer}});
+    message(
+        "tasks/update",
+        json!({"taskId":task,"inputResponses":responses}),
+        worksheet_tasks(),
+    )
+}
+
+fn worksheet_get(core: &mut Core, node: &Arc<dyn PlanePort>, task: &str) -> Value {
+    one(
+        core,
+        node,
+        "alice",
+        &message("tasks/get", json!({"taskId":task}), worksheet_tasks()),
+        None,
+    )
+    .json()
+}
+
+fn worksheet_park(core: &Core, task: &str, generation: u64) -> Value {
+    let prefix = format!("task/{task}/q/{generation}/");
+    let mut document = Vec::new();
+    for ((owner, key), bytes) in &core.records {
+        if owner == "alice" && key.starts_with(prefix.as_bytes()) {
+            document.extend_from_slice(bytes);
+        }
+    }
+    busbar_contract::json::parse(&document).expect("the task park document")
+}
+
+fn worksheet_dispatch(core: &mut Core, runner: &mut Flight) -> (u32, Value) {
+    const TOOLS: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"edit_sheet","inputSchema":{"type":"object"}},{"name":"read_note","inputSchema":{"type":"object"}}]}}"#;
+    assert!(runner.told.forward);
+    assert_eq!(runner.told.member.as_deref(), Some("files"));
+    core.answers_looks = false;
+    runner.upstream(core);
+    let exchange = if is_look(&runner.told) {
+        runner.feed(core, 0, 200, &[TOOLS], true);
+        LOOK_CALL
+    } else {
+        0
+    };
+    let call = runner
+        .told
+        .up_bodies
+        .iter()
+        .filter_map(|bytes| busbar_contract::json::parse::<Value>(bytes).ok())
+        .find(|body| body["method"] == "tools/call")
+        .expect("the member-facing call");
+    assert_eq!(call["params"]["name"], "edit_sheet");
+    (exchange, call)
+}
+
+fn assert_worksheet_answers(call: &Value) {
+    assert_eq!(
+        call["params"]["arguments"],
+        json!({
+            "layout": {"action":"accept","content":{"choice":"grid"}},
+            "title": {"action":"accept","content":{"choice":"Monday"}}
+        })
+    );
+}
+
+fn worksheet_reply(
+    core: &mut Core,
+    node: &Arc<dyn PlanePort>,
+    task: &str,
+    key: &str,
+    answer: &str,
+) -> Flight {
+    Flight::open(
+        core,
+        node,
+        "alice",
+        ROUTE_MCP,
+        0,
+        &worksheet_answer(task, key, answer),
+    )
+}
+
+fn worksheet_member_ask(
+    core: &mut Core,
+    mut runner: Flight,
+    exchange: u32,
+    call: &Value,
+    key: &str,
+) {
+    let mut requests = json!({});
+    requests[key] = json!({
+        "method":"elicitation/create",
+        "params":{"message":"Choose the page colour","requestedSchema":{"type":"object","properties":{}}}
+    });
+    let ask = busbar_contract::json::to_vec(&json!({
+        "jsonrpc":"2.0","id":call["id"].clone(),"result":{
+            "resultType":"input_required","inputRequests":requests,"requestState":"member-draft"
+        }
+    }))
+    .expect("the member's ask");
+    runner.feed(core, exchange, 200, &[ask.as_slice()], true);
+    assert_eq!(runner.end(core).status, Some(200));
+}
+
+#[test]
+fn an_operator_task_keeps_its_admitted_binding_across_rounds_and_unrelated_edits() {
+    let mut core = Core::new();
+    core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+    let first = core.open("first", WORKSHEET_TASK.as_bytes());
+    let task = worksheet_start(&mut core, &first);
+    let original = worksheet_park(&core, &task, 1);
+    let binding = &original["operator_v1"]["binding"];
+    assert!(original.get("params").is_none());
+    assert_eq!(binding["server"], "files");
+    assert_eq!(binding["tool"], "edit_sheet");
+    assert_eq!(binding["contract_digest"].as_str().map(str::len), Some(64));
+
+    let changed = WORKSHEET_TASK.replace("read_note", "read_journal");
+    let current = core.open("current", changed.as_bytes());
+    let update = one(
+        &mut core,
+        &current,
+        "alice",
+        &worksheet_answer(&task, "layout", "grid"),
+        None,
+    );
+    assert_eq!(update.status, Some(200));
+    assert!(!update.forward);
+    let second = worksheet_park(&core, &task, 2);
+    assert_eq!(&second["operator_v1"]["binding"], binding);
+    assert!(second.get("params").is_none());
+    assert_eq!(
+        worksheet_get(&mut core, &current, &task)["result"]["inputRequests"]["title"]["params"]
+            ["message"],
+        "Choose a title"
+    );
+
+    let mut runner = worksheet_reply(&mut core, &current, &task, "title", "Monday");
+    let (_, call) = worksheet_dispatch(&mut core, &mut runner);
+    assert_worksheet_answers(&call);
+    runner.end(&mut core);
+}
+
+#[test]
+fn a_task_preserves_initial_upstream_inputs_alongside_operator_answers() {
+    let mut core = Core::new();
+    core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+    let node = core.open("files", WORKSHEET_TASK.as_bytes());
+    let original = json!({"defaults":{"layout":"single"}});
+    let task = worksheet_start_with(&mut core, &node, json!({"inputResponses":original.clone()}));
+    assert_eq!(
+        worksheet_reply(&mut core, &node, &task, "layout", "grid")
+            .end(&mut core)
+            .status,
+        Some(200)
+    );
+    let mut runner = worksheet_reply(&mut core, &node, &task, "title", "Monday");
+    let (_, call) = worksheet_dispatch(&mut core, &mut runner);
+    assert_worksheet_answers(&call);
+    assert_eq!(call["params"]["inputResponses"], original);
+    runner.end(&mut core);
+}
+
+#[test]
+fn the_operator_binding_continues_across_member_asks() {
+    let mut core = Core::new();
+    core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+    let node = core.open("files", WORKSHEET_TASK.as_bytes());
+    let task = worksheet_start(&mut core, &node);
+    let first = worksheet_park(&core, &task, 1);
+    let binding = &first["operator_v1"]["binding"];
+    assert_eq!(
+        worksheet_reply(&mut core, &node, &task, "layout", "grid")
+            .end(&mut core)
+            .status,
+        Some(200)
+    );
+    let mut runner = worksheet_reply(&mut core, &node, &task, "title", "Monday");
+    let (exchange, call) = worksheet_dispatch(&mut core, &mut runner);
+    assert_worksheet_answers(&call);
+    worksheet_member_ask(&mut core, runner, exchange, &call, "colour");
+    let first_relay = worksheet_park(&core, &task, 3);
+    assert!(first_relay.get("params").is_none());
+    assert_eq!(&first_relay["operator_v1"]["binding"], binding);
+
+    let mut runner = worksheet_reply(&mut core, &node, &task, "colour", "blue");
+    let (exchange, call) = worksheet_dispatch(&mut core, &mut runner);
+    assert_worksheet_answers(&call);
+    assert_eq!(call["params"]["requestState"], "member-draft");
+    assert_eq!(
+        call["params"]["inputResponses"]["colour"]["content"]["choice"],
+        "blue"
+    );
+    worksheet_member_ask(&mut core, runner, exchange, &call, "cover");
+    let second_relay = worksheet_park(&core, &task, 4);
+    assert!(second_relay.get("params").is_none());
+    assert_eq!(&second_relay["operator_v1"]["binding"], binding);
+
+    let changed = WORKSHEET_TASK.replace("Choose a layout", "Review the layout");
+    let current = core.open("edited", changed.as_bytes());
+    let update = worksheet_reply(&mut core, &current, &task, "cover", "white").end(&mut core);
+    assert_eq!(update.status, Some(200));
+    assert!(!update.forward);
+    assert_worksheet_restart_required(&worksheet_get(&mut core, &current, &task));
+}
+
+#[test]
+fn an_operator_park_requires_the_same_effective_cap_on_ordinary_asks() {
+    let mut core = Core::new();
+    core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+    let config = WORKSHEET_TASK.replace(
+        "\"task_ask_caller\":",
+        r#""ask_caller":[{"confirm":{"method":"elicitation/create","params":{"message":"Continue?"}}}],"task_ask_caller":"#,
+    );
+    let first = core.open("first", config.as_bytes());
+    let asked = one(
+        &mut core,
+        &first,
+        "alice",
+        &tools_call("worksheet", json!({}), json!({}), worksheet_tasks()),
+        None,
+    );
+    let state = find_str(&asked.json(), "requestState").expect("an ordinary ask");
+    let created = one(
+        &mut core,
+        &first,
+        "alice",
+        &tools_call(
+            "worksheet",
+            json!({}),
+            json!({"requestState":state,"inputResponses":{"confirm":{"action":"accept"}}}),
+            worksheet_tasks(),
+        ),
+        None,
+    );
+    let task = find_str(&created.json(), "taskId").expect("a parked task");
+    let explicit_default = config.replace(
+        "\"tools_allow\":",
+        "\"max_caller_ask_rounds\":3,\"tools_allow\":",
+    );
+    let same_cap = core.open("explicit-default", explicit_default.as_bytes());
+    let update = worksheet_reply(&mut core, &same_cap, &task, "layout", "grid").end(&mut core);
+    assert_eq!(update.status, Some(200));
+    assert_eq!(
+        worksheet_get(&mut core, &same_cap, &task)["result"]["status"],
+        "input_required"
+    );
+
+    let reduced =
+        explicit_default.replace("\"max_caller_ask_rounds\":3", "\"max_caller_ask_rounds\":0");
+    let current = core.open("reduced-cap", reduced.as_bytes());
+    let update = worksheet_reply(&mut core, &current, &task, "title", "Monday").end(&mut core);
+    assert_eq!(update.status, Some(200));
+    assert!(!update.forward);
+    assert_worksheet_restart_required(&worksheet_get(&mut core, &current, &task));
+}
+
+fn assert_worksheet_restart_required(task: &Value) {
+    assert_eq!(task["result"]["status"], "failed");
+    assert_eq!(
+        task["result"]["error"]["message"],
+        "This task can no longer continue. Start a new tool call."
+    );
+}
+
+#[test]
+fn an_operator_task_checks_the_current_registration_tool_and_ask_contract_before_dispatch() {
+    for (from, to) in [
+        ("\"files\"", "\"archive\""),
+        ("edit_sheet", "format_sheet"),
+        ("Choose a layout", "Review the layout"),
+        ("\"worksheet\"", "\"spreadsheet\""),
+    ] {
+        let mut core = Core::new();
+        core.grant(
+            "alice",
+            &[
+                "mcp_server:files",
+                "mcp_server:archive",
+                "mcp_tool:worksheet",
+            ],
+        );
+        let first = core.open("first", WORKSHEET_TASK.as_bytes());
+        let task = worksheet_start(&mut core, &first);
+        let changed = WORKSHEET_TASK.replace(from, to);
+        let current = core.open("current", changed.as_bytes());
+        let update = one(
+            &mut core,
+            &current,
+            "alice",
+            &worksheet_answer(&task, "layout", "grid"),
+            None,
+        );
+        assert_eq!(update.status, Some(200));
+        assert!(!update.forward, "{from}");
+        let result = worksheet_get(&mut core, &current, &task);
+        assert_eq!(result["result"]["status"], "failed");
+        assert_eq!(
+            result["result"]["error"]["message"],
+            "This task can no longer continue. Start a new tool call."
+        );
+    }
+}
+
+#[test]
+fn a_matching_operator_task_binding_still_requires_current_grants_and_trust() {
+    for withdrawn in ["mcp_server:files", "mcp_tool:worksheet", "trust"] {
+        let mut core = Core::new();
+        core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+        let first = core.open("first", WORKSHEET_TASK.as_bytes());
+        let task = worksheet_start(&mut core, &first);
+        if withdrawn == "trust" {
+            core.distrust.insert(
+                ("files".to_owned(), "edit_sheet".to_owned()),
+                p::DISTRUST_QUARANTINED,
+            );
+        } else {
+            core.grants
+                .remove(&("alice".to_owned(), withdrawn.to_owned()));
+        }
+        let current = core.open("current", WORKSHEET_TASK.as_bytes());
+        let update = one(
+            &mut core,
+            &current,
+            "alice",
+            &worksheet_answer(&task, "layout", "grid"),
+            None,
+        );
+        assert_eq!(update.status, Some(200));
+        assert!(!update.forward, "{withdrawn}");
+        let result = worksheet_get(&mut core, &current, &task);
+        assert_eq!(result["result"]["status"], "failed", "{withdrawn}");
+        assert_ne!(
+            result["result"]["error"]["message"],
+            "This task can no longer continue. Start a new tool call."
+        );
+    }
+}
+
+#[test]
+fn legacy_operator_parks_can_be_read_and_cancelled_and_require_a_new_call_to_continue() {
+    let mut core = Core::new();
+    core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+    let node = core.open("current", WORKSHEET_TASK.as_bytes());
+    for task in ["legacy-cancel", "legacy-update"] {
+        for (tail, bytes) in [
+            ("", &b"input_required.1.1700000000000.0"[..]),
+            ("/meta", &b"m1|1700000000000|legacy"[..]),
+            (
+                "/q/1/0000",
+                &br#"{"digest":"","params":{"arguments":{},"name":"worksheet"},"relay":null,"requests":[["layout",{"method":"elicitation/create","params":{"message":"Choose a layout"}}]],"round":0}"#[..],
+            ),
+        ] {
+            core.records.insert(
+                ("alice".to_owned(), format!("task/{task}{tail}").into_bytes()),
+                bytes.to_vec(),
+            );
+        }
+        assert_eq!(
+            worksheet_get(&mut core, &node, task)["result"]["inputRequests"]["layout"]["method"],
+            "elicitation/create"
+        );
+    }
+
+    let cancelled = one(
+        &mut core,
+        &node,
+        "alice",
+        &message(
+            "tasks/cancel",
+            json!({"taskId":"legacy-cancel"}),
+            worksheet_tasks(),
+        ),
+        None,
+    );
+    assert_eq!(cancelled.status, Some(200));
+    assert_eq!(
+        worksheet_get(&mut core, &node, "legacy-cancel")["result"]["status"],
+        "cancelled"
+    );
+    let update = one(
+        &mut core,
+        &node,
+        "alice",
+        &worksheet_answer("legacy-update", "layout", "grid"),
+        None,
+    );
+    assert_eq!(update.status, Some(200));
+    assert!(!update.forward);
+    let result = worksheet_get(&mut core, &node, "legacy-update");
+    assert_eq!(result["result"]["status"], "failed");
+    assert_eq!(
+        result["result"]["error"]["message"],
+        "This task can no longer continue. Start a new tool call."
+    );
+}
+
 // ---- #389 breaker refusal rendering (G1 and G3), in the shape docs/mcp.md promises (PS-7) ----
 
 /// The text core writes for an exhausted walk (`refused_row(R_NO_ROUTE)` in core's `refusal.rs`).

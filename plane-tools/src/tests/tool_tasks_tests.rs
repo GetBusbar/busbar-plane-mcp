@@ -237,9 +237,22 @@ fn elicitation(key: &str) -> CallerAsk {
     )
 }
 
+fn operator_binding() -> Arc<OperatorBinding> {
+    Arc::new(OperatorBinding {
+        contract_digest: busbar_contract::redacted::sha256_hex(b"test contract"),
+        server: "fs".to_owned(),
+        tool: "read".to_owned(),
+    })
+}
+
 /// Park `task` (read as it stands) on `asks`, as a runner does: the document's chunks, then the commit.
 fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
-    let doc = Park::asks(0, asks, raw(json!({ "name": "fs_read" })));
+    let doc = Park::asks(
+        0,
+        asks,
+        raw(json!({ "name": "fs_read" })),
+        operator_binding(),
+    );
     store.put_all(
         doc.records(ID, task.state.gen)
             .expect("a document the records keep"),
@@ -705,6 +718,7 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
         "sealed".into(),
         raw(json!({ "name": "fs_x" })),
         "sent".into(),
+        None,
     );
     store.put_all(doc.records(ID, 1).expect("kept"));
     assert!(store.commit(&transition_ops(
@@ -766,8 +780,14 @@ fn a_park_document_reads_back_whole_over_an_earlier_longer_one() {
         1,
         vec![elicitation("a")],
         raw(json!({ "pad": "x".repeat(RESULT_CHUNK_BYTES * 13) })),
+        operator_binding(),
     );
-    let short = Park::asks(1, vec![elicitation("b")], raw(json!({ "name": "fs_x" })));
+    let short = Park::asks(
+        1,
+        vec![elicitation("b")],
+        raw(json!({ "name": "fs_x" })),
+        operator_binding(),
+    );
     let mut store = Store::default();
     store.put_all(long.records(ID, 1).expect("kept"));
     assert!(store.0.len() > 10);
@@ -784,7 +804,12 @@ fn a_park_document_reads_back_whole_over_an_earlier_longer_one() {
 fn a_park_is_read_only_at_its_own_generation() {
     let mut store = Store::default();
     let task = started(&mut store, true);
-    let stale = Park::asks(0, vec![elicitation("old")], raw(json!({})));
+    let stale = Park::asks(
+        0,
+        vec![elicitation("old")],
+        raw(json!({})),
+        operator_binding(),
+    );
     store.put_all(stale.records(ID, 7).expect("kept"));
     let task = park(&mut store, &task, vec![elicitation("now")]);
     let remaining = task.remaining();

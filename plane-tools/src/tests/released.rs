@@ -39,11 +39,24 @@ fn a_parked_tasks_asks_are_released_with_the_park() {
     }))
     .expect("the operator's round reads");
     let capabilities = crate::raw::Raw::of(&json!({ "elicitation": {}, "roots": {} }));
+    let catalogue = catalogue();
+    let entry = catalogue
+        .tool("fs_confirm")
+        .expect("the approved tool exists");
     released("the parked task's asks", || {
         let asks = crate::ask::asks_for_round(&round, &capabilities);
         assert_eq!(asks.len(), 2);
-        let park =
-            crate::tool_tasks::Park::asks(0, asks, crate::raw::Raw::of(&json!({ "name": "t" })));
+        let binding = crate::tool_tasks::OperatorBinding::capture(
+            entry,
+            crate::tools_config::DEFAULT_MAX_CALLER_ASK_ROUNDS,
+        )
+        .expect("a binding");
+        let park = crate::tool_tasks::Park::asks(
+            0,
+            asks,
+            crate::raw::Raw::of(&json!({ "name": "fs_confirm" })),
+            std::sync::Arc::new(binding),
+        );
         drop(park);
     });
 }

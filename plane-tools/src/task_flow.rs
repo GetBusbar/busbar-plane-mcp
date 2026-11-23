@@ -25,6 +25,8 @@
 //!
 //! It drives the `session` module's [`Call`] and sits beside it, outside the request-path module tree.
 
+use std::sync::Arc;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
@@ -37,7 +39,8 @@ use crate::session::{wait, Call, Channel, Stage};
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{method_row_for, OP_TASK_GET, OP_TASK_UPDATE};
 use crate::tool_tasks::{
-    self as tasks, End, Meta, Next, Park, Rows, State, Status, Task, Update, RUNNER_TICK_NS,
+    self as tasks, End, Meta, Next, OperatorBinding, Park, Rows, State, Status, Task, Update,
+    RUNNER_TICK_NS,
 };
 use crate::wire;
 use crate::Mcp;
@@ -62,7 +65,7 @@ pub(crate) enum Ack {
 /// How a continued call is admitted again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Resume {
-    /// The task's own rounds were answered: busbar's own ask is not asked again.
+    /// The operator's asks were answered for the task's admitted binding.
     Own,
     /// The upstream's ask was answered: the retry presents busbar's state, bound to this digest.
     Relay(String),
@@ -119,6 +122,8 @@ pub(crate) struct TaskCall {
     pub runner: bool,
     /// How a continued call is admitted again.
     pub resume: Option<Resume>,
+    /// The original operator binding, retained while the task runs and through any relay.
+    operator: Option<Arc<OperatorBinding>>,
     /// The answers to the task's own asks, which a continued call's arguments carry.
     pub answers: Raw,
     /// What the client is owed.
@@ -144,12 +149,19 @@ impl TaskCall {
             own: Vec::new(),
             runner: false,
             resume: None,
+            operator: None,
             answers: Raw::from_written(b"{}"),
             ack,
             live: false,
             settling: false,
             lease_due_ns: 0,
         }
+    }
+
+    /// An older relay without an operator binding can continue only if there is no evidence of
+    /// earlier operator answers.
+    pub(crate) fn unbound_relay(&self) -> bool {
+        matches!(self.resume, Some(Resume::Relay(_))) && self.operator.is_none()
     }
 
     /// The body the client is owed.
@@ -170,6 +182,16 @@ struct Unavailable {
 const UNAVAILABLE: Unavailable = Unavailable {
     reason: "task_unavailable",
 };
+
+fn start_unavailable(id: Raw) -> Refusal {
+    Refusal {
+        status: 503,
+        id: Some(id),
+        code: crate::codec::CODE_REFUSED,
+        message: "this task could not be started".into(),
+        data: Some(Raw::of(&UNAVAILABLE)),
+    }
+}
 
 /// `notifications/cancelled` for the call the runner sent. Members in byte order.
 #[derive(serde::Serialize)]
@@ -308,6 +330,14 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
     t.local = Some(local.moved(next, Some(end.terminal())));
     answered_by_stage(s);
     respond_ack(s, out)
+}
+
+pub(crate) fn reject_changed_operator_task(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    end_task(
+        s,
+        out,
+        End::Failed("This task can no longer continue. Start a new tool call.".into()),
+    )
 }
 
 /// PARK the task this session runs: the document's chunks, then the commit to `input_required` predicated on
@@ -549,16 +579,7 @@ impl Mcp {
                 // The id was taken or the store refused: nothing was started.
                 Then::Start { .. } => {
                     s.task = None;
-                    s.refuse(
-                        out,
-                        &Refusal {
-                            status: 503,
-                            id: Some(rpc_id),
-                            code: crate::codec::CODE_REFUSED,
-                            message: "this task could not be started".into(),
-                            data: Some(crate::raw::Raw::of(&UNAVAILABLE)),
-                        },
-                    )
+                    s.refuse(out, &start_unavailable(rpc_id))
                 }
                 Then::Parked => respond_and_finish(s, out),
                 // The task moved under the state this verb read: read it once more.
@@ -611,45 +632,61 @@ impl Mcp {
             answers,
             relayed,
         } = parts;
+        let Some(t) = s.task.as_mut() else {
+            return Ok(());
+        };
+        let rpc_id = t.rpc_id.clone();
+        t.runner = true;
+        t.own = state.bytes();
+        t.local = Some(local.moved(state, None));
+
         use busbar_contract::spans::Edit;
         use std::borrow::Cow;
         let params = &park.params;
-        let params = if let Some(relay) = &park.relay {
+        let operator = park.operator;
+        let matches = match operator.as_deref() {
+            Some(binding) => params
+                .text_at("/name")
+                .and_then(|name| self.projected_tool(s, &name))
+                .is_some_and(|entry| binding.matches(entry, self.caller_ask_cap(&entry.server))),
+            // Old relay records can continue if nothing shows that the task already gathered
+            // operator answers. The sealed leg is checked as soon as it is read.
+            None => park.relay.is_some() && answers.as_bytes() == b"{}",
+        };
+        if !matches {
+            return reject_changed_operator_task(s, out);
+        }
+        let (params, resume) = if let Some(relay) = &park.relay {
             let state = crate::codec::json(&relay.state);
-            edited(
+            let retry = edited(
                 params,
                 &[
                     Edit::Set("inputResponses", Cow::Borrowed(relayed.as_bytes())),
                     Edit::Set("requestState", Cow::Owned(state)),
                 ],
-            )
+            );
+            (retry, Resume::Relay(park.digest))
         } else {
             let held = crate::checks::member(params.as_bytes(), "arguments")
                 .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
             let merged = tasks::merge_answers(&held, &answers);
-            edited(
+            // Retained inputResponses are the admitted initial upstream data. The operator
+            // answers belong only in arguments.
+            let retry = edited(
                 params,
                 &[
-                    Edit::Remove("inputResponses"),
                     Edit::Remove("requestState"),
                     Edit::Set("arguments", Cow::Borrowed(merged.as_bytes())),
                 ],
-            )
-        };
-        let resume = match &park.relay {
-            Some(_) => Resume::Relay(park.digest.clone()),
-            None => Resume::Own,
+            );
+            (retry, Resume::Own)
         };
         let Some(t) = s.task.as_mut() else {
             return Ok(());
         };
-        let rpc_id = t.rpc_id.clone();
-        let working = state.moved(Status::Working, state.at_ms);
-        t.runner = true;
         t.resume = Some(resume);
+        t.operator = operator;
         t.answers = answers;
-        t.own = working.bytes();
-        t.local = Some(local.moved(working, None));
         let Some(row) = method_row_for(crate::codec::METHOD_TOOLS_CALL) else {
             return Ok(());
         };
@@ -670,14 +707,7 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let Ok(random) = h.random::<16>() else {
-            let refusal = Refusal {
-                status: 503,
-                id: Some(admitted.id),
-                code: crate::codec::CODE_REFUSED,
-                message: "this task could not be started".into(),
-                data: Some(crate::raw::Raw::of(&UNAVAILABLE)),
-            };
-            return s.refuse(out, &refusal);
+            return s.refuse(out, &start_unavailable(admitted.id));
         };
         let id = URL_SAFE_NO_PAD.encode(random);
         let now = wall_ms(s);
@@ -697,8 +727,19 @@ impl Mcp {
         } else {
             State::working(1, now)
         };
-        if let Some((round, asks)) = first {
-            let park = Park::asks(round, asks, run);
+        // A task that has ordinary operator asks can carry their answers even if it runs without
+        // parking on its own rounds first.
+        let operator = if parked || !admitted.entry.ask_caller.is_empty() {
+            let cap = self.caller_ask_cap(&admitted.entry.server);
+            let Some(binding) = OperatorBinding::capture(&admitted.entry, cap) else {
+                return s.refuse(out, &start_unavailable(admitted.id));
+            };
+            Some(Arc::new(binding))
+        } else {
+            None
+        };
+        if let (Some((round, asks)), Some(binding)) = (first, operator.as_ref()) {
+            let park = Park::asks(round, asks, run, Arc::clone(binding));
             match park.kept() {
                 Ok(bytes) => tasks::store_park(out, &mut s.scratch, &id, 1, &bytes)?,
                 Err(bytes) => {
@@ -718,6 +759,7 @@ impl Mcp {
         })?;
         let mut t = TaskCall::new(id.clone(), None, admitted.id.clone(), Ack::Created);
         t.runner = !parked;
+        t.operator = operator;
         t.own = state.bytes();
         t.local = Some(Task::new(&id, state, meta));
         t.then = Some(Then::Start { parked });
@@ -813,20 +855,22 @@ impl Mcp {
         admitted: AdmittedCall,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let own = s
-            .task
-            .as_ref()
-            .is_some_and(|t| t.resume == Some(Resume::Own));
-        if own {
-            let answers = s
-                .task
-                .as_ref()
-                .map(|t| t.answers.clone())
-                .unwrap_or_else(|| Raw::from_written(b"{}"));
+        if let Some(TaskCall {
+            resume: Some(Resume::Own),
+            operator: Some(binding),
+            answers,
+            ..
+        }) = s.task.as_ref()
+        {
             let rounds =
                 tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
-            if let Some((round, asks)) = tasks::next_round(rounds, 0, &answers) {
-                let park = Park::asks(round, asks, run_params(&admitted, s.params.as_ref()));
+            if let Some((round, asks)) = tasks::next_round(rounds, 0, answers) {
+                let park = Park::asks(
+                    round,
+                    asks,
+                    run_params(&admitted, s.params.as_ref()),
+                    Arc::clone(binding),
+                );
                 s.admitted = Some(std::sync::Arc::new(admitted));
                 return park_task(s, out, &park);
             }
@@ -880,11 +924,13 @@ impl Mcp {
             } => match self.relay_state(h, s, admitted, &result, round, child) {
                 Ok(state) => {
                     self.write_minted(s, out)?;
+                    let operator = s.task.as_ref().and_then(|t| t.operator.clone());
                     let park = Park::relayed(
                         &result,
                         state,
                         run_params(admitted, s.params.as_ref()),
                         admitted.sent_digest.clone(),
+                        operator,
                     );
                     park_task(s, out, &park)
                 }

@@ -31,16 +31,19 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use busbar_contract::json;
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::records::Out;
-use serde::{ser::SerializeMap as _, Serialize};
+use serde::{ser::SerializeMap as _, Deserialize, Serialize};
 
 use crate::ask::CallerAsk;
+use crate::catalogue::ToolEntry;
 use crate::checks::{elements, member, text_member, text_of};
 use crate::raw::Raw;
+use crate::tools_config::{AskRoundCfg, TaskSupport};
 
 /// How long a terminal task's records stand, and the `ttlMs` its wire shape states.
 pub const TASK_TTL_MS: u64 = 300_000;
@@ -516,6 +519,75 @@ pub struct Relay {
     pub keys: Vec<String>,
 }
 
+/// The admitted registration and upstream tool, and the contract under which the caller answered.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct OperatorBinding {
+    contract_digest: String,
+    server: String,
+    tool: String,
+}
+
+impl OperatorBinding {
+    pub(crate) fn capture(entry: &ToolEntry, caller_ask_cap: u32) -> Option<Self> {
+        Some(Self {
+            contract_digest: Self::contract_digest(entry, caller_ask_cap)?,
+            server: crate::cold::text(&entry.server),
+            tool: entry.tool.clone(),
+        })
+    }
+
+    pub(crate) fn matches(&self, entry: &ToolEntry, caller_ask_cap: u32) -> bool {
+        entry.key() == (self.server.as_str(), self.tool.as_str())
+            && Self::contract_digest(entry, caller_ask_cap)
+                .is_some_and(|digest| digest == self.contract_digest)
+    }
+
+    fn contract_digest(entry: &ToolEntry, caller_ask_cap: u32) -> Option<String> {
+        let bytes = json::to_vec(&OperatorContract {
+            ask_caller: OrderedRounds(&entry.ask_caller),
+            caller_ask_cap: (!entry.ask_caller.is_empty()).then_some(caller_ask_cap),
+            input_schema: lazy(entry.guarded_schema())?,
+            schema_hash: entry.schema_hash.as_deref(),
+            task_ask_caller: OrderedRounds(&entry.task_ask_caller),
+            task_support: entry.task_support,
+            version: 1,
+        })
+        .ok()?;
+        // Sort object members inside ask params and the input schema while preserving array order.
+        let mut canonical = Vec::with_capacity(bytes.len());
+        crate::codec::wire_json::canonical(&bytes, &mut canonical).ok()?;
+        Some(busbar_contract::redacted::sha256_hex(&canonical))
+    }
+}
+
+#[derive(Serialize)]
+struct OperatorContract<'a> {
+    ask_caller: OrderedRounds<'a>,
+    caller_ask_cap: Option<u32>,
+    input_schema: json::LazyValue<'a>,
+    schema_hash: Option<&'a str>,
+    task_ask_caller: OrderedRounds<'a>,
+    task_support: TaskSupport,
+    version: u8,
+}
+
+struct OrderedRounds<'a>(&'a [AskRoundCfg]);
+
+impl Serialize for OrderedRounds<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(OrderedRound))
+    }
+}
+
+// Ask order is significant. Encode each round as an array of ordered key/entry pairs.
+struct OrderedRound<'a>(&'a AskRoundCfg);
+
+impl Serialize for OrderedRound<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter())
+    }
+}
+
 /// THE PARK DOCUMENT: why a task is `input_required`, and the call its resume runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Park {
@@ -530,12 +602,19 @@ pub struct Park {
     pub params: Raw,
     /// The digest of the arguments as the caller sent them, which a relayed state is bound to.
     pub digest: String,
+    /// The original admitted contract carried through both operator parks and subsequent relays.
+    pub(crate) operator: Option<Arc<OperatorBinding>>,
 }
 
 impl Park {
     /// A park on a round of the task's own asks.
     #[must_use]
-    pub fn asks(round: usize, asks: Vec<CallerAsk>, params: Raw) -> Self {
+    pub(crate) fn asks(
+        round: usize,
+        asks: Vec<CallerAsk>,
+        params: Raw,
+        operator: Arc<OperatorBinding>,
+    ) -> Self {
         let requests = asks
             .into_iter()
             .map(|a| {
@@ -557,13 +636,20 @@ impl Park {
             round,
             params,
             digest: String::new(),
+            operator: Some(operator),
         }
     }
 
     /// A park on the upstream's ask, relayed: its `inputRequests` verbatim and in its order, under busbar's
     /// sealed `state`; the retry runs `params`.
     #[must_use]
-    pub fn relayed(result: &Raw, state: String, params: Raw, digest: String) -> Self {
+    pub(crate) fn relayed(
+        result: &Raw,
+        state: String,
+        params: Raw,
+        digest: String,
+        operator: Option<Arc<OperatorBinding>>,
+    ) -> Self {
         let bytes = member(result.as_bytes(), "inputRequests").unwrap_or_default();
         let requests: Vec<(String, Raw)> = busbar_contract::spans::members(bytes, 0)
             .into_iter()
@@ -582,6 +668,7 @@ impl Park {
             round: 0,
             params,
             digest,
+            operator,
         }
     }
 
@@ -589,7 +676,11 @@ impl Park {
     fn doc(&self) -> ParkDoc<'_> {
         ParkDoc {
             digest: &self.digest,
-            params: &self.params,
+            operator_v1: self.operator.as_deref().map(|binding| OperatorParkDoc {
+                binding,
+                params: &self.params,
+            }),
+            params: self.operator.is_none().then_some(&self.params),
             relay: self.relay.as_ref().map(|r| RelayDoc {
                 keys: &r.keys,
                 state: &r.state,
@@ -629,6 +720,16 @@ impl Park {
             }),
             _ => None,
         };
+        let (params, operator) = match member(document, "operator_v1") {
+            Some(operator) => {
+                if member(document, "params").is_some() {
+                    return None;
+                }
+                let binding = json::parse(member(operator, "binding")?).ok()?;
+                (member(operator, "params")?, Some(Arc::new(binding)))
+            }
+            None => (member(document, "params")?, None),
+        };
         Some(Park {
             requests,
             relay,
@@ -636,8 +737,9 @@ impl Park {
                 .ok()?
                 .parse()
                 .ok()?,
-            params: json::parse::<Raw>(member(document, "params")?).ok()?,
+            params: json::parse::<Raw>(params).ok()?,
             digest: text_member(document, "digest")?.into_owned(),
+            operator,
         })
     }
 
@@ -663,10 +765,20 @@ struct AskRequest {
 #[derive(Serialize)]
 struct ParkDoc<'a> {
     digest: &'a str,
-    params: &'a Raw,
+    // Old readers require top-level params. Nest them so they cannot resume a bound park.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operator_v1: Option<OperatorParkDoc<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'a Raw>,
     relay: Option<RelayDoc<'a>>,
     requests: Pairs<'a>,
     round: usize,
+}
+
+#[derive(Serialize)]
+struct OperatorParkDoc<'a> {
+    binding: &'a OperatorBinding,
+    params: &'a Raw,
 }
 
 /// The relay member of a park document. Members in byte order.
