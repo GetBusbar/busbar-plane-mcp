@@ -22,6 +22,33 @@ fn a_body_is_one_line() {
     assert!(matches!(one_line(b""), Cow::Borrowed(_)));
 }
 
+#[test]
+fn a_full_carrier_table_refuses_initialize_under_the_request_id() {
+    let carriers = Carriers::default();
+    let capacity = crate::carrier::MAX_CARRIERS as u64;
+    for carrier in 1..=capacity {
+        assert!(carriers.set_revision(carrier, Revision::R2025_06_18));
+    }
+    let carrier = capacity + 1;
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": "initialize-1",
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18" },
+    });
+
+    let refused = line_era_reply(&carriers, carrier, &request).expect("initialization reply");
+    assert_eq!(refused["jsonrpc"], "2.0");
+    assert_eq!(refused["id"], request["id"]);
+    assert_eq!(refused["error"]["code"], crate::codec::CODE_INTERNAL);
+    assert!(refused.get("result").is_none());
+
+    carriers.end(1);
+    let opened = line_era_reply(&carriers, carrier, &request).expect("initialization reply");
+    assert_eq!(opened["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(carriers.revision(carrier), Some(Revision::R2025_06_18));
+}
+
 /// The stateless revision's answer is its own bytes; a session revision's lacks the members only the
 /// stateless revision defines, and an answer it cannot express (an ask, a task) is an error under the id.
 #[test]

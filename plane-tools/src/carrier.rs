@@ -19,8 +19,8 @@
 //!   round's answers, and a caller whose permission lapsed is ended on the next tick, saying so.
 //!
 //! The table is bounded: a carrier holds at most [`MAX_LIVE_ASKS`] asks and [`MAX_SUBSCRIPTIONS`]
-//! subscriptions, and the instance at most [`MAX_CARRIERS`] carriers; a request past a bound is handed back as
-//! it is, never evicting another's.
+//! subscriptions, and the instance at most [`MAX_CARRIERS`] carriers. Hitting a bound leaves existing state
+//! in place.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -115,9 +115,11 @@ impl Carriers {
         self.peek(id, |c| c.revision).flatten()
     }
 
-    /// Carrier `id` negotiated `revision`.
-    pub fn set_revision(&self, id: u64, revision: Revision) {
-        self.make(id, |c| c.revision = Some(revision));
+    /// Record the negotiated revision, returning `false` when the carrier table is full and has no entry
+    /// for `id`.
+    #[must_use]
+    pub fn set_revision(&self, id: u64, revision: Revision) -> bool {
+        self.make(id, |c| c.revision = Some(revision)).is_some()
     }
 
     /// An `input_required` result on carrier `id` for `original`, whose answer would have been `fallback`:
