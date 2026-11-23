@@ -1856,6 +1856,12 @@ pub fn settle_call_as(
     }
     let body = answer_body(raw, sse, sent_id);
     match wire::parse_response_id(&body, sent_id) {
+        RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. }
+            if !(200..300).contains(&status) =>
+        {
+            let reason: String = crate::cold::owned!("MCP upstream returned HTTP {status}");
+            upstream_failed(admitted, &reason)
+        }
         RpcOutcome::Result(_) => completed(admitted, &body),
         failure @ (RpcOutcome::Error { .. }
         | RpcOutcome::Malformed(_)

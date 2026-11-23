@@ -758,6 +758,42 @@ fn a_granted_roots_ask_is_relayed_to_the_caller_as_it_came() {
     }
 }
 
+#[test]
+fn http_400_from_the_upstream_fails_a_result_or_an_ask() {
+    let section = section();
+    let def = section.servers.get("fs");
+    let result = r#"{"jsonrpc":"2.0","id":0,"result":{"content":[]}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}},"requestState":"s"}}"#;
+    let admitted = admitted();
+    let settle = |status, far: &str| settle_call(&admitted, def, status, far.as_bytes(), false, 0);
+
+    let (_, body, line) = answer_of(settle(200, result));
+    assert_eq!(body["result"]["resultType"], json!("complete"));
+    assert!(line.reason.is_empty());
+    assert!(matches!(settle(200, ask), Settled::Relay { .. }));
+
+    for far in [result, ask] {
+        let (status, body, line) = answer_of(settle(400, far));
+        assert_eq!(status, 200);
+        assert_eq!(body["id"], json!(7));
+        assert_eq!(body["result"]["isError"], json!(true));
+        assert!(body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("HTTP 400")));
+        assert_eq!(line.reason, vocab::REASON_UPSTREAM_FAILED);
+        assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
+    }
+}
+
+#[test]
+fn http_400_keeps_the_upstreams_jsonrpc_error_diagnostic() {
+    let far = br#"{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"invalid path"}}"#;
+    let (_, body, line) = answer_of(settle_call(&admitted(), None, 400, far, false, 0));
+    let text = body["result"]["content"][0]["text"].as_str().expect("text");
+    assert!(text.ends_with("MCP upstream answered JSON-RPC error -32602: invalid path"));
+    assert_eq!(line.reason, vocab::REASON_UPSTREAM_FAILED);
+}
+
 /// LAW 11 (BUSBAR-1.6.0 lines 2127-2132, the relay-only ruling at 418-422): a granted SAMPLING ask
 /// is relayed to the caller exactly as the upstream sent it. busbar runs no completion for it on any
 /// plane; the caller answers it. A pin: predev already relays on this path, and this holds it there.
