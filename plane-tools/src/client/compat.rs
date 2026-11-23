@@ -221,24 +221,26 @@ pub fn lower_request(
     revision: Revision,
     session: Option<&str>,
     id: Option<u64>,
-) {
-    let mut body = std::mem::take(&mut out.body);
-    body.clear();
-    if let Ok(request) = crate::registry::read_request(Revision::R2026_07_28, &req.body) {
-        if crate::registry::write_request(revision, &request, id, &mut body).is_err() {
-            body.clear();
+) -> Result<(), crate::ir::Error> {
+    let body = match crate::registry::read_request(Revision::R2026_07_28, &req.body) {
+        Ok(request) => {
+            let mut bytes = Vec::new();
+            crate::registry::write_request(revision, &request, id, &mut bytes)?;
+            raw_of(&bytes).ok_or(crate::ir::Error("request"))?
         }
-    } else {
-        body.extend_from_slice(&req.body);
-    }
-    // Retain the facade's canonical byte contract for application-owned members.
-    let body = raw_of(&body).unwrap_or_default().into_bytes();
-    session_envelope(out, req, url, body, Some(revision), session);
+        // Preserve the facade's historical handling of non-request documents.
+        Err(crate::ir::Error("request" | "method")) if
+            crate::ir::Json::read(&req.body).ok().and_then(|v| v.member("method")).and_then(crate::ir::Json::text).is_none() =>
+            raw_of(&req.body).unwrap_or_default(),
+        Err(error) => return Err(error),
+    };
+    session_envelope(out, req, url, body.into_bytes(), Some(revision), session);
+    Ok(())
 }
 
 /// The shared session-revision envelope: `template`'s headers without the stateless mirror, plus
 /// the version and session headers `revision` and `session` call for.
-fn session_envelope(
+pub(crate) fn session_envelope(
     out: &mut OutboundRequest,
     template: &OutboundRequest,
     url: &str,

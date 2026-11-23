@@ -124,10 +124,7 @@ impl Mcp {
             };
             let next = match climb.rung() {
                 Rung::Initializing => climb.initialized(&answer, session.as_deref()),
-                Rung::Initialized => match climb.notified() {
-                    Some(call) => Next::Send(call),
-                    None => Next::Settle(climb.first()),
-                },
+                Rung::Initialized => Next::Send(climb.notified().map_err(super::unrepresentable)?),
                 Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
                 Rung::Calling => return Ok(()),
             };
@@ -305,6 +302,10 @@ impl Mcp {
                 s.status = answer.status;
                 s.sse = answer.sse;
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
+            }
+            LinkStep::Refused(error) => {
+                crate::wire::up_cut(out)?;
+                Err(super::unrepresentable(error))
             }
             LinkStep::Abandon => {
                 crate::wire::up_cut(out)?;

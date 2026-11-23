@@ -68,6 +68,10 @@ use crate::Mcp;
 
 mod flows;
 mod rungs;
+
+fn unrepresentable(error: crate::ir::Error) -> Fail {
+    Fail::refused_because(refused::R_INVALID, error.0)
+}
 mod streams;
 
 /// How long busbar's own ask state lives (`ask/<id>`).
@@ -1608,7 +1612,7 @@ impl Mcp {
         crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
         // A member listing's further page rides the session its climb negotiated; a look's is placed below.
         if let Some(climb) = s.ladder.as_ref().filter(|_| !Self::looking(s)) {
-            page = climb.lower(page);
+            page = climb.lower(page).map_err(unrepresentable)?;
         }
         // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
         let first = LOOK_PAGES - 1;
@@ -1628,7 +1632,7 @@ impl Mcp {
         let lowered = if !Self::looking(s) {
             None
         } else if let Some(link) = s.link.as_mut() {
-            let carried = link.carry(&page, true);
+            let carried = link.carry(&page, true).map_err(unrepresentable)?;
             if carried.is_none() {
                 s.link = None;
             }
@@ -1637,6 +1641,7 @@ impl Mcp {
             s.kept
                 .as_ref()
                 .map(|(revision, session)| crate::ladder::in_session(&page, *revision, session))
+                .transpose().map_err(unrepresentable)?
         };
         let page = lowered.as_ref().unwrap_or(&page);
         out.put_text(generic::H_METHOD, page.verb)?;
@@ -1888,7 +1893,7 @@ impl Mcp {
         let carried = s
             .link
             .as_mut()
-            .and_then(|link| link.carry(&template, false));
+            .map(|link| link.carry(&template, false)).transpose().map_err(unrepresentable)?.flatten();
         let lowered;
         let call = if let Some(carried) = carried {
             lowered = carried;
@@ -1896,7 +1901,7 @@ impl Mcp {
         } else if let Some((revision, session)) = s.kept.clone().filter(|_| continuation.is_none())
         {
             let (climb, resumed) =
-                crate::ladder::Ladder::resume(template.clone(), revision, session);
+                crate::ladder::Ladder::resume(template.clone(), revision, session).map_err(unrepresentable)?;
             s.ladder = Some(climb);
             lowered = resumed;
             &lowered
@@ -1961,7 +1966,7 @@ impl Mcp {
         let list = match s.kept.as_ref() {
             Some((revision, session)) => {
                 let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template.clone(), *revision, session.clone());
+                    crate::ladder::Ladder::resume(template.clone(), *revision, session.clone()).map_err(unrepresentable)?;
                 s.ladder = Some(climb);
                 lowered = resumed;
                 &lowered

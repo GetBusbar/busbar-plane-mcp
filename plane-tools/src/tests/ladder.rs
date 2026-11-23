@@ -312,7 +312,7 @@ fn a_kept_record_reads_back_only_as_written() {
 /// cannot be made the 404 is the call's answer.
 #[test]
 fn a_resumed_call_rides_the_kept_session_or_climbs_afresh_when_it_is_gone() {
-    let (mut ladder, call) = Ladder::resume(template(), Revision::R2025_06_18, SESSION.to_owned());
+    let (mut ladder, call) = Ladder::resume(template(), Revision::R2025_06_18, SESSION.to_owned()).unwrap();
     assert!(ladder.resumed());
     assert_eq!(ladder.rung(), Rung::Calling);
     assert_eq!(field(&call, "mcp-session-id"), Some(SESSION));
@@ -327,7 +327,7 @@ fn a_resumed_call_rides_the_kept_session_or_climbs_afresh_when_it_is_gone() {
         raw: b"no such session".to_vec(),
         sse: false,
     };
-    let (mut ladder, _) = Ladder::resume(template(), Revision::R2025_06_18, SESSION.to_owned());
+    let (mut ladder, _) = Ladder::resume(template(), Revision::R2025_06_18, SESSION.to_owned()).unwrap();
     let Next::Send(init) = ladder.called(gone.clone()) else {
         panic!("a gone session is climbed to afresh");
     };

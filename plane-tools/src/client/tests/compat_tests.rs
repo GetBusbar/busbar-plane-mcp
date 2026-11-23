@@ -46,7 +46,7 @@ fn lower_request(
     id: Option<u64>,
 ) -> OutboundRequest {
     let mut out = OutboundRequest::default();
-    super::lower_request(&mut out, req, url, revision, session, id);
+    super::lower_request(&mut out, req, url, revision, session, id).unwrap();
     out
 }
 use busbar_contract::json::{JsonValueTrait as _, Value};

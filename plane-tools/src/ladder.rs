@@ -180,7 +180,7 @@ pub(crate) fn posted(request: OutboundRequest) -> OutboundCall {
 
 /// `call` lowered into the open session `session` that speaks `revision`: a further request in it (the call
 /// after a look, a look's next page), sent as its own exchange.
-pub(crate) fn in_session(call: &OutboundCall, revision: Revision, session: &str) -> OutboundCall {
+pub(crate) fn in_session(call: &OutboundCall, revision: Revision, session: &str) -> Result<OutboundCall, crate::ir::Error> {
     let mut lowered = OutboundRequest::default();
     compat::lower_request(
         &mut lowered,
@@ -189,8 +189,8 @@ pub(crate) fn in_session(call: &OutboundCall, revision: Revision, session: &str)
         revision,
         Some(session),
         None,
-    );
-    call_of("POST", lowered)
+    )?;
+    Ok(call_of("POST", lowered))
 }
 
 impl Ladder {
@@ -233,8 +233,8 @@ impl Ladder {
         template: OutboundCall,
         revision: Revision,
         session: String,
-    ) -> (Self, OutboundCall) {
-        let lowered = in_session(&template, revision, &session);
+    ) -> Result<(Self, OutboundCall), crate::ir::Error> {
+        let lowered = in_session(&template, revision, &session)?;
         let ladder = Ladder {
             rung: Rung::Calling,
             template,
@@ -249,7 +249,7 @@ impl Ladder {
             keep: true,
             resumed: true,
         };
-        (ladder, lowered)
+        Ok((ladder, lowered))
     }
 
     /// Whether the call went out in a kept session and its answer is still to come.
@@ -271,9 +271,9 @@ impl Ladder {
     }
 
     /// A further page of this operation, carried in the session already negotiated for it.
-    pub(crate) fn lower(&self, request: OutboundRequest) -> OutboundRequest {
+    pub(crate) fn lower(&self, request: OutboundRequest) -> Result<OutboundRequest, crate::ir::Error> {
         let Some(revision) = self.revision else {
-            return request;
+            return Ok(request);
         };
         let mut lowered = OutboundRequest::default();
         compat::lower_request(
@@ -283,8 +283,8 @@ impl Ladder {
             revision,
             self.session.as_deref(),
             None,
-        );
-        lowered
+        )?;
+        Ok(lowered)
     }
 
     /// `initialize` was answered (`session` = the `Mcp-Session-Id` its head carried): the member's
@@ -327,9 +327,8 @@ impl Ladder {
     }
 
     /// The notification was answered (or not: a member owes it nothing): the call, lowered.
-    pub(crate) fn notified(&mut self) -> Option<Exchange> {
-        let revision = self.revision?;
-        self.rung = Rung::Calling;
+    pub(crate) fn notified(&mut self) -> Result<Exchange, crate::ir::Error> {
+        let revision = self.revision.ok_or(crate::ir::Error("protocolVersion"))?;
         let mut request = OutboundRequest::default();
         compat::lower_request(
             &mut request,
@@ -338,8 +337,9 @@ impl Ladder {
             revision,
             self.session.as_deref(),
             None,
-        );
-        Some(Exchange {
+        )?;
+        self.rung = Rung::Calling;
+        Ok(Exchange {
             exchange: exchange::CALL,
             call: call_of("POST", request),
         })
@@ -379,15 +379,14 @@ impl Ladder {
             return Next::Settle(answer);
         }
         let mut request = OutboundRequest::default();
-        compat::lower_request(
+        compat::session_envelope(
             &mut request,
             &request_of(&self.template),
             &self.template.target,
-            revision,
+            Vec::new(),
+            Some(revision),
             Some(session),
-            None,
         );
-        request.body.clear();
         request.headers.remove("content-type");
         self.held = Some(answer);
         self.rung = Rung::Closing;
