@@ -80,7 +80,7 @@ fn answering(p: &Value) -> impl FnMut(&ToolEntry, &str) -> crate::ask::AskDecisi
             .cloned()
             .unwrap_or_default(),
     );
-    move |_: &ToolEntry, _: &str| crate::ask::AskDecision::Answered(answers.clone())
+    move |_: &ToolEntry, _: &str| crate::ask::AskDecision::Answered(answers.clone(), None)
 }
 
 fn no_header(_: &str) -> Option<String> {
@@ -1240,7 +1240,7 @@ fn http_ask_replies_are_bounded_by_the_written_continuation() {
         Some(&retry),
         &no_header,
         &everyone,
-        &mut |_, _| crate::ask::AskDecision::Relayed(leg.clone()),
+        &mut |_, _| crate::ask::AskDecision::Relayed(leg.clone(), None),
     );
     let written = r#"{"inputResponses":{"s":{"action":"accept","content":{"text":"café\n"}}},"requestState":"upstream state"}"#;
     let admitted = go(admission.clone());
@@ -1409,7 +1409,7 @@ fn a_relayed_asks_retry_goes_out_with_busbars_own_answers_merged_again() {
     .expect("a leg reads");
     let retry = json!({ "name": "fs_confirm", "arguments": { "n": 1 },
         "inputResponses": { "u": { "action": "accept" } }, "requestState": "ours", "_meta": {} });
-    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone());
+    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone(), None);
     let a = go(admit_call(
         &catalogue(),
         &json!(1),
@@ -1498,7 +1498,7 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
     };
     let retry = json!({ "name": "fs_confirm", "arguments": { "n": 1 },
         "inputResponses": { "u": true }, "requestState": "ours", "_meta": {} });
-    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone());
+    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone(), None);
     let again = go(admit_call(
         &cat,
         &json!(1),

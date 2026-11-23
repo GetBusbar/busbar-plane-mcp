@@ -169,8 +169,12 @@ pub(crate) fn cleared<K: Ord, V>(map: &mut std::sync::Arc<BTreeMap<K, V>>) {
 }
 
 /// The record key of one ask state.
-fn ask_key(id: &str) -> String {
-    crate::cold::owned!("ask/{id}")
+pub(crate) fn ask_key(id: &str) -> String {
+    if id.starts_with("v2.") {
+        crate::cold::owned!("ask2/{id}")
+    } else {
+        crate::cold::owned!("ask/{id}")
+    }
 }
 
 /// The awaited commit's check. Optional session maintenance uses a separate check.
@@ -415,7 +419,7 @@ pub struct Call {
     /// Apps eligibility established by initialization of the admitted HTTP session.
     apps_session: Option<crate::apps_flow::Session>,
     /// The caller's roots row, read with the first round of answers.
-    roots_epoch: RootsEpoch,
+    pub(crate) roots_epoch: RootsEpoch,
     /// Head fields, lower-case names: every `mcp-` field after the others, from [`Self::mirrored_at`] on.
     pub(crate) fields: Vec<(String, String)>,
     /// Where the `mcp-` head fields (the stateless revision's mirrors) start in [`Self::fields`].
@@ -440,7 +444,8 @@ pub struct Call {
     /// The ask state a presented `requestState` names, once looked up.
     pub(crate) loaded: Option<(String, AskState)>,
     /// What the seal minted or redeemed deciding this call.
-    pub(crate) minted: Vec<(String, Vec<u8>, u64)>,
+    pub(crate) minted: Vec<Minted>,
+    publication: Option<PendingAsk>,
     pub(crate) redeemed: Option<String>,
     /// The admission that waits on the redeem or the verdicts.
     pub(crate) admission: Option<Admission>,
@@ -562,6 +567,7 @@ impl Call {
             progress: crate::call::ProgressRelay::default(),
             loaded: None,
             minted: Vec::new(),
+            publication: None,
             redeemed: None,
             admission: None,
             dests: Vec::new(),
@@ -735,6 +741,7 @@ impl Call {
         self.loaded = None;
         self.roots_epoch = RootsEpoch::Missing;
         self.minted.clear();
+        self.publication = None;
         self.redeemed = None;
         self.admission = None;
         self.dests.clear();
@@ -872,25 +879,140 @@ fn principal_of(identity: &[u8]) -> String {
     crate::cold::text(crate::ask::UNGOVERNED)
 }
 
+#[derive(Debug)]
+pub(crate) struct Minted {
+    pub(crate) id: String,
+    pub(crate) value: Vec<u8>,
+    pub(crate) ttl: u64,
+    pub(crate) roots: Option<crate::roots::Binding>,
+}
+
+/// A hook-screened local reply cannot wait on a mutation at the pinned host. For a
+/// roots-free projected successor preserve the existing STORE alongside its reply and
+/// let the predecessor expire. A roots-dependent transition always needs its receipt.
+fn needs_issuance_receipt(project: bool, predecessor: bool, roots_bound: bool) -> bool {
+    roots_bound || (predecessor && !project)
+}
+
+impl Minted {
+    fn transition(
+        &self,
+        w: &mut crate::commit_writer::CommitWriter<'_>,
+        previous: Option<&str>,
+        predicate: Option<crate::roots::Predicate>,
+    ) -> Result<(), Fail> {
+        use crate::tool_tasks::Ops as _;
+        let key = ask_key(&self.id);
+        if let Some(old) = previous {
+            w.pred_present(old)?;
+        }
+        if let Some(binding) = self.roots {
+            binding.check(w)?;
+        } else if let Some(predicate) = predicate {
+            match predicate {
+                crate::roots::Predicate::Absent => {
+                    w.pred_absent(format_args!("{}", crate::roots::KEY))?
+                }
+                crate::roots::Predicate::Equals(bytes) => {
+                    w.pred_equals(format_args!("{}", crate::roots::KEY), &bytes)?
+                }
+            }
+        }
+        w.pred_absent(format_args!("{key}"))?;
+        if let Some(old) = previous {
+            w.del(format_args!("{old}"))?;
+        }
+        if let Some(binding) = self.roots {
+            binding.renew(w)?;
+        }
+        w.put(format_args!("{key}"), &self.value, self.ttl)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+enum PublishAsk {
+    Tool(Vec<u8>, CallLine),
+    Prompt(Vec<u8>, String),
+    Relay {
+        body: Vec<u8>,
+        state: String,
+    },
+    Child {
+        body: Vec<u8>,
+        state: String,
+        exchange: String,
+    },
+}
+
+#[derive(Debug)]
+struct PendingAsk {
+    action: PublishAsk,
+    previous: bool,
+    bound: bool,
+}
+
 /// busbar's own ask state, as records: every operation is recorded here and written by the call.
 struct RecordSeal<'a> {
     h: &'a Host,
     loaded: Option<&'a (String, AskState)>,
-    minted: Vec<(String, Vec<u8>, u64)>,
+    original_params: Option<&'a Raw>,
+    minted: Vec<Minted>,
+    observation: RootsEpoch,
     redeemed: Option<String>,
 }
 
 impl Seal for RecordSeal<'_> {
     fn mint(&mut self, state: &AskStateRef<'_>) -> Option<String> {
-        let id = URL_SAFE_NO_PAD.encode(self.h.random::<16>().ok()?);
-        let value = json::to_vec(state).ok()?;
-        self.minted.push((id.clone(), value, state.ttl_secs()));
+        let mut state = *state;
+        let roots = match state.roots_epoch {
+            None => None,
+            Some(epoch) => {
+                let inherited = (epoch != 0).then_some(epoch);
+                let binding = self
+                    .observation
+                    .bind(inherited, || self.h.random::<8>().ok())
+                    .ok()?;
+                state.roots_epoch = Some(binding.epoch);
+                Some(binding)
+            }
+        };
+        let random = URL_SAFE_NO_PAD.encode(self.h.random::<16>().ok()?);
+        let id = crate::cold::owned!("v2.{random}");
+        let value = json::to_vec(&state).ok()?;
+        self.minted.push(Minted {
+            id: id.clone(),
+            value,
+            ttl: state.ttl_secs(),
+            roots,
+        });
         Some(id)
     }
 
     fn open(&mut self, blob: &str) -> Result<AskState, Rejected> {
         match self.loaded {
-            Some((id, state)) if id == blob => Ok(state.clone()),
+            Some((id, state)) if id == blob => {
+                let mut state = state.clone();
+                // Old ordinary relay legs selected values by configured name from merged
+                // arguments. The bound request digest identifies the original inputs. An
+                // accepted operator answer could never overwrite one of those inputs.
+                if state.issued.is_none() {
+                    if let (Some(leg), Some(params)) =
+                        (state.upstream.as_mut(), self.original_params)
+                    {
+                        if let (Some(bag), Some(original)) =
+                            (leg.answers.as_ref(), params.at("/arguments"))
+                        {
+                            let mut accepted = crate::ask::read::map_of(bag.as_bytes());
+                            accepted.retain(|key, _| {
+                                !crate::ask::read::has_member(original.as_bytes(), key)
+                            });
+                            leg.answers = (!accepted.is_empty()).then(|| Raw::of(&accepted));
+                        }
+                    }
+                }
+                Ok(state)
+            }
             // A miss is unknown, spent or expired: one refusal, as before.
             _ => Err(Rejected::AlreadySpent),
         }
@@ -2438,6 +2560,37 @@ impl Mcp {
                 }
             }
         }
+        if flags & plane::P_COMMITTED != 0 {
+            if let Some(pending) = s.publication.take() {
+                s.waiting &= !wait::COMMIT;
+                let why = match committed.filter(|done| done.status == 0) {
+                    Some(done) if done.outcome == commit::APPLIED => {
+                        return self.published(h, s, out, pending.action)
+                    }
+                    Some(done)
+                        if done.outcome == commit::CONFLICT
+                            && done.failed == 0
+                            && pending.previous =>
+                    {
+                        Rejected::AlreadySpent
+                    }
+                    Some(done)
+                        if done.outcome == commit::CONFLICT
+                            && pending.bound
+                            && done.failed == u32::from(pending.previous) =>
+                    {
+                        Rejected::StaleRoots
+                    }
+                    _ => Rejected::Unavailable,
+                };
+                let refusal = ask_refusal_for(s, why);
+                if s.parked.is_some() {
+                    self.hand_over(s, out, refusal.status, &refusal.body())?;
+                    return wire::finish(out);
+                }
+                return s.refuse(out, &refusal);
+            }
+        }
         if s.stage == Stage::AppsDone {
             return Ok(());
         }
@@ -2560,7 +2713,7 @@ impl Mcp {
                     } else if let Some((id, _)) = s
                         .loaded
                         .as_ref()
-                        .filter(|(id, _)| key.strip_prefix(b"ask/") == Some(id.as_bytes()))
+                        .filter(|(id, _)| key == ask_key(id).as_bytes())
                     {
                         if let Ok(state) = json::parse::<AskState>(value) {
                             let id = id.clone();
@@ -3174,6 +3327,8 @@ impl Mcp {
                 let mut seal = RecordSeal {
                     h,
                     loaded,
+                    original_params: if task_mode { None } else { params },
+                    observation: roots_epoch,
                     minted: Vec::new(),
                     redeemed: None,
                 };
@@ -3208,9 +3363,7 @@ impl Mcp {
                 s.refuse(out, &refusal)
             }
             Admission::Asked(body, line) => {
-                self.write_minted(s, out)?;
-                self.record_line(out, &mut s.scratch, &line)?;
-                self.answer_input_required(h, s, out, &body)
+                self.publish_ask(h, s, out, PublishAsk::Tool(body, line))
             }
             go @ Admission::Go(_) => {
                 s.admission = Some(go);
@@ -3224,21 +3377,132 @@ impl Mcp {
 
     /// STORE the ask states the seal minted, in the asking caller's scope.
     pub(crate) fn write_minted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        for (id, value, ttl) in std::mem::take(&mut s.minted) {
-            let ceiling = if s.task.is_some() {
-                crate::tool_tasks::TASK_RELAY_TTL_SECS
-            } else {
-                ASK_TTL_S
-            };
+        for mint in std::mem::take(&mut s.minted) {
+            // Bound asks require a checked mint; task transactions may also consume them directly.
+            if mint.roots.is_some() {
+                return Err(Fail::unsupported());
+            }
             wire::store_caller(
                 out,
                 &mut s.scratch,
-                &ask_key(&id),
-                &value,
-                ttl.min(ceiling).max(1),
+                &ask_key(&mint.id),
+                &mint.value,
+                mint.ttl,
             )?;
         }
         Ok(())
+    }
+
+    fn publish_ask(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        action: PublishAsk,
+    ) -> Result<(), Fail> {
+        let [mint]: [Minted; 1] = std::mem::take(&mut s.minted)
+            .try_into()
+            .map_err(|_: Vec<Minted>| Fail::unsupported())?;
+        let previous = match &action {
+            PublishAsk::Tool(..) | PublishAsk::Prompt(..) => s.redeemed.as_deref(),
+            _ => None,
+        };
+        let old_epoch = match previous {
+            Some(id) => {
+                let Some((_, old)) = s.loaded.as_ref().filter(|(loaded, _)| loaded == id) else {
+                    return s.refuse(out, &ask_refusal_for(s, Rejected::AlreadySpent));
+                };
+                old.roots_epoch
+            }
+            None => None,
+        };
+        let predicate = match s.roots_epoch.predicate(old_epoch) {
+            Ok(predicate) => predicate,
+            Err(why) => return s.refuse(out, &ask_refusal_for(s, why)),
+        };
+        let bound = predicate.is_some() || mint.roots.is_some();
+        if !needs_issuance_receipt(s.project, previous.is_some(), bound) {
+            wire::store_caller(
+                out,
+                &mut s.scratch,
+                &ask_key(&mint.id),
+                &mint.value,
+                mint.ttl,
+            )?;
+            return self.published(h, s, out, action);
+        }
+        let previous = previous.map(ask_key);
+        crate::commit_writer::with_writer(&mut s.scratch, |w| {
+            mint.transition(w, previous.as_deref(), predicate)?;
+            w.finish(out, COMMIT_CHECK)
+        })?;
+        s.publication = Some(PendingAsk {
+            action,
+            previous: previous.is_some(),
+            bound,
+        });
+        s.waiting |= wait::COMMIT;
+        Ok(())
+    }
+
+    fn published(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        action: PublishAsk,
+    ) -> Result<(), Fail> {
+        match action {
+            PublishAsk::Tool(body, line) => {
+                self.record_line(out, &mut s.scratch, &line)?;
+                self.answer_input_required(h, s, out, &body)
+            }
+            PublishAsk::Prompt(body, resource) => {
+                wire::audit(
+                    out,
+                    &mut s.scratch,
+                    plane::AUDIT_APPLIED,
+                    crate::call::ACTION_CALLER_ASK,
+                    &resource,
+                )?;
+                self.answer_input_required(h, s, out, &body)
+            }
+            PublishAsk::Relay { body, state } => {
+                if s.parked.is_some() {
+                    self.deliver(s, out, 200, &body)?;
+                    if let Some(parked) = s.parked.as_mut() {
+                        parked.state = state;
+                    }
+                    Ok(())
+                } else {
+                    self.answer_input_required(h, s, out, &body)
+                }
+            }
+            PublishAsk::Child {
+                body,
+                state,
+                exchange,
+            } => {
+                if s.parked.is_some() {
+                    self.hand_over(s, out, 200, &body)?;
+                    if let Some(parked) = s.parked.as_mut() {
+                        parked.state = state;
+                        parked.rounds = parked.rounds.saturating_add(1);
+                    }
+                } else {
+                    s.answer(out, 200, &body)?;
+                    wire::detach(out, ASK_TTL_S, &exchange)?;
+                    s.parked = Some(Parked {
+                        exchange,
+                        state,
+                        waiter: false,
+                        pending: Vec::new(),
+                        rounds: 1,
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     /// busbar's own ask for one call: the pure decision, over records.
@@ -3332,10 +3596,11 @@ impl Mcp {
             Some(seal as &mut dyn Seal),
         );
         if roots_epoch == RootsEpoch::Malformed
-            && matches!(decision, AskDecision::Ask { .. })
-            && crate::ask::exchange_asks_roots(asked.rounds)
+            && matches!(
+                decision,
+                AskDecision::Refuse(crate::ask::AskRefusal::NoSealer)
+            )
         {
-            seal.minted.clear();
             return roots_unavailable();
         }
         decision
@@ -3369,6 +3634,8 @@ impl Mcp {
         let mut seal = RecordSeal {
             h,
             loaded: s.loaded.as_ref(),
+            original_params: None,
+            observation: s.roots_epoch,
             minted: Vec::new(),
             redeemed: None,
         };
@@ -3383,7 +3650,7 @@ impl Mcp {
         let (minted, redeemed) = (seal.minted, seal.redeemed);
         let resource = crate::cold::owned!("mcp_prompt:{}", prompt.namespaced);
         match decision {
-            AskDecision::Proceed | AskDecision::Answered(_) => {
+            AskDecision::Proceed | AskDecision::Answered(..) => {
                 if let Some(state) = redeemed {
                     return s.redeem_ask(out, &state, true);
                 }
@@ -3399,7 +3666,7 @@ impl Mcp {
                 )?;
                 s.refuse(out, &refusal.refusal(&prompt.namespaced, &id))
             }
-            AskDecision::Relayed(_) => {
+            AskDecision::Relayed(..) => {
                 wire::audit(
                     out,
                     &mut s.scratch,
@@ -3415,14 +3682,7 @@ impl Mcp {
                 request_state,
             } => {
                 s.minted = minted;
-                self.write_minted(s, out)?;
-                wire::audit(
-                    out,
-                    &mut s.scratch,
-                    plane::AUDIT_APPLIED,
-                    crate::call::ACTION_CALLER_ASK,
-                    &resource,
-                )?;
+                s.redeemed = redeemed;
                 let capabilities = s
                     .params
                     .as_ref()
@@ -3434,7 +3694,7 @@ impl Mcp {
                     .map_or_else(Vec::new, |cfg| {
                         crate::ask::input_required_result(&id, cfg, &capabilities, &request_state)
                     });
-                self.answer_input_required(h, s, out, &body)
+                self.publish_ask(h, s, out, PublishAsk::Prompt(body, resource))
             }
         }
     }
@@ -4215,26 +4475,17 @@ impl Mcp {
                 return self.conclude(h, s, admitted, settled, 0, out);
             }
         };
-        self.write_minted(s, out)?;
         let body = crate::ask::relayed_result(&admitted.id, &result, &state);
-        if s.parked.is_some() {
-            self.hand_over(s, out, 200, &body)?;
-            if let Some(parked) = s.parked.as_mut() {
-                parked.state = state;
-                parked.rounds = parked.rounds.saturating_add(1);
-            }
-            return Ok(());
-        }
-        s.answer(out, 200, &body)?;
-        wire::detach(out, ASK_TTL_S, &exchange)?;
-        s.parked = Some(Parked {
-            exchange,
-            state,
-            waiter: false,
-            pending: Vec::new(),
-            rounds: 1,
-        });
-        Ok(())
+        self.publish_ask(
+            h,
+            s,
+            out,
+            PublishAsk::Child {
+                body,
+                state,
+                exchange,
+            },
+        )
     }
 
     /// What this call settled, left for the call that continues: one record under the state it redeemed, and a
@@ -4370,17 +4621,8 @@ impl Mcp {
                 // The member asks busbar's caller: its state is a record in the caller's scope.
                 match self.relay_state(h, s, admitted, &result, round, child) {
                     Ok(state) => {
-                        self.write_minted(s, out)?;
                         let body = crate::ask::relayed_result(&admitted.id, &result, &state);
-                        if s.parked.is_some() {
-                            self.deliver(s, out, 200, &body)?;
-                            if let Some(parked) = s.parked.as_mut() {
-                                parked.state = state;
-                            }
-                            Ok(())
-                        } else {
-                            self.answer_input_required(h, s, out, &body)
-                        }
+                        self.publish_ask(h, s, out, PublishAsk::Relay { body, state })
                     }
                     Err(refusal) => {
                         let refused = crate::call::ask_refused(admitted, &refusal);
@@ -4402,6 +4644,12 @@ impl Mcp {
         child: Option<crate::ask::ChildLeg>,
     ) -> Result<String, crate::call::AskRefusal> {
         let task_mode = s.task.is_some();
+        if admitted.roots_epoch == Some(0) {
+            return Err(crate::call::AskRefusal::Malformed {
+                server: admitted.entry.server.to_string(),
+                reason: "the earlier roots answer requires a fresh exchange".into(),
+            });
+        }
         let leg = crate::ask::UpstreamLeg {
             member: admitted.entry.server.to_string(),
             state: result.at("/requestState"),
@@ -4412,6 +4660,10 @@ impl Mcp {
         let mut seal = RecordSeal {
             h,
             loaded: None,
+            original_params: None,
+            observation: admitted
+                .roots_epoch
+                .map_or(s.roots_epoch, |e| RootsEpoch::Present(e.to_le_bytes())),
             minted: Vec::new(),
             redeemed: None,
         };
@@ -4433,7 +4685,14 @@ impl Mcp {
         } else {
             ASK_TTL_S
         };
-        let state = crate::ask::relay_state_for(bind, &admitted.sent_digest, &leg, ttl, &mut seal);
+        let state = crate::ask::relay_state_for(
+            bind,
+            &admitted.sent_digest,
+            &leg,
+            admitted.roots_epoch,
+            ttl,
+            &mut seal,
+        );
         s.minted.extend(seal.minted);
         state.ok_or_else(|| crate::call::AskRefusal::Malformed {
             server: crate::cold::owned!("{}", admitted.entry.server),
@@ -4471,6 +4730,8 @@ fn placeholder_state() -> AskState {
         issued_at: 0,
         ttl_secs: 0,
         roots_epoch: None,
+        issued: None,
+        retained_roots: false,
         upstream: None,
         answers: None,
     }
@@ -4507,6 +4768,72 @@ mod ask_redemption_tests {
         }
         let (done, _) = read_committed(reply.as_bytes());
         assert!(done.is_none());
+    }
+
+    #[test]
+    fn projected_successors_keep_the_roots_free_publication_path() {
+        for project in [false, true] {
+            for predecessor in [false, true] {
+                assert!(needs_issuance_receipt(project, predecessor, true));
+            }
+            assert!(!needs_issuance_receipt(project, false, false));
+        }
+        assert!(needs_issuance_receipt(false, true, false));
+        assert!(!needs_issuance_receipt(true, true, false));
+    }
+
+    #[test]
+    fn intermediate_transition_commits_the_spend_anchor_and_successor_together() {
+        use busbar_plugin_abi::records::{RecDelRec, RecPredRec, RecPutRec};
+        let binding = RootsEpoch::Missing.bind(None, || Some([3; 8])).unwrap();
+        let mint = Minted {
+            id: "v2.next".into(),
+            value: b"state".to_vec(),
+            ttl: ASK_TTL_S,
+            roots: Some(binding),
+        };
+        let mut scratch = Vec::new();
+        crate::commit_writer::with_writer(&mut scratch, |w| {
+            mint.transition(w, Some("ask2/v2.old"), None).unwrap();
+            let mut ops = Records::new(w.tail());
+            for (flags, key) in [
+                (commit::PRED_PRESENT, "ask2/v2.old"),
+                (commit::PRED_ABSENT, crate::roots::KEY),
+                (commit::PRED_ABSENT, "ask2/v2.next"),
+            ] {
+                let record = ops.next().unwrap().unwrap();
+                assert_eq!(record.tag, generic::REC_PRED);
+                let (head, body) = record.pod_tail::<RecPredRec>().unwrap();
+                assert_eq!(head.flags, flags | commit::REC_CALLER);
+                assert_eq!(body, key.as_bytes());
+            }
+            let record = ops.next().unwrap().unwrap();
+            assert_eq!(record.tag, generic::REC_DEL);
+            let (del, key) = record.pod_tail::<RecDelRec>().unwrap();
+            assert_eq!(del.flags, commit::REC_CALLER);
+            assert_eq!(key, b"ask2/v2.old");
+            let epoch = binding.epoch.to_le_bytes();
+            for (key, value, ttl) in [
+                (crate::roots::KEY, epoch.as_slice(), crate::roots::TTL_S),
+                ("ask2/v2.next", b"state".as_slice(), ASK_TTL_S),
+            ] {
+                let record = ops.next().unwrap().unwrap();
+                assert_eq!(record.tag, generic::REC_PUT);
+                let (head, body) = record.pod_tail::<RecPutRec>().unwrap();
+                assert_eq!((head.flags, head.ttl_s), (commit::REC_CALLER, ttl));
+                assert_eq!(
+                    body.split_at(head.key_len as usize),
+                    (key.as_bytes(), value)
+                );
+            }
+            assert!(ops.next().is_none());
+        });
+    }
+
+    #[test]
+    fn versioned_handles_use_an_independent_physical_key() {
+        assert_eq!(ask_key("older"), "ask/older");
+        assert_eq!(ask_key("v2.new"), "ask2/v2.new");
     }
 
     #[test]
