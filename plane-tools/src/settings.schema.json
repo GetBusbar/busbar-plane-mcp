@@ -1039,8 +1039,10 @@
         },
         "task_ask_caller": {
           "type": "array",
+          "description": "Question keys must be distinct across all rounds. A task can retain at most 48 operator answer keys.",
           "items": {
             "type": "object",
+            "maxProperties": 48,
             "additionalProperties": {
               "type": "object",
               "properties": {
