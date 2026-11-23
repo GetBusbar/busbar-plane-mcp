@@ -783,11 +783,6 @@ impl Plane for Mcp {
         call.wall_ns = h.now_ns();
         call.now = call.wall_ns / 1_000_000_000;
         match req.route {
-            route::METADATA => {
-                let doc = self.protected_resource();
-                wire::respond(out, 200, "application/json", &doc)?;
-                return Ok(call);
-            }
             route::MCP | route::LINE => {}
             route::ADMIN_CONNECT | route::ADMIN_CHANGES | route::ADMIN_HEALTH => {
                 return self.admin_request(req, call, out);
@@ -1560,7 +1555,7 @@ impl Mcp {
         s.pages = admin::Pages::default();
         s.listing_url = url;
         s.listing_scope = None;
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+        if def.exchanges_token {
             let mut scope = String::new();
             crate::tool_scope::registration_scope(member, def, &mut scope);
             out.put_text(tag::UP_SCOPE, &scope)?;
@@ -1796,7 +1791,7 @@ impl Mcp {
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
         // The scope this call asks the member's token for (round 22): derived, never configured.
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+        if def.exchanges_token {
             let mut scope = s.up_scope.take().unwrap_or_default();
             crate::tool_scope::caller_downscope(
                 &self.catalogue,
@@ -1846,7 +1841,7 @@ impl Mcp {
         s.pages = admin::Pages::default();
         s.listing_url = crate::cold::text(url);
         s.listing_scope = None;
-        if crate::tool_scope::exchanges(def, self.section.effective_upstream_credentials(member)) {
+        if def.exchanges_token {
             let mut scope = String::new();
             crate::tool_scope::caller_downscope(
                 &self.catalogue,
@@ -1981,22 +1976,6 @@ impl Mcp {
         Ok(call)
     }
 
-    /// The RFC 9728 protected-resource document: the resource is the public URL's endpoint.
-    fn protected_resource(&self) -> Vec<u8> {
-        let resource = self.public_url.as_deref().map(|base| {
-            crate::cold::owned!(
-                "{}{}",
-                base.trim_end_matches('/'),
-                crate::tool_claims::DEFAULT_MOUNT
-            )
-        });
-        crate::cold::protected_resource_body(
-            resource.as_deref(),
-            &self.resource.authorization_servers,
-            &self.resource.scopes_supported,
-        )
-    }
-
     /// The projection a hook screens a `tools/call` on: size facts and the conversation (`RQ_PROJECT`).
     fn project(&self, call: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(Disposition::Request { row, .. }) = &call.disposition else {
@@ -2050,12 +2029,7 @@ impl Mcp {
                 // A member bound to the token exchange states the scope its caller may reach: every tool
                 // of the member the caller is granted.
                 let def = self.section.servers.get(&*entry.server);
-                if def.is_some_and(|d| {
-                    crate::tool_scope::exchanges(
-                        d,
-                        self.section.effective_upstream_credentials(&entry.server),
-                    )
-                }) {
+                if def.is_some_and(|d| d.exchanges_token) {
                     for twin in self.catalogue.tools_of(&entry.server) {
                         call.ask_grant(out, SCOPE_TOOL, &twin.namespaced)?;
                     }
