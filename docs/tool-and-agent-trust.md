@@ -49,7 +49,7 @@ in one fingerprint:
 
 - **MCP** hashes name + description + input schema into one per-tool `sha256:` digest over a
   canonical rendering, so re-ordering a schema's keys is not drift but changing one character of a
-  description is (the MCP plane plugin, `busbar-plane-tools`: `trust.rs`, `tool_digest`).
+  description is (the tools plane plugin, `busbar-plane-tools`: `trust.rs`, `tool_digest`).
 - **A2A** pins the card: a signed card is verified against the operator's out-of-band issuer key,
   or a transport-pinned mechanism (`cert_spki`, `mtls`) checks the key the serving hop presented, as
   the connector observed it; either way the card document's fingerprint is what is approved
@@ -98,13 +98,13 @@ the concept is one across the planes.)
 
 ### Single-flight coalescing
 
-On the A2A plane, when many delegations hit a stale card at the same instant, exactly **one** look
+On the agents plane, when many delegations hit a stale card at the same instant, exactly **one** look
 runs per agent and every other caller waits for its verdict rather than fetching again; a look
 abandoned before it lands releases its waiters to look again (`busbar-plane-a2a`: `agent_door.rs`,
 `verify_agent_on_call`). Upstream load is then held to about one card fetch per `reverify_ttl` per
 agent regardless of caller count.
 
-The MCP plane also shares an in-flight `tools/list` fetch among concurrent calls to the same server and catalogue generation. The fetch lease is bounded by the server's `timeout:`; callers join the result instead of issuing a fetch each. `verify_ttl: 0s` still shares concurrent in-flight work. This is process-local coordination, not one fetch across the fleet. A failed verification does not authorize dispatch.
+The tools plane also shares an in-flight `tools/list` fetch among concurrent calls to the same server and catalogue generation. The fetch lease is bounded by the server's `timeout:`; callers join the result instead of issuing a fetch each. `verify_ttl: 0s` still shares concurrent in-flight work. This is process-local coordination, not one fetch across the fleet. A failed verification does not authorize dispatch.
 
 A clock that moved backwards, or a clock read that fails, is treated as stale, never as fresh, so a
 corrected or tampered clock cannot make an observation permanently fresh

@@ -17,7 +17,7 @@ exchange on the same registration.
 
 ## How a caller connects
 
-Core owns the connection, not the MCP plane. A `tools/call` to a connection
+Core owns the connection, not the tools plane. A `tools/call` to a connection
 registration whose caller holds no connection is answered with the MCP 2025-11-25
 `URLElicitationRequiredError`:
 

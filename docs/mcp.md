@@ -1,4 +1,4 @@
-# MCP
+# Tools over MCP
 
 Busbar is an MCP server, and a governed gateway in front of the MCP tool servers you already run. An agent connects to Busbar exactly as it connects to any OAuth 2.1 protected resource: with no credential first, which earns a `401` carrying the discovery document's URL; it follows that to your identity provider, comes back with a token, and from there every tool call rides the machinery a model request already rides — the caller's key, its grants, its budget, hooks, the audit chain, and the circuit breaker.
 
@@ -24,7 +24,7 @@ The two are independent. `mcp:` with no `tools:` is a correctly configured MCP s
 
 This is a property of the boot path rather than a claim about defaults: a plane whose section is not configured is not mounted (the `law7-unconfigured-*` black-box cases hold this for each plane). With no `mcp:`:
 
-- no ingress route and no metadata route exist in the route table, so a `POST /mcp` is an ordinary unclaimed path that falls through to the residual LLM plane;
+- no ingress route and no metadata route exist in the route table, so a `POST /mcp` is an ordinary unclaimed path that falls through to the residual models plane;
 - no MCP claim is mounted, so the RFC 8707 audience check bound to the MCP mount never runs;
 - nothing inbound can reach a `tools:` registration, because nothing inbound is mounted.
 
@@ -33,6 +33,23 @@ There is **no background job to switch off**: an upstream is re-verified lazily,
 A plane exists because it is configured, not because its name appears in a path.
 
 ---
+
+## Connecting a documentation server
+
+To give a support team access to Microsoft Learn, enable the `microsoft-learn-mcp` catalog entry and register it by name. This format-2 fragment selects the connection. Configure the MCP endpoint, tool approval and caller grants for the deployment separately.
+
+```yaml
+providers:
+  microsoft-learn-mcp: { api_key: none }
+tools:
+  format: 2
+  servers:
+    learn:
+      provider: microsoft-learn-mcp
+      pin: { mechanism: unpinned }
+```
+
+This service accepts unauthenticated requests upstream. For a service that needs a shared bearer, bind its `providers.<name>.auth` to a named outbound auth instance. Reading a tool result uses the tools plane's revision-neutral representation of content blocks. Unsupported content on a path that requires output screening must be refused.
 
 ## Configuration
 
@@ -45,7 +62,7 @@ A plane exists because it is configured, not because its name appears in a path.
 | `canonical_uri` | string | **yes** | — | The RFC 8707 resource indicator: the absolute URI naming this deployment's MCP endpoint. It is the exact `aud` every inbound token must carry. Its path **must be `/mcp`**; any other path refuses boot. |
 | `authorization_servers` | list of strings | no | `[]` | RFC 9728 `authorization_servers` (OPTIONAL in RFC 9728): the issuer identifiers permitted to mint tokens for this resource, the answer a credential-less client came for when the chain requires a credential. A deployment whose chain admits callers presenting none (`auth: { chain: [anonymous] }`) lists none. The plane carries no auth policy: an empty list is no refusal; a malformed entry is. |
 | `scopes_supported` | list of strings | no | `[]` | RFC 9728 `scopes_supported`. **Advisory metadata only** — authorization is decided by the caller's grant, never by this list. |
-| `allowed_origins` | list of strings | no | `[]` | Browser origins accepted on the ingress, for the `2026-07-28` `Origin` MUST. Empty means no browser origin is accepted, **loopback included**: `http://localhost:PORT` is admitted only when listed here, on every listener (a tunnel or a rebound name reaches a public listener from a loopback peer, so no origin is trusted for its address). A browser origin must also be in the cors plugin list. A request carrying no `Origin` (every non-browser client) is unaffected. |
+| `allowed_origins` | list of strings | no | `[]` | Browser origins accepted on the ingress, for the `2026-07-28` `Origin` MUST. Empty means no browser origin is accepted, **loopback included**: `http://localhost:PORT` is admitted only when listed here, on every listener (a tunnel or a rebound name reaches a public listener from a loopback peer, so no origin is trusted for its address). For cross-origin browser access, the CORS responder or front proxy must also allow that origin. A request carrying no `Origin` (every non-browser client) is unaffected. |
 
 The **mount path is fixed at `/mcp`**; it is not configurable. The plane's inbound paths are compile-time claims, and `/mcp` (with its discovery document) is the one it claims. `canonical_uri` chooses the scheme, host and port the audience names, and its path must be `/mcp` (a trailing slash is accepted and mounts at the same place). A `canonical_uri` naming any other path, including a nested one such as `https://gateway.example.com/api/mcp` or a differently cased one such as `/MCP`, is a boot refusal, so the path a client posts to and the identifier its token is bound to cannot drift apart.
 
@@ -71,7 +88,7 @@ The metadata path is the well-known prefix with the resource's path appended **a
 
 ### Boot refusals: the `mcp:` block
 
-Every one of these stops the process. An MCP plane that is half-configured is worse than one that is absent, because it answers.
+Every one of these stops the process. An tools plane that is half-configured is worse than one that is absent, because it answers.
 
 | Refusal | Condition | Source |
 |---|---|---|
@@ -82,7 +99,7 @@ Every one of these stops the process. An MCP plane that is half-configured is wo
 | `… but the MCP endpoint is served only at` `` `/mcp` `` | the path is anything but `/mcp`, trailing slashes aside | `endpoint.rs` |
 | `… entry is not an absolute http(s) URI` | any entry | `endpoint.rs` |
 
-**There is no MCP-only auth refusal.** Auth is core's and plane-agnostic: the `mcp:` block is judged by the same chain, the same role bindings and the same budgets as every other plane. An empty `auth.chain` is refused for every plane alike ("auth.chain is empty: no verifier, so nobody could be admitted"; BUSBAR-3116, the MCP-only refusal this section used to describe, is retired). To serve callers that present no credential, name it: `auth: { chain: [anonymous] }`. The anonymous caller is then narrowed by `role_bindings.anonymous` exactly as on the LLM plane: each of its roles must name a scope (`allowed_mcp_servers`, `allowed_pools`, ...), admin scopes and verbs are refused, it sees and calls only the servers its binding grants, and its usage is billed to that binding's budget. See [Anonymous callers](#anonymous-callers-auth-chain-anonymous).
+**There is no MCP-only auth refusal.** Auth is core's and plane-agnostic: the `mcp:` block is judged by the same chain, the same role bindings and the same budgets as every other plane. An empty `auth.chain` is refused for every plane alike ("auth.chain is empty: no verifier, so nobody could be admitted"; BUSBAR-3116, the MCP-only refusal this section used to describe, is retired). To serve callers that present no credential, name it: `auth: { chain: [anonymous] }`. The anonymous caller is then narrowed by `role_bindings.anonymous` exactly as on the models plane: each of its roles must name a scope (`allowed_mcp_servers`, `allowed_pools`, ...), admin scopes and verbs are refused, it sees and calls only the servers its binding grants, and its usage is billed to that binding's budget. See [Anonymous callers](#anonymous-callers-auth-chain-anonymous).
 
 ### The `tools:` section
 
@@ -372,7 +389,7 @@ Reroute never means Busbar found somewhere else to send a call on its own. It me
 
 ### Anonymous callers: `auth.chain: [anonymous]`
 
-Auth is core's and plane-agnostic: whatever `auth: { chain: [anonymous] }` does for the LLM plane, it does for this one. A caller presenting no credential is admitted as the principal `anonymous`, narrowed by `role_bindings.anonymous` (each role must name a scope; admin scopes and verbs are refused), and billed to its binding's budget and pool. `initialize`, `tools/list` and `tools/call` serve within the grant: `tools/list` lists only the servers the binding grants (`allowed_mcp_servers`), and a call outside it is refused by the plane's grant check, exactly as for a key. Per-caller state is isolated by the server-issued handle, never by the shared subject: a session's records live under its `Mcp-Session-Id` (see [Inbound: streamable HTTP](#inbound-streamable-http)), so two anonymous sessions never read or resume each other's. A credential-less caller on a stateless request has no session handle, so nothing caller-scoped is kept for it. With `anonymous` in the chain there is no `401` to answer, so `authorization_servers` may be empty; the RFC 9728 document is still served.
+Auth is core's and plane-agnostic: whatever `auth: { chain: [anonymous] }` does for the models plane, it does for this one. A caller presenting no credential is admitted as the principal `anonymous`, narrowed by `role_bindings.anonymous` (each role must name a scope; admin scopes and verbs are refused), and billed to its binding's budget and pool. `initialize`, `tools/list` and `tools/call` serve within the grant: `tools/list` lists only the servers the binding grants (`allowed_mcp_servers`), and a call outside it is refused by the plane's grant check, exactly as for a key. Per-caller state is isolated by the server-issued handle, never by the shared subject: a session's records live under its `Mcp-Session-Id` (see [Inbound: streamable HTTP](#inbound-streamable-http)), so two anonymous sessions never read or resume each other's. A credential-less caller on a stateless request has no session handle, so nothing caller-scoped is kept for it. With `anonymous` in the chain there is no `401` to answer, so `authorization_servers` may be empty; the RFC 9728 document is still served.
 
 ### The discovery loop
 
@@ -382,7 +399,7 @@ The challenge distinguishes two cases and clients branch on the difference. No c
 
 ### What Busbar issues, and what it does not
 
-**With `mcp:` alone, Busbar issues nothing.** It is an OAuth 2.1 *resource server*. The tokens are minted by your existing IdP (Okta, Entra, Auth0) and nothing in the MCP plane mints one.
+**With `mcp:` alone, Busbar issues nothing.** It is an OAuth 2.1 *resource server*. The tokens are minted by your existing IdP (Okta, Entra, Auth0) and nothing in the tools plane mints one.
 
 Two consequences that bite operators:
 
@@ -495,7 +512,7 @@ The identity is **frozen for the life of the session**: a key revoked mid-sessio
 
 Busbar's log stream is always stderr, so stdout carries the MCP channel and nothing else (`busbar_kernel::observability::init_logging`).
 
-`--stdio` requires the plane instance that serves the line route (the `mcp:` block, for the MCP plane). Two live asks and one round cap are transport-local belts: a 30-second timeout on one live ask, and a cap of 8 live MRTR rounds per request on top of the operator's own `max_caller_ask_rounds` (`line.rs`).
+`--stdio` requires the plane instance that serves the line route (the `mcp:` block, for the tools plane). Two live asks and one round cap are transport-local belts: a 30-second timeout on one live ask, and a cap of 8 live MRTR rounds per request on top of the operator's own `max_caller_ask_rounds` (`line.rs`).
 
 ### Outbound: `transport: streamable_http`
 
@@ -553,7 +570,7 @@ The plane runs no background re-fetch: a stale server is re-verified on the call
 
 The plane states these verbs and their OpenAPI fragment (`door.rs`, `ADMIN_OPENAPI`); the admin API mounts them (`crates/busbar-core-admin/src/v1/json/mod.rs`) and the shared sequence is `crates/busbar-core-admin/src/planeverbs.rs`. `connect` is audited; the two reads are not. A registration missing from either the catalogue or config answers the same `404` — two answers a caller could tell apart would be an existence oracle.
 
-**There is no `/tools/{name}/approve` verb.** Approval is core's: write the observed digest into `trust.tools.<server>.items.<tool>` in config (docs/configuration.md, `trust`), or decide it through core's admin trust API (`/api/v1/admin/trust`). The plane has no approval slot of its own. (The A2A plane has an `approve` verb because a card fingerprint has no config slot the operator fills in advance.)
+**There is no `/tools/{name}/approve` verb.** Approval is core's: write the observed digest into `trust.tools.<server>.items.<tool>` in config (docs/configuration.md, `trust`), or decide it through core's admin trust API (`/api/v1/admin/trust`). The plane has no approval slot of its own. (The agents plane has an `approve` verb because a card fingerprint has no config slot the operator fills in advance.)
 
 ---
 
@@ -561,7 +578,7 @@ The plane states these verbs and their OpenAPI fragment (`door.rs`, `ADMIN_OPENA
 
 The circuit breaker runs on all three planes. There is one FSM and no second state machine: an MCP tool server is a cell on the same breaker a model lane sits on, keyed `tool:<server-id>` (`crates/busbar-kernel/src/store/vocab.rs`). Closed → Open → HalfOpen, the same two-stage disposition pipeline, the same exponential cooldown, the same single-flight half-open recovery probe. See [circuit-breaker.md](/docs/circuit-breaker/) for the state machine itself.
 
-**The breaker is consulted before any socket.** The plane states the called server as its unit's route, and the kernel's plane driver walks that route through the breaker cells before every attempt — the same walk the LLM plane's lanes take (`crates/busbar-kernel/src/plane_driver/far_end.rs`). A tripped server is a refusal the caller sees now, not a dispatch.
+**The breaker is consulted before any socket.** The plane states the called server as its unit's route, and the kernel's plane driver walks that route through the breaker cells before every attempt — the same walk the models plane's lanes take (`crates/busbar-kernel/src/plane_driver/far_end.rs`). A tripped server is a refusal the caller sees now, not a dispatch.
 
 A tripped server answers:
 
@@ -608,7 +625,7 @@ A tripped server answers:
 
 ## Observability
 
-The MCP plane emits on **its own pair of request families** — `busbar_plane_requests_total` and `busbar_plane_request_duration_seconds`, which carry a `plane` label — from a layer on the mount rather than a call in the handler (`crates/busbar-kernel/src/ingress/observe.rs`). These are kept separate from the model plane's `busbar_requests_total` / `busbar_request_duration_seconds` precisely so those stay byte-identical to 1.5.4 (no `plane` label).
+The tools plane emits on **its own pair of request families** — `busbar_plane_requests_total` and `busbar_plane_request_duration_seconds`, which carry a `plane` label — from a layer on the mount rather than a call in the handler (`crates/busbar-kernel/src/ingress/observe.rs`). These are kept separate from the model plane's `busbar_requests_total` / `busbar_request_duration_seconds` precisely so those stay byte-identical to 1.5.4 (no `plane` label).
 
 | Metric | Type | Labels | On this plane |
 |---|---|---|---|
