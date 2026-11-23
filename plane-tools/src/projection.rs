@@ -65,12 +65,16 @@ pub(crate) fn project<R>(
     // the bytes `from_public` wrote from the tree: the guarantee starts at `InvokeReq`
     // (DES-SONIC-WIPE r3 B-C1; plane-mcp#25 moves the copy in the params under custody too).
     let written = params.as_bytes();
-    let arguments: &[u8] =
-        crate::codec::wire_json::at(written, "/arguments").map_or(b"{}", |span| span.of(written));
+    let call =
+        crate::registry::read_tool_call(crate::registry::Revision::R2026_07_28, written).ok()?;
+    let arguments = call
+        .arguments
+        .map_or(b"{}".as_slice(), crate::ir::Json::bytes);
+
     let mut custody = busbar_contract::secure::SecureVec::default();
     std::io::Write::write_all(&mut custody, arguments).ok()?;
     let invocation = InvokeReq {
-        tool: crate::cold::owned!("{}", params.text_at("/name")?),
+        tool: crate::cold::owned!("{}", call.name),
         arguments: SecretJson::from_secure(custody).ok()?,
     };
     let shape = invocation.shape();

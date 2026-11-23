@@ -6,7 +6,7 @@ use serde::{Serialize, Serializer};
 
 fn representable(result: &ResultData<'_>) -> Result<(), Error> {
     if !MODERN {
-        if result.completion == Completion::InputRequired {
+        if result.completion == Completion::InputRequired || result.asks.is_some() {
             return Err(Error("resultType"));
         }
         for (name, _) in &result.extensions {
@@ -114,7 +114,7 @@ impl Serialize for AskWire<'_, '_> {
             map.serialize_entry("method", method)?;
         }
         if let Some(parameters) = &self.0.parameters {
-            map.serialize_entry("params", parameters)?;
+            map.serialize_entry("params", &AskParametersWire(parameters))?;
         }
         map.end()
     }
@@ -164,4 +164,66 @@ pub(crate) fn write_result(result: &ResultData<'_>, out: &mut Vec<u8>) -> Result
     representable(result)?;
     // Write only after the whole result is representable; no partial answer on refusal.
     busbar_contract::json::to_writer(out, &ResultWire(result)).map_err(|_| Error("result"))
+}
+
+struct AskParametersWire<'r, 'a>(&'r AskParameters<'a>);
+impl Serialize for AskParametersWire<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let map = match self.0 {
+            AskParameters::Sampling(json) | AskParameters::Unknown(json) => {
+                return json.serialize(serializer)
+            }
+            AskParameters::Roots(extensions) => {
+                let mut map = serializer.serialize_map(None)?;
+                for (key, value) in extensions {
+                    map.serialize_entry(key, value)?;
+                }
+                return map.end();
+            }
+            AskParameters::Elicitation(elicitation) => {
+                let mut map = serializer.serialize_map(None)?;
+                for (key, value) in &elicitation.extensions {
+                    map.serialize_entry(key, value)?;
+                }
+                map.serialize_entry("message", &elicitation.message)?;
+                match &elicitation.interaction {
+                    ElicitationMode::Form { schema, explicit } => {
+                        if *explicit {
+                            map.serialize_entry("mode", "form")?;
+                        }
+                        map.serialize_entry("requestedSchema", schema)?;
+                    }
+                    ElicitationMode::Url { url, id } => {
+                        map.serialize_entry("mode", "url")?;
+                        map.serialize_entry("url", url)?;
+                        map.serialize_entry("elicitationId", id)?;
+                    }
+                }
+                map
+            }
+        };
+        map.end()
+    }
+}
+
+struct ToolCallWire<'r, 'a>(&'r crate::ir::ToolCall<'a>);
+impl Serialize for ToolCallWire<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in &self.0.extensions {
+            map.serialize_entry(key, value)?;
+        }
+        if let Some(arguments) = &self.0.arguments {
+            map.serialize_entry("arguments", arguments)?;
+        }
+        map.serialize_entry("name", &self.0.name)?;
+        map.end()
+    }
+}
+
+pub(crate) fn write_tool_call(
+    call: &crate::ir::ToolCall<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    busbar_contract::json::to_writer(out, &ToolCallWire(call)).map_err(|_| Error("params"))
 }

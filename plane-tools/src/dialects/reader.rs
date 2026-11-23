@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::ir::{
-    Ask, AskKind, Completion, Content, ContentKind, Error, Extensions, Json, Resource,
-    ResourceBody, ResultData,
+    Ask, AskKind, AskParameters, Completion, Content, ContentKind, Elicitation, ElicitationMode,
+    Error, Extensions, Json, Resource, ResourceBody, ResultData,
 };
 use std::borrow::Cow;
 
@@ -153,13 +153,22 @@ pub(crate) fn read_result(bytes: &[u8]) -> Result<ResultData<'_>, Error> {
                 return Err(Error("inputRequests"));
             }
             let mut asks = Vec::new();
+            let mut failure = None;
             requests.members(|id, request| {
                 let method = request.member("method").and_then(Json::text);
+                let parameters =
+                    match read_ask_parameters(method.as_deref(), request.member("params")) {
+                        Ok(parameters) => parameters,
+                        Err(error) => {
+                            failure = Some(error);
+                            return;
+                        }
+                    };
                 let ask = Ask {
                     kind: ask_kind(method.as_deref()),
                     id,
                     method,
-                    parameters: request.member("params"),
+                    parameters,
                     extensions: extensions(request, &["method", "params"]),
                 };
                 if let Some(old) = asks.iter_mut().find(|old: &&mut Ask<'_>| old.id == ask.id) {
@@ -168,7 +177,7 @@ pub(crate) fn read_result(bytes: &[u8]) -> Result<ResultData<'_>, Error> {
                     asks.push(ask);
                 }
             });
-            Ok(asks)
+            failure.map_or(Ok(asks), Err)
         })
         .transpose()?;
     let is_error = object
@@ -197,4 +206,107 @@ pub(crate) fn read_result(bytes: &[u8]) -> Result<ResultData<'_>, Error> {
             ],
         ),
     })
+}
+
+fn object(value: Json<'_>, path: &'static str) -> Result<(), Error> {
+    if value.bytes().starts_with(b"{") {
+        Ok(())
+    } else {
+        Err(Error(path))
+    }
+}
+
+fn read_ask_parameters<'a>(
+    method: Option<&str>,
+    params: Option<Json<'a>>,
+) -> Result<Option<AskParameters<'a>>, Error> {
+    let Some(params) = params else {
+        return if method == Some("elicitation/create") {
+            Err(Error("inputRequests[].params"))
+        } else {
+            Ok(None)
+        };
+    };
+    object(params, "inputRequests[].params")?;
+    let parameters = match method {
+        Some("roots/list") => AskParameters::Roots(extensions(params, &[])),
+        Some("elicitation/create") => {
+            let message = string(params, "message", "params.message")?;
+            let mode = params
+                .member("mode")
+                .map(|mode| mode.text().ok_or(Error("params.mode")))
+                .transpose()?;
+            let (interaction, known): (_, &[&str]) = match mode.as_deref() {
+                None | Some("form") => {
+                    let schema = params
+                        .member("requestedSchema")
+                        .ok_or(Error("params.requestedSchema"))?;
+                    object(schema, "params.requestedSchema")?;
+                    if schema.member("type").and_then(Json::text).as_deref() != Some("object") {
+                        return Err(Error("params.requestedSchema.type"));
+                    }
+                    object(
+                        schema
+                            .member("properties")
+                            .ok_or(Error("params.requestedSchema.properties"))?,
+                        "params.requestedSchema.properties",
+                    )?;
+                    (
+                        ElicitationMode::Form {
+                            schema,
+                            explicit: mode.is_some(),
+                        },
+                        &["message", "mode", "requestedSchema"],
+                    )
+                }
+                Some("url") => (
+                    ElicitationMode::Url {
+                        url: string(params, "url", "params.url")?,
+                        id: string(params, "elicitationId", "params.elicitationId")?,
+                    },
+                    &["message", "mode", "url", "elicitationId"],
+                ),
+                _ => return Err(Error("params.mode")),
+            };
+            AskParameters::Elicitation(Elicitation {
+                message,
+                interaction,
+                extensions: extensions(params, known),
+            })
+        }
+        Some("sampling/createMessage") => AskParameters::Sampling(params),
+        _ => AskParameters::Unknown(params),
+    };
+    Ok(Some(parameters))
+}
+
+pub(crate) fn read_tool_call(bytes: &[u8]) -> Result<crate::ir::ToolCall<'_>, Error> {
+    let params = Json::read(bytes).map_err(|_| Error("params"))?;
+    object(params, "params")?;
+    Ok(crate::ir::ToolCall {
+        name: string(params, "name", "params.name")?,
+        arguments: params.member("arguments"),
+        extensions: extensions(params, &["name", "arguments"]),
+    })
+}
+
+/// Authority facts are independent of parameter validation: an elicitation remains an
+/// elicitation even when its parameters are malformed. Never substitute another grant.
+pub(crate) fn input_required_kind(bytes: &[u8]) -> Option<AskKind> {
+    let result = Json::read(bytes).ok()?;
+    if !["resultType", "type"]
+        .into_iter()
+        .any(|key| result.member(key).and_then(Json::text).as_deref() == Some("input_required"))
+    {
+        return None;
+    }
+    let mut kind = None;
+    if let Some(requests) = result.member("inputRequests") {
+        requests.members(|_, request| {
+            let method = request.member("method").and_then(Json::text);
+            let required = ask_kind(method.as_deref());
+            kind = Some(kind.map_or(required, |old: AskKind| old.max(required)));
+        });
+    }
+    Some(kind.unwrap_or(AskKind::Sampling))
 }
