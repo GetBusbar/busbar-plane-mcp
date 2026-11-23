@@ -61,7 +61,12 @@ impl ActiveRead {
         ParkRead::new(task, generation, None).lookup(s, out)
     }
 
-    fn confirm(s: &mut Call, out: &mut Out<'_>, task: Task, valid: bool) -> Result<(), Fail> {
+    pub(super) fn confirm(
+        s: &mut Call,
+        out: &mut Out<'_>,
+        task: Task,
+        valid: bool,
+    ) -> Result<(), Fail> {
         wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, &task.id))?;
         wire::lookup_caller(out, &crate::cold::owned!("task/{}/meta", task.id))?;
         Self::Confirm {
@@ -366,7 +371,7 @@ impl Mcp {
                 if !valid {
                     return unavailable(s, out);
                 }
-                self.task_read_ready(s, out, task)
+                self.confirmed_task_ready(s, out, task)
             }
             ActiveRead::Lease {
                 mut task, present, ..

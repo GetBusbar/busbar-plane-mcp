@@ -319,6 +319,7 @@ fn scope(caller: bool, subject: &str) -> String {
 /// The rest of core: one store under every node, the grants, the trust book, the guard.
 struct Core {
     harness: Harness,
+    terminal_publications: usize,
     records: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     grants: BTreeSet<(String, String)>,
     distrust: BTreeMap<(String, String), u32>,
@@ -335,6 +336,7 @@ impl Core {
             .unwrap_or_else(|refusal| panic!("flows: the image was refused: {refusal:?}"));
         Core {
             harness,
+            terminal_publications: 0,
             records: BTreeMap::new(),
             grants: BTreeSet::new(),
             distrust: BTreeMap::new(),
@@ -418,6 +420,9 @@ impl Core {
         for op in ops {
             match op {
                 Op::Put { flags, key, value } => {
+                    if key.starts_with(b"task/") && key.ends_with(b"/layout") && value == b"r1" {
+                        self.terminal_publications += 1;
+                    }
                     self.records
                         .insert((at(*flags), key.clone()), value.clone());
                 }
@@ -1526,6 +1531,34 @@ fn c_mcp_channel_b_a_childs_sampling_ask_is_relayed_to_the_caller() {
     flight.end(&mut core);
 }
 
+#[test]
+fn a_live_child_input_request_settles_its_task_once() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let mut config: Value = busbar_contract::json::parse(CONFIG).expect("fixture config");
+    config["servers"]["kid"]["tools_allow"]["work"]["task_support"] = json!("optional");
+    let node = core.open(
+        "task-child",
+        &busbar_contract::json::to_vec(&config).expect("config"),
+    );
+    let caps = json!({"extensions":{TASKS:{}},"sampling":{}});
+    let body = tools_call("kid_work", json!({}), json!({}), caps.clone());
+    let mut flight = stdio_look(&mut core, &node, &body);
+    let task = find_str(&flight.told.json(), "taskId").expect("task acknowledgement");
+    flight.child(&mut core,br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#);
+    let told = flight.end(&mut core);
+    assert!(told.finished);
+    let get = message("tasks/get", json!({"taskId":task}), caps);
+    let failed = one(&mut core, &node, "alice", &get, None).json();
+    assert_eq!(failed["result"]["status"], "failed");
+    assert_eq!(one(&mut core, &node, "alice", &get, None).json(), failed);
+    assert_eq!(core.terminal_publications, 1);
+    assert!(!core
+        .records
+        .keys()
+        .any(|(owner, key)| owner == "alice" && key.starts_with(b"ask/")));
+}
+
 /// (c) an ask the operator never granted (`roots/list`; `kid` is granted sampling only) is refused on the
 /// child's input, written straight back without queueing, and the call goes on to the member's answer.
 #[test]
@@ -1784,14 +1817,21 @@ fn worksheet_get(core: &mut Core, node: &Arc<dyn PlanePort>, task: &str) -> Valu
 }
 
 fn worksheet_park(core: &Core, task: &str, generation: u64) -> Value {
-    let prefix = format!("task/{task}/q/{generation}/");
+    let state_key = ("alice".to_string(), format!("task/{task}").into_bytes());
+    let state = std::str::from_utf8(&core.records[&state_key]).expect("state header");
+    let nonce = state
+        .strip_prefix("v2.")
+        .and_then(|v| v.split('.').next())
+        .expect("versioned task incarnation");
+    let prefix = format!("task/{task}/v2/{nonce}/{generation}/park/");
     let mut document = Vec::new();
     for ((owner, key), bytes) in &core.records {
         if owner == "alice" && key.starts_with(prefix.as_bytes()) {
             document.extend_from_slice(bytes);
         }
     }
-    busbar_contract::json::parse(&document).expect("the task park document")
+    let envelope: Value = busbar_contract::json::parse(&document).expect("the task park document");
+    envelope["park"].clone()
 }
 
 fn worksheet_dispatch(core: &mut Core, runner: &mut Flight) -> (u32, Value) {
@@ -1850,7 +1890,7 @@ fn worksheet_member_ask(
     exchange: u32,
     call: &Value,
     key: &str,
-) {
+) -> Told {
     let mut requests = json!({});
     requests[key] = json!({
         "method":"elicitation/create",
@@ -1863,7 +1903,67 @@ fn worksheet_member_ask(
     }))
     .expect("the member's ask");
     runner.feed(core, exchange, 200, &[ask.as_slice()], true);
-    assert_eq!(runner.end(core).status, Some(200));
+    let told = runner.end(core);
+    assert_eq!(told.status, Some(200));
+    told
+}
+
+#[test]
+fn a_direct_task_retains_the_member_identity_that_asked_for_input() {
+    let mut core = Core::new();
+    core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+    let mut config: Value =
+        busbar_contract::json::parse_str(WORKSHEET_TASK).expect("worksheet config");
+    config["servers"]["files"]["tools_allow"]["edit_sheet"]["task_ask_caller"] = json!([]);
+    let node = core.open(
+        "direct",
+        &busbar_contract::json::to_vec(&config).expect("config"),
+    );
+    let mut runner = Flight::open(
+        &mut core,
+        &node,
+        "alice",
+        ROUTE_MCP,
+        0,
+        &tools_call("worksheet", json!({}), json!({}), worksheet_tasks()),
+    );
+    let (exchange, call) = worksheet_dispatch(&mut core, &mut runner);
+    let created = worksheet_member_ask(&mut core, runner, exchange, &call, "colour");
+    let task = find_str(&created.json(), "taskId").expect("task");
+    let held = worksheet_park(&core, &task, 1);
+    assert_eq!(held["operator_v1"]["binding"]["server"], "files");
+    assert_eq!(held["operator_v1"]["binding"]["tool"], "edit_sheet");
+
+    let rebound = String::from_utf8(busbar_contract::json::to_vec(&config).expect("config"))
+        .expect("UTF-8 configuration")
+        .replace("edit_sheet", "format_sheet");
+    let current = core.open("rebound", rebound.as_bytes());
+    let update = worksheet_reply(&mut core, &current, &task, "colour", "blue").end(&mut core);
+    assert_eq!(update.status, Some(409));
+    assert!(!update.forward);
+}
+
+#[test]
+fn public_task_updates_use_the_last_value_for_a_repeated_response_name() {
+    let mut core = Core::new();
+    core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+    let node = core.open("worksheet", WORKSHEET_TASK.as_bytes());
+    let task = worksheet_start(&mut core, &node);
+    let update =
+        String::from_utf8(worksheet_answer(&task, "layout", "grid")).expect("UTF-8 request");
+    let update = update.replace(
+        r#""inputResponses":{"layout":"#,
+        r#""inputResponses":{"layout":"earlier","layout":"#,
+    );
+    assert!(update.contains(r#""layout":"earlier","layout":"#));
+    assert_eq!(
+        one(&mut core, &node, "alice", update.as_bytes(), None).status,
+        Some(200)
+    );
+    let mut runner = worksheet_reply(&mut core, &node, &task, "title", "Monday");
+    let (_, call) = worksheet_dispatch(&mut core, &mut runner);
+    assert_worksheet_answers(&call);
+    runner.end(&mut core);
 }
 
 #[test]
@@ -1950,19 +2050,26 @@ fn the_operator_binding_continues_across_member_asks() {
     let mut runner = worksheet_reply(&mut core, &node, &task, "colour", "blue");
     let (exchange, call) = worksheet_dispatch(&mut core, &mut runner);
     assert_worksheet_answers(&call);
+    assert_eq!(
+        call["id"],
+        json!(2),
+        "member dispatch resumes its admitted relay round"
+    );
     assert_eq!(call["params"]["requestState"], "member-draft");
     assert_eq!(
         call["params"]["inputResponses"]["colour"]["content"]["choice"],
         "blue"
     );
-    worksheet_member_ask(&mut core, runner, exchange, &call, "cover");
+    worksheet_member_ask(&mut core, runner, exchange, &call, "colour");
+    let waiting = worksheet_get(&mut core, &node, &task);
+    assert!(waiting["result"]["inputRequests"].get("colour").is_some());
     let second_relay = worksheet_park(&core, &task, 4);
     assert!(second_relay.get("params").is_none());
     assert_eq!(&second_relay["operator_v1"]["binding"], binding);
 
     let changed = WORKSHEET_TASK.replace("Choose a layout", "Review the layout");
     let current = core.open("edited", changed.as_bytes());
-    let update = worksheet_reply(&mut core, &current, &task, "cover", "white").end(&mut core);
+    let update = worksheet_reply(&mut core, &current, &task, "colour", "white").end(&mut core);
     assert_eq!(update.status, Some(200));
     assert!(!update.forward);
     assert_worksheet_restart_required(&worksheet_get(&mut core, &current, &task));

@@ -180,37 +180,59 @@ pub(crate) fn ask_key(id: &str) -> String {
 /// The awaited commit's check. Optional session maintenance uses a separate check.
 const COMMIT_CHECK: u32 = 1;
 
-fn read_committed(bytes: &[u8]) -> (Option<CommittedRec>, bool) {
-    let mut committed = None;
-    let mut touched = false;
-    let mut invalid = false;
-    for record in Records::new(bytes) {
-        let Ok(rec) = record else {
-            invalid = true;
-            continue;
+#[derive(Default)]
+struct CommitBatch {
+    awaited: Option<CommittedRec>,
+    invalid_awaited: bool,
+    touched: bool,
+    heartbeat: Option<bool>,
+}
+
+impl CommitBatch {
+    fn maintenance_only(&self) -> bool {
+        !self.invalid_awaited
+            && self.awaited.is_none()
+            && (self.touched || self.heartbeat.is_some())
+    }
+}
+
+fn read_committed(bytes: &[u8]) -> CommitBatch {
+    let mut batch = CommitBatch::default();
+    for rec in Records::new(bytes) {
+        let Ok(rec) = rec else {
+            batch.invalid_awaited = true;
+            break;
         };
         if rec.tag != tag::COMMITTED {
             continue;
         }
         let Ok(done) = rec.pod::<CommittedRec>() else {
-            invalid = true;
+            batch.invalid_awaited = true;
             continue;
         };
         match done.check {
             COMMIT_CHECK => {
-                if committed.replace(done).is_some() {
-                    invalid = true;
-                }
+                batch.invalid_awaited |= batch.awaited.is_some();
+                batch.awaited = Some(done);
             }
-            flows::LEGACY_TOUCH_CHECK => touched = true,
+            crate::tool_tasks::HEARTBEAT_CHECK => {
+                batch.heartbeat = Some(
+                    batch.heartbeat.is_none()
+                        && done.status == 0
+                        && done.outcome == commit::APPLIED,
+                );
+            }
+            flows::LEGACY_TOUCH_CHECK => batch.touched = true,
             _ => {}
         }
     }
-    if invalid {
-        (None, false)
-    } else {
-        (committed, touched)
+    if batch.invalid_awaited {
+        batch.awaited = None;
+        if batch.heartbeat.is_some() {
+            batch.heartbeat = Some(false);
+        }
     }
+    batch
 }
 
 fn ask_redeemed(committed: Option<CommittedRec>, roots_bound: bool) -> Result<(), Rejected> {
@@ -484,6 +506,7 @@ pub struct Call {
     /// The host's wall clock (Unix ns), read once at the entry of the op in progress (request, probe,
     /// piece; the ops that read the wall clock): every later reading in the op is this value.
     pub(crate) wall_ns: u64,
+    pub(crate) callback_mono_ns: u64,
     /// What the task this session is, or acts on, keeps.
     pub(crate) task: Option<crate::task_flow::TaskCall>,
     /// The line carrier this request is a line of (0 = not a line).
@@ -587,6 +610,7 @@ impl Call {
             sent_bytes: 0,
             now: 0,
             wall_ns: 0,
+            callback_mono_ns: 0,
             ses: None,
             template: None,
             up_scope: None,
@@ -1156,11 +1180,23 @@ impl Plane for Mcp {
 
     fn upstream(
         &self,
-        _h: &Host,
+        h: &Host,
         s: &mut Call,
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "task no longer owns the run",
+            );
+        }
         if s.apps_read() {
             return self.apps_upstream(s, target, out);
         }
@@ -1234,6 +1270,18 @@ impl Plane for Mcp {
                 "the request could not be built for this member",
             );
         };
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "task no longer owns the run",
+            );
+        }
         self.send_call(s, &admitted, member, def, template, out)
     }
 
@@ -1248,8 +1296,18 @@ impl Plane for Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         s.wall_ns = h.now_ns();
+        if s.task.is_some() {
+            s.callback_mono_ns = h.mono_ns();
+        }
         let bytes = bytes.get();
         match from {
+            plane::FROM_UPSTREAM
+                if s.task
+                    .as_ref()
+                    .is_some_and(|t| t.live && !t.may_send(s.callback_mono_ns)) =>
+            {
+                self.task_send_stopped(s, out)
+            }
             plane::FROM_UPSTREAM => self.piece_from_upstream(h, s, exchange, flags, bytes, out),
             plane::FROM_CORE => {
                 let responded = s.responded;
@@ -1313,7 +1371,11 @@ impl Plane for Mcp {
         else {
             return Err(refuse("this request holds no call to rewrite"));
         };
-        if admitted.relay.is_some() || !admitted.entry.ask_caller.is_empty() {
+        if admitted.relay.is_some()
+            || !admitted.entry.ask_caller.is_empty()
+            || admitted.operator_answers.is_some()
+            || admitted.roots_epoch.is_some()
+        {
             return Err(refuse("a call in an ask exchange is not rewritten"));
         }
         let Some(rewritten) = crate::call::rewritten(params, conversation.get()) else {
@@ -1394,11 +1456,20 @@ impl Plane for Mcp {
 
     fn channel(
         &self,
-        _h: &Host,
+        h: &Host,
         s: &mut Call,
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return Err(Fail::refused_because(
+                refused::R_INVALID,
+                "task no longer owns the run",
+            ));
+        }
         selected_channel(&self.section, s, target, out)
     }
 
@@ -2085,7 +2156,7 @@ impl Mcp {
                         crate::ladder::Answer { status, raw, sse },
                     );
                     s.ladder = Some(climb);
-                    return Self::send_rung(s, &initialize, out);
+                    return self.send_rung(h, s, &initialize, out);
                 }
             }
             return self.listing_page(h, s, status, &raw, sse, out);
@@ -2325,6 +2396,13 @@ impl Mcp {
         verdict: u32,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return self.task_send_stopped(s, out);
+        }
+
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
@@ -2386,6 +2464,12 @@ impl Mcp {
         s.status = 0;
         s.sse = false;
         s.failed = false;
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return self.task_send_stopped(s, out);
+        }
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
@@ -2455,7 +2539,7 @@ impl Mcp {
             return Ok(());
         };
         if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
-            return self.task_gather(call, out, row.op, &id);
+            return self.task_gather(h, call, out, row.op, &id);
         }
         if row.op == OP_RESOURCE_READ && self.apps_on() {
             let uri = call
@@ -2551,9 +2635,12 @@ impl Mcp {
     ) -> Result<(), Fail> {
         let mut committed = None;
         if flags & plane::P_COMMITTED != 0 {
-            let touched;
-            (committed, touched) = read_committed(bytes);
-            if touched && committed.is_none() {
+            let batch = read_committed(bytes);
+            committed = batch.awaited;
+            if let Some(applied) = batch.heartbeat {
+                self.task_heartbeat(h, s, out, applied)?;
+            }
+            if batch.maintenance_only() {
                 flags &= !plane::P_COMMITTED;
                 if flags == 0 {
                     return Ok(());
@@ -2749,8 +2836,15 @@ impl Mcp {
             // The state is unknown, spent or expired: no hit leaves the placeholder, which opens to nothing.
             s.loaded = s.loaded.take().map(|(id, _)| (id, placeholder_state()));
         }
+        let publishing_park = s
+            .task
+            .as_ref()
+            .is_some_and(crate::task_flow::TaskCall::publishing_park);
         let task_outcome = committed
-            .filter(|done| done.status == 0)
+            .filter(|done| {
+                done.status == 0
+                    && !(publishing_park && done.outcome == commit::CONFLICT && done.failed != 0)
+            })
             .map(|done| done.outcome);
         // A task this session runs, its call out: the runner's clock, its read of the task, its settle.
         if s.task.as_ref().is_some_and(|t| t.live) {
@@ -2770,7 +2864,9 @@ impl Mcp {
         }
         match s.stage {
             Stage::TaskRead => self.task_read_done(s, out),
-            Stage::TaskCommit => self.task_committed(h, s, task_outcome, out),
+            Stage::TaskCommit => {
+                self.task_committed(h, s, task_outcome, committed.map(|done| done.failed), out)
+            }
             Stage::Gathering => self.evaluate(h, s, out),
             Stage::Redeeming {
                 prompt,
@@ -3259,17 +3355,41 @@ impl Mcp {
                 }
             };
         }
-        // A legacy relay can carry earlier ordinary operator answers in its sealed leg even
-        // when the task has no records of its own operator rounds.
-        if s.task
-            .as_ref()
-            .is_some_and(crate::task_flow::TaskCall::unbound_relay)
-            && s.loaded
-                .as_ref()
-                .and_then(|(_, state)| state.upstream.as_ref())
-                .is_some_and(|leg| leg.answers.is_some())
-        {
-            return crate::task_flow::reject_changed_operator_task(s, out);
+        if let Some(t) = s.task.as_ref().filter(|t| t.resume.is_some()) {
+            if let Some(epoch) = t.inputs.as_ref().and_then(|inputs| inputs.roots_epoch) {
+                if s.roots_epoch.predicate(Some(epoch)).is_err() {
+                    return crate::task_flow::reject_changed_operator_task(s, out);
+                }
+            }
+            if matches!(t.resume, Some(crate::task_flow::Resume::Relay(_))) {
+                if let Some((_, seal)) = &s.loaded {
+                    let leg_answers = seal.upstream.as_ref().and_then(|leg| leg.answers.as_ref());
+                    let valid = match &t.inputs {
+                        Some(inputs) => {
+                            seal.issued.is_some()
+                                && inputs.answers.as_ref() == leg_answers
+                                && inputs.roots_epoch == seal.roots_epoch
+                        }
+                        None => {
+                            seal.roots_epoch.is_none()
+                                && !leg_answers.is_some_and(|answers| {
+                                    t.unbound_relay()
+                                        || self.projected_tool(s, &seal.capability).is_none_or(
+                                            |entry| {
+                                                crate::task_flow::operator_roots_present(
+                                                    entry, answers, None,
+                                                )
+                                            },
+                                        )
+                                })
+                        }
+                    };
+                    if !valid {
+                        return crate::task_flow::reject_changed_operator_task(s, out);
+                    }
+                }
+                s.now = s.wall_ns / 1_000_000_000;
+            }
         }
         // The admission reads the call's own head fields, params, presented state and principal where they
         // are: nothing of the call is copied to decide it.
@@ -3365,8 +3485,18 @@ impl Mcp {
             Admission::Asked(body, line) => {
                 self.publish_ask(h, s, out, PublishAsk::Tool(body, line))
             }
-            go @ Admission::Go(_) => {
-                s.admission = Some(go);
+            Admission::Go(mut go) => {
+                if let Some(t) = s.task.as_ref().filter(|t| t.resume.is_some()) {
+                    if let Some(inputs) = &t.inputs {
+                        go.operator_answers = inputs.answers.clone();
+                        go.roots_epoch = inputs.roots_epoch;
+                    } else if matches!(t.resume, Some(crate::task_flow::Resume::Relay(_))) {
+                        // Legacy relay params already carry their original merged arguments.
+                        // An old extracted map cannot attest which values were operator answers.
+                        go.operator_answers = None;
+                    }
+                }
+                s.admission = Some(Admission::Go(go));
                 if let Some(state) = s.redeemed.clone() {
                     return s.redeem_ask(out, &state, false);
                 }
@@ -4005,6 +4135,13 @@ impl Mcp {
 
     /// Send the admitted call on the attached channel, its id `<slot>.<round>`.
     fn channel_call(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return self.task_send_stopped(s, out);
+        }
+
         if s.listing_member().is_some() {
             return self.channel_listing(s, out);
         }
@@ -4419,6 +4556,13 @@ impl Mcp {
             };
             return self.channel_write(out, &refusal, plane::MSG_TEXT);
         }
+        if s.task.as_ref().is_some_and(|t| t.runner) {
+            // This child is held by this live session. Publishing an ordinary ask would
+            // replace the task's acknowledgement and leave no independent continuation owner.
+            return crate::task_flow::end_task(s,out,crate::tool_tasks::End::Failed(
+                "This task cannot retain the live child's input request. Start a new tool call.".into()
+            ));
+        }
         if let Some(parked) = s.parked.as_mut() {
             parked.pending.push(ask);
             return if parked.waiter {
@@ -4677,7 +4821,11 @@ impl Mcp {
             } else {
                 self.catalogue.generation()
             },
-            now: s.now,
+            now: if task_mode {
+                s.wall_ns / 1_000_000_000
+            } else {
+                s.now
+            },
             roots_epoch: s.roots_epoch.epoch().unwrap_or(0),
         };
         let ttl = if task_mode {
@@ -4766,8 +4914,9 @@ mod ask_redemption_tests {
                 )
                 .unwrap();
         }
-        let (done, _) = read_committed(reply.as_bytes());
-        assert!(done.is_none());
+        let batch = read_committed(reply.as_bytes());
+        assert!(batch.invalid_awaited);
+        assert!(batch.awaited.is_none());
     }
 
     #[test]
@@ -4850,9 +4999,9 @@ mod ask_redemption_tests {
                 },
             )
             .unwrap();
-        let (done, touched) = read_committed(reply.as_bytes());
-        assert!(touched);
-        assert!(done.is_none());
+        let batch = read_committed(reply.as_bytes());
+        assert!(batch.maintenance_only());
+        assert!(batch.awaited.is_none());
         assert_eq!(
             ask_redeemed(
                 Some(CommittedRec {
@@ -4877,9 +5026,25 @@ mod ask_redemption_tests {
                 },
             )
             .unwrap();
-        let (done, touched) = read_committed(reply.as_bytes());
+        let batch = read_committed(reply.as_bytes());
+        let done = batch.awaited;
+        let touched = batch.touched;
         assert!(touched);
         assert_eq!(ask_redeemed(done, true), Err(Rejected::StaleRoots));
+        reply
+            .put_pod(
+                tag::COMMITTED,
+                &CommittedRec {
+                    check: COMMIT_CHECK,
+                    outcome: commit::APPLIED,
+                    failed: 0,
+                    status: 0,
+                },
+            )
+            .unwrap();
+        let batch = read_committed(reply.as_bytes());
+        assert!(batch.invalid_awaited && batch.touched && batch.awaited.is_none());
+        assert!(!batch.maintenance_only());
     }
 
     #[test]

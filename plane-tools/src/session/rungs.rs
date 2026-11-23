@@ -65,7 +65,7 @@ impl Mcp {
                 let (climb, initialize) = Ladder::start(template, first);
                 // The session it opens is kept for the caller's next call to this member.
                 s.ladder = Some(climb.keeping());
-                return Self::send_rung(s, &initialize, out);
+                return self.send_rung(h, s, &initialize, out);
             }
         }
         if exchange == ladder::exchange::CALL {
@@ -181,10 +181,10 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         match next {
-            Next::Send(exchange) => Self::send_rung(s, &exchange, out),
+            Next::Send(exchange) => self.send_rung(h, s, &exchange, out),
             Next::Link(exchange) => {
                 Self::open_legacy_link(s);
-                Self::send_rung(s, &exchange, out)
+                self.send_rung(h, s, &exchange, out)
             }
             Next::Settle(answer) => {
                 Self::keep_session(s, out)?;
@@ -238,10 +238,18 @@ impl Mcp {
     /// Ask core to carry one exchange on the call's member: its head, the scope its token is asked for
     /// and its body. The credential, the pin and the dial are core's on every exchange.
     pub(super) fn send_rung(
+        &self,
+        h: &Host,
         s: &mut Call,
         exchange: &Exchange,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return self.task_send_stopped(s, out);
+        }
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
@@ -326,7 +334,7 @@ impl Mcp {
     ) -> Result<(), Fail> {
         match step {
             LinkStep::Wait => Ok(()),
-            LinkStep::Send(exchange) => Self::send_rung(s, &exchange, out),
+            LinkStep::Send(exchange) => self.send_rung(h, s, &exchange, out),
             LinkStep::Settle(answer) => {
                 // A held stream stays open for the message that follows (a look's call); any other is cut.
                 if !s.link.as_ref().is_some_and(link::Link::held) {
