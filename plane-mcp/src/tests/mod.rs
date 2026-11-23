@@ -20,6 +20,8 @@ mod child_tests;
 pub(crate) mod commit_ops;
 /// Core owns caller connections and the route audience (ARCH-X02): no `connections/*` verb, the settled audience.
 mod core_connections;
+/// Legacy settings pass through the real core migration before plane policy is read.
+pub(crate) mod core_migration;
 /// The declared describe tables and the diagnostics catalog file.
 mod describe_tests;
 /// The stdio client leg against busbar's method inventory (`tests/method_inventory.rs`).

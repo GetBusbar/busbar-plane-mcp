@@ -1405,3 +1405,21 @@ fn core_converted_apps_settles_with_core_connection_input() {
         "core's connection input stays byte-for-byte in the bag"
     );
 }
+
+/// Legacy consent metadata must have been consumed by core before the plane's typed read.
+#[test]
+fn plane_grammar_refuses_legacy_oauth_registration_metadata() {
+    let section = json!({"fs": {
+        "url": "https://tools.example/mcp",
+        "pin": {"mechanism": "unpinned"},
+        "upstream_credentials": "connection",
+        "oauth": {
+            "issuer": "https://issuer.example", "resource": "https://tools.example/mcp",
+            "client_id": "public", "redirect_uri": "https://client.example/cb",
+            "authorization_endpoint": "https://issuer.example/authorize",
+            "token_endpoint": "https://issuer.example/token"
+        }
+    }});
+    let error = grammar(section).expect_err("core consumes the legacy consent metadata");
+    assert!(error.contains("unknown field `oauth`"), "{error}");
+}
