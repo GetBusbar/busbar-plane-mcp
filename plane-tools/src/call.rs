@@ -1462,6 +1462,13 @@ pub(crate) struct ProgressRelay {
     out: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum GatedEvents {
+    Pending,
+    Refuse,
+    Answered,
+}
+
 impl ProgressRelay {
     /// The request `body` is going out to the member: the token it carries is the one a progress
     /// message must name, and the reading of the member's answer starts again.
@@ -1490,6 +1497,57 @@ impl ProgressRelay {
             .map(|token| (token, source, caller.unwrap_or(Revision::R2026_07_28)));
     }
 
+    /// Consume one complete SSE block, preserving offsets across body pieces (including split CRLF).
+    fn next_event<'a>(&mut self, raw: &'a [u8]) -> Option<&'a [u8]> {
+        if self.seen > raw.len() {
+            (self.event, self.line, self.seen) = (0, 0, 0);
+        }
+        while let Some(&byte) = raw.get(self.seen) {
+            let at = self.seen;
+            self.seen += 1;
+            if byte == b'\n' && at == self.line && at > 0 && raw[at - 1] == b'\r' {
+                self.line = self.seen;
+                if self.event == at {
+                    self.event = self.seen;
+                }
+            } else if matches!(byte, b'\r' | b'\n') {
+                let blank = at == self.line;
+                self.line = self.seen;
+                if blank {
+                    let start = std::mem::replace(&mut self.event, self.seen);
+                    return raw.get(start..self.seen);
+                }
+            }
+        }
+        None
+    }
+
+    /// A gated POST cannot wait for transport EOF: the member may hold the connection open
+    /// after a result, notification or server request. Inspect completed messages in wire order.
+    pub(crate) fn gated_events(&mut self, raw: &[u8], round: u32) -> GatedEvents {
+        let mut result = GatedEvents::Pending;
+        while let Some(block) = self.next_event(raw) {
+            let Ok(text) = std::str::from_utf8(block) else {
+                return GatedEvents::Refuse;
+            };
+            let Some(data) = event_stream_events(text).next() else {
+                continue;
+            };
+            if data.is_empty() {
+                continue; // An MCP priming event.
+            }
+            let bytes = data.as_bytes();
+            if crate::codec::wire_json::at(bytes, "/method").is_some() {
+                return GatedEvents::Refuse;
+            }
+            match wire::parse_response_id(bytes, &wire::dispatch_request_id(round)) {
+                RpcOutcome::Result(_) | RpcOutcome::Error { .. } => result = GatedEvents::Answered,
+                _ => return GatedEvents::Refuse,
+            }
+        }
+        result
+    }
+
     /// Whether the caller's response was begun as an event stream.
     pub(crate) fn streaming(&self) -> bool {
         self.streaming
@@ -1498,6 +1556,10 @@ impl ProgressRelay {
     /// The first message was written to an HTTP caller: its response is an event stream from here on.
     pub(crate) fn begin_stream(&mut self) {
         self.streaming = true;
+    }
+
+    pub(crate) fn end_stream(&mut self) {
+        self.streaming = false;
     }
 
     /// ONE MESSAGE OF THE MEMBER, as the caller is written it, or `None` when it is not relayed: not a
@@ -1590,39 +1652,18 @@ pub(crate) fn progress_frames_bounded<E>(
     to: ProgressTo,
     each: &mut dyn FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
-    if relay.seen > raw.len() {
-        (relay.event, relay.line, relay.seen) = (0, 0, 0);
-    }
-    let mut at = relay.seen;
     while relay.relayed < PROGRESS_MAX {
-        let Some(&byte) = raw.get(at) else { break };
-        if byte == b'\n' && at == relay.line && at > 0 && raw.get(at - 1) == Some(&b'\r') {
-            // The LF of a CRLF whose CR already ended the line.
-            relay.line = at + 1;
-            if relay.event == at {
-                relay.event = at + 1;
-            }
-        } else if byte == b'\r' || byte == b'\n' {
-            let blank = at == relay.line;
-            relay.line = at + 1;
-            if blank {
-                // The event, from its first line through the terminator of its blank line.
-                let block = raw.get(relay.event..=at).unwrap_or_default();
-                relay.event = at + 1;
-                let data = (block.len() <= PROGRESS_FRAME_MAX)
-                    .then(|| std::str::from_utf8(block).ok())
-                    .flatten()
-                    .and_then(|text| event_stream_events(text).next());
-                if let Some(data) = data {
-                    if let Some(frame) = relay.frame(data.as_bytes(), caller, to) {
-                        each(frame)?;
-                    }
-                }
-            }
+        let Some(block) = relay.next_event(raw) else {
+            break;
+        };
+        let data = (block.len() <= PROGRESS_FRAME_MAX)
+            .then(|| std::str::from_utf8(block).ok())
+            .flatten()
+            .and_then(|text| event_stream_events(text).next());
+        if let Some(frame) = data.and_then(|data| relay.frame(data.as_bytes(), caller, to)) {
+            each(frame)?;
         }
-        at += 1;
     }
-    relay.seen = at;
     Ok(())
 }
 

@@ -24,6 +24,9 @@ import { createServer } from './fixture-server.mjs';
 import { mkdirSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 
+const outputFixture = process.env.MCP_OUTPUT_FIXTURE === '1'
+  ? await import('./output-fixture.mjs') : undefined;
+
 const PORT = Number(process.argv[2]);
 if (!PORT) {
   console.error('usage: h2-mock-upstream.mjs <port>');
@@ -66,6 +69,9 @@ function send(res, status, obj) {
 }
 
 const server = createServer((req, res) => {
+  if (outputFixture && (req.url === '/release' || req.url.startsWith('/closed/'))) {
+    return outputFixture.control(req.url, res);
+  }
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
@@ -85,6 +91,7 @@ const server = createServer((req, res) => {
       return send(res, 200, { jsonrpc: '2.0', id, result: { resultType: 'complete', tools: TOOLS } });
     }
     if (method === 'tools/call') {
+      if (outputFixture) return outputFixture.answer(body, res);
       const args = body.params?.arguments ?? {};
       return send(res, 200, {
         jsonrpc: '2.0', id,

@@ -160,6 +160,9 @@ impl Mcp {
         rec: &SessionRec,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.output {
+            return super::refuse_unscreened(s, out);
+        }
         let Some(slot) = self.streams.hold(&s.principal) else {
             let refusal = self.streams.refusal_for(&s.principal, None);
             return s.direct(out, refusal.status, &refusal.body());
