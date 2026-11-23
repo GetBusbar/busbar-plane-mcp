@@ -265,6 +265,10 @@ pub struct RequestMetadata<'a> {
     pub revision: Option<Cow<'a, str>>,
     /// Caller capability declaration; distinct from its absence.
     pub capabilities: Option<Json<'a>>,
+    /// Self-reported client implementation on a stateless request.
+    pub client: Option<ClientInfo<'a>>,
+    /// Requested log threshold for this operation.
+    pub log_level: Option<Severity>,
     /// Progress correlation value, including an explicit null.
     pub progress: Option<Json<'a>>,
     /// Metadata unrelated to revision negotiation.

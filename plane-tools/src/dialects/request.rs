@@ -7,6 +7,19 @@ use std::collections::BTreeMap;
 const REQUEST_REVISION: &str = "io.modelcontextprotocol/protocolVersion";
 const REQUEST_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 
+const REQUEST_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
+const REQUEST_LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+
+fn metadata_fits(metadata: &RequestMetadata<'_>) -> Result<(), Error> {
+    if !MODERN && metadata.client.is_some() {
+        return Err(Error(REQUEST_CLIENT));
+    }
+    if !MODERN && metadata.log_level.is_some() {
+        return Err(Error(REQUEST_LOG_LEVEL));
+    }
+    Ok(())
+}
+
 pub(crate) fn read_request(bytes: &[u8]) -> Result<Request<'_>, Error> {
     let object = Json::read(bytes).map_err(|_| Error("request"))?;
     let name = string(object, "method", "method")?;
@@ -29,7 +42,7 @@ pub(crate) fn read_request(bytes: &[u8]) -> Result<Request<'_>, Error> {
             if !meta.bytes().starts_with(b"{") {
                 return Ok(Metadata::Malformed(meta));
             }
-            Ok(Metadata::Fields(RequestMetadata {
+            let metadata = RequestMetadata {
                 revision: meta
                     .member(REQUEST_REVISION)
                     .map(|v| v.text().ok_or(Error("params._meta.protocolVersion")))
@@ -60,6 +73,8 @@ pub(crate) fn read_request(bytes: &[u8]) -> Result<Request<'_>, Error> {
 enum RequestField<'r, 'a> {
     Json(Json<'a>),
     Text(&'r str),
+    Client(&'r ClientInfo<'a>),
+    Level(Severity),
     Id(u64),
     Parameters(ParametersWire<'r, 'a>),
 }

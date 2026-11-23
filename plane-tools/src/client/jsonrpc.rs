@@ -219,6 +219,8 @@ fn request_body(
         capabilities: Some(
             Json::read(caps.as_bytes()).map_err(|_| ir::Error("clientCapabilities"))?,
         ),
+        client: None,
+        log_level: None,
         progress: progress
             .as_ref()
             .map(|token| Json::read(token.as_bytes()))

@@ -354,6 +354,7 @@ pub(crate) fn operation_fits(op: &Operation<'_>) -> Result<(), Error> {
         {
             Err(Error("method"))
         }
+        O::Notification(N::TaskStatus(event)) if event.ttl.is_none() => Err(Error("params.ttl")),
         O::GetTask(_) | O::CancelTask(_) if !SAMPLING_TOOLS => Err(Error("method")),
         O::Notification(N::Cancelled(c)) if !TASK && c.id.is_none() => {
             Err(Error("params.requestId"))
