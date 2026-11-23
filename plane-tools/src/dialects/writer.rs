@@ -19,8 +19,10 @@ fn representable(result: &ResultData<'_>) -> Result<(), Error> {
         }
     }
     for ask in result.asks.iter().flatten() {
-        if let Some(AskParameters::Sampling(params)) = &ask.parameters {
-            sampling_fits(params)?;
+        match &ask.parameters {
+            Some(AskParameters::Sampling(params)) => sampling_fits(params)?,
+            Some(AskParameters::Elicitation(params)) => elicitation_fits(params)?,
+            _ => (),
         }
     }
     if !STRUCTURED && result.structured.is_some() {

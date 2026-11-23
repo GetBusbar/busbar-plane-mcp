@@ -191,6 +191,9 @@ impl Entries for Elicitation<'_> {
     fn entries<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
         write_extensions(map, &self.extensions)?;
         map.serialize_entry("message", &self.message)?;
+        if let Some(task) = &self.task {
+            map.serialize_entry("task", &Field(task))?;
+        }
         match &self.interaction {
             ElicitationMode::Form { schema, explicit } => {
                 if *explicit {
@@ -201,7 +204,10 @@ impl Entries for Elicitation<'_> {
             ElicitationMode::Url { url, id } => {
                 map.serialize_entry("mode", "url")?;
                 map.serialize_entry("url", url)?;
-                map.serialize_entry("elicitationId", id)
+                if let Some(id) = id {
+                    map.serialize_entry("elicitationId", id)?;
+                }
+                Ok(())
             }
         }
     }
@@ -289,6 +295,21 @@ methods! {
     ElicitationResponse plain ElicitResponse => "notifications/elicitation/response",
 }
 
+fn elicitation_fits(elicitation: &Elicitation<'_>) -> Result<(), Error> {
+    if !STRUCTURED {
+        return Err(Error("elicitation/create"));
+    }
+    if !TASK && elicitation.task.is_some() {
+        return Err(Error("params.task"));
+    }
+    match &elicitation.interaction {
+        ElicitationMode::Url { .. } | ElicitationMode::Form { explicit: true, .. }
+            if !SAMPLING_TOOLS => Err(Error("params.mode")),
+        ElicitationMode::Url { id: None, .. } if TASK => Err(Error("params.elicitationId")),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn operation_fits(op: &Operation<'_>) -> Result<(), Error> {
     use Notification as N;
     use Operation as O;
@@ -308,16 +329,7 @@ pub(crate) fn operation_fits(op: &Operation<'_>) -> Result<(), Error> {
             Err(Error("params.requestState"))
         }
         O::Complete(c) if !STRUCTURED && c.context.is_some() => Err(Error("params.context")),
-        O::Elicit(_) if !STRUCTURED => Err(Error("elicitation/create")),
-        O::Elicit(e)
-            if !SAMPLING_TOOLS
-                && matches!(
-                    e.interaction,
-                    ElicitationMode::Url { .. } | ElicitationMode::Form { explicit: true, .. }
-                ) =>
-        {
-            Err(Error("params.mode"))
-        }
+        O::Elicit(elicitation) => elicitation_fits(elicitation),
         O::Initialize(_)
         | O::SubscribeResource(_)
         | O::UnsubscribeResource(_)

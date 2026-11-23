@@ -130,17 +130,78 @@ pub struct ToolChoice<'a> {
     pub extensions: Extensions<'a>,
 }
 
+/// Hints a tool definition supplies to a model or UI.
+#[derive(Debug)]
+pub struct ToolAnnotations<'a> {
+    /// Whether the tool may modify data destructively.
+    pub destructive: Option<bool>,
+    /// Whether repeating it has the same effect.
+    pub idempotent: Option<bool>,
+    /// Whether the tool can interact with external entities.
+    pub open_world: Option<bool>,
+    /// Whether the tool only reads data.
+    pub read_only: Option<bool>,
+    /// Human-readable title.
+    pub title: Option<Cow<'a, str>>,
+    /// Additional annotations.
+    pub extensions: Extensions<'a>,
+}
+
+/// The display theme for which an icon was designed.
+#[derive(Debug)]
+pub enum IconTheme {
+    /// A dark background.
+    Dark,
+    /// A light background.
+    Light,
+}
+
+/// An icon supplied by a sampling tool.
+#[derive(Debug)]
+pub struct ToolIcon<'a> {
+    /// Media type override.
+    pub media_type: Option<Cow<'a, str>>,
+    /// Supported dimensions.
+    pub sizes: Option<Vec<Cow<'a, str>>>,
+    /// Icon URI.
+    pub src: Cow<'a, str>,
+    /// Preferred display theme.
+    pub theme: Option<IconTheme>,
+    /// Additional icon properties.
+    pub extensions: Extensions<'a>,
+}
+
+/// The task execution modes accepted by a tool.
+#[derive(Debug)]
+pub enum TaskSupport {
+    /// Synchronous invocation only.
+    Forbidden,
+    /// Either synchronous or task invocation.
+    Optional,
+    /// Task invocation only.
+    Required,
+}
+
+/// Execution options advertised in the session task revision.
+#[derive(Debug)]
+pub struct ToolExecution<'a> {
+    /// Task execution support.
+    pub task_support: Option<TaskSupport>,
+    /// Additional execution options.
+    pub extensions: Extensions<'a>,
+}
+
 /// A tool the sampled model may invoke.
 #[derive(Debug)]
 pub struct SamplingTool<'a> {
     /// The annotations member.
-    pub annotations: Option<Object<'a>>,
+    pub annotations: Option<ToolAnnotations<'a>>,
     /// The description member.
     pub description: Option<Cow<'a, str>>,
     /// The execution member.
-    pub execution: Option<Object<'a>>,
+    pub execution: Option<ToolExecution<'a>>,
     /// The icons member.
-    pub icons: Option<Vec<Object<'a>>>,
+    pub icons: Option<Vec<ToolIcon<'a>>>,
     /// The inputSchema member.
     pub input_schema: Object<'a>,
     /// The name member.

@@ -20,6 +20,30 @@ record!(ToolChoice {
     mode optional "mode",
 });
 
+use crate::ir::{IconTheme, TaskSupport, ToolAnnotations, ToolExecution, ToolIcon};
+
+words!(IconTheme { Dark => "dark", Light => "light" });
+words!(TaskSupport { Forbidden => "forbidden", Optional => "optional", Required => "required" });
+
+record!(ToolAnnotations {
+    destructive optional "destructiveHint",
+    idempotent optional "idempotentHint",
+    open_world optional "openWorldHint",
+    read_only optional "readOnlyHint",
+    title optional "title",
+});
+
+record!(ToolIcon {
+    media_type optional "mimeType",
+    sizes optional "sizes",
+    src required "src",
+    theme optional "theme",
+});
+
+record!(ToolExecution {
+    task_support optional "taskSupport",
+});
+
 record!(SamplingTool {
     annotations optional "annotations",
     description optional "description",
@@ -156,6 +180,11 @@ fn sampling_fits(params: &Sampling<'_>) -> Result<(), Error> {
             != Some("object")
         {
             return Err(Error("params.tools[].inputSchema.type"));
+        }
+        if TASK && tool.output_schema.is_some_and(|schema| {
+            schema.json().member("type").and_then(Json::text).as_deref() != Some("object")
+        }) {
+            return Err(Error("params.tools[].outputSchema.type"));
         }
         if !TASK && tool.execution.is_some() {
             return Err(Error("params.tools[].execution"));

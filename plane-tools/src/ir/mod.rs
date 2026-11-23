@@ -287,6 +287,8 @@ pub struct Elicitation<'a> {
     pub message: Cow<'a, str>,
     /// The interaction requested by the server.
     pub interaction: ElicitationMode<'a>,
+    /// Task execution options on the session task revision.
+    pub task: Option<TaskMetadata<'a>>,
     /// Open metadata and extension members.
     pub extensions: Extensions<'a>,
 }
@@ -305,8 +307,8 @@ pub enum ElicitationMode<'a> {
     Url {
         /// Destination presented to the human.
         url: Cow<'a, str>,
-        /// Correlation identifier for completion.
-        id: Cow<'a, str>,
+        /// Required by the session URL elicitation protocol.
+        id: Option<Cow<'a, str>>,
     },
 }
 

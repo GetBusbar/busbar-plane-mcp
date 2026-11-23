@@ -259,23 +259,26 @@ fn read_ask_parameters<'a>(
                             schema,
                             explicit: mode.is_some(),
                         },
-                        &["message", "mode", "requestedSchema"],
+                        &["message", "mode", "requestedSchema", "task"],
                     )
                 }
                 Some("url") => (
                     ElicitationMode::Url {
                         url: string(params, "url", "params.url")?,
-                        id: string(params, "elicitationId", "params.elicitationId")?,
+                        id: optional(params, "elicitationId")?,
                     },
-                    &["message", "mode", "url", "elicitationId"],
+                    &["message", "mode", "url", "elicitationId", "task"],
                 ),
                 _ => return Err(Error("params.mode")),
             };
-            AskParameters::Elicitation(Elicitation {
+            let elicitation = Elicitation {
                 message,
                 interaction,
+                task: optional(params, "task")?,
                 extensions: extensions(params, known),
-            })
+            };
+            elicitation_fits(&elicitation)?;
+            AskParameters::Elicitation(elicitation)
         }
         Some("sampling/createMessage") => {
             let sampling = Sampling::decode(params, "params")?;
