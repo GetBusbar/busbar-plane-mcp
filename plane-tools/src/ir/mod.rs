@@ -189,7 +189,7 @@ pub struct Ask<'a> {
     /// Original method, preserving unknown asks for refusal by the caller.
     pub method: Option<Cow<'a, str>>,
     /// Method-specific application parameters.
-    pub parameters: Option<Json<'a>>,
+    pub parameters: Option<AskParameters<'a>>,
     /// Open members.
     pub extensions: Extensions<'a>,
 }
@@ -275,4 +275,59 @@ pub enum Metadata<'a> {
     Fields(RequestMetadata<'a>),
     /// A non-object member, which the request validator will refuse.
     Malformed(Json<'a>),
+}
+
+/// Parameters of a request to obtain human input.
+#[derive(Debug)]
+pub struct Elicitation<'a> {
+    /// Explanation shown to the caller.
+    pub message: Cow<'a, str>,
+    /// The interaction requested by the server.
+    pub interaction: ElicitationMode<'a>,
+    /// Open metadata and extension members.
+    pub extensions: Extensions<'a>,
+}
+
+/// Form and URL interactions have different required members.
+#[derive(Debug)]
+pub enum ElicitationMode<'a> {
+    /// An application-defined form schema.
+    Form {
+        /// The form's JSON Schema.
+        schema: Json<'a>,
+        /// Preserve whether the source explicitly selected form mode.
+        explicit: bool,
+    },
+    /// A human completes the interaction outside the protocol.
+    Url {
+        /// Destination presented to the human.
+        url: Cow<'a, str>,
+        /// Correlation identifier for completion.
+        id: Cow<'a, str>,
+    },
+}
+
+/// Typed ask parameters. Sampling remains an explicit migration boundary until its message
+/// and tool model is migrated; unknown methods always require the strongest grant.
+#[derive(Debug)]
+pub enum AskParameters<'a> {
+    /// Roots have no protocol parameters, only open metadata.
+    Roots(Extensions<'a>),
+    /// A form or URL request.
+    Elicitation(Elicitation<'a>),
+    /// Sampling parameters, pending the sampling message codec.
+    Sampling(Json<'a>),
+    /// Unknown asks are preserved for refusal, never assigned a weaker grant.
+    Unknown(Json<'a>),
+}
+
+/// Revision-neutral parameters for a tool invocation. Arguments belong to the application.
+#[derive(Debug)]
+pub struct ToolCall<'a> {
+    /// Tool identifier in the receiving server's namespace.
+    pub name: Cow<'a, str>,
+    /// Application arguments; absent arguments mean an empty object.
+    pub arguments: Option<Json<'a>>,
+    /// Metadata and open extension members.
+    pub extensions: Extensions<'a>,
 }

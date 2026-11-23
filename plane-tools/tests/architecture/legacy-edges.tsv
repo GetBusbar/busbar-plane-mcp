@@ -32,7 +32,6 @@ link.rs	client::compat
 link.rs	client::jsonrpc
 link.rs	codec
 listen_flow.rs	codec
-projection.rs	codec
 raw.rs	codec
 reads.rs	codec
 session.rs	adapt

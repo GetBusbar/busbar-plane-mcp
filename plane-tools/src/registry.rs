@@ -3,7 +3,7 @@
 
 //! The sole entry point from core into revision implementations.
 use crate::dialects::{r2024_11_05, r2025_06_18, r2025_11_25, r2026_07_28};
-use crate::ir::{AskKind, Completion, Error, Json, ResultData};
+use crate::ir::{AskKind, Completion, Error, ResultData};
 /// Revisions served by the registry.
 pub use crate::revision::Revision;
 
@@ -32,9 +32,10 @@ pub fn write_result(
 }
 
 /// Classify the live upstream result through IR facts. A malformed input-required result still
-/// requires the strongest grant, preserving the existing unknown-ask refusal policy.
+/// is classified by its method; unknown or absent methods require the strongest grant.
 pub(crate) fn input_required_kind(body: &[u8]) -> Option<AskKind> {
-    match read_result(Revision::R2026_07_28, body) {
+    let revision = Revision::R2026_07_28;
+    match read_result(revision, body) {
         Ok(result) if result.completion == Completion::InputRequired => Some(
             result
                 .asks
@@ -46,15 +47,36 @@ pub(crate) fn input_required_kind(body: &[u8]) -> Option<AskKind> {
                 .unwrap_or(AskKind::Sampling),
         ),
         Ok(_) => None,
-        Err(_) => {
-            let value = Json::read(body).ok()?;
-            ["resultType", "type"]
-                .into_iter()
-                .any(|key| {
-                    value.member(key).and_then(Json::text).as_deref() == Some("input_required")
-                })
-                .then_some(AskKind::Sampling)
-        }
+        Err(_) => match revision {
+            Revision::R2024_11_05 => r2024_11_05::input_required_kind(body),
+            Revision::R2025_06_18 => r2025_06_18::input_required_kind(body),
+            Revision::R2025_11_25 => r2025_11_25::input_required_kind(body),
+            Revision::R2026_07_28 => r2026_07_28::input_required_kind(body),
+        },
+    }
+}
+
+/// Read tool invocation parameters through the source revision's codec.
+pub fn read_tool_call(revision: Revision, body: &[u8]) -> Result<crate::ir::ToolCall<'_>, Error> {
+    match revision {
+        Revision::R2024_11_05 => r2024_11_05::read_tool_call(body),
+        Revision::R2025_06_18 => r2025_06_18::read_tool_call(body),
+        Revision::R2025_11_25 => r2025_11_25::read_tool_call(body),
+        Revision::R2026_07_28 => r2026_07_28::read_tool_call(body),
+    }
+}
+
+/// Write revision-neutral tool invocation parameters in the target revision.
+pub fn write_tool_call(
+    revision: Revision,
+    call: &crate::ir::ToolCall<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    match revision {
+        Revision::R2024_11_05 => r2024_11_05::write_tool_call(call, out),
+        Revision::R2025_06_18 => r2025_06_18::write_tool_call(call, out),
+        Revision::R2025_11_25 => r2025_11_25::write_tool_call(call, out),
+        Revision::R2026_07_28 => r2026_07_28::write_tool_call(call, out),
     }
 }
 
