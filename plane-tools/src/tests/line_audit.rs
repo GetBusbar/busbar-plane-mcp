@@ -19,14 +19,18 @@ fn an_elicitation_response_without_a_response_fails_the_ask() {
         let line = json!({
             "jsonrpc": "2.0", "method": "notifications/elicitation/response", "params": params
         });
-        assert_eq!(reply(&line), Some(Reply::Failed(3)), "{line}");
+        assert_eq!(
+            reply(crate::registry::Revision::R2026_07_28, &line),
+            Some(Reply::Failed(3)),
+            "{line}"
+        );
     }
     let answered = json!({
         "jsonrpc": "2.0", "method": "notifications/elicitation/response",
         "params": { "requestId": "busbar:3", "response": { "action": "cancel" } }
     });
     assert_eq!(
-        reply(&answered),
+        reply(crate::registry::Revision::R2026_07_28, &answered),
         Some(Reply::Answered(3, json!({ "action": "cancel" })))
     );
 }
