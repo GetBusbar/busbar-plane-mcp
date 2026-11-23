@@ -74,7 +74,7 @@ mod streams;
 /// How long busbar's own ask state lives (`ask/<id>`).
 const ASK_TTL_S: u64 = crate::ask::DEFAULT_TTL_SECS;
 /// The most of a member's answer the plane holds.
-const ANSWER_MAX: usize = 16 * 1024 * 1024;
+pub(crate) const ANSWER_MAX: usize = 16 * 1024 * 1024;
 /// The most a client message may be.
 const BODY_MAX: usize = 4 * 1024 * 1024;
 /// A destination longer than this is refused unjudged (core's JUDGE bound is 2,048 bytes).
