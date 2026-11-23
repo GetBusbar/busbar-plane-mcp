@@ -3436,6 +3436,8 @@ impl Mcp {
                 }
                 self.write_minted(s, out)?;
                 wire::forward(out, &admitted.entry.server, false)?;
+                // The call's expected use: one tool call, so a budget on `tool_calls` reserves it.
+                wire::expect(out, crate::describe::CLASS_TOOL_CALLS, 1)?;
                 wire::audit(
                     out,
                     &mut s.scratch,

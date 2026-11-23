@@ -743,6 +743,8 @@ impl Mcp {
     ) -> Result<(), Fail> {
         self.write_minted(s, out)?;
         wire::forward(out, &admitted.entry.server, false)?;
+        // The task's call is one tool call, as a direct call is: a budget on `tool_calls` reserves it.
+        wire::expect(out, crate::describe::CLASS_TOOL_CALLS, 1)?;
         wire::audit(
             out,
             &mut s.scratch,

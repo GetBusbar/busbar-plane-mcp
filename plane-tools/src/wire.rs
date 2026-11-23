@@ -6,7 +6,7 @@
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
     self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EmitRec, EntitleRec, Forward, JudgeRec,
-    LookupRec, Respond, SightRec, SignalRec, StoreRec, TrustRec, WakeAt,
+    LookupRec, Respond, SightRec, SignalRec, StoreRec, TrustRec, UsageRec, WakeAt,
 };
 use busbar_plugin_abi::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, U32Rec, Writer,
@@ -59,6 +59,21 @@ pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(
         },
     )?;
     out.put_fact_text(plane::W_UPSTREAM, member)?;
+    Ok(())
+}
+
+/// EXPECT beside a FORWARD: this request's expected use of one declared class, `SRC_ESTIMATED`, for core's
+/// candidate cost recipes and budget reservation. Valid only in the answer that carries the FORWARD.
+pub(crate) fn expect(out: &mut Out<'_>, class: &str, amount: u64) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::EXPECT,
+        &UsageRec {
+            amount,
+            scale: 0,
+            source: plane::SRC_ESTIMATED,
+        },
+        class.as_bytes(),
+    )?;
     Ok(())
 }
 
