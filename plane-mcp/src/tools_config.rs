@@ -831,6 +831,14 @@ fn validate_connection(
     mode: Option<UpstreamCreds>,
 ) -> Result<(), String> {
     let at = format!("tools.{name}");
+    if def.apps.enabled
+        && (def.transport.is_some_and(ServerTransport::spawns_child)
+            || mode != Some(UpstreamCreds::Connection))
+    {
+        return Err(format!(
+            "{at}: Apps currently requires an HTTP per-user connection"
+        ));
+    }
     if mode != Some(UpstreamCreds::Connection) {
         return if def.oauth.is_some() {
             Err(format!(
@@ -840,7 +848,9 @@ fn validate_connection(
             Ok(())
         };
     }
-    if def.transport.is_some_and(ServerTransport::spawns_child) || !secure_oauth_url(&def.url) {
+    if def.transport.is_some_and(ServerTransport::spawns_child)
+        || (!def.core_upstream && !secure_oauth_url(&def.url))
+    {
         return Err(format!(
             "{at}: `upstream_credentials: connection` requires an HTTPS MCP endpoint"
         ));
@@ -849,6 +859,11 @@ fn validate_connection(
         return Err(format!(
             "{at}: `upstream_credentials: connection` cannot be combined with `token_exchange:`"
         ));
+    }
+    // Core binds the endpoint and owns the consent registration. Its converted input carries
+    // only the effective credential mode here; the absence of plane metadata is intentional.
+    if def.core_upstream && def.oauth.is_none() {
+        return Ok(());
     }
     let oauth = def.oauth.as_ref().ok_or_else(|| format!("{at}: `upstream_credentials: connection` requires `oauth:` public registration metadata"))?;
     if !crate::connections::valid_binding(&oauth.binding())
@@ -1130,12 +1145,6 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
     {
         return Err(format!("{at}: Apps UI resources require exact apps.resources policies, not local resources or URI templates"));
     }
-    if def.apps.enabled && (def.transport == Some(ServerTransport::Stdio) || def.oauth.is_none()) {
-        return Err(format!(
-            "{at}: Apps currently requires an HTTP per-user connection"
-        ));
-    }
-
     if name.contains(NAMESPACE_SEP) {
         return Err(format!(
             "{at}: an MCP server id may not contain `{NAMESPACE_SEP}`. The id is the first half of \
