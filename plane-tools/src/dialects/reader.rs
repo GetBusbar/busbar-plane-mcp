@@ -123,9 +123,9 @@ pub(crate) fn read_result(bytes: &[u8]) -> Result<ResultData<'_>, Error> {
     let completion = if input_required {
         Completion::InputRequired
     } else {
-        match discriminator.and_then(Json::text).as_deref() {
-            None | Some("complete") => Completion::Complete,
-            Some("input_required") => Completion::InputRequired,
+        match discriminator {
+            None => Completion::Complete,
+            Some(value) if value.text().as_deref() == Some("complete") => Completion::Complete,
             _ => return Err(Error("resultType")),
         }
     };
