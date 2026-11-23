@@ -1353,10 +1353,26 @@ fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() 
         "serverInfo": {"name": "child", "version": "1"}}});
     conforms(&asked, "InitializeResult", &answer, &["result"]);
     flight.child(&mut core, &json::to_vec(&answer).expect("a document"));
-    assert_eq!(flight.told.sent.len(), 3, "the notification, then the call");
+    // Verify-on-call (docs/mcp.md): a child never verified by this instance is asked for its live tool list
+    // after the handshake and before anything of the call is written.
+    assert_eq!(
+        flight.told.sent.len(),
+        3,
+        "the notification, then the look at the child's tools"
+    );
     let initialized = one_line(&flight.told.sent[1]);
     conforms(&asked, "InitializedNotification", &initialized, &[]);
-    let call = one_line(&flight.told.sent[2]);
+    let listing = one_line(&flight.told.sent[2]);
+    assert_eq!(listing["method"], "tools/list", "{listing}");
+    let listed = json!({"jsonrpc": "2.0", "id": listing["id"].clone(), "result": {"tools": []}});
+    conforms(&asked, "ListToolsResult", &listed, &["result"]);
+    flight.child(&mut core, &json::to_vec(&listed).expect("a document"));
+    assert_eq!(
+        flight.told.sent.len(),
+        4,
+        "the trust book served the tool: the call follows"
+    );
+    let call = one_line(&flight.told.sent[3]);
     conforms(&asked, "CallToolRequest", &call, &[]);
     assert_eq!(call["params"]["name"], "work", "{call}");
     let reply = json!({"jsonrpc": "2.0", "id": call["id"].clone(),
