@@ -1204,7 +1204,11 @@ fn a_refused_or_failed_look_is_not_reused() {
         &[br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"down"}}"#],
         true,
     );
-    assert_eq!(failed.end(&mut core).status, Some(502));
+    // The look's listing is the attempt: the member's 500 fails it, and core's one-member walk ends on it.
+    assert_eq!(failed.told.attempts, 1, "the failed listing is the attempt");
+    assert!(failed.told.status.is_none(), "core decides, not the plane");
+    failed.exhausted(&mut core, 503);
+    assert_eq!(failed.end(&mut core).status, Some(503));
 
     let after = served_call(&mut core, &node);
     let listing = String::from_utf8_lossy(&after.told.up_bodies[0]).into_owned();
@@ -1297,7 +1301,9 @@ fn a_look_the_trust_book_refuses_sends_nothing() {
     assert_eq!(told.up_bodies.len(), 1, "only the tool list was asked for");
 }
 
-/// A look whose tool list could not be read refuses the call fail-closed: nothing of it is sent.
+/// A look whose tool list could not be read refuses the call fail-closed: nothing of it is sent. The listing is
+/// the call's attempt, so the member's failure is stated as the attempt's (core's breaker counts it, a failover
+/// pool moves on) and the caller gets core's exhausted walk: `503`, `-32030`, never a dispatch.
 #[test]
 fn a_failed_look_refuses_the_call_fail_closed() {
     let mut core = Core::new();
@@ -1315,36 +1321,90 @@ fn a_failed_look_refuses_the_call_fail_closed() {
         &[br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"down"}}"#],
         true,
     );
-    let told = flight.end(&mut core);
-    assert_eq!(
-        told.status,
-        Some(502),
-        "{}",
-        String::from_utf8_lossy(&told.body)
+    assert_eq!(flight.told.attempts, 1, "the failed listing is the attempt");
+    assert!(
+        flight.told.status.is_none(),
+        "core's walk decides, not the plane"
     );
+    flight.exhausted(&mut core, 503);
+    let told = flight.end(&mut core);
+    assert_core_refusal(&told, 503);
     assert!(told.exchanges.is_empty(), "no exchange carried the call");
     assert_eq!(told.up_bodies.len(), 1, "only the tool list was asked for");
 }
 
-/// A `transport: stdio` server is sighted by its probe and its operator's `connect`: an unsighted one is still
-/// refused `pending`, never FORWARDed.
+/// VERIFY-ON-CALL over a `transport: stdio` member's channel (docs/mcp.md): an unsighted stdio server's first
+/// call is admitted on a look, FORWARDed, and once its child is initialized the child is asked for its live tool
+/// list before anything of the call is written; the trust book serving the tool at that sighting sends the call
+/// on the same channel.
 #[test]
-fn an_unsighted_stdio_server_is_still_refused() {
+fn an_unsighted_stdio_server_is_looked_at_over_its_channel() {
     let mut core = Core::new();
     everyone(&mut core, "alice");
+    let unsighted = ("kid".to_owned(), "work".to_owned());
     core.distrust
-        .insert(("kid".to_owned(), "work".to_owned()), p::DISTRUST_UNSIGHTED);
+        .insert(unsighted.clone(), p::DISTRUST_UNSIGHTED);
     let node = core.node("node-a");
     let body = tools_call("kid_work", json!({}), json!({}), json!({}));
-    let told = one(&mut core, &node, "alice", &body, None);
-    assert!(!told.forward);
-    assert_eq!(told.status, Some(403));
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    assert!(
+        flight.told.forward && flight.told.status.is_none(),
+        "an approved, unsighted stdio tool is admitted on a look, not refused `pending`"
+    );
+    flight.channel(&mut core);
+    flight.attach(&mut core, 3);
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+    );
+    assert!(
+        !flight
+            .told
+            .sent
+            .iter()
+            .any(|(_, message)| String::from_utf8_lossy(message).contains("\"tools/call\"")),
+        "nothing of the call is written before the look"
+    );
+    // The trust book holds the sighting the plane is about to state: the tool now serves.
+    core.distrust.remove(&unsighted);
+    flight.channel_look(&mut core, 3);
+    let call = String::from_utf8_lossy(&flight.told.sent.last().expect("the call").1).into_owned();
+    assert!(
+        call.contains("\"tools/call\"") && call.contains("\"3.1\""),
+        "{call}"
+    );
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"3.1","result":{"content":[]}}"#,
+    );
+    assert_eq!(flight.told.status, Some(200));
+    assert_eq!(flight.told.json()["result"]["content"], json!([]));
+    flight.end(&mut core);
 }
 
 // ---- C-MCP-CHANNEL (IF section 14, round 18) ----
 
-/// The stdio call up to the member's child: FORWARD to `kid`, the channel attached, the greeting answered,
-/// and the call written to the child under `<slot>.1`.
+impl Flight {
+    /// VERIFY-ON-CALL over a stdio member's channel (docs/mcp.md): once the child is initialized it is asked for
+    /// its live tool list (`<slot>.1`) before anything of the call is written. The child answers its list and
+    /// this core's `distrust` judges the tool; a served tool's call follows on the same channel.
+    fn channel_look(&mut self, core: &mut Core, slot: u64) {
+        let id = format!("{slot}.1");
+        let listing =
+            String::from_utf8_lossy(&self.told.sent.last().expect("the listing").1).into_owned();
+        assert!(
+            listing.contains("\"tools/list\"")
+                && listing.contains(&format!("\"{id}\""))
+                && !listing.contains("\"tools/call\""),
+            "the child is asked for its tools first: {listing}"
+        );
+        let listed = format!(r#"{{"jsonrpc":"2.0","id":"{id}","result":{{"tools":[]}}}}"#);
+        self.child(core, listed.as_bytes());
+    }
+}
+
+/// The stdio call up to the member's child: FORWARD to `kid`, the channel attached, the greeting answered, the
+/// look at the child's tool list served, and the call written to the child under `<slot>.1`.
 fn stdio_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
     let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling": {}}));
     let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
@@ -1364,6 +1424,7 @@ fn stdio_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
         core,
         br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
     );
+    flight.channel_look(core, 3);
     let call = String::from_utf8_lossy(&flight.told.sent.last().expect("the call").1).into_owned();
     assert!(
         call.contains("\"tools/call\"") && call.contains("\"3.1\""),
@@ -2249,6 +2310,7 @@ fn progress_g_a_stdio_member_s_progress_reaches_the_caller() {
         &mut core,
         br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
     );
+    flight.channel_look(&mut core, 3);
     let first = flight.child_step(&mut core, progress_json("\"busbar-3.1\"", 50).as_bytes());
     assert_eq!(first.status, Some(200));
     assert_eq!(first.body, event(&m("\"tok-1\"", 50)));
@@ -2606,6 +2668,7 @@ fn output_gate_channel_refusal_ignores_late_result() {
     flight.channel(&mut core);
     flight.attach(&mut core, 3);
     flight.child(&mut core, br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#);
+    flight.channel_look(&mut core, 3);
     let blocked = flight.child_step(&mut core, br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":9}}"#);
     assert_eq!(blocked.status, Some(403));
     assert!(blocked.ended);

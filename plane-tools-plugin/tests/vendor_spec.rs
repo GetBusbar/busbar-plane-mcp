@@ -218,13 +218,12 @@ fn config() -> Vec<u8> {
         "tools_allow": {"read_file": {"schema_hash": "sha256:aa", "input_schema": {"type": "object"}}}},
       "kid": {"core_upstream": true, "transport": "stdio", "pin": {"mechanism": "unpinned"},
         "tools_allow": {"work": {"schema_hash": "sha256:ff", "input_schema": {"type": "object"}}}},
+      // A per-user connection member as core hands it over (format 2): its endpoint and its OAuth consent
+      // registration are core's `upstreams:` config, so the plane sees only `core_upstream` and the mode.
       "app": {
-        "url": "https://mcp.example/app",
+        "core_upstream": true,
         "pin": {"mechanism": "unpinned"},
         "upstream_credentials": "connection",
-        "oauth": {"issuer": "https://issuer.test", "resource": "https://mcp.example/app", "client_id": "public",
-          "redirect_uri": "https://client.test/cb", "authorization_endpoint": "https://issuer.test/authorize",
-          "token_endpoint": "https://issuer.test/token"},
         "apps": {"enabled": true, "resources": {"ui://dash/index.html": {"ui": {
           "csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": true}}}},
         "tools_allow": {"view": {"schema_hash": apps_hash(), "input_schema": {"type": "object"},
@@ -1354,10 +1353,26 @@ fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() 
         "serverInfo": {"name": "child", "version": "1"}}});
     conforms(&asked, "InitializeResult", &answer, &["result"]);
     flight.child(&mut core, &json::to_vec(&answer).expect("a document"));
-    assert_eq!(flight.told.sent.len(), 3, "the notification, then the call");
+    // Verify-on-call (docs/mcp.md): a child never verified by this instance is asked for its live tool list
+    // after the handshake and before anything of the call is written.
+    assert_eq!(
+        flight.told.sent.len(),
+        3,
+        "the notification, then the look at the child's tools"
+    );
     let initialized = one_line(&flight.told.sent[1]);
     conforms(&asked, "InitializedNotification", &initialized, &[]);
-    let call = one_line(&flight.told.sent[2]);
+    let listing = one_line(&flight.told.sent[2]);
+    assert_eq!(listing["method"], "tools/list", "{listing}");
+    let listed = json!({"jsonrpc": "2.0", "id": listing["id"].clone(), "result": {"tools": []}});
+    conforms(&asked, "ListToolsResult", &listed, &["result"]);
+    flight.child(&mut core, &json::to_vec(&listed).expect("a document"));
+    assert_eq!(
+        flight.told.sent.len(),
+        4,
+        "the trust book served the tool: the call follows"
+    );
+    let call = one_line(&flight.told.sent[3]);
     conforms(&asked, "CallToolRequest", &call, &[]);
     assert_eq!(call["params"]["name"], "work", "{call}");
     let reply = json!({"jsonrpc": "2.0", "id": call["id"].clone(),

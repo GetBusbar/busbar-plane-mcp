@@ -117,6 +117,19 @@ fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
     (status, content_type, retry_after)
 }
 
+/// The attempt verdict and failure class a member's answer `status` is to core's walk: 401 and 403 are the
+/// member refusing busbar's credential (hard), 429 and 503 say the request was not taken (another attempt may
+/// carry it), any other 5xx is the member failing (hard); anything else is the request's own answer.
+fn head_verdict(status: u32) -> (u32, u32) {
+    match status {
+        401 | 403 => (plane::ATT_HARD, plane::FC_AUTH),
+        429 => (plane::ATT_RETRY, plane::FC_RATE_LIMIT),
+        503 => (plane::ATT_RETRY, plane::FC_OVERLOADED),
+        500..=599 => (plane::ATT_HARD, plane::FC_SERVER),
+        _ => (plane::ATT_OK, plane::FC_NONE),
+    }
+}
+
 /// The method a prompt's ask is bound to.
 const METHOD_PROMPTS_GET: &str = "prompts/get";
 
@@ -314,7 +327,8 @@ enum LookStep {
 /// the tool but this instance's last verification of the server is `verify_ttl` old or older (or there was
 /// none). The call is admitted on everything else first (grants, arguments, asks), then its attempt fetches the
 /// server's live tool list, the plane SIGHTs what it read, and only the book's `DISTRUST_NONE` on the tool just
-/// sighted sends the call. A listing that fails, or any other verdict, refuses the call with nothing of it sent.
+/// sighted sends the call. A listing the member fails is the attempt's failure, for core's walk to decide; a list
+/// that cannot be sighted, or any other verdict, refuses the call. Either way nothing of the call is sent.
 #[derive(Debug)]
 struct Look {
     server: String,
@@ -1840,10 +1854,24 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // A look's listing is the call's own attempt (verify-on-call): a member that is down, overloaded or
+        // refusing busbar's credential fails that attempt exactly as it would fail the call, so core's walk
+        // decides (its breaker counts it, a failover pool moves on, an exhausted walk answers `503`/`-32030`).
+        // Only a list that was answered and cannot be sighted is the look's own refusal.
+        let looking = Self::looking(s);
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, _) = read_head(bytes);
+            let (status, content_type, retry_after) = read_head(bytes);
             let Some(status) = status else {
                 s.failed = true;
+                if looking {
+                    return wire::attempt(
+                        out,
+                        plane::ATT_RETRY,
+                        plane::FC_PROTOCOL,
+                        0,
+                        "the upstream head carried no status",
+                    );
+                }
                 return self.listing_finish(
                     h,
                     s,
@@ -1853,10 +1881,31 @@ impl Mcp {
             };
             s.status = status;
             s.sse = content_type.starts_with("text/event-stream");
+            let (verdict, class) = head_verdict(status);
+            if looking && verdict != plane::ATT_OK {
+                s.failed = true;
+                return wire::attempt(
+                    out,
+                    verdict,
+                    class,
+                    retry_after,
+                    &crate::cold::owned!("the member answered {status}"),
+                );
+            }
             return Ok(());
         }
         if s.failed {
             return Ok(());
+        }
+        if looking && flags & plane::P_ERROR != 0 {
+            s.failed = true;
+            return wire::attempt(
+                out,
+                plane::ATT_RETRY,
+                plane::FC_SERVER,
+                0,
+                "the exchange with the member failed",
+            );
         }
         if flags & plane::P_ERROR != 0 {
             s.failed = true;
@@ -3758,15 +3807,7 @@ impl Mcp {
             };
             s.status = status;
             s.sse = content_type.starts_with("text/event-stream");
-            // 401 and 403 are the member refusing busbar's credential: hard. 429 and 503 say the call was not
-            // taken: another attempt may carry it. Anything else a member answers is the call's own answer.
-            let (verdict, class) = match status {
-                401 | 403 => (plane::ATT_HARD, plane::FC_AUTH),
-                429 => (plane::ATT_RETRY, plane::FC_RATE_LIMIT),
-                503 => (plane::ATT_RETRY, plane::FC_OVERLOADED),
-                500..=599 => (plane::ATT_HARD, plane::FC_SERVER),
-                _ => (plane::ATT_OK, plane::FC_NONE),
-            };
+            let (verdict, class) = head_verdict(status);
             if verdict != plane::ATT_OK {
                 s.failed = true;
                 return wire::attempt(
