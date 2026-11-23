@@ -132,3 +132,14 @@ fn malformed_known_notification_parameters_are_refused() {
         br#"{"method":"notifications/progress","params":{"progressToken":"p","progress":"half"}}"#;
     assert!(registry::read_request(Revision::R2026_07_28, body).is_err());
 }
+
+#[test]
+fn a_reserved_call_control_cannot_bypass_the_writer_as_an_extension() {
+    let mut call =
+        registry::read_tool_call(Revision::R2026_07_28, br#"{"name":"lookup"}"#).unwrap();
+    call.extensions
+        .push(("task".into(), busbar_plane_tools::ir::Json::EMPTY_OBJECT));
+    let mut out = Vec::new();
+    assert!(registry::write_tool_call(Revision::R2024_11_05, &call, &mut out).is_err());
+    assert!(out.is_empty());
+}

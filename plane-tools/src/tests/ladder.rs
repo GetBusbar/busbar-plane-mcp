@@ -343,3 +343,26 @@ fn a_resumed_call_rides_the_kept_session_or_climbs_afresh_when_it_is_gone() {
         Next::Settle(gone)
     );
 }
+
+#[test]
+fn an_unrepresentable_call_closes_the_new_session_and_returns_its_own_error() {
+    let mut call = template();
+    call.body = br#"{"jsonrpc":"2.0","id":"caller","method":"tools/call","params":{"name":"read_file","requestState":"s"}}"#.to_vec();
+    let (ladder, _) = Ladder::start(call, refused()).unwrap();
+    let mut ladder = ladder.keeping();
+    ladder.initialized(&offer("2025-11-25"), Some(SESSION));
+    let error = ladder.notified().unwrap_err();
+    let Next::Send(close) = ladder.refused_operation(error) else {
+        panic!("the new session must close");
+    };
+    assert_eq!(close.call.verb, "DELETE");
+    assert_eq!(field(&close.call, "mcp-session-id"), Some(SESSION));
+    assert!(ladder.kept().is_none());
+    let answer = ladder.closed().unwrap();
+    let body: Value = busbar_contract::json::parse(&answer.raw).unwrap();
+    assert_eq!(body["id"], json!("caller"));
+    assert_eq!(
+        body["error"]["code"],
+        json!(crate::codec::CODE_INVALID_PARAMS)
+    );
+}
