@@ -7,9 +7,8 @@
 //!
 //! - a server's `url`, `tls` (CA, SPKI pin, client identity) and, for a stdio server, its program (command, args,
 //!   env, `cwd` and the `local_program` pin) become core-owned fields inside `servers.<server>`;
-//! - `token_exchange:` (with `aud` as the resource) and `oauth:` become that definition's `auth` member
-//!   (`servers.<server>.auth`, IF 12.18 round 21): core builds the implicit auth instance and keeps the
-//!   credential, the cache and the caller's grants;
+//! - core first converts the older credential registration into `auth`; that opaque member stays
+//!   inside `servers.<server>` (IF 12.18 round 21), and core keeps credential custody;
 //! - the plane keeps what is protocol policy: the allow-lists (tools, prompts, resources, templates), asks,
 //!   sampling bounds, the pin mechanism word, timeouts, transport word, hooks and the `mcp:` block's resource facts.
 //!
@@ -28,7 +27,8 @@ use crate::tools_config::ToolsCfg;
 /// The settings format this plugin writes and reads as current.
 pub(crate) const FORMAT: u64 = 2;
 
-/// The members of a server entry that are core-owned registration fields.
+/// Core-owned registration fields omitted from the served protocol settings. The credential
+/// mode also governs plane policy, so its member override stays in both views.
 const CORE_OWNED: &[&str] = &[
     "url",
     "tls",
@@ -37,10 +37,9 @@ const CORE_OWNED: &[&str] = &[
     "args",
     "env",
     "cwd",
-    "token_exchange",
+    "auth",
     "aud",
     "allow_private",
-    "upstream_credentials",
 ];
 
 /// The `mcp:` block, as the plane keeps it (the audience is core's `public_url`; the facts the discovery document
@@ -246,7 +245,17 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
 }
 
 /// The section's text for `ToolsCfg`: reserved keys and the servers, one object.
-fn parse_section(section: Map) -> Result<ToolsCfg, Fail> {
+fn parse_section(mut section: Map) -> Result<ToolsCfg, Fail> {
+    // Core owns this opaque member in both the older and canonical registration shapes.
+    // Keep it in CONFIG, but never deserialize it as plane policy.
+    for (name, value) in &mut section {
+        if matches!(name, "hooks" | "upstream_credentials") {
+            continue;
+        }
+        if let Some(def) = value.as_object_mut() {
+            def.remove(&"auth");
+        }
+    }
     // ToolsCfg reads each registration through the section split (a foreign YAML value): numbers reach
     // it through `parse_foreign`, in binary64, never as the facade's exact-number token map.
     let text = json::to_vec(&Value::from(section)).map_err(|e| config_error(e.to_string()))?;
@@ -477,6 +486,9 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
             upstream.insert("upstream_credentials", json!(credentials));
         }
 
+        let exchanges_token = def.contains_key(&"auth")
+            && legacy.effective_upstream_credentials(name)
+                != Some(busbar_contract::config::UpstreamCreds::Connection);
         for key in CORE_OWNED {
             def.remove(key);
         }
@@ -484,11 +496,7 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
             pin.remove(&"key");
         }
         def.insert("core_upstream", true);
-        if legacy
-            .servers
-            .get(name)
-            .is_some_and(|d| d.token_exchange.is_some())
-        {
+        if exchanges_token {
             def.insert("exchanges_token", true);
         }
         let mut authored = def.clone();
@@ -617,19 +625,8 @@ fn upstream_of(def: &Map) -> Map {
         up.insert("allow_private", private.clone());
     }
 
-    if let Some(exchange) = def.get(&"token_exchange").and_then(Value::as_object) {
-        let mut tx = Map::new();
-        for member in ["token_url", "subject_token", "subject_token_type"] {
-            if let Some(v) = exchange.get(&member) {
-                tx.insert(member, v.clone());
-            }
-        }
-        if let Some(aud) = def.get(&"aud") {
-            tx.insert("resource", aud.clone());
-        }
-        up.insert("auth", json!({ "token_exchange": tx }));
-    } else if let Some(oauth) = def.get(&"oauth") {
-        up.insert("auth", json!({ "connection": oauth }));
+    if let Some(auth) = def.get(&"auth") {
+        up.insert("auth", auth.clone());
     }
     up
 }
@@ -637,6 +634,43 @@ fn upstream_of(def: &Map) -> Map {
 #[cfg(test)]
 mod declared_tests {
     use super::*;
+
+    #[test]
+    fn migration_preserves_member_credential_overrides_in_the_served_section() {
+        use busbar_contract::config::UpstreamCreds;
+
+        for default in [None, Some("own"), Some("connection")] {
+            let mut legacy = json!({
+                "files": {
+                    "url": "https://mcp.example/mcp",
+                    "pin": {"mechanism": "unpinned"},
+                    "upstream_credentials": "own"
+                }
+            });
+            if let Some(default) = default {
+                legacy
+                    .as_object_mut()
+                    .expect("section")
+                    .insert("upstream_credentials", Value::from(default));
+            }
+            let first = settle(&json::to_vec(&legacy).expect("JSON"))
+                .expect("the member overrides the section default");
+            assert_eq!(
+                first.section.effective_upstream_credentials("files"),
+                Some(UpstreamCreds::Own),
+                "section default {default:?}"
+            );
+            let written = first.config.expect("CONFIG");
+            let config: Value = json::parse(&written).expect("JSON");
+            assert_eq!(config["servers"]["files"]["upstream_credentials"], "own");
+            let second = settle(&written).expect("the canonical bag settles again");
+            assert_eq!(
+                second.section.effective_upstream_credentials("files"),
+                Some(UpstreamCreds::Own)
+            );
+            assert_eq!(second.config, Some(written));
+        }
+    }
 
     #[test]
     fn conversion_keeps_core_fields_in_the_registration_without_fragments() {
@@ -940,7 +974,7 @@ mod injected_conversion_tests {
 #[cfg(test)]
 mod pin_grammar_tests {
     use super::core_spki_pin;
-    use busbar_contract::json::Value;
+    use busbar_contract::json::{JsonValueTrait as _, Value};
 
     const B64: &str = "uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
     const CORE: &str = "sha256:b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";

@@ -153,26 +153,6 @@ pub(crate) fn unserved_body(status: u32, description: &str) -> Vec<u8> {
     json::to_vec(&doc).unwrap_or_default()
 }
 
-/// The RFC 9728 protected-resource document.
-#[cold]
-#[inline(never)]
-pub(crate) fn protected_resource_body<A, B>(
-    resource: Option<&str>,
-    authorization_servers: &A,
-    scopes_supported: &B,
-) -> Vec<u8>
-where
-    A: Serialize + ?Sized,
-    B: Serialize + ?Sized,
-{
-    let mut map = Map::new();
-    map.insert("resource", resource.map_or_else(Value::new, string));
-    map.insert("authorization_servers", value_of(authorization_servers));
-    map.insert("scopes_supported", value_of(scopes_supported));
-    map.insert("bearer_methods_supported", value_of(&["header"]));
-    json::to_vec(&Value::from(map)).unwrap_or_default()
-}
-
 /// The `initialize` request busbar sends a stdio child on attach.
 #[cold]
 #[inline(never)]

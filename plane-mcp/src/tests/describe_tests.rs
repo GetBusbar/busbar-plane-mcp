@@ -30,43 +30,24 @@ fn the_data_routes_serve_the_mount_and_the_task_run_path() {
     assert_eq!(by_id(id::MCP).path, crate::tool_claims::DEFAULT_MOUNT);
     assert_eq!(by_id(id::MCP).caller, plane::CALLER_HOLDER);
     assert_eq!(by_id(id::TASK_RUN).path, crate::tool_claims::TASK_RUN_MOUNT);
-    assert_eq!(
-        by_id(id::METADATA).path,
-        crate::tool_claims::DEFAULT_METADATA
-    );
-    assert_eq!(
-        by_id(id::METADATA).caller,
-        plane::CALLER_ANYONE,
-        "the discovery document is open"
-    );
+    assert_eq!(ROUTES.iter().find(|r| r.id == 1).map(|r| r.path), None);
+    assert_eq!(ROUTES.iter().find(|r| r.id == 1).map(|r| r.caller), None);
 }
 
-/// WHO MAY CALL IS THE ROUTE'S CALLER CLASS, NOT AN AUTH WORD (D6, E01 phase 2): the plane states
-/// `D_ROUTE_CALLER` and leaves `RouteRec.auth` 0, a word phase 2 retires. The discovery document alone
-/// keeps its public word: core serves a route with no bound completion only under that word
-/// (`listener_native_dispatch::admission_of`), so dropping it before core serves an ANYONE route
-/// unbound would stop the RFC 9728 document being served.
+/// Core owns discovery; every plane route states its caller class without an auth word.
 #[test]
 fn every_route_but_the_discovery_document_states_no_auth_word() {
     for route in ROUTES {
-        let word = if route.id == id::METADATA {
-            plane::AUTH_PUBLIC
-        } else {
-            0
-        };
+        let word = 0;
         assert_eq!(route.auth, word, "{}", route.path);
     }
 }
 
-/// THE CLASS MEANS WHAT THE OLD WORD MEANT (no route is opened or narrowed by the switch): core reads
-/// a stated class as the word `route1::caller_mask` gives it, so the caller's MCP traffic stays a
-/// principal's, the trust verbs stay an operator's, and the discovery document's kept public word is
-/// one its class `CALLER_ANYONE` admits. Each class goes out as one `RouteCallerRec` per route.
+/// MCP traffic stays a principal's and trust verbs stay an operator's.
 #[test]
 fn every_route_states_the_caller_class_its_old_word_meant() {
     for route in ROUTES {
         let (class, word) = match route.id {
-            id::METADATA => (plane::CALLER_ANYONE, route1::WHO_OPTIONAL),
             id::ADMIN_CONNECT | id::ADMIN_CHANGES | id::ADMIN_HEALTH => {
                 (plane::CALLER_HOLDER, route1::WHO_OPERATOR)
             }
@@ -84,11 +65,9 @@ fn every_route_states_the_caller_class_its_old_word_meant() {
         assert_eq!(&body[..4], &route.id.to_le_bytes());
         assert_eq!(&body[4..], &class.to_le_bytes());
     }
-    let metadata = ROUTES.iter().find(|r| r.id == id::METADATA).unwrap();
     assert_eq!(
-        metadata.auth & !(plane::AUTH_OPTIONAL | plane::AUTH_PUBLIC),
-        0,
-        "the kept word is one CALLER_ANYONE admits"
+        ROUTES.iter().map(|route| route.id).collect::<Vec<_>>(),
+        vec![2, 3, 4, 5, 6, 7]
     );
 }
 
@@ -201,13 +180,10 @@ fn the_plane_declares_admin_and_its_tick() {
     assert_eq!(crate::describe::TICK_S, 1);
 }
 
-/// EVERY ROUTE STATES ITS RECORD and it fits the route: the metadata document and the admin verbs
-/// state scope none and money none; a caller's MCP traffic walks `mcp_server` with a unit, keeps
-/// state per caller, and answers a 401 with the challenge the authorization specification
-/// requires (RFC 9728 `resource_metadata`, at this instance's public URL).
+/// Every route retains its scope, money and caller isolation. Core owns challenges.
 #[test]
 fn every_route_states_a_record_that_fits_it() {
-    use crate::describe::{CHALLENGE, KIND_SERVER, ROUTES};
+    use crate::describe::{KIND_SERVER, ROUTES};
     use crate::route_record::{Callers, Money, Scope};
     use busbar_plugin_abi::plane;
     for route in ROUTES {
@@ -216,7 +192,7 @@ fn every_route_states_a_record_that_fits_it() {
             assert_eq!(admission.scope, Scope::Walk(KIND_SERVER), "{}", route.path);
             assert_eq!(admission.money, Money::Unit, "{}", route.path);
             assert_eq!(admission.callers, Callers::Distinct, "{}", route.path);
-            assert_eq!(admission.challenge, Some(CHALLENGE), "{}", route.path);
+            assert_eq!(admission.challenge, None, "{}", route.path);
         } else {
             assert_eq!(admission.scope, Scope::None, "{}", route.path);
             assert_eq!(admission.money, Money::None, "{}", route.path);
@@ -224,9 +200,9 @@ fn every_route_states_a_record_that_fits_it() {
             assert_eq!(admission.challenge, None, "{}", route.path);
         }
     }
-    assert!(CHALLENGE.starts_with("Bearer resource_metadata=\"{public_url}"));
-    assert!(CHALLENGE.ends_with(&format!("{}\"", crate::tool_claims::DEFAULT_METADATA)));
-    assert!(CHALLENGE.bytes().all(|byte| (0x20..0x7f).contains(&byte)));
+    assert_eq!(ROUTES.len(), 6);
+    assert_eq!(id::MCP, 2);
+    assert_eq!(id::ADMIN_HEALTH, 7);
 }
 
 /// EVERY KIND THE PLANE ASKS A GRANT UNDER IS DECLARED (MCP-TOOLKIND): the server kind is the walk

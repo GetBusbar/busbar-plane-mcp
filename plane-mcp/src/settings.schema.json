@@ -100,8 +100,12 @@
     "section": {
       "type": "object",
       "properties": {
-        "endpoint": { "$ref": "#/$defs/endpoint" },
-        "routes": { "type": "object" },
+        "endpoint": {
+          "$ref": "#/$defs/endpoint"
+        },
+        "routes": {
+          "type": "object"
+        },
         "hooks": {
           "type": "array",
           "items": {
@@ -198,11 +202,7 @@
                 }
               },
               "then": {
-                "properties": {
-                  "oauth": {
-                    "type": "null"
-                  }
-                }
+                "properties": {}
               },
               "else": {
                 "$ref": "#/$defs/connection_server"
@@ -232,11 +232,7 @@
                 "$ref": "#/$defs/connection_server"
               },
               "else": {
-                "properties": {
-                  "oauth": {
-                    "type": "null"
-                  }
-                }
+                "properties": {}
               }
             }
           }
@@ -307,11 +303,7 @@
                 }
               },
               "then": {
-                "properties": {
-                  "oauth": {
-                    "type": "null"
-                  }
-                }
+                "properties": {}
               },
               "else": {
                 "$ref": "#/$defs/connection_server"
@@ -339,11 +331,7 @@
                 "$ref": "#/$defs/connection_server"
               },
               "else": {
-                "properties": {
-                  "oauth": {
-                    "type": "null"
-                  }
-                }
+                "properties": {}
               }
             }
           }
@@ -591,36 +579,6 @@
             "roots": false
           }
         },
-        "token_exchange": {
-          "anyOf": [
-            {
-              "type": "object",
-              "properties": {
-                "token_url": {
-                  "type": "string",
-                  "pattern": "^https?://"
-                },
-                "subject_token": {
-                  "$ref": "#/$defs/secret",
-                  "x-busbar-secret": true,
-                  "writeOnly": true
-                },
-                "subject_token_type": {
-                  "type": "string",
-                  "default": "urn:ietf:params:oauth:token-type:access_token"
-                }
-              },
-              "additionalProperties": false,
-              "required": [
-                "token_url",
-                "subject_token"
-              ]
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "max_input_required_rounds": {
           "anyOf": [
             {
@@ -719,16 +677,6 @@
           },
           "default": []
         },
-        "oauth": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/oauth_connection"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "apps": {
           "$ref": "#/$defs/apps"
         }
@@ -782,9 +730,6 @@
                   }
                 }
               },
-              "token_exchange": {
-                "type": "null"
-              },
               "aud": {
                 "type": "null"
               },
@@ -795,9 +740,6 @@
                 "type": "null"
               },
               "tls": {
-                "type": "null"
-              },
-              "oauth": {
                 "type": "null"
               }
             }
@@ -955,40 +897,6 @@
         {
           "if": {
             "required": [
-              "token_exchange"
-            ],
-            "properties": {
-              "token_exchange": {
-                "type": "object"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "aud"
-            ],
-            "properties": {
-              "aud": {
-                "type": "string"
-              }
-            }
-          }
-        },
-        {
-          "properties": {
-            "token_exchange": {
-              "properties": {
-                "token_url": {
-                  "type": "string",
-                  "pattern": "^(https://|http://(localhost|127\\.[0-9.]+|\\[::1\\])(:[0-9]+)?(/|$))"
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "required": [
               "upstream_credentials"
             ],
             "properties": {
@@ -1013,11 +921,7 @@
             }
           },
           "then": {
-            "properties": {
-              "oauth": {
-                "type": "null"
-              }
-            }
+            "properties": {}
           }
         }
       ]
@@ -1624,11 +1528,7 @@
                 }
               },
               "then": {
-                "properties": {
-                  "oauth": {
-                    "type": "null"
-                  }
-                }
+                "properties": {}
               },
               "else": {
                 "$ref": "#/$defs/connection_server"
@@ -1656,11 +1556,7 @@
                 "$ref": "#/$defs/connection_server"
               },
               "else": {
-                "properties": {
-                  "oauth": {
-                    "type": "null"
-                  }
-                }
+                "properties": {}
               }
             }
           }
@@ -1729,63 +1625,12 @@
       "x-busbar-partial": true,
       "description": "The supported plane-owned blocks within a complete deploy document. This is not a complete host boot schema."
     },
-    "oauth_connection": {
-      "type": "object",
-      "properties": {
-        "issuer": {
-          "type": "string",
-          "pattern": "^https://[^/?#@\\s]+(?:/[^?#\\s]*)?$"
-        },
-        "resource": {
-          "type": "string",
-          "pattern": "^https://[^/?#@\\s]+(?:[/?][^#\\s]*)?$"
-        },
-        "client_id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "redirect_uri": {
-          "type": "string",
-          "pattern": "^(?:https://[^/?#@\\s]+|http://(?:localhost|127\\.0\\.0\\.1|\\[::1\\])(?::[0-9]+)?)(?:[/?][^#\\s]*)?$"
-        },
-        "authorization_endpoint": {
-          "type": "string",
-          "pattern": "^https://[^/?#@\\s]+(?:[/?][^#\\s]*)?$"
-        },
-        "token_endpoint": {
-          "type": "string",
-          "pattern": "^https://[^/?#@\\s]+(?:[/?][^#\\s]*)?$"
-        },
-        "scopes": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
-          },
-          "default": []
-        }
-      },
-      "required": [
-        "issuer",
-        "resource",
-        "client_id",
-        "redirect_uri",
-        "authorization_endpoint",
-        "token_endpoint"
-      ],
-      "additionalProperties": false,
-      "description": "Explicit public-client OAuth registration using PKCE S256. Configured endpoints are authoritative; this does not enable metadata discovery or confidential-client authentication."
-    },
     "connection_server": {
       "type": "object",
       "required": [
-        "oauth",
         "url"
       ],
       "properties": {
-        "oauth": {
-          "$ref": "#/$defs/oauth_connection"
-        },
         "url": {
           "type": "string",
           "pattern": "^https://[^/?#@\\s]+(?:[/?][^#\\s]*)?$"
@@ -1795,9 +1640,6 @@
             "streamable_http",
             null
           ]
-        },
-        "token_exchange": {
-          "type": "null"
         }
       }
     },
