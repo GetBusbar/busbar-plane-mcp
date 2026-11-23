@@ -1312,6 +1312,12 @@ fn write_progress(
 pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     s.failed = true;
     s.output_answer = None;
+    // A blocked upstream event stream still answers in the stream's dialect. Begin it only
+    // when no session owns the response, before answer() writes the terminal error event.
+    if s.sse && !s.line && s.ses.is_none() && !s.progress.streaming() {
+        wire::respond_stream(out)?;
+        s.progress.begin_stream();
+    }
     // Refusals themselves must answer this request, never enter an unscreened mailbox.
     s.ses = None;
     let id = match &s.disposition {
@@ -3425,6 +3431,11 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // UP_CUT cannot recall pieces already queued by the transport. A gated refusal is
+        // terminal on both HTTP exchanges and shared channels, including their late heads.
+        if s.output && s.failed && s.responded {
+            return Ok(());
+        }
         if s.channel != Channel::None {
             return self.piece_from_channel(h, s, flags, bytes, out);
         }
@@ -3556,6 +3567,11 @@ impl Mcp {
             s.raw.extend_from_slice(bytes);
             if s.sse && s.status == 200 {
                 relay_stream(s, out)?;
+                // BODY and END can arrive together. A refusal emitted while reading BODY
+                // must not be followed by settling the result from that same piece.
+                if s.failed {
+                    return Ok(());
+                }
             }
         }
         if flags & plane::P_END != 0 {
