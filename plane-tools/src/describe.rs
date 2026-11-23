@@ -259,11 +259,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // `canonical_uri` is written; without it the endpoint is served bound to no audience and every key minted
     // for `<public_url>/mcp` is refused 401.
     d.item_text(tag::D_MOUNT, DEFAULT_MOUNT);
-    for (unit, class) in [
-        (plane::UNIT_COUNT, "tool_calls"),
-        (plane::UNIT_BYTES, "bytes"),
-        (plane::UNIT_COUNT, "per_request"),
-    ] {
+    for (unit, class) in USAGE_CLASSES {
         let mut body = Vec::with_capacity(16 + class.len());
         body.extend_from_slice(&unit.to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
@@ -300,6 +296,17 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         });
     }
 }
+
+/// The usage classes this plane ledgers (D_USAGE_CLASS), each with its physical unit: one tool call, its bytes
+/// and the per-request fee, the three classes `usage` reports. Each is a unit in the one list, priced, limited
+/// and budgeted under its own name; no sum is declared. None states a finite `expected_units`: a request on the
+/// endpoint reports `tool_calls` only when it settles a call's answer (none for another method, an ask relayed
+/// to the caller, or a task run that does not complete), so its use per request is not known in advance.
+pub(crate) const USAGE_CLASSES: [(u32, &str); 3] = [
+    (plane::UNIT_COUNT, "tool_calls"),
+    (plane::UNIT_BYTES, "bytes"),
+    (plane::UNIT_COUNT, "per_request"),
+];
 
 /// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
 pub(crate) const UPSTREAM_DIALECT: &str = "mcp";
