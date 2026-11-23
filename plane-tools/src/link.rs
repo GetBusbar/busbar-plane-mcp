@@ -200,6 +200,11 @@ impl Link {
         self.first.clone()
     }
 
+    /// The listing has finished. Ignore late POST acknowledgements and exhaustion of its cut stream.
+    pub(crate) fn release(&mut self) {
+        self.stage = Stage::Over;
+    }
+
     /// Whether the link has settled or been abandoned (later pieces of its exchanges are ignored).
     pub(crate) fn over(&self) -> bool {
         self.stage == Stage::Over

@@ -138,7 +138,7 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
         Some("2025-06-18")
     );
 
-    let call = ladder.notified().expect("the call is next");
+    let call = ladder.notified(202, &[]).expect("the call is next");
     assert_eq!(ladder.rung(), Rung::Calling);
     assert_eq!(call.exchange, exchange::CALL);
     let sent = body(&call.call);
@@ -186,7 +186,7 @@ fn an_initialize_event_is_used_when_a_notification_follows_it() {
 fn the_session_is_closed_before_the_answer_is_the_calls() {
     let (mut ladder, _) = Ladder::start(template(), refused());
     ladder.initialized(&offer("2025-11-25"), Some(SESSION));
-    ladder.notified().expect("the call");
+    ladder.notified(202, &[]).expect("the call");
     let answer = Answer {
         status: 200,
         raw: br#"{"jsonrpc":"2.0","id":0,"result":{"content":[]}}"#.to_vec(),
@@ -204,11 +204,44 @@ fn the_session_is_closed_before_the_answer_is_the_calls() {
 }
 
 #[test]
+fn refused_or_missing_notification_acknowledgements_never_send_the_call_or_keep_the_session() {
+    for (status, body) in [
+        (0, &[][..]),
+        (200, &[]),
+        (202, b"{}"),
+        (302, &[]),
+        (401, &[]),
+        (404, &[]),
+        (500, &[]),
+    ] {
+        let (ladder, _) = Ladder::start(template(), refused());
+        let mut ladder = ladder.keeping();
+        assert!(matches!(
+            ladder.initialized(&offer("2025-11-25"), Some(SESSION)),
+            Next::Send(_)
+        ));
+        assert!(ladder.notified(status, body).is_none());
+        assert!(ladder.kept().is_none());
+        assert_eq!(ladder.rung(), Rung::Failed);
+        assert!(
+            ladder.notified(202, &[]).is_none(),
+            "a later end cannot send a call"
+        );
+    }
+}
+
+#[test]
 fn a_member_that_issues_no_session_needs_no_delete() {
     let (mut ladder, _) = Ladder::start(template(), refused());
     ladder.initialized(&offer("2025-11-25"), None);
-    let call = ladder.notified().expect("the call");
+    let call = ladder.notified(202, &[]).expect("the call");
     assert_eq!(field(&call.call, "mcp-session-id"), None);
+    let followup = ladder
+        .lower_idless(&template())
+        .expect("the verified dialect");
+    assert_eq!(field(&followup, "mcp-session-id"), None);
+    assert_eq!(field(&followup, "mcp-protocol-version"), Some("2025-11-25"));
+    assert_eq!(field(&followup, "mcp-method"), None);
     let answer = offer("2025-11-25");
     assert_eq!(ladder.called(answer.clone()), Next::Settle(answer));
 }
@@ -296,7 +329,7 @@ fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
         "nothing is kept before the member offered a session"
     );
     ladder.initialized(&offer("2025-11-25"), Some(SESSION));
-    ladder.notified().expect("the call");
+    ladder.notified(202, &[]).expect("the call");
     assert_eq!(ladder.called(answered()), Next::Settle(answered()));
     assert_eq!(ladder.kept(), Some((Revision::R2025_11_25, SESSION)));
 
@@ -310,7 +343,7 @@ fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
     let (ladder, _) = Ladder::start(template(), refused());
     let mut ladder = ladder.keeping();
     ladder.initialized(&offer("2025-11-25"), None);
-    ladder.notified().expect("the call");
+    ladder.notified(202, &[]).expect("the call");
     ladder.called(answered());
     assert_eq!(ladder.kept(), None);
 }

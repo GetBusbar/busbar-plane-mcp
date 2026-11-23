@@ -1729,11 +1729,19 @@ impl Mcp {
             crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor);
             return self.channel_write(out, &page.body, plane::MSG_TEXT | plane::MSG_ASK);
         }
+        Self::listing_http_page(s, cursor, out)
+    }
+
+    fn listing_http_page(s: &mut Call, cursor: &str, out: &mut impl Writer) -> Result<(), Fail> {
         let id = s.pages.next_id();
         let mut page = crate::client::jsonrpc::OutboundRequest::default();
         crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
-        // A member listing's further page rides the session its climb negotiated; a look's is placed below.
-        if let Some(climb) = s.ladder.as_ref().filter(|_| !Self::looking(s)) {
+        // The negotiated dialect remains in force even if the member did not issue a session ID.
+        let climb = s
+            .ladder
+            .as_ref()
+            .filter(|climb| climb.rung() == crate::ladder::Rung::Calling);
+        if let Some(climb) = climb {
             page = climb.lower(page);
         }
         // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
@@ -1751,18 +1759,18 @@ impl Mcp {
         // A look's page goes where its first page came to: on the `2024-11-05` stream the look holds, or in the
         // member session it opened (or rode); otherwise stateless, as it was asked.
         // A stream that ended while held carries nothing more: the page goes stateless, read as the first was.
-        let lowered = if !Self::looking(s) {
-            None
-        } else if let Some(link) = s.link.as_mut() {
+        let lowered = if let Some(link) = s.link.as_mut() {
             let carried = link.carry(&page, true);
             if carried.is_none() {
                 s.link = None;
             }
             carried
-        } else {
+        } else if climb.is_none() && Self::looking(s) {
             s.kept
                 .as_ref()
                 .map(|(revision, session)| crate::ladder::in_session(&page, *revision, session))
+        } else {
+            None
         };
         let page = lowered.as_ref().unwrap_or(&page);
         out.put_text(generic::H_METHOD, page.verb)?;
@@ -1817,6 +1825,13 @@ impl Mcp {
         // A look's session stays with the call it serves (the call follows in it); a member listing's is
         // released before its sighting is published.
         let looking = Self::looking(s);
+        if !looking {
+            if let Some(link) = s.link.as_mut().filter(|link| link.held()) {
+                wire::up_cut(out)?;
+                link.release();
+                return self.listing_done(s, sighting, out);
+            }
+        }
         if let Some(climb) = s
             .ladder
             .as_mut()
@@ -2210,6 +2225,14 @@ impl Mcp {
                 fresh.passed(look.at);
             }
         }
+        let template = if admitted.relay.is_none() {
+            s.ladder
+                .as_ref()
+                .and_then(|climb| climb.lower_idless(&template))
+                .unwrap_or(template)
+        } else {
+            template
+        };
         // The listing's exchanges are over: the call's own answer is read afresh. The look's ladder has done
         // its work (the session it came to is `kept`); only a `2024-11-05` stream it still holds goes on, for
         // the call to ride.
@@ -4645,3 +4668,119 @@ mod stdio_greeting_tests;
 #[cfg(test)]
 #[path = "tests/core_refusal_tests.rs"]
 mod core_refusal_tests;
+
+#[cfg(test)]
+mod listing_page_transport_tests {
+    use super::*;
+    use crate::ladder::{Answer, Ladder};
+    use busbar_plugin_abi::records::Reply;
+
+    fn listing() -> Call {
+        let mut s = Call::new(false, String::new());
+        s.listing_url = "/mcp".to_string();
+        let mut req = crate::client::jsonrpc::OutboundRequest::default();
+        crate::client::jsonrpc::tools_list(&mut req, "/mcp", admin::LISTING_ID, None);
+        let (ladder, _) = Ladder::start(
+            crate::ladder::posted(req),
+            Answer {
+                status: 405,
+                raw: Vec::new(),
+                sse: false,
+            },
+        );
+        s.ladder = Some(ladder);
+        s
+    }
+
+    fn receive_first_page(s: &mut Call) {
+        let page = json::json!({"jsonrpc":"2.0","id":admin::LISTING_ID,"result":{"tools":[],"nextCursor":"second"}});
+        assert!(
+            matches!(s.pages.take(200,&json::to_vec(&page).unwrap(),false,&Raw::of(&admin::LISTING_ID)),admin::Page::More(cursor) if cursor == "second")
+        );
+    }
+
+    #[test]
+    fn operator_pages_use_the_named_legacy_post_address_until_the_last_sighting() {
+        let mut s = listing();
+        s.probe = Some(ProbeJob {
+            name: "member".into(),
+            sight: true,
+            outcome: None,
+        });
+        Mcp::open_legacy_link(&mut s);
+        let link = s.link.as_mut().unwrap();
+        link.opened(200, true);
+        link.feed(b"event: endpoint\ndata: /messages?session=one\n\n");
+        let offered = json::json!({"jsonrpc":"2.0","id":crate::client::compat::INITIALIZE_ID,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"member","version":"1"}}});
+        link.feed(format!("data: {offered}\n\n").as_bytes());
+        link.posted(crate::ladder::exchange::INITIALIZED, 202);
+        let page = json::json!({"jsonrpc":"2.0","id":admin::LISTING_ID,"result":{"tools":[],"nextCursor":"second"}});
+        assert!(matches!(
+            link.feed(format!("data: {page}\n\n").as_bytes()),
+            crate::link::LinkStep::Settle(_)
+        ));
+        assert!(link.held());
+        receive_first_page(&mut s);
+        let mut out = Reply::new();
+        Mcp::listing_http_page(&mut s, "second", &mut out).unwrap();
+        let path = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == generic::H_PATH)
+            .unwrap();
+        assert_eq!(path.text().unwrap(), "/messages?session=one");
+        let id = s.pages.next_id();
+        let final_page = json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}});
+        let link = s.link.as_mut().unwrap();
+        let crate::link::LinkStep::Settle(answer) =
+            link.feed(format!("data: {final_page}\n\n").as_bytes())
+        else {
+            panic!("second page")
+        };
+        assert!(matches!(
+            s.pages
+                .take(answer.status, &answer.raw, answer.sse, &Raw::of(&id)),
+            admin::Page::Done(Sighting::Seen(_))
+        ));
+        link.release();
+        assert!(matches!(
+            link.posted(LOOK_PAGES, 202),
+            crate::link::LinkStep::Wait
+        ));
+        assert!(link.over());
+    }
+
+    #[test]
+    fn verification_pages_keep_the_offered_revision_without_a_session_id() {
+        let mut s = listing();
+        s.look = Some(Look {
+            server: "member".into(),
+            tool: "read".into(),
+            step: LookStep::Listing,
+            base: String::new(),
+            at: 0,
+        });
+        let climb = s.ladder.as_mut().unwrap();
+        let offer = json::json!({"jsonrpc":"2.0","id":crate::client::compat::INITIALIZE_ID,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"member","version":"1"}}});
+        let answer = Answer {
+            status: 200,
+            raw: json::to_vec(&offer).unwrap(),
+            sse: false,
+        };
+        climb.initialized(&answer, None);
+        assert!(climb.notified(202, &[]).is_some());
+        receive_first_page(&mut s);
+        let mut out = Reply::new();
+        Mcp::listing_http_page(&mut s, "second", &mut out).unwrap();
+        let fields: Vec<_> = Records::new(out.as_bytes())
+            .flatten()
+            .filter(|r| r.tag == generic::PAIR)
+            .map(|r| r.pair().unwrap())
+            .collect();
+        assert!(fields.iter().any(|(name, value)| name
+            .eq_ignore_ascii_case("mcp-protocol-version")
+            && *value == b"2025-11-25"));
+        assert!(!fields
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id")));
+    }
+}
