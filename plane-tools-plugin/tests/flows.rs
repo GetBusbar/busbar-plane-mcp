@@ -28,7 +28,6 @@ use busbar_plugin_abi::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Records, Reply, Writer,
 };
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
-use busbar_plugin_abi::vocab::route1;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
@@ -37,10 +36,6 @@ use busbar_ports::codec::plane::{
 };
 use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
 use busbar_ports::{FactRef, PortError};
-
-/// What core writes in `PlaneReq.auth` for a verified holder on a data route: the mask its caller class
-/// stands for (`route1::caller_mask`, the one class-to-mask rule; the plane states classes, never a mask).
-const HOLDER_MASK: u32 = route1::caller_mask(p::CALLER_HOLDER, 0);
 
 /// `describe::id` (the ids `PlaneReq.route` carries): the endpoint and the process's line carrier.
 const ROUTE_MCP: u32 = 2;
@@ -189,8 +184,6 @@ impl Told {
                 item.map(|(name, _)| name.to_owned()),
             )),
             PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
-            // A caller's upstream connection is core's: a plane that states CONNECT fails every flow.
-            PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
             PlaneOut::UpNew { exchange, .. } => self.exchanges.push(exchange),
             PlaneOut::Detach { .. } => self.detached = true,
             PlaneOut::WakeAt(_) => self.woken = true,
@@ -204,9 +197,9 @@ impl Told {
                 .audits
                 .push((verdict, action.to_owned(), resource.to_owned())),
             PlaneOut::Emit { carrier, bytes } => self.emitted.push((carrier, bytes.to_vec())),
-            // Nor does it ask core for a credential, in the retired form (MINT) or its 1.6 successor
-            // (I_ISSUE_FOR_RESOURCE): the MCP plane issues nothing, so either fails every case.
-            PlaneOut::Mint { .. } => self.unserved.push("MINT"),
+            // A caller's upstream connection is core's (the plane only renders RF_CONNECT_URL), and the retired
+            // CONNECT and MINT no longer exist (the loader refuses them). The MCP plane issues no credential either:
+            // a plane that asks core to issue one (I_ISSUE_FOR_RESOURCE) fails every case.
             PlaneOut::IssueForResource { .. } => self.unserved.push("I_ISSUE_FOR_RESOURCE"),
             PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Channel { exchange, .. } => self.channel = Some(exchange),
@@ -618,7 +611,7 @@ impl Flight {
         let req = PlaneIn {
             route,
             flags: 0,
-            auth: HOLDER_MASK,
+            auth: p::CALLER_HOLDER,
             method: "POST",
             path: "/mcp",
             query: "",
@@ -2530,7 +2523,7 @@ fn output_gate_tool_result_is_stated() {
     let req = PlaneIn {
         route: ROUTE_MCP,
         flags: p::RQ_OUTPUT,
-        auth: HOLDER_MASK,
+        auth: p::CALLER_HOLDER,
         method: "POST",
         path: "/mcp",
         query: "",
@@ -2621,7 +2614,7 @@ fn output_gate_input_required_cannot_emit_on_the_carrier() {
     let req = PlaneIn {
         route: ROUTE_LINE,
         flags: p::RQ_OUTPUT,
-        auth: HOLDER_MASK,
+        auth: p::CALLER_HOLDER,
         method: "POST",
         path: "/mcp",
         query: "",
@@ -2664,7 +2657,7 @@ fn output_gate_sse_refusal_ends_stream_and_ignores_late_result() {
     let req = PlaneIn {
         route: ROUTE_MCP,
         flags: p::RQ_OUTPUT,
-        auth: HOLDER_MASK,
+        auth: p::CALLER_HOLDER,
         method: "POST",
         path: "/mcp",
         query: "",
@@ -2723,7 +2716,7 @@ fn output_gate_channel_refusal_ignores_late_result() {
     let req = PlaneIn {
         route: ROUTE_MCP,
         flags: p::RQ_OUTPUT,
-        auth: HOLDER_MASK,
+        auth: p::CALLER_HOLDER,
         method: "POST",
         path: "/mcp",
         query: "",
