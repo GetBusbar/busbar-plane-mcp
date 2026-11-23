@@ -284,29 +284,51 @@ fn scalar_ui_with_legacy_alias_is_refused_without_indexing_it() {
     }
 }
 
+/// The plane's own Apps approval rules, over the registration as core hands it (format 2: core owns the
+/// url, the connection's consent metadata and the item approvals, so the entry reads `core_upstream` and
+/// carries no `oauth:`). A legacy 1.5.5 section is not the place to prove the hash rule: core's one-time
+/// conversion moves every `tools_allow.*.schema_hash` into core's `trust:` (or drops it at an unpinned
+/// registration) before the plane reads it, so a legacy hash never reaches this check through it.
 #[test]
 fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy() {
+    fn plane(cfg: &Value) -> Result<crate::tools_config::ToolsCfg, String> {
+        let text = busbar_contract::json::to_vec(cfg).map_err(|e| e.to_string())?;
+        busbar_contract::json::parse_foreign::<crate::tools_config::ToolsCfg>(&text)
+            .map_err(|e| e.to_string())
+    }
     let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
     let schema = json!({"type":"object"});
     let hash = digest("refresh", "", &schema, Some(&meta), false).unwrap();
     let cfg = json!({"s":{
-        "url":"https://upstream.test/mcp", "pin":{"mechanism":"unpinned"}, "upstream_credentials":"connection",
-        "oauth":{"issuer":"https://issuer.test", "resource":"https://upstream.test/mcp", "client_id":"public", "redirect_uri":"https://client.test/cb", "authorization_endpoint":"https://issuer.test/authorize", "token_endpoint":"https://issuer.test/token"},
+        "core_upstream": true, "pin":{"mechanism":"unpinned"}, "upstream_credentials":"connection",
         "apps":{"enabled":true,"resources":{ORIGINAL:{"ui":{}}}},
         "tools_allow":{"refresh":{"schema_hash":hash,"input_schema":schema,"meta":meta}}
     }});
-    assert!(crate::tests::core_migration::grammar(&cfg).is_ok());
+    let read = plane(&cfg);
+    assert!(read.is_ok(), "{read:?}");
     let mut legacy_hash = cfg.clone();
     legacy_hash["s"]["tools_allow"]["refresh"]["schema_hash"] = busbar_contract::json::Value::from(
         crate::trust::tool_digest("refresh", "", &schema).as_str(),
     );
-    assert!(crate::tests::core_migration::grammar(&legacy_hash).is_err());
+    let refused = plane(&legacy_hash).expect_err("a pre-Apps digest is no Apps approval");
+    assert!(
+        refused.contains("Apps approval requires the versioned definition and metadata digest"),
+        "{refused}"
+    );
     let mut no_policy = cfg.clone();
     no_policy["s"]["apps"]["resources"] = json!({});
-    assert!(crate::tests::core_migration::grammar(&no_policy).is_err());
+    let refused = plane(&no_policy).expect_err("a UI resource needs its policy");
+    assert!(
+        refused.contains("UI resource requires an apps.resources policy"),
+        "{refused}"
+    );
     let mut disabled = cfg;
     disabled["s"]["apps"]["enabled"] = false.into();
-    assert!(crate::tests::core_migration::grammar(&disabled).is_err());
+    let refused = plane(&disabled).expect_err("UI metadata needs Apps enabled");
+    assert!(
+        refused.contains("UI metadata requires apps.enabled"),
+        "{refused}"
+    );
 }
 
 #[test]
