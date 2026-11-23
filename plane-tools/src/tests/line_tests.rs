@@ -82,6 +82,28 @@ fn an_ask_id_requires_the_minted_decimal_spelling() {
 }
 
 #[test]
+fn cancellation_requires_a_notification_with_a_request_id() {
+    let notification = json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": "call-1" }
+    });
+    assert_eq!(cancelled(&notification), Some(json!("call-1")));
+
+    for (key, invalid) in [
+        ("jsonrpc", json!("1.0")),
+        ("id", json!(7)),
+        ("id", json!(null)),
+        ("params", json!([])),
+        ("params", json!({})),
+        ("params", json!({ "requestId": null })),
+    ] {
+        let mut message = notification.clone();
+        message[key] = invalid;
+        assert_eq!(cancelled(&message), None, "{message}");
+    }
+}
+
+#[test]
 fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_the_state() {
     let original = json!({
         "jsonrpc": "2.0", "id": "call-0", "method": "prompts/get",
