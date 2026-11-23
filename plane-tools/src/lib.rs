@@ -791,47 +791,51 @@ pub struct Mcp {
     carriers: carrier::Carriers,
     /// The held streams of each owner (a session's GET, the legacy stream, an HTTP listen).
     streams: std::sync::Arc<stream_quota::Streams>,
-    /// Each registration's verify-on-call clock: how long one verification of its live tool list is reused,
-    /// and when this instance last verified it.
+    /// One reusable tool verification per HTTP member with a deployment-owned credential.
     pub(crate) freshness: std::collections::BTreeMap<String, Freshness>,
 }
 
-/// One registration's verify-on-call clock (docs/mcp.md: verify-on-call is bounded by `verify_ttl`).
+#[derive(Debug, Default)]
+struct RecentObservation {
+    generation: u64,
+    /// Only the tool whose digest core served may reuse this observation.
+    verified: Option<(String, [u8; 32], u64)>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Freshness {
-    /// `verify_ttl` in nanoseconds; 0 = the server's tool list is looked at before every call.
     ttl_ns: u64,
-    /// The wall reading (`h.now_ns`) of the call whose look last verified the server and was served by the
-    /// trust book; 0 = never (a reading of 0 is a failed clock read and is never recorded).
-    verified: std::sync::atomic::AtomicU64,
+    observation: std::sync::Mutex<RecentObservation>,
 }
 
 impl Freshness {
-    fn of(def: &tools_config::McpServerDefCfg) -> Freshness {
-        // A `verify_ttl:` that is not a duration was refused when the section was read; were one to reach here,
-        // zero (look before every call) is the strict reading.
-        let ttl_ms = def.verify_ttl_ms().unwrap_or(0);
-        Freshness {
-            ttl_ns: ttl_ms.saturating_mul(1_000_000),
-            verified: std::sync::atomic::AtomicU64::new(0),
+    fn of(def: &tools_config::McpServerDefCfg) -> Self {
+        Self {
+            ttl_ns: def.verify_ttl_ms().unwrap_or(0).saturating_mul(1_000_000),
+            observation: std::sync::Mutex::default(),
         }
     }
 
-    /// Whether a call at the reading `now` must look at the server's live tool list before it goes out:
-    /// `verify_ttl` 0, never verified, a verification at least `verify_ttl` old, or a clock that failed (0)
-    /// or moved backwards since.
-    pub(crate) fn due(&self, now: u64) -> bool {
-        let last = self.verified.load(std::sync::atomic::Ordering::Acquire);
-        self.ttl_ns == 0 || now == 0 || last == 0 || now < last || now - last >= self.ttl_ns
+    /// Retire the previous observation, including any serving verdict still outstanding for it.
+    fn invalidate(&self) -> Option<u64> {
+        let mut observation = self.observation.lock().ok()?;
+        observation.verified = None;
+        observation.generation = observation.generation.saturating_add(1);
+        (observation.generation < u64::MAX && self.ttl_ns != 0).then_some(observation.generation)
     }
 
-    /// A look taken at the reading `at` verified the server and the trust book served the call on it: later
-    /// calls reuse it while it is younger than `verify_ttl`. A failed clock read (0) records nothing.
-    pub(crate) fn passed(&self, at: u64) {
-        if at != 0 {
-            self.verified
-                .fetch_max(at, std::sync::atomic::Ordering::AcqRel);
+    fn passed(&self, generation: u64, tool: &str, digest: [u8; 32], at: u64) {
+        if let Ok(mut observation) = self.observation.lock() {
+            if observation.generation == generation && at != 0 {
+                observation.verified = Some((crate::cold::text(tool), digest, at));
+            }
         }
+    }
+
+    fn digest(&self, tool: &str, now: u64) -> Option<[u8; 32]> {
+        let observation = self.observation.lock().ok()?;
+        let (name, digest, at) = observation.verified.as_ref()?;
+        (name == tool && now.checked_sub(*at)? < self.ttl_ns).then_some(*digest)
     }
 }
 
@@ -860,6 +864,15 @@ impl Open for Mcp {
             .section
             .servers
             .iter()
+            .filter(|(name, def)| {
+                def.transport != Some(tools_config::ServerTransport::Stdio)
+                    && !def.exchanges_token
+                    && settled
+                        .section
+                        .effective_upstream_credentials(name)
+                        .unwrap_or_default()
+                        == busbar_contract::config::UpstreamCreds::Own
+            })
             .map(|(name, def)| (name.clone(), Freshness::of(def)))
             .collect();
         Ok(Mcp {

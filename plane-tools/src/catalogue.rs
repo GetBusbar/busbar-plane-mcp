@@ -7,12 +7,13 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{json, JsonValueMutTrait as _, Map, Value};
+use busbar_contract::json::{json, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value};
 use serde::Serialize;
 
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 
+use crate::revision::Revision;
 use crate::sanitize::normalise;
 use crate::tools_config::{namespaced, AskRoundCfg, PromptMessageCfg, TaskSupport, ToolsCfg};
 
@@ -38,9 +39,10 @@ pub struct ToolEntry {
     /// Set once, when the catalogue is built: the argument guard's plan ([`Self::schema_plan`])
     /// is derived from it for the generation.
     pub(crate) input_schema: Option<Value>,
-    /// The input schema as written (a seam of the swap, lane D): what the argument guard and the
-    /// parameter annotations read without a tree.
+    /// The configured bytes retained by the v1 parked-task binding and parameter annotations.
     pub(crate) input_raw: Option<crate::raw::Raw>,
+    /// The guard's bytes when the configured schema omitted its root type.
+    normalized_input_raw: Option<crate::raw::Raw>,
     pub(crate) output_schema: Option<Value>,
     /// The argument guard's plan of the input schema, built on the tool's first call and shared
     /// by every copy of the entry for its generation.
@@ -344,6 +346,16 @@ impl Catalogue {
                     .publish_as
                     .clone()
                     .unwrap_or_else(|| namespaced(id, tool));
+                // Approval hashes use the configured definition. Only the published and guarded
+                // schema gains the object type implicit in MCP tool arguments.
+                let mut input_schema = allow.input_schema.clone();
+                let normalized_input_raw = input_schema.as_mut().and_then(|schema| {
+                    if schema.get("type").is_some() {
+                        return None;
+                    }
+                    schema.as_object_mut()?.insert("type", "object");
+                    Some(crate::raw::Raw::of(schema))
+                });
                 catalogue.tools.insert(
                     published.clone(),
                     std::sync::Arc::new(ToolEntry {
@@ -353,8 +365,9 @@ impl Catalogue {
                         namespaced: std::sync::Arc::from(published),
                         schema_hash: approved_hash(allow.schema_hash.as_deref()),
                         description: allow.description.clone(),
-                        input_schema: allow.input_schema.clone(),
                         input_raw: allow.input_schema.as_ref().map(crate::raw::Raw::of),
+                        normalized_input_raw,
+                        input_schema,
                         output_schema: allow.output_schema.clone(),
                         ask_caller: allow.ask_caller.clone(),
                         task_support: allow.task_support,
@@ -548,7 +561,7 @@ impl Catalogue {
         admit: &impl Fn(&str, &str) -> bool,
         hidden: impl Fn(&ToolEntry) -> bool,
     ) -> Vec<u8> {
-        self.tools_list_seen(id, admit, hidden, |_| false)
+        self.tools_list_seen(id, Revision::R2026_07_28, admit, hidden, |_| false)
     }
 
     /// `tools/list` for a caller whose host renders MCP Apps: a tool whose UI metadata makes it visible to the
@@ -558,6 +571,7 @@ impl Catalogue {
     pub fn tools_list_seen(
         &self,
         id: &impl Serialize,
+        revision: Revision,
         admit: &impl Fn(&str, &str) -> bool,
         hidden: impl Fn(&ToolEntry) -> bool,
         app_sees: impl Fn(&ToolEntry) -> bool,
@@ -566,7 +580,7 @@ impl Catalogue {
             .tools_for(admit)
             .into_iter()
             .filter(|tool| !hidden(tool) && tool.visible_to(&app_sees));
-        listing(id, "tools", tools.map(ToolEntry::render))
+        listing(id, "tools", tools.map(|tool| tool.render(revision)))
     }
 
     /// `prompts/list`.
@@ -604,14 +618,39 @@ impl Catalogue {
     }
 }
 
+/// Session revisions require each member of the root `properties` map to be an object.
+fn listed_schema(mut schema: Value, revision: Revision) -> Value {
+    if revision.has_sessions() {
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            for (_, property) in properties.iter_mut() {
+                if let Some(accepts) = property.as_bool() {
+                    *property = if accepts {
+                        json!({})
+                    } else {
+                        json!({"not": {}})
+                    };
+                }
+            }
+        }
+    }
+    schema
+}
+
 impl ToolEntry {
-    /// The pinned schema the argument guard walks a call's arguments against, as written: the
-    /// approved input schema, else an undeclared tool's `{"type":"object"}`.
+    /// The input schema written into v1 operator contracts, including the historical absent default.
     #[must_use]
-    pub(crate) fn guarded_schema(&self) -> &[u8] {
+    pub(crate) fn configured_schema(&self) -> &[u8] {
         self.input_raw
             .as_ref()
             .map_or(UNDECLARED_SCHEMA, crate::raw::Raw::as_bytes)
+    }
+
+    /// The published input schema used to plan and run the argument guard.
+    #[must_use]
+    pub(crate) fn guarded_schema(&self) -> &[u8] {
+        self.normalized_input_raw
+            .as_ref()
+            .map_or_else(|| self.configured_schema(), crate::raw::Raw::as_bytes)
     }
 
     /// The argument guard's plan of [`Self::guarded_schema`], built once for the generation.
@@ -624,7 +663,7 @@ impl ToolEntry {
 
     /// The entry as `tools/list` writes it.
     #[must_use]
-    pub fn render(&self) -> Value {
+    pub fn render(&self, revision: Revision) -> Value {
         let mut obj = Map::new();
         obj.insert("name", &*self.namespaced);
         if let Some(d) = self.description.as_deref().map(normalise) {
@@ -632,12 +671,21 @@ impl ToolEntry {
         }
         obj.insert(
             "inputSchema",
-            self.input_schema
-                .clone()
-                .unwrap_or_else(|| json!({ "type": "object" })),
+            listed_schema(
+                self.input_schema
+                    .clone()
+                    .unwrap_or_else(|| json!({ "type": "object" })),
+                revision,
+            ),
         );
-        if let Some(s) = &self.output_schema {
-            obj.insert("outputSchema", s.clone());
+        if let Some(schema) = self.output_schema.as_ref().filter(|schema| match revision {
+            Revision::R2024_11_05 => false,
+            Revision::R2025_06_18 | Revision::R2025_11_25 => {
+                schema.get("type").and_then(Value::as_str) == Some("object")
+            }
+            Revision::R2026_07_28 => true,
+        }) {
+            obj.insert("outputSchema", listed_schema(schema.clone(), revision));
         }
         if let Some(meta) = &self.meta {
             obj.insert("_meta", meta.clone());

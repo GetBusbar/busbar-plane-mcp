@@ -76,6 +76,9 @@
 //! `busbar-plugin-test/tests/c_stdio_respawn.rs` `a_stdio_child_backs_off_then_trips`. The plane's half is here:
 //! [`c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_json_on_stdin`].
 
+#[path = "support/live_catalogue.rs"]
+mod live_catalogue;
+
 use busbar_contract::json::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -726,20 +729,7 @@ impl Flight {
         if !channel && sends_method(&told, "tools/list") {
             let member = self.told.member.as_deref().expect("FORWARD named a member");
             let config = if member == "web" { CONNECTION } else { CONFIG };
-            let config: Value = busbar_contract::json::parse(config).expect("the visible fixture");
-            let allowed = config["servers"][member]["tools_allow"]
-                .as_object()
-                .expect("registered tools");
-            let tools: Vec<Value> = allowed.iter().map(|(name, def)| json!({
-                "name": name,
-                "inputSchema": def.get("input_schema").cloned().unwrap_or_else(|| json!({"type":"object"}))
-            })).collect();
-            let request: Value =
-                busbar_contract::json::parse(&told.up_bodies[0]).expect("the list request");
-            let listed = busbar_contract::json::to_vec(
-                &json!({"jsonrpc":"2.0", "id":request["id"], "result":{"tools":tools}}),
-            )
-            .expect("the live list");
+            let listed = live_catalogue::listed(config, member, &told.up_bodies[0]);
             let exchange = told.http_exchange.unwrap_or(0);
             if member == "ex" {
                 assert_eq!(

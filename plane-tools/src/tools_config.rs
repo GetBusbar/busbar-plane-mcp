@@ -6,7 +6,7 @@
 //! `upstream_credentials` are reserved at the section level as on every plane. A published wire
 //! name resolves to exactly one `(server, tool)`, enforced by [`validate_published_names`].
 
-use busbar_contract::json::{json, Value};
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 use busbar_contract::{config::UpstreamCreds, section::split_section};
 
 use serde::{Deserialize, Serialize};
@@ -188,7 +188,7 @@ pub struct ToolAllowCfg {
     /// The description busbar publishes; never an input to routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// The tool's JSON Schema, echoed verbatim in `tools/list`. Opaque to busbar.
+    /// The approved input JSON Schema. A missing root type becomes `object` in the catalogue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
     /// The tool's OUTPUT JSON Schema, published as `outputSchema`; the operator's, never the
@@ -1055,6 +1055,59 @@ fn validate_local_program(at: &str, def: &McpServerDefCfg) -> Result<(), String>
     Ok(())
 }
 
+/// The JSON Schema `type` keyword is a primitive type name or a nonempty set of them.
+fn schema_types_valid(value: &Value) -> bool {
+    let type_name = |v: &Value| {
+        matches!(
+            v.as_str(),
+            Some("null" | "boolean" | "object" | "array" | "number" | "string" | "integer")
+        )
+    };
+    if type_name(value) {
+        return true;
+    }
+    let Some(types) = value.as_array() else {
+        return false;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    !types.is_empty()
+        && types
+            .iter()
+            .all(|item| type_name(item) && seen.insert(item.as_str()))
+}
+
+/// The root fields MCP tool schemas expose across revisions. Subschemas and extension keywords
+/// remain the operator's. The optional settings fields already decode JSON null as absent.
+fn validate_tool_schema(schema: &Value) -> Result<(), &'static str> {
+    if !schema.is_object() {
+        return Err("expected a JSON Schema object");
+    }
+    if schema.get("type").is_some_and(|t| !schema_types_valid(t)) {
+        return Err(
+            "`type` must name a JSON Schema type or a nonempty array of distinct type names",
+        );
+    }
+    if schema.get("$schema").is_some_and(|v| !v.is_str()) {
+        return Err("`$schema` must be a string");
+    }
+    if schema.get("properties").is_some_and(|props| {
+        props.as_object().is_none_or(|obj| {
+            obj.iter()
+                .any(|(_, prop)| !prop.is_object() && !prop.is_boolean())
+        })
+    }) {
+        return Err("`properties` must map names to object or boolean schemas");
+    }
+    if schema.get("required").is_some_and(|required| {
+        required
+            .as_array()
+            .is_none_or(|a| a.iter().any(|item| !item.is_str()))
+    }) {
+        return Err("`required` must be an array of strings");
+    }
+    Ok(())
+}
+
 /// THE VALUE-LEVEL RULES for one `tools:` entry, run at boot and by the admin write path alike.
 pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> {
     let at = format!("`tools.{name}`");
@@ -1110,6 +1163,23 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
     }
 
     for (tool, allow) in &def.tools_allow {
+        if let Some(schema) = &allow.input_schema {
+            validate_tool_schema(schema)
+                .and_then(|()| {
+                    if schema
+                        .get("type")
+                        .is_some_and(|t| t.as_str() != Some("object"))
+                    {
+                        return Err("the root `type` must be `object`");
+                    }
+                    crate::adapt::validate_param_annotations(Some(&crate::raw::Raw::of(schema)))
+                })
+                .map_err(|reason| format!("{at}: `tools_allow.{tool}.input_schema`: {reason}"))?;
+        }
+        if let Some(schema) = &allow.output_schema {
+            validate_tool_schema(schema)
+                .map_err(|reason| format!("{at}: `tools_allow.{tool}.output_schema`: {reason}"))?;
+        }
         if let Some(ui) =
             crate::apps::tool_meta(allow.meta.as_ref(), def.apps.allow_legacy_resource_meta)?
         {
@@ -1137,10 +1207,6 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
                     ));
                 }
             }
-        }
-        if let Some(schema) = &allow.input_schema {
-            crate::adapt::validate_param_annotations(Some(&crate::raw::Raw::of(schema)))
-                .map_err(|reason| format!("{at}: `tools_allow.{tool}.input_schema`: {reason}"))?;
         }
         validate_capability_name(&at, TOOL_APPROVALS_KEY, tool)?;
         crate::identity::ToolKey::new(id.clone(), tool)

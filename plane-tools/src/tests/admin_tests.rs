@@ -101,6 +101,7 @@ fn a_digest_is_its_sha256_hex_and_nothing_else() {
     );
     assert_eq!(digest_bytes("sha256:abcd"), None);
     assert_eq!(digest_bytes(&format!("sha256:{}", "zz".repeat(32))), None);
+    assert_eq!(digest_bytes(&format!("sha256:+f{}", "aa".repeat(31))), None);
 }
 
 #[test]

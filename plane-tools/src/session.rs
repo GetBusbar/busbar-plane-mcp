@@ -74,7 +74,7 @@ mod streams;
 /// How long busbar's own ask state lives (`ask/<id>`).
 const ASK_TTL_S: u64 = crate::ask::DEFAULT_TTL_SECS;
 /// The most of a member's answer the plane holds.
-const ANSWER_MAX: usize = 16 * 1024 * 1024;
+pub(crate) const ANSWER_MAX: usize = 16 * 1024 * 1024;
 /// The most a client message may be.
 const BODY_MAX: usize = 4 * 1024 * 1024;
 /// A destination longer than this is refused unjudged (core's JUDGE bound is 2,048 bytes).
@@ -370,8 +370,8 @@ struct ProbeJob {
 /// rung of the session ladder and no exchange of the `2024-11-05` link is numbered this high.
 const LOOK_CALL: u32 = 0x100;
 const LOOK_PAGES: u32 = 0x101;
-/// The check number of the trust book's word on the tool a look just sighted (no admission check is this high).
-const LOOK_CHECK: u32 = 0xFFFF_FF00;
+/// Check numbers for freshly observed tool digests start above ordinary admission checks.
+const LOOK_CHECK_BASE: u32 = 0x8000_0000;
 
 /// Where a look at a call's server stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,8 +382,7 @@ enum LookStep {
     Listing,
     /// The listing is sighted and TRUST(TRUST_SERVES) is stated: the trust book's word is owed.
     Judging,
-    /// The trust book serves the tool just sighted: the call went out on [`LOOK_CALL`]. A later attempt of
-    /// the same call sends it as its exchange 0 (the verification is fresh within the call).
+    /// The trust book served the observed tool. An HTTP attempt may reuse its current verified digest.
     Passed,
     /// The look ended without the call: the caller was answered.
     Done,
@@ -399,6 +398,8 @@ enum LookStep {
 struct Look {
     server: String,
     tool: String,
+    /// The complete HTTP observation this look may mark verified.
+    observation: Option<u64>,
     step: LookStep,
     /// The member's base path core's target named, kept for the call the look sends.
     base: String,
@@ -414,16 +415,6 @@ fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
     mcp.section.servers.contains_key(server)
 }
 
-/// Whether a call to `server` the trust book serves (`verdict`, `DISTRUST_NONE`) at the reading `now` must look
-/// at the server's live tool list first: its last verification by this instance is `verify_ttl` old or older,
-/// never happened, or cannot be compared with `now` (docs/mcp.md: within `verify_ttl` the last sighting is
-/// reused; a stale server is re-verified on the call that names it). A registration this instance does not hold
-/// is due.
-fn stale_before_call(mcp: &Mcp, server: &str, verdict: u64, now: u64) -> bool {
-    verdict == u64::from(plane::DISTRUST_NONE)
-        && mcp.freshness.get(server).is_none_or(|fresh| fresh.due(now))
-}
-
 /// One MCP request in flight (the session type of IF 6.5).
 #[derive(Debug)]
 pub struct Call {
@@ -436,6 +427,10 @@ pub struct Call {
     probe: Option<ProbeJob>,
     /// The look at the called server this call's attempt takes before the call goes out.
     look: Option<Look>,
+    /// Check numbers stay unique across attempts and re-admissions of this same session.
+    look_check: u32,
+    /// The digest this call asked core to judge, from a recent or freshly fetched listing.
+    checked_digest: Option<[u8; 32]>,
     /// The `ui://` read in flight.
     apps: Option<AppsJob>,
     /// Apps eligibility established by initialization of the admitted HTTP session.
@@ -515,7 +510,7 @@ pub struct Call {
     pub(crate) original: Option<crate::raw::Raw>,
     /// The live ask round this request is the retry of.
     pub(crate) live_round: u32,
-    /// The session revision the carrier negotiated, which this request's answer is lowered into.
+    /// The negotiated downstream revision for line and HTTP session requests.
     pub(crate) revision: Option<crate::revision::Revision>,
     /// The subscription this session is, on HTTP.
     pub(crate) listen: Option<crate::listen_flow::ListenCall>,
@@ -572,6 +567,8 @@ impl Call {
             apps_session: None,
             probe: None,
             look: None,
+            look_check: LOOK_CHECK_BASE,
+            checked_digest: None,
             roots_epoch: RootsEpoch::Missing,
             project: false,
             stage: Stage::Answered,
@@ -772,6 +769,7 @@ impl Call {
         self.judged.clear();
         self.admitted = None;
         self.look = None;
+        self.checked_digest = None;
     }
 
     fn clear_access_checks(&mut self) {
@@ -822,6 +820,9 @@ impl Call {
 
 /// Attach the session's exchange 1 to `member`'s stdio channel (one child per member).
 fn attach_channel(s: &mut Call, member: &str, out: &mut impl Writer) -> Result<(), Fail> {
+    if let Some(look) = s.look.as_mut().filter(|look| look.step != LookStep::Done) {
+        look.step = LookStep::Due;
+    }
     s.channel = Channel::Attaching;
     let mut tail = busbar_plugin_abi::records::Reply::new();
     tail.put_text(generic::TEXT, member)?;
@@ -1236,6 +1237,18 @@ impl Plane for Mcp {
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
+        // A retry or a delayed attempt may outlive the cached observation used at admission.
+        if let Some(look) = s.look.as_mut().filter(|look| look.step == LookStep::Passed) {
+            let now = h.now_ns();
+            let current = self
+                .freshness
+                .get(member)
+                .and_then(|fresh| fresh.digest(&look.tool, now));
+            if current.is_none() || current != s.checked_digest {
+                look.step = LookStep::Due;
+                look.at = now;
+            }
+        }
         // VERIFY-ON-CALL: a call admitted on a look lists its server's tools before anything of it is sent (an
         // attempt that starts again mid-look starts the look again).
         if let Some(look) = s.look.as_mut().filter(|look| {
@@ -1342,6 +1355,9 @@ impl Plane for Mcp {
         out.put_fact(plane::F_PROBE_OK, u64::from(outcome.seen().is_some()))?;
         if let (true, Some(observation)) = (probe.sight, outcome.seen()) {
             if let Some(catalogue) = admin::sight_catalogue(observation) {
+                if let Some(fresh) = self.freshness.get(&probe.name) {
+                    let _ = fresh.invalidate();
+                }
                 wire::sight(
                     out,
                     &probe.name,
@@ -2184,6 +2200,9 @@ impl Mcp {
         };
         let sighting = match sighting.seen().map(|o| (o, admin::sight_catalogue(o))) {
             Some((observation, Some(catalogue))) => {
+                if let Some(fresh) = self.freshness.get(&job.name) {
+                    let _ = fresh.invalidate();
+                }
                 wire::sight(out, &job.name, &catalogue, admin::sight_items(observation))?;
                 sighting
             }
@@ -2364,6 +2383,11 @@ impl Mcp {
         let Some(look) = s.look.as_mut() else {
             return Ok(());
         };
+        look.observation = self
+            .freshness
+            .get(&look.server)
+            .and_then(super::Freshness::invalidate);
+        s.checked_digest = None;
         let why = match sighting.seen().map(|o| (o, admin::sight_catalogue(o))) {
             Some((observation, Some(catalogue))) => {
                 wire::sight(
@@ -2372,9 +2396,18 @@ impl Mcp {
                     &catalogue,
                     admin::sight_items(observation),
                 )?;
-                wire::trust_serves(out, LOOK_CHECK, &look.server, &look.tool)?;
-                look.step = LookStep::Judging;
-                return Ok(());
+                if let Some(digest) = observation
+                    .capabilities
+                    .get(&look.tool)
+                    .and_then(|text| admin::digest_bytes(text))
+                {
+                    s.look_check = s.look_check.checked_add(1).ok_or_else(Fail::unsupported)?;
+                    s.checked_digest = Some(digest);
+                    wire::trust_serves(out, s.look_check, &look.server, &look.tool, Some(&digest))?;
+                    look.step = LookStep::Judging;
+                    return Ok(());
+                }
+                crate::cold::owned!("the called tool was absent from the completed live listing")
             }
             Some((_, None)) => crate::cold::owned!("a tool digest is not a sha256 digest"),
             None => match sighting {
@@ -2439,10 +2472,13 @@ impl Mcp {
         };
         if let Some(look) = s.look.as_mut() {
             look.step = LookStep::Passed;
-            // The book served the tool on the server's live tool list: later calls reuse this verification
-            // while it is younger than the server's `verify_ttl`.
-            if let Some(fresh) = self.freshness.get(&look.server) {
-                fresh.passed(look.at);
+            // Only the latest completed observation may supply the approved digest to later calls.
+            if let (Some(fresh), Some(observation), Some(digest)) = (
+                self.freshness.get(&look.server),
+                look.observation,
+                s.checked_digest,
+            ) {
+                fresh.passed(observation, &look.tool, digest, look.at);
             }
         }
         let template = if admitted.relay.is_none() {
@@ -2573,7 +2609,17 @@ impl Mcp {
                     call.ask_grant(out, SCOPE_TOOL, crate::tool_scope::ALL_ITEMS)?;
                 }
                 let check = u32::try_from(call.trusts.len()).map_err(|_| Fail::unsupported())?;
-                wire::trust_serves(out, check, &entry.server, &entry.tool)?;
+                call.checked_digest = self
+                    .freshness
+                    .get(&*entry.server)
+                    .and_then(|fresh| fresh.digest(&entry.tool, call.wall_ns));
+                wire::trust_serves(
+                    out,
+                    check,
+                    &entry.server,
+                    &entry.tool,
+                    call.checked_digest.as_ref(),
+                )?;
                 call.trusts
                     .push((entry.server.to_string(), entry.tool.clone()));
                 call.waiting |= wait::TRUST;
@@ -2703,20 +2749,13 @@ impl Mcp {
                 self.stream_piece(h, s, flags, bytes, out)
             };
         }
-        // The trust book's word on the tool a look just sighted.
-        if flags & plane::P_TRUST != 0
-            && s.look
-                .as_ref()
-                .is_some_and(|look| look.step == LookStep::Judging)
-        {
-            if let Some((verdict, _)) = admin::read_state(bytes, LOOK_CHECK) {
-                return self.look_judged(h, s, verdict, out);
-            }
-        }
         if s.stage == Stage::Session {
             return self.session_core(h, s, flags, committed.map(|done| done.outcome), bytes, out);
         }
         if flags & plane::P_EXHAUSTED != 0 {
+            if let Some(look) = s.look.as_mut() {
+                look.step = LookStep::Done;
+            }
             let server = s
                 .admitted
                 .as_ref()
@@ -2727,6 +2766,26 @@ impl Mcp {
             };
             let refusal = crate::call::exhausted(bytes, server.as_deref(), id);
             return s.refuse(out, &refusal);
+        }
+        // A verification answer belongs to one session-wide check and one active look. Obsolete
+        // answers must not complete the ordinary trust read of a subsequent task admission.
+        if flags & plane::P_TRUST != 0 && s.look_check > LOOK_CHECK_BASE {
+            if !s.failed
+                && s.look
+                    .as_ref()
+                    .is_some_and(|look| look.step == LookStep::Judging)
+            {
+                if let Some((verdict, _)) = admin::read_state(bytes, s.look_check) {
+                    return self.look_judged(h, s, verdict, out);
+                }
+            }
+            // This session requests its called tool's ordinary admission at check zero.
+            if admin::read_state(bytes, 0).is_none() {
+                flags &= !plane::P_TRUST;
+                if flags == 0 {
+                    return Ok(());
+                }
+            }
         }
         if s.apps.is_some() && s.stage != Stage::AppsMap {
             return self.apps_core(h, s, flags, bytes, out);
@@ -2981,7 +3040,7 @@ impl Mcp {
         let requested = (|| {
             s.ask_grant_at(out, SCOPE, &entry.server, start)?;
             s.ask_grant_at(out, SCOPE_TOOL, &entry.namespaced, start)?;
-            wire::trust_serves(out, start, &entry.server, &entry.tool)
+            wire::trust_serves(out, start, &entry.server, &entry.tool, None)
         })();
         if let Err(error) = requested {
             s.close_apps();
@@ -3324,6 +3383,7 @@ impl Mcp {
             };
             let answered = answer(
                 &disposition,
+                s.revision.unwrap_or(crate::revision::Revision::R2026_07_28),
                 s.params.as_ref(),
                 &self.catalogue,
                 &admit,
@@ -3413,13 +3473,21 @@ impl Mcp {
                 .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                 .copied()
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
-            let due = verdict == u64::from(plane::DISTRUST_UNSIGHTED)
-                || stale_before_call(self, &entry.server, verdict, looked_at);
-            if due && looks_before_call(self, &entry.server) {
+            let served = verdict == u64::from(plane::DISTRUST_NONE);
+            if (served || verdict == u64::from(plane::DISTRUST_UNSIGHTED))
+                && looks_before_call(self, &entry.server)
+            {
+                // Dispatch rechecks freshness after this cached digest's serving answer.
+                let cached = served && s.checked_digest.is_some();
                 looked = Some(Look {
                     server: entry.server.to_string(),
                     tool: entry.tool.clone(),
-                    step: LookStep::Due,
+                    observation: None,
+                    step: if cached {
+                        LookStep::Passed
+                    } else {
+                        LookStep::Due
+                    },
                     base: String::new(),
                     at: looked_at,
                 });
@@ -5136,6 +5204,31 @@ mod channel_record_tests {
     }
 
     #[test]
+    fn new_attachments_require_new_tool_verification() {
+        for prior in [LookStep::Passed, LookStep::Judging, LookStep::Done] {
+            let mut call = Call::new(false, String::new());
+            call.look = Some(Look {
+                server: "kid".into(),
+                tool: "work".into(),
+                step: prior,
+                observation: None,
+                base: String::new(),
+                at: 0,
+            });
+            attach_channel(&mut call, "kid", &mut Reply::new()).unwrap();
+            let step = call.look.as_ref().unwrap().step;
+            assert_eq!(
+                step,
+                if prior == LookStep::Done {
+                    LookStep::Done
+                } else {
+                    LookStep::Due
+                }
+            );
+        }
+    }
+
+    #[test]
     fn attach_encodes_the_native_nested_channel_key() {
         let mut call = Call::new(false, String::new());
         let mut answer = Reply::new();
@@ -5292,6 +5385,7 @@ mod listing_page_transport_tests {
         s.look = Some(Look {
             server: "member".into(),
             tool: "read".into(),
+            observation: None,
             step: LookStep::Listing,
             base: String::new(),
             at: 0,

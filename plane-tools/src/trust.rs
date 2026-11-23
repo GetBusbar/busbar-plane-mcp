@@ -30,14 +30,14 @@
 //! `pinned_pubkey` verifies no manifest signature in this build and is refused at validation.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::fmt::Write as _;
 
 use serde::{Serialize, Serializer};
 
 use crate::apps::Written;
-use crate::ask::read::{elements, member, text};
+use crate::ask::read::{elements, is_object, member, text};
 use crate::tools_config::McpServerDefCfg;
 
 /// One tool's identity, as `sha256:<hex>` over its name, description and input schema: one digest,
@@ -156,7 +156,7 @@ fn visit_tools(
     let Some(items) = member(result, "tools") else {
         return Err(fault("the `tools/list` result carries no `tools` array"));
     };
-    let mut names: std::collections::BTreeSet<Cow<'_, str>> = std::collections::BTreeSet::new();
+    let mut names = BTreeSet::new();
     let mut verdict = Ok(());
     let array = elements(items, |item| {
         if verdict.is_ok() {
@@ -172,7 +172,7 @@ fn visit_tools(
 /// One entry of a tools page: judged, then handed to `visit`.
 fn visit_tool<'a>(
     item: &'a [u8],
-    names: &mut std::collections::BTreeSet<Cow<'a, str>>,
+    names: &mut BTreeSet<Cow<'a, str>>,
     visit: &mut impl FnMut(&str, &str, &[u8], Option<&[u8]>),
 ) -> Result<(), String> {
     let Some(name) = member(item, "name").and_then(text) else {
@@ -192,12 +192,13 @@ fn visit_tool<'a>(
     }
     let meta = member(item, "_meta");
     crate::apps::tool_meta(meta, true)?;
-    visit(
-        &name,
-        &description,
-        member(item, "inputSchema").unwrap_or(b"{}"),
-        meta,
-    );
+    let schema = member(item, "inputSchema").unwrap_or(b"{}");
+    if !is_object(schema) {
+        return Err(fault(
+            "a `tools/list` entry carries an `inputSchema` that is not an object",
+        ));
+    }
+    visit(&name, &description, schema, meta);
     Ok(())
 }
 
@@ -399,14 +400,18 @@ fn removed<'a, 'k: 'a, I: Items<'k>, O: Offers>(
     items: &'a I,
     sighting: &'a Sighting<O>,
 ) -> impl Iterator<Item = &'a str> + use<'a, 'k, I, O> {
-    items
-        .items()
-        .filter(move |i| {
-            sighting
-                .seen()
-                .is_some_and(|o| i.serves() && !o.has(i.item))
-        })
-        .map(|i| i.item)
+    let mut missing = BTreeSet::new();
+    if let Some(offered) = sighting.seen() {
+        // Kernel rows arrive in name order. If a name repeats, its last verdict governs.
+        for item in items.items().filter(|item| !offered.has(item.item)) {
+            if item.serves() || (item.demoted() && item.approved.is_some()) {
+                missing.insert(item.item);
+            } else {
+                missing.remove(item.item);
+            }
+        }
+    }
+    missing.into_iter()
 }
 
 /// The changes queue of `sighting` against the kernel's `items`: `added` and `removed` need a

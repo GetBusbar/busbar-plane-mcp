@@ -61,7 +61,15 @@ fn answer(
     admit: &impl Fn(&str, &str) -> bool,
     hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> Answer {
-    super::answer(disposition, params, catalogue, admit, hidden, |_| false)
+    super::answer(
+        disposition,
+        crate::revision::Revision::R2026_07_28,
+        params,
+        catalogue,
+        admit,
+        hidden,
+        |_| false,
+    )
 }
 
 fn run(method: &str, params: Value) -> Answer {

@@ -139,7 +139,7 @@ impl Mcp {
     pub(crate) fn ask_all_trust(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         for entry in self.catalogue.tools_for(&|_: &str, _: &str| true) {
             let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
-            wire::trust_serves(out, check, &entry.server, &entry.tool)?;
+            wire::trust_serves(out, check, &entry.server, &entry.tool, None)?;
             s.trusts
                 .push((entry.server.to_string(), entry.tool.clone()));
             s.waiting |= wait::TRUST;

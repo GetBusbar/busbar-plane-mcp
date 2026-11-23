@@ -290,7 +290,8 @@ fn scalar_ui_with_legacy_alias_is_refused_without_indexing_it() {
 #[test]
 fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy() {
     let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
-    let schema = json!({"type":"object"});
+    // Existing approvals cover the original properties-only spelling.
+    let schema = json!({"properties":{"path":{"type":"string"}}});
     let hash = digest("refresh", "", &schema, Some(&meta), false).unwrap();
     let cfg = json!({"s":{
         "url":"https://upstream.test/mcp", "pin":{"mechanism":"unpinned"}, "upstream_credentials":"connection",
