@@ -247,6 +247,15 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // Registration dial policy is consumed by core before the visible bag is bound. A caller's own upstream
     // connection is core's too (`connect`): the plane asks for no list of the members bound to one.
     d.upstream_path("/servers/*").public_url_path("/public_url");
+    // Where this plane's member sets sit in its `tools:` block (`tools.pools.<name>.members`), and the words it
+    // names them and its members by on core's series and messages. Disjoint from the member path above.
+    d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+    for &(slot, word) in METRIC_WORDS {
+        d.item_nested(tag::D_METRIC_LABEL, |n| {
+            n.put_text(tag::ML_SLOT, slot)?;
+            n.put_text(tag::ML_WORD, word)
+        });
+    }
     // Command environment references belong to core's registration settings after migration.
     // The one provider protocol word: a `providers:` entry with `protocol: mcp` is this plane's, and an entry
     // stating no protocol is taken by it (a single-word plane). The plane names no auth concept: the entry's
@@ -301,6 +310,21 @@ pub(crate) const PROVIDER_PROTOCOL: &str = "mcp";
 
 /// `D_ROOT_TERM`: the one root config key this plane owns; core hands the whole `tools:` block over.
 pub(crate) const ROOT_TERM: &str = "tools";
+
+/// `D_GROUP_PATH`: where this plane's member sets sit in its block, `tools.pools.<name>`. Disjoint from
+/// the `/servers/*` member path.
+pub(crate) const GROUP_PATH: &str = "/pools/*";
+
+/// `D_METRIC_LABEL`: the `(slot, word)` pairs this plane states: the label keys core publishes a member set
+/// and a member under, and the nouns it speaks them in.
+pub(crate) const METRIC_WORDS: &[(&str, &str)] = &[
+    ("member_set_label", "pool"),
+    ("member_label", "server"),
+    ("noun.member_set", "pool"),
+    ("noun.member_sets", "pools"),
+    ("noun.member", "server"),
+    ("noun.members", "servers"),
+];
 
 /// `D_ADOPTS_ROOT`: the 1.5.5 roots core's migrate moves into this plane's block, `(from, into)`. The
 /// documented `mcp:` block lands at the reserved key `tools.endpoint` ([`crate::migrate::ENDPOINT_KEY`]).

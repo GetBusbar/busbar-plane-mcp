@@ -202,3 +202,52 @@ fn the_image_declares_only_its_own_registration_maps() {
         .collect();
     assert_eq!(paths, ["/servers/*"]);
 }
+
+#[test]
+fn the_plane_states_its_member_sets_and_the_words_it_names_them_by() {
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_tools::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let groups: Vec<&str> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == busbar_plugin_abi::plane::tag::D_GROUP_PATH)
+        .map(|(_, bytes)| std::str::from_utf8(bytes).expect("pointer text"))
+        .collect();
+    assert_eq!(groups, ["/pools/*"]);
+    let words: Vec<(String, String)> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == busbar_plugin_abi::plane::tag::D_METRIC_LABEL)
+        .map(|(_, bytes)| {
+            let (mut slot, mut word) = (String::new(), String::new());
+            for rec in busbar_plugin_abi::records::Records::new(&bytes[..]).flatten() {
+                let text = String::from_utf8(rec.body.to_vec()).expect("text");
+                if rec.tag == busbar_plugin_abi::plane::tag::ML_SLOT {
+                    slot = text;
+                } else if rec.tag == busbar_plugin_abi::plane::tag::ML_WORD {
+                    word = text;
+                }
+            }
+            (slot, word)
+        })
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("member_set_label", "pool"),
+        ("member_label", "server"),
+        ("noun.member_set", "pool"),
+        ("noun.member_sets", "pools"),
+        ("noun.member", "server"),
+        ("noun.members", "servers"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(words, want);
+}
