@@ -220,6 +220,8 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
 /// # Errors
 /// R_CONFIG naming the field; R_VERSION (NEWER...) for a `format` above [`FORMAT`], R_VERSION for a marker this
 /// plugin does not know.
+// The SDK ladder requires consecutive from -> from+1 rungs. Format 1 never shipped and
+// is refused here; preserving this gap also preserves current-bag normalization.
 pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     let trimmed = bag.trim_ascii();
     let top = if trimmed.is_empty() || trimmed == b"null" {
