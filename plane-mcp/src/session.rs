@@ -1763,7 +1763,17 @@ impl Mcp {
         if flags & plane::P_END != 0 {
             let raw = std::mem::take(&mut s.raw);
             let (status, sse) = (s.status, s.sse);
-            if s.ladder.is_none() && crate::ladder::begins(status, &raw) {
+            // Connect is the operator's lifecycle discovery, not merely a catalogue read.
+            // A permissive session peer can return a valid list before initialize. Discover
+            // its handshake here even then; ordinary probes and verify-on-call keep their
+            // stateless fast path, and an HTTP/application refusal is never retried for this.
+            let discover = s.ladder.is_none()
+                && s.admin
+                    .as_ref()
+                    .is_some_and(|job| job.verb == Verb::Connect)
+                && s.pages.read() == 0
+                && crate::ladder::listed(status, &raw, sse);
+            if s.ladder.is_none() && (crate::ladder::begins(status, &raw) || discover) {
                 if let Some(template) = s.template.take() {
                     let (climb, initialize) = crate::ladder::Ladder::start(
                         template,
