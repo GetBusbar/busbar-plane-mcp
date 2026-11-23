@@ -773,6 +773,7 @@ impl Mcp {
             t.live = true;
             t.runner = true;
         }
+        s.touch_legacy(out);
         Ok(())
     }
 

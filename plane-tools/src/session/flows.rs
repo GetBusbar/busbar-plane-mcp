@@ -9,7 +9,7 @@ use busbar_contract::json::{JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
-    self, tag, CommittedRec, DetachRec, LookupHit, LookupRec, PlaneReq, Respond, SignalRec, WakeAt,
+    self, tag, DetachRec, LookupHit, LookupRec, PlaneReq, Respond, SignalRec, WakeAt,
 };
 use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
 
@@ -22,6 +22,9 @@ use crate::tool_arrival::Refusal;
 use crate::tool_tasks::Ops as _;
 use crate::wire;
 use crate::Mcp;
+
+/// The best-effort renewal's acknowledgement is independent of an awaited COMMIT (check 1).
+pub(super) const LEGACY_TOUCH_CHECK: u32 = 2;
 
 /// The handshake a session answer waits on: `initialize`, answered from the discovery document.
 #[derive(Debug)]
@@ -59,6 +62,8 @@ pub(super) struct Ses {
     opening: Option<Opening>,
     legacy_next: Option<(LegacyNext, SessionRec)>,
     legacy_retries: u8,
+    /// The exact admitted row for one conditional idle renewal at the dispatch decision.
+    pub(super) legacy_touch: Option<Vec<u8>>,
     /// The record was found and this is its message: answers are lowered into the revision's shape.
     serving: bool,
     /// Answers go to the legacy stream's mailbox, not to this request's response.
@@ -82,6 +87,7 @@ impl Ses {
             opening: None,
             legacy_next: None,
             legacy_retries: 0,
+            legacy_touch: None,
             serving: true,
             to_mailbox: false,
             salt: String::new(),
@@ -101,6 +107,7 @@ impl Ses {
             opening: None,
             legacy_next: None,
             legacy_retries: 0,
+            legacy_touch: None,
             serving: false,
             to_mailbox: false,
             salt: h
@@ -155,6 +162,22 @@ impl Ses {
 }
 
 impl Call {
+    /// Append a best-effort renewal after the complete local result or FORWARD is in the reply.
+    pub(crate) fn touch_legacy(&mut self, out: &mut Out<'_>) {
+        let Some(ses) = self.ses.as_mut() else {
+            return;
+        };
+        let Some(expected) = ses.legacy_touch.take() else {
+            return;
+        };
+        let id = &ses.id;
+        let _ = crate::commit_writer::with_writer(&mut self.scratch, |writer| {
+            writer.pred_equals(format_args!("ses/{id}"), &expected)?;
+            writer.put(format_args!("ses/{id}"), &expected, sessions::SESSION_TTL_S)?;
+            writer.finish(out, LEGACY_TOUCH_CHECK)
+        });
+    }
+
     /// Answer this request itself, whatever its session says (a refusal of the session, a notice).
     pub(super) fn direct(
         &mut self,
@@ -280,6 +303,20 @@ impl Mcp {
                 // looked up under it (a foreign or guessed id finds nothing: 404).
                 wire::handle(out, &ses.id)?;
                 wire::lookup_caller(out, &sessions::session_key(&ses.id))?;
+                if call.project && carriage == Carriage::Address && then == Then::Message {
+                    // Core accepts the conversation only here, before it answers the session lookup.
+                    call.project = false;
+                    if value
+                        .as_ref()
+                        .and_then(|v| v.get("method"))
+                        .and_then(Value::as_str)
+                        == Some(crate::codec::METHOD_TOOLS_CALL)
+                    {
+                        if let Step::Dispatch(raised) = sessions::step(ses.message.as_ref(), true) {
+                            Self::project(raised.get("params").map(Raw::of).as_ref(), out)?;
+                        }
+                    }
+                }
                 call.ses = Some(ses);
                 call.stage = Stage::Session;
                 call.waiting |= wait::SESSION;
@@ -449,35 +486,26 @@ impl Mcp {
         h: &Host,
         s: &mut Call,
         flags: u32,
+        committed: Option<u32>,
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let id = ses_id(s);
         let key = sessions::session_key(&id);
         let mut found = None;
-        let mut committed = None;
         for rec in Records::new(bytes).flatten() {
-            match rec.tag {
-                tag::LOOKUP_HIT => {
-                    if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
-                        if let Some((name, value)) = usize::try_from(head.key_len)
-                            .ok()
-                            .and_then(|n| tail.split_at_checked(n))
-                        {
-                            if name == key.as_bytes() {
-                                found = SessionRec::decode(value).map(|rec| (rec, value));
-                            }
-                        }
+            if rec.tag != tag::LOOKUP_HIT {
+                continue;
+            }
+            if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
+                if let Some((name, value)) = usize::try_from(head.key_len)
+                    .ok()
+                    .and_then(|n| tail.split_at_checked(n))
+                {
+                    if name == key.as_bytes() {
+                        found = SessionRec::decode(value).map(|rec| (rec, value));
                     }
                 }
-                tag::COMMITTED => {
-                    if let Ok(done) = rec.pod::<CommittedRec>() {
-                        if done.check == 1 {
-                            committed = Some(done.outcome);
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         if flags & plane::P_COMMITTED != 0 {
@@ -608,6 +636,12 @@ impl Mcp {
                         &method,
                         params.as_ref(),
                     ))
+                }
+                step @ Step::Dispatch(_) => {
+                    if let Some(ses) = s.ses.as_mut() {
+                        ses.legacy_touch = Some(expected.to_vec());
+                    }
+                    return self.session_step(h, s, step, rec, out);
                 }
                 step => LegacyNext::Message(step),
             };

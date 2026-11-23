@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_abi::fail::fact;
 use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
 use busbar_plugin_abi::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Records, Reply, Writer,
@@ -268,6 +269,7 @@ enum Op {
         flags: u32,
         key: Vec<u8>,
         value: Vec<u8>,
+        ttl_s: u64,
     },
     Del {
         flags: u32,
@@ -295,6 +297,7 @@ fn ops_of(ops: Records<'_>) -> Vec<Op> {
                     flags: head.flags,
                     key: key.to_vec(),
                     value: value.to_vec(),
+                    ttl_s: head.ttl_s,
                 });
             }
             generic::REC_DEL => {
@@ -326,6 +329,8 @@ struct Told {
     body: Vec<u8>,
     forward: bool,
     member: Option<String>,
+    facts: Vec<(u32, u64)>,
+    conversations: Vec<Vec<u8>>,
     headers: Vec<(String, Vec<u8>)>,
     lookups: Vec<(u32, Vec<u8>)>,
     stores: Vec<(u32, Vec<u8>, Vec<u8>)>,
@@ -364,6 +369,8 @@ impl Told {
             {
                 self.member = Some(member.to_owned());
             }
+            PlaneOut::Fact(code, FactRef::U(value)) => self.facts.push((code, value)),
+            PlaneOut::Conversation(value) => self.conversations.push(value.to_vec()),
             PlaneOut::Lookup { flags, key, .. } => self.lookups.push((flags, key.to_vec())),
             PlaneOut::Store {
                 flags, key, value, ..
@@ -399,6 +406,8 @@ impl Told {
         self.body.extend(next.body);
         self.forward |= next.forward;
         self.member = next.member.or(self.member.take());
+        self.facts.extend(next.facts);
+        self.conversations.extend(next.conversations);
         self.headers.extend(next.headers);
         self.lookups.extend(next.lookups);
         self.stores.extend(next.stores);
@@ -533,7 +542,9 @@ impl Core {
         }
         for op in ops {
             match op {
-                Op::Put { flags, key, value } => {
+                Op::Put {
+                    flags, key, value, ..
+                } => {
                     self.records
                         .insert((at(*flags), key.clone()), value.clone());
                 }
@@ -735,6 +746,10 @@ impl Flight {
     }
 
     fn begin(port: &Arc<dyn PlanePort>, req: &Req<'_>) -> Flight {
+        Self::begin_with_flags(port, req, 0)
+    }
+
+    fn begin_with_flags(port: &Arc<dyn PlanePort>, req: &Req<'_>, flags: u32) -> Flight {
         let mut who = Reply::new();
         who.put_text(generic::ID_SUBJECT, SUBJECT)
             .expect("the identity fits");
@@ -748,7 +763,7 @@ impl Flight {
             .collect();
         let input = PlaneIn {
             route: ROUTE_MCP,
-            flags: 0,
+            flags,
             auth: AUTH_PRINCIPAL,
             method: req.method,
             path: req.path,
@@ -1247,6 +1262,216 @@ fn vendor_spec_m4_every_message_on_a_2024_11_05_stream_is_a_message_event_its_sc
     stream.end(&mut core);
 }
 
+fn begin_legacy_post(
+    node: &Arc<dyn PlanePort>,
+    query: &str,
+    message: &Value,
+    flags: u32,
+) -> Flight {
+    let body = json::to_vec(message).expect("a document");
+    Flight::begin_with_flags(
+        node,
+        &Req {
+            method: "POST",
+            path: "/mcp",
+            query,
+            headers: &[("content-type", "application/json")],
+            body: &body,
+        },
+        flags,
+    )
+}
+
+fn assert_legacy_touch(told: &Told, key: &[u8], row: &[u8]) -> u32 {
+    let [(check, ops)] = told.commits.as_slice() else {
+        panic!("one idle renewal");
+    };
+    assert_ne!(*check, 1, "the renewal has its own acknowledgement");
+    let [Op::Pred {
+        flags,
+        key: at,
+        expected,
+    }, Op::Put {
+        flags: put_flags,
+        key: put_at,
+        value,
+        ttl_s,
+    }] = ops.as_slice()
+    else {
+        panic!("one predicate followed by one put");
+    };
+    assert_eq!(*flags, commit::PRED_EQUALS | commit::REC_CALLER);
+    assert_eq!(*put_flags, commit::REC_CALLER);
+    assert_eq!(at.as_slice(), key);
+    assert_eq!(put_at.as_slice(), key);
+    assert_eq!(expected.as_slice(), row);
+    assert_eq!(value.as_slice(), row);
+    assert_eq!(*ttl_s, 1800);
+    *check
+}
+
+#[test]
+fn vendor_spec_m4_legacy_dispatch_renews_alongside_its_completed_route() {
+    let mut core = Core::new();
+    let node = core.node();
+    let mut stream = open_legacy_stream(&mut core, &node, None);
+    let address = events(&stream.told.body)[0].1.clone();
+    let query = address.split_once('?').unwrap().1;
+    let session_id = query.strip_prefix("sessionId=").unwrap();
+    let key = (SUBJECT.to_owned(), format!("ses/{session_id}").into_bytes());
+    let mut initialized = begin_legacy_post(
+        &node,
+        query,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2024-11-05","capabilities":app_host(),
+            "clientInfo":{"name":"vendor-spec","version":"1"}
+        }}),
+        0,
+    );
+    initialized.settle_core(&mut core);
+    assert_eq!(initialized.end(&mut core).status, Some(202));
+    stream.timer(&mut core);
+
+    // Preserve the actual bytes of an older, noncanonical row.
+    let mut row = b" ".to_vec();
+    row.extend_from_slice(&core.records[&key]);
+    row.push(b'\n');
+    core.records.insert(key.clone(), row.clone());
+
+    let mut list = begin_legacy_post(
+        &node,
+        query,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        0,
+    );
+    list.answer_core(&mut core);
+    assert!(list.told.commits.is_empty() && list.told.wants_core());
+    list.answer_core(&mut core);
+    assert_eq!(list.told.status, Some(202));
+    let touch_check = assert_legacy_touch(&list.told, &key.1, &row);
+    list.settle_core(&mut core);
+    assert_eq!(list.end(&mut core).status, Some(202));
+    assert_eq!(core.records[&key], row);
+    stream.timer(&mut core);
+    let replies = events(&stream.told.body);
+    assert_eq!(replies.len(), 3, "the address and two mailbox results");
+    let listing = parsed(replies[2].1.as_bytes());
+    assert_eq!(listing["id"], json!(2));
+    let published = listing["result"]["tools"]
+        .as_array()
+        .expect("the tool list")
+        .iter()
+        .find(|tool| tool["name"] == "app_view")
+        .and_then(|tool| tool["_meta"]["ui"]["resourceUri"].as_str())
+        .expect("the published resource");
+
+    for flags in [0, p::RQ_PROJECT] {
+        let tool = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"fs_read_file","arguments":{"path":"notes.txt"}}});
+        let resource = json!({"jsonrpc":"2.0","id":4,"method":"resources/read",
+            "params":{"uri":published}});
+        for (message, member) in [(&tool, "fs"), (&resource, "app")] {
+            let mut posted = begin_legacy_post(&node, query, message, flags);
+            assert!(!posted.told.forward && posted.told.commits.is_empty());
+            assert_eq!(
+                posted.told.lookups.as_slice(),
+                &[(p::LK_CALLER, key.1.clone())]
+            );
+            let conversations = std::mem::take(&mut posted.told.conversations);
+            if flags == p::RQ_PROJECT && member == "fs" {
+                let [conversation] = conversations.as_slice() else {
+                    panic!("one conversation in request");
+                };
+                let conversation = parsed(conversation);
+                assert_eq!(conversation["messages"][0]["role"], "user");
+                let text = conversation["messages"][0]["content"]
+                    .as_str()
+                    .expect("arguments as JSON text");
+                assert_eq!(parsed(text.as_bytes()), json!({"path":"notes.txt"}));
+                assert!(posted.told.facts.contains(&(fact::PJ_MESSAGE_COUNT, 1)));
+                assert!(posted.told.facts.contains(&(fact::PJ_TEXT_COMPLETE, 1)));
+            } else {
+                assert!(conversations.is_empty());
+            }
+
+            for _ in 0..4 {
+                if posted.told.forward {
+                    break;
+                }
+                assert!(
+                    posted.told.wants_core(),
+                    "still waiting to dispatch {member}"
+                );
+                assert!(posted.told.commits.is_empty(), "no touch while gathering");
+                posted.answer_core(&mut core);
+            }
+            assert!(posted.told.forward);
+            assert_eq!(posted.told.member.as_deref(), Some(member));
+            assert!(
+                posted.told.conversations.is_empty(),
+                "no conversation in piece"
+            );
+            assert_eq!(posted.told.status, None);
+            assert_eq!(assert_legacy_touch(&posted.told, &key.1, &row), touch_check);
+            // A failed optional renewal produces no follow-up work or replacement response.
+            posted.told.commits.clear();
+            let mut ack = Reply::new();
+            encode_committed(&mut ack, &[(touch_check, commit::CONFLICT, 0, 0)])
+                .expect("a renewal ack");
+            let next = posted.unsettled(p::FROM_CORE, 0, p::P_COMMITTED, ack.as_bytes());
+            assert!(!next.wants_core() && !next.forward && next.status.is_none());
+            assert!(next.stores.is_empty());
+            posted.end(&mut core);
+        }
+    }
+
+    // An optional renewal can arrive with a lookup or while an ordinary state write is pending.
+    for (id, level, reverse) in [(5, "debug", false), (6, "info", true)] {
+        let mut posted = begin_legacy_post(
+            &node,
+            query,
+            &json!({"jsonrpc":"2.0","id":id,"method":"logging/setLevel","params":{"level":level}}),
+            0,
+        );
+        let touch = (touch_check, commit::CONFLICT, 0, 0);
+        let mut reply = Reply::new();
+        let current = core.records[&key].as_slice();
+        encode_lookup_hits(&mut reply, &[(0, key.1.as_slice(), current)]).expect("one lookup hit");
+        encode_committed(&mut reply, &[touch]).expect("one renewal ack");
+        let pending = posted.unsettled(
+            p::FROM_CORE,
+            0,
+            p::P_LOOKUP | p::P_COMMITTED,
+            reply.as_bytes(),
+        );
+        assert_eq!(pending.status, None);
+        let [(check, ops)] = pending.commits.as_slice() else {
+            panic!("the state change is waiting on an ordinary commit");
+        };
+        assert_ne!(*check, touch_check);
+        let mut reply = Reply::new();
+        encode_committed(&mut reply, &[touch]).expect("one renewal ack");
+        let next = posted.unsettled(p::FROM_CORE, 0, p::P_COMMITTED, reply.as_bytes());
+        assert!(next.status.is_none() && !next.wants_core());
+
+        let done = (*check, core.commit(SUBJECT, ops), 0, 0);
+        assert_eq!(done.1, commit::APPLIED);
+        let mut outcomes = [done, touch];
+        if reverse {
+            outcomes.reverse();
+        }
+        let mut reply = Reply::new();
+        encode_committed(&mut reply, &outcomes).expect("both acknowledgements");
+        let mut next = posted.unsettled(p::FROM_CORE, 0, p::P_COMMITTED, reply.as_bytes());
+        assert_eq!(next.status, Some(202));
+        assert!(!next.wants_core());
+        core.apply_writes(SUBJECT, &mut next);
+        assert_eq!(parsed(&core.records[&key])["log"], json!(level));
+        posted.end(&mut core);
+    }
+    stream.end(&mut core);
+}
+
 #[test]
 fn vendor_spec_m4_legacy_initialization_and_idle_renewal_keep_the_accepted_mime_set() {
     let mut core = Core::new();
@@ -1256,19 +1481,7 @@ fn vendor_spec_m4_legacy_initialization_and_idle_renewal_keep_the_accepted_mime_
     let query = address.split_once('?').unwrap().1;
     let session_id = query.strip_prefix("sessionId=").unwrap();
     let record_key = (SUBJECT.to_owned(), format!("ses/{session_id}").into_bytes());
-    let begin = |message: Value| {
-        let body = json::to_vec(&message).expect("a document");
-        Flight::begin(
-            &node,
-            &Req {
-                method: "POST",
-                path: "/mcp",
-                query,
-                headers: &[("content-type", "application/json")],
-                body: &body,
-            },
-        )
-    };
+    let begin = |message: Value| begin_legacy_post(&node, query, &message, 0);
     let initialize = |id, capabilities| {
         json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{
             "protocolVersion":"2024-11-05","capabilities":capabilities,
