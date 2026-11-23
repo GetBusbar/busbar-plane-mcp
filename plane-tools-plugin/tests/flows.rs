@@ -1076,6 +1076,8 @@ fn a_drifted_tool_is_re_verified_and_refused_on_every_call() {
         ("fs".to_owned(), "read_file".to_owned()),
         p::DISTRUST_CHANGED,
     );
+    // The cases drive the look themselves: the member's own tool list is what is read on each call.
+    core.answers_looks = false;
     for round in 0..2 {
         let body = tools_call(
             "fs_read_file",
@@ -1083,19 +1085,38 @@ fn a_drifted_tool_is_re_verified_and_refused_on_every_call() {
             json!({}),
             json!({}),
         );
-        let told = one(&mut core, &node, "alice", &body, None);
-        assert_eq!(told.status, Some(403), "call {round}");
+        let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
         assert!(
-            told.up_bodies
-                .iter()
-                .any(|b| String::from_utf8_lossy(b).contains("tools/list")),
-            "call {round}: the drifted server's live tool list is read again"
+            flight.told.forward && flight.told.status.is_none(),
+            "call {round}: a drifted tool whose server is due is admitted on a look, not refused from the last sighting"
+        );
+        flight.upstream(&mut core);
+        assert_eq!(
+            flight.told.up_bodies.len(),
+            1,
+            "call {round}: one request is out"
+        );
+        let listing = String::from_utf8_lossy(&flight.told.up_bodies[0]).into_owned();
+        assert!(
+            listing.contains("tools/list") && !listing.contains("tools/call"),
+            "call {round}: the drifted server's live tool list is read again: {listing}"
+        );
+        flight.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+        let told = flight.end(&mut core);
+        assert_eq!(
+            told.status,
+            Some(403),
+            "call {round}: {}",
+            String::from_utf8_lossy(&told.body)
         );
         assert!(
-            told.up_bodies
-                .iter()
-                .all(|b| !String::from_utf8_lossy(b).contains("tools/call")),
-            "call {round}: nothing of the call is sent"
+            told.exchanges.is_empty(),
+            "call {round}: no exchange carried the call"
+        );
+        assert_eq!(
+            told.up_bodies.len(),
+            1,
+            "call {round}: only the tool list was asked for"
         );
     }
 }
