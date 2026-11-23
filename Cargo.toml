@@ -63,6 +63,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "cff66fc7c9d6283ca323273440de553fd2a42786" }
+busbar-migrate = { git = "https://github.com/GetBusbar/busbar", rev = "cff66fc7c9d6283ca323273440de553fd2a42786" }
 # The host-side plane port vocabulary and its codecs (dev-only): the flows drive the plane's port as
 # core's session task does.
 busbar-ports = { git = "https://github.com/GetBusbar/busbar", rev = "cff66fc7c9d6283ca323273440de553fd2a42786" }
