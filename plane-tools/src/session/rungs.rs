@@ -17,6 +17,19 @@ use crate::Mcp;
 /// A content type that starts an event stream, compared without regard to case.
 const EVENT_STREAM: &[u8] = b"text/event-stream";
 
+/// A rejected or lost notification cannot turn an earlier page into a completed sighting.
+fn refused_notification(status: u32) -> Answer {
+    Answer {
+        status: if (400..600).contains(&status) {
+            status
+        } else {
+            502
+        },
+        raw: Vec::new(),
+        sse: false,
+    }
+}
+
 impl Mcp {
     /// A whole answer on exchange `exchange` of the call's own conversation: the stateless attempt's, which
     /// may start the ladder, the lowered call's, which closes the session first, or any other, which settles.
@@ -73,6 +86,12 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.ladder
+            .as_ref()
+            .is_some_and(|climb| climb.rung() == Rung::Failed)
+        {
+            return Ok(());
+        }
         if flags & plane::P_HEAD != 0 {
             s.rung_status = 0;
             s.rung_session = None;
@@ -124,12 +143,12 @@ impl Mcp {
             };
             let next = match climb.rung() {
                 Rung::Initializing => climb.initialized(&answer, session.as_deref()),
-                Rung::Initialized => match climb.notified() {
+                Rung::Initialized => match climb.notified(answer.status, &answer.raw) {
                     Some(call) => Next::Send(call),
-                    None => Next::Settle(climb.first()),
+                    None => Next::Settle(refused_notification(answer.status)),
                 },
                 Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
-                Rung::Calling => return Ok(()),
+                Rung::Calling | Rung::Failed => return Ok(()),
             };
             return self.after(h, s, next, out);
         }
@@ -143,6 +162,11 @@ impl Mcp {
         };
         let answer = match climb.rung() {
             Rung::Closing => climb.closed().unwrap_or_else(|| climb.first()),
+            Rung::Initialized => {
+                climb.reject_notification();
+                refused_notification(502)
+            }
+            Rung::Failed => return Ok(()),
             _ => climb.first(),
         };
         self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
@@ -159,15 +183,7 @@ impl Mcp {
         match next {
             Next::Send(exchange) => Self::send_rung(s, &exchange, out),
             Next::Link(exchange) => {
-                // A look's link holds its stream once the listing is answered: the call follows on it.
-                let look = Self::looking(s);
-                s.link = s.ladder.as_ref().map(Ladder::link).map(|link| {
-                    if look {
-                        link.keeping()
-                    } else {
-                        link
-                    }
-                });
+                Self::open_legacy_link(s);
                 Self::send_rung(s, &exchange, out)
             }
             Next::Settle(answer) => {
@@ -185,6 +201,20 @@ impl Mcp {
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
             }
         }
+    }
+
+    /// A listing keeps the old transport through its final page. A verification also carries the call.
+    pub(super) fn open_legacy_link(s: &mut Call) {
+        let keep = Self::looking(s) || s.listing_member().is_some();
+        s.link = s.ladder.as_ref().map(Ladder::link).map(
+            |link| {
+                if keep {
+                    link.keeping()
+                } else {
+                    link
+                }
+            },
+        );
     }
 
     /// The call rode a session the ladder keeps: its record (in the caller's scope) is written, or its idle
@@ -308,8 +338,16 @@ impl Mcp {
             }
             LinkStep::Abandon => {
                 crate::wire::up_cut(out)?;
-                // A call carried on the stream a look held has no stateless answer of its own: its failure is
-                // the call's answer. (A look's page that fails falls back to the look's own first answer.)
+                // A partial listing cannot be replaced with the first page or the previous stateless result.
+                if s.pages.read() > 0 && (Self::looking(s) || s.listing_member().is_some()) {
+                    return self.listing_done(
+                        s,
+                        crate::trust::Sighting::Failed(crate::cold::owned!(
+                            "the member stream ended before the listing was complete"
+                        )),
+                        out,
+                    );
+                }
                 if !Self::looking(s) && s.link.as_ref().is_some_and(link::Link::carried) {
                     return self.fail_streaming(
                         h,

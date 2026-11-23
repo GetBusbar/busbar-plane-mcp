@@ -105,6 +105,8 @@ pub(crate) enum Rung {
     Calling,
     /// The DELETE is out.
     Closing,
+    /// The initialized notification failed. Any later transport pieces on its exchange are ignored.
+    Failed,
 }
 
 /// One call's climb.
@@ -259,7 +261,7 @@ impl Ladder {
 
     /// The session to keep for the caller's next call, once the call rode it: its revision and id.
     pub(crate) fn kept(&self) -> Option<(Revision, &str)> {
-        if !self.keep || self.rung == Rung::Initializing {
+        if !self.keep || self.rung != Rung::Calling {
             return None;
         }
         Some((self.revision?, self.session.as_deref()?))
@@ -268,6 +270,12 @@ impl Ladder {
     /// The exchange the ladder waits on.
     pub(crate) fn rung(&self) -> Rung {
         self.rung
+    }
+
+    /// The operation following a verification also uses the confirmed revision when no ID was issued.
+    pub(crate) fn lower_idless(&self, call: &OutboundCall) -> Option<OutboundCall> {
+        (self.rung == Rung::Calling && self.revision.is_some() && self.session.is_none())
+            .then(|| call_of("POST", self.lower(request_of(call))))
     }
 
     /// A further page of this operation, carried in the session already negotiated for it.
@@ -322,8 +330,19 @@ impl Ladder {
         })
     }
 
-    /// The notification was answered (or not: a member owes it nothing): the call, lowered.
-    pub(crate) fn notified(&mut self) -> Option<Exchange> {
+    pub(crate) fn reject_notification(&mut self) {
+        self.rung = Rung::Failed;
+    }
+
+    /// Accept the HTTP acknowledgement before sending an operation in the negotiated dialect.
+    pub(crate) fn notified(&mut self, status: u32, body: &[u8]) -> Option<Exchange> {
+        if self.rung != Rung::Initialized {
+            return None;
+        }
+        if status != 202 || !body.is_empty() {
+            self.reject_notification();
+            return None;
+        }
         let revision = self.revision?;
         self.rung = Rung::Calling;
         let mut request = OutboundRequest::default();
