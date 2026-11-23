@@ -653,16 +653,6 @@ pub(crate) fn http_to_loopback(url: &str) -> bool {
     }
 }
 
-/// A URL safe for diagnostics: any possible userinfo suppresses the entire URL.
-pub(crate) fn url_for_display(url: &str) -> std::borrow::Cow<'_, str> {
-    // Malformed URLs have no trustworthy authority boundary. Never echo a possible credential.
-    if url.contains('@') {
-        std::borrow::Cow::Borrowed("<redacted URL>")
-    } else {
-        std::borrow::Cow::Borrowed(url)
-    }
-}
-
 /// The top-level `tools:` map, carrying the two `RESERVED_SECTION_KEYS`
 /// alongside the servers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -780,8 +770,7 @@ fn validate_endpoint(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
 
         if !(def.url.starts_with("https://") || def.url.starts_with("http://")) {
             return Err(format!(
-                "{at}: `url:` must be an http:// or https:// endpoint, got `{}`",
-                url_for_display(&def.url)
+                "{at}: `url:` must be an http:// or https:// endpoint"
             ));
         }
         if def.url.starts_with("http://")
