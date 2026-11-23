@@ -639,6 +639,10 @@ impl Mcp {
         }
         match step {
             Step::Accepted => s.direct(out, STATUS_ACCEPTED, &[]),
+            Step::RootsChanged => {
+                s.rotate_roots(h, out)?;
+                s.direct(out, STATUS_ACCEPTED, &[])
+            }
             Step::Ping(id) => {
                 s.serve(legacy);
                 s.answer(out, 200, &sessions::empty_result(&id))

@@ -25,7 +25,14 @@ pub(crate) fn moved(random: [u8; 8]) -> [u8; 8] {
     (u64::from_le_bytes(random) | 1).to_le_bytes()
 }
 
-/// Whether the notification `method` announces a caller's roots moved.
-pub(crate) fn announces(method: &str) -> bool {
-    method == crate::ask::NOTIFY_ROOTS_LIST_CHANGED
+/// Whether a notification with a validated envelope announces that the caller's roots moved.
+pub(crate) fn announces(method: &str, message: &crate::raw::Raw) -> bool {
+    if method != crate::ask::NOTIFY_ROOTS_LIST_CHANGED {
+        return false;
+    }
+    let Some(params) = crate::checks::member(message.as_bytes(), "params") else {
+        return true;
+    };
+    params.first() == Some(&b'{')
+        && crate::checks::member(params, "_meta").is_none_or(|meta| meta.first() == Some(&b'{'))
 }
