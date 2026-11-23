@@ -1227,7 +1227,8 @@ fn call_request(
             advertise: advertised(admitted, def),
             continuation: continuation.or(initial.as_ref()),
         },
-    );
+    )
+    .ok()?;
     Some(request)
 }
 

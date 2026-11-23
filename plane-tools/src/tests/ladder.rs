@@ -85,7 +85,7 @@ fn a_successful_listing_is_preserved_when_session_discovery_is_refused() {
         json!([{"name":"read_file","inputSchema":{"type":"object"}}]),
     ] {
         let mut request = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut request, "/fs", 1, None);
+        crate::client::jsonrpc::tools_list(&mut request, "/fs", 1, None).unwrap();
         let template = OutboundCall {
             verb: "POST",
             target: request.url.into(),

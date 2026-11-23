@@ -1575,7 +1575,8 @@ impl Mcp {
             return Err(Fail::unsupported());
         }
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut list, &url, admin::LISTING_ID, None);
+        crate::client::jsonrpc::tools_list(&mut list, &url, admin::LISTING_ID, None)
+            .map_err(unrepresentable)?;
         out.put_text(generic::H_METHOD, "POST")?;
         let path = crate::call::into_path(list.url);
         out.put_text(generic::H_PATH, &path)?;
@@ -1607,12 +1608,14 @@ impl Mcp {
         if s.channel != Channel::None {
             let id = crate::cold::owned!("{}.{}", s.slot, s.pages.next_id());
             let mut page = crate::client::jsonrpc::OutboundRequest::default();
-            crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor);
+            crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor)
+                .map_err(unrepresentable)?;
             return self.channel_write(out, &page.body, plane::MSG_TEXT | plane::MSG_ASK);
         }
         let id = s.pages.next_id();
         let mut page = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
+        crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor)
+            .map_err(unrepresentable)?;
         // A member listing's further page rides the session its climb negotiated; a look's is placed below.
         if let Some(climb) = s.ladder.as_ref().filter(|_| !Self::looking(s)) {
             page = climb.lower(page).map_err(unrepresentable)?;
@@ -1720,7 +1723,8 @@ impl Mcp {
     /// The member's channel is attached: send the listing, its id `<slot>.1` (the id `demux` reads the slot from).
     fn channel_listing(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list_id(&mut list, "", &listing_channel_id(s.slot), None);
+        crate::client::jsonrpc::tools_list_id(&mut list, "", &listing_channel_id(s.slot), None)
+            .map_err(unrepresentable)?;
         s.channel = Channel::Calling;
         out.put_pod_tail(
             tag::EX_MSG,
@@ -1963,7 +1967,8 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut list, url, admin::LISTING_ID, None);
+        crate::client::jsonrpc::tools_list(&mut list, url, admin::LISTING_ID, None)
+            .map_err(unrepresentable)?;
         let template = crate::ladder::posted(list);
         // The listing rides the member's session as the call would: in the session this caller's last call
         // kept, or stateless first, climbing the ladder (or opening the `2024-11-05` link) when the member

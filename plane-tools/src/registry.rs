@@ -125,11 +125,42 @@ pub fn write_request(
     id: Option<u64>,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
+    render_request(revision, request, request.id.map(|id| id.json()), id, out)
+}
+
+/// Write a locally originated JSON-RPC message. The facade supplies the correlation value
+/// as already-written JSON, including the historical byte contract for caller-supplied ids.
+pub(crate) fn originate(
+    revision: Revision,
+    id: Option<Json<'_>>,
+    operation: crate::ir::Operation<'_>,
+    metadata: Option<crate::ir::Metadata<'_>>,
+    has_parameters: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let request = crate::ir::Request {
+        has_jsonrpc: true,
+        id: None,
+        operation,
+        metadata,
+        has_parameters,
+        extensions: Vec::new(),
+    };
+    render_request(revision, &request, id, None, out)
+}
+
+fn render_request(
+    revision: Revision,
+    request: &crate::ir::Request<'_>,
+    original_id: Option<Json<'_>>,
+    id: Option<u64>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
     match revision {
-        Revision::R2024_11_05 => r2024_11_05::write_request(request, id, out),
-        Revision::R2025_06_18 => r2025_06_18::write_request(request, id, out),
-        Revision::R2025_11_25 => r2025_11_25::write_request(request, id, out),
-        Revision::R2026_07_28 => r2026_07_28::write_request(request, id, out),
+        Revision::R2024_11_05 => r2024_11_05::write_request(request, original_id, id, out),
+        Revision::R2025_06_18 => r2025_06_18::write_request(request, original_id, id, out),
+        Revision::R2025_11_25 => r2025_11_25::write_request(request, original_id, id, out),
+        Revision::R2026_07_28 => r2026_07_28::write_request(request, original_id, id, out),
     }
 }
 

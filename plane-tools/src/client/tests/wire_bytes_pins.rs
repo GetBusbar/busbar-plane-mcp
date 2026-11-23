@@ -71,7 +71,8 @@ fn call(
             advertise,
             continuation: continuation.as_ref(),
         },
-    );
+    )
+    .unwrap();
     out
 }
 
@@ -86,19 +87,20 @@ fn list(id: &str) -> OutboundRequest {
         "https://mcp.example/fs",
         &id_value(id),
         Some("tok"),
-    );
+    )
+    .unwrap();
     out
 }
 
 fn numbered_list(id: u64) -> OutboundRequest {
     let mut out = OutboundRequest::default();
-    tools_list(&mut out, "https://mcp.example/fs", id, Some("tok"));
+    tools_list(&mut out, "https://mcp.example/fs", id, Some("tok")).unwrap();
     out
 }
 
 fn page(id: &str, cursor: &str) -> OutboundRequest {
     let mut out = OutboundRequest::default();
-    tools_list_page(&mut out, "https://mcp.example/fs", &id_value(id), cursor);
+    tools_list_page(&mut out, "https://mcp.example/fs", &id_value(id), cursor).unwrap();
     out
 }
 

@@ -76,6 +76,7 @@ impl Serialize for RequestField<'_, '_> {
 
 struct RequestWire<'r, 'a> {
     request: &'r Request<'a>,
+    original_id: Option<Json<'a>>,
     id: Option<u64>,
 }
 
@@ -150,8 +151,8 @@ impl Serialize for RequestWire<'_, '_> {
         }
         if let Some(id) = &self.id {
             fields.insert("id", RequestField::Id(*id));
-        } else if let Some(id) = &request.id {
-            fields.insert("id", RequestField::Json(id.json()));
+        } else if let Some(id) = self.original_id {
+            fields.insert("id", RequestField::Json(id));
         }
         if request.has_jsonrpc {
             fields.insert("jsonrpc", RequestField::Text("2.0"));
@@ -171,10 +172,11 @@ impl Serialize for RequestWire<'_, '_> {
 
 pub(crate) fn write_request(
     request: &Request<'_>,
+    original_id: Option<Json<'_>>,
     id: Option<u64>,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     operation_fits(&request.operation)?;
-    busbar_contract::json::to_writer(out, &RequestWire { request, id })
+    busbar_contract::json::to_writer(out, &RequestWire { request, original_id, id })
         .map_err(|_| Error("request"))
 }
