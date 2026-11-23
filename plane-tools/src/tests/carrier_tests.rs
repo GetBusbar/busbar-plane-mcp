@@ -81,8 +81,11 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     let answered = |n: &str, result: Value| {
         line::reply(&json!({ "jsonrpc": "2.0", "id": n, "result": result })).expect("an answer")
     };
-    let Live::Ask(second) = carriers.replied(7, answered(&n1, json!({ "action": "accept" })), 200)
-    else {
+    let Live::Ask(second) = carriers.replied(
+        7,
+        answered(&n1, json!({ "action": "accept" })),
+        100 + ASK_TIMEOUT_NS - 1,
+    ) else {
         panic!("the round has a second ask");
     };
     let second = line_of(&second);
@@ -90,8 +93,11 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     let n2 = second["id"].as_str().expect("an id").to_owned();
     assert_ne!(n1, n2, "every ask of busbar's is a fresh number");
 
-    let Live::Retry(retry, round) = carriers.replied(7, answered(&n2, json!({ "roots": [] })), 300)
-    else {
+    let Live::Retry(retry, round) = carriers.replied(
+        7,
+        answered(&n2, json!({ "roots": [] })),
+        100 + ASK_TIMEOUT_NS,
+    ) else {
         panic!("the last answer leads to the retry");
     };
     assert_eq!(round, 1);
@@ -102,7 +108,7 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     assert_eq!(retry["params"]["requestState"], "sealed");
     assert_eq!(retry["params"]["inputResponses"]["a"]["action"], "accept");
     assert_eq!(
-        carriers.replied(7, answered(&n2, json!({})), 400),
+        carriers.replied(7, answered(&n2, json!({})), 100 + ASK_TIMEOUT_NS + 1),
         Live::Nothing
     );
 }
@@ -148,6 +154,35 @@ fn an_ask_left_unanswered_is_lapsed_by_the_tick() {
     assert!(
         carriers.tick(u64::MAX, &cat, &|_| false).is_empty(),
         "lapsed once"
+    );
+}
+
+#[test]
+fn an_answer_at_the_deadline_releases_the_fallback_once() {
+    let carriers = Carriers::default();
+    let issued = 1_000;
+    let first = carriers
+        .liven(
+            2,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            issued,
+        )
+        .expect("a round");
+    let id = line_of(&first)["id"].clone();
+    let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"action": "accept"}});
+    let deadline = issued + ASK_TIMEOUT_NS;
+
+    assert_eq!(
+        carriers.replied(2, line::reply(&answer).expect("an answer"), deadline),
+        Live::Fallback(fallback()),
+    );
+    assert!(carriers
+        .tick(deadline, &catalogue(1, SECTION), &|_| false)
+        .is_empty());
+    assert_eq!(
+        carriers.replied(2, line::reply(&answer).expect("an answer"), deadline),
+        Live::Nothing,
     );
 }
 
