@@ -189,6 +189,7 @@ impl Serialize for Messages<'_> {
                     let uri = self.render::<S::Error>(&resource.uri)?;
                     let text = match &resource.text {
                         Some(t) => Some(self.render::<S::Error>(t)?),
+                        None if resource.blob.is_none() => Some(String::new()),
                         None => None,
                     };
                     seq.serialize_element(&Message {
