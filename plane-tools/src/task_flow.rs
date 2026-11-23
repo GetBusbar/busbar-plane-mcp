@@ -237,6 +237,18 @@ fn invalid(id: &impl serde::Serialize, message: String) -> Refusal {
     }
 }
 
+/// The optional answers on a public `tasks/update`. Omission supplies no answers.
+fn update_responses(id: &impl serde::Serialize, params: Option<&Raw>) -> Result<Raw, Refusal> {
+    match params.and_then(|p| crate::checks::member(p.as_bytes(), "inputResponses")) {
+        None => Ok(Raw::from_written(b"{}")),
+        Some(responses) if responses.first() == Some(&b'{') => Ok(Raw::from_written(responses)),
+        Some(_) => Err(invalid(
+            id,
+            "`params.inputResponses` must be an object.".into(),
+        )),
+    }
+}
+
 /// The task could not be moved right now.
 fn busy(id: &impl serde::Serialize) -> Refusal {
     Refusal {
@@ -439,13 +451,10 @@ impl Mcp {
                 Ok(())
             }
             Some(Verb::Update) => {
-                // `plan_update` (tool_tasks, lane C) takes the answers as a map.
-                let responses = s
-                    .params
-                    .as_ref()
-                    .and_then(|p| crate::checks::member(p.as_bytes(), "inputResponses"))
-                    .filter(|r| r.first() == Some(&b'{'))
-                    .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
+                let responses = match update_responses(&rpc_id, s.params.as_ref()) {
+                    Ok(responses) => responses,
+                    Err(refusal) => return s.refuse(out, &refusal),
+                };
                 let update = crate::commit_writer::with_writer(&mut s.scratch, |w| {
                     let update = tasks::plan_update(w, &task, &responses, now)?;
                     if matches!(update, Update::Commit { .. }) {
@@ -1003,4 +1012,44 @@ pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Raw>) -> Raw {
         input_responses: admitted.initial_input_responses.as_ref(),
         name: &admitted.entry.namespaced,
     })
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use busbar_contract::json::json;
+
+    #[test]
+    fn an_update_accepts_an_omitted_or_object_response_map() {
+        for (params, expected) in [
+            (json!({"taskId": "task"}), json!({})),
+            (json!({"inputResponses": {}}), json!({})),
+            (
+                json!({"inputResponses": {"answer": {"action": "accept"}}}),
+                json!({"answer": {"action": "accept"}}),
+            ),
+        ] {
+            assert_eq!(
+                update_responses(&1, Some(&Raw::of(&params))).expect("valid responses"),
+                Raw::of(&expected),
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_with_a_nonobject_response_map_is_refused() {
+        for value in [
+            json!(null),
+            json!([]),
+            json!("answer"),
+            json!(1),
+            json!(true),
+        ] {
+            let params = Raw::of(&json!({"inputResponses": value}));
+            let refusal = update_responses(&1, Some(&params)).expect_err("invalid responses");
+            assert_eq!(refusal.status, 400);
+            assert_eq!(refusal.code, crate::codec::CODE_INVALID_PARAMS);
+            assert_eq!(refusal.id, Some(Raw::of(&1)));
+        }
+    }
 }
