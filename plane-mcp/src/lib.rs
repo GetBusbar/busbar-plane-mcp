@@ -281,7 +281,6 @@ mod codec;
     )
 )]
 mod connect;
-mod connections;
 /// What the plane declares at describe: routes, methods, error numbers (IF 8.6).
 mod describe;
 // busbar:request-path
