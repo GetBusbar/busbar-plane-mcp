@@ -79,6 +79,31 @@ fn only_a_refusal_that_names_no_session_moves_the_ladder() {
 }
 
 #[test]
+fn a_successful_listing_is_preserved_when_session_discovery_is_refused() {
+    for tools in [
+        json!([]),
+        json!([{"name":"read_file","inputSchema":{"type":"object"}}]),
+    ] {
+        let mut request = crate::client::jsonrpc::OutboundRequest::default();
+        crate::client::jsonrpc::tools_list(&mut request, "/fs", 1, None);
+        let template = OutboundCall {
+            verb: "POST",
+            target: request.url.into(),
+            fields: request.headers.into_rows(),
+            body: request.body,
+        };
+        let first = Answer {
+            status: 200,
+            raw: crate::codec::json(&json!({"jsonrpc":"2.0","id":1,"result":{"tools":tools}})),
+            sse: false,
+        };
+        let (mut ladder, init) = Ladder::start(template, first.clone());
+        assert_eq!(body(&init.call)["method"], json!("initialize"));
+        assert_eq!(ladder.initialized(&refused(), None), Next::Settle(first));
+    }
+}
+
+#[test]
 fn the_ladder_opens_with_initialize_without_the_stateless_mirror() {
     let (ladder, first) = Ladder::start(template(), refused());
     assert_eq!(ladder.rung(), Rung::Initializing);
