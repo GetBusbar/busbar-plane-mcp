@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Plane-owned result facts. Content and asks are typed; only open application data and
+//! unknown extension members remain JSON. Borrowed data lives exactly as long as its input.
+
+use busbar_contract::{json, spans};
+use serde::{Serialize, Serializer};
+use std::borrow::Cow;
+
+/// Borrowed application data or an extension member, without a value tree.
+#[derive(Clone, Copy, Debug)]
+pub struct Json<'a>(&'a [u8]);
+
+impl<'a> Json<'a> {
+    /// Validate one complete JSON value, borrowing its storage.
+    pub fn read(bytes: &'a [u8]) -> Result<Self, json::Error> {
+        json::parse::<json::LazyValue<'_>>(bytes)?;
+        Ok(Self(bytes.trim_ascii()))
+    }
+
+    /// The original JSON bytes.
+    #[must_use]
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// Last occurrence of an object member, following the existing wire reader's rule.
+    #[must_use]
+    pub fn member(self, name: &str) -> Option<Self> {
+        let mut found = None;
+        spans::scan(self.0, 0, |m| {
+            if m.is(name) {
+                found = Some(Self(m.value().of(self.0)));
+            }
+        })?;
+        found
+    }
+
+    /// Decode a JSON string, borrowing unescaped text.
+    #[must_use]
+    pub fn text(self) -> Option<Cow<'a, str>> {
+        let raw = self.0;
+        if raw.first() != Some(&b'"') {
+            return None;
+        }
+        if raw.contains(&b'\\') {
+            return json::parse::<String>(raw).ok().map(Cow::Owned);
+        }
+        let inner = raw.get(1..raw.len().checked_sub(1)?)?;
+        std::str::from_utf8(inner).ok().map(Cow::Borrowed)
+    }
+
+    /// Visit object members without allocating a map. Duplicate members are left to the reader.
+    pub fn members(self, mut visit: impl FnMut(Cow<'a, str>, Self)) {
+        spans::scan(self.0, 0, |m| {
+            let key = Self(m.raw_key).text();
+            if let Some(key) = key {
+                visit(key, Self(m.value().of(self.0)));
+            }
+        });
+    }
+
+    /// Visit the elements of an array in order.
+    pub fn elements(self, mut visit: impl FnMut(Self)) -> bool {
+        let mut at = 0;
+        let skip = |at: &mut usize| {
+            while self.0.get(*at).is_some_and(u8::is_ascii_whitespace) {
+                *at += 1;
+            }
+        };
+        skip(&mut at);
+        if self.0.get(at) != Some(&b'[') {
+            return false;
+        }
+        at += 1;
+        skip(&mut at);
+        while self.0.get(at) != Some(&b']') {
+            let Some(end) = spans::value_end(self.0, at) else {
+                return false;
+            };
+            visit(Self(&self.0[at..end]));
+            at = end;
+            skip(&mut at);
+            match self.0.get(at) {
+                Some(b',') => {
+                    at += 1;
+                    skip(&mut at);
+                }
+                Some(b']') => (),
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Serialize for Json<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: json::LazyValue<'_> = json::parse(self.0).map_err(serde::ser::Error::custom)?;
+        value.serialize(serializer)
+    }
+}
+
+/// Open members preserved by a reader for a later writer, without interpreting their values.
+pub type Extensions<'a> = Vec<(Cow<'a, str>, Json<'a>)>;
+
+/// The payload of an embedded resource.
+#[derive(Debug)]
+pub enum ResourceBody<'a> {
+    /// A textual resource.
+    Text(Cow<'a, str>),
+    /// A base64 resource.
+    Blob(Cow<'a, str>),
+}
+
+/// An embedded resource, independent of the revision carrying it.
+#[derive(Debug)]
+pub struct Resource<'a> {
+    /// Resource identifier.
+    pub uri: Cow<'a, str>,
+    /// Optional media type.
+    pub media_type: Option<Cow<'a, str>>,
+    /// Resource data.
+    pub body: ResourceBody<'a>,
+    /// Open resource metadata.
+    pub extensions: Extensions<'a>,
+}
+
+/// One typed content payload.
+#[derive(Debug)]
+pub enum ContentKind<'a> {
+    /// Text.
+    Text(Cow<'a, str>),
+    /// Base64 encoded image and its media type.
+    Image {
+        /// Encoded bytes.
+        data: Cow<'a, str>,
+        /// Media type.
+        media_type: Cow<'a, str>,
+    },
+    /// Base64 encoded audio and its media type.
+    Audio {
+        /// Encoded bytes.
+        data: Cow<'a, str>,
+        /// Media type.
+        media_type: Cow<'a, str>,
+    },
+    /// Embedded textual or binary resource.
+    Resource(Resource<'a>),
+    /// A link naming a resource, with its human-readable name.
+    ResourceLink {
+        /// Resource identifier.
+        uri: Cow<'a, str>,
+        /// Resource name.
+        name: Cow<'a, str>,
+    },
+}
+
+/// Content plus annotations and extension members. No content is carried as an opaque block.
+#[derive(Debug)]
+pub struct Content<'a> {
+    /// Payload.
+    pub kind: ContentKind<'a>,
+    /// Optional audience/priority annotations.
+    pub annotations: Option<Json<'a>>,
+    /// Open members, including `_meta` and link presentation fields.
+    pub extensions: Extensions<'a>,
+}
+
+/// The privilege an upstream ask requires. Ordering matches the existing fail-closed policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AskKind {
+    /// Read caller roots.
+    Roots,
+    /// Ask a human for input.
+    Elicitation,
+    /// Ask the caller to run a model; also the conservative class for unknown asks.
+    Sampling,
+}
+
+/// One named input request from an upstream result.
+#[derive(Debug)]
+pub struct Ask<'a> {
+    /// Correlation name within the result.
+    pub id: Cow<'a, str>,
+    /// Required privilege.
+    pub kind: AskKind,
+    /// Original method, preserving unknown asks for refusal by the caller.
+    pub method: Option<Cow<'a, str>>,
+    /// Method-specific application parameters.
+    pub parameters: Option<Json<'a>>,
+    /// Open members.
+    pub extensions: Extensions<'a>,
+}
+
+/// Whether a result completes the operation or requires caller input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completion {
+    /// Completed operation (including older results with no explicit discriminator).
+    Complete,
+    /// Caller input required.
+    InputRequired,
+}
+
+/// Typed result facts, with the original open members retained for lossless writing.
+#[derive(Debug)]
+pub struct ResultData<'a> {
+    /// Completion state.
+    pub completion: Completion,
+    /// Whether the source explicitly supplied the completion discriminator.
+    pub explicit_completion: bool,
+    /// Content, if this operation returns content.
+    pub content: Option<Vec<Content<'a>>>,
+    /// Application-defined structured output.
+    pub structured: Option<Json<'a>>,
+    /// Tool-level error flag.
+    pub is_error: Option<bool>,
+    /// Requests for caller input, if present.
+    pub asks: Option<Vec<Ask<'a>>>,
+    /// Remaining operation-specific fields and extension members.
+    pub extensions: Extensions<'a>,
+}
+
+/// A malformed or unrepresentable member; the path is in the source dialect's notation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error(pub &'static str);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Error {}

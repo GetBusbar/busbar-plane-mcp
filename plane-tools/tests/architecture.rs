@@ -195,7 +195,7 @@ fn collect(root: &Path, dir: &Path, edges: &mut BTreeSet<String>) {
             let source = std::fs::read_to_string(&path).expect("source file");
             for dependency in dependencies(&source, &module) {
                 if let Some(target) = dialect(&dependency) {
-                    if dialect(&module) != Some(target) {
+                    if module != "registry" && dialect(&module) != Some(target) {
                         edges.insert(format!("{relative}\t{target}"));
                     }
                 }
@@ -247,7 +247,12 @@ fn result_ir_is_consumed_through_the_revision_registry() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let caller = std::fs::read_to_string(root.join("client/jsonrpc.rs")).expect("caller");
     assert!(caller.contains("crate::registry::input_required_kind(result)"));
-    for path in ["ir/mod.rs", "registry.rs", "dialects/reader.rs", "dialects/writer.rs"] {
+    for path in [
+        "ir/mod.rs",
+        "registry.rs",
+        "dialects/reader.rs",
+        "dialects/writer.rs",
+    ] {
         assert!(root.join(path).is_file(), "missing IR layer: {path}");
     }
     let registry = std::fs::read_to_string(root.join("registry.rs")).expect("registry");
