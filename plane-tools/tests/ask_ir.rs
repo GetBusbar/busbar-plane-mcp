@@ -8,7 +8,7 @@ fn malformed_elicitation_is_refused_before_it_can_be_written() {
     for params in [
         r#"{"message":7,"requestedSchema":{"type":"object","properties":{}}}"#,
         r#"{"message":"Consent","mode":"other"}"#,
-        r#"{"message":"Consent","mode":"url","url":"https://example.test"}"#,
+        r#"{"message":"Consent","mode":"url","elicitationId":"consent"}"#,
         r#"{"message":"Consent","requestedSchema":[]}"#,
     ] {
         let body = format!(
@@ -142,4 +142,74 @@ fn a_reserved_call_control_cannot_bypass_the_writer_as_an_extension() {
     let mut out = Vec::new();
     assert!(registry::write_tool_call(Revision::R2024_11_05, &call, &mut out).is_err());
     assert!(out.is_empty());
+}
+
+fn assert_round_trip(revision: Revision, bytes: &[u8]) {
+    let request = registry::read_request(revision, bytes).unwrap();
+    let mut out = Vec::new();
+    registry::write_request(revision, &request, None, &mut out).unwrap();
+    let value =
+        |bytes: &[u8]| busbar_contract::json::parse::<busbar_contract::json::Value>(bytes).unwrap();
+    assert_eq!(value(bytes), value(&out));
+}
+
+#[test]
+fn tool_sampling_retains_message_shapes_schemas_and_nested_extensions() {
+    let body = br#"{"jsonrpc":"2.0","id":"ask","method":"sampling/createMessage","params":{
+        "messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"1","name":"lookup","input":{"key":"q"},"vendor":true}]},
+            {"role":"user","content":{"type":"tool_result","toolUseId":"1","content":[{"type":"text","text":"ok"}],"structuredContent":{"out":1}}}
+        ],"maxTokens":512,"systemPrompt":"Search","stopSequences":["done"],
+        "modelPreferences":{"costPriority":0.3,"hints":[{"name":"fast"}]},
+        "tools":[{"name":"lookup","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},
+          "annotations":{"readOnlyHint":true,"vendor":7},"icons":[{"src":"tool.svg","theme":"light","sizes":["any"]}]}],
+        "toolChoice":{"mode":"auto"},"_meta":{"trace":"x"},"vendor":[0]
+    }}"#;
+    for revision in [Revision::R2025_11_25, Revision::R2026_07_28] {
+        assert_round_trip(revision, body);
+    }
+    for field in [
+        r#""annotations":{"readOnlyHint":"yes"}"#,
+        r#""icons":[{"theme":"dark"}]"#,
+        r#""execution":{"taskSupport":"sometimes"}"#,
+    ] {
+        let body = format!(
+            r#"{{"method":"sampling/createMessage","params":{{"messages":[],"maxTokens":1,"tools":[{{"inputSchema":{{"type":"object"}},"name":"t",{field}}}]}}}}"#
+        );
+        assert!(registry::read_request(Revision::R2025_11_25, body.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn destination_revision_controls_output_schema_and_url_elicitation() {
+    for bytes in [
+        br#"{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1,"tools":[{"name":"t","inputSchema":{"type":"object"},"outputSchema":{"type":"array"}}]}}"#.as_slice(),
+        br#"{"method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"https://example.test"}}"#,
+    ] {
+        assert_round_trip(Revision::R2026_07_28, bytes);
+        let request = registry::read_request(Revision::R2026_07_28, bytes).unwrap();
+        let mut out = b"prefix".to_vec();
+        assert!(registry::write_request(Revision::R2025_11_25, &request, None, &mut out).is_err());
+        assert_eq!(out, b"prefix");
+        assert!(registry::read_request(Revision::R2025_11_25, bytes).is_err());
+    }
+}
+
+#[test]
+fn requests_and_notifications_keep_envelope_and_parameter_extensions() {
+    for revision in [
+        Revision::R2024_11_05,
+        Revision::R2025_06_18,
+        Revision::R2025_11_25,
+        Revision::R2026_07_28,
+    ] {
+        for bytes in [
+            br#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"file:///a","vendor":1},"trace":"r"}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"file:///a","_meta":{"trace":1}}}"#,
+            br#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#,
+            br#"{"jsonrpc":"2.0","method":"notifications/prompts/list_changed","params":{}}"#,
+        ] {
+            assert_round_trip(revision, bytes);
+        }
+    }
 }
