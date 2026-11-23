@@ -362,11 +362,10 @@ pub(crate) enum Page {
 /// A listing read page by page: the tools every page so far named, and how many pages that was.
 #[derive(Debug, Default)]
 pub(crate) struct Pages {
-    /// The tools every page so far named, as their written bytes, comma-separated: the call's own
-    /// buffer, kept until the listing is whole and released with the call.
-    tools: Vec<u8>,
-    /// How many tools `tools` holds.
-    tool_count: usize,
+    /// The names and digests of accepted pages. Schemas are released after each page.
+    observation: Observation,
+    /// The cumulative wire bytes of the tools arrays accepted so far.
+    listed_bytes: usize,
     pages: u32,
 }
 
@@ -400,26 +399,43 @@ impl Pages {
         };
         self.pages = self.pages.saturating_add(1);
         let value = value.as_bytes();
-        let listed = member(value, "tools").and_then(|tools| {
-            elements(tools, |tool| {
-                if self.tools.is_empty() {
-                    self.tools.extend_from_slice(b"{\"tools\":[");
-                } else {
-                    self.tools.push(b',');
-                }
-                self.tools.extend_from_slice(tool);
-                self.tool_count += 1;
-            })
-        });
-        // Not a tool list: judged as one page is, and refused in its words.
-        if listed.is_none() {
-            return Page::Done(trust::observe(value).map_or_else(Sighting::Failed, Sighting::Seen));
+        let Some(tools) = member(value, "tools") else {
+            return Page::Done(Sighting::Failed(crate::cold::text(
+                "the `tools/list` result carries no `tools` array",
+            )));
+        };
+        // Charge the representation before decoding names or hashing any definitions.
+        let bytes = self.listed_bytes.saturating_add(tools.len());
+        if bytes > crate::session::ANSWER_MAX {
+            return Page::Done(Sighting::Failed(crate::cold::text(
+                "the tool list exceeds the aggregate catalogue byte limit",
+            )));
         }
-        if self.tool_count > MAX_LISTED_TOOLS {
+        let Some(count) = elements(tools, |_| {}) else {
+            return Page::Done(Sighting::Failed(crate::cold::text(
+                "the `tools/list` result carries no `tools` array",
+            )));
+        };
+        if self.observation.capabilities.len().saturating_add(count) > MAX_LISTED_TOOLS {
             return Page::Done(Sighting::Failed(crate::cold::owned!(
                 "the tool list names more than {MAX_LISTED_TOOLS} tools across its pages; busbar does not sight a catalogue that large"
             )));
         }
+        let page = match trust::observe(value) {
+            Ok(page) => page,
+            Err(reason) => return Page::Done(Sighting::Failed(reason)),
+        };
+        if page
+            .capabilities
+            .keys()
+            .any(|name| self.observation.capabilities.contains_key(name))
+        {
+            return Page::Done(Sighting::Failed(crate::cold::text(
+                "a `tools/list` result repeats a tool name",
+            )));
+        }
+        self.observation.capabilities.extend(page.capabilities);
+        self.listed_bytes = bytes;
         let cursor = member(value, "nextCursor");
         match cursor.map(|cursor| (text(cursor), cursor == b"null")) {
             Some((Some(cursor), _)) if !cursor.is_empty() => {
@@ -433,18 +449,53 @@ impl Pages {
                 }
             }
             None | Some((None, true)) => {
-                if self.tools.is_empty() {
-                    self.tools.extend_from_slice(b"{\"tools\":[");
-                }
-                self.tools.extend_from_slice(b"]}");
-                Page::Done(
-                    trust::observe(self.tools.as_slice())
-                        .map_or_else(Sighting::Failed, Sighting::Seen),
-                )
+                Page::Done(Sighting::Seen(std::mem::take(&mut self.observation)))
             }
             Some(_) => Page::Done(Sighting::Failed(crate::cold::owned!(
                 "the tool list names a nextCursor that is not a non-empty string"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod page_budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_catalogue_charges_every_page_before_accepting_its_tools() {
+        let tools = br#"[{"name":"last"}]"#;
+        let first = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"nextCursor":"last"}}"#;
+        let page = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"last"}]}}"#;
+        for extra in [0, 1] {
+            let mut pages = Pages::default();
+            pages.listed_bytes = crate::session::ANSWER_MAX - 2 - tools.len() + extra;
+            assert!(
+                matches!(pages.take(200, first, false, &LISTING_ID), Page::More(cursor) if cursor == "last")
+            );
+            let result = pages.take(200, page, false, &(LISTING_ID + 1));
+            if extra == 0 {
+                assert!(
+                    matches!(result, Page::Done(Sighting::Seen(obs)) if obs.capabilities.contains_key("last"))
+                );
+            } else {
+                assert!(
+                    matches!(result, Page::Done(Sighting::Failed(reason)) if reason.contains("byte limit"))
+                );
+                assert!(pages.observation.capabilities.is_empty());
+            }
+        }
+
+        let mut pages = Pages::default();
+        for index in 0..MAX_LISTED_TOOLS {
+            pages
+                .observation
+                .capabilities
+                .insert(index.to_string(), String::new());
+        }
+        assert!(
+            matches!(pages.take(200, page, false, &(LISTING_ID + 1)), Page::Done(Sighting::Failed(reason)) if reason.contains("more than"))
+        );
+        assert!(!pages.observation.capabilities.contains_key("last"));
     }
 }
