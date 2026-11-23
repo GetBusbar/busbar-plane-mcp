@@ -27,7 +27,8 @@ use crate::tools_config::ToolsCfg;
 /// The settings format this plugin writes and reads as current.
 pub(crate) const FORMAT: u64 = 2;
 
-/// The members of a server entry that are core-owned registration fields.
+/// Core-owned registration fields omitted from the served protocol settings. The credential
+/// mode also governs plane policy, so its member override stays in both views.
 const CORE_OWNED: &[&str] = &[
     "url",
     "tls",
@@ -39,7 +40,6 @@ const CORE_OWNED: &[&str] = &[
     "auth",
     "aud",
     "allow_private",
-    "upstream_credentials",
 ];
 
 /// The `mcp:` block, as the plane keeps it (the audience is core's `public_url`; the facts the discovery document
@@ -630,6 +630,43 @@ fn upstream_of(def: &Map) -> Map {
 #[cfg(test)]
 mod declared_tests {
     use super::*;
+
+    #[test]
+    fn migration_preserves_member_credential_overrides_in_the_served_section() {
+        use busbar_contract::config::UpstreamCreds;
+
+        for default in [None, Some("own"), Some("connection")] {
+            let mut legacy = json!({
+                "files": {
+                    "url": "https://mcp.example/mcp",
+                    "pin": {"mechanism": "unpinned"},
+                    "upstream_credentials": "own"
+                }
+            });
+            if let Some(default) = default {
+                legacy
+                    .as_object_mut()
+                    .expect("section")
+                    .insert("upstream_credentials", Value::from(default));
+            }
+            let first = settle(&json::to_vec(&legacy).expect("JSON"))
+                .expect("the member overrides the section default");
+            assert_eq!(
+                first.section.effective_upstream_credentials("files"),
+                Some(UpstreamCreds::Own),
+                "section default {default:?}"
+            );
+            let written = first.config.expect("CONFIG");
+            let config: Value = json::parse(&written).expect("JSON");
+            assert_eq!(config["servers"]["files"]["upstream_credentials"], "own");
+            let second = settle(&written).expect("the canonical bag settles again");
+            assert_eq!(
+                second.section.effective_upstream_credentials("files"),
+                Some(UpstreamCreds::Own)
+            );
+            assert_eq!(second.config, Some(written));
+        }
+    }
 
     #[test]
     fn conversion_keeps_core_fields_in_the_registration_without_fragments() {
