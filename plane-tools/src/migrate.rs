@@ -562,7 +562,7 @@ fn upstream_of(def: &Map) -> Map {
     let mechanism = pin
         .and_then(|p| p.get(&"mechanism"))
         .and_then(Value::as_str);
-    let key = pin.and_then(|p| p.get(&"key")).cloned();
+    let key = pin.and_then(|p| p.get(&"key")).filter(|key| !key.is_null());
     // Core's TLS grammar, written in the registration, reaches core exactly as written (core reads every pin
     // spelling it documents, and keeps only values the operator's block holds); the 1.5.x spellings are moved
     // onto it: `ca_cert_pem` is `trust`, a `cert_spki`/`mtls` `pin.key` is the one `pin_spki`. The section was
@@ -583,7 +583,7 @@ fn upstream_of(def: &Map) -> Map {
     {
         tls.insert("trust", ca.clone());
     }
-    if let (Some("cert_spki" | "mtls"), Some(key)) = (mechanism, key.clone()) {
+    if let (Some("cert_spki" | "mtls"), Some(key)) = (mechanism, key) {
         tls.insert("pin_spki", json!([key]));
     }
     if !tls.is_empty() {
@@ -714,6 +714,15 @@ mod declared_tests {
             tls["client_identity"],
             json!({"module": "file", "settings": {"path": "/client.pem"}})
         );
+    }
+
+    #[test]
+    fn a_null_legacy_key_leaves_the_canonical_tls_pins_intact() {
+        const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+        let tls = converted_tls(&format!(
+            r#"{{"files":{{"url":"https://mcp.example/mcp","pin":{{"mechanism":"cert_spki","key":null}},"tls":{{"pin_spki":["{HEX}"]}}}}}}"#
+        ));
+        assert_eq!(tls["pin_spki"], json!([HEX]));
     }
 
     /// MCP-CORE-TLS: the 1.5.x spellings are moved onto core's: `ca_cert_pem` is `trust`, and a `cert_spki` key
