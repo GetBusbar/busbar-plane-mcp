@@ -1479,6 +1479,14 @@ fn validate_uri_template<'t>(at: &str, template: &'t str) -> Result<Vec<&'t str>
         }
         names.push(name);
         rest = &after[close + 1..];
+        // A final placeholder without a literal suffix is matched without another recursive call.
+        let recursive_steps = names.len() - usize::from(rest.is_empty());
+        if recursive_steps > crate::catalogue::MAX_TEMPLATE_DEPTH {
+            return Err(format!(
+                "{at}: `resource_templates_allow.{template}` exceeds the resource matcher depth of {}",
+                crate::catalogue::MAX_TEMPLATE_DEPTH
+            ));
+        }
         if rest.starts_with('{') {
             return Err(format!(
                 "{at}: adjacent URI-template parameters need a literal separator"

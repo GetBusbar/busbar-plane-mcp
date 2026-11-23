@@ -221,6 +221,9 @@ impl<T> Lookup<T> {
     }
 }
 
+/// Maximum recursive suffix matches after the initial template match.
+pub(crate) const MAX_TEMPLATE_DEPTH: usize = 64;
+
 /// MATCH one level-1 uri template against a concrete uri. A binding is non-empty and holds no `/`,
 /// so one template approves one shape and never a subtree.
 #[must_use]
@@ -232,7 +235,7 @@ pub fn match_uri_template(template: &str, uri: &str) -> Option<BTreeMap<String, 
         budget: &mut usize,
     ) -> Option<BTreeMap<String, String>> {
         *budget = budget.checked_sub(1)?;
-        if depth > 64 {
+        if depth > MAX_TEMPLATE_DEPTH {
             return None;
         }
         let Some(open) = template.find('{') else {

@@ -1587,3 +1587,29 @@ fn a_registration_without_url_or_command_is_core_upstream_implicitly() {
             .unwrap_or_else(|e| panic!("core_upstream flag {flag:?}: refused: {e}"));
     }
 }
+
+#[test]
+fn a_uri_template_is_published_only_within_the_matchers_recursion_limit() {
+    let limit = crate::catalogue::MAX_TEMPLATE_DEPTH;
+    for (count, suffix, accepted) in [
+        (limit, "/end", true),
+        (limit + 1, "", true),
+        (limit + 1, "/end", false),
+        (limit + 2, "", false),
+    ] {
+        let names = (0..count)
+            .map(|i| format!("{{p{i}}}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let template = format!("file:///{names}{suffix}");
+        let uri = format!("file:///{}{suffix}", vec!["x"; count].join("/"));
+        assert_eq!(
+            super::validate_uri_template("test", &template).is_ok(),
+            accepted
+        );
+        assert_eq!(
+            crate::catalogue::match_uri_template(&template, &uri).is_some(),
+            accepted
+        );
+    }
+}
