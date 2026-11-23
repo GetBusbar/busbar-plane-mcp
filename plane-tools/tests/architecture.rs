@@ -241,3 +241,17 @@ fn dependency_reader_handles_grouped_relative_and_commented_paths() {
         ])
     );
 }
+
+#[test]
+fn result_ir_is_consumed_through_the_revision_registry() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let caller = std::fs::read_to_string(root.join("client/jsonrpc.rs")).expect("caller");
+    assert!(caller.contains("crate::registry::input_required_kind(result)"));
+    for path in ["ir/mod.rs", "registry.rs", "dialects/reader.rs", "dialects/writer.rs"] {
+        assert!(root.join(path).is_file(), "missing IR layer: {path}");
+    }
+    let registry = std::fs::read_to_string(root.join("registry.rs")).expect("registry");
+    for revision in ["r2024_11_05", "r2025_06_18", "r2025_11_25", "r2026_07_28"] {
+        assert!(registry.contains(revision), "missing revision: {revision}");
+    }
+}
