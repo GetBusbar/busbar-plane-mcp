@@ -12,8 +12,8 @@
 # WHY THIS ARM STILL READS AND IGNORES THE STDIO LAUNCH COMMAND, SAID OUT LOUD.
 #
 # busbar's MCP client direction reaches an upstream over streamable HTTP (revisions `2026-07-28` back to `2024-11-05`, the
-# last as HTTP+SSE, plane-mcp src/link.rs) and, for a registration written `transport: stdio`, over a child process it supervises
-# (plane-mcp src/child.rs). This arm does not use the stdio member: it registers the fake server by URL on the booted subject.
+# last as HTTP+SSE, plane-tools src/link.rs) and, for a registration written `transport: stdio`, over a child process it supervises
+# (plane-tools src/child.rs). This arm does not use the stdio member: it registers the fake server by URL on the booted subject.
 # The final argv element and `MCP_TARGET_SERVER_COMMAND` are therefore READ AND IGNORED here, and
 # the SAME fake server is reached over the SAME bytes through `fakepeer/http-fake-server.mjs` — the
 # mirror the seam leg already uses. One source of hostility, two transports; the fake server's

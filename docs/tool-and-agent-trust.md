@@ -49,7 +49,7 @@ in one fingerprint:
 
 - **MCP** hashes name + description + input schema into one per-tool `sha256:` digest over a
   canonical rendering, so re-ordering a schema's keys is not drift but changing one character of a
-  description is (the MCP plane plugin, `busbar-plane-mcp`: `trust.rs`, `tool_digest`).
+  description is (the MCP plane plugin, `busbar-plane-tools`: `trust.rs`, `tool_digest`).
 - **A2A** pins the card: a signed card is verified against the operator's out-of-band issuer key,
   or a transport-pinned mechanism (`cert_spki`, `mtls`) checks the key the serving hop presented, as
   the connector observed it; either way the card document's fingerprint is what is approved
@@ -116,7 +116,7 @@ An upstream's own `notifications/tools/list_changed` is attacker-controlled in b
 content. Busbar reads its *timing* only: an accepted, rate-limited notification marks the server's
 snapshot stale so the **next** call re-verifies against the authoritative `tools/list`. The
 notification's body is never read, and the notification can never itself install, approve or
-promote anything (`busbar-plane-mcp`: `client/peer.rs`, `NotificationEffect`).
+promote anything (`busbar-plane-tools`: `client/peer.rs`, `NotificationEffect`).
 
 ---
 

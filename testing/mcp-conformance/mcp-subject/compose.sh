@@ -41,7 +41,7 @@ def set_row(table, key, value):
     print(f"compose: [{table}] {key} = {value}")
 
 if not re.search(r"^pub mod plane_door\b", lib, re.M):
-    set_row("package.metadata.busbar.linked-entry", "plane-mcp-door", '"busbar_plane_mcp"')
+    set_row("package.metadata.busbar.linked-entry", "plane-mcp-door", '"busbar_plane_tools"')
 if not re.search(r"^pub (const|static) DECLARES\b", lib, re.M):
     declares = os.path.join(plane, "declares.json")
     if not os.path.isfile(declares):
@@ -53,14 +53,14 @@ if not re.search(r"^pub (const|static) DECLARES\b", lib, re.M):
     set_row("package.metadata.busbar.linked-declares", "plane-mcp-door",
             '"""include_str!("' + declares + '")"""')
 document = tomllib.loads(text)
-source = document.get("workspace", {}).get("dependencies", {}).get("busbar-plane-mcp", {}).get("git")
+source = document.get("workspace", {}).get("dependencies", {}).get("busbar-plane-tools", {}).get("git")
 if not source:
-    sys.exit("compose: the staged distribution names no git source for busbar-plane-mcp to patch")
+    sys.exit("compose: the staged distribution names no git source for busbar-plane-tools to patch")
 if source in document.get("patch", {}):
     sys.exit(f"compose: the staged distribution already patches {source}")
 text += (f'\n[patch.{json.dumps(source)}]\n'
-         f'busbar-plane-mcp = {{ path = {json.dumps(plane)} }}\n')
-print(f"compose: patched {source} busbar-plane-mcp to {plane}")
+         f'busbar-plane-tools = {{ path = {json.dumps(plane)} }}\n')
+print(f"compose: patched {source} busbar-plane-tools to {plane}")
 open(manifest, "w").write(text)
 PY
 printf '%s\n' "$stage/dist/default/Cargo.toml"

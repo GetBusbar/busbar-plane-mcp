@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! `open` is the plane's migration (IF 7.2, round 31; MIGRATE-ON-BOOT r41): every load path (boot, reload,
+//! admin install) judges the settings bag here, converts an older `tools:` section to the canonical settings
+//! (`format` 2) and hands the core config the older shape held back through `Open::settled`:
+//!
+//! - a server's `url`, `tls` (CA, SPKI pin, client identity) and, for a stdio server, its program (command, args,
+//!   env, `cwd` and the `local_program` pin) become core-owned fields inside `servers.<server>`;
+//! - core first converts the older credential registration into `auth`; that opaque member stays
+//!   inside `servers.<server>` (IF 12.18 round 21), and core keeps credential custody;
+//! - the plane keeps what is protocol policy: the allow-lists (tools, prompts, resources, templates), asks,
+//!   sampling bounds, the pin mechanism word, timeouts, transport word, hooks and the `mcp:` block's resource facts.
+//!
+//! The marker is `format`: absent = the 1.5.x shape (the bare `tools:` section, or wrapped as `{tools, mcp}`);
+//! `2` = current (normalized CONFIG is returned); anything newer is refused R_VERSION, text starting NEWER, and
+//! nothing is written. Pools are core's top-level `pools:`; the host used to inject them into this section and
+//! they are dropped here.
+
+use busbar_contract::json::{
+    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
+};
+use busbar_plugin_abi::fail::{refused, Fail};
+
+use crate::tools_config::ToolsCfg;
+
+/// The settings format this plugin writes and reads as current.
+pub(crate) const FORMAT: u64 = 2;
+
+/// Core-owned registration fields omitted from the served protocol settings. The credential
+/// mode also governs plane policy, so its member override stays in both views.
+const CORE_OWNED: &[&str] = &[
+    "url",
+    "tls",
+    "client_identity",
+    "command",
+    "args",
+    "env",
+    "cwd",
+    "auth",
+    "aud",
+    "allow_private",
+];
+
+/// The `mcp:` block, as the plane keeps it (the audience is core's `public_url`; the facts the discovery document
+/// states and the browser origins admitted beyond loopback stay).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Resource {
+    pub authorization_servers: Vec<String>,
+    pub scopes_supported: Vec<String>,
+    pub allowed_origins: Vec<String>,
+}
+
+/// What judging a bag produced.
+#[derive(Debug)]
+pub(crate) struct Settled {
+    /// Normalized CONFIG, including an unchanged canonical bag.
+    pub config: Option<Vec<u8>>,
+    /// The registrations, judged.
+    pub section: ToolsCfg,
+    /// Core's public base URL, as bound (None when the bag held none).
+    pub public_url: Option<String>,
+    /// The resource facts and admitted origins.
+    pub resource: Resource,
+}
+
+fn check_name(name: &str) -> Result<(), Fail> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
+    {
+        return Err(config_error(format!(
+            "servers.{name}: an upstream name must match [a-z0-9_.-]{{1,64}}"
+        )));
+    }
+    Ok(())
+}
+
+fn config_error(text: impl Into<std::borrow::Cow<'static, str>>) -> Fail {
+    Fail::refused_because(refused::R_CONFIG, text)
+}
+
+fn string_list(value: Option<&Value>, at: &str) -> Result<Vec<String>, Fail> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(config_error(format!("{at} must be a list of strings")));
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| config_error(format!("{at} must be a list of strings")))
+        })
+        .collect()
+}
+
+/// The keys of the documented `mcp:` block (docs/mcp.md). `canonical_uri` is the audience, which is core's: one
+/// still written is accepted and settled into core's `routes.<id>.audience` (CC-53), never kept in the bag.
+const BLOCK_KEYS: [&str; 4] = [
+    "canonical_uri",
+    "authorization_servers",
+    "scopes_supported",
+    "allowed_origins",
+];
+
+/// The reserved key inside `tools:` where core's migrate puts the 1.5.5 `mcp:` root (`D_ADOPTS_ROOT mcp →
+/// endpoint`). A registration may not bear this name.
+pub(crate) const ENDPOINT_KEY: &str = "endpoint";
+
+/// The route bindings key inside `tools:`: core's (D6), never read by the plane.
+const ROUTES_KEY: &str = "routes";
+
+/// Take the adopted block's `canonical_uri` off it: it is core's route audience, never the plane's.
+fn audience_of(block: &mut Value) -> Result<Option<String>, Fail> {
+    let Some(map) = block.as_object_mut() else {
+        return Err(config_error("mcp: must be a mapping"));
+    };
+    audience_in(map)
+}
+
+/// Take `canonical_uri` off `map`: the audience as written (trimmed), `None` when absent or null.
+fn audience_in(map: &mut Map) -> Result<Option<String>, Fail> {
+    match map.remove(&"canonical_uri") {
+        None => Ok(None),
+        Some(uri) if uri.is_null() => Ok(None),
+        Some(uri) => uri
+            .as_str()
+            .map(|uri| Some(uri.trim().to_owned()))
+            .ok_or_else(|| config_error("mcp.canonical_uri must be a string")),
+    }
+}
+
+/// Bind `audience` to every route a caller's credential is presented on, as core's
+/// `routes.<id>.audience` (D6). A route that already names a different audience is refused: the
+/// audience would be written twice.
+fn bind_audience(routes: &mut Map, audience: &str) -> Result<(), Fail> {
+    for id in crate::describe::AUDIENCE_ROUTES {
+        let key = id.to_string();
+        if routes.get(&key.as_str()).is_none() {
+            routes.insert(key.as_str(), json!({}));
+        }
+        let Some(route) = routes.get_mut(&key.as_str()).and_then(Value::as_object_mut) else {
+            return Err(config_error(format!("routes.{key} must be a mapping")));
+        };
+        match route.get(&"audience").map(Value::as_str) {
+            None => {
+                route.insert("audience", audience);
+            }
+            Some(Some(same)) if same == audience => {}
+            Some(_) => {
+                return Err(config_error(format!(
+                    "routes.{key}.audience and mcp.canonical_uri differ; write the audience once"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `routes` mapping of `top`, created when absent.
+fn routes_of(top: &mut Map) -> Result<Map, Fail> {
+    match top.remove(&ROUTES_KEY) {
+        None => Ok(Map::new()),
+        Some(routes) if routes.is_null() => Ok(Map::new()),
+        Some(routes) => routes
+            .into_object()
+            .ok_or_else(|| config_error("routes: must be a mapping")),
+    }
+}
+
+/// An RFC 9728 issuer identifier as docs/mcp.md admits one: an absolute http(s) URI naming an authority.
+fn issuer(uri: &str) -> bool {
+    uri.strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|authority| !authority.is_empty())
+}
+
+fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
+    let Some(block) = block.filter(|b| !b.is_null()) else {
+        return Ok(Resource::default());
+    };
+    let Some(map) = block.as_object() else {
+        return Err(config_error("mcp: must be a mapping"));
+    };
+    for (key, _) in map {
+        if !BLOCK_KEYS.contains(&key) {
+            return Err(config_error(format!("mcp: unknown key `{key}`")));
+        }
+    }
+    let authorization_servers = string_list(
+        map.get(&"authorization_servers"),
+        "mcp.authorization_servers",
+    )?;
+    if let Some(entry) = authorization_servers.iter().find(|entry| !issuer(entry)) {
+        return Err(config_error(format!(
+            "mcp.authorization_servers: the entry `{entry}` is not an absolute http(s) URI"
+        )));
+    }
+    let scopes_supported = string_list(map.get(&"scopes_supported"), "mcp.scopes_supported")?;
+    let allowed_origins = string_list(map.get(&"allowed_origins"), "mcp.allowed_origins")?;
+    // No issuer is no refusal: the plane carries no auth policy (auth is core's, plane-agnostic).
+    // RFC 9728 makes `authorization_servers` OPTIONAL; the document omits it when none is listed,
+    // which is the deployment whose core chain admits callers presenting no credential.
+    Ok(Resource {
+        authorization_servers,
+        scopes_supported,
+        allowed_origins,
+    })
+}
+
+/// Judge `bag` (any shape this plugin supports) and convert it.
+///
+/// # Errors
+/// R_CONFIG naming the field; R_VERSION (NEWER...) for a `format` above [`FORMAT`], R_VERSION for a marker this
+/// plugin does not know.
+pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
+    let trimmed = bag.trim_ascii();
+    let top = if trimmed.is_empty() || trimmed == b"null" {
+        Map::new()
+    } else {
+        match json::parse_value(trimmed).map(Value::into_object) {
+            Ok(Some(map)) => map,
+            Ok(None) => {
+                return Err(config_error(
+                    "the mcp plane's settings must be one JSON object",
+                ))
+            }
+            Err(e) => {
+                return Err(config_error(format!(
+                    "the mcp plane's settings must be one JSON object: {e}"
+                )))
+            }
+        }
+    };
+    match top.get(&"format").map(Value::as_u64) {
+        Some(format) => current(top, format),
+        None => older(top),
+    }
+}
+
+/// The section's text for `ToolsCfg`: reserved keys and the servers, one object.
+fn parse_section(mut section: Map) -> Result<ToolsCfg, Fail> {
+    // Core owns this opaque member in both the older and canonical registration shapes.
+    // Keep it in CONFIG, but never deserialize it as plane policy.
+    for (name, value) in &mut section {
+        if matches!(name, "hooks" | "upstream_credentials") {
+            continue;
+        }
+        if let Some(def) = value.as_object_mut() {
+            def.remove(&"auth");
+        }
+    }
+    // ToolsCfg reads each registration through the section split (a foreign YAML value): numbers reach
+    // it through `parse_foreign`, in binary64, never as the facade's exact-number token map.
+    let text = json::to_vec(&Value::from(section)).map_err(|e| config_error(e.to_string()))?;
+    let cfg = json::parse_foreign::<ToolsCfg>(&text).map_err(|e| config_error(e.to_string()))?;
+    crate::tools_config::validate_published_names(&cfg).map_err(config_error)?;
+    Ok(cfg)
+}
+
+fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
+    match format {
+        Some(FORMAT) => {}
+        Some(newer) if newer > FORMAT => {
+            return Err(Fail::refused_because(
+                refused::R_VERSION,
+                format!(
+                    "NEWER: the mcp plane's settings are format {newer}; this plugin reads up to format {FORMAT}"
+                ),
+            ));
+        }
+        _ => {
+            return Err(Fail::refused_because(
+                refused::R_VERSION,
+                "the mcp plane's settings carry a `format` this plugin does not know",
+            ));
+        }
+    }
+    // Written by core at D_PUBLIC_URL_PATH before every open; the plane reads it, never writes it back: core
+    // refuses an operator config that already holds that position.
+    let public_url = top
+        .remove(&"public_url")
+        .and_then(|v| v.as_str().map(str::to_owned));
+    // The adopted `mcp:` root (`endpoint`): its audience becomes core's route binding, the rest the
+    // plane's resource facts, so the normalized bag carries neither the key nor the audience.
+    if let Some(mut endpoint) = top.remove(&ENDPOINT_KEY) {
+        if top.get(&"resource").is_some() {
+            return Err(config_error(
+                "endpoint: the block is written as both `endpoint` and `resource`; write it once",
+            ));
+        }
+        if let Some(audience) = audience_of(&mut endpoint)? {
+            let mut routes = routes_of(&mut top)?;
+            bind_audience(&mut routes, &audience)?;
+            top.insert(ROUTES_KEY, Value::from(routes));
+        }
+        top.insert("resource", endpoint);
+    }
+    // CC-53: the audience (RFC 8707 `canonical_uri`) is core's, read only as `routes.<id>.audience`. A
+    // current-shape block that still states it, beside the bag or inside its `resource` block, is written back
+    // with it bound to every route a caller's credential is presented on, so core never reads the plane's word.
+    let mut audiences = Vec::new();
+    if let Some(audience) = audience_in(&mut top)? {
+        audiences.push(audience);
+    }
+    if let Some(resource) = top.get_mut(&"resource").filter(|r| r.is_object()) {
+        if let Some(audience) = audience_of(resource)? {
+            audiences.push(audience);
+        }
+    }
+    if !audiences.is_empty() {
+        let mut routes = routes_of(&mut top)?;
+        for audience in &audiences {
+            bind_audience(&mut routes, audience)?;
+        }
+        top.insert(ROUTES_KEY, Value::from(routes));
+    }
+    let normalized = to_bytes(&Value::from(top.clone()))?;
+    top.remove(&"format");
+    // Core's route bindings (D6, incl. the audience): read by core, never by the plane.
+    top.remove(&ROUTES_KEY);
+    let resource = resource_of(top.remove(&"resource").as_ref())?;
+    let servers = match top.remove(&"servers") {
+        None => Map::new(),
+        Some(servers) if servers.is_null() => Map::new(),
+        Some(servers) => servers
+            .into_object()
+            .ok_or_else(|| config_error("servers: must be a mapping"))?,
+    };
+    if let Some(unknown) = top
+        .iter()
+        .map(|(k, _)| k)
+        .find(|k| !matches!(*k, "hooks" | "upstream_credentials"))
+    {
+        return Err(config_error(format!(
+            "the mcp plane's settings: unknown key `{unknown}`"
+        )));
+    }
+    let mut section = top;
+    for (name, def) in &servers {
+        check_name(name)?;
+        if matches!(name, ENDPOINT_KEY | ROUTES_KEY) || section.insert(name, def.clone()).is_some()
+        {
+            return Err(config_error(format!(
+                "servers.{name}: the name is reserved for a section key"
+            )));
+        }
+    }
+    Ok(Settled {
+        config: Some(normalized),
+        section: parse_section(section)?,
+        public_url,
+        resource,
+    })
+}
+
+fn older(mut top: Map) -> Result<Settled, Fail> {
+    // IF §12.7 writes this core value before open, including a legacy bag.
+    let public_url = top
+        .remove(&"public_url")
+        .and_then(|v| v.as_str().map(str::to_owned));
+    // The documented `mcp:` block is this instance's own section, so core hands it over flat. A key of the block
+    // whose value is not a mapping is the block's; a registration is always a mapping, so a server that happens
+    // to bear one of these names keeps its meaning.
+    let mut flat = Map::new();
+    for key in BLOCK_KEYS {
+        if top.get(&key).is_some_and(|value| !value.is_object()) {
+            if let Some(value) = top.remove(&key) {
+                flat.insert(key, value);
+            }
+        }
+    }
+    // The 1.5.x bag is the section itself; a host that wrapped it as `{tools: <section>, mcp: <block>}` is read
+    // the same way. A server named `tools` is told apart by its `pin`.
+    let wrapped = !top.is_empty()
+        && top.iter().all(|(k, _)| k == "tools" || k == "mcp")
+        && top
+            .get(&"tools")
+            .is_none_or(|t| t.is_null() || (t.is_object() && t.get("pin").is_none()));
+    let (mut section, block): (Map, Option<Value>) = if wrapped {
+        let section = match top.remove(&"tools") {
+            None => Map::new(),
+            Some(tools) if tools.is_null() => Map::new(),
+            Some(tools) => tools
+                .into_object()
+                .ok_or_else(|| config_error("tools: must be a mapping"))?,
+        };
+        (section, top.remove(&"mcp"))
+    } else {
+        (top, None)
+    };
+    // The adopted `mcp:` root (`D_ADOPTS_ROOT mcp → endpoint`) is the documented block at its reserved key;
+    // core's route bindings (`routes`) are core's and come back unchanged beside the audience bound below.
+    let mut routes = routes_of(&mut section)?;
+    if section
+        .get(&ENDPOINT_KEY)
+        .is_some_and(|e| e.get("pin").is_some() || e.get("url").is_some())
+    {
+        return Err(config_error(
+            "tools.endpoint: `endpoint` is reserved for the mcp: block inside tools:; rename this server",
+        ));
+    }
+    let block = match (block, section.remove(&ENDPOINT_KEY)) {
+        (block, None) => block,
+        (None, Some(endpoint)) if flat.is_empty() => Some(endpoint),
+        (_, Some(_)) => {
+            return Err(config_error(
+                "mcp: the block is written both as `endpoint` and as `mcp:`; write it once",
+            ))
+        }
+    };
+    let mut block = block.filter(|b| !b.is_null());
+    let mut flat_audience = None;
+    if let Some(uri) = flat.remove(&"canonical_uri") {
+        let mut holder = json!({ "canonical_uri": uri });
+        flat_audience = audience_of(&mut holder)?;
+    }
+    let audience = match block.as_mut() {
+        Some(block) => audience_of(block)?,
+        None => None,
+    }
+    .or(flat_audience);
+    if let Some(audience) = &audience {
+        bind_audience(&mut routes, audience)?;
+    }
+    // Pools and the host-only accounting policy are core's.
+    section.remove(&"pools");
+    section.remove(&"usage_observations");
+    // The whole legacy section is judged first, in its grammar's words.
+    let mut legacy_section = section.clone();
+    for (name, value) in &mut legacy_section {
+        if matches!(name, "hooks" | "upstream_credentials") {
+            continue;
+        }
+        if let Some(def) = value.as_object_mut() {
+            if def.get(&"client_identity").is_some_and(|v| !v.is_null()) {
+                return Err(config_error(format!("servers.{name}.client_identity: combine the certificate and private key PEM into one secret reference for canonical tls.client_identity")));
+            }
+            if let Some(private) = def.remove(&"allow_private") {
+                if !private.is_boolean() {
+                    return Err(config_error(format!(
+                        "servers.{name}.allow_private must be a boolean"
+                    )));
+                }
+                if def.get(&"transport").and_then(Value::as_str) == Some("stdio") {
+                    return Err(config_error(format!(
+                        "servers.{name}.allow_private is inapplicable to stdio"
+                    )));
+                }
+            }
+        }
+    }
+    let legacy = parse_section(legacy_section)?;
+
+    let block = match (block, flat.is_empty()) {
+        (block, true) => block,
+        (None, false) => Some(Value::from(flat)),
+        (Some(_), false) => {
+            return Err(config_error(
+                "mcp: the block is written both wrapped and flat; write it once",
+            ))
+        }
+    };
+    let resource = resource_of(block.as_ref())?;
+
+    let mut authored_servers = Map::new();
+    let mut canonical = Map::new();
+    let mut servers = Map::new();
+    for (name, value) in &section {
+        if matches!(name, "hooks" | "upstream_credentials") {
+            canonical.insert(name, value.clone());
+            continue;
+        }
+        let Some(mut def) = value.as_object().cloned() else {
+            return Err(config_error(format!("tools.{name} must be a mapping")));
+        };
+        check_name(name)?;
+        let mut upstream = upstream_of(&def);
+        if let Some(credentials) = legacy.effective_upstream_credentials(name) {
+            upstream.insert("upstream_credentials", json!(credentials));
+        }
+
+        let exchanges_token = def.contains_key(&"auth")
+            && legacy.effective_upstream_credentials(name)
+                != Some(busbar_contract::config::UpstreamCreds::Connection);
+        for key in CORE_OWNED {
+            def.remove(key);
+        }
+        if let Some(pin) = def.get_mut(&"pin").and_then(Value::as_object_mut) {
+            pin.remove(&"key");
+        }
+        def.insert("core_upstream", true);
+        if exchanges_token {
+            def.insert("exchanges_token", true);
+        }
+        let mut authored = def.clone();
+        authored.append(&mut upstream);
+        authored_servers.insert(name, Value::from(authored));
+
+        servers.insert(name, Value::from(def));
+    }
+
+    let config = {
+        let mut bag = Map::new();
+        bag.insert("format", FORMAT);
+        for (k, v) in &canonical {
+            bag.insert(k, v.clone());
+        }
+        if resource != Resource::default() {
+            bag.insert(
+                "resource",
+                json!({
+                    "authorization_servers": resource.authorization_servers,
+                    "scopes_supported": resource.scopes_supported,
+                    "allowed_origins": resource.allowed_origins,
+                }),
+            );
+        }
+        bag.insert("servers", Value::from(authored_servers));
+        if !routes.is_empty() {
+            bag.insert(ROUTES_KEY, Value::from(routes));
+        }
+        Some(to_bytes(&Value::from(bag))?)
+    };
+    // The state the instance serves is the canonical shape's, so both load paths run one reader.
+    let mut served = canonical;
+    served.append(&mut servers);
+    let section = parse_section(served)?;
+    Ok(Settled {
+        config,
+        section,
+        public_url,
+        resource,
+    })
+}
+
+fn to_bytes(value: &Value) -> Result<Vec<u8>, Fail> {
+    json::to_vec(value).map_err(|e| {
+        Fail::failed_because(
+            busbar_plugin_abi::fail::failed::F_INTERNAL,
+            format!("the mcp plane could not write its settings: {e}"),
+        )
+    })
+}
+
+/// One server entry's core-owned fields, kept inside its registration (`auth` in IF 12.18's vocabulary).
+/// The documented `pin.key` (`sha256/<base64>`, or the plain base64 alias, of one 32-byte SHA-256 digest)
+/// in core's `tls.pin_spki` spelling, `sha256:<64 hex>`. A value that is not one 32-byte digest is carried
+/// unchanged so core refuses it, never silently altered.
+fn core_spki_pin(key: Value) -> Value {
+    use base64::Engine as _;
+    let Some(text) = key.as_str() else {
+        return key;
+    };
+    // The one reader of a written pin (both documented spellings, surrounding space trimmed) gives
+    // the canonical `sha256/<base64>`; core's own spelling is the same digest in hex.
+    let digest = busbar_contract::transport::trust::canonical_key_pin(text)
+        .ok()
+        .and_then(|canonical| {
+            let b64 = canonical.strip_prefix(busbar_contract::transport::trust::KEY_PIN_TAG)?;
+            base64::engine::general_purpose::STANDARD.decode(b64).ok()
+        });
+    match digest {
+        Some(digest) if digest.len() == 32 => {
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            json!(format!("sha256:{hex}"))
+        }
+        _ => key,
+    }
+}
+
+fn upstream_of(def: &Map) -> Map {
+    let mut up = Map::new();
+    if let Some(url) = def
+        .get(&"url")
+        .filter(|u| u.as_str().is_some_and(|s| !s.is_empty()))
+    {
+        up.insert("url", url.clone());
+    }
+    let pin = def.get(&"pin").and_then(Value::as_object);
+    let mechanism = pin
+        .and_then(|p| p.get(&"mechanism"))
+        .and_then(Value::as_str);
+    let key = pin.and_then(|p| p.get(&"key")).cloned();
+    let mut tls = Map::new();
+    if let Some(ca) = def.get(&"tls").and_then(|t| t.get("ca_cert_pem")) {
+        tls.insert("trust", ca.clone());
+    }
+    if let (Some("cert_spki" | "mtls"), Some(key)) = (mechanism, key.clone()) {
+        tls.insert("pin_spki", json!([core_spki_pin(key)]));
+    }
+    if let Some(identity) = def.get(&"client_identity") {
+        tls.insert("client_identity", identity.clone());
+    }
+    if !tls.is_empty() {
+        up.insert("tls", Value::from(tls));
+    }
+    if def.get(&"transport").and_then(Value::as_str) == Some("stdio") {
+        let mut command = Map::new();
+        let mut argv: Vec<Value> = Vec::new();
+        if let Some(program) = def.get(&"command").and_then(Value::as_str) {
+            argv.push(Value::from(program));
+        }
+        if let Some(args) = def.get(&"args").and_then(Value::as_array) {
+            argv.extend(args.iter().cloned());
+        }
+        command.insert("argv", Value::from(argv));
+        for member in ["env", "cwd"] {
+            if let Some(v) = def.get(&member) {
+                command.insert(member, v.clone());
+            }
+        }
+        if let (Some("local_program"), Some(key)) = (mechanism, key) {
+            command.insert("pin", json!({"mechanism": "local_program", "key": key}));
+        }
+        up.insert("command", Value::from(command));
+    }
+    if let Some(private) = def.get(&"allow_private") {
+        up.insert("allow_private", private.clone());
+    }
+
+    if let Some(auth) = def.get(&"auth") {
+        up.insert("auth", auth.clone());
+    }
+    up
+}
+
+#[cfg(test)]
+mod declared_tests {
+    use super::*;
+
+    #[test]
+    fn migration_preserves_member_credential_overrides_in_the_served_section() {
+        use busbar_contract::config::UpstreamCreds;
+
+        for default in [None, Some("own"), Some("connection")] {
+            let mut legacy = json!({
+                "files": {
+                    "url": "https://mcp.example/mcp",
+                    "pin": {"mechanism": "unpinned"},
+                    "upstream_credentials": "own"
+                }
+            });
+            if let Some(default) = default {
+                legacy
+                    .as_object_mut()
+                    .expect("section")
+                    .insert("upstream_credentials", Value::from(default));
+            }
+            let first = settle(&json::to_vec(&legacy).expect("JSON"))
+                .expect("the member overrides the section default");
+            assert_eq!(
+                first.section.effective_upstream_credentials("files"),
+                Some(UpstreamCreds::Own),
+                "section default {default:?}"
+            );
+            let written = first.config.expect("CONFIG");
+            let config: Value = json::parse(&written).expect("JSON");
+            assert_eq!(config["servers"]["files"]["upstream_credentials"], "own");
+            let second = settle(&written).expect("the canonical bag settles again");
+            assert_eq!(
+                second.section.effective_upstream_credentials("files"),
+                Some(UpstreamCreds::Own)
+            );
+            assert_eq!(second.config, Some(written));
+        }
+    }
+
+    #[test]
+    fn conversion_keeps_core_fields_in_the_registration_without_fragments() {
+        let settled = settle(
+            br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}"#,
+        )
+        .expect("legacy");
+        let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
+        assert_eq!(config["servers"]["files"]["url"], "https://mcp.example/mcp");
+        assert!(settled.section.servers["files"].url.is_empty());
+    }
+
+    #[test]
+    fn canonical_open_always_returns_normalized_config() {
+        let settled = settle(br#"{"format":2,"servers":{"files":{"core_upstream":true,"pin":{"mechanism":"unpinned"}}}}"#).expect("visible bag");
+        assert!(settled.config.is_some());
+    }
+
+    #[test]
+    fn split_client_identity_refuses_with_bundle_guidance() {
+        let error = settle(br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"},"client_identity":{"cert":{"module":"file","settings":{"path":"/cert"}},"key":{"module":"file","settings":{"path":"/key"}}}}}"#).expect_err("split identity");
+        assert!(error.text().contains("files"));
+        assert!(error.text().contains("one secret reference"));
+    }
+}
+
+#[cfg(test)]
+mod registration_policy_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_private_reach_stays_only_in_authored_core_fields() {
+        let s = settle(br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"},"allow_private":true}}"#).expect("legacy private");
+        let config: Value = json::parse(&s.config.expect("CONFIG")).expect("JSON");
+        assert_eq!(config["servers"]["files"]["allow_private"], true);
+        for value in ["null", "0", "\"true\"", "[]", "{}"] {
+            let bag = format!(
+                r#"{{"files":{{"url":"https://mcp.example/mcp","pin":{{"mechanism":"unpinned"}},"allow_private":{value}}}}}"#
+            );
+            assert!(settle(bag.as_bytes()).is_err(), "{value}");
+        }
+        assert!(settle(br#"{"files":{"transport":"stdio","command":"/bin/files","pin":{"mechanism":"unpinned"},"allow_private":false}}"#).is_err());
+    }
+
+    #[test]
+    fn stdio_conversion_uses_core_command_argv_grammar() {
+        let s = settle(br#"{"files":{"transport":"stdio","command":"/bin/files","args":["--read-only"],"pin":{"mechanism":"unpinned"}}}"#).expect("legacy stdio");
+        let config: Value = json::parse(&s.config.expect("CONFIG")).expect("JSON");
+        assert_eq!(
+            config["servers"]["files"]["command"]["argv"],
+            json!(["/bin/files", "--read-only"])
+        );
+        assert!(config["servers"]["files"].get("program").is_none());
+        assert!(s.section.servers["files"].command.is_none());
+    }
+}
+
+/// The documented `mcp:` block (docs/mcp.md, "The `mcp:` block") is the plane instance's own section, so core
+/// hands it to the plane flat, with `canonical_uri` lifted off (core's audience word) and its own values
+/// (`public_url`) written in.
+#[cfg(test)]
+mod documented_block_tests {
+    use super::*;
+
+    #[test]
+    fn the_documented_block_handed_flat_is_the_resource_block_not_registrations() {
+        let settled = settle(
+            br#"{"public_url":"https://gateway.example.com","authorization_servers":["https://login.example.com"],"scopes_supported":["mcp.tools.read","mcp.tools.call"],"allowed_origins":[]}"#,
+        )
+        .expect("the documented mcp: block");
+        assert_eq!(
+            settled.resource.authorization_servers,
+            vec!["https://login.example.com".to_owned()]
+        );
+        assert_eq!(
+            settled.resource.scopes_supported,
+            vec!["mcp.tools.read".to_owned(), "mcp.tools.call".to_owned()]
+        );
+        assert!(settled.resource.allowed_origins.is_empty());
+        assert!(
+            settled.section.servers.is_empty(),
+            "no key of the block is a server"
+        );
+        let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
+        assert_eq!(
+            config["resource"]["authorization_servers"],
+            json!(["https://login.example.com"])
+        );
+    }
+
+    #[test]
+    fn each_documented_key_is_read_alone() {
+        let s = settle(br#"{"authorization_servers":["http://127.0.0.1:9100"]}"#).expect("issuers");
+        assert_eq!(
+            s.resource.authorization_servers,
+            vec!["http://127.0.0.1:9100".to_owned()]
+        );
+        let s = settle(
+            br#"{"authorization_servers":["https://login.example.com"],"scopes_supported":["mcp:tools:list"]}"#,
+        )
+        .expect("scopes");
+        assert_eq!(
+            s.resource.scopes_supported,
+            vec!["mcp:tools:list".to_owned()]
+        );
+        let s = settle(
+            br#"{"authorization_servers":["https://login.example.com"],"allowed_origins":["https://app.example.com"]}"#,
+        )
+        .expect("origins");
+        assert_eq!(
+            s.resource.allowed_origins,
+            vec!["https://app.example.com".to_owned()]
+        );
+        // Core lifts `canonical_uri`; a bag that still carries it is read, the word left to core.
+        let s = settle(br#"{"canonical_uri":"https://gateway.example.com/mcp","authorization_servers":["https://login.example.com"]}"#)
+            .expect("canonical_uri");
+        assert!(s.section.servers.is_empty());
+    }
+
+    /// NEEDS MIN3-REDS (196): the format-2 bag the migrator writes back carries core's `canonical_uri` beside
+    /// the plane's keys; the next boot reads it (the word left to core), so a migrated config restarts.
+    #[test]
+    fn a_format_2_bag_with_cores_audience_settles() {
+        let s = settle(br#"{"format":2,"canonical_uri":"https://gateway.example.com/mcp","resource":{"authorization_servers":["https://login.example.com"]},"servers":{}}"#)
+            .expect("the migrator's own output settles");
+        assert_eq!(s.resource.authorization_servers.len(), 1);
+        assert!(s.section.servers.is_empty());
+    }
+
+    #[test]
+    fn the_block_beside_registrations_keeps_both() {
+        let s = settle(br#"{"authorization_servers":["https://login.example.com"],"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}"#)
+            .expect("block and a registration");
+        assert_eq!(s.resource.authorization_servers.len(), 1);
+        assert!(s.section.servers.contains_key("files"));
+    }
+
+    /// The plane carries no auth policy (owner directive: auth is core's, plane-agnostic): a block that
+    /// names no issuer settles with none in every shape it arrives in, as `auth.chain: [anonymous]` needs
+    /// (RFC 9728 `authorization_servers` is OPTIONAL). A malformed issuer is still refused (below). A bag
+    /// with no block at all is the closed door.
+    #[test]
+    fn a_block_that_names_no_issuer_settles_with_none() {
+        for bag in [
+            &br#"{"authorization_servers":[]}"#[..],
+            br#"{"scopes_supported":["mcp.tools.read"]}"#,
+            br#"{"allowed_origins":[]}"#,
+            br#"{"canonical_uri":"https://gateway.example.com/mcp"}"#,
+            br#"{"tools":{},"mcp":{"canonical_uri":"https://gateway.example.com/mcp"}}"#,
+            br#"{"tools":{},"mcp":{"authorization_servers":null}}"#,
+            br#"{"format":2,"resource":{},"servers":{}}"#,
+        ] {
+            let settled = settle(bag).expect(std::str::from_utf8(bag).unwrap());
+            assert!(settled.resource.authorization_servers.is_empty());
+        }
+        for closed in [
+            &b"{}"[..],
+            br#"{"public_url":"https://gateway.example.com"}"#,
+        ] {
+            let settled = settle(closed).expect("no block: the door is closed, not refused");
+            assert_eq!(settled.resource, Resource::default());
+        }
+    }
+
+    #[test]
+    fn a_block_key_written_wrong_is_refused_by_name() {
+        for bag in [
+            &br#"{"authorization_servers":"https://login.example.com"}"#[..],
+            br#"{"authorization_servers":[7]}"#,
+            br#"{"authorization_servers":["login.example.com"]}"#,
+            br#"{"authorization_servers":["https://"]}"#,
+            br#"{"scopes_supported":"mcp.tools.read"}"#,
+            br#"{"allowed_origins":true}"#,
+        ] {
+            let error = settle(bag).expect_err(std::str::from_utf8(bag).unwrap());
+            assert!(error.text().contains("mcp."), "{}", error.text());
+        }
+    }
+}
+
+/// CF8-MCP-MIGRATE-REBOOT: the document a 1.5.5 `mcp:` block is written back as is the one the next
+/// boot reads. Its route bindings are written only in core's route words (`config::min3` RouteKeys:
+/// `audience`, `auth_instances`; D6, DESIGN-REFINE §17), the audience on every route a caller's
+/// credential is presented on, and settling the written document again writes nothing new.
+#[cfg(test)]
+mod reboot_tests {
+    use super::*;
+
+    /// Core's per-route words: all a written `routes.<id>` may hold.
+    const CORE_ROUTE_KEYS: [&str; 2] = ["audience", "auth_instances"];
+    /// The registration keys core keeps and never hands the plane (core `upstreams::declared` CORE_KEYS).
+    const CORE_REGISTRATION_KEYS: [&str; 8] = [
+        "provider",
+        "url",
+        "command",
+        "tls",
+        "auth",
+        "upstream_credentials",
+        "allow_private",
+        "resource",
+    ];
+    const AUDIENCE: &str = "http://127.0.0.1:20100/mcp";
+    /// The documented `cert_spki` key spelling (docs/mcp.md `pin.key`), carried to core's `tls.pin_spki`.
+    const PIN: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+    /// The same digest in core's `sha256:<64 hex>` spelling.
+    const PIN_CORE: &str =
+        "sha256:b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+
+    #[test]
+    fn a_settled_legacy_block_is_written_in_cores_route_words_and_settles_again_unchanged() {
+        let legacy = format!(
+            r#"{{"canonical_uri":"{AUDIENCE}","authorization_servers":["http://127.0.0.1:20102"],"scopes_supported":["mcp:tools:list"],"test":{{"url":"https://127.0.0.1:20103/mcp","pin":{{"mechanism":"cert_spki","key":"{PIN}"}}}}}}"#
+        );
+        let first = settle(legacy.as_bytes()).expect("the 1.5.5 block settles");
+        let written = first.config.clone().expect("the block is written back");
+        let doc: Value = json::parse(&written).expect("JSON");
+        assert!(
+            doc.get("canonical_uri").is_none(),
+            "the audience is written once, on the routes"
+        );
+        let routes = doc
+            .get("routes")
+            .and_then(Value::as_object)
+            .expect("routes");
+        assert_eq!(routes.len(), crate::describe::AUDIENCE_ROUTES.len());
+        for id in crate::describe::AUDIENCE_ROUTES {
+            let key = id.to_string();
+            let route = routes
+                .get(&key.as_str())
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("route {id} is bound"));
+            for (word, _) in route {
+                assert!(
+                    CORE_ROUTE_KEYS.contains(&word),
+                    "routes.{id}.{word} is not a word core reads"
+                );
+            }
+            assert_eq!(
+                route.get(&"audience").and_then(Value::as_str),
+                Some(AUDIENCE),
+                "route {id}"
+            );
+        }
+        assert_eq!(
+            doc["servers"]["test"]["tls"]["pin_spki"],
+            json!([PIN_CORE]),
+            "the documented pin spelling reaches core's tls.pin_spki as core's sha256:<hex> digest"
+        );
+
+        // The next boot hands the plane its block as core does: `routes` lifted off (core's
+        // prepass) and each registration's connection fields kept by core (`upstreams::declared`
+        // CORE_KEYS). That bag settles, and its normalized form is that bag: nothing new is written.
+        let mut visible = doc.clone();
+        let top = visible.as_object_mut().expect("the written block");
+        top.remove(&ROUTES_KEY);
+        let servers = top
+            .get_mut(&"servers")
+            .and_then(Value::as_object_mut)
+            .expect("servers");
+        let names: Vec<String> = servers.iter().map(|(name, _)| name.to_owned()).collect();
+        for name in &names {
+            let server = servers
+                .get_mut(&name.as_str())
+                .and_then(Value::as_object_mut)
+                .expect("a registration");
+            for key in CORE_REGISTRATION_KEYS {
+                server.remove(&key);
+            }
+        }
+        let next_boot = json::to_vec(&visible).expect("JSON");
+        let second = settle(&next_boot).expect("the written document settles on the next boot");
+        let rewritten: Value = json::parse(&second.config.expect("normalized")).expect("JSON");
+        assert_eq!(
+            rewritten, visible,
+            "settling the written document writes nothing new"
+        );
+        assert_eq!(second.resource, first.resource);
+        assert_eq!(
+            second.section.servers.keys().collect::<Vec<_>>(),
+            first.section.servers.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[cfg(test)]
+mod injected_conversion_tests {
+    #[test]
+    fn host_values_are_not_legacy_registrations() {
+        let settled = super::settle(br#"{"public_url":"https://gateway.example","tools":{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}}"#).expect("wrapped legacy with host values");
+        assert_eq!(
+            settled.public_url.as_deref(),
+            Some("https://gateway.example")
+        );
+        assert!(settled.section.servers.contains_key("files"));
+    }
+}
+
+/// MCP-PIN-GRAMMAR: a documented `pin.key` is read by the shared `canonical_key_pin`, so every
+/// spelling that reader accepts (the `sha256/<base64>` canonical form, the plain base64 alias,
+/// either one with surrounding whitespace) reaches core's `tls.pin_spki` as the same digest.
+#[cfg(test)]
+mod pin_grammar_tests {
+    use super::core_spki_pin;
+    use busbar_contract::json::{JsonValueTrait as _, Value};
+
+    const B64: &str = "uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
+    const CORE: &str = "sha256:b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
+
+    #[test]
+    fn every_documented_pin_spelling_reaches_core_as_the_same_digest() {
+        for written in [
+            format!("sha256/{B64}"),
+            B64.to_owned(),
+            format!("  sha256/{B64}\n"),
+            format!(" {B64} "),
+        ] {
+            let got = core_spki_pin(Value::from(written.as_str()));
+            assert_eq!(got.as_str(), Some(CORE), "spelling {written:?}");
+        }
+    }
+
+    #[test]
+    fn a_pin_that_is_not_one_digest_is_carried_unchanged_for_core_to_refuse() {
+        for written in ["sha256/PIN==", "sha256:b93f", "", "sha256/"] {
+            let got = core_spki_pin(Value::from(written));
+            assert_eq!(got.as_str(), Some(written));
+        }
+    }
+}
