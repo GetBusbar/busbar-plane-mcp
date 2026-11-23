@@ -53,7 +53,7 @@ pub(crate) fn subject(path: &str) -> Option<&str> {
 /// The digest `sha256:<64 hex>` as the 32 bytes the trust book keeps.
 pub(crate) fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
     let hex = digest.strip_prefix("sha256:")?;
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];

@@ -128,16 +128,17 @@ pub(crate) fn judge(
     Ok(())
 }
 
-/// TRUST(TRUST_SERVES) for one tool of one party, at its last sighting (an empty digest).
+/// Judge the observed digest, or consult the last sighting for an ordinary admission.
 pub(crate) fn trust_serves(
     out: &mut Out<'_>,
     check: u32,
     party: &str,
     item: &str,
+    digest: Option<&[u8; 32]>,
 ) -> Result<(), Fail> {
     let mut tail = Reply::new();
     tail.put_text(tag::TR_PARTY, party)?;
-    tail.put_pair(tag::TR_ITEM, item, &[])?;
+    tail.put_pair(tag::TR_ITEM, item, digest.map_or(&[][..], |hash| &hash[..]))?;
     out.put_pod_tail(
         tag::TRUST,
         &TrustRec {

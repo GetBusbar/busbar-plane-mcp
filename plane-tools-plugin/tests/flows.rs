@@ -18,6 +18,9 @@
 //! What only core's ledger can show (DETACH/SIGNAL fan-out across replicas, the channel's slot table, a
 //! decode FAULT) is core's side of the same cases (`busbar-plugin-test/tests/c_mcp_*.rs`).
 
+#[path = "support/live_catalogue.rs"]
+mod live_catalogue;
+
 use busbar_contract::json::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -119,7 +122,7 @@ fn ops_of(ops: Records<'_>) -> Vec<Op> {
 struct Sighting {
     party: String,
     has_catalog: bool,
-    items: Vec<String>,
+    items: Vec<(String, [u8; 32])>,
 }
 
 /// What one answer (a request, an upstream, a piece or an end) told core to do, owned.
@@ -138,6 +141,7 @@ struct Told {
     /// Every JUDGE the plane stated, answered or not.
     judged: usize,
     sightings: Vec<Sighting>,
+    judged_digests: Vec<[u8; 32]>,
     trusts: Vec<(u32, u32, String, Option<String>)>,
     commits: Vec<(u32, Vec<Op>)>,
     exchanges: Vec<u32>,
@@ -197,7 +201,10 @@ impl Told {
                         assert_eq!(record.tag, p::tag::TR_ITEM);
                         let (name, digest) = record.pair().expect("a sighting item pair");
                         assert_eq!(digest.len(), 32, "a tool digest is SHA-256");
-                        name.to_owned()
+                        (
+                            name.to_owned(),
+                            digest.try_into().expect("the checked SHA-256 digest"),
+                        )
                     })
                     .collect(),
             }),
@@ -206,12 +213,17 @@ impl Told {
                 op,
                 party,
                 item,
-            } => self.trusts.push((
-                check,
-                op,
-                party.to_owned(),
-                item.map(|(name, _)| name.to_owned()),
-            )),
+            } => {
+                if let Some((_, Some(digest))) = item {
+                    self.judged_digests.push(digest);
+                }
+                self.trusts.push((
+                    check,
+                    op,
+                    party.to_owned(),
+                    item.map(|(name, _)| name.to_owned()),
+                ));
+            }
             PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
             // A caller's upstream connection is core's: a plane that states CONNECT fails every flow.
             PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
@@ -254,6 +266,7 @@ impl Told {
         self.judges.extend(next.judges);
         self.judged += next.judged;
         self.sightings.extend(next.sightings);
+        self.judged_digests.extend(next.judged_digests);
         self.trusts.extend(next.trusts);
         self.commits.extend(next.commits);
         self.exchanges.extend(next.exchanges);
@@ -712,7 +725,8 @@ impl Flight {
             // VERIFY-ON-CALL (docs/mcp.md): the attempt lists the member's tools before the call. The member
             // answers its live list (this core's `distrust` holds the verdicts), the look's own request is set
             // aside, and what follows it (the call, on its own exchange) is the attempt.
-            let mut call = self.answered(core, 0, 200, &[LISTED], true);
+            let list = live_catalogue::listed(CONFIG, &member, &told.up_bodies[0]);
+            let mut call = self.answered(core, 0, 200, &[&list], true);
             call.exchanges.retain(|exchange| *exchange != LOOK_CALL);
             self.told.absorb(call);
             return;
@@ -1093,10 +1107,6 @@ const LOOK_CALL: u32 = 0x100;
 /// The server's live tool list, as `fs` answers a `tools/list` (id 1).
 const FS_TOOLS: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","description":"Reads a file.","inputSchema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}}}}]}}"#;
 
-/// A member's live tool list as the cases that are not about verify-on-call answer a look ([`Flight::reach`]):
-/// the trust book's verdicts are this core's `distrust`, whatever the member lists.
-const LISTED: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
-
 /// Whether an attempt's answer is a look: its one request is the member's `tools/list`, and no exchange of its
 /// own carried a call.
 fn is_look(told: &Told) -> bool {
@@ -1164,6 +1174,8 @@ fn a_server_the_book_serves_is_looked_at_once_per_verify_ttl() {
     assert_eq!(told.status, Some(200));
 
     let mut again = served_call(&mut core, &node);
+    let digest = told.sightings[0].items[0].1;
+    assert_eq!(again.told.judged_digests, [digest]);
     assert!(
         again.told.exchanges.is_empty(),
         "within verify_ttl the call itself is the attempt's exchange 0"
@@ -1190,6 +1202,74 @@ fn a_server_the_book_serves_is_looked_at_once_per_verify_ttl() {
         "another instance has its own clock: it looks first: {listing}"
     );
     elsewhere.end(&mut core);
+}
+
+#[test]
+fn a_cached_tool_cannot_authorize_an_omitted_sibling() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut first = served_call(&mut core, &node);
+    pass_look(&mut core, &mut first);
+    assert_eq!(first.end(&mut core).status, Some(200));
+
+    let body = tools_call("fs_slow", json!({}), json!({}), json!({}));
+    let mut sibling = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    sibling.upstream(&mut core);
+    assert!(is_look(&sibling.told));
+    sibling.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+    assert_eq!(sibling.told.status, Some(502));
+    assert!(sibling.told.exchanges.is_empty());
+    sibling.end(&mut core);
+
+    let again = served_call(&mut core, &node);
+    assert!(
+        is_look(&again.told),
+        "the later observation retired the cached verdict"
+    );
+    again.end(&mut core);
+}
+
+#[test]
+fn an_older_serving_answer_cannot_restore_a_superseded_observation() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut earlier = served_call(&mut core, &node);
+    earlier.feed(&mut core, 0, 200, &[FS_TOOLS], false);
+    let mut pending = earlier.upstream_piece(0, p::P_END, &[]);
+    assert_eq!(pending.trusts.len(), 1);
+
+    let mut later = served_call(&mut core, &node);
+    let listing = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"slow"}]}}"#;
+    later.feed(&mut core, 0, 200, &[listing], true);
+    assert_eq!(later.end(&mut core).status, Some(502));
+
+    core.settle(&*node, earlier.session(), "alice", &mut pending);
+    assert!(pending.exchanges.contains(&LOOK_CALL));
+    earlier.end(&mut core);
+    let next = served_call(&mut core, &node);
+    assert!(is_look(&next.told));
+    next.end(&mut core);
+}
+
+#[test]
+fn a_caller_bound_connection_keeps_its_live_verification_per_call() {
+    let mut core = Core::new();
+    core.answers_looks = false;
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call("gh_issues", json!({}), json!({}), json!({}));
+    for _ in 0..2 {
+        let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+        flight.upstream(&mut core);
+        assert!(is_look(&flight.told));
+        let listing = live_catalogue::listed(CONFIG, "gh", &flight.told.up_bodies[0]);
+        flight.feed(&mut core, 0, 200, &[&listing], true);
+        assert_eq!(flight.told.exchanges, [LOOK_CALL]);
+        flight.feed(&mut core, LOOK_CALL, 200, &[RESULT_JSON.as_bytes()], true);
+        assert_eq!(flight.end(&mut core).status, Some(200));
+    }
 }
 
 /// `verify_ttl: 0s` re-verifies every call: a verification the trust book just served is not reused.
@@ -1295,7 +1375,11 @@ fn an_unsighted_servers_first_call_sights_it_then_is_judged_then_sent() {
     };
     assert_eq!(sighting.party, unsighted.0);
     assert!(sighting.has_catalog);
-    assert_eq!(sighting.items, [unsighted.1.as_str()]);
+    let [(name, digest)] = sighting.items.as_slice() else {
+        panic!("the exact observed tool");
+    };
+    assert_eq!(name, &unsighted.1);
+    assert_eq!(listed.judged_digests.as_slice(), &[*digest]);
     assert!(matches!(
         listed.trusts.as_slice(),
         [(_, p::TRUST_SERVES, party, Some(tool))] if (party, tool) == (&unsighted.0, &unsighted.1)
@@ -1331,6 +1415,33 @@ fn an_unsighted_servers_first_call_sights_it_then_is_judged_then_sent() {
     let told = flight.end(&mut core);
     assert_eq!(told.status, Some(200));
     assert_eq!(told.member.as_deref(), Some("fs"));
+}
+
+/// A historic serving decision cannot supply a tool omitted by the completed member listing.
+#[test]
+fn verification_refuses_an_absent_tool_before_requesting_a_historic_serving_decision() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut flight = served_call(&mut core, &node);
+    let listing =
+        br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"confirm"},{"name":"slow"}]}}"#;
+    flight.feed(&mut core, 0, 200, &[listing], false);
+    let told = flight.upstream_piece(0, p::P_END, &[]);
+    let [sighting] = told.sightings.as_slice() else {
+        panic!("one complete observation")
+    };
+    assert!(sighting.has_catalog);
+    let names: Vec<_> = sighting
+        .items
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["confirm", "slow"]);
+    assert!(told.trusts.is_empty());
+    assert!(!told.exchanges.contains(&LOOK_CALL));
+    assert_eq!(told.status, Some(502));
+    assert_eq!(told.json()["id"], 1);
 }
 
 /// A look whose sighting the trust book does not serve (the server changed) refuses the call: nothing of it is
@@ -1436,6 +1547,93 @@ fn stdio_look(core: &mut Core, node: &Arc<dyn PlanePort>, body: &[u8]) -> Flight
         &busbar_contract::json::to_vec(&result).expect("a catalogue"),
     );
     flight
+}
+
+#[test]
+fn a_replacement_attachment_accepts_only_its_own_serving_check() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call("kid_work", json!({}), json!({}), json!({}));
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+
+    let listed = |core: &mut Core, flight: &mut Flight, slot| {
+        flight.channel(core);
+        flight.attach(core, slot);
+        let last_request = |flight: &Flight| -> Value {
+            busbar_contract::json::parse(&flight.told.sent.last().unwrap().1)
+                .expect("child request")
+        };
+        let greeting = last_request(flight);
+        assert_eq!(greeting["method"], "initialize");
+        let initialized = json!({"jsonrpc":"2.0","id":greeting["id"],"result":{
+            "protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"child","version":"1"}
+        }});
+        flight.child(core, &busbar_contract::json::to_vec(&initialized).unwrap());
+        let request = last_request(flight);
+        assert_eq!(request["method"], "tools/list");
+        let listing = live_catalogue::listed(
+            CONFIG,
+            "kid",
+            &busbar_contract::json::to_vec(&request).unwrap(),
+        );
+        let told = flight.upstream_piece(1, p::P_TEXT | p::P_FIN, &listing);
+        assert!(told.sent.is_empty());
+        let [(check, p::TRUST_SERVES, _, _)] = told.trusts.as_slice() else {
+            panic!("one check for the new sighting");
+        };
+        *check
+    };
+    let verdicts = |flight: &mut Flight, batch: &[(u32, u32)]| {
+        let answers: Vec<_> = batch
+            .iter()
+            .map(|&(check, verdict)| TrustAnswer {
+                check,
+                verdict,
+                catalog: None,
+                items: &[],
+                named: "",
+            })
+            .collect();
+        let mut reply = Reply::new();
+        encode_trust_answers(&mut reply, &answers).unwrap();
+        let mut told = Told::default();
+        node.piece(
+            flight.session(),
+            p::FROM_CORE,
+            0,
+            p::P_TRUST,
+            reply.as_bytes(),
+            &mut |out| told.take(out),
+        )
+        .unwrap();
+        told
+    };
+    let previous = listed(&mut core, &mut flight, 3);
+    assert_eq!(
+        verdicts(&mut flight, &[(previous, p::DISTRUST_NONE)])
+            .sent
+            .len(),
+        1
+    );
+    let current = listed(&mut core, &mut flight, 4);
+    assert_ne!(previous, current);
+    let stale = verdicts(&mut flight, &[(previous, p::DISTRUST_NONE)]);
+    assert!(stale.sent.is_empty() && stale.status.is_none());
+    let accepted = verdicts(
+        &mut flight,
+        &[(previous, p::DISTRUST_CHANGED), (current, p::DISTRUST_NONE)],
+    );
+    let [(_, call)] = accepted.sent.as_slice() else {
+        panic!("one verified call")
+    };
+    let call: Value = busbar_contract::json::parse(call).unwrap();
+    assert_eq!(call["method"], "tools/call");
+    assert_eq!(call["params"]["name"], "work");
+    assert!(verdicts(&mut flight, &[(current, p::DISTRUST_NONE)])
+        .sent
+        .is_empty());
+    flight.end(&mut core);
 }
 
 /// A served child receives the tool call after listing and trust verification.

@@ -23,6 +23,9 @@
 //! Everything is driven through the SDK's safe test host (`Harness`), the plane's port driven as core's
 //! session task drives it; this file plays the rest of core (one store, the grants, the trust verdicts).
 
+#[path = "support/live_catalogue.rs"]
+mod live_catalogue;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -754,9 +757,6 @@ const ROUTE_MCP: u32 = 2;
 /// The exchange a call goes out on after a look (the look's `tools/list` carried exchange 0).
 const LOOK_CALL: u32 = 0x100;
 
-/// A member's live tool list, as it answers a look (verify-on-call's `tools/list` ahead of a call).
-const LISTED: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
-
 /// Whether an attempt's answer is a look: its one request is the member's `tools/list`.
 fn is_look(told: &Told) -> bool {
     matches!(told.ups.as_slice(), [up] if up.exchange == 0 && {
@@ -909,12 +909,13 @@ impl Flight {
             // VERIFY-ON-CALL (docs/mcp.md): the attempt lists the member's tools before the call. The member
             // answers its live list (this core serves every tool), the look's own request is set aside, and what
             // follows it (the call, on its own exchange) is the attempt, read as the attempt's exchange 0.
+            let listed = live_catalogue::listed(&config(), &member, &told.ups[0].body);
             let mut head = Reply::new();
             encode_upstream_head(&mut head, 200, &[], None, None).expect("a head fits");
             let mut call = Told::default();
             for (flags, bytes) in [
                 (p::P_HEAD, head.as_bytes()),
-                (p::P_BODY, LISTED),
+                (p::P_BODY, listed.as_slice()),
                 (p::P_END, &[][..]),
             ] {
                 let next = self.answered(core, p::FROM_UPSTREAM, 0, flags, bytes);
