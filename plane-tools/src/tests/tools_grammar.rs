@@ -722,7 +722,7 @@ fn mtls_without_a_client_identity_is_refused_and_with_one_reads() {
     });
     let err = grammar(bare).expect_err("mtls with nothing to present");
     assert!(
-        err.contains("`pin.mechanism: mtls` needs `client_identity:`"),
+        err.contains("`pin.mechanism: mtls` needs `tls.client_identity:`"),
         "{err}"
     );
 

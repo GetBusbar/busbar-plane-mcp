@@ -934,11 +934,8 @@ fn validate_client_identity(at: &str, def: &McpServerDefCfg) -> Result<(), Strin
         def.client_identity.is_some() || def.tls.as_ref().is_some_and(McpTlsCfg::presents_identity);
     if def.pin.mechanism == McpPinMechanism::ClientCertBinding && !presents {
         return Err(format!(
-            "{at}: `pin.mechanism: mtls` needs `client_identity:` — the `cert:` and `key:` \
-             references to the certificate busbar PRESENTS to this server (or core's \
-             `tls.client_identity:`, one reference to the PEM chain and key). `mtls` means the server \
-             is served behind mutual TLS, and a client with nothing to present is refused at the \
-             handshake with `CertificateRequired`, not at the pin."
+            "{at}: `pin.mechanism: mtls` needs `tls.client_identity:`, a single secret reference \
+             to the PEM certificate chain and private key presented to this server."
         ));
     }
     if def.client_identity.is_some() && def.url.starts_with("http://") {
