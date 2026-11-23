@@ -1,5 +1,11 @@
 # Per-user upstream connections
 
+Qualification checkpoint: the interface below describes the current implementation;
+the complete browser callback followed by a successful caller-bound tool call is
+not yet qualified on the selected 1.6 candidate. See
+[connection qualification](connection-qualification.md) for source pins, CI evidence,
+the verification-refusal correction and remaining owner dependencies.
+
 A registration with `upstream_credentials: connection` reaches its upstream with each
 caller's own connection: the caller consents once, at Busbar, and Busbar keeps the
 grant (PKCE, the code exchange, refresh and revocation) for that verified caller only.
@@ -55,3 +61,9 @@ caller. Client-supplied `user`, `client_id` or `clientInfo` does not establish
 identity. Two applications sharing one Busbar credential share one connection; use
 separate credentials for separate consent. A connection never falls back to a shared
 credential and never forwards the inbound token.
+
+Core seals grants in the configured store. Keeping a connection across restart or
+replicas requires the same durable store, at-rest key and binding names. A memory
+store loses grants on process restart. The older, process-local MCP implementation's
+blanket requirement to enroll again after restart does not describe durable core
+custody. A store-reader fixture is not proof of a real binary restart.
