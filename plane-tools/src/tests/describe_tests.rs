@@ -331,3 +331,38 @@ fn the_endpoint_route_alone_serves_an_empty_walk() {
     assert_eq!(empty_walk_item(id::MCP), want);
     assert_eq!(plane::tag::D_ROUTE_EMPTY_WALK, 0x01BA);
 }
+
+/// THE PLANE'S UNIT SET (GENERIC UNITS): every usage class it declares is a unit, priced, limited and
+/// budgeted under its own name with no further item. The set is exactly the three classes `usage` reports,
+/// each named once and well formed, `tool_calls` among them.
+#[test]
+fn the_unit_set_is_the_declared_classes_and_holds_tool_calls() {
+    use crate::describe::USAGE_CLASSES;
+    let units: Vec<&str> = USAGE_CLASSES.iter().map(|(_, class)| *class).collect();
+    assert_eq!(units, ["tool_calls", "bytes", "per_request"]);
+    assert!(units.contains(&"tool_calls"));
+    let unique: BTreeSet<&str> = units.iter().copied().collect();
+    assert_eq!(unique.len(), units.len(), "each unit is named once");
+    for class in &units {
+        assert!(
+            class
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "{class}"
+        );
+    }
+    assert_eq!(
+        USAGE_CLASSES
+            .iter()
+            .find(|(_, c)| *c == "tool_calls")
+            .map(|(u, _)| *u),
+        Some(plane::UNIT_COUNT)
+    );
+    assert_eq!(
+        USAGE_CLASSES
+            .iter()
+            .find(|(_, c)| *c == "bytes")
+            .map(|(u, _)| *u),
+        Some(plane::UNIT_BYTES)
+    );
+}
