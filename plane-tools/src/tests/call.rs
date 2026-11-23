@@ -2170,3 +2170,25 @@ fn progress_with_a_matching_token_still_requires_a_numeric_measurement() {
         assert!(relay.frame(message, &caller, ProgressTo::Line(1)).is_none());
     }
 }
+
+#[test]
+fn stateless_admission_refuses_session_task_control_before_asking() {
+    let mut asked = false;
+    let result = admit_call(
+        &catalogue(),
+        &json!(4),
+        Some(&json!({"name":"fs_read_file","task":{"ttl":1000}})),
+        &no_header,
+        &everyone,
+        &mut |_, _| {
+            asked = true;
+            crate::ask::AskDecision::Proceed
+        },
+    );
+    let Admission::Refused(refusal, _) = result else {
+        panic!("task control was lost")
+    };
+    assert_eq!(refusal.code, crate::codec::CODE_INVALID_PARAMS);
+    assert!(refusal.message.contains("params.task"));
+    assert!(!asked);
+}

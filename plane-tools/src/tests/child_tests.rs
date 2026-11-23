@@ -292,3 +292,18 @@ fn the_hand_over_record_is_status_then_body_and_nothing_else() {
         "the waiter and the asker are told apart"
     );
 }
+
+#[test]
+fn malformed_sampling_is_judged_by_method_before_its_payload() {
+    let request = json!({"jsonrpc":"2.0","id":"s","method":"sampling/createMessage",
+        "params":{"messages":[{"role":"system","content":{"type":"text","text":"hi"}}],"maxTokens":9}});
+    for (grants, reason) in [
+        (r#"{"sampling":true}"#, "ask_malformed"),
+        ("{}", "ask_ungranted"),
+    ] {
+        let Reaction::Reply(bytes) = react(&request, "kid", Some(&def(grants))) else {
+            panic!("invalid sampling request was relayed");
+        };
+        assert_eq!(reply(&bytes)["error"]["data"]["reason"], reason);
+    }
+}
