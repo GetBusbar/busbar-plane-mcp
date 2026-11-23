@@ -1297,6 +1297,15 @@ fn c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_j
         &mut core,
         br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
     );
+    let (_, listing) = flight.told.sent.last().expect("the catalogue request");
+    let listing: Value = busbar_contract::json::parse(listing).expect("a JSON-RPC request");
+    assert_eq!(listing["method"], "tools/list");
+    let listed = json!({"jsonrpc":"2.0", "id":listing["id"].clone(),
+        "result":{"tools":[{"name":"work", "inputSchema":{"type":"object"}}]}});
+    flight.child(
+        &mut core,
+        &busbar_contract::json::to_vec(&listed).expect("a catalogue"),
+    );
     let (_, call) = flight.told.sent.last().expect("the call is written");
     let call: Value = busbar_contract::json::parse(call).expect("the call is JSON");
     assert_eq!(call["method"], "tools/call", "{call}");
