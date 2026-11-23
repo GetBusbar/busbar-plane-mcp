@@ -1292,3 +1292,88 @@ fn publish_as_distinct_names_settle() {
     }));
     crate::migrate::settle(&bag).expect("distinct names settle");
 }
+
+/// Core has already bound the endpoint and the caller's connection before the plane reads it.
+#[test]
+fn core_converted_connection_accepts_host_owned_endpoint_and_metadata() {
+    let section = json!({"fs": {
+        "core_upstream": true,
+        "pin": {"mechanism": "unpinned"},
+        "upstream_credentials": "connection"
+    }});
+    let cfg = grammar(section.clone()).expect("core owns the endpoint and consent metadata");
+    assert_eq!(
+        cfg.effective_upstream_credentials("fs"),
+        Some(busbar_contract::config::UpstreamCreds::Connection)
+    );
+    assert_eq!(door_validate(&section).unwrap(), cfg);
+}
+
+/// Apps follows the scalar override rule, including an inherited connection and an own override.
+#[test]
+fn core_converted_apps_uses_effective_connection_mode() {
+    for (default, member, accepted) in [
+        (None, Some("connection"), true),
+        (Some("connection"), None, true),
+        (Some("own"), Some("connection"), true),
+        (Some("connection"), Some("own"), false),
+        (Some("own"), None, false),
+        (None, None, false),
+    ] {
+        let mut section = json!({"fs": {
+            "core_upstream": true,
+            "pin": {"mechanism": "unpinned"},
+            "apps": {"enabled": true}
+        }});
+        if let Some(default) = default {
+            section["upstream_credentials"] = json!(default);
+        }
+        if let Some(member) = member {
+            section["fs"]["upstream_credentials"] = json!(member);
+        }
+        let result = grammar(section.clone());
+        assert_eq!(result.is_ok(), accepted, "{section}: {result:?}");
+        assert_eq!(door_validate(&section), result);
+    }
+}
+
+#[test]
+fn core_converted_connection_refuses_stdio() {
+    let section = json!({"fs": {
+        "core_upstream": true,
+        "pin": {"mechanism": "unpinned"},
+        "transport": "stdio",
+        "upstream_credentials": "connection"
+    }});
+    let error = grammar(section).expect_err("a caller connection requires a network hop");
+    assert!(error.contains("HTTPS MCP endpoint"), "{error}");
+}
+
+/// The canonical bag keeps core's opaque connection input, with no plane-owned consent metadata.
+#[test]
+fn core_converted_apps_settles_with_core_connection_input() {
+    let bag = json!({"format": 2, "upstream_credentials": "connection", "servers": {
+        "fs": {
+            "core_upstream": true,
+            "pin": {"mechanism": "unpinned"},
+            "apps": {"enabled": true},
+            "auth": {"connection": {
+                "issuer": "https://issuer.test", "resource": "https://upstream.test/mcp",
+                "client_id": "public", "redirect_uri": "https://client.test/cb",
+                "authorization_endpoint": "https://issuer.test/authorize",
+                "token_endpoint": "https://issuer.test/token"
+            }}
+        }
+    }});
+    let settled = crate::migrate::settle(&busbar_contract::json::to_vec(&bag).unwrap())
+        .expect("core-converted Apps connection settles");
+    assert_eq!(
+        settled.section.effective_upstream_credentials("fs"),
+        Some(busbar_contract::config::UpstreamCreds::Connection)
+    );
+    let written: Value = busbar_contract::json::parse(&settled.config.unwrap()).unwrap();
+    assert_eq!(
+        written, bag,
+        "core's connection input stays byte-for-byte in the bag"
+    );
+}
