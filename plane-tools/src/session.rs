@@ -44,8 +44,8 @@ use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
 use crate::ask::{AskDecision, AskState, AskStateRef, Bind, Rejected, Retry, Seal};
 use crate::call::{
-    admit_trusted, judge_arguments, outbound, outbound_program, settle_call_as, Admission,
-    AdmittedCall, CallLine, Settled, Trust,
+    admit_trusted, judge_arguments, judge_http_continuation, outbound, outbound_program,
+    settle_call_as, Admission, AdmittedCall, CallLine, Settled, Trust,
 };
 use crate::catalogue::ToolEntry;
 use crate::child::{
@@ -3214,7 +3214,7 @@ impl Mcp {
         };
         let judged = s.judged.clone();
         let verdict = judge_arguments(admission, &mut |_, dest| judged.get(dest).copied());
-        match verdict {
+        match judge_http_continuation(verdict, &self.section) {
             Admission::Refused(refusal, line) => {
                 if let Some(line) = line {
                     self.record_line(out, &mut s.scratch, &line)?;

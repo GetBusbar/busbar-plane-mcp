@@ -39,7 +39,8 @@ use serde::Serialize;
 
 use crate::tool_arrival::Refusal;
 use crate::tools_config::{
-    McpServerDefCfg, SamplingBoundsCfg, TaskSupport, DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
+    McpServerDefCfg, SamplingBoundsCfg, ServerTransport, TaskSupport, ToolsCfg,
+    DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
 };
 use busbar_contract::vocab;
 use busbar_plugin_abi::fail::{fact, refused};
@@ -1795,6 +1796,15 @@ impl AskRefusal {
             AskRefusal::SamplingBound { .. } => "sampling_bound_exceeded",
         }
     }
+
+    fn for_call(&self, admitted: &AdmittedCall) -> (Refusal, CallLine) {
+        let message: String = crate::cold::owned!("{}", self);
+        let reason = self.audit_reason();
+        (
+            catalogue_refusal(STATUS_FORBIDDEN, &admitted.id, message, reason),
+            CallLine::resolved(&admitted.entry, vocab::OUTCOME_REFUSED, reason),
+        )
+    }
 }
 
 /// What one far-end answer came to.
@@ -2042,8 +2052,35 @@ fn judge_ask(
     })
 }
 
+/// Bound a redeemed HTTP reply before dispatch, measuring its already serialised continuation.
+/// Stdio measures the child response frames when they are ready to write.
+pub(crate) fn judge_http_continuation(admission: Admission, section: &ToolsCfg) -> Admission {
+    let Admission::Go(admitted) = admission else {
+        return admission;
+    };
+    let Some(relay) = &admitted.relay else {
+        return Admission::Go(admitted);
+    };
+    let server = &*admitted.entry.server;
+    let def = section.servers.get(server);
+    if def
+        .and_then(|def| def.transport)
+        .is_some_and(ServerTransport::spawns_child)
+    {
+        return Admission::Go(admitted);
+    }
+    let bounds = def.map(|def| def.sampling_bounds).unwrap_or_default();
+    match judge_input_response(server, &bounds, relay.continuation.as_bytes().len()) {
+        Ok(()) => Admission::Go(admitted),
+        Err(refusal) => {
+            let (refusal, line) = refusal.for_call(&admitted);
+            Admission::Refused(refusal, Some(line))
+        }
+    }
+}
+
 /// THE CALLER'S REPLY TO AN ASK, bounded (`sampling_bounds.max_input_response_bytes`): `forwarded` is
-/// the serialised byte length of exactly what would be sent upstream.
+/// the serialised byte length of the reply for the selected transport.
 pub fn judge_input_response(
     server: &str,
     bounds: &SamplingBoundsCfg,
@@ -2190,16 +2227,11 @@ pub fn judge_sampling_bounds<'a>(
 /// An upstream ask busbar declined: `403`, `-32000`, the refusal's words and reason.
 #[must_use]
 pub fn ask_refused(admitted: &AdmittedCall, refusal: &AskRefusal) -> Settled {
-    let message: String = crate::cold::owned!("{}", refusal);
-    forbidden(admitted, message, refusal.audit_reason())
-}
-
-/// `admitted`'s call refused after it went out: `403`, `-32000`, `message` and `reason`.
-fn forbidden(admitted: &AdmittedCall, message: String, reason: &'static str) -> Settled {
+    let (refusal, line) = refusal.for_call(admitted);
     Settled::Answer {
-        status: STATUS_FORBIDDEN,
-        body: catalogue_refusal(STATUS_FORBIDDEN, &admitted.id, message, reason).body(),
-        line: CallLine::resolved(&admitted.entry, vocab::OUTCOME_REFUSED, reason),
+        status: refusal.status,
+        body: refusal.body(),
+        line,
     }
 }
 
