@@ -416,17 +416,12 @@ fn older(mut top: Map) -> Result<Settled, Fail> {
         }
     };
     let mut block = block.filter(|b| !b.is_null());
-    let mut flat_audience = None;
-    if let Some(uri) = flat.remove(&"canonical_uri") {
-        let mut holder = json!({ "canonical_uri": uri });
-        flat_audience = audience_of(&mut holder)?;
-    }
-    let audience = match block.as_mut() {
+    let flat_audience = audience_in(&mut flat)?;
+    let wrapped_audience = match block.as_mut() {
         Some(block) => audience_of(block)?,
         None => None,
-    }
-    .or(flat_audience);
-    if let Some(audience) = &audience {
+    };
+    for audience in [wrapped_audience, flat_audience].iter().flatten() {
         bind_audience(&mut routes, audience)?;
     }
     // Pools and the host-only accounting policy are core's.
@@ -851,6 +846,25 @@ mod documented_block_tests {
             .expect("block and a registration");
         assert_eq!(s.resource.authorization_servers.len(), 1);
         assert!(s.section.servers.contains_key("files"));
+    }
+
+    #[test]
+    fn wrapped_and_flat_legacy_audiences_must_agree() {
+        let conflict = settle(br#"{"tools":{},"canonical_uri":"https://gateway.example.com/tools","mcp":{"canonical_uri":"https://gateway.example.com/mcp"}}"#)
+            .expect_err("the legacy audiences differ");
+        assert!(conflict
+            .text()
+            .contains("audience and mcp.canonical_uri differ"));
+
+        let settled = settle(br#"{"tools":{},"canonical_uri":"https://gateway.example.com/mcp","mcp":{"canonical_uri":"https://gateway.example.com/mcp"}}"#)
+            .expect("the same legacy audience can be bound twice");
+        let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
+        for id in crate::describe::AUDIENCE_ROUTES {
+            assert_eq!(
+                config["routes"][id.to_string().as_str()]["audience"],
+                "https://gateway.example.com/mcp"
+            );
+        }
     }
 
     /// The plane carries no auth policy (owner directive: auth is core's, plane-agnostic): a block that
