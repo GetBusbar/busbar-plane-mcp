@@ -1089,3 +1089,39 @@ fn clock_rollback_keeps_the_previous_transition_time() {
     let state = State::working(1, T0);
     assert_eq!(state.moved(Status::Cancelled, T0 - 1).at_ms, T0);
 }
+
+#[test]
+fn partial_relay_answer_retains_the_task_for_the_remaining_window() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let doc = Park::relayed(
+        &raw(json!({"inputRequests": {
+            "one": {"method": "elicitation/create", "params": {}},
+            "two": {"method": "elicitation/create", "params": {}}
+        }})),
+        "sealed".into(),
+        raw(json!({"name": "fs_read"})),
+        "digest".into(),
+    );
+    store.put_all(doc.records(ID, 1).expect("park"));
+    assert!(store.commit(&transition_ops(
+        ID,
+        &task.raw,
+        task.state.moved(Status::InputRequired, T0)
+    )));
+    let task = store.read(ID).expect("parked");
+    let response = raw(json!({"one": "accepted"}));
+    let now = T0 + ACTIVE_TASK_ABANDON_MS - 10_000;
+    let Planned::Commit {
+        ops,
+        next: Next::Parked,
+    } = plan_update(&task, &response, now)
+    else {
+        panic!("partial update within the relay window")
+    };
+    assert!(ops
+        .iter()
+        .any(|op| matches!(op, Op::Put(key, _, 10) if key == &prefix(ID))));
+    assert!(store.commit(&ops));
+    assert_eq!(store.read(ID).expect("still parked").remaining().len(), 1);
+}
