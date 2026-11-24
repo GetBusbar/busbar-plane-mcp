@@ -181,7 +181,7 @@ previously spent approvals.
 ## Build
 
 ```bash
-cargo build --release -p busbar-plane-mcp-plugin
+cargo build --release -p busbar-plane-mcp-plugin --features dropped-in
 ```
 
 ## Tests
