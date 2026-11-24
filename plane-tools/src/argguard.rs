@@ -163,10 +163,14 @@ pub struct ArgRefusal {
 
 impl std::fmt::Display for ArgRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown;
         let at = if self.pointer.is_empty() {
             "the argument"
-        } else {
+        } else if self.pointer.len() <= EXCERPT_BYTES {
             self.pointer.as_str()
+        } else {
+            shown = excerpt(&self.pointer);
+            shown.as_str()
         };
         match &self.declared_format {
             Some(fmt) => write!(
@@ -516,17 +520,18 @@ fn inspection_budget(schema: Weight, arguments: &[u8]) -> Result<(), ArgWhy> {
 fn refusal(pointer: &str, declared_format: Option<&str>, why: ArgWhy) -> ArgRefusal {
     let declared_format = declared_format.map(|f| crate::cold::owned!("{f}"));
     ArgRefusal {
-        pointer: excerpt(pointer),
+        pointer: crate::cold::text(pointer),
         declared_format,
         why,
     }
 }
 
+const EXCERPT_BYTES: usize = 256;
+
 /// A bounded diagnostic excerpt; do not copy hostile argument strings into errors wholesale.
 /// Made only for a refusal.
 fn excerpt(value: &str) -> String {
-    const LIMIT: usize = 256;
-    let mut end = value.len().min(LIMIT);
+    let mut end = value.len().min(EXCERPT_BYTES);
     while !value.is_char_boundary(end) {
         end -= 1;
     }
@@ -563,19 +568,19 @@ fn walk(
 ) -> Result<(), ArgRefusal> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ArgRefusal {
-            pointer: excerpt(pointer),
+            pointer: crate::cold::text(pointer),
             declared_format: None,
             why: ArgWhy::DepthExceeded,
         });
     }
     inspect.work.nodes(|nodes| {
         expanded(inspect, schemas, nodes).map_err(|why| ArgRefusal {
-            pointer: excerpt(pointer),
+            pointer: crate::cold::text(pointer),
             declared_format: None,
             why,
         })?;
         let unreadable = |pointer: &str| ArgRefusal {
-            pointer: excerpt(pointer),
+            pointer: crate::cold::text(pointer),
             declared_format: None,
             why: ArgWhy::WorkExceeded,
         };
@@ -592,7 +597,7 @@ fn walk(
                 push_token(pointer, k);
                 inspect.work.nodes(|children| {
                     child_for_key(inspect, nodes, k, children).map_err(|why| ArgRefusal {
-                        pointer: excerpt(pointer),
+                        pointer: crate::cold::text(pointer),
                         declared_format: None,
                         why,
                     })?;

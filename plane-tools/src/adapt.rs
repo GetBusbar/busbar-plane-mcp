@@ -8,7 +8,7 @@
 //! method (and target name) into request headers. A session revision states those facts once, in
 //! `initialize`, and then relies on the session. So a session request is RAISED into the stateless
 //! shape before dispatch ([`raise`]), and the answer is LOWERED back into the session revision after
-//! it ([`lower_result`]). There is no second dispatch table.
+//! it ([`lower_answer`]). There is no second dispatch table.
 //!
 //! What a session client is allowed to reach is decided here too ([`session_method`]): the methods
 //! the session revisions define. The stateless revision's own methods (`server/discover`,
@@ -236,10 +236,28 @@ pub(crate) fn validate_param_annotations(schema: Option<&Raw>) -> Result<(), &'s
         else {
             return Ok(());
         };
-        let mut any = false;
-        each_member(doc, properties, |_, _| any = true);
-        if depth >= MAX_PARAM_DEPTH && any {
-            return Err("The tool's header annotations exceed the supported property depth.");
+        if depth >= MAX_PARAM_DEPTH {
+            // Plain properties may be deeper than the mirror. Only a header declaration
+            // beyond its reach makes the configured header contract incomplete.
+            let mut pending = vec![properties];
+            while let Some(properties) = pending.pop() {
+                let mut annotated = false;
+                each_member(doc, properties, |_, definition| {
+                    if member(doc, definition.start, "x-mcp-header").is_some() {
+                        annotated = true;
+                    } else if let Some(children) = member(doc, definition.start, "properties")
+                        .filter(|span| is_object_at(doc, *span))
+                    {
+                        pending.push(children);
+                    }
+                });
+                if annotated {
+                    return Err(
+                        "The tool's header annotations exceed the supported property depth.",
+                    );
+                }
+            }
+            return Ok(());
         }
         let mut failed = None;
         each_member(doc, properties, |_, definition| {

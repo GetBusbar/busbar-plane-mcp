@@ -353,4 +353,9 @@ fn invalid_annotations_are_reported_instead_of_ignored() {
     assert!(validate_param_annotations(Some(&deep))
         .unwrap_err()
         .contains("depth"));
+    let mut plain = busbar_contract::json::json!({"properties":{"target":{"type":"string"}}});
+    for _ in 0..=MAX_PARAM_DEPTH {
+        plain = busbar_contract::json::json!({"properties":{"nested":plain}});
+    }
+    validate_param_annotations(Some(&plain)).expect("ordinary deep properties need no mirror");
 }

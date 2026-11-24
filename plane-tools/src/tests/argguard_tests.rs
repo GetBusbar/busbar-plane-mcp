@@ -694,6 +694,15 @@ fn pointer_tokens_are_escaped_so_a_key_cannot_forge_a_location() {
     assert_eq!(err.pointer, "/a~1b");
 }
 
+#[test]
+fn long_refusal_locations_remain_exact_in_the_structured_field() {
+    let path = format!("/notes/{}/label", "é".repeat(140));
+    let refused = super::refusal(&path, None, ArgWhy::DepthExceeded);
+    assert_eq!(refused.pointer, path);
+    assert!(refused.to_string().contains('…'));
+    assert!(!refused.to_string().contains("/label"));
+}
+
 /// An address the connector destination guard refuses is refused in a tool argument too: the
 /// argument check used the 1.5.5 plaintext predicate, which misses these ranges. The zone forms
 /// are spelled `%25lo` as a URL carries them; the host reader percent-decodes to `%lo` and
