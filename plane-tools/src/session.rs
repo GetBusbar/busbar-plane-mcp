@@ -306,7 +306,6 @@ pub(crate) enum Channel {
     Attaching,
     Greeting(Greeting),
     Listing,
-    ReadingApp,
     Idle,
     /// The host is applying CH_READY before it schedules the next carrier turn.
     Publishing(crate::revision::Revision),
@@ -651,13 +650,6 @@ impl Call {
 
     fn channel_member(&self) -> Option<&str> {
         self.listing_member()
-            .or_else(|| {
-                self.apps
-                    .as_ref()?
-                    .mapping
-                    .as_ref()
-                    .map(|m| m.server.as_str())
-            })
             .or_else(|| self.admitted.as_ref().map(|a| a.entry.server.as_ref()))
     }
 
@@ -719,7 +711,6 @@ impl Call {
         self.stage = Stage::AppsDone;
         self.apps = None;
         self.raw = Vec::new();
-        self.release_channel(Channel::None);
         self.waiting = 0;
         self.clear_access_checks();
     }
@@ -1033,24 +1024,7 @@ fn selected_channel(
     out: &mut impl Writer,
 ) -> Result<(), Fail> {
     let member = target.upstream.get();
-    let expected = s.listing_member().or_else(|| {
-        if s.stage != Stage::AppsForwarded {
-            return None;
-        }
-        s.apps
-            .as_ref()
-            .and_then(|a| a.mapping.as_ref())
-            .map(|mapping| mapping.server.as_str())
-    });
-    // The admitted call's member is compared in place: the last of the three it may be.
-    let selected = match expected {
-        Some(expected) => expected == member,
-        None => s
-            .admitted
-            .as_ref()
-            .is_some_and(|admitted| *admitted.entry.server == *member),
-    };
-    if !selected
+    if s.channel_member() != Some(member)
         || !section
             .servers
             .get(member)
@@ -1070,11 +1044,7 @@ fn selected_channel(
     s.template = None;
     s.idless_revision = None;
     s.up_scope = None;
-    attach_channel(s, member, out)?;
-    if s.stage == Stage::AppsForwarded {
-        s.stage = Stage::Forwarded;
-    }
-    Ok(())
+    attach_channel(s, member, out)
 }
 
 /// The principal a request is for: the auth answer's subject, or the ungoverned chain's.
@@ -1573,7 +1543,6 @@ impl Plane for Mcp {
                 .probe
                 .as_ref()
                 .is_some_and(|probe| probe.outcome.is_some())
-                || s.stage == Stage::AppsDone
                 || s.responded && s.stage == Stage::Answered)
         {
             s.finish(out)?;
@@ -3378,14 +3347,6 @@ impl Mcp {
             s.waiting &= !wait::LOOKUP;
             return self.apps_check_access(s, out, Stage::AppsGrant);
         }
-        if s.stage == Stage::Forwarded && s.channel == Channel::Attaching {
-            if flags & plane::P_ERROR != 0 {
-                return Self::apps_refused(s, out, "UI resource read failed.");
-            }
-            if flags & plane::P_CHANNEL != 0 {
-                return self.channel_attached(h, s, bytes, out);
-            }
-        }
         let start = match s.stage {
             Stage::AppsGrant => 0,
             Stage::AppsRelease => APPS_RELEASE_CHECK_START,
@@ -3502,7 +3463,6 @@ impl Mcp {
                 "not the member this UI resource is published for",
             );
         };
-        // A stdio member's UI resource is read on its channel, once attached (`channel_apps_read`).
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
@@ -3603,21 +3563,6 @@ impl Mcp {
         }
         let raw = std::mem::take(&mut s.raw);
         self.answered(h, s, exchange, raw, out)
-    }
-
-    /// The member's channel is attached: the read of the UI resource, under its next attachment-local ID.
-    fn channel_apps_read(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
-            return Ok(());
-        };
-        let Some(cfg) = self.section.servers.get(&mapping.server).map(|d| &d.apps) else {
-            return Self::apps_refused(s, out, "UI resource read failed.");
-        };
-        let id = s.next_child_id()?;
-        let effective = s.apps_scope(self.catalogue.generation()).effective(cfg);
-        let request = crate::apps_flow::read_request("", &id, &mapping, &effective);
-        s.channel = Channel::ReadingApp;
-        self.channel_read_request(s, request.body, out)
     }
 
     /// The member's whole answer to the relayed read (`sent` = the id it was asked under): judged against the
@@ -4392,9 +4337,6 @@ impl Mcp {
 
     fn child_declaration(&self, s: &Call, revision: crate::revision::Revision) -> Option<Raw> {
         let def = self.section.servers.get(s.channel_member()?)?;
-        let apps = s
-            .apps_scope(self.catalogue.generation())
-            .effective(&def.apps);
         let grants = s
             .admitted
             .as_ref()
@@ -4402,7 +4344,7 @@ impl Mcp {
             .unwrap_or_default();
         let empty = Raw::empty_object();
         let source = s.admitted.as_ref().map_or(&empty, |a| &a.capabilities);
-        Some(greeting::capabilities(source, grants, &apps, revision))
+        Some(greeting::capabilities(source, grants, revision))
     }
 
     fn child_discover(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
@@ -4484,8 +4426,7 @@ impl Mcp {
             return Ok(());
         }
         s.channel = Channel::Calling;
-        let resources = s.apps.as_ref().is_some_and(|a| a.mapping.is_some());
-        if resources && !s.child_features.resources || !resources && !s.child_features.tools {
+        if !s.child_features.tools {
             return self.channel_failed(
                 s,
                 out,
@@ -4503,9 +4444,7 @@ impl Mcp {
     ) -> Result<(), Fail> {
         s.release_channel(Channel::Failed);
         s.failed = true;
-        if s.apps_read() {
-            Self::apps_refused(s, out, why)?;
-        } else if s.listing_member().is_some() || Self::looking(s) {
+        if s.listing_member().is_some() || Self::looking(s) {
             self.listing_done(s, Sighting::Failed(crate::cold::text(why)), out)?;
         } else if let Some(admitted) = s.admitted.clone() {
             if let Some(look) = s.look.as_mut() {
@@ -4560,9 +4499,6 @@ impl Mcp {
 
         if s.listing_member().is_some() {
             return self.channel_listing(s, out);
-        }
-        if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
-            return self.channel_apps_read(s, out);
         }
         // VERIFY-ON-CALL: a call admitted on a look lists its server's tools from the child before anything of
         // it is written (an attempt that attaches again mid-look starts the look again).
@@ -4628,9 +4564,7 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if s.apps_read() {
-            if !matches!(s.stage, Stage::AppsForwarded | Stage::Forwarded)
-                || s.channel != Channel::None
-            {
+            if !matches!(s.stage, Stage::AppsForwarded | Stage::Forwarded) {
                 return Ok(());
             }
             let Some(entry) = self.apps_entry(s) else {
@@ -4698,20 +4632,15 @@ impl Mcp {
             return Ok(());
         }
         if s.apps_read() {
-            return match (s.stage, s.channel, exchange) {
+            return match (s.stage, exchange) {
                 // A refused initial open can arrive before core asks the plane to encode exchange zero.
-                (Stage::AppsForwarded, Channel::None, 0) if flags == plane::P_ERROR => {
+                (Stage::AppsForwarded, 0) if flags == plane::P_ERROR => {
                     match crate::connect::required(bytes) {
                         Some(refusal) => self.connection_required(h, s, refusal.url, out),
                         None => Ok(()),
                     }
                 }
-                (Stage::Forwarded, Channel::None, _) => {
-                    self.apps_piece(h, s, exchange, flags, bytes, out)
-                }
-                (Stage::Forwarded, _, 1) if s.channel != Channel::None => {
-                    self.piece_from_channel(h, s, flags, bytes, out)
-                }
+                (Stage::Forwarded, _) => self.apps_piece(h, s, exchange, flags, bytes, out),
                 _ => Ok(()),
             };
         }
@@ -4876,7 +4805,7 @@ impl Mcp {
                     "the member's channel failed during negotiation",
                 );
             }
-            Channel::Listing | Channel::ReadingApp => {
+            Channel::Listing => {
                 return self.channel_failed(s, out, "the member's channel failed during the read");
             }
             Channel::Idle => {
@@ -4937,7 +4866,6 @@ impl Mcp {
         let greeting = s.channel.negotiating();
         let no_tool_caller = greeting
             || s.listing_member().is_some()
-            || s.apps_read()
             || s.look.as_ref().is_some_and(|look| {
                 matches!(
                     look.step,
@@ -4959,7 +4887,7 @@ impl Mcp {
                 return Ok(());
             }
         }
-        if matches!(s.channel, Channel::Listing | Channel::ReadingApp)
+        if s.channel == Channel::Listing
             && !s
                 .child_expected
                 .as_ref()
@@ -4978,13 +4906,6 @@ impl Mcp {
                 }) =>
             {
                 Ok(())
-            }
-            Channel::ReadingApp => {
-                s.channel = Channel::Idle;
-                s.status = 200;
-                s.sse = false;
-                let sent = s.child_expected.clone().ok_or_else(Fail::unsupported)?;
-                self.apps_finish(s, bytes, &sent, out)
             }
             Channel::Calling => self.channel_message(h, s, bytes, out),
             _ => Ok(()),

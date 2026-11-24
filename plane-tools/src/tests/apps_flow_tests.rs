@@ -452,11 +452,9 @@ fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
     }
 }
 
-/// A STDIO MEMBER'S UI RESOURCE is read on its channel under the attachment's own id (`<slot>.1`, the id
-/// `demux` reads the slot from) and answered to the caller under the caller's id; an answer under any other id
-/// is not the read's.
+/// The member receives the read's own request id. The released response echoes the caller's id.
 #[test]
-fn a_stdio_members_ui_resource_is_read_under_the_channels_id_and_answered_under_the_callers() {
+fn a_ui_resource_read_checks_the_upstream_id_and_answers_under_the_callers_id() {
     let cfg = enabled_cfg();
     let mapping = Mapping {
         server: "files".into(),
@@ -467,23 +465,40 @@ fn a_stdio_members_ui_resource_is_read_under_the_channels_id_and_answered_under_
     let session = session("0123456789abcdef0123456789abcdef");
     let scope = scope(Some(&session));
     let uri = dash_uri(scope, &cfg);
-    let request = read_request("", &json!("4.1"), &mapping, &offered());
+    let request = read_request("/mcp", &json!("read-7"), &mapping, &offered());
     let sent: Value = busbar_contract::json::parse(&request.body).unwrap();
-    assert_eq!(sent["id"], "4.1");
+    assert_eq!(sent["id"], "read-7");
     assert_eq!(sent["method"], "resources/read");
     let line = busbar_contract::json::to_vec(
-        &json!({"jsonrpc": "2.0", "id": "4.1", "result": {"contents": [
+        &json!({"jsonrpc": "2.0", "id": "read-7", "result": {"contents": [
         {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}),
     )
     .unwrap();
-    let done = finish_read_as(&line, false, &json!("4.1"), &json!(9), &mapping, &uri, &cfg)
-        .expect("an answer");
+    let done = finish_read_as(
+        &line,
+        false,
+        &json!("read-7"),
+        &json!(9),
+        &mapping,
+        &uri,
+        &cfg,
+    )
+    .expect("an answer");
     let doc: Value = busbar_contract::json::parse(&done).unwrap();
     assert_eq!(doc["id"], 9, "the caller's id");
     assert_eq!(doc["result"]["contents"][0]["uri"], uri);
     assert!(
-        finish_read_as(&line, false, &json!("5.1"), &json!(9), &mapping, &uri, &cfg).is_err(),
-        "another attachment's answer is not this read's"
+        finish_read_as(
+            &line,
+            false,
+            &json!("read-8"),
+            &json!(9),
+            &mapping,
+            &uri,
+            &cfg
+        )
+        .is_err(),
+        "another read's answer must be discarded"
     );
 }
 

@@ -219,14 +219,10 @@ pub(super) fn attachment(
 pub(super) fn capabilities(
     source: &Raw,
     grants: crate::client::jsonrpc::AdvertisedCaps,
-    apps: &crate::apps::Profile,
     revision: Revision,
 ) -> Raw {
     use std::collections::BTreeMap;
     let mut caps = BTreeMap::new();
-    if let Some(extensions) = apps.extensions() {
-        caps.insert("extensions", extensions);
-    }
     // Only the stateless dialect returns interactive asks in-band. A session would
     // use standalone requests that require a transfer of the original child owner.
     if revision.has_sessions() {

@@ -1319,7 +1319,7 @@ fn in_band_ask_replies_are_bounded_on_http_and_stdio() {
     };
     let retry = json!({
         "name": "fs_read_file",
-        "inputResponses": { "s": { "action": "accept", "content": { "text": "café\n" } } },
+        "inputResponses": { "s": { "action": "accept", "content": { "text": "café\n" } }, "t": { "action": "accept" } },
         "requestState": "the caller's sealed token"
     });
     let admission = admit_call(
@@ -1330,7 +1330,7 @@ fn in_band_ask_replies_are_bounded_on_http_and_stdio() {
         &everyone,
         &mut |_, _| crate::ask::AskDecision::Relayed(leg.clone(), None),
     );
-    let written = r#"{"inputResponses":{"s":{"action":"accept","content":{"text":"café\n"}}},"requestState":"upstream state"}"#;
+    let written = r#"{"inputResponses":{"s":{"action":"accept","content":{"text":"café\n"}},"t":{"action":"accept"}},"requestState":"upstream state"}"#;
     let admitted = go(admission.clone());
     let relay = admitted.relay.expect("relayed reply");
     assert_eq!(relay.continuation.as_bytes(), written.as_bytes());

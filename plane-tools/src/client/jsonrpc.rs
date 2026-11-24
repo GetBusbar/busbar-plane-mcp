@@ -492,11 +492,6 @@ pub const fn dispatch_request_id(round: u32) -> u64 {
     round as u64
 }
 
-/// THE JSON-RPC ID BUSBAR PUTS ON ITS CHILD-PROCESS HANDSHAKE, disjoint from every dispatch id.
-const HANDSHAKE_REQUEST_ID: u64 = u32::MAX as u64 + 1;
-
-const _: () = assert!(HANDSHAKE_REQUEST_ID > dispatch_request_id(u32::MAX));
-
 /// Parse an upstream response body AS THE ANSWER TO THE REQUEST `sent_id` NAMES. The envelope rules
 /// (the `jsonrpc` member, the `id` cases, exactly one of `result`/`error`) are
 /// [`busbar_contract::jsonrpc::read_response`]'s, read over the bytes.
