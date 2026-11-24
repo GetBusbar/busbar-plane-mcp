@@ -335,3 +335,22 @@ fn discovery_checks_each_tools_visibility_once() {
     assert_eq!(value["result"]["counts"]["tools"], 1);
     assert_eq!(value["result"]["servers"], json!(["fs"]));
 }
+
+#[test]
+fn local_render_limit_includes_escaped_fields_and_the_complete_envelope() {
+    let id = Raw::from_written(br#""job-7""#);
+    let result = json!({
+        "description": "quotes \" and tab \t",
+        "messages": [
+            {"role":"user","content":{"type":"image","data":"aGk=","mimeType":"image/png"}},
+            {"role":"user","content":{"type":"resource","resource":{"uri":"docs://ref","blob":"YQ=="}}}
+        ],
+        "resultType": "complete"
+    });
+    let expected = complete_typed(&id, &result);
+    assert_eq!(
+        bounded_result(&id, &result, expected.len()),
+        Ok(expected.clone())
+    );
+    assert!(bounded_result(&id, &result, expected.len() - 1).is_err());
+}
