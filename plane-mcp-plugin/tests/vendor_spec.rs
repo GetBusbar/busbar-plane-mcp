@@ -1916,5 +1916,34 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
         let mut retry = open(&mut core, &node, version, Some(&cursors[1]));
         assert_eq!(retry.told.body, missed);
         retry.end(&mut core);
+
+        // Simulate STORE expiring the entire replay window while this GET stays open.
+        let previous = ids(&resumed_idle_body(&mut core, &node, version));
+        assert_eq!(previous.len(), 2);
+
+        fn resumed_idle_body(core: &mut Core, node: &Arc<dyn PlanePort>, version: &str) -> Vec<u8> {
+            let mut stream = open(core, node, version, None);
+            stream.timer(core);
+            update(&mut stream, core);
+            let first = ids(&stream.told.body);
+            let (nonce, _) = first[0].split_once('-').unwrap();
+            let prefix = format!("sev/{SESSION}/{nonce}/");
+            assert_eq!(
+                core.records
+                    .keys()
+                    .filter(|(_, key)| key.starts_with(prefix.as_bytes()))
+                    .count(),
+                1,
+                "one published event occupies exactly one replay record"
+            );
+            core.records
+                .retain(|(_, key), _| !key.starts_with(prefix.as_bytes()));
+            update(&mut stream, core);
+            let result = stream.end(core).body;
+            let mut resumed = open(core, node, version, Some(&first[0]));
+            assert_eq!(ids(&resumed.told.body), ids(&result)[1..]);
+            resumed.end(core);
+            result
+        }
     }
 }
