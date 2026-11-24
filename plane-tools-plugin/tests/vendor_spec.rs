@@ -1645,6 +1645,200 @@ fn vendor_spec_m4_every_message_on_a_2024_11_05_stream_is_a_message_event_its_sc
     stream.end(&mut core);
 }
 
+fn opened_session(answer: &Told) -> &str {
+    answer
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
+        .map(|(_, value)| std::str::from_utf8(value).expect("valid session header"))
+        .expect("initialize issued a session")
+}
+
+fn begin_session_post(
+    node: &Arc<dyn PlanePort>,
+    session: &str,
+    message: &Value,
+    flags: u32,
+) -> Flight {
+    let body = json::to_vec(message).expect("a request");
+    Flight::begin_with_flags(
+        node,
+        &Req {
+            method: "POST",
+            path: "/mcp",
+            query: "",
+            headers: &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-session-id", session),
+                ("mcp-protocol-version", APPS_SESSION_REVISION),
+            ],
+            body: &body,
+        },
+        flags,
+    )
+}
+
+#[test]
+fn vendor_spec_modern_session_projects_a_marked_tool_once_before_lookup() {
+    let mut core = Core::new();
+    let node = core.node();
+    let opened = initialize_with_caps(&mut core, &node, APPS_SESSION_REVISION, app_host());
+    let session = opened_session(&opened);
+    let key = (SUBJECT.to_owned(), format!("ses/{session}").into_bytes());
+    let message = json!({"jsonrpc":"2.0","id":"tool","method":"tools/call",
+        "params":{"name":"fs_read_file","arguments":{"path":"notes.txt"}}});
+    for missing in [false, true] {
+        if missing {
+            core.records.remove(&key);
+        }
+        let mut flight = begin_session_post(&node, session, &message, p::RQ_PROJECT);
+        assert_eq!(flight.told.lookups, [(p::LK_CALLER, key.1.clone())]);
+        assert!(flight.told.commits.is_empty() && !flight.told.forward);
+        assert!(flight.told.facts.contains(&(fact::PJ_TEXT_COMPLETE, 1)));
+        let [conversation] = flight.told.conversations.as_slice() else {
+            panic!("one tool conversation in the request callback");
+        };
+        let conversation = parsed(conversation);
+        let arguments = conversation["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(parsed(arguments.as_bytes()), json!({"path":"notes.txt"}));
+        flight.told.conversations.clear();
+        flight.settle_core(&mut core);
+        let told = flight.end(&mut core);
+        assert!(told.conversations.is_empty());
+        if missing {
+            assert_eq!(told.status, Some(404));
+            assert_eq!(told.json()["id"], "tool");
+            assert!(!told.forward);
+        } else {
+            assert!(told.forward);
+            assert_eq!(told.member.as_deref(), Some("fs"));
+        }
+    }
+}
+
+#[test]
+fn vendor_spec_modern_session_state_noops_touch_exact_bytes_and_failed_edits_return_503() {
+    let mut core = Core::new();
+    let node = core.node();
+    let opened = initialize_with_caps(&mut core, &node, APPS_SESSION_REVISION, app_host());
+    let session = opened_session(&opened);
+    let key = (SUBJECT.to_owned(), format!("ses/{session}").into_bytes());
+    let row = br#" { "future" : 1, "v":"2025-11-25", "log":"info", "subs":["a"] } "#;
+    core.records.insert(key.clone(), row.to_vec());
+    for (method, params) in [
+        ("resources/subscribe", json!({"uri":"a"})),
+        ("resources/unsubscribe", json!({"uri":"b"})),
+        ("logging/setLevel", json!({"level":"info"})),
+    ] {
+        let message = json!({"jsonrpc":"2.0","id":"noop","method":method,"params":params});
+        let mut flight = begin_session_post(&node, session, &message, p::RQ_PROJECT);
+        flight.answer_core(&mut core);
+        assert_eq!(flight.told.status, Some(200));
+        assert_eq!(
+            flight.told.json(),
+            json!({"jsonrpc":"2.0","id":"noop","result":{}})
+        );
+        assert_idle_renewal(&flight.told, &key.1, row);
+        flight.settle_core(&mut core);
+        flight.end(&mut core);
+        assert_eq!(core.records[&key].as_slice(), row);
+    }
+    for exhausted in [false, true] {
+        let message = json!({"jsonrpc":"2.0","id":"logging","method":"logging/setLevel","params":{"level":"debug"}});
+        let mut flight = begin_session_post(&node, session, &message, 0);
+        let attempts = if exhausted { 4 } else { 1 };
+        for _ in 0..attempts {
+            assert_eq!(flight.told.lookups, [(p::LK_CALLER, key.1.clone())]);
+            flight.answer_core(&mut core);
+            assert_eq!(flight.told.status, None);
+            let [(1, _)] = flight.told.commits.as_slice() else {
+                panic!("an awaited state edit");
+            };
+            let (outcome, status) = if exhausted {
+                (commit::CONFLICT, 0)
+            } else {
+                (0, busbar_plugin_abi::fail::refused::R_DENIED)
+            };
+            let mut reply = Reply::new();
+            encode_committed(&mut reply, &[(1, outcome, 0, status)]).expect("storage receipt fits");
+            flight.told.commits.clear();
+            let next = flight.unsettled(p::FROM_CORE, 0, p::P_COMMITTED, reply.as_bytes());
+            flight.told.absorb(next);
+        }
+        let told = flight.end(&mut core);
+        assert_eq!(told.status, Some(503));
+        assert_eq!(told.json()["id"], "logging");
+        assert_eq!(told.json()["error"]["code"], -32603);
+        assert!(!told.wants_core() && !told.forward);
+        assert_eq!(core.records[&key].as_slice(), row);
+    }
+}
+
+#[test]
+fn vendor_spec_modern_session_edits_retry_and_stale_ping_cannot_restore_a_row() {
+    let mut core = Core::new();
+    let node = core.node();
+    let opened = initialize_with_caps(&mut core, &node, APPS_SESSION_REVISION, app_host());
+    let session = opened_session(&opened);
+    let key = (SUBJECT.to_owned(), format!("ses/{session}").into_bytes());
+    let post = |message: Value| begin_session_post(&node, session, &message, 0);
+    let ping = || post(json!({"jsonrpc":"2.0","id":"ping","method":"ping"}));
+    let subscribe = |id: &str, uri: &str| {
+        post(json!({"jsonrpc":"2.0","id":id,
+        "method":"resources/subscribe","params":{"uri":uri}}))
+    };
+    // An old row may have optional fields written in a different order or with unknown fields.
+    let initial = br#"{ "v" : "2025-11-25", "future" : { "flag" : true } }"#;
+    core.records.insert(key.clone(), initial.to_vec());
+    let mut stale = ping();
+    stale.answer_core(&mut core);
+    assert_eq!(stale.told.status, Some(200));
+    assert_eq!(stale.told.json()["id"], "ping");
+    assert_idle_renewal(&stale.told, &key.1, initial);
+
+    let mut first = subscribe("first", "file:///one");
+    let mut second = subscribe("second", "file:///two");
+    for request in [&mut first, &mut second] {
+        request.answer_core(&mut core);
+        assert_eq!(request.told.status, None);
+        assert!(!request.told.forward && request.told.stores.is_empty());
+        assert!(matches!(request.told.commits.as_slice(), [(1, ops)] if
+            matches!(ops.as_slice(), [Op::Pred { key: at, expected, .. }, Op::Put { key: dest, .. }]
+                if at == &key.1 && dest == &key.1 && expected.as_slice() == initial)));
+    }
+    first.settle_core(&mut core);
+    second.answer_core(&mut core);
+    assert_eq!(second.told.lookups, [(p::LK_CALLER, key.1.clone())]);
+    assert_eq!(second.told.status, None);
+    second.settle_core(&mut core);
+    for (request, id) in [(first, "first"), (second, "second")] {
+        assert_eq!(
+            request.end(&mut core).json(),
+            json!({"jsonrpc":"2.0","id":id,"result":{}})
+        );
+    }
+    let edited = core.records[&key].clone();
+    assert_eq!(parsed(&edited)["future"], json!({"flag":true}));
+    assert!(parsed(&edited).get("legacy").is_none());
+    assert!(parsed(&edited).get("apps_mime_types").is_none());
+    assert_eq!(
+        parsed(&edited)["subs"],
+        json!(["file:///one", "file:///two"])
+    );
+    stale.settle_core(&mut core);
+    stale.end(&mut core);
+    assert_eq!(core.records[&key], edited);
+
+    let mut old_ping = ping();
+    old_ping.answer_core(&mut core);
+    assert_idle_renewal(&old_ping.told, &key.1, &edited);
+    core.records.remove(&key);
+    old_ping.settle_core(&mut core);
+    old_ping.end(&mut core);
+    assert!(!core.records.contains_key(&key));
+}
+
 fn begin_legacy_post(
     node: &Arc<dyn PlanePort>,
     query: &str,

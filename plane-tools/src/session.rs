@@ -238,7 +238,7 @@ fn read_committed(bytes: &[u8]) -> CommitBatch {
                         && done.outcome == commit::APPLIED,
                 );
             }
-            flows::LEGACY_TOUCH_CHECK => batch.touched = true,
+            flows::SESSION_TOUCH_CHECK => batch.touched = true,
             _ => {}
         }
     }
@@ -435,7 +435,7 @@ fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
 #[derive(Debug)]
 pub struct Call {
     pub(crate) stage: Stage,
-    /// A hook screens this request on its projection (`RQ_PROJECT`).
+    /// The original host projection request (`RQ_PROJECT`), including during later callbacks.
     project: bool,
     pub(crate) line: bool,
     pub(crate) principal: String,
@@ -783,7 +783,7 @@ impl Call {
     /// or is owed the task: it ends `failed`, in the refusal's words.
     pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
         if let Some(ses) = self.ses.as_mut() {
-            ses.legacy_touch = None;
+            ses.session_touch = None;
         }
         if self.task.as_ref().is_some_and(|t| t.runner) {
             let end = crate::tool_tasks::End::Failed(refusal.message.clone());
@@ -1363,7 +1363,7 @@ impl Plane for Mcp {
                 let responded = s.responded;
                 self.piece_from_core(h, s, flags, bytes, out)?;
                 if !responded && s.responded && s.waiting == 0 {
-                    s.touch_legacy(out);
+                    s.touch_session(out);
                 }
                 Ok(())
             }
@@ -1829,7 +1829,9 @@ impl Mcp {
         }
         call.params = message.and_then(|m| m.at("/params"));
         call.disposition = Some(disposition);
+        // HTTP session arrivals already supplied the projection during the request callback.
         if call.project
+            && call.ses.is_none()
             && matches!(&call.disposition, Some(Disposition::Request { row, .. }) if row.op == OP_TOOL_CALL)
         {
             Self::project(call.params.as_ref(), out)?;
@@ -2788,7 +2790,16 @@ impl Mcp {
             };
         }
         if s.stage == Stage::Session {
-            return self.session_core(h, s, flags, committed.map(|done| done.outcome), bytes, out);
+            return self.session_core(
+                h,
+                s,
+                flags,
+                committed
+                    .filter(|done| done.status == 0)
+                    .map(|done| done.outcome),
+                bytes,
+                out,
+            );
         }
         if flags & plane::P_EXHAUSTED != 0 {
             if s.admitted.is_some() || s.apps_read() {
@@ -3164,7 +3175,7 @@ impl Mcp {
             return Err(error);
         }
         s.stage = Stage::AppsForwarded;
-        s.touch_legacy(out);
+        s.touch_session(out);
         Ok(())
     }
 
@@ -4049,7 +4060,7 @@ impl Mcp {
                 }
                 s.admitted = Some(std::sync::Arc::new(admitted));
                 s.stage = Stage::Forwarded;
-                s.touch_legacy(out);
+                s.touch_session(out);
                 Ok(())
             }
             other => {
@@ -5180,7 +5191,7 @@ mod ask_redemption_tests {
             .put_pod(
                 tag::COMMITTED,
                 &CommittedRec {
-                    check: flows::LEGACY_TOUCH_CHECK,
+                    check: flows::SESSION_TOUCH_CHECK,
                     outcome: commit::APPLIED,
                     failed: 0,
                     status: 0,
@@ -5193,7 +5204,7 @@ mod ask_redemption_tests {
         assert_eq!(
             ask_redeemed(
                 Some(CommittedRec {
-                    check: flows::LEGACY_TOUCH_CHECK,
+                    check: flows::SESSION_TOUCH_CHECK,
                     outcome: commit::APPLIED,
                     failed: 0,
                     status: 0,
