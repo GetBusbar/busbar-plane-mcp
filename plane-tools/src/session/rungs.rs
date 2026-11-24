@@ -9,7 +9,7 @@ use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, ChanRec, UpNew};
 use busbar_plugin_abi::records::{tag as generic, Out, Records, Reply, U32Rec, Writer};
 
-use super::{read_head, Call, ANSWER_MAX};
+use super::{read_head, Call, SendGate, ANSWER_MAX};
 use crate::ladder::{self, Answer, Exchange, Ladder, Next, Rung};
 use crate::link::{self, LinkStep};
 use crate::Mcp;
@@ -237,7 +237,7 @@ impl Mcp {
             ),
             Next::Link(exchange) => {
                 Self::open_legacy_link(s);
-                Self::hold_link(h, s, &exchange, out)
+                self.hold_link(h, s, &exchange, out)
             }
             Next::Settle(answer) => {
                 // Core's retry verdict restarts the whole member attempt. A verification
@@ -325,12 +325,10 @@ impl Mcp {
         exchange: &Exchange,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        if s.task
-            .as_ref()
-            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
-        {
-            return self.task_send_stopped(s, out);
-        }
+        let scope = match s.send_gate(h.mono_ns()) {
+            SendGate::Stopped => return self.task_send_stopped(s, out),
+            SendGate::Open(scope) => scope,
+        };
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
@@ -342,11 +340,6 @@ impl Mcp {
         )?;
         out.put_text(generic::H_METHOD, exchange.call.verb)?;
         out.put_text(generic::H_PATH, &exchange.call.target)?;
-        let scope = if Self::looking(s) || s.listing_member().is_some() {
-            &s.listing_scope
-        } else {
-            &s.up_scope
-        };
         if let Some(scope) = scope {
             out.put_text(tag::UP_SCOPE, scope)?;
         }
@@ -376,7 +369,24 @@ impl Mcp {
     /// and delivers each event as `piece(FROM_UPSTREAM, LINK, P_TEXT | P_FIN)` while the POSTs go out as ordinary
     /// exchanges, one at a time. The key is minted for this call, so the channel is this session's alone, and is
     /// let go when the session ends.
-    fn hold_link(h: &Host, s: &mut Call, open: &Exchange, out: &mut Out<'_>) -> Result<(), Fail> {
+    ///
+    /// The GET is a send like any other: it passes the call's one send gate ([`Call::send_gate`]) first. Core's
+    /// held CHANNEL head carries no `UP_SCOPE` (method, path and pairs only), so a call whose credential is asked
+    /// for a per-caller scope never holds the stream: the GET would reach the member under a credential the call
+    /// was not asked under ([`Self::link_unscopable`]). Unscoped, the GET and the POSTs ride the one shared
+    /// credential, so the GET reaches nothing the POSTs do not.
+    fn hold_link(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        open: &Exchange,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        match s.send_gate(h.mono_ns()) {
+            SendGate::Stopped => return self.task_send_stopped(s, out),
+            SendGate::Open(Some(_)) => return self.link_unscopable(s, out),
+            SendGate::Open(None) => {}
+        }
         let nonce = h.random::<16>().map_err(|_| Fail::unsupported())?;
         let mut tail = Reply::new();
         tail.put_text(generic::TEXT, &link::channel_key(&nonce))?;
@@ -397,6 +407,30 @@ impl Mcp {
         )?;
         s.held_link = true;
         Ok(())
+    }
+
+    /// A link the call's scope cannot ride ([`Self::hold_link`]): nothing is held and nothing more is sent. A look
+    /// or a listing fails its sighting (the look refuses the call unsent); a call is refused before dispatch.
+    fn link_unscopable(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        const WHY: &str =
+            "this member's 2024-11-05 transport cannot carry a per-caller credential scope";
+        s.link = None;
+        s.failed = true;
+        if Self::looking(s) || s.listing_member().is_some() {
+            return self.listing_done(
+                s,
+                crate::trust::Sighting::Failed(crate::cold::text(WHY)),
+                out,
+            );
+        }
+        let Some(admitted) = s.admitted.clone() else {
+            return Ok(());
+        };
+        let (refusal, line) = crate::call::refused_before_dispatch(
+            &admitted,
+            crate::cold::owned!("MCP server `{}`: {WHY}", admitted.entry.server),
+        );
+        self.refuse_before_dispatch(s, &refusal, line.as_ref(), out)
     }
 
     /// Core's word on the link's channel (`piece(FROM_CORE, LINK)`): attached (`P_CHANNEL`), the stream is open and

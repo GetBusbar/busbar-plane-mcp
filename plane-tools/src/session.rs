@@ -499,6 +499,14 @@ fn emitted_id(body: &[u8]) -> Result<Raw, Fail> {
         .ok_or_else(Fail::unsupported)
 }
 
+/// What [`Call::send_gate`] lets the call's next upstream send do.
+pub(crate) enum SendGate<'a> {
+    /// The call's task may no longer send: nothing goes out.
+    Stopped,
+    /// The send goes out, its credential asked for this scope (none: the member's one shared credential).
+    Open(Option<&'a str>),
+}
+
 /// One MCP request in flight (the session type of IF 6.5).
 #[derive(Debug)]
 pub struct Call {
@@ -668,6 +676,27 @@ impl Call {
     /// Native hook screening requests a projection. Journaling can set this flag as well.
     pub(crate) fn may_screen_task_writes(&self) -> bool {
         self.project
+    }
+
+    /// The one gate every upstream send of the call passes, decided here once: an exchange (`send_rung`) and
+    /// the held `2024-11-05` link (`hold_link`) alike. A live task that may no longer send (its lease run out,
+    /// or settled: where budget, revocation and ending are judged) stops it; otherwise it goes out under the
+    /// scope the call's credential is asked for: the listing's while a look or a listing runs, the call's
+    /// otherwise.
+    pub(crate) fn send_gate(&self, now_ns: u64) -> SendGate<'_> {
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(now_ns))
+        {
+            return SendGate::Stopped;
+        }
+        let scope = if Mcp::looking(self) || self.listing_member().is_some() {
+            &self.listing_scope
+        } else {
+            &self.up_scope
+        };
+        SendGate::Open(scope.as_deref())
     }
 
     fn release_channel(&mut self, next: Channel) {
