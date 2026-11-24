@@ -162,8 +162,36 @@ impl SessionRec {
         json::to_vec(self).unwrap_or_default()
     }
 
+    /// Replace only the named fields of a typed edit. A newer writer may own other
+    /// fields, and an older row may omit fields that now have defaults.
+    pub(crate) fn edit_fields<'a>(
+        &self,
+        expected: &'a [u8],
+        fields: &[&'static str],
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        use crate::codec::wire_json::Part;
+        use std::borrow::Cow;
+        if fields.is_empty() {
+            return Some(Cow::Borrowed(expected));
+        }
+        let encoded = json::to_vec(self).ok()?;
+        let mut row = Part::object_of(expected)?;
+        let mut changed = Part::object_of(&encoded)?;
+        for &field in fields {
+            if let Some(value) = changed.remove(field) {
+                row.insert(field.into(), value);
+            } else {
+                row.remove(field);
+            }
+        }
+        json::to_vec(&Part::Object(row)).ok().map(Cow::Owned)
+    }
+
     /// Reads a record's value back.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
         json::parse(bytes).ok()
     }
 }
@@ -418,13 +446,13 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool) -> Step {
     }
 }
 
-/// What a session's own verb did to its record, and the answer it gives.
+/// Apply a session state verb and report the record fields it changed.
 pub(crate) fn state_verb(
     rec: &mut SessionRec,
     id: &Value,
     method: &str,
     params: Option<&Value>,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<&'static [&'static str], Refusal> {
     let invalid = |message: &str| Refusal {
         status: 200,
         id: Some(crate::raw::Raw::of(&id)),
@@ -442,29 +470,39 @@ pub(crate) fn state_verb(
             if uri.len() > MAX_URI_BYTES {
                 return Err(invalid("`params.uri` is longer than this server keeps."));
             }
-            if method == "resources/subscribe" {
-                if !rec.subs.iter().any(|s| s == uri) {
-                    if rec.subs.len() >= MAX_SUBSCRIPTIONS {
-                        return Err(invalid(
-                            "This session already holds the most subscriptions.",
-                        ));
-                    }
-                    rec.subs.push(uri.to_owned());
-                }
-            } else {
-                rec.subs.retain(|s| s != uri);
+            let present = rec.subs.iter().any(|s| s == uri);
+            if present == (method == "resources/subscribe") {
+                return Ok(&[]);
             }
+            if present {
+                rec.subs.retain(|s| s != uri);
+            } else {
+                if rec.subs.len() >= MAX_SUBSCRIPTIONS {
+                    return Err(invalid(
+                        "This session already holds the most subscriptions.",
+                    ));
+                }
+                rec.subs.push(uri.to_owned());
+            }
+            Ok(&["subs"])
         }
-        _ => {
-            let level = params
-                .and_then(|p| p.get("level"))
-                .and_then(Value::as_str)
-                .filter(|l| !l.is_empty())
-                .ok_or_else(|| invalid("`params.level` must be a non-empty string."))?;
+        "logging/setLevel" => {
+            let level = params.and_then(|p| p.get("level")).and_then(Value::as_str);
+            let Some(
+                level @ ("debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert"
+                | "emergency"),
+            ) = level
+            else {
+                return Err(invalid("`params.level` must name an MCP logging level."));
+            };
+            if rec.log.as_deref() == Some(level) {
+                return Ok(&[]);
+            }
             rec.log = Some(level.to_owned());
+            Ok(&["log"])
         }
+        _ => Err(invalid("Unknown session state method.")),
     }
-    Ok(empty_result(id))
 }
 
 /// A JSON-RPC answer whose result is the empty object.

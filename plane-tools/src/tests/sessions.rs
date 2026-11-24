@@ -224,6 +224,11 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
     rec.log = Some("debug".to_owned());
     assert_eq!(SessionRec::decode(&rec.encode()), Some(rec));
     assert_eq!(SessionRec::decode(b"not json"), None);
+    assert_eq!(SessionRec::decode(br#"["2025-11-25",false]"#), None);
+    assert_eq!(
+        SessionRec::decode(br#"{"v":"2025-11-25","subs":false}"#),
+        None
+    );
     let odd = SessionRec {
         v: "1999-01-01".to_owned(),
         legacy: false,
@@ -357,14 +362,14 @@ fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize
 fn a_sessions_own_verbs_keep_its_state() {
     let mut rec = SessionRec::new(Revision::R2025_06_18, false);
     let id = json!(5);
-    let body = state_verb(
+    let fields = state_verb(
         &mut rec,
         &id,
         "resources/subscribe",
         Some(&json!({"uri": "file:///a"})),
     )
     .expect("subscribed");
-    assert_eq!(body, empty_result(&id));
+    assert_eq!(fields, &["subs"]);
     // Subscribing twice keeps one.
     state_verb(
         &mut rec,
@@ -392,6 +397,43 @@ fn a_sessions_own_verbs_keep_its_state() {
     assert_eq!(rec.log.as_deref(), Some("debug"));
     assert!(state_verb(&mut rec, &id, "logging/setLevel", Some(&json!({}))).is_err());
     assert!(state_verb(&mut rec, &id, "resources/subscribe", None).is_err());
+}
+
+#[test]
+fn logging_set_level_accepts_protocol_levels_on_historical_rows() {
+    let mut rec = SessionRec::decode(br#"{"v":"2025-11-25","log":"historical"}"#).unwrap();
+    let id = json!("logging");
+    for level in ["historical", "warn", "DEBUG", ""] {
+        let err = state_verb(
+            &mut rec,
+            &id,
+            "logging/setLevel",
+            Some(&json!({"level":level})),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::codec::CODE_INVALID_PARAMS);
+        assert_eq!(rec.log.as_deref(), Some("historical"));
+    }
+    for level in [
+        "debug",
+        "info",
+        "notice",
+        "warning",
+        "error",
+        "critical",
+        "alert",
+        "emergency",
+    ] {
+        let params = json!({"level":level});
+        assert_eq!(
+            state_verb(&mut rec, &id, "logging/setLevel", Some(&params)).unwrap(),
+            &["log"]
+        );
+        assert!(state_verb(&mut rec, &id, "logging/setLevel", Some(&params))
+            .unwrap()
+            .is_empty());
+        assert_eq!(rec.log.as_deref(), Some(level));
+    }
 }
 
 #[test]
