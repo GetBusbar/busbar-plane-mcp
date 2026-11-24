@@ -286,6 +286,12 @@ impl Mcp {
                     &session_refusal(sessions::STATUS_NOT_FOUND, id).body(),
                 )?;
             }
+            Arrival::Rejected(refusal)
+                if refusal.id.is_none()
+                    && refusal.code == crate::codec::CODE_UNSUPPORTED_PROTOCOL_VERSION =>
+            {
+                call.direct(out, refusal.status, &[])?;
+            }
             Arrival::Rejected(refusal) => call.refuse(out, &refusal)?,
             Arrival::Notice => call.direct(out, STATUS_ACCEPTED, &[])?,
             Arrival::Open { id, revision } => {
