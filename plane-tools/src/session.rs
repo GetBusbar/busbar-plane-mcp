@@ -238,7 +238,7 @@ fn read_committed(bytes: &[u8]) -> CommitBatch {
                         && done.outcome == commit::APPLIED,
                 );
             }
-            flows::LEGACY_TOUCH_CHECK => batch.touched = true,
+            flows::LEGACY_TOUCH_CHECK | rungs::KEPT_CHECK => batch.touched = true,
             _ => {}
         }
     }
@@ -499,6 +499,7 @@ pub struct Call {
     ladder: Option<crate::ladder::Ladder>,
     /// The session the caller's last call to this member opened and kept, read back with the first answers.
     kept: Option<(crate::revision::Revision, String)>,
+    kept_cache: Option<crate::ladder::KeptCache>,
     /// The member's `2024-11-05` event stream, once its `initialize` was refused as one that may speak it.
     link: Option<crate::link::Link>,
     /// What the ladder's current exchange answered in its head.
@@ -629,6 +630,7 @@ impl Call {
             up_scope: None,
             ladder: None,
             kept: None,
+            kept_cache: None,
             link: None,
             rung_status: 0,
             rung_session: None,
@@ -2005,7 +2007,7 @@ impl Mcp {
         // member session it opened (or rode); otherwise stateless, as it was asked.
         // A stream that ended while held carries nothing more: the page goes stateless, read as the first was.
         let lowered = if let Some(link) = s.link.as_mut() {
-            let carried = link.carry(&page, true);
+            let carried = link.carry(&page, true, first + s.pages.read());
             if carried.is_none() {
                 s.link = None;
             }
@@ -2181,7 +2183,10 @@ impl Mcp {
                     .is_some_and(|job| job.verb == Verb::Connect)
                 && s.pages.read() == 0
                 && crate::ladder::listed(status, &raw, sse);
-            if s.ladder.is_none() && (crate::ladder::begins(status, &raw) || discover) {
+            if s.ladder.is_none()
+                && s.pages.read() == 0
+                && (crate::ladder::begins_on(status, &raw, sse, s.pages.next_id()) || discover)
+            {
                 if let Some(template) = s.template.take() {
                     let (climb, initialize) = crate::ladder::Ladder::start(
                         template,
@@ -2277,7 +2282,7 @@ impl Mcp {
         let carried = s
             .link
             .as_mut()
-            .and_then(|link| link.carry(&template, false));
+            .and_then(|link| link.carry(&template, false, 0));
         let lowered;
         let call = if let Some(carried) = carried {
             lowered = carried;
@@ -2640,7 +2645,13 @@ impl Mcp {
                     .push((entry.server.to_string(), entry.tool.clone()));
                 call.waiting |= wait::TRUST;
                 // The session this caller's last call to the member opened and kept, if it kept one.
-                wire::lookup_caller(out, &crate::ladder::kept_key(&entry.server))?;
+                let key = crate::ladder::kept_key(&entry.server);
+                wire::lookup_caller(out, &key)?;
+                call.kept_cache = Some(crate::ladder::KeptCache {
+                    key,
+                    previous: None,
+                });
+                call.kept = None;
                 call.waiting |= wait::LOOKUP;
             }
             // The epoch an ask state is sealed under, and a presented one is judged against.
@@ -2868,7 +2879,12 @@ impl Mcp {
                     };
                     if key == crate::roots::KEY.as_bytes() {
                         s.roots_epoch = RootsEpoch::read(value);
-                    } else if key.starts_with(b"ups/") {
+                    } else if let Some(cache) = s
+                        .kept_cache
+                        .as_mut()
+                        .filter(|cache| key == cache.key.as_bytes())
+                    {
+                        cache.previous = Some(value.to_vec());
                         s.kept = crate::ladder::kept_of(value);
                     } else if let Some(job) = s.apps.as_mut().filter(|j| key == j.key.as_bytes()) {
                         job.mapping = json::parse(value).ok();
@@ -4352,7 +4368,7 @@ impl Mcp {
                     .is_some_and(|c| c.rung() != crate::ladder::Rung::Calling)
             };
             if on_rung {
-                return self.piece_from_rung(h, s, flags, bytes, out);
+                return self.piece_from_rung(h, s, exchange, flags, bytes, out);
             }
             return self.listing_piece(h, s, exchange, flags, bytes, out);
         }
@@ -4379,7 +4395,7 @@ impl Mcp {
             return self.piece_from_link(h, s, exchange, flags, bytes, out);
         }
         if s.ladder.is_some() && exchange != 0 && exchange != crate::ladder::exchange::CALL {
-            return self.piece_from_rung(h, s, flags, bytes, out);
+            return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
             let (status, content_type, retry_after) = read_head(bytes, s.wall_ns);
