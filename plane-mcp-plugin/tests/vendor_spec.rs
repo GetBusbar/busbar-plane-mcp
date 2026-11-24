@@ -1897,5 +1897,25 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
         first.end(&mut core);
         second.end(&mut core);
         original.end(&mut core);
+
+        // The client receives the replay, then loses the first subsequent live event.
+        // Its next GET still carries the ID printed in the replayed bytes.
+        let mut seed = open(&mut core, &node, version, None);
+        seed.timer(&mut core);
+        update(&mut seed, &mut core);
+        update(&mut seed, &mut core);
+        let cursors = ids(&seed.told.body);
+        seed.end(&mut core);
+        let mut resumed = open(&mut core, &node, version, Some(&cursors[0]));
+        assert_eq!(ids(&resumed.told.body), cursors[1..]);
+        resumed.timer(&mut core);
+        let offset = resumed.told.body.len();
+        update(&mut resumed, &mut core);
+        let missed = resumed.told.body[offset..].to_vec();
+        assert_eq!(ids(&missed).len(), 1);
+        resumed.end(&mut core);
+        let mut retry = open(&mut core, &node, version, Some(&cursors[1]));
+        assert_eq!(retry.told.body, missed);
+        retry.end(&mut core);
     }
 }
