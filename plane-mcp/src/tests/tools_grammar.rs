@@ -1292,3 +1292,49 @@ fn publish_as_distinct_names_settle() {
     }));
     crate::migrate::settle(&bag).expect("distinct names settle");
 }
+
+/// `verify_ttl:` is read once, where the section is read (docs/mcp.md): absent is the documented `5s`, `0s` is
+/// re-verify every call, and a value that is not a `<n><s|m|h|d>` duration refuses the registration rather than
+/// falling back to anything later.
+#[test]
+fn verify_ttl_is_read_with_the_registration_and_an_unreadable_one_is_refused() {
+    let read = |extra: Value| {
+        let mut s = json!({
+            "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+            "tools_allow": { "read_file": {} },
+        });
+        if let (Some(s), Some(extra)) = (s.as_object_mut(), extra.as_object()) {
+            s.append(&mut extra.clone());
+        }
+        busbar_contract::json::from_value::<super::McpServerDefCfg>(&s).expect("the shape reads")
+    };
+    assert_eq!(read(json!({})).verify_ttl_ms(), Some(5_000));
+    assert_eq!(read(json!({"verify_ttl": "0s"})).verify_ttl_ms(), Some(0));
+    assert_eq!(
+        read(json!({"verify_ttl": "2m"})).verify_ttl_ms(),
+        Some(120_000)
+    );
+    for unreadable in ["5", "soon", "5x", "-1s"] {
+        assert_eq!(
+            read(json!({ "verify_ttl": unreadable })).verify_ttl_ms(),
+            None,
+            "{unreadable}"
+        );
+        let err = refusal_of(json!({ "core_upstream": true, "verify_ttl": unreadable }));
+        assert!(err.contains("`verify_ttl:`"), "{unreadable}: {err}");
+    }
+}
+
+#[test]
+fn verification_freshness_expires_and_rejects_bad_clock_readings() {
+    let def = crate::tools_config::McpServerDefCfg::default();
+    let fresh = crate::Freshness::of(&def);
+    assert!(fresh.due(1));
+    fresh.passed(10);
+    assert!(!fresh.due(11));
+    assert!(fresh.due(5_000_000_010));
+    assert!(fresh.due(9));
+    assert!(fresh.due(0));
+    fresh.passed(0);
+    assert!(!fresh.due(11));
+}

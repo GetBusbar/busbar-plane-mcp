@@ -118,7 +118,7 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
     assert_eq!(call.exchange, exchange::CALL);
     let sent = body(&call.call);
     assert_eq!(sent["method"], json!("tools/call"));
-    assert_eq!(sent["id"], json!(0), "the round's own id");
+    assert_ne!(sent["id"], json!(0), "a fresh session request id");
     assert!(
         busbar_contract::json::pointer(
             &sent,
@@ -315,4 +315,15 @@ fn a_resumed_call_rides_the_kept_session_or_climbs_afresh_when_it_is_gone() {
         ladder.initialized(&offer("1999-01-01"), None),
         Next::Settle(gone)
     );
+}
+
+#[test]
+fn independent_calls_in_a_kept_session_have_distinct_ids() {
+    let (_, first) = Ladder::resume(template(), Revision::R2025_11_25, SESSION.to_owned());
+    let (_, second) = Ladder::resume(template(), Revision::R2025_11_25, SESSION.to_owned());
+    assert_ne!(body(&first)["id"], body(&second)["id"]);
+    let (mut ladder, _) = Ladder::start(template(), refused());
+    ladder.initialized(&offer("2025-11-25"), Some(SESSION));
+    let initial = ladder.notified().expect("initialized call");
+    assert_ne!(body(&initial.call)["id"], body(&second)["id"]);
 }
