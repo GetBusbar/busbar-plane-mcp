@@ -1,3 +1,4 @@
+| `-32000` | `502` | `data.reason` `legacy_transport_unscopable`: the server speaks only the 2024-11-05 transport and the call's credential is asked for a per-caller scope; nothing is sent ([Known limits in 1.6.0](#known-limits-in-160), `call.rs`). |
 # Tools over MCP
 
 Busbar is an MCP server, and a governed gateway in front of the MCP tool servers you already run. An agent connects to Busbar exactly as it connects to any OAuth 2.1 protected resource: with no credential first, which earns a `401` carrying the discovery document's URL; it follows that to your identity provider, comes back with a token, and from there every tool call rides the machinery a model request already rides — the caller's key, its grants, its budget, hooks, the audit chain, and the circuit breaker.
@@ -505,7 +506,7 @@ Busbar's log stream is always stderr, so stdout carries the MCP channel and noth
 
 ### Outbound: `transport: streamable_http`
 
-The default, and the only network transport. The leg carries a credential selected under the **inbound caller's** grant. Busbar sends an upstream the stateless `2026-07-28` request first; only when the upstream refuses it does the client open a session with `initialize` (latest session revision first), and an upstream that refuses `initialize` too is reached on the `2024-11-05` event stream. An upstream that answers in the stateless revision is remembered as such and never renegotiated (`revision.rs`, `client/negotiate.rs`, `door_sessions.rs`, `door_legacy.rs`).
+The default, and the only network transport. The leg carries a credential selected under the **inbound caller's** grant. Busbar sends an upstream the stateless `2026-07-28` request first; only when the upstream refuses it does the client open a session with `initialize` (latest session revision first), and an upstream that refuses `initialize` too is reached on the `2024-11-05` event stream. Such an upstream cannot be used with a per-caller credential scope ([Known limits in 1.6.0](#known-limits-in-160)). An upstream that answers in the stateless revision is remembered as such and never renegotiated (`revision.rs`, `client/negotiate.rs`, `door_sessions.rs`, `door_legacy.rs`).
 
 ### Outbound: `transport: stdio`
 
@@ -675,6 +676,8 @@ The tools plane emits on **its own pair of request families** — `busbar_plane_
 
 **A refusal issued before any handler runs is counted too.** The audience-bound `401`, an oversized-body `413`, a `404` — all of them reach no handler, and counting them here is the case an operator most needs to see and the one a handler-level emit could never reach (`crates/busbar-kernel/src/ingress/observe.rs`).
 
+The plane reports one counter of its own (core records it with its `kind` and `instance` labels): `mcp_legacy_transport_unscopable_total{server}`, every call, look or listing refused because the server speaks only the 2024-11-05 transport and the credential is asked for a per-caller scope ([Known limits in 1.6.0](#known-limits-in-160)). `server` is the registered name, bounded by your configuration.
+
 The client leg lands on the shared upstream families, which are emitted on every plane rather than only the model one (`crates/busbar-kernel/src/telemetry.rs`): `busbar_upstream_attempts_total{pool,lane}`, `busbar_upstream_failures_total{pool,lane,disposition}`. Both labels are operator-configured and therefore bounded.
 
 **There is no `operation` metric label, on this plane or any other.** `OpShape::as_str()` — `invoke`, `catalogue`, `fetch`, `task`, `subscribe`, `control` — is a closed internal vocabulary describing the *shape* of an exchange (`crates/busbar-contract/src/operation.rs`). `Operation::name()` is a different thing: the word the wire calls a verb (`crates/busbar-contract/src/operation.rs`). No metric family carries either (`crates/busbar-kernel/src/telemetry.rs`). See [observability.md](/docs/observability/) for the full metric table.
@@ -712,6 +715,19 @@ The same rule holds where there is no request waiting to carry the ask back. **I
 **Interactive requests from a stdio child.** A stateless child can return `input_required` in its tool result. Busbar checks the requested inputs, seals the member’s state, and sends the caller’s answers in a subsequent `tools/call`. Line callers can receive these in-band asks as live requests.
 
 A standalone `sampling/createMessage`, `elicitation/create`, or `roots/list` on a child’s input stream requires a reply on the original command attachment. A later HTTP request or reply line has its own admission. The host exposes no authenticated transfer of the original outstanding request. Busbar returns `-32001` with `child_continuation_unavailable` under the child’s request ID for an otherwise granted standalone ask and keeps the ordinary tool call open. A task commits a terminal failure. Ungranted asks, sampling bounds, and `ping` retain their own responses. Busbar omits standalone interactive capabilities from session initialization. Old native child continuation handles receive a refusal before redemption or member dispatch. Supporting them requires a host handoff that binds the live original admission, command attachment and pending request, and consumes the caller-authorized reply once.
+
+---
+
+## Known limits in 1.6.0
+
+**A server that speaks only the 2024-11-05 transport cannot be used with a per-caller credential scope; use the shared credential or a server that speaks the current transport.**
+
+A per-caller scope is the one `auth.token_exchange` asks for: each request's token is narrowed to the caller's tool grants, stated on the request. The 2024-11-05 transport delivers every message from the server over one event stream (`GET`) that Busbar holds for the session, and that held stream carries no per-call scope, so it would reach the server under a credential the call was not asked under. Busbar refuses instead of sending it:
+
+- **a tool call** is answered `502`, JSON-RPC `-32000`, `data.reason` `legacy_transport_unscopable`, message ``MCP server `<name>`: this member's 2024-11-05 transport cannot carry a per-caller credential scope``. When the call's first use verifies the server's tool list, the message reads ``MCP server `<name>` could not be verified before the call (this member's 2024-11-05 transport cannot carry a per-caller credential scope), so the call was not sent``. The audit row is the refused call's own (`mcp_tool.call`, rejected) and the call log carries the same reason word.
+- **a connect or health probe** fails its sighting with that sentence (`failure` on `/tools/{name}/changes` and `/tools/{name}/health`).
+
+Nothing is sent: no stream is held and no `GET` reaches the server. The refusal names the server only by the name you registered; nothing of the caller's credential or of the scope's value appears in the message or the counter, and the audit row names only the called tool, as every refused call's row does. Each refusal adds 1 to `mcp_legacy_transport_unscopable_total{server}` (see [Observability](#observability)). Without a per-caller scope (the registration's shared credential), the stream and every message ride the one shared credential and the server is served as before.
 
 ---
 

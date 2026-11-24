@@ -409,27 +409,40 @@ impl Mcp {
         Ok(())
     }
 
-    /// A link the call's scope cannot ride ([`Self::hold_link`]): nothing is held and nothing more is sent. A look
-    /// or a listing fails its sighting (the look refuses the call unsent); a call is refused before dispatch.
+    /// A link the call's scope cannot ride ([`Self::hold_link`]): nothing is held and nothing more is sent, and the
+    /// refusal is counted (`mcp_legacy_transport_unscopable_total{server}`). A listing (connect, probe) fails its
+    /// sighting with the stated reason; a look fails its sighting so and refuses the call unsent; a call is refused
+    /// before dispatch. Both refusals carry the published reason word
+    /// ([`crate::call::REASON_LEGACY_TRANSPORT_UNSCOPABLE`]) and name the operator's server name only: the scope the
+    /// gate stated is matched, never read, so nothing of it (or of the caller's credential) reaches the text, the
+    /// counter's label or the audit row (the refused call's own: its tool, rejected).
     fn link_unscopable(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        const WHY: &str =
-            "this member's 2024-11-05 transport cannot carry a per-caller credential scope";
         s.link = None;
         s.failed = true;
-        if Self::looking(s) || s.listing_member().is_some() {
-            return self.listing_done(
-                s,
-                crate::trust::Sighting::Failed(crate::cold::text(WHY)),
-                out,
-            );
+        let looked = Self::looking(s);
+        if !looked {
+            if let Some(member) = s.listing_member() {
+                crate::describe::count_legacy_unscopable(out, member)?;
+                return self.listing_done(
+                    s,
+                    crate::trust::Sighting::Failed(crate::cold::text(
+                        crate::call::LEGACY_TRANSPORT_UNSCOPABLE,
+                    )),
+                    out,
+                );
+            }
         }
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
-        let (refusal, line) = crate::call::refused_before_dispatch(
-            &admitted,
-            crate::cold::owned!("MCP server `{}`: {WHY}", admitted.entry.server),
-        );
+        crate::describe::count_legacy_unscopable(out, &admitted.entry.server)?;
+        if looked {
+            self.look_outcome(s);
+            if let Some(look) = s.look.as_mut() {
+                look.step = super::LookStep::Done;
+            }
+        }
+        let (refusal, line) = crate::call::legacy_unscopable(&admitted, looked);
         self.refuse_before_dispatch(s, &refusal, line.as_ref(), out)
     }
 

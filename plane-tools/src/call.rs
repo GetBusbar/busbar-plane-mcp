@@ -1287,12 +1287,15 @@ pub(crate) fn look_refusal(
 /// A call whose server's live tool list could not be read or sighted before it went out (`why`): it fails as
 /// an upstream failure, refused with nothing of it sent (fail closed, docs/mcp.md "The trust lifecycle").
 pub(crate) fn look_failed(admitted: &AdmittedCall, why: &str) -> (Refusal, Option<CallLine>) {
-    let entry: &ToolEntry = &admitted.entry;
-    let message: String = crate::cold::owned!(
+    refused_before_dispatch(admitted, unverified(&admitted.entry, why))
+}
+
+/// The words of a call refused because its server could not be verified before it went out (`why`).
+fn unverified(entry: &ToolEntry, why: &str) -> String {
+    crate::cold::owned!(
         "MCP server `{}` could not be verified before the call ({why}), so the call was not sent",
         entry.server
-    );
-    refused_before_dispatch(admitted, message)
+    )
 }
 
 /// A protocol failure before a member receives its tool call, including the refused call's audit row.
@@ -1300,19 +1303,52 @@ pub(crate) fn refused_before_dispatch(
     admitted: &AdmittedCall,
     message: String,
 ) -> (Refusal, Option<CallLine>) {
+    refused_unsent(admitted, message, vocab::REASON_UPSTREAM_FAILED)
+}
+
+/// A call refused before dispatch, `502`: `reason` is its `data.reason` and its call-log reason, and the audit
+/// row is the refused call's own (its tool, rejected).
+fn refused_unsent(
+    admitted: &AdmittedCall,
+    message: String,
+    reason: &'static str,
+) -> (Refusal, Option<CallLine>) {
     (
-        catalogue_refusal(
-            STATUS_BAD_GATEWAY,
-            &admitted.id,
-            message,
-            vocab::REASON_UPSTREAM_FAILED,
-        ),
+        catalogue_refusal(STATUS_BAD_GATEWAY, &admitted.id, message, reason),
         Some(CallLine::resolved(
             &admitted.entry,
             vocab::OUTCOME_REFUSED,
-            vocab::REASON_UPSTREAM_FAILED,
+            reason,
         )),
     )
+}
+
+/// The `data.reason` and call-log reason of a call refused because its member speaks only the `2024-11-05`
+/// transport and the call's credential is asked for a per-caller scope: core's held event stream carries no
+/// scope, so the plane holds none and sends nothing (docs/mcp.md "Known limits in 1.6.0"). Counted on
+/// `mcp_legacy_transport_unscopable_total{server}` ([`crate::describe::count_legacy_unscopable`]).
+pub(crate) const REASON_LEGACY_TRANSPORT_UNSCOPABLE: &str = "legacy_transport_unscopable";
+
+/// Why such a call is refused, and why such a listing fails its sighting. It names the transport and the scope's
+/// kind only: nothing of the caller's credential or of the scope's value.
+pub(crate) const LEGACY_TRANSPORT_UNSCOPABLE: &str =
+    "this member's 2024-11-05 transport cannot carry a per-caller credential scope";
+
+/// The refusal of a call on such a member (`looked`: its look, whose sighting failed so, is what refused it),
+/// `502` under [`REASON_LEGACY_TRANSPORT_UNSCOPABLE`]. The sentence names the operator's server name only.
+pub(crate) fn legacy_unscopable(
+    admitted: &AdmittedCall,
+    looked: bool,
+) -> (Refusal, Option<CallLine>) {
+    let message = if looked {
+        unverified(&admitted.entry, LEGACY_TRANSPORT_UNSCOPABLE)
+    } else {
+        crate::cold::owned!(
+            "MCP server `{}`: {LEGACY_TRANSPORT_UNSCOPABLE}",
+            admitted.entry.server
+        )
+    };
+    refused_unsent(admitted, message, REASON_LEGACY_TRANSPORT_UNSCOPABLE)
 }
 
 /// The upstream-failure tool error, `200`, logged under `outcome` and `why`.

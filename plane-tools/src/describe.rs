@@ -10,9 +10,10 @@
 //! The tables are plain data so a test reads them without a host; [`describe`] writes them through the
 //! SDK's `Describe`, the one writer.
 
+use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, RouteRec};
 use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::{Pod, Records, Reply, U32Rec, Writer as _};
+use busbar_plugin_abi::records::{metric, Pod, Records, Reply, U32Rec, Writer};
 use busbar_plugin_abi::vocab::route1::{self, Has, WriteFault};
 
 use crate::route_record::Admission;
@@ -268,6 +269,14 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             n.put_text(tag::ML_WORD, word)
         });
     }
+    // The one counter the plane reports itself: per-caller-scoped calls a 2024-11-05-only member cannot carry.
+    d.metric(
+        LEGACY_UNSCOPABLE,
+        metric::MX_COUNTER,
+        LEGACY_UNSCOPABLE_METRIC,
+        LEGACY_UNSCOPABLE_HELP,
+        &[LEGACY_UNSCOPABLE_LABEL],
+    );
     // Command environment references belong to core's registration settings after migration.
     // The one provider protocol word: a `providers:` entry with `protocol: mcp` is this plane's, and an entry
     // stating no protocol is taken by it (a single-word plane). The plane names no auth concept: the entry's
@@ -359,6 +368,27 @@ pub(crate) const METRIC_WORDS: &[(&str, &str)] = &[
     ("noun.member", "server"),
     ("noun.members", "servers"),
 ];
+
+/// `D_METRIC` id of [`LEGACY_UNSCOPABLE_METRIC`], the plane's own number (unique in its describe).
+pub(crate) const LEGACY_UNSCOPABLE: u32 = 1;
+
+/// THE LEGACY-TRANSPORT SCOPE REFUSALS: every call, look or listing refused or failed because its member speaks
+/// only the `2024-11-05` transport and its credential is asked for a per-caller scope
+/// ([`crate::call::REASON_LEGACY_TRANSPORT_UNSCOPABLE`]). Core records it under `kind` and `instance`.
+pub(crate) const LEGACY_UNSCOPABLE_METRIC: &str = "mcp_legacy_transport_unscopable_total";
+
+/// Its help text.
+const LEGACY_UNSCOPABLE_HELP: &str =
+    "MCP calls, looks and listings refused because the server speaks only the 2024-11-05 transport and the credential is asked for a per-caller scope";
+
+/// Its one label key: the operator's server name (bounded by configuration), nothing of the caller.
+const LEGACY_UNSCOPABLE_LABEL: &str = "server";
+
+/// Count one such refusal of `server` (the operator's registered name) on the answer being written.
+pub(crate) fn count_legacy_unscopable(w: &mut impl Writer, server: &str) -> Result<(), Fail> {
+    w.put_metric(LEGACY_UNSCOPABLE, metric::MX_ADD, 1.0, &[server])?;
+    Ok(())
+}
 
 /// `D_ADOPTS_ROOT`, `(from, into)`. Kept only so describe stays byte-identical until the ABI change that drops
 /// the row: 1.5.5 had no `mcp:` root, and the plane no longer reads an `endpoint` key (a format-2 bag that holds

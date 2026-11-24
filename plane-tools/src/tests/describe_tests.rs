@@ -379,3 +379,42 @@ fn the_unit_set_is_the_declared_classes_and_holds_tool_calls() {
         Some(plane::UNIT_BYTES)
     );
 }
+
+/// A refusal of a per-caller-scoped call, look or listing on a `2024-11-05`-only member is counted once on the
+/// answer that refuses it: one METRIC (`MX_ADD` 1) of the declared counter, its one label the operator's server
+/// name and nothing else.
+#[test]
+fn a_legacy_transport_scope_refusal_is_counted_once_under_the_server_name() {
+    use busbar_plugin_abi::records::{metric, tag, Records, Reply};
+    let word_of =
+        |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("a word"));
+    let mut answer = Reply::new();
+    crate::describe::count_legacy_unscopable(&mut answer, "fs").expect("written");
+    let records: Vec<_> = Records::new(answer.as_bytes())
+        .map(|rec| rec.expect("framed"))
+        .collect();
+    assert_eq!(records.len(), 1, "one observation");
+    assert_eq!(records[0].tag, tag::METRIC);
+    let body = records[0].body;
+    assert_eq!(word_of(body, 0), crate::describe::LEGACY_UNSCOPABLE);
+    assert_eq!(word_of(body, 4), metric::MX_ADD);
+    assert_eq!(
+        f64::from_le_bytes(body[8..16].try_into().expect("the value")).to_bits(),
+        1.0_f64.to_bits()
+    );
+    let labels: Vec<_> = Records::new(&body[16..])
+        .map(|rec| rec.expect("framed"))
+        .collect();
+    assert_eq!(labels.len(), 1, "one label: the server name");
+    assert_eq!(labels[0].tag, tag::PAIR);
+    assert_eq!(
+        word_of(labels[0].body, 0),
+        0,
+        "a label value has no name of its own"
+    );
+    assert_eq!(
+        &labels[0].body[8..],
+        b"fs",
+        "labelled by the server name alone"
+    );
+}

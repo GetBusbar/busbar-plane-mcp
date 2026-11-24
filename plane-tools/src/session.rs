@@ -2932,6 +2932,19 @@ impl Mcp {
         Ok(())
     }
 
+    /// A look's sighting has its outcome, whatever it is: the freshness the call was admitted on is spent (the
+    /// next call looks again unless this one is verified) and no digest is checked yet. [`Self::look_listed`] and a
+    /// look whose link its scope cannot ride (`link_unscopable`) alike.
+    fn look_outcome(&self, s: &mut Call) {
+        if let Some(look) = s.look.as_mut() {
+            look.observation = self
+                .freshness
+                .get(&look.server)
+                .and_then(super::Freshness::invalidate);
+        }
+        s.checked_digest = None;
+    }
+
     /// A look's listing has its outcome. A whole tool list is SIGHTed (each tool hashed from the definition the
     /// server sent) and the trust book is asked about the called tool at that sighting; a listing that failed,
     /// or one busbar cannot sight, refuses the call with nothing of it sent.
@@ -2944,14 +2957,10 @@ impl Mcp {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
+        self.look_outcome(s);
         let Some(look) = s.look.as_mut() else {
             return Ok(());
         };
-        look.observation = self
-            .freshness
-            .get(&look.server)
-            .and_then(super::Freshness::invalidate);
-        s.checked_digest = None;
         let why = match sighting.seen().map(|o| (o, admin::sight_catalogue(o))) {
             Some((observation, Some(catalogue))) => {
                 wire::sight(
