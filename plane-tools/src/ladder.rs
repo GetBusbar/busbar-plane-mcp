@@ -38,12 +38,38 @@ pub(crate) mod exchange {
 /// How long a session the ladder opened is kept for the caller's next call to the same member.
 pub(crate) const KEPT_TTL_S: u64 = 600;
 
-/// The longest session id a kept record holds.
-const KEPT_SESSION_MAX: usize = 256;
+/// The host accepts record values up to 64 KiB, including the revision and separating space.
+const KEPT_RECORD_MAX: usize = 64 * 1024;
 
 /// The record (in the caller's scope) that keeps the session the ladder opened with `member`.
 pub(crate) fn kept_key(member: &str) -> String {
     format!("ups/{member}")
+}
+
+/// The exact caller record selected for this admission, including older unreadable values.
+#[derive(Debug)]
+pub(crate) struct KeptCache {
+    pub(crate) key: String,
+    pub(crate) previous: Option<Vec<u8>>,
+}
+
+impl KeptCache {
+    pub(crate) fn change(
+        &self,
+        w: &mut impl crate::tool_tasks::Ops,
+        next: Option<&[u8]>,
+    ) -> Result<(), busbar_plugin_abi::fail::Fail> {
+        let key = &self.key;
+        if let Some(bytes) = &self.previous {
+            w.pred_equals(format_args!("{key}"), bytes)?;
+        } else {
+            w.pred_absent(format_args!("{key}"))?;
+        }
+        match next {
+            None => w.del(format_args!("{key}")),
+            Some(bytes) => w.put(format_args!("{key}"), bytes, KEPT_TTL_S),
+        }
+    }
 }
 
 /// A kept session's record value: the revision it speaks and its id.
@@ -57,10 +83,12 @@ pub(crate) fn kept_of(value: &[u8]) -> Option<(Revision, String)> {
     let text = std::str::from_utf8(value).ok()?;
     let (wire, session) = text.split_once(' ')?;
     let revision = Revision::parse(wire).filter(|r| r.has_sessions())?;
-    let fits = !session.is_empty()
-        && session.len() <= KEPT_SESSION_MAX
-        && session.bytes().all(|b| b.is_ascii_graphic());
+    let fits = value.len() <= KEPT_RECORD_MAX && valid_session(session);
     fits.then(|| (revision, session.to_owned()))
+}
+
+fn valid_session(session: &str) -> bool {
+    !session.is_empty() && session.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// One far-end answer, whole.
@@ -72,6 +100,21 @@ pub(crate) struct Answer {
     pub raw: Vec<u8>,
     /// The body is an event stream.
     pub sse: bool,
+}
+
+impl Answer {
+    /// A handshake or POST failed. Its body is not an answer to the original operation.
+    pub(crate) fn failure(status: u32) -> Self {
+        Self {
+            status: if (400..600).contains(&status) {
+                status
+            } else {
+                502
+            },
+            raw: Vec::new(),
+            sse: false,
+        }
+    }
 }
 
 /// What the ladder asks core to carry next: one request on exchange `exchange`.
@@ -105,7 +148,7 @@ pub(crate) enum Rung {
     Calling,
     /// The DELETE is out.
     Closing,
-    /// The initialized notification failed. Any later transport pieces on its exchange are ignored.
+    /// The exchange failed or cleanup finished. Later transport pieces are ignored.
     Failed,
 }
 
@@ -131,6 +174,26 @@ pub(crate) struct Ladder {
 pub(crate) fn begins(status: u32, raw: &[u8]) -> bool {
     u16::try_from(status)
         .is_ok_and(|status| compat::stateless_outcome(status, raw) == StepOutcome::Refused4xx)
+}
+
+/// Normalize an HTTP event stream against the ID of the operation that produced it.
+pub(crate) fn begins_on(
+    status: u32,
+    raw: &[u8],
+    sse: bool,
+    sent_id: &impl serde::Serialize,
+) -> bool {
+    if !sse {
+        return begins(status, raw);
+    }
+    let body = answer_body(raw, true, sent_id);
+    // answer_body can return the last uncorrelated event for diagnostics. Only a response
+    // to this operation can establish the member's revision.
+    if crate::client::jsonrpc::read_answer(&body, &crate::raw::Raw::of(sent_id)).is_ok() {
+        begins(status, &body)
+    } else {
+        begins(status, &[])
+    }
 }
 
 /// A correlated, successful first listing. An operator connect also discovers session support:
@@ -306,15 +369,29 @@ impl Ladder {
         let Some(revision) = offered else {
             // A successful listing already established this HTTP endpoint. A peer that does
             // not offer a session keeps that answer; it is not a reason to open a legacy stream.
-            if !listed(self.first.status, &self.first.raw, self.first.sse)
-                && crate::link::tries(answer.status, &body)
-            {
+            if listed(self.first.status, &self.first.raw, self.first.sse) {
+                return Next::Settle(self.first.clone());
+            }
+            if crate::link::tries(answer.status, &body) {
                 return Next::Link(crate::link::open_request(&self.template));
             }
-            return Next::Settle(self.first.clone());
+            return Next::Settle(if (300..600).contains(&answer.status) {
+                Answer::failure(answer.status)
+            } else {
+                self.first.clone()
+            });
         };
         self.revision = Some(revision);
-        self.session = session.filter(|s| !s.is_empty()).map(str::to_owned);
+        if session.is_some_and(|id| !valid_session(id)) {
+            self.rung = Rung::Failed;
+            return Next::Settle(Answer::failure(502));
+        }
+        self.session = session.map(str::to_owned);
+        if self.keep
+            && session.is_some_and(|id| id.len() > KEPT_RECORD_MAX - revision.wire().len() - 1)
+        {
+            return self.close(Answer::failure(502));
+        }
         self.rung = Rung::Initialized;
         let mut request = OutboundRequest::default();
         compat::initialized_notification(
@@ -386,13 +463,18 @@ impl Ladder {
                 call: call_of("POST", request),
             });
         }
-        let (Some(revision), Some(session)) = (self.revision, self.session.as_deref()) else {
-            return Next::Settle(answer);
-        };
         if self.keep {
             // Kept for the caller's next call: nothing is closed, the answer is the call's now.
             return Next::Settle(answer);
         }
+        self.close(answer)
+    }
+
+    /// Release an issued ID, even if the initialized notification failed before the operation.
+    pub(crate) fn close(&mut self, answer: Answer) -> Next {
+        let (Some(revision), Some(session)) = (self.revision, self.session.as_deref()) else {
+            return Next::Settle(answer);
+        };
         let mut request = OutboundRequest::default();
         compat::lower_request(
             &mut request,
@@ -415,6 +497,7 @@ impl Ladder {
     /// The DELETE was answered, or failed (a member may refuse it: sessions may be undeletable): the
     /// held answer is the call's.
     pub(crate) fn closed(&mut self) -> Option<Answer> {
+        self.rung = Rung::Failed;
         self.held.take()
     }
 

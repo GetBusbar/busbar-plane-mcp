@@ -240,7 +240,9 @@ fn read_committed(bytes: &[u8]) -> CommitBatch {
                         && done.outcome == commit::APPLIED,
                 );
             }
-            flows::SESSION_TOUCH_CHECK | APPS_CACHE_CHECK => batch.touched = true,
+            flows::SESSION_TOUCH_CHECK | APPS_CACHE_CHECK | rungs::KEPT_CHECK => {
+                batch.touched = true
+            }
             _ => {}
         }
     }
@@ -538,12 +540,17 @@ pub struct Call {
     ladder: Option<crate::ladder::Ladder>,
     /// The session the caller's last call to this member opened and kept, read back with the first answers.
     kept: Option<(crate::revision::Revision, String)>,
+    kept_cache: Option<crate::ladder::KeptCache>,
     /// The member's `2024-11-05` event stream, once its `initialize` was refused as one that may speak it.
     link: Option<crate::link::Link>,
     /// What the ladder's current exchange answered in its head.
     rung_status: u32,
     rung_session: Option<String>,
     rung_sse: bool,
+    /// A verification handshake's retryable status and delay, held through session cleanup.
+    rung_backoff: Option<(u32, u64)>,
+    /// Once a tool operation has been sent, a later handshake cannot authorize replaying it.
+    operation_sent: bool,
     pub(crate) status: u32,
     pub(crate) sse: bool,
     pub(crate) raw: Vec<u8>,
@@ -692,10 +699,13 @@ impl Call {
             up_scope: None,
             ladder: None,
             kept: None,
+            kept_cache: None,
             link: None,
             rung_status: 0,
             rung_session: None,
             rung_sse: false,
+            rung_backoff: None,
+            operation_sent: false,
             task: None,
             carrier: 0,
             original: None,
@@ -1285,6 +1295,7 @@ impl Plane for Mcp {
         s.failed = false;
         s.raw.clear();
         s.status = 0;
+        s.rung_backoff = None;
         s.ladder = None;
         s.link = None;
         s.template = None;
@@ -2072,7 +2083,7 @@ impl Mcp {
         // member session it opened (or rode); otherwise stateless, as it was asked.
         // A stream that ended while held carries nothing more: the page goes stateless, read as the first was.
         let lowered = if let Some(link) = s.link.as_mut() {
-            let carried = link.carry(&page, true);
+            let carried = link.carry(&page, true, first + s.pages.read());
             if carried.is_none() {
                 s.link = None;
             }
@@ -2248,7 +2259,10 @@ impl Mcp {
                     .is_some_and(|job| job.verb == Verb::Connect)
                 && s.pages.read() == 0
                 && crate::ladder::listed(status, &raw, sse);
-            if s.ladder.is_none() && (crate::ladder::begins(status, &raw) || discover) {
+            if s.ladder.is_none()
+                && s.pages.read() == 0
+                && (crate::ladder::begins_on(status, &raw, sse, &s.pages.next_id()) || discover)
+            {
                 if let Some(template) = s.template.take() {
                     let (climb, initialize) = crate::ladder::Ladder::start(
                         template,
@@ -2344,7 +2358,7 @@ impl Mcp {
         let carried = s
             .link
             .as_mut()
-            .and_then(|link| link.carry(&template, false));
+            .and_then(|link| link.carry(&template, false, 0));
         let lowered;
         let call = if let Some(carried) = carried {
             lowered = carried;
@@ -2379,6 +2393,7 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &call.body)?;
+        s.operation_sent = true;
         s.progress.sent(&call.body);
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
         // A member that refuses the stateless revision is climbed to with this request as the template.
@@ -2707,7 +2722,13 @@ impl Mcp {
                     .push((entry.server.to_string(), entry.tool.clone()));
                 call.waiting |= wait::TRUST;
                 // The session this caller's last call to the member opened and kept, if it kept one.
-                wire::lookup_caller(out, &crate::ladder::kept_key(&entry.server))?;
+                let key = crate::ladder::kept_key(&entry.server);
+                wire::lookup_caller(out, &key)?;
+                call.kept_cache = Some(crate::ladder::KeptCache {
+                    key,
+                    previous: None,
+                });
+                call.kept = None;
                 call.waiting |= wait::LOOKUP;
             }
             // The epoch an ask state is sealed under, and a presented one is judged against.
@@ -2950,7 +2971,14 @@ impl Mcp {
                     };
                     if key == crate::roots::KEY.as_bytes() {
                         s.roots_epoch = RootsEpoch::read(value);
-                    } else if key.starts_with(b"ups/") {
+                    } else if let Some(cache) = s
+                        .kept_cache
+                        .as_mut()
+                        .filter(|cache| key == cache.key.as_bytes())
+                    {
+                        let previous = cache.previous.get_or_insert_default();
+                        previous.clear();
+                        previous.extend_from_slice(value);
                         s.kept = crate::ladder::kept_of(value);
                     } else if let Some((id, _)) = s
                         .loaded
@@ -3393,7 +3421,7 @@ impl Mcp {
             }
         }
         if matches!(exchange, rung::INITIALIZE | rung::INITIALIZED | rung::CLOSE) {
-            return self.piece_from_rung(h, s, flags, bytes, out);
+            return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
             let (status, content_type, _) = read_head(bytes, s.wall_ns);
@@ -4491,6 +4519,7 @@ impl Mcp {
             &call.body,
         )?;
         // A task's caller has its answer once the member has the call.
+        s.operation_sent = true;
         self.task_respond(h, s, out)
     }
 
@@ -4607,21 +4636,17 @@ impl Mcp {
             if s.link.is_some() {
                 return self.piece_from_link(h, s, exchange, flags, bytes, out);
             }
-            let on_rung = if Self::looking(s) {
-                s.ladder.is_some()
-                    && matches!(
-                        exchange,
-                        crate::ladder::exchange::INITIALIZE
-                            | crate::ladder::exchange::INITIALIZED
-                            | crate::ladder::exchange::CLOSE
-                    )
-            } else {
-                s.ladder
-                    .as_ref()
-                    .is_some_and(|c| c.rung() != crate::ladder::Rung::Calling)
-            };
-            if on_rung {
-                return self.piece_from_rung(h, s, flags, bytes, out);
+            if matches!(
+                exchange,
+                crate::ladder::exchange::INITIALIZE
+                    | crate::ladder::exchange::INITIALIZED
+                    | crate::ladder::exchange::CLOSE
+            ) || s
+                .ladder
+                .as_ref()
+                .is_some_and(|climb| climb.rung() != crate::ladder::Rung::Calling)
+            {
+                return self.piece_from_rung(h, s, exchange, flags, bytes, out);
             }
             return self.listing_piece(h, s, exchange, flags, bytes, out);
         }
@@ -4648,7 +4673,7 @@ impl Mcp {
             return self.piece_from_link(h, s, exchange, flags, bytes, out);
         }
         if s.ladder.is_some() && exchange != 0 && exchange != crate::ladder::exchange::CALL {
-            return self.piece_from_rung(h, s, flags, bytes, out);
+            return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
             let (status, content_type, retry_after) = read_head(bytes, s.wall_ns);

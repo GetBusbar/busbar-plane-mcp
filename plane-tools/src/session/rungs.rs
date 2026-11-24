@@ -17,18 +17,8 @@ use crate::Mcp;
 /// A content type that starts an event stream, compared without regard to case.
 const EVENT_STREAM: &[u8] = b"text/event-stream";
 
-/// A rejected or lost notification cannot turn an earlier page into a completed sighting.
-fn refused_notification(status: u32) -> Answer {
-    Answer {
-        status: if (400..600).contains(&status) {
-            status
-        } else {
-            502
-        },
-        raw: Vec::new(),
-        sse: false,
-    }
-}
+/// Optional cache maintenance has its own check, independent of calls and tasks.
+pub(super) const KEPT_CHECK: u32 = 0x4000_0000;
 
 impl Mcp {
     /// A whole answer on exchange `exchange` of the call's own conversation: the stateless attempt's, which
@@ -52,15 +42,23 @@ impl Mcp {
             if climb.rung() == Rung::Initializing {
                 if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
                     cache.update(&mut s.scratch, out, None)?;
-                } else if let Some(admitted) = s.admitted.as_ref() {
-                    crate::wire::delete_caller(out, &ladder::kept_key(&admitted.entry.server))?;
+                } else {
+                    Self::update_kept(s, None, out)?;
                 }
+                s.kept = None;
             }
             return self.after(h, s, next, out);
         }
         let needs_session = || match s.apps.as_ref().and_then(|job| job.sent.as_ref()) {
-            Some(id) => ladder::begins(status, &crate::call::answer_body(&raw, sse, id)),
-            None => ladder::begins(status, &raw),
+            Some(id) => ladder::begins_on(status, &raw, sse, id),
+            None => {
+                let id = if Self::looking(s) {
+                    s.pages.next_id()
+                } else {
+                    crate::client::jsonrpc::dispatch_request_id(s.round)
+                };
+                ladder::begins_on(status, &raw, sse, &id)
+            }
         };
         if exchange == 0 && s.ladder.is_none() && needs_session() {
             if let Some(template) = s.template.clone() {
@@ -85,14 +83,19 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
+        exchange: u32,
         flags: u32,
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        if s.ladder
-            .as_ref()
-            .is_some_and(|climb| climb.rung() == Rung::Failed)
-        {
+        if !s.ladder.as_ref().is_some_and(|climb| {
+            matches!(
+                (climb.rung(), exchange),
+                (Rung::Initializing, ladder::exchange::INITIALIZE)
+                    | (Rung::Initialized, ladder::exchange::INITIALIZED)
+                    | (Rung::Closing, ladder::exchange::CLOSE)
+            )
+        }) {
             return Ok(());
         }
         if flags & plane::P_HEAD != 0 {
@@ -100,6 +103,7 @@ impl Mcp {
             s.rung_session = None;
             s.rung_sse = false;
             s.raw.clear();
+            let mut retry_after = 0;
             for rec in Records::new(bytes).flatten() {
                 match rec.tag {
                     generic::H_STATUS => {
@@ -110,6 +114,8 @@ impl Mcp {
                             let value = String::from_utf8_lossy(value);
                             if name.eq_ignore_ascii_case(crate::adapt::H_SESSION_ID) {
                                 s.rung_session = Some(crate::cold::text(&value));
+                            } else if name.eq_ignore_ascii_case("retry-after") {
+                                retry_after = super::retry_delay(value.trim(), s.wall_ns);
                             } else if name.eq_ignore_ascii_case("content-type") {
                                 s.rung_sse = value
                                     .as_bytes()
@@ -120,6 +126,10 @@ impl Mcp {
                     }
                     _ => {}
                 }
+            }
+            if exchange != ladder::exchange::CLOSE {
+                s.rung_backoff =
+                    matches!(s.rung_status, 429 | 503).then_some((s.rung_status, retry_after));
             }
             return Ok(());
         }
@@ -148,7 +158,7 @@ impl Mcp {
                 Rung::Initializing => climb.initialized(&answer, session.as_deref()),
                 Rung::Initialized => match climb.notified(answer.status, &answer.raw) {
                     Some(call) => Next::Send(call),
-                    None => Next::Settle(refused_notification(answer.status)),
+                    None => climb.close(Answer::failure(answer.status)),
                 },
                 Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
                 Rung::Calling | Rung::Failed => return Ok(()),
@@ -163,16 +173,25 @@ impl Mcp {
         let Some(climb) = s.ladder.as_mut() else {
             return Ok(());
         };
-        let answer = match climb.rung() {
-            Rung::Closing => climb.closed().unwrap_or_else(|| climb.first()),
+        let next = match climb.rung() {
+            Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
             Rung::Initialized => {
                 climb.reject_notification();
-                refused_notification(502)
+                climb.close(Answer::failure(502))
             }
             Rung::Failed => return Ok(()),
-            _ => climb.first(),
+            Rung::Initializing => {
+                let first = climb.first();
+                climb.reject_notification();
+                Next::Settle(if ladder::listed(first.status, &first.raw, first.sse) {
+                    first
+                } else {
+                    Answer::failure(502)
+                })
+            }
+            Rung::Calling => return Ok(()),
         };
-        self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
+        self.after(h, s, next, out)
     }
 
     /// What the ladder came to: the next exchange to carry, or the answer that is the call's.
@@ -200,7 +219,38 @@ impl Mcp {
                 self.send_rung(h, s, &exchange, out)
             }
             Next::Settle(answer) => {
-                Self::keep_session(s, out)?;
+                // Core's retry verdict restarts the whole member attempt. A verification
+                // handshake precedes dispatch; a refused business request already went out.
+                if let Some((status, delay)) = s.rung_backoff.take().filter(|(status, _)| {
+                    *status == answer.status
+                        && !s.operation_sent
+                        && !s.responded
+                        && Self::looking(s)
+                }) {
+                    s.failed = true;
+                    if let Some(climb) = s.ladder.as_mut() {
+                        climb.reject_notification();
+                    }
+                    let class = if status == 429 {
+                        plane::FC_RATE_LIMIT
+                    } else {
+                        plane::FC_OVERLOADED
+                    };
+                    return crate::wire::attempt(
+                        out,
+                        plane::ATT_RETRY,
+                        class,
+                        delay,
+                        &crate::cold::owned!("the member handshake answered {status}"),
+                    );
+                }
+                if let (Some(_), Some((revision, session))) = (
+                    s.kept_cache.as_ref(),
+                    s.ladder.as_ref().and_then(Ladder::kept),
+                ) {
+                    let value = ladder::kept_value(revision, session);
+                    Self::update_kept(s, Some(value), out)?;
+                }
                 if Self::looking(s) {
                     // The look opened (or rode) the member's session: its further pages and the call go in it.
                     s.kept = s
@@ -232,19 +282,15 @@ impl Mcp {
 
     /// The call rode a session the ladder keeps: its record (in the caller's scope) is written, or its idle
     /// clock renewed, for the caller's next call to the member.
-    fn keep_session(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some((revision, session)) = s.ladder.as_ref().and_then(Ladder::kept) else {
+    fn update_kept(s: &mut Call, next: Option<Vec<u8>>, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(cache) = &mut s.kept_cache else {
             return Ok(());
         };
-        if let Some(admitted) = s.admitted.as_ref() {
-            crate::wire::store_caller(
-                out,
-                &mut s.scratch,
-                &ladder::kept_key(&admitted.entry.server),
-                &ladder::kept_value(revision, session),
-                ladder::KEPT_TTL_S,
-            )?;
-        }
+        crate::commit_writer::with_writer(&mut s.scratch, |w| {
+            cache.change(w, next.as_deref())?;
+            w.finish(out, KEPT_CHECK)
+        })?;
+        cache.previous = next;
         Ok(())
     }
 
@@ -289,6 +335,12 @@ impl Mcp {
         s.progress.sent(&exchange.call.body);
         s.sent_bytes = s.sent_bytes.saturating_add(exchange.call.body.len() as u64);
         s.raw.clear();
+        s.rung_status = 0;
+        s.rung_sse = false;
+        s.rung_session = None;
+        if exchange.exchange != ladder::exchange::CLOSE {
+            s.rung_backoff = None;
+        }
         Ok(())
     }
 }
@@ -314,11 +366,15 @@ impl Mcp {
             if exchange == link::LINK {
                 link.opened(status, content_type.starts_with("text/event-stream"))
             } else {
-                s.rung_status = status;
+                link.post_head(exchange, status);
                 LinkStep::Wait
             }
         } else if flags & plane::P_ERROR != 0 {
-            link.broken()
+            if exchange == link::LINK {
+                link.broken()
+            } else {
+                link.posted(exchange, 502)
+            }
         } else if flags & plane::P_BODY != 0 {
             if exchange == link::LINK {
                 link.feed(bytes)
@@ -329,7 +385,7 @@ impl Mcp {
             if exchange == link::LINK {
                 link.broken()
             } else {
-                link.posted(exchange, s.rung_status)
+                link.post_end(exchange)
             }
         } else {
             LinkStep::Wait
