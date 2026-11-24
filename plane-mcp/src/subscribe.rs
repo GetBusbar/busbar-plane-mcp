@@ -544,40 +544,13 @@ impl Listen {
     }
 }
 
-/// A change key over one grant-scoped catalogue slice: FNV-1a, trusted for nothing (a collision
-/// costs one missed re-read of a list the caller can re-read at any time).
-fn change_key(parts: &[Vec<u8>]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in parts {
-        for byte in (part.len() as u64).to_le_bytes().iter().chain(part.iter()) {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    hash
-}
-
 fn change_keys_visible(
     catalogue: &Catalogue,
     admit: &impl Fn(&str, &str) -> bool,
     hidden: &impl Fn(&crate::catalogue::ToolEntry) -> bool,
     watched: [bool; 3],
 ) -> [u64; 3] {
-    let id = ();
-    let mut keys = [0; 3];
-    if watched[0] {
-        keys[0] = change_key(&[catalogue.tools_list(&id, admit, hidden)]);
-    }
-    if watched[1] {
-        keys[1] = change_key(&[catalogue.prompts_list(&id, admit)]);
-    }
-    if watched[2] {
-        keys[2] = change_key(&[
-            catalogue.resources_list(&id, admit),
-            catalogue.resource_templates_list(&id, admit),
-        ]);
-    }
-    keys
+    catalogue.change_keys_visible(admit, hidden, watched)
 }
 
 #[cfg(test)]

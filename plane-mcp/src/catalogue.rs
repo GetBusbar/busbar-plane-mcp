@@ -181,6 +181,8 @@ pub struct ResourceTemplateEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalogue {
     generation: u64,
+    /// Fingerprints of rendered rows in each map's order, computed once per immutable catalogue.
+    list_fingerprints: [Vec<u64>; 4],
     servers: Vec<String>,
     /// Each entry is shared: a call admitted on a tool holds the entry, never a copy of its schemas.
     tools: BTreeMap<String, std::sync::Arc<ToolEntry>>,
@@ -318,12 +320,31 @@ pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&value))
 }
 
+/// FNV-1a is only a notification hint, never an authorization decision. As with the old
+/// whole-list hash, a collision can cost one notification, not grant access.
+fn fingerprint(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Hash precisely the rendered projection, excluding unlisted resource bodies and prompt text.
+fn row_fingerprint(row: &Value) -> u64 {
+    fingerprint(crate::codec::json(row).into_iter())
+}
+
+/// Fixed-width row hashes preserve row boundaries without allocating on the watch path.
+fn fold_fingerprints(rows: impl Iterator<Item = u64>) -> u64 {
+    fingerprint(rows.flat_map(u64::to_le_bytes))
+}
+
 impl Catalogue {
     /// BUILD one generation's catalogue from the section it was published over.
     #[must_use]
     pub fn build(generation: u64, cfg: &ToolsCfg) -> Self {
         let mut catalogue = Catalogue {
             generation,
+            list_fingerprints: Default::default(),
             servers: cfg.servers.keys().cloned().collect(),
             tools: BTreeMap::new(),
             prompts: BTreeMap::new(),
@@ -402,7 +423,81 @@ impl Catalogue {
                 );
             }
         }
+        catalogue.list_fingerprints = [
+            catalogue
+                .tools
+                .values()
+                .map(|t| row_fingerprint(&t.render()))
+                .collect(),
+            catalogue
+                .prompts
+                .values()
+                .map(|p| row_fingerprint(&p.render()))
+                .collect(),
+            catalogue
+                .resources
+                .values()
+                .map(|r| row_fingerprint(&r.render()))
+                .collect(),
+            catalogue
+                .resource_templates
+                .values()
+                .map(|t| row_fingerprint(&t.render()))
+                .collect(),
+        ];
         catalogue
+    }
+
+    /// Fold pre-rendered row fingerprints while rechecking this caller's grants and trust on
+    /// every tick. Generation alone is insufficient: grants and trust can change within it.
+    pub(crate) fn change_keys_visible(
+        &self,
+        admit: &impl Fn(&str, &str) -> bool,
+        hidden: &impl Fn(&ToolEntry) -> bool,
+        watched: [bool; 3],
+    ) -> [u64; 3] {
+        let mut keys = [0; 3];
+        if watched[0] {
+            keys[0] = fold_fingerprints(
+                self.tools
+                    .values()
+                    .zip(&self.list_fingerprints[0])
+                    .filter(|(t, _)| {
+                        granted(admit, &t.server, &t.namespaced)
+                            && !hidden(t)
+                            && crate::apps::model_visible(t.meta.as_ref(), true)
+                    })
+                    .map(|(_, fingerprint)| *fingerprint),
+            );
+        }
+        if watched[1] {
+            keys[1] = fold_fingerprints(
+                self.prompts
+                    .values()
+                    .zip(&self.list_fingerprints[1])
+                    .filter(|(p, _)| granted(admit, &p.server, &p.namespaced))
+                    .map(|(_, fingerprint)| *fingerprint),
+            );
+        }
+        if watched[2] {
+            let resources = fold_fingerprints(
+                self.resources
+                    .values()
+                    .zip(&self.list_fingerprints[2])
+                    .filter(|(r, _)| granted(admit, &r.server, &r.namespaced))
+                    .map(|(_, fingerprint)| *fingerprint),
+            );
+            let templates = fold_fingerprints(
+                self.resource_templates
+                    .values()
+                    .zip(&self.list_fingerprints[3])
+                    .filter(|(t, _)| granted(admit, &t.server, &t.namespaced))
+                    .map(|(_, fingerprint)| *fingerprint),
+            );
+            // Keep the two lists distinct even when either contains no visible rows.
+            keys[2] = fold_fingerprints([resources, templates].into_iter());
+        }
+        keys
     }
 
     /// The generation this catalogue was built for.
@@ -534,8 +629,8 @@ impl Catalogue {
         let found = self
             .resource_templates
             .values()
-            .filter_map(|t| match_uri_template(&t.uri_template, uri).map(|b| (t, b)))
-            .filter(|(t, _)| granted(admit, &t.server, &t.namespaced));
+            .filter(|t| granted(admit, &t.server, &t.namespaced))
+            .filter_map(|t| match_uri_template(&t.uri_template, uri).map(|b| (t, b)));
         Lookup::of(found, |(t, _)| t.namespaced.clone())
     }
 
