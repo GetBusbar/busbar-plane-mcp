@@ -926,6 +926,7 @@ pub fn decide_digesting<'d>(
     // BUSBAR'S OWN ANSWERS SO FAR, in key order, each value as written: the sealed earlier rounds'
     // (held in `sealed`, which the map borrows from) then the answers this retry gives.
     let sealed: Option<Raw>;
+    let mut prior_roots_epoch = None;
     let mut issued_keys = None;
     let mut answers: BTreeMap<Cow<'_, str>, Verbatim<'_>> = BTreeMap::new();
     let next_round = match retry.state {
@@ -944,6 +945,7 @@ pub fn decide_digesting<'d>(
                 return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::StaleRoots));
             }
             let expires_at = opened.expires_at();
+            prior_roots_epoch = opened.roots_epoch;
             issued_keys = opened.issued_keys;
             sealed = opened.answers;
             if let Some(earlier) = &sealed {
@@ -1026,16 +1028,20 @@ pub fn decide_digesting<'d>(
     let Some(nonce) = seal.nonce() else {
         return no_sealer();
     };
-    let exchange_asks_roots = rounds
-        .iter()
-        .flat_map(|round| round.values())
-        .any(|cfg| cfg.method == ASK_ROOTS);
+    // Later rounds negotiate against the capabilities on their own request. Keep the
+    // exchange-wide epoch for any future roots question and carry every existing binding.
+    let may_issue_roots = declared_asks(this_round, caller_capabilities)
+        .any(|(_, cfg)| cfg.method == ASK_ROOTS)
+        || rounds[next_round as usize + 1..]
+            .iter()
+            .flat_map(|round| round.values())
+            .any(|cfg| cfg.method == ASK_ROOTS);
     let answered = (!answers.is_empty()).then(|| Raw::of(&answers));
     let issued_keys: Vec<&str> = declared_asks(this_round, caller_capabilities)
         .map(|(key, _)| key)
         .collect();
     let Some(request_state) = seal.mint(&AskStateRef {
-        roots_epoch: exchange_asks_roots.then_some(bind.roots_epoch),
+        roots_epoch: prior_roots_epoch.or_else(|| may_issue_roots.then_some(bind.roots_epoch)),
         answers: answered.as_ref(),
         issued_keys: Some(&issued_keys),
         ..AskStateRef::minted(bind, args_digest(), next_round, &nonce, DEFAULT_TTL_SECS)
