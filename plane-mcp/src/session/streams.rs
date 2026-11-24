@@ -43,14 +43,14 @@ pub(super) struct HeldCall {
     rounds: u32,
     /// A reconnection's replay is out: the events after this one, read back from their records.
     replay: Option<(String, u64)>,
-    /// Sequence in the durable head at the last read or successful append.
-    head: Option<u64>,
+    /// Exact bytes of the latest event, or a previous layout’s eight-byte sequence.
+    head: Vec<u8>,
     /// On upgrade, guard the first append with the last numbered pre-head record.
     legacy_tail: Vec<u8>,
     /// Authorized frames from a single bounded tick, drained one commit at a time.
     frames: VecDeque<busbar_contract::json::Value>,
     /// Wire bytes awaiting acknowledgement of the atomic append.
-    committing: Option<(u64, Vec<u8>)>,
+    committing: Option<Vec<u8>>,
 }
 
 impl HeldCall {
@@ -63,7 +63,7 @@ impl HeldCall {
             subs,
             rounds: 0,
             replay: None,
-            head: None,
+            head: Vec::new(),
             legacy_tail: Vec::new(),
             frames: VecDeque::new(),
             committing: None,
@@ -161,10 +161,13 @@ impl Mcp {
         slot: crate::stream_quota::Slot,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // A fresh namespace also serves an unknown or expired cursor.
+        // A GET without a usable cursor keeps its independently generated root.
         let resumed = s.field("last-event-id").and_then(held::parse_event_id);
         let nonce = sessions::hex(&h.random::<16>().map_err(|_| Fail::unsupported())?);
-        if resumed.as_ref().is_some_and(|(old, _)| old == &nonce) {
+        if resumed
+            .as_ref()
+            .is_some_and(|(old, _)| held::stream_root(old) == nonce)
+        {
             return Err(Fail::unsupported());
         }
         wire::respond_stream(out)?;
@@ -180,7 +183,11 @@ impl Mcp {
         );
         if let Some((nonce, last)) = resumed {
             let limit = u32::try_from(held::REPLAY_MAX + 1).unwrap_or(u32::MAX);
-            wire::lookup_prefix_caller(out, &held::replay_prefix(id, &nonce), limit)?;
+            wire::lookup_prefix_caller(
+                out,
+                &held::replay_prefix(id, held::stream_root(&nonce)),
+                limit,
+            )?;
             hc.replay = Some((nonce, last));
         }
         s.hold = Some(hc);
@@ -222,20 +229,29 @@ impl Mcp {
         }
         if flags & plane::P_COMMITTED != 0 {
             let hc = s.hold.as_mut().ok_or_else(Fail::unsupported)?;
-            if let Some((n, event)) = hc.committing.take() {
-                let applied = Records::new(bytes).flatten().any(|rec| {
-                    rec.tag == tag::COMMITTED
-                        && rec.pod::<plane::CommittedRec>().is_ok_and(|done| {
-                            done.check == APPEND_CHECK
-                                && done.outcome == busbar_plugin_abi::records::commit::APPLIED
-                        })
+            if let Some(record) = hc.committing.take() {
+                let outcome = Records::new(bytes).flatten().find_map(|rec| {
+                    if rec.tag != tag::COMMITTED {
+                        return None;
+                    }
+                    let done = rec.pod::<plane::CommittedRec>().ok()?;
+                    (done.check == APPEND_CHECK).then_some(done.outcome)
                 });
-                if !applied {
+                if outcome == Some(busbar_plugin_abi::records::commit::APPLIED) {
+                    wire::body(out, &record[8..])?;
+                    hc.head = record;
+                    hc.legacy_tail.clear();
+                    hc.frames.pop_front();
+                    append_next(h, hc, &mut s.scratch, out, false)?;
+                } else if outcome == Some(busbar_plugin_abi::records::commit::CONFLICT)
+                    && (!hc.head.is_empty() || !hc.legacy_tail.is_empty())
+                {
+                    // The store, not the local clock, decides whether an idle stream expired.
+                    // Exactly one retry can establish an epoch, only if the old tail is gone.
+                    append_next(h, hc, &mut s.scratch, out, true)?;
+                } else {
                     return end(out);
                 }
-                hc.head = Some(n);
-                wire::body(out, &event)?;
-                append_next(hc, &mut s.scratch, out)?;
             }
         }
         let id = s.hold.as_ref().map(|hc| hc.id.clone()).unwrap_or_default();
@@ -247,49 +263,8 @@ impl Mcp {
         // A reconnection's replay: what followed the last event its client saw, in order, before anything new.
         if flags & plane::P_LOOKUP != 0 {
             if let Some((nonce, after)) = s.hold.as_mut().and_then(|hc| hc.replay.take()) {
-                let prefix = held::replay_prefix(&id, &nonce);
-                let hits = Records::new(bytes)
-                    .flatten()
-                    .filter(|hit| hit.tag == tag::LOOKUP_HIT)
-                    .filter_map(|hit| {
-                        let (head, tail) = hit.pod_tail::<LookupHit>().ok()?;
-                        usize::try_from(head.key_len)
-                            .ok()
-                            .and_then(|n| tail.split_at_checked(n))
-                    });
-                let mut head = None;
-                let records = held::replay_records(
-                    hits.filter(|(key, value)| {
-                        if key.strip_prefix(prefix.as_bytes()) == Some(b"head".as_slice()) {
-                            head = <[u8; 8]>::try_from(*value).ok().map(u64::from_be_bytes);
-                            false
-                        } else {
-                            true
-                        }
-                    }),
-                    &prefix,
-                );
-                // Older deployments retained numbered events without a head record.
-                if let Some(last) = head.or_else(|| records.keys().next_back().copied()) {
-                    if after <= last {
-                        let hc = s.hold.as_mut().ok_or_else(Fail::unsupported)?;
-                        hc.held.resume_numbering(
-                            nonce,
-                            last.checked_add(1).ok_or_else(Fail::unsupported)?,
-                        );
-                        hc.head = head;
-                        if head.is_none() {
-                            if let Some(event) = records.get(&last) {
-                                hc.legacy_tail.extend_from_slice(event);
-                            }
-                        }
-                        for (_, event) in records
-                            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
-                        {
-                            wire::body(out, event)?;
-                        }
-                    }
-                }
+                let hc = s.hold.as_mut().ok_or_else(Fail::unsupported)?;
+                resume(h, hc, &nonce, after, bytes, out)?;
                 return Ok(());
             }
         }
@@ -372,7 +347,7 @@ impl Mcp {
                 }
             } else {
                 hc.frames.extend(tick.frames);
-                append_next(hc, &mut s.scratch, out)?;
+                append_next(h, hc, &mut s.scratch, out, false)?;
             }
             if tick.keepalive {
                 wire::body(out, b": keepalive\n\n")?;
@@ -392,43 +367,144 @@ impl Mcp {
 
 const APPEND_CHECK: u32 = 0x5345;
 
-/// Commit one event before handing its ID to the transport. A writer whose snapshot
-/// another GET has advanced closes, so it can never deliver past an unseen event.
-fn append_next(hc: &mut HeldCall, scratch: &mut Vec<u8>, out: &mut Out<'_>) -> Result<(), Fail> {
-    let Some(frame) = hc.frames.pop_front() else {
+/// Start a new epoch only after the previous replay window is empty. The original
+/// GET still names the storage prefix; the added random token prevents ID reuse.
+fn new_epoch(h: &Host, hc: &mut HeldCall, root: &str) -> Result<(), Fail> {
+    let epoch = sessions::hex(&h.random::<16>().map_err(|_| Fail::unsupported())?);
+    hc.held
+        .resume_numbering(crate::cold::fmt(format_args!("{root}.{epoch}")), 1);
+    Ok(())
+}
+
+fn resume(
+    h: &Host,
+    hc: &mut HeldCall,
+    cursor: &str,
+    after: u64,
+    bytes: &[u8],
+    out: &mut Out<'_>,
+) -> Result<(), Fail> {
+    let root = held::stream_root(cursor);
+    let prefix = held::replay_prefix(&hc.id, root);
+    let hits = Records::new(bytes)
+        .flatten()
+        .filter(|hit| hit.tag == tag::LOOKUP_HIT)
+        .filter_map(|hit| {
+            let (head, tail) = hit.pod_tail::<LookupHit>().ok()?;
+            tail.split_at_checked(usize::try_from(head.key_len).ok()?)
+        });
+    let mut head = None;
+    let mut records = held::replay_records(
+        hits.filter(|(key, value)| {
+            if key.strip_prefix(prefix.as_bytes()) == Some(b"head".as_slice()) {
+                head = Some(*value);
+                false
+            } else {
+                true
+            }
+        }),
+        &prefix,
+    );
+    let (epoch, last) = if let Some(raw) = head {
+        hc.head.extend_from_slice(raw);
+        if let Ok(number) = <[u8; 8]>::try_from(raw) {
+            // Compatibility with an earlier sequence-only head.
+            (crate::cold::text(root), u64::from_be_bytes(number))
+        } else {
+            let event = raw.get(8..).ok_or_else(Fail::unsupported)?;
+            let (epoch, n) = held::wire_id(event).ok_or_else(Fail::unsupported)?;
+            if held::stream_root(epoch) != root {
+                return Err(Fail::unsupported());
+            }
+            records.insert(n, event);
+            (crate::cold::text(epoch), n)
+        }
+    } else if let Some((&last, event)) = records.last_key_value() {
+        // Before cursor records, every event was stored directly at its numbered key.
+        hc.legacy_tail.extend_from_slice(event);
+        (crate::cold::text(root), last)
+    } else {
+        if sessions::valid_id(root) {
+            return new_epoch(h, hc, root);
+        }
         return Ok(());
     };
+    for (n, event) in &records {
+        if (epoch != cursor || *n > after)
+            && held::wire_id(event).is_some_and(|(name, _)| name == epoch.as_str())
+        {
+            wire::body(out, event)?;
+        }
+    }
+    hc.held
+        .resume_numbering(epoch, last.checked_add(1).ok_or_else(Fail::unsupported)?);
+    Ok(())
+}
+
+/// CAS the latest real event, archiving its predecessor with only its unexpired
+/// lifetime. Each stream keeps at most 64 real events and has no metadata-only row.
+fn append_next(
+    h: &Host,
+    hc: &mut HeldCall,
+    scratch: &mut Vec<u8>,
+    out: &mut Out<'_>,
+    restart: bool,
+) -> Result<(), Fail> {
+    if hc.frames.is_empty() {
+        return Ok(());
+    }
+    let mut writer = crate::commit_writer::CommitWriter::new(scratch);
+    if restart {
+        let root = crate::cold::text(held::stream_root(hc.held.nonce()));
+        if let Some((_, last)) = held::wire_id(&hc.legacy_tail) {
+            writer.pred_absent(format_args!("sev/{}/{root}/{last:020}", hc.id))?;
+        }
+        hc.legacy_tail.clear();
+        hc.head.clear();
+        new_epoch(h, hc, &root)?;
+    }
     let (n, gone) = hc.held.stamp();
-    if n == u64::MAX {
+    let nonce = hc.held.nonce();
+    let root = held::stream_root(nonce);
+    let id = &hc.id;
+    let now = h.now_s();
+    let record = held::event_record(
+        hc.frames.front().ok_or_else(Fail::unsupported)?,
+        nonce,
+        n,
+        now.saturating_add(held::REPLAY_TTL_S),
+    );
+    if n == u64::MAX || record.len() > 64 * 1024 {
         return Err(Fail::unsupported());
     }
-    let nonce = hc.held.nonce();
-    let id = &hc.id;
-    let event = held::event_bytes(&frame, nonce, n);
-    let key = held::event_key(id, nonce, n);
-    let mut writer = crate::commit_writer::CommitWriter::new(scratch);
-    if let Some(head) = hc.head {
-        writer.pred_equals(format_args!("sev/{id}/{nonce}/head"), &head.to_be_bytes())?;
+    if hc.head.is_empty() {
+        writer.pred_absent(format_args!("sev/{id}/{root}/head"))?;
     } else {
-        writer.pred_absent(format_args!("sev/{id}/{nonce}/head"))?;
+        writer.pred_equals(format_args!("sev/{id}/{root}/head"), &hc.head)?;
     }
     if !hc.legacy_tail.is_empty() {
-        let previous = held::event_key(id, nonce, n - 1);
+        let previous = held::event_key(id, root, n - 1);
         writer.pred_equals(format_args!("{previous}"), &hc.legacy_tail)?;
-        hc.legacy_tail.clear();
     }
-    writer.pred_absent(format_args!("{key}"))?;
+    if hc.head.len() > 8 {
+        let deadline =
+            u64::from_be_bytes(hc.head[..8].try_into().map_err(|_| Fail::unsupported())?);
+        let ttl = deadline.saturating_sub(now).min(held::REPLAY_TTL_S);
+        if ttl != 0 {
+            let previous = held::event_key(id, root, n - 1);
+            writer.put(format_args!("{previous}"), &hc.head[8..], ttl)?;
+        }
+    }
     writer.put(
-        format_args!("sev/{id}/{nonce}/head"),
-        &n.to_be_bytes(),
-        sessions::SESSION_TTL_S,
+        format_args!("sev/{id}/{root}/head"),
+        &record,
+        held::REPLAY_TTL_S,
     )?;
-    writer.put(format_args!("{key}"), &event, held::REPLAY_TTL_S)?;
     if let Some(gone) = gone {
-        writer.del(format_args!("{}", held::event_key(id, nonce, gone)))?;
+        writer.del(format_args!("{}", held::event_key(id, root, gone)))?;
     }
     writer.finish(out, APPEND_CHECK)?;
-    hc.committing = Some((n, event));
+    hc.committing = Some(record);
     Ok(())
 }
 

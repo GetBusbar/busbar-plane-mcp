@@ -48,18 +48,42 @@ const NONCE_MAX: usize = 32;
 /// A `Last-Event-ID` this plane wrote, read back: the stream's nonce and the last event the client saw.
 /// Anything else (another server's id, a tampered one) names no stream, and nothing is replayed for it.
 pub(crate) fn parse_event_id(text: &str) -> Option<(String, u64)> {
+    let (nonce, n) = event_id_parts(text)?;
+    Some((crate::cold::text(nonce), n))
+}
+
+fn event_id_parts(text: &str) -> Option<(&str, u64)> {
     let (nonce, n) = text.trim().rsplit_once('-')?;
-    if nonce.is_empty()
-        || nonce.len() > NONCE_MAX
-        || !nonce
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.len() <= NONCE_MAX
+            && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let (root, epoch) = nonce
+        .split_once('.')
+        .map_or((nonce, None), |(root, epoch)| (root, Some(epoch)));
+    if !valid(root)
+        || epoch.is_some_and(|s| s.len() != NONCE_MAX || !valid(s))
         || n.is_empty()
         || !n.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
-    Some((crate::cold::text(nonce), n.parse().ok()?))
+    Some((nonce, n.parse().ok()?))
+}
+
+/// The original GET's identifier remains stable across retention epochs.
+pub(crate) fn stream_root(nonce: &str) -> &str {
+    nonce.split_once('.').map_or(nonce, |(root, _)| root)
+}
+
+/// The first line is the ID this server wrote into a retained SSE event.
+pub(crate) fn wire_id(event: &[u8]) -> Option<(&str, u64)> {
+    let line = event
+        .split(|byte| *byte == b'\n')
+        .next()?
+        .strip_prefix(b"id: ")?;
+    event_id_parts(std::str::from_utf8(line).ok()?)
 }
 
 /// The key prefix of the events of stream `nonce` of session `session` (in the caller's scope).
@@ -72,10 +96,10 @@ pub(crate) fn event_key(session: &str, nonce: &str, n: u64) -> String {
     crate::cold::fmt(format_args!("sev/{session}/{nonce}/{n:020}"))
 }
 
-/// One event of a held stream, as it is written and as it is kept for a replay: its `id:` (`<nonce>-<n>`),
-/// then the frame.
-pub(crate) fn event_bytes(frame: &Value, nonce: &str, n: u64) -> Vec<u8> {
+/// The latest real event: eight bytes of expiry in Unix seconds, followed by its original SSE bytes.
+pub(crate) fn event_record(frame: &Value, nonce: &str, n: u64, expires_at: u64) -> Vec<u8> {
     let mut out = Vec::new();
+    out.extend_from_slice(&expires_at.to_be_bytes());
     write!(out, "id: {nonce}-{n}\nevent: message\ndata: ").ok();
     out.extend_from_slice(&crate::codec::json(frame));
     out.extend_from_slice(b"\n\n");

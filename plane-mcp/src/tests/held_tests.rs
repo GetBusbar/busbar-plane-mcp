@@ -150,7 +150,9 @@ fn a_held_streams_events_are_numbered_and_the_oldest_gives_way() {
 #[test]
 fn an_event_carries_its_id_and_is_kept_under_an_ordered_key() {
     let frame = json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "file:///a"}});
-    let event = String::from_utf8(event_bytes(&frame, "ab12", 7)).unwrap();
+    let record = event_record(&frame, "ab12", 7, 300);
+    assert_eq!(&record[..8], &300_u64.to_be_bytes());
+    let event = std::str::from_utf8(&record[8..]).unwrap();
     assert!(event.starts_with("id: ab12-7\nevent: message\ndata: {"));
     assert!(event.ends_with("\n\n"));
     assert_eq!(

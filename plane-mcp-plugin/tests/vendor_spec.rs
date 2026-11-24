@@ -1844,7 +1844,7 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
             .filter(|((_, key), _)| key.starts_with(b"sev/") && !key.ends_with(b"/head"))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        assert_eq!(retained.len(), 2);
+        assert_eq!(retained.len(), 1);
         // Select the second complete event by its ID, retaining its exact wire representation.
         let second_start = original
             .told
@@ -1882,7 +1882,7 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
         assert_eq!(
             core.records
                 .keys()
-                .filter(|(_, key)| key.starts_with(b"sev/") && !key.ends_with(b"/head"))
+                .filter(|(_, key)| key.starts_with(b"sev/"))
                 .count(),
             3
         );
@@ -1901,10 +1901,15 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
         // An upgraded replica may have only the old numbered records.
         let (nonce, _) = cursors[0].split_once('-').unwrap();
         let head_key = format!("sev/{SESSION}/{nonce}/head");
-        assert!(core
+        let latest = core
             .records
             .remove(&(SUBJECT.to_owned(), head_key.into_bytes()))
-            .is_some());
+            .unwrap();
+        let old_key = format!("sev/{SESSION}/{nonce}/{:020}", 2);
+        core.records.insert(
+            (SUBJECT.to_owned(), old_key.into_bytes()),
+            latest[8..].to_vec(),
+        );
         let mut resumed = open(&mut core, &node, version, Some(&cursors[0]));
         assert_eq!(ids(&resumed.told.body), cursors[1..]);
         resumed.timer(&mut core);
@@ -1918,32 +1923,39 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
         retry.end(&mut core);
 
         // Simulate STORE expiring the entire replay window while this GET stays open.
-        let previous = ids(&resumed_idle_body(&mut core, &node, version));
-        assert_eq!(previous.len(), 2);
-
-        fn resumed_idle_body(core: &mut Core, node: &Arc<dyn PlanePort>, version: &str) -> Vec<u8> {
-            let mut stream = open(core, node, version, None);
-            stream.timer(core);
-            update(&mut stream, core);
-            let first = ids(&stream.told.body);
-            let (nonce, _) = first[0].split_once('-').unwrap();
-            let prefix = format!("sev/{SESSION}/{nonce}/");
-            assert_eq!(
-                core.records
-                    .keys()
-                    .filter(|(_, key)| key.starts_with(prefix.as_bytes()))
-                    .count(),
-                1,
-                "one published event occupies exactly one replay record"
-            );
+        let mut stream = open(&mut core, &node, version, None);
+        stream.timer(&mut core);
+        update(&mut stream, &mut core);
+        let first = ids(&stream.told.body);
+        let (nonce, _) = first[0].split_once('-').unwrap();
+        let prefix = format!("sev/{SESSION}/{nonce}/");
+        assert_eq!(
             core.records
-                .retain(|(_, key), _| !key.starts_with(prefix.as_bytes()));
-            update(&mut stream, core);
-            let result = stream.end(core).body;
-            let mut resumed = open(core, node, version, Some(&first[0]));
-            assert_eq!(ids(&resumed.told.body), ids(&result)[1..]);
-            resumed.end(core);
-            result
+                .keys()
+                .filter(|(_, key)| key.starts_with(prefix.as_bytes()))
+                .count(),
+            1,
+            "one published event occupies exactly one replay record"
+        );
+        core.records
+            .retain(|(_, key), _| !key.starts_with(prefix.as_bytes()));
+        update(&mut stream, &mut core);
+        let result = stream.end(&mut core).body;
+        assert_eq!(ids(&result).len(), 2);
+        assert_ne!(ids(&result)[0], ids(&result)[1]);
+        let mut resumed = open(&mut core, &node, version, Some(&first[0]));
+        assert_eq!(ids(&resumed.told.body), ids(&result)[1..]);
+        resumed.timer(&mut core);
+        for _ in 0..65 {
+            update(&mut resumed, &mut core);
         }
+        assert_eq!(
+            core.records
+                .keys()
+                .filter(|(_, key)| key.starts_with(prefix.as_bytes()))
+                .count(),
+            64
+        );
+        resumed.end(&mut core);
     }
 }
