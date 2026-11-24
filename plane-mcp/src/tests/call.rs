@@ -839,14 +839,14 @@ fn an_ask_mixing_an_ungranted_kind_is_refused() {
 #[test]
 fn the_round_cap_bites_before_the_grant_is_read() {
     let section = section();
-    let far = br#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}}}}"#;
+    let far = br#"{"jsonrpc":"2.0","id":4,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}}}}"#;
     let (status, body, _) = answer_of(settle_call(
         &admitted(),
         section.servers.get("fs"),
         200,
         far,
         false,
-        3,
+        4,
     ));
     assert_eq!(status, 403);
     assert_eq!(body["error"]["data"]["reason"], json!("ask_round_cap"));
@@ -2133,4 +2133,27 @@ fn a_slot_is_read_from_busbars_own_token_only() {
     assert!(crate::client::jsonrpc::ProgressToken(&Raw::of(&"3.1"))
         .to_string()
         .starts_with(PROGRESS_TOKEN_PREFIX));
+}
+
+#[test]
+fn one_configured_upstream_ask_round_allows_the_first_and_refuses_the_second() {
+    let mut section = section();
+    let def = section.servers.get_mut("fs").unwrap();
+    def.max_input_required_rounds = Some(1);
+    for round in [1, 2] {
+        let far = crate::codec::json(
+            &json!({"jsonrpc":"2.0","id":round,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}}}}),
+        );
+        let settled = settle_call(&admitted(), Some(def), 200, &far, false, round);
+        if round == 1 {
+            assert!(matches!(settled, Settled::Relay { .. }));
+        } else {
+            let (_, body, _) = answer_of(settled);
+            assert_eq!(body["error"]["data"]["reason"], "ask_round_cap");
+        }
+    }
+    def.max_input_required_rounds = Some(0);
+    let far = br#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}}}}"#;
+    let (_, body, _) = answer_of(settle_call(&admitted(), Some(def), 200, far, false, 1));
+    assert_eq!(body["error"]["data"]["reason"], "ask_round_cap");
 }

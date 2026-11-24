@@ -54,3 +54,33 @@ fn the_stdio_acknowledgement_is_a_notification() {
     assert!(done.get("id").is_none(), "{done}");
     assert!(done.get("params").is_none(), "{done}");
 }
+
+#[test]
+fn only_a_correlated_successful_initialize_can_open_a_channel() {
+    use super::channel_greeting_ok;
+    for body in [
+        r#"{"jsonrpc":"2.0","id":"7.0","error":{"code":-32603,"message":"failed"}}"#,
+        r#"{"jsonrpc":"2.0","id":"8.0","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"child","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","id":"7.0","result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":"7.0","result":{"protocolVersion":"unknown","capabilities":{},"serverInfo":{"name":"child","version":"1"}}}"#,
+    ] {
+        assert!(!channel_greeting_ok(body.as_bytes(), 7), "{body}");
+    }
+    assert!(channel_greeting_ok(br#"{"jsonrpc":"2.0","id":"7.0","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"child","version":"1"}}}"#, 7));
+}
+
+#[test]
+fn handover_rebinds_both_final_and_input_required_answers() {
+    for body in [
+        br#"{"jsonrpc":"2.0","id":41,"result":{"content":[]}}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":41,"result":{"resultType":"input_required","requestState":"next"}}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":41,"error":{"code":-32603,"message":"failed"}}"#.as_slice(),
+    ] {
+        let old: busbar_contract::json::Value = busbar_contract::json::parse(body).unwrap();
+        let rebound = super::channel_handover_body(body, &crate::raw::Raw::of(&42)).unwrap();
+        let new: busbar_contract::json::Value = busbar_contract::json::parse(&rebound).unwrap();
+        assert_eq!(new["id"], 42);
+        assert_eq!(new.get("result"), old.get("result"));
+        assert_eq!(new.get("error"), old.get("error"));
+    }
+}
