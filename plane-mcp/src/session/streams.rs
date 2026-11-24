@@ -145,12 +145,9 @@ impl Mcp {
         s: &mut Call,
         id: &str,
         rec: &SessionRec,
+        slot: crate::stream_quota::Slot,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let Some(slot) = self.streams.hold(&s.principal) else {
-            let refusal = self.streams.refusal_for(&s.principal, None);
-            return s.direct(out, refusal.status, &refusal.body());
-        };
         // Replayed events keep the old stream's IDs. Every new GET owns a fresh live
         // namespace, so simultaneous reconnects cannot overwrite retained events.
         let resumed = s.field("last-event-id").and_then(held::parse_event_id);
@@ -158,13 +155,6 @@ impl Mcp {
         if resumed.as_ref().is_some_and(|(old, _)| old == &nonce) {
             return Err(Fail::unsupported());
         }
-        wire::store_caller(
-            out,
-            &mut s.scratch,
-            &sessions::session_key(id),
-            &rec.encode(),
-            sessions::SESSION_TTL_S,
-        )?;
         wire::respond_stream(out)?;
         s.stage = Stage::Answered;
         s.responded = true;

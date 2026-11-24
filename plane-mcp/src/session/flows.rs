@@ -39,6 +39,14 @@ struct Stream {
     armed: bool,
 }
 
+/// Work released only by a successful conditional renewal.
+#[derive(Debug)]
+enum Renewal {
+    Message(SessionRec, Revision, Step),
+    State(bool, Result<Vec<u8>, Refusal>),
+    Stream(SessionRec, crate::stream_quota::Slot),
+}
+
 /// What a call knows of its session.
 #[derive(Debug)]
 pub(super) struct Ses {
@@ -48,6 +56,8 @@ pub(super) struct Ses {
     then: Then,
     /// The message the session record is being read for, as written.
     message: Option<Raw>,
+    renewal: Option<Box<Renewal>>,
+    retries: u8,
     opening: Option<Opening>,
     /// The record was found and this is its message: answers are lowered into the revision's shape.
     serving: bool,
@@ -69,6 +79,8 @@ impl Ses {
             header: None,
             then: Then::Message,
             message: None,
+            renewal: None,
+            retries: 0,
             opening: None,
             serving: true,
             to_mailbox: false,
@@ -86,6 +98,8 @@ impl Ses {
             header: None,
             then: Then::Message,
             message: None,
+            renewal: None,
+            retries: 0,
             opening: None,
             serving: false,
             to_mailbox: false,
@@ -444,31 +458,70 @@ impl Mcp {
                         let value = usize::try_from(head.key_len)
                             .ok()
                             .and_then(|n| tail.get(n..));
-                        found = value.and_then(SessionRec::decode);
+                        found = value
+                            .and_then(|bytes| SessionRec::decode(bytes).map(|rec| (bytes, rec)));
                     }
                 }
                 tag::COMMITTED => {
                     if let Ok(done) = rec.pod::<CommittedRec>() {
-                        committed = Some(done.outcome == commit::APPLIED);
+                        if done.check == 1 {
+                            committed = Some(done.outcome);
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        if flags & plane::P_COMMITTED != 0 {
+        if flags & plane::P_COMMITTED != 0 && s.waiting & wait::COMMIT != 0 {
             s.waiting &= !wait::COMMIT;
-            // APPLIED = this call ended it; CONFLICT = it was already gone.
-            return if committed == Some(true) {
-                s.direct(out, 200, &[])
-            } else {
-                self.session_refused(s, sessions::STATUS_NOT_FOUND, out)
+            let Some(ses) = s.ses.as_mut() else {
+                return Err(Fail::unsupported());
             };
+            let Some(renewal) = ses.renewal.take() else {
+                return if ses.then == Then::Delete && committed == Some(commit::APPLIED) {
+                    s.direct(out, 200, &[])
+                } else {
+                    self.session_refused(s, sessions::STATUS_NOT_FOUND, out)
+                };
+            };
+            if committed == Some(commit::APPLIED) {
+                return match *renewal {
+                    Renewal::Message(rec, revision, step) => {
+                        self.session_message(h, s, rec, revision, step, out)
+                    }
+                    Renewal::State(legacy, result) => {
+                        s.serve(legacy);
+                        match result {
+                            Ok(body) => s.answer(out, 200, &body),
+                            Err(refusal) => s.refuse(out, &refusal),
+                        }
+                    }
+                    Renewal::Stream(rec, slot) => {
+                        let id = ses.id.clone();
+                        self.stream_open(h, s, &id, &rec, slot, out)
+                    }
+                };
+            }
+            if committed == Some(commit::CONFLICT) && ses.retries < 4 {
+                ses.retries += 1;
+                wire::lookup_caller(out, &sessions::session_key(&ses.id))?;
+                s.waiting |= wait::SESSION;
+                return Ok(());
+            }
+            let refusal = Refusal {
+                status: 503,
+                id: s.message_id(),
+                code: crate::codec::CODE_INTERNAL,
+                message: "The session could not be renewed. Retry the request.".into(),
+                data: None,
+            };
+            return s.direct(out, refusal.status, &refusal.body());
         }
-        if flags & plane::P_LOOKUP == 0 {
+        if flags & plane::P_LOOKUP == 0 || s.waiting & wait::SESSION == 0 {
             return Ok(());
         }
         s.waiting &= !wait::SESSION;
-        let Some(rec) = found else {
+        let Some((seen, mut rec)) = found else {
             return self.session_refused(s, sessions::STATUS_NOT_FOUND, out);
         };
         let Some((carriage, header, then, id)) = s
@@ -488,8 +541,46 @@ impl Mcp {
                 s.waiting |= wait::COMMIT;
                 Ok(())
             }
-            Then::Message => self.session_message(h, s, rec, revision, out),
-            Then::Stream => self.stream_open(h, s, &id, &rec, out),
+            Then::Message | Then::Stream => {
+                let mut changed = None;
+                let renewal = if then == Then::Stream {
+                    let Some(slot) = self.streams.hold(&s.principal) else {
+                        let refusal = self.streams.refusal_for(&s.principal, None);
+                        return s.direct(out, refusal.status, &refusal.body());
+                    };
+                    Renewal::Stream(rec, slot)
+                } else {
+                    let message = s.ses.as_ref().and_then(|ses| ses.message.clone());
+                    let step = sessions::step(message, rec.legacy);
+                    match step {
+                        Step::State { id, method, params } => {
+                            let before = rec.clone();
+                            let result =
+                                sessions::state_verb(&mut rec, &id, &method, params.as_ref());
+                            if rec != before {
+                                changed = Some(rec.encode());
+                            }
+                            Renewal::State(rec.legacy, result)
+                        }
+                        step => {
+                            if let Step::Initialize { caps, .. } = &step {
+                                if rec.caps != *caps {
+                                    rec.caps.clone_from(caps);
+                                    changed = Some(rec.encode());
+                                }
+                            }
+                            Renewal::Message(rec, revision, step)
+                        }
+                    }
+                };
+                crate::commit_writer::with_writer(&mut s.scratch, |writer| {
+                    sessions::renew_ops(writer, &id, seen, changed.as_deref().unwrap_or(seen))?;
+                    writer.finish(out, 1)
+                })?;
+                s.ses.as_mut().ok_or_else(Fail::unsupported)?.renewal = Some(Box::new(renewal));
+                s.waiting |= wait::COMMIT;
+                Ok(())
+            }
         }
     }
 
@@ -504,30 +595,12 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        mut rec: SessionRec,
+        rec: SessionRec,
         revision: Revision,
+        step: Step,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let Some((message, id)) = s
-            .ses
-            .as_mut()
-            .map(|ses| (ses.message.take(), ses.id.clone()))
-        else {
-            return Ok(());
-        };
         let legacy = rec.legacy;
-        let step = sessions::step(message, legacy);
-        // Legacy GET opened the record before the handshake; persist its declaration on renewal.
-        if let Step::Initialize { caps, .. } = &step {
-            rec.caps = caps.clone();
-        }
-        wire::store_caller(
-            out,
-            &mut s.scratch,
-            &sessions::session_key(&id),
-            &rec.encode(),
-            sessions::SESSION_TTL_S,
-        )?;
         match step {
             Step::Accepted => s.direct(out, STATUS_ACCEPTED, &[]),
             Step::RootsChanged => {
@@ -557,24 +630,7 @@ impl Mcp {
                 }
                 self.gather_open(h, s, out)
             }
-            Step::State { id, method, params } => {
-                s.serve(legacy);
-                let mut rec = rec;
-                match sessions::state_verb(&mut rec, &id, &method, params.as_ref()) {
-                    Ok(body) => {
-                        let key = sessions::session_key(&ses_id(s));
-                        wire::store_caller(
-                            out,
-                            &mut s.scratch,
-                            &key,
-                            &rec.encode(),
-                            sessions::SESSION_TTL_S,
-                        )?;
-                        s.answer(out, 200, &body)
-                    }
-                    Err(refusal) => s.refuse(out, &refusal),
-                }
-            }
+            Step::State { .. } => Err(Fail::unsupported()),
             Step::Refuse(refusal) => {
                 s.serve(legacy);
                 s.refuse(out, &refusal)

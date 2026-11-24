@@ -48,6 +48,17 @@ pub(crate) fn session_key(id: &str) -> String {
     format!("ses/{id}")
 }
 
+/// Renew the record only while it still contains the snapshot returned by lookup.
+pub(crate) fn renew_ops(
+    writer: &mut impl crate::tool_tasks::Ops,
+    id: &str,
+    seen: &[u8],
+    next: &[u8],
+) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    writer.pred_equals(format_args!("ses/{id}"), seen)?;
+    writer.put(format_args!("ses/{id}"), next, SESSION_TTL_S)
+}
+
 /// The key prefix of one legacy stream's mailbox.
 pub(crate) fn mailbox_prefix(id: &str) -> String {
     format!("lg/{id}/")
