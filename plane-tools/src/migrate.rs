@@ -305,13 +305,36 @@ fn parse_section(mut section: Map, migrating_legacy: bool) -> Result<ToolsCfg, F
     Ok(cfg)
 }
 
-/// The loader compares this position against its own resolved bindings before the plane sees it.
-fn take_caller_upstreams(top: &mut Map) -> Result<Option<BTreeSet<String>>, Fail> {
+/// Both loader versions protect the same position before check and open. The earlier
+/// array identifies only caller bindings; its contents say nothing about scoped bindings.
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum UpstreamBindings {
+    Callers(BTreeSet<String>),
+    Resolved {
+        caller_upstreams: BTreeSet<String>,
+        #[serde(rename = "token_exchange_upstreams")]
+        scoped: BTreeSet<String>,
+    },
+}
+
+impl UpstreamBindings {
+    fn callers(&self) -> &BTreeSet<String> {
+        match self {
+            Self::Callers(names) => names,
+            Self::Resolved {
+                caller_upstreams, ..
+            } => caller_upstreams,
+        }
+    }
+}
+
+fn take_bindings(top: &mut Map) -> Result<Option<UpstreamBindings>, Fail> {
     top.remove(&"caller_upstreams")
         .as_ref()
-        .map(json::from_value::<BTreeSet<String>>)
+        .map(json::from_value::<UpstreamBindings>)
         .transpose()
-        .map_err(|_| config_error("caller_upstreams must be a list of member names"))
+        .map_err(|_| config_error("caller_upstreams must be a member-name array or an object containing both resolved member-name arrays"))
 }
 
 fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
@@ -332,7 +355,7 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
             ));
         }
     }
-    let callers = take_caller_upstreams(&mut top)?;
+    let bindings = take_bindings(&mut top)?;
     // Written by core at D_PUBLIC_URL_PATH before every open; the plane reads it, never writes it back: core
     // refuses an operator config that already holds that position.
     let public_url = top
@@ -409,8 +432,17 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         // Project the native binding only onto the typed policy copy. CONFIG must leave the
         // consumed registration fields absent so core can reattach the original values.
         let mut def = def.clone();
-        if let (Some(callers), Some(fields)) = (&callers, def.as_object_mut()) {
-            if callers.contains(name) {
+        if let (Some(UpstreamBindings::Resolved { scoped, .. }), Some(fields)) =
+            (&bindings, def.as_object_mut())
+        {
+            // A resolved list supersedes a saved boolean, including after a binding changes.
+            // Preserve malformed authored values for the ordinary typed diagnostic.
+            if fields.get(&"exchanges_token").is_none_or(Value::is_boolean) {
+                fields.insert("exchanges_token", scoped.contains(name));
+            }
+        }
+        if let (Some(bindings), Some(fields)) = (&bindings, def.as_object_mut()) {
+            if bindings.callers().contains(name) {
                 // The binding supplies ownership for an unmarked provider reference. Leave a
                 // malformed authored marker in place for the ordinary typed validation.
                 if fields
@@ -443,9 +475,9 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
 }
 
 fn older(mut top: Map) -> Result<Settled, Fail> {
-    // No legacy registrations live at /servers/* yet. Core still injects a list, but the
+    // No legacy registrations live at /servers/* yet. Core still injects binding facts, but the
     // migration must judge and retain the modes authored on the old registrations.
-    take_caller_upstreams(&mut top)?;
+    take_bindings(&mut top)?;
     // IF §12.7 writes this core value before open, including a legacy bag.
     let public_url = top
         .remove(&"public_url")
@@ -1237,6 +1269,107 @@ mod injected_conversion_tests {
             let normalized: Value = json::parse(&settled.config.unwrap()).unwrap();
             assert_eq!(normalized, visible);
         }
+    }
+
+    #[test]
+    fn scoped_bindings_apply_only_to_the_typed_copy_and_follow_rebinding() {
+        let visible = json!({"format":2, "servers":{
+            "files":{"pin":{"mechanism":"unpinned"}, "exchanges_token":false,
+                     "tools_allow":{"read":{"schema_hash":"sha256:approved"}}},
+            "files-extra":{"pin":{"mechanism":"unpinned"}, "exchanges_token":true},
+            "user":{"pin":{"mechanism":"unpinned"}},
+            "plain":{"pin":{"mechanism":"unpinned"}, "auth":"owned-by-core"}
+        }});
+        for (scoped, files, other) in [
+            (json!(["files"]), true, false),
+            (json!(["files-extra"]), false, true),
+            (json!([]), false, false),
+        ] {
+            let mut view = visible.clone();
+            view["caller_upstreams"] = json!({
+                "caller_upstreams":["user"], "token_exchange_upstreams":scoped
+            });
+            let settled = settle(&json::to_vec(&view).unwrap()).unwrap();
+            assert_eq!(settled.section.servers["files"].exchanges_token, files);
+            assert_eq!(
+                settled.section.servers["files-extra"].exchanges_token,
+                other
+            );
+            assert!(!settled.section.servers["user"].exchanges_token);
+            assert!(!settled.section.servers["plain"].exchanges_token);
+            assert_eq!(
+                settled.section.effective_upstream_credentials("user"),
+                Some(UpstreamCreds::Connection)
+            );
+            assert_ne!(
+                settled.section.effective_upstream_credentials("files"),
+                Some(UpstreamCreds::Connection)
+            );
+            let saved: Value = json::parse(&settled.config.unwrap()).unwrap();
+            assert_eq!(saved, visible);
+        }
+    }
+
+    #[test]
+    fn scoped_binding_enforces_the_published_scope_grammar_and_preserves_type_errors() {
+        let mut view = json!({"format":2,"servers":{"files":{
+            "pin":{"mechanism":"unpinned"}, "tools_allow":{"read":{"publish_as":"List Files"}}
+        }}});
+        // The old protected array has no information about scoped bindings.
+        view["caller_upstreams"] = json!([]);
+        assert!(settle(&json::to_vec(&view).unwrap()).is_ok());
+        view["caller_upstreams"] =
+            json!({"caller_upstreams":[], "token_exchange_upstreams":["files"]});
+        assert!(settle(&json::to_vec(&view).unwrap()).is_err());
+        view["servers"]["files"]["tools_allow"]["read"]["publish_as"] = json!("list.files");
+        assert!(settle(&json::to_vec(&view).unwrap()).is_ok());
+        view["servers"]["files"]["exchanges_token"] = json!("invalid");
+        assert!(settle(&json::to_vec(&view).unwrap()).is_err());
+    }
+
+    #[test]
+    fn an_older_loader_preserves_saved_scope_markers_and_never_infers_one_from_auth() {
+        let view = json!({"format":2,"caller_upstreams":["user"],"servers":{
+            "files":{"pin":{"mechanism":"unpinned"}, "exchanges_token":true},
+            "user":{"pin":{"mechanism":"unpinned"}},
+            "plain":{"pin":{"mechanism":"unpinned"}, "auth":"owned-by-core"}
+        }});
+        let settled = settle(&json::to_vec(&view).unwrap()).unwrap();
+        assert!(settled.section.servers["files"].exchanges_token);
+        assert!(!settled.section.servers["user"].exchanges_token);
+        assert!(!settled.section.servers["plain"].exchanges_token);
+    }
+
+    #[test]
+    fn resolved_facts_require_both_arrays_under_the_protected_key() {
+        let visible = json!({"format":2,"servers":{"files":{"pin":{"mechanism":"unpinned"}}}});
+        for facts in [
+            json!({"caller_upstreams":[]}),
+            json!({"token_exchange_upstreams":[]}),
+            json!({"caller_upstreams":[], "token_exchange_upstreams":"files"}),
+            json!({"caller_upstreams":[], "token_exchange_upstreams":[3]}),
+            json!({"caller_upstreams":[], "token_exchange_upstreams":[], "other":[]}),
+        ] {
+            let mut view = visible.clone();
+            view["caller_upstreams"] = facts;
+            assert!(settle(&json::to_vec(&view).unwrap()).is_err());
+        }
+        let mut naked = visible;
+        naked["token_exchange_upstreams"] = json!(["files"]);
+        assert!(settle(&json::to_vec(&naked).unwrap()).is_err());
+    }
+
+    #[test]
+    fn legacy_migration_uses_the_authored_registration_before_it_moves_to_servers() {
+        let visible = json!({"tools":{"files":{"url":"https://example.test/mcp",
+            "pin":{"mechanism":"unpinned"}, "auth":"member-binding"
+        }}});
+        let mut bound = visible.clone();
+        bound["caller_upstreams"] = json!({"caller_upstreams":[], "token_exchange_upstreams":[]});
+        let expected = settle(&json::to_vec(&visible).unwrap()).unwrap();
+        let actual = settle(&json::to_vec(&bound).unwrap()).unwrap();
+        assert!(actual.section.servers["files"].exchanges_token);
+        assert_eq!(actual.config, expected.config);
     }
 
     #[test]
