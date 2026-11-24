@@ -2291,24 +2291,30 @@ fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() 
         "serverInfo": {"name": "child", "version": "1"}}});
     conforms(&asked, "InitializeResult", &answer, &["result"]);
     flight.child(&mut core, &json::to_vec(&answer).expect("a document"));
+    assert_eq!(flight.told.sent.len(), 3);
+    let ping = one_line(&flight.told.sent[2].1);
+    conforms(&asked, "PingRequest", &ping, &[]);
+    let pong = json!({"jsonrpc":"2.0","id":ping["id"].clone(),"result":{}});
+    flight.child(&mut core, &json::to_vec(&pong).unwrap());
+    flight.timer(&mut core);
     assert_eq!(
         flight.told.sent.len(),
-        3,
+        4,
         "initialization is followed by the catalogue request"
     );
     let (flags, bytes) = &flight.told.sent[1];
     assert_eq!(flags & p::MSG_ASK, 0, "the notification expects no reply");
     let initialized = one_line(bytes);
     conforms(&asked, "InitializedNotification", &initialized, &[]);
-    let listing = one_line(&flight.told.sent[2].1);
+    let listing = one_line(&flight.told.sent[3].1);
     conforms(&asked, "ListToolsRequest", &listing, &[]);
     let listed = json!({"jsonrpc": "2.0", "id": listing["id"].clone(), "result": {
         "tools": [{"name": "work", "inputSchema": {"type": "object"}}]
     }});
     conforms(&asked, "ListToolsResult", &listed, &["result"]);
     flight.child(&mut core, &json::to_vec(&listed).expect("a catalogue"));
-    assert_eq!(flight.told.sent.len(), 4);
-    let call = one_line(&flight.told.sent[3].1);
+    assert_eq!(flight.told.sent.len(), 5);
+    let call = one_line(&flight.told.sent[4].1);
     conforms(&asked, "CallToolRequest", &call, &[]);
     assert_eq!(call["params"]["name"], "work", "{call}");
     let reply = json!({"jsonrpc": "2.0", "id": call["id"].clone(),
