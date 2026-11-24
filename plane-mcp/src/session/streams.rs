@@ -43,14 +43,12 @@ pub(super) struct HeldCall {
     rounds: u32,
     /// A reconnection's replay is out: the events after this one, read back from their records.
     replay: Option<(String, u64)>,
-    /// Exact bytes of the latest event, or a previous layout’s eight-byte sequence.
-    head: Vec<u8>,
-    /// On upgrade, guard the first append with the last numbered pre-head record.
-    legacy_tail: Vec<u8>,
-    /// Authorized frames from a single bounded tick, drained one commit at a time.
-    frames: VecDeque<busbar_contract::json::Value>,
-    /// Wire bytes awaiting acknowledgement of the atomic append.
-    committing: Option<Vec<u8>>,
+    /// Last acknowledged or resumed snapshot used to compare the next append.
+    previous: Previous,
+    /// Authorized URIs moved from one bounded tick.
+    frames: VecDeque<String>,
+    /// The one notification waiting for its atomic append acknowledgement.
+    committing: Option<(Update, Retry)>,
 }
 
 impl HeldCall {
@@ -63,12 +61,96 @@ impl HeldCall {
             subs,
             rounds: 0,
             replay: None,
-            head: Vec::new(),
-            legacy_tail: Vec::new(),
+            previous: Previous::Empty,
             frames: VecDeque::new(),
             committing: None,
         }
     }
+}
+
+/// The original URI is at most 2 KiB. JSON escaping expands it only while encoding.
+#[derive(Debug)]
+struct Update {
+    uri: String,
+    sequence: u64,
+    expires_at: u64,
+}
+
+impl Update {
+    fn encode(&self, nonce: &str) -> Result<Vec<u8>, Fail> {
+        held::event_record(&self.uri, nonce, self.sequence, self.expires_at)
+    }
+}
+
+#[derive(Debug)]
+enum Snapshot {
+    Update(Update),
+    Historical(Vec<u8>),
+}
+
+impl Snapshot {
+    // Only discard historical bytes when today's encoder reproduces every byte.
+    fn from_wire(bytes: &[u8], nonce: &str, sequence: u64, legacy: bool) -> Self {
+        let compact = || {
+            let (expires_at, event) = if legacy {
+                (0, bytes)
+            } else {
+                let (expiry, event) = bytes.split_at_checked(8)?;
+                (u64::from_be_bytes(expiry.try_into().ok()?), event)
+            };
+            let data = event
+                .splitn(3, |byte| *byte == b'\n')
+                .nth(2)?
+                .strip_prefix(b"data: ")?;
+            let uri = heard_uri(data)?;
+            if uri.len() > sessions::MAX_URI_BYTES {
+                return None;
+            }
+            let update = Update {
+                uri: crate::cold::text(&uri),
+                sequence,
+                expires_at,
+            };
+            (update.encode(nonce).ok()?[8..] == *event).then_some(update)
+        };
+        if let Some(update) = compact() {
+            Self::Update(update)
+        } else {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(bytes);
+            Self::Historical(raw)
+        }
+    }
+
+    fn with_bytes<R>(
+        &self,
+        nonce: &str,
+        legacy: bool,
+        f: impl FnOnce(&[u8]) -> Result<R, Fail>,
+    ) -> Result<R, Fail> {
+        match self {
+            Self::Historical(raw) => f(raw),
+            Self::Update(update) => {
+                let raw = update.encode(nonce)?;
+                f(if legacy { &raw[8..] } else { &raw })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+enum Previous {
+    #[default]
+    Empty,
+    Head(Snapshot),
+    Legacy(Snapshot),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Retry {
+    None,
+    MissingHead,
+    MissingLegacy(u64),
 }
 
 /// The scope kind `kind` names, as the constant a grant map is keyed by.
@@ -229,7 +311,7 @@ impl Mcp {
         }
         if flags & plane::P_COMMITTED != 0 {
             let hc = s.hold.as_mut().ok_or_else(Fail::unsupported)?;
-            if let Some(record) = hc.committing.take() {
+            if let Some((update, retry)) = hc.committing.take() {
                 let outcome = Records::new(bytes).flatten().find_map(|rec| {
                     if rec.tag != tag::COMMITTED {
                         return None;
@@ -238,17 +320,14 @@ impl Mcp {
                     (done.check == APPEND_CHECK).then_some(done.outcome)
                 });
                 if outcome == Some(busbar_plugin_abi::records::commit::APPLIED) {
-                    wire::body(out, &record[8..])?;
-                    hc.head = record;
-                    hc.legacy_tail.clear();
-                    hc.frames.pop_front();
-                    append_next(h, hc, &mut s.scratch, out, false)?;
+                    wire::body(out, &update.encode(hc.held.nonce())?[8..])?;
+                    hc.previous = Previous::Head(Snapshot::Update(update));
+                    append_next(h, hc, &mut s.scratch, out, Retry::None)?;
                 } else if outcome == Some(busbar_plugin_abi::records::commit::CONFLICT)
-                    && (!hc.head.is_empty() || !hc.legacy_tail.is_empty())
+                    && !matches!(retry, Retry::None)
                 {
-                    // The store, not the local clock, decides whether an idle stream expired.
-                    // Exactly one retry can establish an epoch, only if the old tail is gone.
-                    append_next(h, hc, &mut s.scratch, out, true)?;
+                    hc.frames.push_front(update.uri);
+                    append_next(h, hc, &mut s.scratch, out, retry)?;
                 } else {
                     return end(out);
                 }
@@ -342,12 +421,15 @@ impl Mcp {
                 wire::detach(out, sessions::SESSION_TTL_S, key)?;
             }
             if legacy {
-                for frame in &tick.frames {
-                    wire::body(out, &crate::listen_flow::sse(frame))?;
+                for uri in &tick.updates {
+                    wire::body(
+                        out,
+                        &crate::listen_flow::sse(&crate::cold::resource_updated(uri)),
+                    )?;
                 }
             } else {
-                hc.frames.extend(tick.frames);
-                append_next(h, hc, &mut s.scratch, out, false)?;
+                hc.frames.extend(tick.updates);
+                append_next(h, hc, &mut s.scratch, out, Retry::None)?;
             }
             if tick.keepalive {
                 wire::body(out, b": keepalive\n\n")?;
@@ -406,9 +488,9 @@ fn resume(
         &prefix,
     );
     let (epoch, last) = if let Some(raw) = head {
-        hc.head.extend_from_slice(raw);
         if let Ok(number) = <[u8; 8]>::try_from(raw) {
             // Compatibility with an earlier sequence-only head.
+            hc.previous = Previous::Head(Snapshot::Historical(Vec::from(number)));
             (crate::cold::text(root), u64::from_be_bytes(number))
         } else {
             let event = raw.get(8..).ok_or_else(Fail::unsupported)?;
@@ -416,12 +498,13 @@ fn resume(
             if held::stream_root(epoch) != root {
                 return Err(Fail::unsupported());
             }
+            hc.previous = Previous::Head(Snapshot::from_wire(raw, epoch, n, false));
             records.insert(n, event);
             (crate::cold::text(epoch), n)
         }
     } else if let Some((&last, event)) = records.last_key_value() {
         // Before cursor records, every event was stored directly at its numbered key.
-        hc.legacy_tail.extend_from_slice(event);
+        hc.previous = Previous::Legacy(Snapshot::from_wire(event, root, last, true));
         (crate::cold::text(root), last)
     } else {
         if sessions::valid_id(root) {
@@ -448,19 +531,17 @@ fn append_next(
     hc: &mut HeldCall,
     scratch: &mut Vec<u8>,
     out: &mut Out<'_>,
-    restart: bool,
+    restart: Retry,
 ) -> Result<(), Fail> {
-    if hc.frames.is_empty() {
+    let Some(uri) = hc.frames.pop_front() else {
         return Ok(());
-    }
+    };
     let mut writer = crate::commit_writer::CommitWriter::new(scratch);
-    if restart {
+    if !matches!(restart, Retry::None) {
         let root = crate::cold::text(held::stream_root(hc.held.nonce()));
-        if let Some((_, last)) = held::wire_id(&hc.legacy_tail) {
+        if let Retry::MissingLegacy(last) = restart {
             writer.pred_absent(format_args!("sev/{}/{root}/{last:020}", hc.id))?;
         }
-        hc.legacy_tail.clear();
-        hc.head.clear();
         new_epoch(h, hc, &root)?;
     }
     let (n, gone) = hc.held.stamp();
@@ -468,43 +549,56 @@ fn append_next(
     let root = held::stream_root(nonce);
     let id = &hc.id;
     let now = h.now_s();
-    let record = held::event_record(
-        hc.frames.front().ok_or_else(Fail::unsupported)?,
-        nonce,
-        n,
-        now.saturating_add(held::REPLAY_TTL_S),
-    );
+    let retry = match std::mem::take(&mut hc.previous) {
+        Previous::Empty => {
+            writer.pred_absent(format_args!("sev/{id}/{root}/head"))?;
+            Retry::None
+        }
+        Previous::Legacy(snapshot) => {
+            writer.pred_absent(format_args!("sev/{id}/{root}/head"))?;
+            let last = n.checked_sub(1).ok_or_else(Fail::unsupported)?;
+            snapshot.with_bytes(nonce, true, |raw| {
+                writer.pred_equals(format_args!("sev/{id}/{root}/{last:020}"), raw)
+            })?;
+            Retry::MissingLegacy(last)
+        }
+        Previous::Head(snapshot) => {
+            snapshot.with_bytes(nonce, false, |raw| -> Result<(), Fail> {
+                writer.pred_equals(format_args!("sev/{id}/{root}/head"), raw)?;
+                if raw.len() > 8 {
+                    let expiry =
+                        u64::from_be_bytes(raw[..8].try_into().map_err(|_| Fail::unsupported())?);
+                    let ttl = expiry.saturating_sub(now).min(held::REPLAY_TTL_S);
+                    if ttl > 0 {
+                        let previous = held::event_key(id, root, n - 1);
+                        writer.put(format_args!("{previous}"), &raw[8..], ttl)?;
+                    }
+                }
+                Ok(())
+            })?;
+            Retry::MissingHead
+        }
+    };
+    let update = Update {
+        uri,
+        sequence: n,
+        expires_at: now.saturating_add(held::REPLAY_TTL_S),
+    };
+    let record = update.encode(nonce)?;
     if n == u64::MAX || record.len() > 64 * 1024 {
         return Err(Fail::unsupported());
-    }
-    if hc.head.is_empty() {
-        writer.pred_absent(format_args!("sev/{id}/{root}/head"))?;
-    } else {
-        writer.pred_equals(format_args!("sev/{id}/{root}/head"), &hc.head)?;
-    }
-    if !hc.legacy_tail.is_empty() {
-        let previous = held::event_key(id, root, n - 1);
-        writer.pred_equals(format_args!("{previous}"), &hc.legacy_tail)?;
-    }
-    if hc.head.len() > 8 {
-        let deadline =
-            u64::from_be_bytes(hc.head[..8].try_into().map_err(|_| Fail::unsupported())?);
-        let ttl = deadline.saturating_sub(now).min(held::REPLAY_TTL_S);
-        if ttl != 0 {
-            let previous = held::event_key(id, root, n - 1);
-            writer.put(format_args!("{previous}"), &hc.head[8..], ttl)?;
-        }
     }
     writer.put(
         format_args!("sev/{id}/{root}/head"),
         &record,
         held::REPLAY_TTL_S,
     )?;
+    drop(record);
     if let Some(gone) = gone {
         writer.del(format_args!("{}", held::event_key(id, root, gone)))?;
     }
     writer.finish(out, APPEND_CHECK)?;
-    hc.committing = Some(record);
+    hc.committing = Some((update, retry));
     Ok(())
 }
 

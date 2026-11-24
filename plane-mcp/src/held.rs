@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 
-use busbar_contract::json::Value;
+use busbar_plugin_abi::fail::Fail;
 
 use crate::stream_quota::Slot;
 use crate::subscribe::{Standing, KEEPALIVE_NS};
@@ -97,13 +97,33 @@ pub(crate) fn event_key(session: &str, nonce: &str, n: u64) -> String {
 }
 
 /// The latest real event: eight bytes of expiry in Unix seconds, followed by its original SSE bytes.
-pub(crate) fn event_record(frame: &Value, nonce: &str, n: u64, expires_at: u64) -> Vec<u8> {
+pub(crate) fn event_record(
+    uri: &str,
+    nonce: &str,
+    n: u64,
+    expires_at: u64,
+) -> Result<Vec<u8>, Fail> {
+    #[derive(serde::Serialize)]
+    struct Params<'a> {
+        uri: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct Notification<'a> {
+        jsonrpc: &'static str,
+        method: &'static str,
+        params: Params<'a>,
+    }
+    let frame = Notification {
+        jsonrpc: "2.0",
+        method: "notifications/resources/updated",
+        params: Params { uri },
+    };
     let mut out = Vec::new();
     out.extend_from_slice(&expires_at.to_be_bytes());
     write!(out, "id: {nonce}-{n}\nevent: message\ndata: ").ok();
-    out.extend_from_slice(&crate::codec::json(frame));
+    busbar_contract::json::to_writer(&mut out, &frame).map_err(|_| Fail::unsupported())?;
     out.extend_from_slice(b"\n\n");
-    out
+    Ok(out)
 }
 
 /// Numbered event records from `hits` (key, value), ordered by sequence. A key under another prefix, or one whose number does not read, is not replayed.
@@ -148,8 +168,8 @@ pub(crate) fn standing(had_grants: bool, who: &str, entitled: &crate::session::G
 /// What one step of a held stream comes to.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Tick {
-    /// Frames to write, in order.
-    pub frames: Vec<Value>,
+    /// Authorized URIs to announce, in order.
+    pub updates: Vec<String>,
     /// Nothing happened for a keepalive's while: say the stream is alive.
     pub keepalive: bool,
     /// The keys to register the stream under now (uris newly subscribed).
@@ -215,7 +235,7 @@ impl Held {
 
     /// An announcement of `uri` was heard.
     pub(crate) fn hear(&mut self, uri: &str) {
-        if self.updates.iter().any(|u| u == uri) {
+        if uri.len() > crate::sessions::MAX_URI_BYTES || self.updates.iter().any(|u| u == uri) {
             return;
         }
         if self.updates.len() >= MAX_PENDING_UPDATES {
@@ -265,10 +285,10 @@ impl Held {
         for uri in self.updates.drain(..) {
             let wanted = subs.contains(&uri);
             if wanted && matches!(watchable.get(uri.as_str()), Some(Some(_))) {
-                tick.frames.push(crate::cold::resource_updated(&uri));
+                tick.updates.push(uri);
             }
         }
-        if !tick.frames.is_empty() {
+        if !tick.updates.is_empty() {
             self.last_write_ns = now_ns;
         } else if now_ns.saturating_sub(self.last_write_ns) >= KEEPALIVE_NS {
             self.last_write_ns = now_ns;

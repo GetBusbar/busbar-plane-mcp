@@ -83,3 +83,23 @@ fn the_depth_the_reader_accepts_bounds_what_is_heard() {
     assert_eq!(heard_uri(&nested(max + 8)).is_some(), too_deep);
     assert!(!too_deep, "a document past the reader's depth is refused");
 }
+
+#[test]
+fn resumed_escaped_updates_keep_the_original_uri_and_reconstruct_the_exact_bytes() {
+    let uri = "\u{1}".repeat(crate::sessions::MAX_URI_BYTES);
+    let record = crate::held::event_record(&uri, "abcd", 3, 91).unwrap();
+    assert!(record.len() > 12_000);
+    for (raw, legacy) in [(record.as_slice(), false), (&record[8..], true)] {
+        let snapshot = super::Snapshot::from_wire(raw, "abcd", 3, legacy);
+        let super::Snapshot::Update(ref compact) = snapshot else {
+            panic!("the current resource notification has a compact representation");
+        };
+        assert_eq!(compact.uri, uri);
+        snapshot
+            .with_bytes("abcd", legacy, |bytes| {
+                assert_eq!(bytes, raw);
+                Ok(())
+            })
+            .unwrap();
+    }
+}

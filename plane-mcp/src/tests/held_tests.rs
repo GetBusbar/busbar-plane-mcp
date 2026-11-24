@@ -36,9 +36,7 @@ fn an_update_of_a_subscribed_uri_is_said_and_one_of_another_is_not() {
     stream.hear("file:///a");
     stream.hear("file:///b");
     let tick = stream.step(1, &subs(&["file:///a"]), &watchable(), &Standing::Live);
-    assert_eq!(tick.frames.len(), 1);
-    assert_eq!(tick.frames[0]["method"], "notifications/resources/updated");
-    assert_eq!(tick.frames[0]["params"], json!({"uri": "file:///a"}));
+    assert_eq!(tick.updates, ["file:///a"]);
     assert!(!tick.end);
 }
 
@@ -53,7 +51,7 @@ fn an_update_of_a_uri_two_servers_publish_or_one_unreadable_is_never_said() {
         &watchable(),
         &Standing::Live,
     );
-    assert!(tick.frames.is_empty());
+    assert!(tick.updates.is_empty());
     assert!(tick.register.is_empty(), "no key to listen under either");
 }
 
@@ -150,7 +148,12 @@ fn a_held_streams_events_are_numbered_and_the_oldest_gives_way() {
 #[test]
 fn an_event_carries_its_id_and_is_kept_under_an_ordered_key() {
     let frame = json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "file:///a"}});
-    let record = event_record(&frame, "ab12", 7, 300);
+    let record = event_record("file:///a", "ab12", 7, 300).unwrap();
+    let expected = format!(
+        "id: ab12-7\nevent: message\ndata: {}\n\n",
+        String::from_utf8(crate::codec::json(&frame)).unwrap()
+    );
+    assert_eq!(&record[8..], expected.as_bytes());
     assert_eq!(&record[..8], &300_u64.to_be_bytes());
     let event = std::str::from_utf8(&record[8..]).unwrap();
     assert!(event.starts_with("id: ab12-7\nevent: message\ndata: {"));
@@ -216,4 +219,21 @@ fn a_long_subscribed_uri_has_a_routable_member_scoped_key() {
     assert!(tick.register[0].len() <= 128);
     assert_ne!(tick.register[0], signal_key("other", &uri));
     assert_ne!(tick.register[0], signal_key("fs", &format!("{uri}b")));
+}
+
+#[test]
+fn an_oversized_uri_does_not_displace_an_admissible_update() {
+    let mut stream = held();
+    stream.hear("file:///a");
+    for i in 0..MAX_PENDING_UPDATES {
+        stream.hear(&format!(
+            "{i}{}",
+            "x".repeat(crate::sessions::MAX_URI_BYTES)
+        ));
+    }
+    assert_eq!(stream.updates.len(), 1);
+    assert_eq!(
+        stream.updates.front().map(String::as_str),
+        Some("file:///a")
+    );
 }

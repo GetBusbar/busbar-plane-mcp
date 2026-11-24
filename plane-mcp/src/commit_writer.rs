@@ -11,7 +11,7 @@ use std::fmt::{self, Write as _};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, CommitRec, StoreRec};
 use busbar_plugin_abi::records::{
-    commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
+    commit, tag as generic, Out, Pod, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
 
 use crate::tool_tasks::Ops;
@@ -46,6 +46,11 @@ fn body_of(body: &mut Vec<u8>, key: fmt::Arguments<'_>, value: &[u8]) -> Result<
     let key_len = key_into(body, key)?;
     body.extend_from_slice(value);
     Ok(key_len)
+}
+
+/// Borrow the SDK POD header through its padding-free byte representation.
+fn header_bytes<T: Pod>(header: &T) -> &[u8] {
+    header.as_bytes()
 }
 
 /// [`body_of`] with the value given as format arguments, formatted after the key.
@@ -124,29 +129,27 @@ impl Ops for CommitWriter<'_> {
     }
 
     fn pred_equals(&mut self, key: fmt::Arguments<'_>, expected: &[u8]) -> Result<(), Fail> {
-        let key_len = body_of(self.body, key, expected)?;
-        self.tail.put_pod_tail(
+        let key_len = key_into(self.body, key)?;
+        let header = RecPredRec {
+            flags: commit::PRED_EQUALS | commit::REC_CALLER,
+            key_len,
+        };
+        self.tail.put_parts(
             generic::REC_PRED,
-            &RecPredRec {
-                flags: commit::PRED_EQUALS | commit::REC_CALLER,
-                key_len,
-            },
-            self.body,
+            &[header_bytes(&header), self.body, expected],
         )?;
         Ok(())
     }
 
     fn put(&mut self, key: fmt::Arguments<'_>, value: &[u8], ttl_s: u64) -> Result<(), Fail> {
-        let key_len = body_of(self.body, key, value)?;
-        self.tail.put_pod_tail(
-            generic::REC_PUT,
-            &RecPutRec {
-                flags: commit::REC_CALLER,
-                key_len,
-                ttl_s,
-            },
-            self.body,
-        )?;
+        let key_len = key_into(self.body, key)?;
+        let header = RecPutRec {
+            flags: commit::REC_CALLER,
+            key_len,
+            ttl_s,
+        };
+        self.tail
+            .put_parts(generic::REC_PUT, &[header_bytes(&header), self.body, value])?;
         Ok(())
     }
 
