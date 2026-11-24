@@ -595,6 +595,30 @@ pub(crate) fn initialize_answer(
     ))
 }
 
+/// A November 2025 endpoint refusal without a usable request ID omits the ID member.
+pub(crate) fn unidentified_error(refusal: &Refusal) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Error<'a> {
+        code: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<&'a Raw>,
+        message: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        error: Error<'a>,
+        jsonrpc: &'static str,
+    }
+    crate::codec::json(&Envelope {
+        error: Error {
+            code: refusal.code,
+            data: refusal.data.as_ref(),
+            message: &refusal.message,
+        },
+        jsonrpc: "2.0",
+    })
+}
+
 /// The status and body a session's client receives for one dispatch answer: the result in the session
 /// revision's shape (one it cannot carry becomes an error), every JSON-RPC answer at `200` but a
 /// malformed message, which keeps its refusal status.

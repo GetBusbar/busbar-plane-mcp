@@ -2231,6 +2231,8 @@ fn vendor_spec_m4_an_endpoint_session_rejects_invalid_methodless_posts() {
     for message in [
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":9,"result":{}}),
+        parsed(br#"{"jsonrpc":"2.0","id":9e0,"result":{}}"#),
+        parsed(br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32601.0,"message":"Unavailable"}}"#),
         json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Invalid JSON"}}),
     ] {
         let answer = post(&mut core, message);
@@ -2238,17 +2240,18 @@ fn vendor_spec_m4_an_endpoint_session_rejects_invalid_methodless_posts() {
         assert!(answer.body.is_empty());
     }
     for (message, id) in [
-        (json!([]), json!(null)),
+        (json!([]), None),
         (
             json!({"jsonrpc":"2.0","id":"lost-method","params":{}}),
-            json!("lost-method"),
+            Some(json!("lost-method")),
         ),
     ] {
         let answer = post(&mut core, message);
         assert_eq!(answer.status, Some(400));
         let error = answer.json();
         assert_eq!(error["error"]["code"], json!(-32600));
-        assert_eq!(error["id"], id);
+        assert_eq!(error.get("id"), id.as_ref());
+        conforms(APPS_SESSION_REVISION, "JSONRPCErrorResponse", &error, &[]);
     }
 }
 

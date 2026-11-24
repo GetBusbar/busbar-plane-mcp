@@ -665,6 +665,11 @@ impl Mcp {
             revision,
         );
         match step {
+            Step::Refuse(refusal)
+                if !rec.legacy && revision == Revision::R2025_11_25 && refusal.id.is_none() =>
+            {
+                s.direct(out, refusal.status, &sessions::unidentified_error(&refusal))
+            }
             Step::Initialize { id, caps } if rec.legacy => {
                 s.serve(true);
                 if let Some(ses) = s.ses.as_mut() {

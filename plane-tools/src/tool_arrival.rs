@@ -16,7 +16,7 @@
 use std::borrow::Cow;
 
 use crate::checks::{check_request, member, text_member, STATUS};
-use crate::codec::CODE_METHOD_NOT_FOUND;
+use crate::codec::{wire_json::is_integer, CODE_METHOD_NOT_FOUND};
 use crate::raw::Raw;
 use crate::revision::Revision;
 use crate::tool_ops::{self as ops, RpcMethodRow, Sender};
@@ -123,18 +123,12 @@ pub fn echoed_id(body: &[u8]) -> Option<Raw> {
         .map(Raw::from_written)
 }
 
-/// An integer as written in an already validated JSON document, without a machine-sized limit.
-fn integer(bytes: &[u8]) -> bool {
-    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
-    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
-}
-
 /// Validate the wire shape of a methodless HTTP session message. The shared correlated response
 /// readers accept looser payloads for interoperability and require an outstanding request ID.
 pub(crate) fn response(body: &Raw, revision: Revision) -> Result<(), Refusal> {
     let body = body.as_bytes();
     let id = member(body, "id");
-    let valid_id = id.filter(|id| id.starts_with(b"\"") || integer(id));
+    let valid_id = id.filter(|id| id.starts_with(b"\"") || is_integer(id));
     let reject = |message| invalid(message, valid_id.map(Raw::from_written));
     if body.first() != Some(&b'{') {
         return Err(reject(
@@ -168,7 +162,7 @@ pub(crate) fn response(body: &Raw, revision: Revision) -> Result<(), Refusal> {
         }
     }
     if let Some(error) = error {
-        if !member(error, "code").is_some_and(integer)
+        if !member(error, "code").is_some_and(is_integer)
             || !member(error, "message").is_some_and(|message| message.starts_with(b"\""))
         {
             return Err(reject(
