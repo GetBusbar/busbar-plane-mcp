@@ -11,8 +11,8 @@ use busbar_plugin_abi::plane::{self, tag, TrustAns, TrustItemState};
 use busbar_plugin_abi::records::{Reply, Writer};
 
 use crate::admin::{
-    contact_failure, contact_key, contact_value, digest_bytes, hides, listing_sighting,
-    read_contact, sight_catalogue, sight_items, subject, verb_of, view, StateRead, Verb,
+    contact_failure, contact_key, contact_value, digest_bytes, hides, read_contact,
+    sight_catalogue, sight_items, subject, verb_of, view, StateRead, Verb,
 };
 use crate::describe::id;
 use crate::trust::{observe, Items, Sighting};
@@ -169,6 +169,28 @@ fn nothing_sighted_is_never_contacted() {
 }
 
 #[test]
+fn an_empty_observed_digest_is_distinct_from_no_contact() {
+    let mut nested = Reply::new();
+    let empty = crate::trust::catalogue_digest(&crate::trust::Observation::default());
+    nested.put(tag::TR_CATALOG, &empty).unwrap();
+    let mut answer = Reply::new();
+    answer
+        .put_pod_tail(
+            tag::TRUST_ANS,
+            &TrustAns {
+                check: 0,
+                verdict: plane::DISTRUST_NONE,
+            },
+            nested.as_bytes(),
+        )
+        .unwrap();
+    let state = read_state(answer.as_bytes(), 0).unwrap();
+    assert!(
+        matches!(state.sighting(), Sighting::Seen(names) if crate::trust::Offers::len(&names) == 0)
+    );
+}
+
+#[test]
 fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
     use crate::admin::{Page, Pages};
 
@@ -177,7 +199,8 @@ fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
         "result": { "tools": [ { "name": "read", "description": "reads" } ] }
     }))
     .unwrap();
-    let Sighting::Seen(obs) = listing_sighting(200, &body, false, &json!(1)) else {
+    let listing = |status, raw: &[u8], sse| Pages::default().take(status, raw, sse, &json!(1));
+    let Page::Done(Sighting::Seen(obs)) = listing(200, &body, false) else {
         panic!("a tool list");
     };
     assert_eq!(obs.capabilities.keys().collect::<Vec<_>>(), vec!["read"]);
@@ -187,17 +210,21 @@ fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
         String::from_utf8(body.clone()).unwrap()
     );
     assert!(matches!(
-        listing_sighting(200, sse.as_bytes(), true, &json!(1)),
-        Sighting::Seen(_)
+        listing(200, sse.as_bytes(), true),
+        Page::Done(Sighting::Seen(_))
     ));
 
-    let failed = |status: u32, raw: &[u8]| match listing_sighting(status, raw, false, &json!(1)) {
-        Sighting::Failed(reason) => reason,
+    let failed = |status: u32, raw: &[u8]| match listing(status, raw, false) {
+        Page::Done(Sighting::Failed(reason)) => reason,
         other => panic!("not a failure: {other:?}"),
     };
     assert!(failed(200, b"not json").contains("not a JSON-RPC response"));
     let err = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such method"}}"#;
-    assert!(failed(200, err).contains("-32601"));
+    let reason = failed(200, err);
+    assert!(reason.contains("-32601") && !reason.contains("no such method"));
+    let wrong_id = br#"{"jsonrpc":"2.0","id":"private member correlation","result":{"tools":[]}}"#;
+    let wrong = failed(200, wrong_id);
+    assert!(wrong.contains("cannot correlate") && !wrong.contains("private member correlation"));
     assert!(failed(503, err).contains("-32601"));
     assert!(failed(302, b"").contains("redirect"));
     assert!(failed(503, &body).contains("HTTP 503"));
@@ -211,10 +238,9 @@ fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
     assert!(failed(200, duplicate).contains("repeats"));
     let paged =
         br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a"}],"nextCursor":"page-2"}}"#;
-    assert!(
-        failed(200, paged).contains("paginated"),
-        "a first page is never taken for the whole catalogue"
-    );
+    assert!(matches!(listing(200, paged, false), Page::More(cursor) if cursor == "page-2"));
+    let empty = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"nextCursor":""}}"#;
+    assert!(matches!(listing(200, empty, false), Page::More(cursor) if cursor.is_empty()));
 }
 
 #[test]
@@ -469,7 +495,7 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
         );
     }
     assert!(matches!(last, Page::Done(Sighting::Failed(reason)) if reason.contains("paginated")));
-    // An empty cursor is no cursor a member may page with.
+    // A present empty string is an opaque cursor and retains the preceding page.
     let mut pages = Pages::default();
     assert!(matches!(
         pages.take(
@@ -478,6 +504,10 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
             false,
             &json!(1)
         ),
-        Page::Done(Sighting::Failed(_))
+        Page::More(cursor) if cursor.is_empty()
+    ));
+    assert!(matches!(
+        pages.take(200, &page(2, json!([{"name":"b"}]), None), false, &json!(2)),
+        Page::Done(Sighting::Seen(obs)) if obs.capabilities.contains_key("a") && obs.capabilities.contains_key("b")
     ));
 }
