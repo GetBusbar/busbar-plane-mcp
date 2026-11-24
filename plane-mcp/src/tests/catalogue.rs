@@ -370,10 +370,8 @@ fn hydrated_fingerprints_do_not_render_rows_again() {
     let cache = RowFingerprints::default();
     let rendered = std::cell::Cell::new(0);
     let rows = || {
-        std::iter::once_with(|| {
-            rendered.set(rendered.get() + 1);
-            json!({"name": "one"})
-        })
+        rendered.set(rendered.get() + 1);
+        std::iter::once(json!({"name": "one"}))
     };
     let first = cache.get(rows);
     assert_eq!(rendered.get(), 1);

@@ -181,8 +181,8 @@ pub struct ResourceTemplateEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalogue {
     generation: u64,
-    /// Fingerprints of rendered rows in each map's order, computed once per immutable catalogue.
-    list_fingerprints: [Vec<u64>; 4],
+    /// Derived row fingerprints, initialized only for watched list families.
+    list_fingerprints: [RowFingerprints; 4],
     servers: Vec<String>,
     /// Each entry is shared: a call admitted on a tool holds the entry, never a copy of its schemas.
     tools: BTreeMap<String, std::sync::Arc<ToolEntry>>,
@@ -320,6 +320,33 @@ pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&value))
 }
 
+/// Optional derived storage: a cold catalogue allocates no fingerprint rows. Clones start
+/// cold rather than copying hydrated storage, and cache state is irrelevant to equality.
+#[derive(Debug, Default)]
+struct RowFingerprints(std::sync::OnceLock<Box<[u64]>>);
+
+impl Clone for RowFingerprints {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for RowFingerprints {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RowFingerprints {}
+
+impl RowFingerprints {
+    /// Render this family's rows only on its first watch. Later ticks borrow compact hashes.
+    fn get<I: Iterator<Item = Value>>(&self, rows: impl FnOnce() -> I) -> &[u64] {
+        self.0
+            .get_or_init(|| rows().map(|row| row_fingerprint(&row)).collect())
+    }
+}
+
 /// FNV-1a is only a notification hint, never an authorization decision. As with the old
 /// whole-list hash, a collision can cost one notification, not grant access.
 fn fingerprint(bytes: impl Iterator<Item = u8>) -> u64 {
@@ -423,28 +450,6 @@ impl Catalogue {
                 );
             }
         }
-        catalogue.list_fingerprints = [
-            catalogue
-                .tools
-                .values()
-                .map(|t| row_fingerprint(&t.render()))
-                .collect(),
-            catalogue
-                .prompts
-                .values()
-                .map(|p| row_fingerprint(&p.render()))
-                .collect(),
-            catalogue
-                .resources
-                .values()
-                .map(|r| row_fingerprint(&r.render()))
-                .collect(),
-            catalogue
-                .resource_templates
-                .values()
-                .map(|t| row_fingerprint(&t.render()))
-                .collect(),
-        ];
         catalogue
     }
 
@@ -461,7 +466,10 @@ impl Catalogue {
             keys[0] = fold_fingerprints(
                 self.tools
                     .values()
-                    .zip(&self.list_fingerprints[0])
+                    .zip(
+                        self.list_fingerprints[0]
+                            .get(|| self.tools.values().map(|row| row.render())),
+                    )
                     .filter(|(t, _)| {
                         granted(admit, &t.server, &t.namespaced)
                             && !hidden(t)
@@ -474,7 +482,10 @@ impl Catalogue {
             keys[1] = fold_fingerprints(
                 self.prompts
                     .values()
-                    .zip(&self.list_fingerprints[1])
+                    .zip(
+                        self.list_fingerprints[1]
+                            .get(|| self.prompts.values().map(|row| row.render())),
+                    )
                     .filter(|(p, _)| granted(admit, &p.server, &p.namespaced))
                     .map(|(_, fingerprint)| *fingerprint),
             );
@@ -483,14 +494,20 @@ impl Catalogue {
             let resources = fold_fingerprints(
                 self.resources
                     .values()
-                    .zip(&self.list_fingerprints[2])
+                    .zip(
+                        self.list_fingerprints[2]
+                            .get(|| self.resources.values().map(|row| row.render())),
+                    )
                     .filter(|(r, _)| granted(admit, &r.server, &r.namespaced))
                     .map(|(_, fingerprint)| *fingerprint),
             );
             let templates = fold_fingerprints(
                 self.resource_templates
                     .values()
-                    .zip(&self.list_fingerprints[3])
+                    .zip(
+                        self.list_fingerprints[3]
+                            .get(|| self.resource_templates.values().map(|row| row.render())),
+                    )
                     .filter(|(t, _)| granted(admit, &t.server, &t.namespaced))
                     .map(|(_, fingerprint)| *fingerprint),
             );
