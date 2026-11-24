@@ -82,13 +82,11 @@ pub(crate) fn event_bytes(frame: &Value, nonce: &str, n: u64) -> Vec<u8> {
     out
 }
 
-/// The events to replay from `hits` (key, value), the records found under `prefix`: every one after event
-/// `after`, in order. A key under another prefix, or one whose number does not read, is not replayed.
-pub(crate) fn replayed<'a>(
+/// Numbered event records from `hits` (key, value), ordered by sequence. A key under another prefix, or one whose number does not read, is not replayed.
+pub(crate) fn replay_records<'a>(
     hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
     prefix: &str,
-    after: u64,
-) -> impl Iterator<Item = &'a [u8]> {
+) -> BTreeMap<u64, &'a [u8]> {
     let mut found: BTreeMap<u64, &[u8]> = BTreeMap::new();
     for (key, value) in hits {
         let Some(n) = key.strip_prefix(prefix.as_bytes()) else {
@@ -100,11 +98,11 @@ pub(crate) fn replayed<'a>(
         else {
             continue;
         };
-        if n > after {
+        if n > 0 {
             found.entry(n).or_insert(value);
         }
     }
-    found.into_values()
+    found
 }
 
 /// Whether a caller's permission still stands: a principal that held grants (`had_grants`) and now holds none
@@ -169,9 +167,14 @@ impl Held {
     /// The stream numbers its events under `nonce`, from `next` on: a fresh stream from 1, a resumed one from the
     /// event after the last its client saw, so a later reconnection resumes it again.
     pub(crate) fn numbered(mut self, nonce: String, next: u64) -> Self {
+        self.resume_numbering(nonce, next);
+        self
+    }
+
+    /// Adopt the durable sequence after a reconnect reads the retained stream.
+    pub(crate) fn resume_numbering(&mut self, nonce: String, next: u64) {
         self.nonce = nonce;
         self.next_event = next.max(1);
-        self
     }
 
     /// The stream's nonce (empty = its events carry no id).

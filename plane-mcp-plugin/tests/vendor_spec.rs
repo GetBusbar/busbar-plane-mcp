@@ -1770,8 +1770,7 @@ fn stateless_http_requires_the_callers_routing_mirrors() {
     }
 }
 
-/// A reconnect replays the old GET's retained bytes, then owns a separate live ID space.
-/// Two GETs resuming the same cursor must never overwrite each other's retained events.
+/// A reconnect follows its logical stream. A stale overlapping writer must never overwrite its winner.
 #[test]
 fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
@@ -1842,7 +1841,7 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
         let retained: BTreeMap<_, _> = core
             .records
             .iter()
-            .filter(|((_, key), _)| key.starts_with(b"sev/"))
+            .filter(|((_, key), _)| key.starts_with(b"sev/") && !key.ends_with(b"/head"))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         assert_eq!(retained.len(), 2);
@@ -1867,19 +1866,12 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
         let first_ids = ids(&first.told.body);
         let second_ids = ids(&second.told.body);
         assert_eq!(first_ids.len(), 2);
-        assert_eq!(second_ids.len(), 2);
-        let live_ids = [&first_ids[1], &second_ids[1]];
-        for id in live_ids {
-            assert!(
-                !old_ids.contains(id),
-                "a live event must not repeat a replayed ID"
-            );
-        }
-        assert_ne!(
-            first_ids[1], second_ids[1],
-            "concurrent GETs own separate IDs"
-        );
-        assert_eq!(ids(&original.told.body).len(), 3);
+        assert_eq!(second_ids, old_ids[1..]);
+        assert!(!old_ids.contains(&first_ids[1]));
+        assert_eq!(ids(&original.told.body), old_ids);
+        let mut recovered = open(&mut core, &node, version, Some(&second_ids[0]));
+        assert_eq!(ids(&recovered.told.body), first_ids[1..]);
+        recovered.end(&mut core);
         for (key, value) in retained {
             assert_eq!(
                 core.records.get(&key),
@@ -1890,9 +1882,9 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
         assert_eq!(
             core.records
                 .keys()
-                .filter(|(_, key)| key.starts_with(b"sev/"))
+                .filter(|(_, key)| key.starts_with(b"sev/") && !key.ends_with(b"/head"))
                 .count(),
-            5
+            3
         );
         first.end(&mut core);
         second.end(&mut core);
@@ -1906,6 +1898,13 @@ fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
         update(&mut seed, &mut core);
         let cursors = ids(&seed.told.body);
         seed.end(&mut core);
+        // An upgraded replica may have only the old numbered records.
+        let (nonce, _) = cursors[0].split_once('-').unwrap();
+        let head_key = format!("sev/{SESSION}/{nonce}/head");
+        assert!(core
+            .records
+            .remove(&(SUBJECT.to_owned(), head_key.into_bytes()))
+            .is_some());
         let mut resumed = open(&mut core, &node, version, Some(&cursors[0]));
         assert_eq!(ids(&resumed.told.body), cursors[1..]);
         resumed.timer(&mut core);

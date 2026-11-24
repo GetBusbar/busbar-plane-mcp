@@ -198,7 +198,10 @@ fn a_reconnection_is_replayed_what_followed_its_last_event_in_order() {
         (&elsewhere, b"elsewhere"),
         (&k6, b"six"),
     ];
-    let replay = replayed(hits, &prefix, 6);
+    let replay = replay_records(hits, &prefix)
+        .into_iter()
+        .filter(|(n, _)| *n > 6)
+        .map(|(_, value)| value);
     assert!(replay.eq([b"seven".as_slice(), b"nine".as_slice()]));
 }
 

@@ -12,7 +12,8 @@
 //! registered for, and is said when its session still subscribes to the uri and its caller may read it. A
 //! round is never begun while the last is out, so a slow core slows the stream, never ends it.
 
-use std::collections::BTreeMap;
+use crate::tool_tasks::Ops as _;
+use std::collections::{BTreeMap, VecDeque};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt};
@@ -42,6 +43,14 @@ pub(super) struct HeldCall {
     rounds: u32,
     /// A reconnection's replay is out: the events after this one, read back from their records.
     replay: Option<(String, u64)>,
+    /// Sequence in the durable head at the last read or successful append.
+    head: Option<u64>,
+    /// On upgrade, guard the first append with the last numbered pre-head record.
+    legacy_tail: Vec<u8>,
+    /// Authorized frames from a single bounded tick, drained one commit at a time.
+    frames: VecDeque<busbar_contract::json::Value>,
+    /// Wire bytes awaiting acknowledgement of the atomic append.
+    committing: Option<(u64, Vec<u8>)>,
 }
 
 impl HeldCall {
@@ -54,6 +63,10 @@ impl HeldCall {
             subs,
             rounds: 0,
             replay: None,
+            head: None,
+            legacy_tail: Vec::new(),
+            frames: VecDeque::new(),
+            committing: None,
         }
     }
 }
@@ -148,8 +161,7 @@ impl Mcp {
         slot: crate::stream_quota::Slot,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // Replayed events keep the old stream's IDs. Every new GET owns a fresh live
-        // namespace, so simultaneous reconnects cannot overwrite retained events.
+        // A fresh namespace also serves an unknown or expired cursor.
         let resumed = s.field("last-event-id").and_then(held::parse_event_id);
         let nonce = sessions::hex(&h.random::<16>().map_err(|_| Fail::unsupported())?);
         if resumed.as_ref().is_some_and(|(old, _)| old == &nonce) {
@@ -167,7 +179,7 @@ impl Mcp {
             rec.subs.clone(),
         );
         if let Some((nonce, last)) = resumed {
-            let limit = u32::try_from(held::REPLAY_MAX).unwrap_or(u32::MAX);
+            let limit = u32::try_from(held::REPLAY_MAX + 1).unwrap_or(u32::MAX);
             wire::lookup_prefix_caller(out, &held::replay_prefix(id, &nonce), limit)?;
             hc.replay = Some((nonce, last));
         }
@@ -208,6 +220,24 @@ impl Mcp {
             // A session's stream ending leaves the session itself (the legacy stream's end is its session's).
             return if legacy { Ok(()) } else { wire::finish(out) };
         }
+        if flags & plane::P_COMMITTED != 0 {
+            let hc = s.hold.as_mut().ok_or_else(Fail::unsupported)?;
+            if let Some((n, event)) = hc.committing.take() {
+                let applied = Records::new(bytes).flatten().any(|rec| {
+                    rec.tag == tag::COMMITTED
+                        && rec.pod::<plane::CommittedRec>().is_ok_and(|done| {
+                            done.check == APPEND_CHECK
+                                && done.outcome == busbar_plugin_abi::records::commit::APPLIED
+                        })
+                });
+                if !applied {
+                    return end(out);
+                }
+                hc.head = Some(n);
+                wire::body(out, &event)?;
+                append_next(hc, &mut s.scratch, out)?;
+            }
+        }
         let id = s.hold.as_ref().map(|hc| hc.id.clone()).unwrap_or_default();
         if flags & plane::P_SIGNAL != 0 && flags & plane::P_TEXT != 0 {
             if let (Some(uri), Some(hc)) = (heard_uri(bytes), s.hold.as_mut()) {
@@ -227,8 +257,38 @@ impl Mcp {
                             .ok()
                             .and_then(|n| tail.split_at_checked(n))
                     });
-                for event in held::replayed(hits, &prefix, after) {
-                    wire::body(out, event)?;
+                let mut head = None;
+                let records = held::replay_records(
+                    hits.filter(|(key, value)| {
+                        if key.strip_prefix(prefix.as_bytes()) == Some(b"head".as_slice()) {
+                            head = <[u8; 8]>::try_from(*value).ok().map(u64::from_be_bytes);
+                            false
+                        } else {
+                            true
+                        }
+                    }),
+                    &prefix,
+                );
+                // Older deployments retained numbered events without a head record.
+                if let Some(last) = head.or_else(|| records.keys().next_back().copied()) {
+                    if after <= last {
+                        let hc = s.hold.as_mut().ok_or_else(Fail::unsupported)?;
+                        hc.held.resume_numbering(
+                            nonce,
+                            last.checked_add(1).ok_or_else(Fail::unsupported)?,
+                        );
+                        hc.head = head;
+                        if head.is_none() {
+                            if let Some(event) = records.get(&last) {
+                                hc.legacy_tail.extend_from_slice(event);
+                            }
+                        }
+                        for (_, event) in records
+                            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                        {
+                            wire::body(out, event)?;
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -286,7 +346,7 @@ impl Mcp {
             return Ok(());
         };
         // Finish the replay before issuing another lookup or generating live events.
-        if hc.replay.is_some() {
+        if hc.replay.is_some() || hc.committing.is_some() {
             return Ok(());
         }
         let stepped = (hc.rounds > 0).then(|| {
@@ -306,26 +366,13 @@ impl Mcp {
             for key in &tick.register {
                 wire::detach(out, sessions::SESSION_TTL_S, key)?;
             }
-            for frame in &tick.frames {
-                if legacy {
+            if legacy {
+                for frame in &tick.frames {
                     wire::body(out, &crate::listen_flow::sse(frame))?;
-                    continue;
                 }
-                // Each event carries its id and is kept for a reconnection to replay; the oldest gives way.
-                let (n, gone) = hc.held.stamp();
-                let nonce = hc.held.nonce();
-                let event = held::event_bytes(frame, nonce, n);
-                wire::body(out, &event)?;
-                wire::store_caller(
-                    out,
-                    &mut s.scratch,
-                    &held::event_key(&id, nonce, n),
-                    &event,
-                    held::REPLAY_TTL_S,
-                )?;
-                if let Some(gone) = gone {
-                    wire::delete_caller(out, &held::event_key(&id, nonce, gone))?;
-                }
+            } else {
+                hc.frames.extend(tick.frames);
+                append_next(hc, &mut s.scratch, out)?;
             }
             if tick.keepalive {
                 wire::body(out, b": keepalive\n\n")?;
@@ -341,6 +388,48 @@ impl Mcp {
         self.reask(s, out, false)?;
         wire::lookup_caller(out, &sessions::session_key(&id))
     }
+}
+
+const APPEND_CHECK: u32 = 0x5345;
+
+/// Commit one event before handing its ID to the transport. A writer whose snapshot
+/// another GET has advanced closes, so it can never deliver past an unseen event.
+fn append_next(hc: &mut HeldCall, scratch: &mut Vec<u8>, out: &mut Out<'_>) -> Result<(), Fail> {
+    let Some(frame) = hc.frames.pop_front() else {
+        return Ok(());
+    };
+    let (n, gone) = hc.held.stamp();
+    if n == u64::MAX {
+        return Err(Fail::unsupported());
+    }
+    let nonce = hc.held.nonce();
+    let id = &hc.id;
+    let event = held::event_bytes(&frame, nonce, n);
+    let key = held::event_key(id, nonce, n);
+    let mut writer = crate::commit_writer::CommitWriter::new(scratch);
+    if let Some(head) = hc.head {
+        writer.pred_equals(format_args!("sev/{id}/{nonce}/head"), &head.to_be_bytes())?;
+    } else {
+        writer.pred_absent(format_args!("sev/{id}/{nonce}/head"))?;
+    }
+    if !hc.legacy_tail.is_empty() {
+        let previous = held::event_key(id, nonce, n - 1);
+        writer.pred_equals(format_args!("{previous}"), &hc.legacy_tail)?;
+        hc.legacy_tail.clear();
+    }
+    writer.pred_absent(format_args!("{key}"))?;
+    writer.put(
+        format_args!("sev/{id}/{nonce}/head"),
+        &n.to_be_bytes(),
+        sessions::SESSION_TTL_S,
+    )?;
+    writer.put(format_args!("{key}"), &event, held::REPLAY_TTL_S)?;
+    if let Some(gone) = gone {
+        writer.del(format_args!("{}", held::event_key(id, nonce, gone)))?;
+    }
+    writer.finish(out, APPEND_CHECK)?;
+    hc.committing = Some((n, event));
+    Ok(())
 }
 
 /// The uri an upstream's `notifications/resources/updated` names (`params.uri`), when the message is one
