@@ -23,6 +23,10 @@
 //! Everything is driven through the SDK's safe test host (`Harness`), the plane's port driven as core's
 //! session task drives it; this file plays the rest of core (one store, the grants, the trust verdicts).
 
+#[path = "support/connection_refusal.rs"]
+mod connection_fixture;
+use connection_fixture::{connection_refusal, CONNECT_URL};
+
 #[path = "support/live_catalogue.rs"]
 mod live_catalogue;
 
@@ -1804,6 +1808,41 @@ fn vendor_spec_m4_legacy_dispatch_renews_alongside_its_completed_route() {
         }
     }
 
+    // A legacy read's reply travels through a durable mailbox. Even with the read authorized,
+    // only the URL-free diagnostic may be queued for this stream.
+    let mut read = begin_legacy_post(
+        &node,
+        query,
+        &json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":published}}),
+        0,
+    );
+    read.settle_core(&mut core);
+    read.reach(&mut core, false);
+    let refused = connection_refusal(Some(CONNECT_URL));
+    read.piece(
+        &mut core,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_ERROR,
+        refused.as_bytes(),
+    );
+    assert_eq!(read.end(&mut core).status, Some(202));
+    assert!(core
+        .records
+        .values()
+        .all(|v| !String::from_utf8_lossy(v).contains(CONNECT_URL)));
+    stream.timer(&mut core);
+    let messages = events(&stream.told.body);
+    let reply = parsed(messages.last().unwrap().1.as_bytes());
+    assert_eq!(reply["id"], 7);
+    assert_eq!(reply["error"]["code"], -32000);
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("connection"));
+    assert!(reply["error"].get("data").is_none());
+    assert!(!String::from_utf8_lossy(&stream.told.body).contains(CONNECT_URL));
+
     // An optional renewal can arrive with a lookup or while an ordinary state write is pending.
     for (id, level, reverse) in [(5, "debug", false), (6, "info", true)] {
         let mut posted = begin_legacy_post(
@@ -2248,6 +2287,10 @@ fn app_host() -> Value {
 /// The `app_view` tool is listed to an Apps host with its UI resource under a published `ui://` URI; the read
 /// of that URI goes to the member as the member's own; returns the flight with the member's read out.
 fn app_read(core: &mut Core, node: &Arc<dyn PlanePort>) -> (Flight, String) {
+    app_read_with_flags(core, node, 0)
+}
+
+fn app_read_with_flags(core: &mut Core, node: &Arc<dyn PlanePort>, flags: u32) -> (Flight, String) {
     let initialized = initialize_with_caps(core, node, APPS_SESSION_REVISION, app_host());
     assert_eq!(
         initialized.json()["result"]["capabilities"]["extensions"],
@@ -2261,8 +2304,7 @@ fn app_read(core: &mut Core, node: &Arc<dyn PlanePort>) -> (Flight, String) {
         .expect("initialize opens an HTTP session");
     let post = |core: &mut Core, message: Value| {
         let body = json::to_vec(&message).expect("a document");
-        Flight::open(
-            core,
+        let mut flight = Flight::begin_with_flags(
             node,
             &Req {
                 method: "POST",
@@ -2276,7 +2318,10 @@ fn app_read(core: &mut Core, node: &Arc<dyn PlanePort>) -> (Flight, String) {
                 ],
                 body: &body,
             },
-        )
+            flags,
+        );
+        flight.settle_core(core);
+        flight
     };
     let notice = post(
         core,
@@ -2391,6 +2436,87 @@ fn apps_release_answers(
         .collect();
     encode_entitle_answers(&mut grants, &answers).expect("grants fit");
     (grants, apps_verdict(pending.trusts[0].0, verdict))
+}
+
+#[test]
+fn apps_consent_and_member_errors_wait_for_current_access() {
+    let refused_open = Some((p::FROM_UPSTREAM, p::P_ERROR));
+    let exhausted = Some((p::FROM_CORE, p::P_EXHAUSTED));
+    for (core_refusal, url, denied) in [
+        (refused_open, Some(CONNECT_URL), false),
+        (refused_open, Some(CONNECT_URL), true),
+        (exhausted, Some(CONNECT_URL), false),
+        (refused_open, None, false),
+        (exhausted, None, false),
+        (exhausted, None, true),
+        (None, None, false),
+        (None, None, true),
+    ] {
+        let mut core = Core::new();
+        let node = core.node();
+        let (mut flight, _) = app_read_with_flags(&mut core, &node, p::RQ_PROJECT);
+        let pending = if let Some((from, flags)) = core_refusal {
+            let bytes = connection_refusal(url);
+            flight.unsettled(from, 0, flags, bytes.as_bytes())
+        } else {
+            let id = parsed(&flight.told.ups.last().unwrap().body)["id"].clone();
+            let error = json!({"jsonrpc": "2.0", "id": id, "error": {
+                "code": -32042, "message": "member-only detail",
+                "data": {"elicitations":[{"mode":"url","url":CONNECT_URL}]}
+            }});
+            flight.head(&mut core, 0, 200, Some("application/json"));
+            flight.body(&mut core, 0, &json::to_vec(&error).unwrap());
+            flight.unsettled(p::FROM_UPSTREAM, 0, p::P_END, &[])
+        };
+        assert!(pending.status.is_none() && pending.body.is_empty() && pending.stores.is_empty());
+        let (grants, trust) = apps_release_answers(
+            &pending,
+            denied.then_some("mcp_tool:app_view"),
+            p::DISTRUST_NONE,
+        );
+        let half = flight.unsettled(p::FROM_CORE, 0, p::P_ENTITLE, grants.as_bytes());
+        assert!(half.body.is_empty() && half.status.is_none());
+        let done = flight.unsettled(p::FROM_CORE, 0, p::P_TRUST, trust.as_bytes());
+        assert!(
+            pending.conversations.is_empty()
+                && half.conversations.is_empty()
+                && done.conversations.is_empty()
+        );
+        let reply = done.json();
+        assert_eq!(done.status, Some(200));
+        assert_eq!(reply["id"], 2);
+        assert!(!String::from_utf8_lossy(&done.body).contains("member-only detail"));
+        if denied {
+            assert_eq!(reply["error"]["code"], -32000);
+            assert!(!String::from_utf8_lossy(&done.body).contains(CONNECT_URL));
+            assert!(reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not currently authorized"));
+        } else if core_refusal.is_some() && url.is_none() {
+            assert_eq!(reply["error"]["code"], -32000);
+            assert!(reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("consent address is unavailable"));
+            assert!(reply["error"].get("data").is_none());
+        } else if core_refusal.is_some() {
+            assert_eq!(reply["error"]["code"], -32042);
+            assert_eq!(
+                reply["error"]["data"]["elicitations"][0]["url"],
+                CONNECT_URL
+            );
+        } else {
+            assert_eq!(reply["error"]["code"], -32603);
+            assert!(reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("-32042"));
+            assert!(reply["error"].get("data").is_none());
+            assert!(!String::from_utf8_lossy(&done.body).contains(CONNECT_URL));
+        }
+        flight.end(&mut core);
+    }
 }
 
 #[test]

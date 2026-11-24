@@ -125,6 +125,10 @@ impl Ses {
         self.serving
     }
 
+    pub(super) fn delivers_to_mailbox(&self) -> bool {
+        self.serving && self.to_mailbox
+    }
+
     /// Whether the handshake still waits on core's grants.
     pub(super) fn opening(&self) -> bool {
         self.opening.is_some()

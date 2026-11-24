@@ -12,7 +12,7 @@ use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
 use crate::apps::{AppsCfg, Profile, ResourcePolicy, EXTENSION, MIME};
 use crate::apps_flow::{
     finish_read, finish_read_as, project_list, read_request, record_key, rewrite_reply, Listed,
-    Mapping, Scope, Session, RECORD_PREFIX,
+    Mapping, ReadError, Scope, Session, RECORD_PREFIX,
 };
 
 const ORIGINAL: &str = "ui://dashboard/index.html";
@@ -435,8 +435,21 @@ fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
     .unwrap();
     assert_eq!(
         finish_read(&error, false, &json!(9), &mapping, &uri, &cfg).unwrap_err(),
-        "UI resource returned an invalid result."
+        ReadError::Upstream(-1)
     );
+    for response in [
+        json!({"jsonrpc":"2.0","id":9,"error":{"code":-1}}),
+        json!({"jsonrpc":"2.0","id":9,"error":{"code":-1,"message":null}}),
+        json!({"jsonrpc":"2.0","id":9,"error":{"code":"-1","message":"no"}}),
+        json!({"jsonrpc":"2.0","id":"9","error":{"code":-1,"message":"no"}}),
+    ] {
+        let bytes = busbar_contract::json::to_vec(&response).unwrap();
+        assert_eq!(
+            finish_read(&bytes, false, &json!(9), &mapping, &uri, &cfg).unwrap_err(),
+            ReadError::Invalid,
+            "{response}"
+        );
+    }
 }
 
 /// A STDIO MEMBER'S UI RESOURCE is read on its channel under the attachment's own id (`<slot>.1`, the id
@@ -505,7 +518,7 @@ fn an_approved_ui_resource_is_served_and_an_unapproved_one_is_refused() {
     };
     assert_eq!(
         finish_read(&answer, false, &json!(9), &mapping, &uri, &none_approved).unwrap_err(),
-        "UI resource is not approved"
+        ReadError::Policy("UI resource is not approved".into())
     );
 
     let other_approved = AppsCfg {
@@ -523,7 +536,7 @@ fn an_approved_ui_resource_is_served_and_an_unapproved_one_is_refused() {
     };
     assert_eq!(
         finish_read(&answer, false, &json!(9), &mapping, &uri, &other_approved).unwrap_err(),
-        "UI resource is not approved"
+        ReadError::Policy("UI resource is not approved".into())
     );
 }
 
