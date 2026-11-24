@@ -248,10 +248,9 @@ impl Mcp {
         exchange: &Exchange,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        if exchange.exchange != ladder::exchange::CLOSE
-            && s.task
-                .as_ref()
-                .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
         {
             return self.task_send_stopped(s, out);
         }
