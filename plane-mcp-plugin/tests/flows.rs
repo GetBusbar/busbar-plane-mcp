@@ -1152,7 +1152,11 @@ fn an_unsighted_stdio_server_is_still_refused() {
 /// The stdio call up to the member's child: FORWARD to `kid`, the channel attached, the greeting answered,
 /// and the call written to the child under `<slot>.1`.
 fn stdio_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
-    let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling": {}}));
+    stdio_call_with(core, node, json!({"sampling": {}}))
+}
+
+fn stdio_call_with(core: &mut Core, node: &Arc<dyn PlanePort>, capabilities: Value) -> Flight {
+    let body = tools_call("kid_work", json!({}), json!({}), capabilities);
     let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
     assert_eq!(flight.told.member.as_deref(), Some("kid"));
     flight.channel(core);
@@ -1199,6 +1203,20 @@ fn c_mcp_channel_b_a_childs_sampling_ask_is_relayed_to_the_caller() {
         flight.told.detached,
         "the call waits for the caller's retry"
     );
+    flight.end(&mut core);
+}
+
+#[test]
+fn a_caller_without_sampling_receives_only_the_tools_result() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut flight = stdio_call_with(&mut core, &node, json!({}));
+    flight.child(&mut core, br#"{"jsonrpc":"2.0","id":"sample","method":"sampling/createMessage","params":{"messages":[],"maxTokens":2}}"#);
+    assert!(flight.told.status.is_none());
+    let reply: Value = busbar_contract::json::parse(&flight.told.sent.last().unwrap().1).unwrap();
+    assert_eq!(reply["id"], "sample");
+    assert!(reply.get("error").is_some());
     flight.end(&mut core);
 }
 
