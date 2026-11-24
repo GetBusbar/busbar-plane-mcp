@@ -380,12 +380,13 @@ test({
     }
 
     const SUB_KEY = 'io.modelcontextprotocol/subscriptionId';
-    ctx.assert('SUB.ACK-FIRST',
-      Boolean(ack.params && ack.params._meta && ack.params._meta[SUB_KEY] !== undefined),
+    const subscriptionId = ack.params?._meta?.[SUB_KEY];
+    ctx.assert('SUB.ACK-FIRST', subscriptionId !== undefined,
       `acknowledgement lacks ${SUB_KEY}: ${JSON.stringify(ack.params)}`);
-    ctx.assert('SUB.ACK-FIRST',
-      ack.params._meta[SUB_KEY] === 50,
-      `subscriptionId=${ack.params._meta[SUB_KEY]} expected the listen request id 50`);
+    if (subscriptionId !== undefined) {
+      ctx.assert('SUB.ACK-FIRST', subscriptionId === 50,
+        `subscriptionId=${subscriptionId} expected the listen request id 50`);
+    }
 
     // Every notification arriving before the ack on this subscription is a
     // violation. Notifications for OTHER subscriptions may interleave.

@@ -426,7 +426,8 @@ function sampleValue(s, depth = 0) {
   const type = Array.isArray(s.type) ? s.type.find((t) => t !== 'null') : s.type;
   switch (type) {
     case 'string': return typeof s.minLength === 'number' && s.minLength > 0
-      ? 'x'.repeat(s.minLength) : 'conformance-probe';
+      ? 'x'.repeat(s.minLength)
+      : 'conformance-probe'.slice(0, Number.isInteger(s.maxLength) ? s.maxLength : undefined);
     case 'integer': return Number.isFinite(s.minimum) ? Math.ceil(s.minimum) : 1;
     case 'number': return Number.isFinite(s.minimum) ? s.minimum : 1;
     case 'boolean': return true;
