@@ -4576,3 +4576,21 @@ mod admission_collection_tests {
 #[cfg(test)]
 #[path = "tests/member_verify_tests.rs"]
 mod member_verify_tests;
+
+#[test]
+fn an_admin_jobs_trust_answer_and_failure_are_released_with_the_job() {
+    crate::codec::allocation_release::released("the admin job's kept buffers", || {
+        let job = AdminJob {
+            verb: Verb::Health,
+            name: String::from("files"),
+            sighting: Sighting::Never,
+            trust_verdict: Some(0),
+            trust_tail: vec![7; 96],
+            failure: String::from("the upstream answered HTTP 302, a redirect"),
+        };
+        let state = admin::StateRead::new(job.trust_verdict.unwrap(), &job.trust_tail);
+        assert_eq!(crate::trust::Items::items(&state).count(), 0);
+        assert!(!job.failure.is_empty());
+        drop(job);
+    });
+}

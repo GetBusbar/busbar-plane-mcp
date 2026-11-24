@@ -110,18 +110,3 @@ fn a_published_uri_and_its_mapping_are_released_with_the_rewritten_listing() {
         },
     );
 }
-
-/// THE ADMIN JOB keeps the trust answer's item records and the failed contact's reason, in its own
-/// buffers, from the answer to the render; both are freed with the job.
-#[test]
-fn an_admin_jobs_trust_answer_and_failure_are_released_with_the_job() {
-    released("the admin job's kept buffers", || {
-        let mut tail: Vec<u8> = Vec::new();
-        tail.extend_from_slice(&[7u8; 96]);
-        let mut failure = String::new();
-        failure.push_str("the upstream answered HTTP 302, a redirect");
-        let state = crate::admin::StateRead::new(0, &tail);
-        assert_eq!(crate::trust::Items::items(&state).count(), 0);
-        drop((tail, failure));
-    });
-}
