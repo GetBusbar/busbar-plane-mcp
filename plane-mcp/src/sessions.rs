@@ -384,11 +384,9 @@ fn raise_in_place(value: &mut Value) -> bool {
 }
 
 /// Reads one message of a session. `legacy` = it arrived at the message address.
-pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
+pub(crate) fn step(message: Option<&crate::raw::Raw>, legacy: bool) -> Step {
     // The message was read and written by the facade when it arrived: it reads back.
-    let parsed = message
-        .as_ref()
-        .and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok());
+    let parsed = message.and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok());
     let Some(mut value) = parsed else {
         return Step::Refuse(Refusal {
             status: STATUS_BAD_REQUEST,
@@ -402,9 +400,7 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
         // A client's response to a request of the server's.
         return Step::Accepted;
     }
-    let written = message
-        .as_ref()
-        .expect("a parsed message has its written bytes");
+    let written = message.expect("a parsed message has its written bytes");
     let (id, method) = match crate::tool_arrival::request(written) {
         Ok(crate::tool_arrival::Envelope::Notification { method }) => {
             return if crate::roots::announces(&method) {

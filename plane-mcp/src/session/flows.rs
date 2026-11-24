@@ -485,6 +485,7 @@ impl Mcp {
                 };
             };
             if committed == Some(commit::APPLIED) {
+                ses.message = None;
                 return match *renewal {
                     Renewal::Message(rec, revision, step) => {
                         self.session_message(h, s, rec, revision, step, out)
@@ -550,7 +551,7 @@ impl Mcp {
                     };
                     Renewal::Stream(rec, slot)
                 } else {
-                    let message = s.ses.as_ref().and_then(|ses| ses.message.clone());
+                    let message = s.ses.as_ref().and_then(|ses| ses.message.as_ref());
                     let step = sessions::step(message, rec.legacy);
                     match step {
                         Step::State { id, method, params } => {

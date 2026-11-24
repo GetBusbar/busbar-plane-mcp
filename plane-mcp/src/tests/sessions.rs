@@ -242,24 +242,24 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
 fn a_notification_and_a_client_response_are_accepted_and_ping_is_empty() {
     let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&note)), false),
+        step(Some(&crate::raw::Raw::of(&note)), false),
         Step::Accepted
     );
     let response = json!({"jsonrpc": "2.0", "id": 9, "result": {}});
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&response)), false),
+        step(Some(&crate::raw::Raw::of(&response)), false),
         Step::Accepted
     );
     let ping = json!({"jsonrpc": "2.0", "id": 4, "method": "ping"});
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&ping)), false),
+        step(Some(&crate::raw::Raw::of(&ping)), false),
         Step::Ping(json!(4))
     );
 }
 
 #[test]
 fn a_dispatched_message_is_raised_into_the_stateless_shape() {
-    let Step::Dispatch(raised) = step(Some(crate::raw::Raw::of(&list())), false) else {
+    let Step::Dispatch(raised) = step(Some(&crate::raw::Raw::of(&list())), false) else {
         panic!("tools/list is dispatched");
     };
     assert_eq!(
@@ -282,17 +282,17 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
 fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize_is_the_handshake()
 {
     let discover = json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover"});
-    let Step::Refuse(refusal) = step(Some(crate::raw::Raw::of(&discover)), false) else {
+    let Step::Refuse(refusal) = step(Some(&crate::raw::Raw::of(&discover)), false) else {
         panic!("not a session method");
     };
     assert_eq!(refusal.code, crate::codec::CODE_METHOD_NOT_FOUND);
     // initialize inside an endpoint session is not the handshake again.
     assert!(matches!(
-        step(Some(crate::raw::Raw::of(&init("2025-06-18"))), false),
+        step(Some(&crate::raw::Raw::of(&init("2025-06-18"))), false),
         Step::Refuse(_)
     ));
     assert_eq!(
-        step(Some(crate::raw::Raw::of(&init("2024-11-05"))), true),
+        step(Some(&crate::raw::Raw::of(&init("2024-11-05"))), true),
         Step::Initialize {
             id: json!(1),
             caps: Some(crate::raw::Raw::of(&json!({})))
@@ -530,7 +530,7 @@ fn raised_session_requests_inherit_caps_but_keep_explicit_declarations() {
         if let Some(own) = &own {
             message["params"]["_meta"] = json!({crate::codec::META_CLIENT_CAPABILITIES: own});
         }
-        let Step::Dispatch(mut raised) = step(Some(crate::raw::Raw::of(&message)), false) else {
+        let Step::Dispatch(mut raised) = step(Some(&crate::raw::Raw::of(&message)), false) else {
             panic!("tools/list dispatches");
         };
         with_session_caps(&mut raised, &crate::raw::Raw::of(&initialized));
@@ -546,7 +546,7 @@ fn legacy_initialize_carries_its_caps_to_the_record_flow() {
     let mut message = init("2024-11-05");
     let declared = json!({"elicitation": {}, "roots": {"listChanged": true}});
     message["params"]["capabilities"] = declared.clone();
-    let Step::Initialize { caps, .. } = step(Some(crate::raw::Raw::of(&message)), true) else {
+    let Step::Initialize { caps, .. } = step(Some(&crate::raw::Raw::of(&message)), true) else {
         panic!("legacy initialize is a handshake");
     };
     assert_eq!(caps, Some(crate::raw::Raw::of(&declared)));
@@ -557,13 +557,13 @@ fn roots_change_is_preserved_on_both_session_carriages() {
     let message = json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"});
     for legacy in [false, true] {
         assert_eq!(
-            step(Some(crate::raw::Raw::of(&message)), legacy),
+            step(Some(&crate::raw::Raw::of(&message)), legacy),
             Step::RootsChanged
         );
     }
     let request = json!({"jsonrpc": "2.0", "id": 8, "method": "notifications/roots/list_changed"});
     assert!(!matches!(
-        step(Some(crate::raw::Raw::of(&request)), false),
+        step(Some(&crate::raw::Raw::of(&request)), false),
         Step::RootsChanged
     ));
 }
