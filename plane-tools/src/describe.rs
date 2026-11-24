@@ -24,6 +24,13 @@ use crate::tool_claims::{DEFAULT_MOUNT, TASK_RUN_MOUNT};
 /// `BUSBAR-busbar-plane-tools-NNNN`; the texts live in the docs file, never in the binary.
 pub const ERRORS: &[u16] = &[7108];
 
+/// The client head fields this plane reads (D_HEAD_READ; a trailing `*` is a prefix). Core lends a plane no
+/// client head field it did not state, and never a credential carrier. `accept` and `last-event-id` choose
+/// the stream a GET opens or resumes, `content-type` types the POST, `origin` is the DNS-rebinding check, and
+/// the `mcp-*` family is the protocol's own (`mcp-session-id`, `mcp-protocol-version`, `mcp-method`,
+/// `mcp-name`, `mcp-param-*`).
+pub const HEAD_READ: &[&str] = &["accept", "content-type", "last-event-id", "mcp-*", "origin"];
+
 /// The projection key under which this plane states the tool count of a call (`D_PROJECT_KEY`).
 pub(crate) const TOOL_COUNT_KEY: &str = "tool_count";
 
@@ -274,6 +281,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // `canonical_uri` is written; without it the endpoint is served bound to no audience and every key minted
     // for `<public_url>/mcp` is refused 401.
     d.item_text(tag::D_MOUNT, DEFAULT_MOUNT);
+    for name in HEAD_READ {
+        plane::head_read(d, name);
+    }
     for (unit, class) in USAGE_CLASSES {
         let mut body = Vec::with_capacity(16 + class.len());
         body.extend_from_slice(&unit.to_le_bytes());
