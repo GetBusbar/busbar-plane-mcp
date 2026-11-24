@@ -1019,7 +1019,7 @@ pub fn judge_arguments(
 
 /// What busbar declares to `def`'s server for `admitted`'s call: each ask kind the operator lets the
 /// server put to callers AND the caller declared it can answer (the ask is relayed, Law 11).
-fn advertised(admitted: &AdmittedCall, def: &McpServerDefCfg) -> AdvertisedCaps {
+pub(crate) fn advertised(admitted: &AdmittedCall, def: &McpServerDefCfg) -> AdvertisedCaps {
     let capabilities = admitted.capabilities.as_bytes();
     let declares = |k: &str| member(capabilities, k).is_some_and(|v| v != b"null");
     AdvertisedCaps {
@@ -1248,6 +1248,14 @@ pub(crate) fn look_failed(admitted: &AdmittedCall, why: &str) -> (Refusal, Optio
         "MCP server `{}` could not be verified before the call ({why}), so the call was not sent",
         entry.server
     );
+    refused_before_dispatch(admitted, message)
+}
+
+/// A protocol failure before a member receives its tool call, including the refused call's audit row.
+pub(crate) fn refused_before_dispatch(
+    admitted: &AdmittedCall,
+    message: String,
+) -> (Refusal, Option<CallLine>) {
     (
         catalogue_refusal(
             STATUS_BAD_GATEWAY,
@@ -1256,7 +1264,7 @@ pub(crate) fn look_failed(admitted: &AdmittedCall, why: &str) -> (Refusal, Optio
             vocab::REASON_UPSTREAM_FAILED,
         ),
         Some(CallLine::resolved(
-            entry,
+            &admitted.entry,
             vocab::OUTCOME_REFUSED,
             vocab::REASON_UPSTREAM_FAILED,
         )),

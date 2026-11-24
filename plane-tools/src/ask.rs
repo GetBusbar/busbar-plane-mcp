@@ -475,6 +475,10 @@ pub struct AskStateRef<'a> {
 }
 
 impl AskStateRef<'_> {
+    pub(crate) fn expires_at(&self) -> u64 {
+        self.issued_at.saturating_add(self.ttl_secs)
+    }
+
     /// Seconds of validity.
     #[must_use]
     pub fn ttl_secs(&self) -> u64 {

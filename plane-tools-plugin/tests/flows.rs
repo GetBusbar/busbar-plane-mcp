@@ -151,6 +151,7 @@ struct Told {
     cut: bool,
     /// The exchange a CHANNEL asked to attach, and the messages written to the channel (flags, bytes).
     channel: Option<u32>,
+    ready: Vec<Vec<u8>>,
     sent: Vec<(u32, Vec<u8>)>,
     audits: Vec<(u32, String, String)>,
     emitted: Vec<(u64, Vec<u8>)>,
@@ -243,6 +244,7 @@ impl Told {
             PlaneOut::Mint { .. } => self.unserved.push("MINT"),
             PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Channel { exchange, .. } => self.channel = Some(exchange),
+            PlaneOut::ChReady { tail, .. } => self.ready.push(tail.to_vec()),
             PlaneOut::ExMsg { flags, bytes, .. } => self.sent.push((flags, bytes.to_vec())),
             PlaneOut::Work { .. } => self.unserved.push("WORK"),
             PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
@@ -275,6 +277,7 @@ impl Told {
         self.finished |= next.finished;
         self.cut |= next.cut;
         self.channel = next.channel.or(self.channel);
+        self.ready.extend(next.ready);
         self.sent.extend(next.sent);
         self.audits.extend(next.audits);
         self.emitted.extend(next.emitted);
@@ -791,9 +794,13 @@ impl Flight {
     /// Core attached the CHANNEL the plane asked for: the member's child (its generation 1) at `slot`, a fresh
     /// child the plane must greet.
     fn attach(&mut self, core: &mut Core, slot: u64) {
+        self.attach_with(core, slot, true, &[]);
+    }
+
+    fn attach_with(&mut self, core: &mut Core, slot: u64, greet: bool, receipt: &[u8]) {
         let exchange = self.told.channel.expect("the plane asked for a channel");
         let mut attach = Reply::new();
-        encode_chan_attach(&mut attach, 1, slot, true, &[]).expect("an attachment fits");
+        encode_chan_attach(&mut attach, 1, slot, greet, receipt).expect("an attachment fits");
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
         let mut told = Told::default();
@@ -831,18 +838,22 @@ impl Flight {
 
     /// The session's WAKE_AT time passed.
     fn timer(&mut self, core: &mut Core) {
+        self.core_event(core, 0, p::P_TIMER);
+    }
+
+    fn core_event(&mut self, core: &mut Core, exchange: u32, flags: u32) {
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
         let mut told = Told::default();
         port.piece(
             self.session(),
             p::FROM_CORE,
-            0,
-            p::P_TIMER,
+            exchange,
+            flags,
             &[],
             &mut |out| told.take(out),
         )
-        .unwrap_or_else(|error| panic!("flows: piece(P_TIMER): {}", why(&error)));
+        .unwrap_or_else(|error| panic!("flows: piece(FROM_CORE): {}", why(&error)));
         core.settle(&*port, self.session(), &subject, &mut told);
         self.told.absorb(told);
     }
@@ -1567,8 +1578,8 @@ fn an_unsighted_stdio_server_is_still_refused() {
     let flight = stdio_look(&mut core, &node, &body);
     assert_eq!(
         flight.told.sent.len(),
-        3,
-        "the child received only its greeting, notification and list request"
+        4,
+        "the child received the greeting, acknowledgement, confirmation and list"
     );
     assert_eq!(flight.told.status, Some(403));
     flight.end(&mut core);
@@ -1576,9 +1587,13 @@ fn an_unsighted_stdio_server_is_still_refused() {
 
 // ---- C-MCP-CHANNEL (IF section 14, round 18) ----
 
-/// Attach the child and answer the catalogue request. The fixture's trust verdict decides whether the tool follows.
-fn stdio_look(core: &mut Core, node: &Arc<dyn PlanePort>, body: &[u8]) -> Flight {
-    let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, body);
+/// Attach a session child and confirm its acknowledgement, leaving its first catalogue request outstanding.
+fn stdio_listing(core: &mut Core, node: &Arc<dyn PlanePort>, body: &[u8]) -> Flight {
+    let flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, body);
+    child_session_listing(core, flight)
+}
+
+fn child_session_listing(core: &mut Core, mut flight: Flight) -> Flight {
     assert_eq!(flight.told.member.as_deref(), Some("kid"));
     flight.channel(core);
     flight.attach(core, 3);
@@ -1593,11 +1608,31 @@ fn stdio_look(core: &mut Core, node: &Arc<dyn PlanePort>, body: &[u8]) -> Flight
         br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"child","version":"1"}}}"#,
     );
     assert_eq!(flight.told.sent.len(), 3);
+    assert!(flight.told.ready.is_empty());
+    assert!(flight.told.woken);
+    let ping = message(&flight.told.sent[2].1);
+    assert_eq!(ping["method"], "ping");
+    assert_eq!(flight.told.sent[2].0 & p::MSG_ASK, p::MSG_ASK);
+    let pong = json!({"jsonrpc":"2.0","id":ping["id"].clone(),"result":{}});
+    flight.child(core, &busbar_contract::json::to_vec(&pong).unwrap());
+    assert_eq!(flight.told.sent.len(), 3);
+    assert_eq!(flight.told.ready.len(), 1);
+    flight.timer(core);
+    assert_eq!(flight.told.sent.len(), 4);
     assert_eq!(
         message(&flight.told.sent[1].1)["method"],
         "notifications/initialized"
     );
-    let listing = message(&flight.told.sent[2].1);
+    flight
+}
+
+fn stdio_look(core: &mut Core, node: &Arc<dyn PlanePort>, body: &[u8]) -> Flight {
+    let flight = stdio_listing(core, node, body);
+    answer_child_listing(core, flight)
+}
+
+fn answer_child_listing(core: &mut Core, mut flight: Flight) -> Flight {
+    let listing: Value = busbar_contract::json::parse(&flight.told.sent[3].1).unwrap();
     assert_eq!(listing["method"], "tools/list");
     let result = json!({"jsonrpc":"2.0","id":listing["id"].clone(),"result":{"tools":[{"name":"work","inputSchema":{"type":"object"}}]}});
     flight.child(
@@ -1628,6 +1663,11 @@ fn a_replacement_attachment_accepts_only_its_own_serving_check() {
             "protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"child","version":"1"}
         }});
         flight.child(core, &busbar_contract::json::to_vec(&initialized).unwrap());
+        let ping = last_request(flight);
+        assert_eq!(ping["method"], "ping");
+        let pong = json!({"jsonrpc":"2.0","id":ping["id"],"result":{}});
+        flight.child(core, &busbar_contract::json::to_vec(&pong).unwrap());
+        flight.timer(core);
         let request = last_request(flight);
         assert_eq!(request["method"], "tools/list");
         let listing = live_catalogue::listed(
@@ -1694,15 +1734,196 @@ fn a_replacement_attachment_accepts_only_its_own_serving_check() {
     flight.end(&mut core);
 }
 
+#[test]
+fn a_joined_session_uses_its_own_slot_and_retained_tool_capability() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call("kid_work", json!({}), json!({}), json!({}));
+    let greeter = stdio_listing(&mut core, &node, &body);
+    let receipt = greeter.told.ready[0].clone();
+    let mut join = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    join.channel(&mut core);
+    join.attach_with(&mut core, 4, false, &receipt);
+    assert_eq!(join.told.sent.len(), 1);
+    let list: Value = busbar_contract::json::parse(&join.told.sent[0].1).unwrap();
+    assert_eq!(list["method"], "tools/list");
+    assert_eq!(list["id"], "4.1");
+    assert!(join.told.ready.is_empty());
+    join.end(&mut core);
+    greeter.end(&mut core);
+}
+
+/// A modern child pings the active greeter, declines session initialization, and answers discovery.
+#[test]
+fn stdio_discovery_starts_work_without_a_session_acknowledgement() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let flight = modern_child_listing(&mut core, &node);
+    flight.end(&mut core);
+}
+
+fn modern_child_listing(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
+    let body = tools_call(
+        "kid_work",
+        json!({}),
+        json!({}),
+        json!({"sampling":{"tools":{}}}),
+    );
+    let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
+    flight.channel(core);
+    flight.attach(core, 3);
+    flight.child(
+        core,
+        br#"{"jsonrpc":"2.0","method":"ping","id":"child-ping"}"#,
+    );
+    assert_eq!(flight.told.sent.len(), 2);
+    let (flags, pong) = &flight.told.sent[1];
+    assert_eq!(flags & p::MSG_ASK, 0);
+    assert_eq!(
+        busbar_contract::json::parse::<Value>(pong).unwrap(),
+        json!({"jsonrpc":"2.0","id":"child-ping","result":{}})
+    );
+
+    flight.child(
+        core,
+        br#"{"jsonrpc":"2.0","id":"3.0","error":{"code":-32601,"message":"Unknown method"}}"#,
+    );
+    assert_eq!(flight.told.sent.len(), 3);
+    let discovery: Value = busbar_contract::json::parse(&flight.told.sent[2].1).unwrap();
+    assert_eq!(discovery["method"], "server/discover");
+    assert_ne!(discovery["id"], "3.0");
+    let declared = json!({"sampling":{"tools":{}}});
+    assert_eq!(
+        discovery["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+        declared
+    );
+    let discovered = json!({"jsonrpc":"2.0","id":discovery["id"].clone(),"result":{
+        "resultType":"complete","capabilities":{"tools":{}},"supportedVersions":["2026-07-28"],
+        "cacheScope":"private","ttlMs":0}});
+    flight.child(core, &busbar_contract::json::to_vec(&discovered).unwrap());
+    assert_eq!(flight.told.sent.len(), 3);
+    assert_eq!(flight.told.ready.len(), 1);
+    assert!(flight.told.woken);
+    flight.timer(core);
+    assert_eq!(flight.told.sent.len(), 4);
+    let list: Value = busbar_contract::json::parse(&flight.told.sent[3].1).unwrap();
+    assert_eq!(list["method"], "tools/list");
+    assert_eq!(
+        list["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+        declared
+    );
+    assert_eq!(
+        list["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+        "2026-07-28"
+    );
+    flight
+}
+
+#[test]
+fn mixed_native_and_in_band_rounds_charge_the_same_cap_and_release_the_owner() {
+    for cap in [2, 3] {
+        let mut core = Core::new();
+        everyone(&mut core, "alice");
+        let mut config: Value = busbar_contract::json::parse(CONFIG).unwrap();
+        config["servers"]["kid"]["max_input_required_rounds"] = json!(cap);
+        let node = core.open("mixed", &busbar_contract::json::to_vec(&config).unwrap());
+        let listing = modern_child_listing(&mut core, &node);
+        let mut owner = answer_child_listing(&mut core, listing);
+        owner.child(&mut core, br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#);
+        assert!(owner.told.detached && !owner.told.finished);
+        let first = find_str(&owner.told.json(), "requestState").unwrap();
+        owner.child(&mut core, br#"{"jsonrpc":"2.0","id":"3.2","result":{"resultType":"input_required","inputRequests":{"next":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}},"requestState":"member-next"}}"#);
+        assert!(owner.told.finished);
+        let suffix = format!("/out/{first}");
+        let (_, packed) = core
+            .records
+            .iter()
+            .find(|((who, key), _)| who == "alice" && key.ends_with(suffix.as_bytes()))
+            .unwrap();
+        let delivered: Value = busbar_contract::json::parse(&packed[4..]).unwrap();
+        if cap == 2 {
+            assert_eq!(delivered["error"]["data"]["reason"], "ask_round_cap");
+        } else {
+            let next = find_str(&delivered, "requestState").unwrap();
+            let key = ("alice".to_owned(), format!("ask2/{next}").into_bytes());
+            let state: Value = busbar_contract::json::parse(&core.records[&key]).unwrap();
+            assert_eq!(state["u"]["r"], 3);
+            assert_eq!(state["u"]["s"], "member-next");
+            assert!(state["u"].get("c").is_none());
+        }
+        owner.end(&mut core);
+    }
+}
+
 /// A served child receives the tool call after listing and trust verification.
 fn stdio_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
     let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling": {}}));
     let flight = stdio_look(core, node, &body);
-    assert_eq!(flight.told.sent.len(), 4);
-    let call: Value = busbar_contract::json::parse(&flight.told.sent[3].1).expect("a tool call");
+    assert_eq!(flight.told.sent.len(), 5);
+    let call: Value = busbar_contract::json::parse(&flight.told.sent[4].1).expect("a tool call");
     assert_eq!(call["method"], "tools/call");
-    assert_eq!(call["id"], "3.1");
+    assert_eq!(call["id"], "3.2");
     flight
+}
+
+#[test]
+fn native_first_listing_failure_finishes_the_look_before_the_tool() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call("kid_work", json!({}), json!({}), json!({}));
+    let mut flight = stdio_listing(&mut core, &node, &body);
+    flight.core_event(&mut core, 1, p::P_ERROR);
+    assert_eq!(flight.told.status, Some(502));
+    assert_eq!(flight.told.sent.len(), 4);
+    assert!(flight.told.finished);
+    flight.end(&mut core);
+}
+
+#[test]
+fn native_child_write_failure_ends_an_ordinary_call_with_uncertain_completion() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut flight = stdio_call(&mut core, &node);
+    let sent = flight.told.sent.len();
+    flight.core_event(&mut core, 1, p::P_ERROR);
+    assert_eq!(flight.told.json()["result"]["isError"], true);
+    assert!(flight.told.finished);
+    assert_eq!(flight.told.sent.len(), sent);
+    flight.end(&mut core);
+}
+
+#[test]
+fn a_line_call_retains_its_original_child_when_a_native_ask_cannot_be_resumed() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling":{}}));
+    let line = Flight::open(&mut core, &node, "alice", ROUTE_LINE, 7, &body);
+    let listing = child_session_listing(&mut core, line);
+    let init: Value = busbar_contract::json::parse(&listing.told.sent[0].1).unwrap();
+    assert!(init["params"]["capabilities"].get("sampling").is_none());
+    let mut flight = answer_child_listing(&mut core, listing);
+    flight.child(&mut core, br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#);
+    let (flags, bytes) = flight.told.sent.last().unwrap();
+    let reply: Value = busbar_contract::json::parse(bytes).unwrap();
+    assert_eq!(*flags & p::MSG_ASK, 0);
+    assert_eq!(reply["id"], 7);
+    assert_eq!(
+        reply["error"]["data"]["reason"],
+        "child_continuation_unavailable"
+    );
+    assert!(!flight.told.detached && flight.told.emitted.is_empty());
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"3.2","result":{"content":[]}}"#,
+    );
+    assert_eq!(flight.told.json()["result"]["content"], json!([]));
+    assert!(flight.told.finished);
+    flight.end(&mut core);
 }
 
 /// (b) a stdio member's `sampling/createMessage` while the call is outstanding reaches that call and does not
@@ -1783,10 +2004,11 @@ fn c_mcp_channel_c_an_ungranted_ask_is_refused_on_the_childs_input() {
     assert_eq!(flight.told.status, None, "the call is not answered by it");
     flight.child(
         &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.1","result":{"content":[]}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.2","result":{"content":[]}}"#,
     );
     assert_eq!(flight.told.status, Some(200));
     assert_eq!(flight.told.json()["result"]["content"], json!([]));
+    assert!(flight.told.finished);
     flight.end(&mut core);
 }
 
@@ -3173,11 +3395,11 @@ fn progress_g_a_stdio_member_s_progress_reaches_the_caller() {
     let node = core.node("node-a");
     let body = progress_call("kid_work", json!("tok-1"));
     let mut flight = stdio_look(&mut core, &node, &body);
-    let first = flight.child_step(&mut core, progress_json("\"busbar-3.1\"", 50).as_bytes());
+    let first = flight.child_step(&mut core, progress_json("\"busbar-3.2\"", 50).as_bytes());
     assert_eq!(first.status, Some(200));
     assert_eq!(first.body, event(&m("\"tok-1\"", 50)));
     assert!(!first.ended);
-    for other in ["\"busbar-3.2\"", "\"busbar-9.1\""] {
+    for other in ["\"busbar-3.1\"", "\"busbar-9.1\""] {
         assert_nothing_written(
             &flight.child_step(&mut core, progress_json(other, 60).as_bytes()),
             other,
@@ -3185,12 +3407,12 @@ fn progress_g_a_stdio_member_s_progress_reaches_the_caller() {
     }
     let answer = flight.child_step(
         &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.1","result":{"content":[]}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.2","result":{"content":[]}}"#,
     );
     assert!(
         answer.ended && String::from_utf8_lossy(&answer.body).starts_with("event: message\ndata: ")
     );
-    let late = flight.child_step(&mut core, progress_json("\"busbar-3.1\"", 70).as_bytes());
+    let late = flight.child_step(&mut core, progress_json("\"busbar-3.2\"", 70).as_bytes());
     assert_eq!(late.status, None);
     assert!(late.body.is_empty());
     flight.end(&mut core);

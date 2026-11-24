@@ -761,6 +761,7 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
     );
     let mut next = task.parked(T0, park, bundle).unwrap();
     let mint = crate::session::Minted {
+        expires_at: 1 + TASK_RELAY_TTL_SECS,
         id: state.into(),
         value: ask.as_bytes().to_vec(),
         ttl: TASK_RELAY_TTL_SECS,

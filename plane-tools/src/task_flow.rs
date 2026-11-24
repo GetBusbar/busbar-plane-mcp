@@ -226,6 +226,10 @@ impl TaskCall {
         self.lease_until_ns = sent_ns.saturating_add(window);
     }
 
+    pub(crate) fn limit_wake(&self, at: u64) -> u64 {
+        at.min(self.lease_until_ns)
+    }
+
     pub(crate) fn may_send(&self, now_ns: u64) -> bool {
         !self.settling && now_ns < self.lease_until_ns
     }
@@ -282,16 +286,7 @@ struct Cancelled {
 struct CancelledParams {
     reason: &'static str,
     #[serde(rename = "requestId")]
-    request_id: SlotRound,
-}
-
-/// The id a stdio call is sent under, `<slot>.<round>`, written as a string without building one.
-struct SlotRound(u64, u32);
-
-impl serde::Serialize for SlotRound {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&format_args!("{}.{}", self.0, self.1))
-    }
+    request_id: crate::raw::Raw,
 }
 
 /// The empty successful result, `{"resultType":"complete"}`.
@@ -1165,7 +1160,7 @@ impl Mcp {
             t.live = true;
             t.runner = true;
         }
-        wire::wake_at(out, h.mono_ns().saturating_add(RUNNER_TICK_NS))?;
+        s.arm_runner(out, h.mono_ns().saturating_add(RUNNER_TICK_NS))?;
         s.touch_legacy(out);
         Ok(())
     }
@@ -1193,7 +1188,8 @@ impl Mcp {
         let ttl_s = timeout.saturating_add(tasks::RUN_LEASE_MS) / 1000;
         wire::detach(out, ttl_s, tasks::key_prefix(&mut s.scratch, &t.id))?;
         let now = h.mono_ns();
-        wire::wake_at(out, now.saturating_add(RUNNER_TICK_NS))
+        let next = now.saturating_add(RUNNER_TICK_NS);
+        s.arm_runner(out, s.runner_due.map_or(next, |due| due.min(next)))
     }
 
     /// The call of a continued task is admitted again: a round of the task's own asks still unanswered parks it
@@ -1340,7 +1336,8 @@ impl Mcp {
             return self.stop_task_runner(s, out);
         }
         if t.heartbeat_sent_ns.is_some() {
-            return wire::wake_at(out, t.lease_until_ns);
+            let deadline = t.lease_until_ns;
+            return s.arm_runner(out, deadline);
         }
         if now >= t.lease_due_ns {
             let Some(local) = t.local.as_ref() else {
@@ -1351,10 +1348,13 @@ impl Mcp {
                 w.finish(out, tasks::HEARTBEAT_CHECK)
             })?;
             t.heartbeat_sent_ns = Some(now);
-            return wire::wake_at(out, t.lease_until_ns);
+            let deadline = t.lease_until_ns;
+            return s.arm_runner(out, deadline);
         }
         t.hits.clear();
-        wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, &t.id))
+        let deadline = t.lease_until_ns;
+        wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, &t.id))?;
+        s.arm_runner(out, deadline)
     }
 
     pub(crate) fn task_heartbeat(
@@ -1376,7 +1376,7 @@ impl Mcp {
         let now = h.mono_ns();
         if applied && now < t.lease_until_ns {
             t.lease_from(sent);
-            return wire::wake_at(out, now.saturating_add(RUNNER_TICK_NS));
+            return s.arm_runner(out, now.saturating_add(RUNNER_TICK_NS));
         }
         self.stop_task_runner(s, out)
     }
@@ -1401,7 +1401,7 @@ impl Mcp {
             .find(|(k, _)| tasks::is_prefix(k, &t.id))
             .map(|(_, v)| v);
         if held.as_deref() == Some(t.own.as_slice()) {
-            return wire::wake_at(out, h.mono_ns().saturating_add(RUNNER_TICK_NS));
+            return s.arm_runner(out, h.mono_ns().saturating_add(RUNNER_TICK_NS));
         }
         self.stop_task_runner(s, out)
     }
@@ -1419,19 +1419,23 @@ impl Mcp {
         };
         t.settling = true;
         wire::up_cut(out)?;
-        if s.channel == Channel::Calling {
+        if let Some(id) = s
+            .child_expected
+            .as_ref()
+            .filter(|_| s.channel == Channel::Calling)
+        {
             let cancelled = Cancelled {
                 jsonrpc: "2.0",
                 method: "notifications/cancelled",
                 params: CancelledParams {
                     reason: "the task was cancelled",
-                    request_id: SlotRound(s.slot, s.round),
+                    request_id: id.clone(),
                 },
             };
             self.channel_send(out, &cancelled, plane::MSG_TEXT)?;
         }
         respond_ack(s, out)?;
-        wire::finish(out)?;
+        s.finish(out)?;
         s.stage = Stage::Answered;
         Ok(())
     }
@@ -1491,7 +1495,7 @@ fn finish_terminal(s: &mut Call, out: &mut Out<'_>, committed: Option<u32>) -> R
 /// The caller is answered if it has not been, and the session ends.
 fn respond_and_finish(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     respond_ack(s, out)?;
-    wire::finish(out)?;
+    s.finish(out)?;
     s.stage = Stage::Answered;
     Ok(())
 }

@@ -102,8 +102,19 @@ pub(crate) fn unowned(
     member: &str,
     def: Option<&McpServerDefCfg>,
 ) -> Vec<u8> {
+    unattributed(peer::classify(message.as_bytes()), member, def)
+        .filter(|bytes| bytes.len() <= FALLBACK_MAX)
+        .unwrap_or_default()
+}
+
+/// A request received with no tool caller. Only the host's demux fallback has the 4 KiB cap.
+pub(crate) fn unattributed(
+    message: Option<ServerMessage<'_>>,
+    member: &str,
+    def: Option<&McpServerDefCfg>,
+) -> Option<Vec<u8>> {
     let grants = def.map(|d| d.grants).unwrap_or_default();
-    let reply = match peer::classify(message.as_bytes()) {
+    match message {
         Some(ServerMessage::Request { id, verb }) => match verb.ask() {
             Some(ask) if grants.allows(ask) => {
                 let kind = ask.key();
@@ -120,10 +131,7 @@ pub(crate) fn unowned(
             Some(peer::method_not_found(&id, &method))
         }
         _ => None,
-    };
-    reply
-        .filter(|bytes| bytes.len() <= FALLBACK_MAX)
-        .unwrap_or_default()
+    }
 }
 
 /// THE CHILD'S ASKS AS THE CALLER IS HANDED THEM: an `input_required` result whose `inputRequests` carries each
