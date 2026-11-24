@@ -210,6 +210,49 @@ pub(crate) enum Arrival {
     NotAllowed,
 }
 
+/// Split a header list or its parameters without treating quoted delimiters as separators.
+fn header_parts(value: &str, delimiter: char) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    value.split(move |ch| {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted && ch == delimiter {
+            return true;
+        }
+        false
+    })
+}
+
+/// An HTTP quality weight is zero or one, optionally with up to three decimal digits.
+fn positive_weight(value: &str) -> bool {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    fraction.len() <= 3
+        && fraction.bytes().all(|b| b.is_ascii_digit())
+        && match whole {
+            "1" => fraction.bytes().all(|b| b == b'0'),
+            "0" => fraction.bytes().any(|b| b != b'0'),
+            _ => false,
+        }
+}
+
+fn accepts_event_stream(accept: &str) -> bool {
+    header_parts(accept, ',').any(|range| {
+        let mut parts = header_parts(range, ';');
+        parts
+            .next()
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+            && parts.all(|param| {
+                let (name, value) = param.split_once('=').unwrap_or((param, ""));
+                !name.trim().eq_ignore_ascii_case("q") || positive_weight(value.trim())
+            })
+    })
+}
+
 /// READ ONE ARRIVAL on the endpoint. `session` is the `Mcp-Session-Id` header, `version` the
 /// `MCP-Protocol-Version` header, `accept` the `Accept` header, `query` the request's query string.
 pub(crate) fn arrive(
@@ -235,7 +278,7 @@ pub(crate) fn arrive(
     };
     match verb {
         "GET" => {
-            let streams = accept.is_some_and(|a| a.contains("text/event-stream"));
+            let streams = accept.is_some_and(accepts_event_stream);
             match session {
                 None if streams && revision::sessionless_get_streams(version) => {
                     Arrival::OpenStream

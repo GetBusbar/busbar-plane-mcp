@@ -417,7 +417,7 @@ impl Pages {
         }
         let cursor = member(value, "nextCursor");
         match cursor.map(|cursor| (text(cursor), cursor == b"null")) {
-            Some((Some(cursor), _)) if !cursor.is_empty() => {
+            Some((Some(cursor), _)) => {
                 if self.pages >= MAX_LISTING_PAGES {
                     Page::Done(Sighting::Failed(crate::cold::owned!(
                         "the tool list is paginated past {MAX_LISTING_PAGES} pages; busbar reads at most that many, and a part of a catalogue is not the catalogue"
@@ -438,7 +438,7 @@ impl Pages {
                 )
             }
             Some(_) => Page::Done(Sighting::Failed(crate::cold::owned!(
-                "the tool list names a nextCursor that is not a non-empty string"
+                "the tool list names a nextCursor that is not a string"
             ))),
         }
     }
