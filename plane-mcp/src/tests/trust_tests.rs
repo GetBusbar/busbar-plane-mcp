@@ -646,6 +646,12 @@ fn the_lazily_written_views_are_the_tree_views_bytes() {
             item("read", "drifted", Some(&digest("a"))),
         ],
         vec![
+            item("read", "approved", Some(&digest("a"))),
+            item("read", "new", None),
+            item("gone", "same", Some(&digest("a"))),
+            item("gone", "same", Some(&digest("c"))),
+        ],
+        vec![
             item("gone", "approved", Some(&digest("a"))),
             item("write", "new", None),
         ],

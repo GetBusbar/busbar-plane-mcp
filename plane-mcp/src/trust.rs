@@ -309,6 +309,11 @@ impl KernelItem<'_> {
 pub trait Items<'a> {
     /// A fresh pass over them.
     fn items(&self) -> impl Iterator<Item = KernelItem<'a>>;
+
+    /// The last item with this name; indexed readers may avoid a fresh pass.
+    fn held(&self, name: &str) -> Option<KernelItem<'a>> {
+        self.items().filter(|i| i.item == name).last()
+    }
 }
 
 impl<'a> Items<'a> for [KernelItem<'a>] {
@@ -365,7 +370,39 @@ pub struct Drift {
 
 /// The kernel's item for `name`: the last of a repeated name.
 fn held<'k>(items: &impl Items<'k>, name: &str) -> Option<KernelItem<'k>> {
-    items.items().filter(|i| i.item == name).last()
+    items.held(name)
+}
+
+/// One view's borrowed lookup table. Keep the source iterator for ordered lists: duplicate
+/// rows there remain distinct, while name lookups must use the last row, just as `held` did.
+/// The table is dropped after serialization; no names or digests are copied or retained.
+struct IndexedItems<'i, 'k, I> {
+    source: &'i I,
+    by_name: BTreeMap<&'k str, KernelItem<'k>>,
+}
+
+impl<'i, 'k, I: Items<'k>> IndexedItems<'i, 'k, I> {
+    fn new<O: Offers>(source: &'i I, sighting: &Sighting<O>) -> Self {
+        Self {
+            source,
+            // Without offered names, no helper performs a name lookup.
+            by_name: if observed(sighting) == 0 {
+                BTreeMap::new()
+            } else {
+                source.items().map(|i| (i.item, i)).collect()
+            },
+        }
+    }
+}
+
+impl<'k, I: Items<'k>> Items<'k> for IndexedItems<'_, 'k, I> {
+    fn items(&self) -> impl Iterator<Item = KernelItem<'k>> {
+        self.source.items()
+    }
+
+    fn held(&self, name: &str) -> Option<KernelItem<'k>> {
+        self.by_name.get(name).copied()
+    }
 }
 
 /// The tools a sighting offers (none unless it succeeded), in name order.
@@ -538,6 +575,7 @@ pub fn trust_view<'k, O: Offers>(
     sighting: &Sighting<O>,
     items: &impl Items<'k>,
 ) -> Vec<u8> {
+    let items = &IndexedItems::new(items, sighting);
     let mut capabilities: BTreeMap<&str, CapabilityView<'_>> = BTreeMap::new();
     for i in items.items() {
         let Some(digest) = i.approved else {
@@ -589,7 +627,11 @@ pub fn health_view<'k, O: Offers>(
     sighting: &Sighting<O>,
     items: &impl Items<'k>,
 ) -> Vec<u8> {
-    let derived = state(items, sighting);
+    let derived = if matches!(sighting, Sighting::Failed(_)) {
+        State::Error
+    } else {
+        state(&IndexedItems::new(items, sighting), sighting)
+    };
     crate::codec::json(&HealthView {
         name,
         state: derived.word(),
