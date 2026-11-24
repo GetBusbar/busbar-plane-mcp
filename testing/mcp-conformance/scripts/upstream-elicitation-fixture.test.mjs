@@ -1,23 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:net';
+import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 const fixture = fileURLToPath(new URL('../mcp-subject/diagnostic-upstream.mjs', import.meta.url));
 test('ordinary upstream MRTR accepts known and extra answers equivalently and reasks invalid answers', async () => {
-  const reservation = createServer();
-  reservation.listen(0, '127.0.0.1'); await once(reservation, 'listening');
-  const port = reservation.address().port;
-  await new Promise(resolve => reservation.close(resolve));
   const env = { ...process.env }; delete env.MCP_FIXTURE_TLS_CERT; delete env.MCP_FIXTURE_TLS_KEY;
-  const child = spawn(process.execPath, [fixture, String(port)], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [fixture, '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = once(child, 'close');
   try {
-    await Promise.race([once(child.stdout, 'data'), new Promise((_, reject) => {
-      const timer = setTimeout(() => reject(new Error('upstream did not start')), 3000); timer.unref();
-    })]);
+    const lines = createInterface({ input: child.stdout });
+    const [ready] = await Promise.race([
+      once(lines, 'line', { signal: AbortSignal.timeout(3000) }),
+      closed.then(([code]) => { throw new Error(`upstream exited during startup (${code})`); }),
+    ]);
+    const match = /^diagnostic upstream listening on 127\.0\.0\.1:([1-9]\d*)$/.exec(ready);
+    assert.ok(match, `unexpected upstream readiness line: ${ready}`);
+    const port = Number(match[1]);
     let id = 0;
     async function call(responses, name = 'input_required_result_elicitation') {
       const body = { jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: {},
