@@ -225,8 +225,8 @@ pub(crate) enum Arrival {
     Open {
         /// The request id.
         id: Value,
-        /// The revision the client asked for.
-        requested: Option<String>,
+        /// The negotiated Streamable HTTP revision.
+        revision: Revision,
     },
     /// A malformed opening message.
     Rejected(Refusal),
@@ -308,6 +308,30 @@ fn accepts_event_stream(accept: &str) -> bool {
     })
 }
 
+/// Required lifecycle parameters on a session transport. The envelope reader has already
+/// checked the types of supplied fields.
+fn initialize_version<'a>(value: &'a Value, id: &impl Serialize) -> Result<&'a str, Refusal> {
+    let missing = |name| Refusal {
+        status: STATUS_BAD_REQUEST,
+        id: Some(Raw::of(id)),
+        code: crate::codec::CODE_INVALID_PARAMS,
+        message: crate::cold::owned!("HTTP initialize requires `params.{name}`.").into(),
+        data: None,
+    };
+    for (path, name) in [
+        ("/params/capabilities", "capabilities"),
+        ("/params/clientInfo/name", "clientInfo.name"),
+        ("/params/clientInfo/version", "clientInfo.version"),
+    ] {
+        if json::pointer(value, path).is_none() {
+            return Err(missing(name));
+        }
+    }
+    json::pointer(value, "/params/protocolVersion")
+        .and_then(Value::as_str)
+        .ok_or_else(|| missing("protocolVersion"))
+}
+
 /// READ ONE ARRIVAL on the endpoint. The session and version are their corresponding MCP headers,
 /// `accept` holds the Accept field values, and `query` is the request's query string.
 pub(crate) fn arrive<'a>(
@@ -358,12 +382,36 @@ pub(crate) fn arrive<'a>(
             match (kind, body) {
                 (PostKind::Initialize, Some(value)) => {
                     match crate::tool_arrival::request(&crate::raw::Raw::of(value)) {
-                        Ok(crate::tool_arrival::Envelope::Request { id, .. }) => Arrival::Open {
-                            id: id.to_value(),
-                            requested: json::pointer(value, "/params/protocolVersion")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                        },
+                        Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
+                            if version.is_some_and(|header| Revision::parse(header).is_none()) {
+                                return Arrival::Rejected(Refusal {
+                                    status: STATUS_BAD_REQUEST,
+                                    id: Some(id),
+                                    code: crate::codec::CODE_UNSUPPORTED_PROTOCOL_VERSION,
+                                    message: "Unsupported MCP-Protocol-Version header.".into(),
+                                    data: None,
+                                });
+                            }
+                            match initialize_version(value, &id) {
+                                Ok(asked)
+                                    if Revision::parse(asked) == Some(Revision::R2024_11_05) =>
+                                {
+                                    // The pinned client fallback opens the legacy GET after a 400.
+                                    Arrival::Rejected(Refusal {
+                                        status: STATUS_BAD_REQUEST,
+                                        id: Some(id),
+                                        code: crate::codec::CODE_UNSUPPORTED_PROTOCOL_VERSION,
+                                        message: "2024-11-05 uses the event stream and its announced message address.".into(),
+                                        data: None,
+                                    })
+                                }
+                                Ok(asked) => Arrival::Open {
+                                    id: id.to_value(),
+                                    revision: revision::negotiate(Some(asked)),
+                                },
+                                Err(refusal) => Arrival::Rejected(refusal),
+                            }
+                        }
                         Ok(crate::tool_arrival::Envelope::Notification { .. }) => Arrival::Notice,
                         Err(refusal) => Arrival::Rejected(refusal),
                     }
@@ -466,6 +514,9 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
         Err(refusal) => return Step::Refuse(refusal),
     };
     if legacy && method == adapt::METHOD_INITIALIZE {
+        if let Err(refusal) = initialize_version(&value, &id) {
+            return Step::Refuse(refusal);
+        }
         return Step::Initialize {
             id,
             caps: initialize_caps(&value),

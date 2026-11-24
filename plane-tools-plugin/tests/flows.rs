@@ -2277,7 +2277,7 @@ fn negotiated_line_uses_the_carrier_revision_for_a_self_describing_calls_reply()
     everyone(&mut core, "alice");
     let node = core.node("node-a");
     let carrier = 7;
-    let init = br#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
+    let init = br#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"flow","version":"1"},"capabilities":{}}}"#;
     let opened = Flight::open(&mut core, &node, "alice", ROUTE_LINE, carrier, init).end(&mut core);
     assert_eq!(opened.json()["result"]["protocolVersion"], "2024-11-05");
 
@@ -2321,7 +2321,7 @@ fn a_negotiated_member_and_line_caller_keep_their_open_result_fields() {
         core.answers_looks = false;
         everyone(&mut core, "alice");
         let node = core.node("node-a");
-        let init = json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":revision}});
+        let init = json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":revision,"clientInfo":{"name":"flow","version":"1"},"capabilities":{}}});
         let opened = Flight::open(
             &mut core,
             &node,

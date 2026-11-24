@@ -16,7 +16,7 @@ use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, W
 use super::{wait, Call, Stage};
 use crate::answer::STATUS_ACCEPTED;
 use crate::raw::Raw;
-use crate::revision::{self, Revision};
+use crate::revision::Revision;
 use crate::sessions::{self, Arrival, Carriage, SessionRec, Step, Then};
 use crate::tool_arrival::Refusal;
 use crate::tool_tasks::Ops as _;
@@ -285,11 +285,11 @@ impl Mcp {
             }
             Arrival::Rejected(refusal) => call.refuse(out, &refusal)?,
             Arrival::Notice => call.direct(out, STATUS_ACCEPTED, &[])?,
-            Arrival::Open { id, requested } => {
+            Arrival::Open { id, revision } => {
                 let mut ses = Ses::new(h, call.wall_ns);
                 ses.opening = Some(Opening {
                     id: Raw::of(&id),
-                    revision: revision::negotiate(requested.as_deref()),
+                    revision,
                     legacy: None,
                     caps: value.as_ref().and_then(sessions::initialize_caps),
                 });
