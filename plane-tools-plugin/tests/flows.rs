@@ -1750,8 +1750,8 @@ fn a_member_listing_requires_its_own_notification_head_and_ignores_an_obsolete_e
         let target = TargetIn {
             attempt: 0,
             flags: p::TGT_SIGHT,
-            dialect: "",
-            model: "",
+            protocol: "",
+            member: "",
             base_path: "",
             upstream: "fs",
             provider: "",
