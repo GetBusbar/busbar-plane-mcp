@@ -1588,7 +1588,7 @@ pub(crate) fn plan_update(
             Some((m.key.as_str(), value))
         })
     };
-    let new_keys = accepted().filter(|(k, _)| !held.contains_key(*k)).count();
+    let new_keys = accepted().count();
     if held.len() + new_keys > MAX_TASK_ANSWERS {
         return Ok(Update::Refused(crate::cold::owned!(
             "this task already holds {} answer keys, the most one task retains. `inputResponses` may \
@@ -1604,15 +1604,17 @@ pub(crate) fn plan_update(
             )));
         }
     }
-    if accepted().next().is_none() {
-        return Ok(Update::Ack);
-    }
+    let complete = if new_keys == 0 {
+        // Older concurrent partial updates could leave every answer stored under a still-parked state.
+        if park.requests.is_empty() || task.open_asks().next().is_some() {
+            return Ok(Update::Ack);
+        }
+        true
+    } else {
+        task.open_asks()
+            .all(|(k, _)| given.iter().any(|m| m.key == *k))
+    };
     let id = task.id.as_str();
-    let complete = park
-        .requests
-        .iter()
-        .filter(|(k, _)| !held.contains_key(k.as_str()))
-        .all(|(k, _)| given.iter().any(|m| m.key == *k));
     o.pred_equals(format_args!("task/{id}"), &task.raw)?;
     let now_ms = now_ms.max(task.meta.created_ms).max(task.state.at_ms);
     if complete {
