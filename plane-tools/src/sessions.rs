@@ -384,7 +384,8 @@ pub(crate) fn arrive<'a>(
             };
             match (kind, body) {
                 (PostKind::Initialize, Some(value)) => {
-                    let request = crate::tool_arrival::request(&Raw::of(value));
+                    let written = Raw::of(value);
+                    let request = crate::tool_arrival::request(&written);
                     if repeated_version
                         || version.is_some_and(|header| Revision::parse(header).is_none())
                     {
