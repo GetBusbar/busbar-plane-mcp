@@ -177,3 +177,19 @@ fn a_value_given_as_format_arguments_is_the_value_given_as_bytes() {
         oracle(&[Op::Put("task/a".to_owned(), b"m1|7|d".to_vec(), 9)]).as_slice()
     );
 }
+
+#[test]
+fn borrowed_cas_values_do_not_grow_the_calls_key_buffer() {
+    let mut scratch = Vec::with_capacity(128);
+    let capacity = scratch.capacity();
+    let value = vec![b'x'; 12_490];
+    let mut writer = CommitWriter::new(&mut scratch);
+    writer
+        .pred_equals(format_args!("sev/test/head"), &value)
+        .unwrap();
+    writer
+        .put(format_args!("sev/test/head"), &value, 300)
+        .unwrap();
+    drop(writer);
+    assert_eq!(scratch.capacity(), capacity);
+}
