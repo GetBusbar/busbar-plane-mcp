@@ -29,8 +29,7 @@
 //! and `x02_no_connections_verb_is_served_core_owns_the_connection`, `plane-tools/src/tests/core_connections.rs`, and
 //! `plane-tools/src/tests/tools_grammar.rs` `per_user_connection_settings_never_degrade_to_shared_authorization`.
 //! The consent registration (issuer, endpoints, the token-exchange exclusion) is core's since the auth switchover
-//! and opaque to the plane: its HTTPS rule is proven through core's conversion at `tools_grammar.rs`
-//! `c11_a_connection_consent_registration_that_is_not_https_is_refused_by_core`.
+//! and opaque to the plane: its HTTPS rule is core's to prove.
 //! Here: [`c11_a_connection_registration_that_is_not_https_never_opens`],
 //! [`c11_b_no_connection_is_begun_through_the_plane`] and
 //! [`c11_c_the_caller_is_handed_core_s_connect_address_and_no_pkce_material`].
@@ -91,7 +90,6 @@ use busbar_plugin_abi::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Records, Reply, Writer,
 };
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
-use busbar_plugin_abi::vocab::route1;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
@@ -100,10 +98,6 @@ use busbar_ports::codec::plane::{
 };
 use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
 use busbar_ports::{FactRef, PortError};
-
-/// What core writes in `PlaneReq.auth` for a verified holder on a data route: the mask its caller class
-/// stands for (`route1::caller_mask`, the one class-to-mask rule; the plane states classes, never a mask).
-const HOLDER_MASK: u32 = route1::caller_mask(p::CALLER_HOLDER, 0);
 
 /// `describe::id`: the endpoint.
 const ROUTE_MCP: u32 = 2;
@@ -134,9 +128,7 @@ const CONFIG: &[u8] = br#"{"format": 2, "servers": {
 
 /// A registration bound to each caller's own upstream connection, as core hands it to the plane since the auth
 /// switchover: `{scheme}` is the MCP endpoint's scheme. The consent registration is core's `auth.connection`,
-/// opaque to the plane (it neither reads nor judges the issuer); its HTTPS rule is core's, proven through core's
-/// conversion at `plane-tools/src/tests/tools_grammar.rs`
-/// `c11_a_connection_consent_registration_that_is_not_https_is_refused_by_core`.
+/// opaque to the plane (it neither reads nor judges the issuer); its HTTPS rule is core's.
 fn connection_config(scheme: &str) -> Vec<u8> {
     let config = json!({"format": 2, "servers": {"web": {
         "core_upstream": true,
@@ -274,8 +266,6 @@ impl Told {
                 item.map(|(name, _)| name.to_owned()),
             )),
             PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
-            // A caller's upstream connection is core's: a plane that states CONNECT fails every case.
-            PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
             PlaneOut::UpNew { exchange, .. } => self.http_exchange = Some(exchange),
             PlaneOut::UpScope(scope) => self.scopes.push(scope.to_owned()),
             PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
@@ -293,9 +283,9 @@ impl Told {
             }
             PlaneOut::ExMsg { flags, bytes, .. } => self.sent.push((flags, bytes.to_vec())),
             PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
-            // Nor does it ask core for a credential, in the retired form (MINT) or its 1.6 successor
-            // (I_ISSUE_FOR_RESOURCE): the MCP plane issues nothing, so either fails every case.
-            PlaneOut::Mint { .. } => self.unserved.push("MINT"),
+            // A caller's upstream connection is core's (the plane only renders RF_CONNECT_URL), and the retired
+            // CONNECT and MINT no longer exist (the loader refuses them). The MCP plane issues no credential either:
+            // a plane that asks core to issue one (I_ISSUE_FOR_RESOURCE) fails every case.
             PlaneOut::IssueForResource { .. } => self.unserved.push("I_ISSUE_FOR_RESOURCE"),
             PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Work { .. } => self.unserved.push("WORK"),
@@ -693,7 +683,7 @@ impl Flight {
         let req = PlaneIn {
             route: ROUTE_MCP,
             flags: 0,
-            auth: HOLDER_MASK,
+            auth: p::CALLER_HOLDER,
             method: "POST",
             path: "/mcp",
             query: "",
@@ -983,8 +973,7 @@ fn c10_a_wildcard_caller_is_down_scoped_to_the_one_tool_it_called() {
 
 /// A connection-bound registration whose MCP endpoint is plain HTTP never opens; the same registration over
 /// HTTPS does. The issuer's half of the rule is core's since the auth switchover (the plane holds core's consent
-/// registration opaque and never reads its issuer): proven through core's conversion at
-/// `plane-tools/src/tests/tools_grammar.rs` `c11_a_connection_consent_registration_that_is_not_https_is_refused_by_core`.
+/// registration opaque and never reads its issuer).
 #[test]
 fn c11_a_connection_registration_that_is_not_https_never_opens() {
     let core = Core::new();
@@ -998,7 +987,7 @@ fn c11_a_connection_registration_that_is_not_https_never_opens() {
 }
 
 /// A caller's connection is begun only at core (its own `/auth/connect`, bound to the verified subject that
-/// visits it): none of the 1.5.5 `connections/*` verbs is a method of the plane any more, so no caller can begin,
+/// visits it): no `connections/*` verb is a method of the plane, so no caller can begin,
 /// complete or refresh a connection through the plane, and nothing is asked of core (a CONNECT the plane stated
 /// is an unserved intent and fails the flow).
 #[test]

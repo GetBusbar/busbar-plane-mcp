@@ -3,44 +3,15 @@
 
 //! ARCH-X02, the plane half of CONNECT-URL: core owns a caller's upstream connection. Core mints the consent
 //! address (`RF_CONNECT_URL`, after a REFUSAL `R_CONNECT_REQUIRED`) and serves it at its own `/auth/connect`, so
-//! the plane states no `CONNECT` and carries none of the 1.5.5 `connections/*` verbs. The audience is core's
+//! the plane states no `CONNECT`. The audience is core's
 //! word too (CC-53): a current-shape block that still states `canonical_uri` is settled into core's
 //! `routes.<id>.audience`, never left in the plane's bag for core to read by the plane's own word.
 
 use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
-use crate::adapt::{session_method, SessionMethod};
 use crate::migrate::settle;
 
-/// The five caller-connection verbs of 1.5.5.
-const CONNECTION_VERBS: [&str; 5] = [
-    "connections/authorize",
-    "connections/callback",
-    "connections/refresh",
-    "connections/revoke",
-    "connections/discover",
-];
-
 const AUDIENCE: &str = "https://gateway.example.com/mcp";
-
-/// No `connections/*` verb is a method of the plane: not in its vocabulary, not dispatched from a session.
-#[test]
-fn no_connections_verb_is_declared_any_more() {
-    for row in crate::tool_ops::METHODS {
-        assert!(
-            !row.method.starts_with("connections/"),
-            "{} is still a method of the plane",
-            row.method
-        );
-    }
-    for verb in CONNECTION_VERBS {
-        assert_eq!(
-            session_method(Some(verb), true),
-            SessionMethod::NotFound,
-            "{verb} is still dispatched from a session"
-        );
-    }
-}
 
 /// The normalized config a settled bag is written back as.
 fn written(bag: &[u8]) -> Value {

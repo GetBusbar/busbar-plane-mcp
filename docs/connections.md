@@ -52,9 +52,9 @@ login begins, so a link passed to someone else never binds their upstream accoun
 the caller. When the upstream redirects back, Busbar stores the grant, and the caller
 retries the call.
 
-The 1.5.5 `connections/authorize`, `connections/callback`, `connections/refresh`,
-`connections/revoke` and `connections/discover` methods are no longer served: they
-answer `-32601` (method not found). Consent binds to the verified caller at Busbar's
+The plane serves no `connections/authorize`, `connections/callback`, `connections/refresh`,
+`connections/revoke` or `connections/discover` method: each answers `-32601` (method
+not found). Consent binds to the verified caller at Busbar's
 own address instead of to a code a client relays, and refresh happens on use.
 
 Normal `tools/list` remains grant-filtered. Calls are partitioned by the verified

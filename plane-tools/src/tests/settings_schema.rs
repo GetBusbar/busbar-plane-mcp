@@ -62,17 +62,18 @@ fn raw_resource_does_not_become_a_plane_lifecycle_field() {
     let lifecycle = schema_at("#/$defs/server");
     let registration = server();
     assert!(accepts(&lifecycle, &registration));
-    assert!(
-        crate::migrate::settle(&json::to_vec(&json!({"example": registration})).unwrap()).is_ok()
-    );
+    assert!(crate::migrate::settle(
+        &json::to_vec(&json!({"format": 2, "servers": {"example": registration}})).unwrap()
+    )
+    .is_ok());
     for resource in [json!(null), json!("team/models")] {
         let mut registration = server();
         registration["resource"] = resource;
         assert!(!accepts(&lifecycle, &registration));
-        assert!(
-            crate::migrate::settle(&json::to_vec(&json!({"example": registration})).unwrap())
-                .is_err()
-        );
+        assert!(crate::migrate::settle(
+            &json::to_vec(&json!({"format": 2, "servers": {"example": registration}})).unwrap()
+        )
+        .is_err());
     }
 }
 

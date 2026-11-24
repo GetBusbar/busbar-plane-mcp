@@ -10,18 +10,14 @@ pub(crate) fn everyone(_: &str, _: &str) -> bool {
 
 /// The operator trust verbs, the sighting and the hiding of quarantined tools.
 mod admin_tests;
-/// One root term: the adopted `mcp:` root and its audience as core's route binding.
-mod adopts_mcp_root;
 /// MCP Apps: published ui:// URIs, the relayed read, the rewritten replies.
 mod apps_flow_tests;
 /// A stdio member's own requests while a call is outstanding (C-MCP-CHANNEL).
 mod child_tests;
 /// The operation lists a COMMIT was once written from: the commit-writer tests' oracle input.
 pub(crate) mod commit_ops;
-/// Core owns caller connections and the route audience (ARCH-X02): no `connections/*` verb, the settled audience.
+/// Core owns caller connections and the route audience (ARCH-X02): the settled audience.
 mod core_connections;
-/// Legacy settings pass through the real core migration before plane policy is read.
-pub(crate) mod core_migration;
 /// The declared describe tables and the diagnostics catalog file.
 mod describe_tests;
 /// The stdio client leg against busbar's method inventory (`tests/method_inventory.rs`).

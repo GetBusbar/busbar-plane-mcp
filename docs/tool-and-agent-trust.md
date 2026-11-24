@@ -183,10 +183,8 @@ keep an agent refused longer, never serve one sooner.
 - **The `5s` default** gives each plane instance up to five seconds to reuse a successful
   HTTP verification. Concurrent MCP calls can each fetch when that observation expires.
 - **A larger value is an explicit security downgrade.** It widens the window in which a rug-pulled
-  tool can be dispatched before the next call re-verifies. The first-boot migration carries an old
-  MCP `refresh_ttl:` value over to `verify_ttl:` unchanged and warns loudly that its meaning changed
-  from a background cadence (old default `6h`) to a request-path staleness bound — a `6h` value that
-  was a fine sweep cadence is a six-hour drift-serving window as a `verify_ttl`.
+  tool can be dispatched before the next call re-verifies: a `6h` value is a six-hour drift-serving
+  window.
 
 ---
 

@@ -88,7 +88,7 @@ pub enum McpPinMechanism {
     /// trust-on-first-use: the key is the operator's, written before the first contact.
     CertSpki,
     /// A client-certificate-authenticated (mutual TLS) binding: the far end's key is pinned as under
-    /// `cert_spki`, and busbar presents the registration's `client_identity:` in the handshake.
+    /// `cert_spki`, and busbar presents the registration's `tls.client_identity:` in the handshake.
     /// The operator's config word for it is fixed by the explicit rename below.
     #[serde(rename = "mtls")]
     ClientCertBinding,
@@ -120,50 +120,20 @@ pub struct ServerPinCfg {
     /// Which root this is. REQUIa pin whose mechanism is inferred is a pin whose meaning
     /// changes when the code that infers it changes.
     pub mechanism: McpPinMechanism,
-    /// The operator-supplied material. Under `cert_spki` and `mtls`, the far end's key pin: the
-    /// SHA-256 of its certificate's SubjectPublicKeyInfo in standard base64
-    /// (`busbar_contract::transport::trust::key_pin`'s spelling, the string the connector compares
-    /// the observed key against). Under `local_program`, exactly the configured absolute command
+    /// The operator-supplied material. Under `local_program`, exactly the configured absolute command
     /// path (not a digest); the host verifies launch custody, not executable bytes. Under
-    /// `pinned_pubkey`, a manifest issuer's public key. Absent only for `unpinned`.
+    /// `pinned_pubkey`, a manifest issuer's public key. Never under `cert_spki` or `mtls`: the far end's
+    /// key pin is core's `tls.pin_spki`, and a `key` written there is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
 }
 
-/// `tools.<server>.client_identity` — THE CERTIFICATE BUSBAR PRESENTS to this server's endpoint.
-///
-/// A SIBLING of `pin:`, not a field inside it: `pin:` says how busbar knows the server is the one
-/// the operator meant, this says how the server knows the connection is busbar's. The host reads
-/// it as the unchanged sibling of the http need's structured TLS selector
-/// ([`crate::statement::TLS_FROM`]), resolves both
-/// references once, and the connector presents the certificate on every connection to the server.
-///
-/// Both fields are SECRET REFERENCES (`{env: ..}`, `{file: ..}` or a `kind: secret` module), the
-/// spelling busbar's own inbound `tls:` uses: there is no way to write PEM bytes here, so a private
-/// key never sits in a config dump, a `--validate` output or an admin read.
-///
-/// Consumer configuration retains opaque secret custody and cannot be serialized.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClientIdentityCfg {
-    /// PEM certificate chain busbar presents, leaf first.
-    pub cert: busbar_contract::secret_ref::SecretRef,
-    /// PEM private key for `cert:` (PKCS#8, PKCS#1 or SEC1).
-    pub key: busbar_contract::secret_ref::SecretRef,
-}
-
-/// `Eq` is asserted rather than derived because [`busbar_contract::secret_ref::SecretRef`] derives
-/// only `PartialEq`; every field compares structurally and none is a float, and the registration
-/// this rides in must be comparable so a config apply can be recognised as a no-op.
-impl Eq for ClientIdentityCfg {}
-
 /// `tools.<server>.tls` — this HTTPS member's TLS identity, in core's upstream grammar
 /// (`upstreams.<name>.tls`, docs/configuration.md): `pin_spki`, `trust` and `client_identity`.
 ///
-/// Core owns these values: the migrator hands them to core exactly as written and core judges them
-/// (each pin a SHA-256 SubjectPublicKeyInfo digest, any match passing on top of chain, name and
-/// validity verification; `trust` an operator CA for this upstream only). `ca_cert_pem` is the
-/// 1.5.x spelling of `trust`, moved there by the migrator; writing both is refused.
+/// Core owns these values and judges them (each pin a SHA-256 SubjectPublicKeyInfo digest, any match
+/// passing on top of chain, name and validity verification; `trust` an operator CA for this upstream
+/// only).
 ///
 /// Consumer configuration retains opaque secret custody and cannot be serialized.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -177,9 +147,6 @@ pub struct McpTlsCfg {
     /// Public certificates, never a private key or secret ref.
     #[serde(default)]
     pub trust: Option<String>,
-    /// The 1.5.x spelling of [`Self::trust`]; the migrator moves it to core's `tls.trust`.
-    #[serde(default)]
-    pub ca_cert_pem: Option<String>,
     /// busbar's client certificate (PEM chain and key, one secret reference; core's
     /// `tls.client_identity`).
     #[serde(default)]
@@ -187,10 +154,10 @@ pub struct McpTlsCfg {
 }
 
 impl McpTlsCfg {
-    /// The PEM bundle trusted for this member, whichever spelling wrote it.
+    /// The PEM bundle trusted for this member.
     #[must_use]
     pub fn trust_pem(&self) -> Option<&str> {
-        self.trust.as_deref().or(self.ca_cert_pem.as_deref())
+        self.trust.as_deref()
     }
 
     /// Whether busbar presents a client certificate from this block.
@@ -547,11 +514,6 @@ pub struct McpServerDefCfg {
     pub cwd: Option<String>,
     /// The out-of-band trust root. Required, even when `unpinned`.
     pub pin: ServerPinCfg,
-    /// busbar's client certificate for this server ([`ClientIdentityCfg`]). REQUIRED under
-    /// `pin.mechanism: mtls`, optional under the other mechanisms, refused on an `http://` url and
-    /// on `transport: stdio` (neither has a TLS handshake to present it in).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_identity: Option<ClientIdentityCfg>,
     /// This HTTPS member's TLS identity in core's grammar ([`McpTlsCfg`]: key pins, an operator CA,
     /// a client certificate). Core judges and enforces it; name, validity and chain verification
     /// always run. Refused for plaintext HTTP and stdio.
@@ -600,7 +562,7 @@ pub struct McpServerDefCfg {
     /// Hooks attached to this server by bare name; adds to the section-level `tools.hooks:`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<String>,
-    /// Set by `open`'s conversion: this entry's url, tls, client identity, program and credentials are core's
+    /// Core owns this entry's connection: its url, tls, client identity, program and credentials are core's
     /// `upstreams:` config (`CORE_CFG(UPSTREAM)`), so the plane neither holds nor validates them.
     #[serde(default)]
     pub core_upstream: bool,
@@ -710,18 +672,6 @@ impl<'de> Deserialize<'de> for ToolsCfg {
         D: serde::Deserializer<'de>,
     {
         read_section(deserializer, false)
-    }
-}
-
-/// The older authored section is checked before the migration adds core's ownership marker.
-pub(crate) struct LegacyToolsCfg(pub ToolsCfg);
-
-impl<'de> Deserialize<'de> for LegacyToolsCfg {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        read_section(deserializer, true).map(Self)
     }
 }
 
@@ -883,12 +833,6 @@ fn validate_endpoint(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
              `transport: stdio` makes none. A child process's credential belongs in `env:`."
         ));
     }
-    if def.client_identity.is_some() {
-        return Err(format!(
-            "{at}: `client_identity:` is a TLS client certificate, and `transport: stdio` makes no \
-             handshake to present it in. Drop it."
-        ));
-    }
     Ok(())
 }
 
@@ -907,18 +851,14 @@ fn validate_tls(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
             "{at}: `tls:` requires an `https://` endpoint; a plaintext connection cannot use CA certificates"
         ));
     }
-    if tls.trust.is_some() && tls.ca_cert_pem.is_some() {
+    if tls
+        .trust
+        .as_deref()
+        .is_some_and(|pem| pem.trim().is_empty())
+    {
         return Err(format!(
-            "{at}: `tls.trust:` and `tls.ca_cert_pem:` both name this server's trusted CA; \
-             `ca_cert_pem` is the 1.5.x spelling of `trust`. Write it once, as `tls.trust:`."
+            "{at}: `tls.trust:` must be a nonempty PEM certificate bundle"
         ));
-    }
-    for (field, pem) in [("trust", &tls.trust), ("ca_cert_pem", &tls.ca_cert_pem)] {
-        if pem.as_deref().is_some_and(|pem| pem.trim().is_empty()) {
-            return Err(format!(
-                "{at}: `tls.{field}:` must be a nonempty PEM certificate bundle"
-            ));
-        }
     }
     for (i, pin) in tls.pin_spki.iter().enumerate() {
         if !spki_digest(pin) {
@@ -928,24 +868,6 @@ fn validate_tls(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
                  `sha256:`"
             ));
         }
-    }
-    if !tls.pin_spki.is_empty()
-        && def.pin.key.is_some()
-        && matches!(
-            def.pin.mechanism,
-            McpPinMechanism::CertSpki | McpPinMechanism::ClientCertBinding
-        )
-    {
-        return Err(format!(
-            "{at}: the far end's key is pinned twice, as `pin.key:` and as `tls.pin_spki:`; \
-             write it once, in `tls.pin_spki:` (core's pin), and keep only `pin.mechanism:`."
-        ));
-    }
-    if tls.presents_identity() && def.client_identity.is_some() {
-        return Err(format!(
-            "{at}: busbar's client certificate is written twice, as `client_identity:` and as \
-             `tls.client_identity:`; write it once, as `tls.client_identity:`."
-        ));
     }
     if tls.trust_pem().is_none() && tls.pin_spki.is_empty() && !tls.presents_identity() {
         return Err(format!(
@@ -967,26 +889,20 @@ fn spki_digest(text: &str) -> bool {
     busbar_contract::transport::trust::canonical_key_pin(text).is_ok()
 }
 
-/// THE CLIENT IDENTITY, matched against the pin's mechanism and the url's scheme.
+/// THE CLIENT IDENTITY, matched against the pin's mechanism.
 ///
 /// `mtls` means the server is served behind mutual TLS: a registration that says so and names no
 /// certificate is refused at the server's handshake (`CertificateRequired`), on the first call,
-/// rather than here where the operator is. And a client certificate is a TLS-handshake object:
-/// over `http://` there is no handshake to present it in, so one written there would read as a
-/// protection that is not applied.
+/// rather than here where the operator is. Where there is no handshake to present one in (`http://`,
+/// stdio), `validate_tls` refuses the `tls:` block that would carry it.
 fn validate_client_identity(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
-    let presents =
-        def.client_identity.is_some() || def.tls.as_ref().is_some_and(McpTlsCfg::presents_identity);
+    let presents = def.tls.as_ref().is_some_and(McpTlsCfg::presents_identity);
     if def.pin.mechanism == McpPinMechanism::ClientCertBinding && !presents {
         return Err(format!(
-            "{at}: `pin.mechanism: mtls` needs `tls.client_identity:`, a single secret reference \
-             to the PEM certificate chain and private key presented to this server."
-        ));
-    }
-    if def.client_identity.is_some() && def.url.starts_with("http://") {
-        return Err(format!(
-            "{at}: `client_identity:` is a TLS client certificate and `url:` is `http://`, which \
-             has no handshake to present it in. Name an `https://` endpoint, or drop the identity."
+            "{at}: `pin.mechanism: mtls` needs `tls.client_identity:` — one reference to the PEM \
+             chain and private key busbar PRESENTS to this server. `mtls` means the server is served \
+             behind mutual TLS, and a client with nothing to present is refused at the handshake \
+             with `CertificateRequired`, not at the pin."
         ));
     }
     Ok(())
@@ -1165,6 +1081,20 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
 
     if def.pin.mechanism == McpPinMechanism::PinnedPubkey {
         return Err(format!("{at}: `pinned_pubkey` authenticates nothing in this build because no MCP manifest signature is verified; use `cert_spki` or `mtls` to authenticate the far end"));
+    }
+    // The far end's key pin is core's `tls.pin_spki`: a `pin.key` beside `cert_spki`/`mtls` would read as a pin
+    // that nothing compares, so it is refused rather than ignored.
+    if def.pin.key.is_some()
+        && matches!(
+            def.pin.mechanism,
+            McpPinMechanism::CertSpki | McpPinMechanism::ClientCertBinding
+        )
+    {
+        return Err(format!(
+            "{at}: `pin.key:` is not read under `pin.mechanism: {}`; the far end's key is pinned by \
+             core, in `tls.pin_spki:`. Keep only `pin.mechanism:` here.",
+            def.pin.mechanism.token()
+        ));
     }
 
     if !def.is_core_upstream() {

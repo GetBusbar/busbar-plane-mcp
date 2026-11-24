@@ -5,7 +5,7 @@
 //! the token exchange, refresh, revocation) and serves the consent itself at its own `/auth/connect`. When a
 //! caller-mode binding holds no connection for the verified caller, core fails the exchange with `P_ERROR`
 //! carrying `REFUSAL R_CONNECT_REQUIRED`, and, when core mints an address, `RF_CONNECT_URL` where that caller consents.
-//! The plane states no `CONNECT` and serves none of the 1.5.5 `connections/*` verbs; it reads the address here
+//! The plane states no `CONNECT` and serves no `connections/*` verb; it reads the address here
 //! and hands it to the caller as is (MCP 2025-11-25 URL-mode elicitation, `-32042`). It never parses, rewrites,
 //! stores or logs it.
 

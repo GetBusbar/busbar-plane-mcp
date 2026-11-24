@@ -44,7 +44,7 @@ fn locked_example() -> Value {
         "hooks": ["tool-sanitizer"],
         "filesystem": {
             "url": "https://tools.internal/fs",
-            "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+            "pin": { "mechanism": "cert_spki" },
             "tools_allow": { "read_file": {} },
             "upstream_credentials": "own",
             "hooks": ["tool-sanitizer", "dispatch-order"]
@@ -60,7 +60,7 @@ fn the_locked_section_shape_parses_into_the_values_it_declares() {
     let fs = &cfg.servers["filesystem"];
     assert_eq!(fs.url, "https://tools.internal/fs");
     assert_eq!(fs.pin.mechanism.token(), "cert_spki");
-    assert_eq!(fs.pin.key.as_deref(), Some("sha256/PIN=="));
+    assert_eq!(fs.pin.key, None);
 
     assert!(fs.tools_allow.contains_key("read_file"));
     assert_eq!(fs.tools_allow["read_file"].schema_hash, None);
@@ -301,47 +301,8 @@ fn publish_as_is_the_published_name_and_the_namespaced_default_is_then_gone() {
     assert_eq!(all[0].tool, "greet");
 }
 
-fn exchanged_published_name(published: &str) -> Value {
-    json!({
-        "fs": {
-            "url": "https://tools.example/fs",
-            "pin": { "mechanism": "unpinned" },
-            "aud": "https://tools.example/fs",
-            "token_exchange": {
-                "token_url": "https://as.example/token",
-                "subject_token": {"module": "fixture-env-source", "settings": {"name": "SUBJECT"}}
-            },
-            "tools_allow": {
-                "read_file": { "schema_hash": "sha256:approved", "publish_as": published }
-            }
-        }
-    })
-}
-
-#[test]
-fn an_exchanged_published_name_must_be_one_oauth_scope_token() {
-    for published in [
-        "read admin",
-        "read\tadmin",
-        "read\nadmin",
-        "read\radmin",
-        "read\"admin",
-        "read\\admin",
-        "read\u{7f}admin",
-        "read\0admin",
-        "readéadmin",
-    ] {
-        let section = exchanged_published_name(published);
-        let err = legacy_grammar(section.clone())
-            .expect_err("one MCP grant must not become multiple or malformed OAuth scopes");
-        assert!(err.contains("tools.fs"), "{err}");
-        assert!(err.contains("tools_allow.read_file.publish_as"), "{err}");
-        assert!(err.contains("scope token"), "{err}");
-        assert_eq!(legacy_door_validate(&section).unwrap_err(), err);
-    }
-}
-
-/// Core's scope marker has the same wire-name constraint as a legacy registration.
+/// A core-bound exchanged registration's published name is one RFC 6749 scope token: core asks for it
+/// byte for byte, so a name that would expand into malformed or multiple scopes is refused.
 #[test]
 fn core_scoped_requests_refuse_a_published_name_that_expands_the_grant() {
     for published in [
@@ -386,27 +347,17 @@ fn core_exchanged_published_name(published: Option<&str>) -> Value {
 }
 
 /// A legal RFC 6749 scope token is published and asked for byte for byte, and the namespaced
-/// default is one scope token too.
-///
-/// Through core's one-time conversion of a 1.5.5 section, the published name and the caller's
-/// down-scope keep their bytes; the 1.5.5 `schema_hash` does not reach the plane (busbar-migrate
-/// `migrate_1_6.rs` `carry_item_approvals`: at this unpinned registration 1.5.5 approved nothing,
-/// so the digest is removed and filed nowhere), so the door's own fetch asks for no tool there.
-/// The door's own scope bytes are proven over the registration as core hands it, digest in place.
+/// default is one scope token too: the door's own scope bytes and the caller's down-scope keep the
+/// published name's bytes.
 #[test]
 fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
     for published in ["read:admin", "!#[]~", "read%20admin"] {
-        let cfg = legacy_door_validate(&exchanged_published_name(published))
-            .expect("RFC 6749 punctuation remains legal in a scope token");
+        let cfg = door_validate(&core_exchanged_published_name(Some(published)))
+            .expect("RFC 6749 punctuation remains legal in a core-bound scope token");
         assert_eq!(published_names(&cfg), vec![published.to_string()]);
         assert_eq!(
-            cfg.servers["fs"].tools_allow["read_file"].schema_hash, None,
-            "core's conversion files no 1.5.5 digest at an unpinned registration"
-        );
-        assert_eq!(
             crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
-            "",
-            "an unpinned 1.5.5 registration approved nothing, so the door asks for no tool"
+            published
         );
         let catalogue = crate::catalogue::Catalogue::build(1, &cfg);
         for wildcard in [false, true] {
@@ -421,21 +372,7 @@ fn exchanged_scope_tokens_preserve_the_published_name_bytes_and_default() {
                 published
             );
         }
-
-        let cfg = door_validate(&core_exchanged_published_name(Some(published)))
-            .expect("RFC 6749 punctuation remains legal in a core-bound scope token");
-        assert_eq!(published_names(&cfg), vec![published.to_string()]);
-        assert_eq!(
-            crate::tool_scope::registration_scope_text("fs", &cfg.servers["fs"]),
-            published
-        );
     }
-    let mut section = exchanged_published_name("unused");
-    section["fs"]["tools_allow"]["read_file"] = json!({"schema_hash": "sha256:approved"});
-    let cfg =
-        legacy_door_validate(&section).expect("the namespaced default remains one scope token");
-    assert_eq!(published_names(&cfg), vec!["fs_read_file".to_string()]);
-
     let cfg = door_validate(&core_exchanged_published_name(None))
         .expect("the namespaced default remains one core-bound scope token");
     assert_eq!(published_names(&cfg), vec!["fs_read_file".to_string()]);
@@ -450,19 +387,15 @@ fn an_exchanged_default_name_cannot_hide_a_scope_separator() {
     for (server, tool) in [("fs", "read admin"), ("bad server", "read_file")] {
         let section = json!({
             server: {
-                "url": "https://tools.example/fs",
-            "pin": { "mechanism": "unpinned" },
-                "aud": "https://tools.example/fs",
-                "token_exchange": {
-                    "token_url": "https://as.example/token",
-                    "subject_token": {"module": "fixture-env-source", "settings": {"name": "SUBJECT"}}
-                },
+                "core_upstream": true,
+                "exchanges_token": true,
+                "pin": { "mechanism": "unpinned" },
                 "tools_allow": { tool: { "schema_hash": "sha256:approved" } }
             }
         });
-        let err = legacy_grammar(section.clone())
+        let err = grammar(section.clone())
             .expect_err("the server and tool identity rules already refuse embedded spaces");
-        assert_eq!(legacy_door_validate(&section).unwrap_err(), err);
+        assert_eq!(door_validate(&section).unwrap_err(), err);
     }
 }
 
@@ -475,12 +408,12 @@ fn ordinary_published_names_keep_their_non_oauth_spelling() {
         "read\\admin",
         "readéadmin",
     ] {
-        let mut section = exchanged_published_name(published);
-        section["fs"]
-            .as_object_mut()
-            .unwrap()
-            .remove(&"token_exchange");
-        let cfg = legacy_door_validate(&section)
+        let section = json!({"fs": {
+            "core_upstream": true,
+            "pin": {"mechanism": "unpinned"},
+            "tools_allow": {"read_file": {"schema_hash": "sha256:approved", "publish_as": published}}
+        }});
+        let cfg = door_validate(&section)
             .expect("an ordinary MCP published name need not be an OAuth scope token");
         assert_eq!(published_names(&cfg), vec![published.to_string()]);
     }
@@ -608,7 +541,7 @@ fn every_ask_list_is_validated_and_the_three_legal_methods_still_parse() {
     let cfg = grammar(json!({
         "filesystem": {
             "url": "https://tools.internal/fs",
-            "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+            "pin": { "mechanism": "cert_spki" },
             "prompts_allow": {
                 "summarise": {
                     "template": "hi",
@@ -635,7 +568,7 @@ fn a_servers_timeout_bounds_the_doors_own_fetches_and_the_kernel_owns_its_judgem
     let server = |extra: Value| {
         let mut s = json!({
             "url": "https://tools.internal/fs",
-            "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+            "pin": { "mechanism": "cert_spki" },
             "tools_allow": { "read_file": {} },
         });
         if let (Some(s), Some(extra)) = (s.as_object_mut(), extra.as_object()) {
@@ -754,12 +687,10 @@ fn distinct_capability_names_across_families_still_validate() {
 /// and names nothing to present is refused at boot, not at the server's handshake.
 #[test]
 fn mtls_without_a_client_identity_is_refused_and_with_one_reads() {
-    let identity = json!({
-        "cert": {"module": "fixture-env-source", "settings": {"name": "MCP_CLIENT_CERT"}},
-        "key": {"module": "fixture-env-source", "settings": {"name": "MCP_CLIENT_KEY"}}
-    });
+    let identity =
+        json!({"module": "fixture-file-source", "settings": {"path": "/run/client.pem"}});
     let bare = json!({
-        "fs": { "url": "https://fs/", "pin": { "mechanism": "mtls", "key": "AAAA" } }
+        "fs": { "url": "https://fs/", "pin": { "mechanism": "mtls" } }
     });
     let err = grammar(bare).expect_err("mtls with nothing to present");
     assert!(
@@ -770,104 +701,70 @@ fn mtls_without_a_client_identity_is_refused_and_with_one_reads() {
     let cfg = grammar(json!({
         "fs": {
             "url": "https://fs/",
-            "pin": { "mechanism": "mtls", "key": "AAAA" },
-            "client_identity": identity
+            "pin": { "mechanism": "mtls" },
+            "tls": { "client_identity": identity }
         }
     }))
     .expect("mtls with an identity reads");
     assert!(
-        cfg.servers["fs"].client_identity.is_some(),
+        cfg.servers["fs"]
+            .tls
+            .as_ref()
+            .is_some_and(super::McpTlsCfg::presents_identity),
         "the identity is read"
     );
 
     grammar(json!({
         "fs": {
             "url": "https://fs/",
-            "pin": { "mechanism": "cert_spki", "key": "AAAA" },
-            "client_identity": identity
+            "pin": { "mechanism": "cert_spki" },
+            "tls": { "client_identity": identity }
         }
     }))
     .expect("an identity beside a cert_spki pin reads");
 }
 
-/// A client certificate is a TLS-handshake object: refused where there is no handshake, on
-/// an `http://` url and on `transport: stdio`.
-#[test]
-fn a_client_identity_with_no_handshake_to_present_it_in_is_refused() {
-    let identity = json!({ "cert": {"module": "fixture-env-source", "settings": {"name": "C"}}, "key": {"module": "fixture-env-source", "settings": {"name": "K"}} });
-    let err = grammar(json!({
-        "fs": {
-            "url": "http://fs.internal/",
-            "pin": { "mechanism": "unpinned" },
-            "client_identity": identity
-        }
-    }))
-    .expect_err("an identity over plaintext");
-    assert!(err.contains("`url:` is `http://`"), "{err}");
-    let err = grammar(json!({
-        "s": {
-            "pin": { "mechanism": "unpinned" },
-            "transport": "stdio",
-            "command": ABS_PROGRAM,
-            "client_identity": identity
-        }
-    }))
-    .expect_err("an identity on a pipe");
-    assert!(
-        err.contains("`transport: stdio` makes no handshake"),
-        "{err}"
-    );
-}
-
 /// The typed grammar preserves public CA material; the host's operator-CA parser owns PEM/DER
-/// validation before publication. Client identity remains the existing sibling object.
+/// validation before publication.
 #[test]
-fn a_member_tls_bundle_keeps_public_material_and_legacy_client_identity_separate() {
+fn a_member_tls_bundle_keeps_its_public_material() {
     let public_material =
         "-----BEGIN CERTIFICATE-----\nopaque to the typed grammar\n-----END CERTIFICATE-----";
-    let identity = json!({"cert": {"module": "fixture-env-source", "settings": {"name": "C"}}, "key": {"module": "fixture-env-source", "settings": {"name": "K"}}});
+    let identity =
+        json!({"module": "fixture-file-source", "settings": {"path": "/run/client.pem"}});
     for (mechanism, with_identity) in [("cert_spki", false), ("mtls", true)] {
         let mut server = json!({
             "url": "https://fs.internal/",
-            "pin": {"mechanism": mechanism, "key": "AAAA"},
-            "tls": {"ca_cert_pem": public_material}
+            "pin": {"mechanism": mechanism},
+            "tls": {"trust": public_material}
         });
         if with_identity {
-            server["client_identity"] = identity.clone();
+            server["tls"]["client_identity"] = identity.clone();
         }
         let cfg = grammar(json!({"fs": server})).expect("the TLS config shape reads");
-        let def = &cfg.servers["fs"];
-        let tls = def.tls.as_ref().unwrap();
-        assert_eq!(tls.ca_cert_pem.as_deref(), Some(public_material));
+        let tls = cfg.servers["fs"].tls.as_ref().unwrap();
+        assert_eq!(tls.trust.as_deref(), Some(public_material));
         assert_eq!(tls.trust_pem(), Some(public_material));
-        assert_eq!(def.client_identity.is_some(), with_identity);
-        assert!(!tls.presents_identity());
+        assert_eq!(tls.presents_identity(), with_identity);
     }
-    let old = grammar(json!({"fs": {
-        "url": "https://fs.internal/",
-        "pin": {"mechanism": "mtls", "key": "AAAA"},
-        "client_identity": identity
-    }}))
-    .expect("existing identity-only config stays valid");
-    assert!(old.servers["fs"].tls.is_none());
-    assert!(old.servers["fs"].client_identity.is_some());
 }
 
 #[test]
 fn member_tls_refuses_empty_wrong_shape_and_nested_identity_spellings() {
     for tls in [
         json!({}),
-        json!({"ca_cert_pem": ""}),
-        json!({"ca_cert_pem": " \n\t"}),
-        json!({"ca_cert_pem": {"module": "fixture-file-source", "settings": {"path": "/run/ca.pem"}}}),
-        json!({"ca_cert_pem": 42}),
-        json!({"ca_cert_pem": "public CA", "client_identity": {"cert": {"module": "fixture-env-source", "settings": {"name": "C"}}, "key": {"module": "fixture-env-source", "settings": {"name": "K"}}}}),
-        json!({"ca_cert_pem": "public CA", "unknown": true}),
+        json!({"trust": ""}),
+        json!({"trust": " \n\t"}),
+        json!({"trust": {"module": "fixture-file-source", "settings": {"path": "/run/ca.pem"}}}),
+        json!({"trust": 42}),
+        json!({"trust": "public CA", "client_identity": {"cert": {"module": "fixture-env-source", "settings": {"name": "C"}}, "key": {"module": "fixture-env-source", "settings": {"name": "K"}}}}),
+        json!({"trust": "public CA", "unknown": true}),
+        json!({"ca_cert_pem": "public CA"}),
     ] {
         assert!(
             grammar(json!({"fs": {
                 "url": "https://fs.internal/",
-                "pin": {"mechanism": "cert_spki", "key": "AAAA"},
+                "pin": {"mechanism": "cert_spki"},
                 "tls": tls
             }}))
             .is_err(),
@@ -878,9 +775,13 @@ fn member_tls_refuses_empty_wrong_shape_and_nested_identity_spellings() {
 
 #[test]
 fn member_tls_is_refused_without_a_secured_network_handshake() {
+    let identity =
+        json!({"module": "fixture-file-source", "settings": {"path": "/run/client.pem"}});
     for server in [
-        json!({"url": "http://fs.internal/", "pin": {"mechanism": "unpinned"}, "tls": {"ca_cert_pem": "public CA"}}),
-        json!({"transport": "stdio", "command": ABS_PROGRAM, "pin": {"mechanism": "unpinned"}, "tls": {"ca_cert_pem": "public CA"}}),
+        json!({"url": "http://fs.internal/", "pin": {"mechanism": "unpinned"}, "tls": {"trust": "public CA"}}),
+        json!({"transport": "stdio", "command": ABS_PROGRAM, "pin": {"mechanism": "unpinned"}, "tls": {"trust": "public CA"}}),
+        json!({"url": "http://fs.internal/", "pin": {"mechanism": "unpinned"}, "tls": {"client_identity": identity}}),
+        json!({"transport": "stdio", "command": ABS_PROGRAM, "pin": {"mechanism": "unpinned"}, "tls": {"client_identity": identity}}),
     ] {
         let err = grammar(json!({"fs": server})).expect_err("TLS cannot be silently ignored");
         assert!(err.contains("`tls:`"), "{err}");
@@ -918,14 +819,13 @@ fn a_registration_in_cores_tls_grammar_reads() {
     .unwrap_or_else(|e| panic!("mtls presenting core's tls.client_identity reads: {e}"));
 }
 
-/// MCP-CORE-TLS: core's grammar is held as strictly as core holds it. A pin that names no digest, a CA or a
-/// key pin or a client certificate written twice (1.5.x spelling and core's), and an empty block are refused.
+/// MCP-CORE-TLS: core's grammar is held as strictly as core holds it. A pin that names no digest, a key
+/// written as `pin.key` (the far end's key is core's `tls.pin_spki`), a CA or a client certificate in a
+/// spelling core does not read, and an empty block are refused.
 #[test]
-fn cores_tls_grammar_refuses_bad_pins_and_double_spellings() {
+fn cores_tls_grammar_refuses_bad_pins_and_other_spellings() {
     const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
     let identity = json!({"cert": {"module": "fixture-env-source", "settings": {"name": "C"}}, "key": {"module": "fixture-env-source", "settings": {"name": "K"}}});
-    let reference =
-        json!({"module": "fixture-file-source", "settings": {"path": "/run/client.pem"}});
     for (server, why) in [
         (
             json!({"pin": {"mechanism": "cert_spki"}, "tls": {"pin_spki": ["AAAA"]}}),
@@ -937,15 +837,19 @@ fn cores_tls_grammar_refuses_bad_pins_and_double_spellings() {
         ),
         (
             json!({"pin": {"mechanism": "cert_spki"}, "tls": {"trust": "CA", "ca_cert_pem": "CA"}}),
-            "Write it once",
+            "ca_cert_pem",
         ),
         (
             json!({"pin": {"mechanism": "cert_spki", "key": "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="}, "tls": {"pin_spki": [HEX]}}),
-            "pinned twice",
+            "`pin.key:` is not read",
         ),
         (
-            json!({"pin": {"mechanism": "mtls"}, "client_identity": identity, "tls": {"client_identity": reference}}),
-            "written twice",
+            json!({"pin": {"mechanism": "mtls", "key": "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="}, "tls": {"pin_spki": [HEX], "client_identity": {"module": "fixture-file-source", "settings": {"path": "/run/client.pem"}}}}),
+            "`pin.key:` is not read",
+        ),
+        (
+            json!({"pin": {"mechanism": "mtls"}, "client_identity": identity}),
+            "client_identity",
         ),
         (
             json!({"pin": {"mechanism": "cert_spki"}, "tls": {"trust": " "}}),
@@ -971,7 +875,7 @@ const CANARY: &str = "CANARY-plane-mcp-echo-7f3a91";
 /// [`validate_server`], the function boot and the admin write path both call.
 fn refusal_of(extra: Value) -> String {
     let mut s = json!({
-        "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+        "pin": { "mechanism": "cert_spki" },
         "tools_allow": { "read_file": {} },
     });
     if let (Some(s), Some(extra)) = (s.as_object_mut(), extra.as_object()) {
@@ -998,34 +902,6 @@ fn a_refused_url_reports_only_the_setting_and_expected_scheme() {
     }
 }
 
-/// The same for a 1.5.5 `token_exchange.token_url:`, refused for plaintext to a public host. The
-/// exchange is core's since the auth switchover: core's one-time conversion judges it before the
-/// plane reads anything, and its refusal names the rule without echoing the URL at all, so neither
-/// the userinfo nor the credential in it reaches stderr or the admin validate endpoint.
-#[test]
-fn a_refused_token_url_does_not_echo_its_userinfo() {
-    let err = legacy_grammar(json!({"canary": {
-        "url": "https://tools.internal/mcp",
-        "token_exchange": {
-            "token_url": format!("http://busbar:{CANARY}@auth.example.com/token"),
-            "subject_token": {"module": "fixture-env-source", "settings": {"name": "BUSBAR_SUBJECT"}},
-        },
-    }})).expect_err("the token endpoint is refused by core");
-    assert!(
-        !err.contains(CANARY),
-        "the refusal echoes the credential: {err}"
-    );
-    assert!(
-        !err.contains("busbar:"),
-        "the refusal echoes the userinfo: {err}"
-    );
-    assert!(
-        err.contains("`token_exchange.token_url:` must be https")
-            && err.contains("plaintext http is permitted only to a loopback host"),
-        "core's refusal keeps its words: {err}"
-    );
-}
-
 /// A stdio child's `env:` literal is not printed by `Debug`: a value an operator pasted
 /// there may be the credential the secret-reference arm exists to keep out of the config,
 /// and `Debug` is what a log line or a panic message renders.
@@ -1039,101 +915,39 @@ fn a_child_env_literal_is_not_printed_by_debug() {
 
 /// A stdio child's `env:` literal is sealed as it is read (CHIP-DESIGN v4.1 change 12): the
 /// registration holds it as a `Cred`, so neither writing the registration back nor its
-/// `Debug` spells it, and the same literal read twice is still the same registration.
+/// `Debug` spells it, and the same literal read twice is still the same registration. The bag is
+/// the current one (format 2), read through the seam boot, `--validate` and admin apply call.
 #[test]
 fn a_child_env_literal_is_sealed_at_parse_and_never_written_back() {
-    let section = json!({
+    let bag = bag_of(json!({
         "s": {
             "pin": { "mechanism": "unpinned" },
             "transport": "stdio",
             "command": ABS_PROGRAM,
             "env": { "API_KEY": CANARY, "UPSTREAM": {"module": "fixture-env-source", "settings": {"name": "BUSBAR_UPSTREAM_KEY"}} }
         }
-    });
-    let cfg = grammar(section.clone()).expect("a stdio registration with an env literal");
-    let def = &cfg.servers["s"];
+    }));
+    let settled = crate::migrate::settle(&bag)
+        .unwrap_or_else(|e| panic!("a stdio registration with an env literal: {}", e.text()));
+    let def = &settled.section.servers["s"];
     assert!(!format!("{def:?}").contains(CANARY));
-    assert_eq!(&grammar(section).expect("reads again").servers["s"], def);
+    assert!(!format!("{:?}", settled.section).contains(CANARY));
+    let again = crate::migrate::settle(&bag).expect("reads again");
+    assert_eq!(&again.section.servers["s"], def);
 }
 
-/// One network registration `fs`, stating the RFC 8693 exchange (`token_exchange:` with its
-/// `aud:`) when `exchanged`.
+/// One network registration `fs` as core hands it to the plane (format 2), stating the RFC 8693
+/// exchange (core's `exchanges_token` marker) when `exchanged`.
 fn registration(exchanged: bool) -> Value {
     let mut fs = json!({
-        "url": "https://tools.internal/fs",
-        "pin": { "mechanism": "cert_spki", "key": "sha256/47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" },
+        "core_upstream": true,
+        "pin": { "mechanism": "unpinned" },
         "tools_allow": { "read_file": {} }
     });
     if exchanged {
-        fs["aud"] = json!("https://tools.internal");
-        fs["token_exchange"] = json!({
-            "token_url": "https://as.internal/token",
-            "subject_token": {"module": "fixture-env-source", "settings": {"name": "BUSBAR_FS_SUBJECT"}}
-        });
+        fs["exchanges_token"] = json!(true);
     }
     fs
-}
-
-/// The sentence every refusal of a forwarded caller credential carries: what it would
-/// forward and the two modes that forward nothing of the caller's.
-fn assert_explained(err: &str, server: &str) {
-    for word in [
-        format!("`tools.{server}`"),
-        "busbar credential".to_string(),
-        "`token_exchange:`".to_string(),
-        "`own`".to_string(),
-    ] {
-        assert!(err.contains(&word), "the refusal names {word}: {err}");
-    }
-}
-
-/// THE SECTION DEFAULT NEVER SILENTLY OVERRIDES AN EXCHANGE (website `mcp.md:501-505`): a
-/// section-level `upstream_credentials: passthrough` beside a registration that states
-/// `token_exchange:` used to validate, and the registration was then bound to passthrough
-/// with its exchange dropped.
-#[test]
-fn a_section_passthrough_default_refuses_a_token_exchange_registration() {
-    let section = json!({ "upstream_credentials": "passthrough", "fs": registration(true) });
-    let err = legacy_grammar(section.clone()).expect_err("the exchange is never silently dropped");
-    assert_explained(&err, "fs");
-    assert!(err.contains("token_exchange"), "{err}");
-    let err = legacy_door_validate(&section).expect_err("the door's validate refuses it too");
-    assert_explained(&err, "fs");
-
-    let err =
-        legacy_grammar(json!({ "upstream_credentials": "passthrough", "fs": registration(false) }))
-            .expect_err("a section passthrough default is refused");
-    assert_explained(&err, "fs");
-
-    legacy_grammar(json!({ "upstream_credentials": "own", "fs": registration(true) }))
-        .expect("an exchange under the `own` default is accepted");
-}
-
-/// A REGISTRATION'S OWN `passthrough` IS REFUSED, alone or beside its own
-/// `token_exchange:`, naming the registration and the alternatives: it would present the
-/// caller's busbar credential to that server. Core's conversion judges it since the auth
-/// switchover (busbar-migrate `upstream_auth_1_5.rs` `refuse_passthrough`), and its refusal
-/// names the registration as the place it was written (`tools.fs: …`), where the section
-/// default's refusal lists the registrations it would reach as `` `tools.fs` ``.
-#[test]
-fn a_registrations_own_passthrough_is_refused_alone_and_beside_an_exchange() {
-    for exchanged in [false, true] {
-        let mut fs = registration(exchanged);
-        fs["upstream_credentials"] = json!("passthrough");
-        let err = legacy_grammar(json!({ "fs": fs })).expect_err("passthrough is refused");
-        assert!(
-            err.contains("tools.fs: `upstream_credentials: passthrough` is refused"),
-            "the refusal names the registration: {err}"
-        );
-        for word in ["busbar credential", "`token_exchange:`", "`own`"] {
-            assert!(err.contains(word), "the refusal names {word}: {err}");
-        }
-        assert_eq!(
-            err.contains("contradicts this registration's `token_exchange:`"),
-            exchanged,
-            "only a registration that states an exchange is told it contradicts it: {err}"
-        );
-    }
 }
 
 /// Until caller-bound outbound custody is supported, a purported user connection must not
@@ -1143,7 +957,7 @@ fn a_registrations_own_passthrough_is_refused_alone_and_beside_an_exchange() {
 fn per_user_connection_settings_never_degrade_to_shared_authorization() {
     const CANARY: &str = "upstream-user-credential-must-not-appear-in-refusals";
     let control = json!({"fs": registration(true)});
-    legacy_door_validate(&control).expect("the existing operator-owned exchange remains supported");
+    door_validate(&control).expect("the existing operator-owned exchange remains supported");
 
     for (field, value) in [
         ("per_user_discovery", json!(true)),
@@ -1152,7 +966,7 @@ fn per_user_connection_settings_never_degrade_to_shared_authorization() {
     ] {
         let mut section = control.clone();
         section["fs"][field] = value;
-        let error = legacy_door_validate(&section)
+        let error = door_validate(&section)
             .expect_err("unsupported per-user semantics must refuse, not use the shared token");
         assert!(
             error.contains(field),
@@ -1163,86 +977,6 @@ fn per_user_connection_settings_never_degrade_to_shared_authorization() {
             "a refusal must not echo its credential"
         );
     }
-
-    let mut section = control;
-    section["fs"]["token_exchange"]["subject_token_from_caller"] = json!(true);
-    let error = legacy_door_validate(&section)
-        .expect_err("a caller-token exchange cannot be silently replaced by the operator token");
-    assert!(error.contains("subject_token_from_caller"));
-    assert!(!error.contains(CANARY));
-}
-
-/// C11 (`pages/planes/mcp.astro:548-549`: "Connections require an authorized HTTPS registration [...] and
-/// cannot be combined with token exchange on the same registration"), the half core owns since the auth
-/// switchover: the consent registration (`oauth:` in 1.5.5, core's `auth.connection` now) is judged by
-/// core's one-time conversion, never by the plane, so its HTTPS rule is proven here through that conversion.
-/// A connection-bound registration opens only when its endpoint, issuer and token endpoint are all HTTPS, and
-/// never beside a `token_exchange:`. The plane's half (an HTTPS MCP endpoint, no stdio) is
-/// `promised_security.rs` `c11_a_connection_registration_that_is_not_https_never_opens` and
-/// `core_converted_connection_refuses_stdio`.
-#[test]
-fn c11_a_connection_consent_registration_that_is_not_https_is_refused_by_core() {
-    const HTTPS_URL: &str = "https://mcp.example.com/mcp";
-    const HTTPS_ISSUER: &str = "https://auth.example.com";
-    const HTTPS_TOKEN: &str = "https://auth.example.com/token";
-    let connection = |url: &str, issuer: &str, token_endpoint: &str| {
-        json!({"web": {
-            "url": url,
-            "pin": {"mechanism": "unpinned"},
-            "upstream_credentials": "connection",
-            "oauth": {
-                "issuer": issuer,
-                "resource": "https://mcp.example.com/mcp",
-                "client_id": "busbar-public",
-                "redirect_uri": "https://gateway.example.com/connections/callback",
-                "authorization_endpoint": "https://auth.example.com/authorize",
-                "token_endpoint": token_endpoint,
-                "scopes": ["mcp.read"]
-            },
-            "tools_allow": {"search": {}}
-        }})
-    };
-    let read = legacy_grammar(connection(HTTPS_URL, HTTPS_ISSUER, HTTPS_TOKEN));
-    let cfg = read.unwrap_or_else(|e| panic!("the HTTPS registration converts and reads: {e}"));
-    assert_eq!(
-        cfg.effective_upstream_credentials("web"),
-        Some(busbar_contract::config::UpstreamCreds::Connection)
-    );
-    assert!(
-        cfg.servers["web"].core_upstream && !cfg.servers["web"].exchanges_token,
-        "core owns the connection; the plane states no exchange for it"
-    );
-
-    let err = legacy_grammar(connection(
-        "http://mcp.example.com/mcp",
-        HTTPS_ISSUER,
-        HTTPS_TOKEN,
-    ))
-    .expect_err("a plaintext MCP endpoint never opens");
-    assert!(
-        err.contains("`upstream_credentials: connection` requires an HTTPS"),
-        "{err}"
-    );
-    for (issuer, token_endpoint) in [
-        ("http://auth.example.com", HTTPS_TOKEN),
-        (HTTPS_ISSUER, "http://auth.example.com/token"),
-    ] {
-        let err = legacy_grammar(connection(HTTPS_URL, issuer, token_endpoint))
-            .expect_err("a plaintext authorization server never opens");
-        assert!(err.contains("invalid `oauth:` issuer"), "{issuer}: {err}");
-    }
-
-    let mut exchanged = connection(HTTPS_URL, HTTPS_ISSUER, HTTPS_TOKEN);
-    exchanged["web"]["aud"] = json!("https://mcp.example.com/mcp");
-    exchanged["web"]["token_exchange"] = json!({
-        "token_url": "https://as.internal/token",
-        "subject_token": {"module": "fixture-env-source", "settings": {"name": "BUSBAR_WEB_SUBJECT"}}
-    });
-    let err = legacy_grammar(exchanged).expect_err("a connection never rides beside an exchange");
-    assert!(
-        err.contains("cannot be combined with `token_exchange:`"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -1267,10 +1001,11 @@ fn supported_endpoint_pins_still_validate_with_their_required_identity() {
     for mechanism in ["cert_spki", "mtls"] {
         let mut entry = json!({
             "url": "https://mcp.example/rpc",
-            "pin": {"mechanism": mechanism, "key": "sha256/47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="}
+            "pin": {"mechanism": mechanism},
+            "tls": {"pin_spki": ["sha256/47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="]}
         });
         if mechanism == "mtls" {
-            entry["client_identity"] = json!({"cert": {"module": "fixture-file-source", "settings": {"path": "/run/mcp/client.crt"}}, "key": {"module": "fixture-file-source", "settings": {"path": "/run/mcp/client.key"}}});
+            entry["tls"]["client_identity"] = json!({"module": "fixture-file-source", "settings": {"path": "/run/mcp/client.pem"}});
         }
         door_validate(&json!({"fs": entry})).expect("supported pin and identity grammar");
     }
@@ -1388,20 +1123,6 @@ fn invalid_uri_template_segments_are_refused() {
 }
 
 #[test]
-fn legacy_exchange_requires_an_absolute_resource_indicator_without_a_fragment() {
-    let mut section = json!({"fs": registration(true)});
-    legacy_grammar(section.clone()).expect("a valid exchange registration migrates");
-    for audience in ["https://", "http://", "https://example.com/mcp#frag"] {
-        section["fs"]["aud"] = json!(audience);
-        let error = legacy_grammar(section.clone()).expect_err("invalid resource indicator");
-        assert!(
-            error.contains("`aud:` is an RFC 8707 resource indicator"),
-            "{error}"
-        );
-    }
-}
-
-#[test]
 fn unreadable_timeout_is_refused_on_an_otherwise_valid_registration() {
     let mut section = json!({"fs": registration(false)});
     section["fs"]["timeout"] = json!("10s");
@@ -1451,7 +1172,7 @@ fn secret_bearing_consumer_configs_cannot_serialize() {
     impl<T: ?Sized> AmbiguousIfSerialize<()> for T {}
     struct Serializable;
     impl<T: ?Sized + serde::Serialize> AmbiguousIfSerialize<Serializable> for T {}
-    let _ = <super::ClientIdentityCfg as AmbiguousIfSerialize<_>>::check;
+    let _ = <super::McpTlsCfg as AmbiguousIfSerialize<_>>::check;
     let _ = <super::McpServerDefCfg as AmbiguousIfSerialize<_>>::check;
     let _ = <super::ToolsCfg as AmbiguousIfSerialize<_>>::check;
     let _ = <super::ChildEnvValue as AmbiguousIfSerialize<_>>::check;
@@ -1462,7 +1183,7 @@ fn tls_pins_refuse_plaintext_endpoints_with_their_wire_token() {
     for mechanism in ["cert_spki", "mtls"] {
         let error = grammar(json!({"fs": {
             "url": "http://127.0.0.1/mcp",
-            "pin": {"mechanism": mechanism, "key": "AAAA"}
+            "pin": {"mechanism": mechanism}
         }}))
         .expect_err("a TLS pin cannot authenticate a plaintext endpoint");
         assert!(
@@ -1470,45 +1191,6 @@ fn tls_pins_refuse_plaintext_endpoints_with_their_wire_token() {
             "{error}"
         );
         assert!(error.contains("no TLS handshake to verify"), "{error}");
-    }
-}
-
-/// `token_exchange.token_url:` is https, or plaintext http to a LOOPBACK host only: the retired
-/// `allow_private` no longer lifts the scheme gate, and no other host is plaintext at 1.6.0.
-#[test]
-fn a_plaintext_token_url_is_admitted_only_to_loopback() {
-    let with = |token_url: &str| {
-        json!({"fs": {
-            "url": "https://tools.internal/mcp",
-            "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
-            "aud": "https://tools.internal",
-            "token_exchange": {
-                "token_url": token_url,
-                "subject_token": {"module": "fixture-env-source", "settings": {"name": "BUSBAR_SUBJECT"}},
-            },
-            "tools_allow": { "read_file": {} },
-        }})
-    };
-    for loopback in [
-        "http://127.0.0.1:8443/token",
-        "http://localhost/token",
-        "http://LOCALHOST./token",
-        "http://[::1]:9/token",
-        "https://as.internal/token",
-    ] {
-        assert!(legacy_door_validate(&with(loopback)).is_ok(), "{loopback}");
-    }
-    for refused in [
-        "http://\x310.0.0.5/token",
-        "http://as.internal/token",
-        "http://as.example.com/token",
-        "http://localhost.evil.test/token",
-    ] {
-        let err = legacy_door_validate(&with(refused)).expect_err(refused);
-        assert!(
-            err.contains("plaintext http is permitted only to a loopback host"),
-            "{refused}: {err}"
-        );
     }
 }
 
@@ -1656,37 +1338,9 @@ fn core_converted_apps_settles_with_core_connection_input() {
     );
 }
 
-/// Core's legacy converter owns transport and OAuth validation before the plane opens the member.
+/// A consent registration is core's (`auth.connection`): the plane's typed read refuses an `oauth:` key.
 #[test]
-fn c11_a_caller_connection_requires_an_https_endpoint_and_issuer() {
-    let registration = |scheme: &str, issuer: &str| {
-        json!({"web":{
-            "url": format!("{scheme}://mcp.example.com/mcp"),
-            "upstream_credentials": "connection",
-            "pin": {"mechanism":"unpinned"},
-            "oauth": {
-                "issuer": format!("{issuer}://auth.example.com"),
-                "resource": "https://mcp.example.com/mcp", "client_id":"busbar-public",
-                "redirect_uri":"https://gateway.example.com/connections/callback",
-                "authorization_endpoint":"https://auth.example.com/authorize",
-                "token_endpoint":"https://auth.example.com/token", "scopes":["mcp.read"]
-            }
-        }})
-    };
-    legacy_door_validate(&registration("https", "https")).expect("the HTTPS registration is valid");
-    for (scheme, issuer, reason) in [
-        ("http", "https", "HTTPS endpoint"),
-        ("https", "http", "invalid `oauth:`"),
-    ] {
-        let error = legacy_door_validate(&registration(scheme, issuer))
-            .expect_err("core refuses plaintext");
-        assert!(error.contains(reason), "{error}");
-    }
-}
-
-/// Legacy consent metadata must have been consumed by core before the plane's typed read.
-#[test]
-fn plane_grammar_refuses_legacy_oauth_registration_metadata() {
+fn plane_grammar_refuses_oauth_registration_metadata() {
     let section = json!({"fs": {
         "url": "https://tools.example/mcp",
         "pin": {"mechanism": "unpinned"},
@@ -1698,25 +1352,23 @@ fn plane_grammar_refuses_legacy_oauth_registration_metadata() {
             "token_endpoint": "https://issuer.example/token"
         }
     }});
-    let error = grammar(section).expect_err("core consumes the legacy consent metadata");
+    let error = grammar(section).expect_err("the consent registration is core's");
     assert!(error.contains("unknown field `oauth`"), "{error}");
 }
 
-/// Legacy auth fixtures pass through core before either plane reader.
-fn legacy_grammar(section: Value) -> Result<ToolsCfg, String> {
-    crate::tests::core_migration::grammar(&section)
-}
-
-fn legacy_door_validate(section: &Value) -> Result<ToolsCfg, String> {
-    door_validate(&crate::tests::core_migration::converted(section)?)
-}
-
+/// A token exchange is core's (`auth.token_exchange`): the plane's typed read refuses a `token_exchange:` key.
 #[test]
-fn plane_grammar_refuses_legacy_token_exchange_registration_metadata() {
-    let mut def = registration(true);
-    def.as_object_mut().unwrap().remove(&"aud");
-    let error = grammar(json!({"fs": def}))
-        .expect_err("core must consume the legacy exchange before calling the plane");
+fn plane_grammar_refuses_token_exchange_registration_metadata() {
+    let def = json!({
+        "url": "https://tools.internal/fs",
+        "pin": { "mechanism": "unpinned" },
+        "tools_allow": { "read_file": {} },
+        "token_exchange": {
+            "token_url": "https://as.internal/token",
+            "subject_token": {"module": "fixture-env-source", "settings": {"name": "BUSBAR_FS_SUBJECT"}}
+        }
+    });
+    let error = grammar(json!({"fs": def})).expect_err("the exchange is core's");
     assert!(error.contains("unknown field `token_exchange`"), "{error}");
 }
 
@@ -1727,7 +1379,7 @@ fn plane_grammar_refuses_legacy_token_exchange_registration_metadata() {
 fn verify_ttl_is_read_with_the_registration_and_an_unreadable_one_is_refused() {
     let read = |extra: Value| {
         let mut s = json!({
-            "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+            "pin": { "mechanism": "cert_spki" },
             "tools_allow": { "read_file": {} },
         });
         if let (Some(s), Some(extra)) = (s.as_object_mut(), extra.as_object()) {

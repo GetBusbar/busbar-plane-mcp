@@ -492,8 +492,8 @@ battery_subject() {
   MCP_BATTERY_DIR="$(cd "$MCP_BATTERY_DIR" && pwd)"
 
   # ARMED BY A BINARY, exactly as the official subject leg is, and for the same reason: a gate armed
-  # out of `vars.*` is a gate nobody has to arm, and this one nobody did — it spent the whole of
-  # 1.5.5 reporting `NOT ARMED, SO NOT RUN`. The two arming variables survive underneath for an
+  # out of `vars.*` is a gate nobody has to arm, and this one nobody did — until it was armed by
+  # the build it reported `NOT ARMED, SO NOT RUN`. The two arming variables survive underneath for an
   # operator pointing the battery at something else entirely, which is the harness's whole contract
   # (a target is a launch command and nothing more), but the RELEASE arm is the build.
   #

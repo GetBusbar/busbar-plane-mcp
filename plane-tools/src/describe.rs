@@ -249,11 +249,20 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     d.upstream_path("/servers/*")
         .public_url_path("/public_url")
         .caller_upstreams_path("/caller_upstreams");
+    // Where this plane's member sets sit in its `tools:` block (`tools.pools.<name>.members`), and the words it
+    // names them and its members by on core's series and messages. Disjoint from the member path above.
+    d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+    for &(slot, word) in METRIC_WORDS {
+        d.item_nested(tag::D_METRIC_LABEL, |n| {
+            n.put_text(tag::ML_SLOT, slot)?;
+            n.put_text(tag::ML_WORD, word)
+        });
+    }
     // Command environment references belong to core's registration settings after migration.
-    // The one upstream dialect word: a `providers:` entry with `protocol: mcp` is this plane's, and an entry
+    // The one provider protocol word: a `providers:` entry with `protocol: mcp` is this plane's, and an entry
     // stating no protocol is taken by it (a single-word plane). The plane names no auth concept: the entry's
-    // `auth` is core's (ARCH-X02), so no credential presentation row is declared.
-    d.item_text(tag::D_DIALECT, UPSTREAM_DIALECT);
+    // `auth` is core's (ARCH-X02), and no MCP entry is keyed, so the plane fills no outbound binding.
+    d.item_text(tag::D_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL);
     d.item_text(tag::D_OUTPUT_CONTENT_TYPE, crate::output::CONTENT_TYPE);
     // The protected resource this instance is (D_MOUNT): core binds every route to `<public_url>/mcp` unless the
     // operator wrote the audience (`canonical_uri`, settled onto `routes.<id>.audience`). Since the route
@@ -315,16 +324,33 @@ pub(crate) const USAGE_CLASSES: [(u32, &str); 3] = [
     (plane::UNIT_COUNT, "per_request"),
 ];
 
-/// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
-pub(crate) const UPSTREAM_DIALECT: &str = "mcp";
+/// `D_PROVIDER_PROTOCOL`: the one provider-entry `protocol` word this plane serves, the word a library entry it
+/// owns names.
+pub(crate) const PROVIDER_PROTOCOL: &str = "mcp";
 
 /// `D_ROOT_TERM`: the one root config key this plane owns; core hands the whole `tools:` block over.
 pub(crate) const ROOT_TERM: &str = "tools";
 
-/// `D_ADOPTS_ROOT`: the 1.5.5 roots core's migrate moves into this plane's block, `(from, into)`. The
-/// documented `mcp:` block lands at the reserved key `tools.endpoint` ([`crate::migrate::ENDPOINT_KEY`]).
-pub(crate) const ADOPTED_ROOTS: &[(&str, &str)] = &[("mcp", crate::migrate::ENDPOINT_KEY)];
+/// `D_GROUP_PATH`: where this plane's member sets sit in its block, `tools.pools.<name>`. Disjoint from
+/// the `/servers/*` member path.
+pub(crate) const GROUP_PATH: &str = "/pools/*";
 
-/// The routes a caller's credential is presented on: core binds the adopted `canonical_uri` to each of them
-/// as `tools.routes.<id>.audience` (D6), the audience every one of them was judged under before.
+/// `D_METRIC_LABEL`: the `(slot, word)` pairs this plane states: the label keys core publishes a member set
+/// and a member under, and the nouns it speaks them in.
+pub(crate) const METRIC_WORDS: &[(&str, &str)] = &[
+    ("member_set_label", "pool"),
+    ("member_label", "server"),
+    ("noun.member_set", "pool"),
+    ("noun.member_sets", "pools"),
+    ("noun.member", "server"),
+    ("noun.members", "servers"),
+];
+
+/// `D_ADOPTS_ROOT`, `(from, into)`. Kept only so describe stays byte-identical until the ABI change that drops
+/// the row: 1.5.5 had no `mcp:` root, and the plane no longer reads an `endpoint` key (a format-2 bag that holds
+/// one is refused as an unknown key).
+pub(crate) const ADOPTED_ROOTS: &[(&str, &str)] = &[("mcp", "endpoint")];
+
+/// The routes a caller's credential is presented on: a written `canonical_uri` is settled onto each of them
+/// as `tools.routes.<id>.audience` (D6), the audience core judges each of them under.
 pub(crate) const AUDIENCE_ROUTES: &[u32] = &[id::MCP, id::TASK_RUN, id::LINE];

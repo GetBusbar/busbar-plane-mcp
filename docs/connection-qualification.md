@@ -29,8 +29,8 @@ These are development/candidate snapshots, not a promoted release:
 
 ## Current interface, identity and restart
 
-The selected plugin's `tests/core_connections.rs` requires all five legacy
-`connections/*` verbs to be absent. Core owns the connection. The current engine
+The selected plugin serves no `connections/*` verb (`tests/flows.rs`
+`x02_no_connections_verb_is_served_core_owns_the_connection`). Core owns the connection. The current engine
 fixture configures `auth.connection` and makes an ordinary authorized `tools/call`.
 Without a grant, core supplies the opaque consent URL rendered as MCP `-32042`.
 Core's keyed `GET /auth/connect` compares the verified visiting subject with the

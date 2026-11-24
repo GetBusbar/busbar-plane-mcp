@@ -40,7 +40,6 @@ use busbar_plugin_abi::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Records, Reply, Writer,
 };
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
-use busbar_plugin_abi::vocab::route1;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
@@ -49,10 +48,6 @@ use busbar_ports::codec::plane::{
 };
 use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
 use busbar_ports::{FactRef, PortError};
-
-/// What core writes in `PlaneReq.auth` for a verified holder on a data route: the mask its caller class
-/// stands for (`route1::caller_mask`, the one class-to-mask rule; the plane states classes, never a mask).
-const HOLDER_MASK: u32 = route1::caller_mask(p::CALLER_HOLDER, 0);
 
 // ---- the pinned documents ----
 
@@ -915,7 +910,7 @@ impl Flight {
         let input = PlaneIn {
             route: ROUTE_MCP,
             flags,
-            auth: HOLDER_MASK,
+            auth: p::CALLER_HOLDER,
             method: req.method,
             path: req.path,
             query: req.query,
