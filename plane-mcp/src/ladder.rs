@@ -123,6 +123,7 @@ pub(crate) struct Ladder {
     keep: bool,
     /// This climb began on a kept session: the call was sent in it as the first exchange.
     resumed: bool,
+    request_id: crate::raw::Raw,
 }
 
 /// Whether the stateless attempt's answer says the member needs a session.
@@ -153,9 +154,32 @@ impl OutboundRequest {
     }
 }
 
+pub(crate) fn posted(mut request: OutboundRequest) -> OutboundCall {
+    request.url = crate::call::into_path(request.url);
+    request.into_call("POST")
+}
+
+pub(crate) fn in_session(call: &OutboundCall, revision: Revision, session: &str) -> OutboundCall {
+    let template = OutboundRequest::from(call.clone());
+    let mut lowered = OutboundRequest::default();
+    compat::lower_request(
+        &mut lowered,
+        &template,
+        &template.url,
+        revision,
+        Some(session),
+        None,
+    );
+    lowered.into_call("POST")
+}
+
 impl Ladder {
     /// Begin the climb from the stateless attempt `first` of `template`: the `initialize` to send.
-    pub(crate) fn start(template: OutboundCall, first: Answer) -> (Self, Exchange) {
+    pub(crate) fn start(
+        template: OutboundCall,
+        first: Answer,
+        request_id: crate::raw::Raw,
+    ) -> (Self, Exchange) {
         let template = OutboundRequest::from(template);
         let mut request = OutboundRequest::default();
         compat::initialize_request(
@@ -178,6 +202,7 @@ impl Ladder {
             held: None,
             keep: false,
             resumed: false,
+            request_id,
         };
         (ladder, send)
     }
@@ -194,16 +219,17 @@ impl Ladder {
         template: OutboundCall,
         revision: Revision,
         session: String,
+        request_id: crate::raw::Raw,
     ) -> (Self, OutboundCall) {
         let template = OutboundRequest::from(template);
         let mut lowered = OutboundRequest::default();
-        compat::lower_request(
+        compat::lower_request_id(
             &mut lowered,
             &template,
             &template.url,
             revision,
             Some(session.as_str()),
-            None,
+            Some(&request_id),
         );
         let ladder = Ladder {
             rung: Rung::Calling,
@@ -218,8 +244,13 @@ impl Ladder {
             held: None,
             keep: true,
             resumed: true,
+            request_id,
         };
         (ladder, lowered.into_call("POST"))
+    }
+
+    pub(crate) fn request_id(&self) -> &crate::raw::Raw {
+        &self.request_id
     }
 
     /// Whether the call went out in a kept session and its answer is still to come.
@@ -280,13 +311,13 @@ impl Ladder {
         let revision = self.revision?;
         self.rung = Rung::Calling;
         let mut request = OutboundRequest::default();
-        compat::lower_request(
+        compat::lower_request_id(
             &mut request,
             &self.template,
             &self.template.url,
             revision,
             self.session.as_deref(),
-            None,
+            Some(&self.request_id),
         );
         Some(Exchange {
             exchange: exchange::CALL,
@@ -343,6 +374,23 @@ impl Ladder {
             exchange: exchange::CLOSE,
             call: request.into_call("DELETE"),
         })
+    }
+
+    /// Release a session held across the pages of a standalone discovery.
+    pub(crate) fn finish_listing(&mut self) -> Option<Exchange> {
+        if !self.keep || self.session.is_none() {
+            return None;
+        }
+        self.keep = false;
+        self.resumed = false;
+        match self.called(Answer {
+            status: 0,
+            raw: Vec::new(),
+            sse: false,
+        }) {
+            Next::Send(exchange) => Some(exchange),
+            _ => None,
+        }
     }
 
     /// The DELETE was answered, or failed (a member may refuse it: sessions may be undeletable): the

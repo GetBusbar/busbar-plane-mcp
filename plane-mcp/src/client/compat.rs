@@ -207,6 +207,25 @@ pub fn lower_request(
     session: Option<&str>,
     id: Option<u64>,
 ) {
+    lower_request_id(
+        out,
+        req,
+        url,
+        revision,
+        session,
+        id.map(|id| Raw::of(&id)).as_ref(),
+    );
+}
+
+/// Lower with an opaque session request identity supplied by the host.
+pub(crate) fn lower_request_id(
+    out: &mut OutboundRequest,
+    req: &OutboundRequest,
+    url: &str,
+    revision: Revision,
+    session: Option<&str>,
+    id: Option<&Raw>,
+) {
     // The body as the facade writes it (a body that is not JSON is `null`), cut and spliced where
     // it lies, then written once more so a member put in is in key order.
     let mut body: Vec<u8> = raw_of(&req.body).unwrap_or_default().into_bytes();
@@ -214,7 +233,7 @@ pub fn lower_request(
         let token =
             at(&body, "/params/_meta/progressToken").filter(|token| !is_null(&body, *token));
         if let Some(meta) = token.and_then(|_| at(&body, "/params/_meta")) {
-            let token = json(&ProgressToken(&Raw::of(&id)));
+            let token = json(&ProgressToken(id));
             body = edit(body, meta, &[Edit::Set("progressToken", Cow::Owned(token))]);
         }
         body = edit_top(body, &[Edit::Set("id", Cow::Owned(json(&id)))]);

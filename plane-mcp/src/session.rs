@@ -87,6 +87,12 @@ fn listing_channel_id(slot: u64) -> Raw {
     Raw::of(&crate::cold::owned!("{slot}.1"))
 }
 
+/// Opaque identities stay distinct when a kept upstream session outlives a plane reload.
+fn fresh_request_id(h: &Host) -> Result<Raw, Fail> {
+    let bytes = h.random::<16>().map_err(|_| Fail::unsupported())?;
+    Ok(Raw::of(&URL_SAFE_NO_PAD.encode(bytes)))
+}
+
 /// A member's HTTP head: its status, its content type (lower-case) and its `Retry-After` seconds.
 fn read_head(bytes: &[u8], wall_ns: u64) -> (Option<u32>, String, u64) {
     let mut status = None;
@@ -323,10 +329,11 @@ enum LookStep {
 }
 
 /// A look at a call's server before the call goes out (docs/mcp.md, verify-on-call): taken when the trust book
-/// answers that the tool is approved but its server was never sighted (`DISTRUST_UNSIGHTED`). The call is
-/// admitted on everything else first (grants, arguments, asks), then its attempt fetches the server's live
-/// tool list, the plane SIGHTs what it read, and only the book's `DISTRUST_NONE` on the tool just sighted sends
-/// the call. A listing that fails, or any other verdict, refuses the call with nothing of it sent.
+/// answers that the tool is approved but its server was never sighted (`DISTRUST_UNSIGHTED`), and when it serves
+/// the tool but this instance's last verification of the server is `verify_ttl` old or older (or there was
+/// none). The call is admitted on everything else first (grants, arguments, asks), then its attempt fetches the
+/// server's live tool list, the plane SIGHTs what it read, and only the book's `DISTRUST_NONE` on the tool just
+/// sighted sends the call. A listing that fails, or any other verdict, refuses the call with nothing of it sent.
 #[derive(Debug)]
 struct Look {
     server: String,
@@ -334,15 +341,26 @@ struct Look {
     step: LookStep,
     /// The member's base path core's target named, kept for the call the look sends.
     base: String,
+    /// The wall reading the look was decided on: what a look the trust book serves records as the server's
+    /// last verification.
+    at: u64,
 }
 
-/// Whether a call to `server` may be admitted on a look: an HTTP registration of this plane. A `transport:
-/// stdio` server is sighted by its probe and its operator's `connect` only, so an unsighted one stays refused.
+/// Whether a call to `server` may be admitted on a look: a registration of this plane. An HTTP server's list
+/// is fetched over its own exchange, a `transport: stdio` server's from its own child on the channel the call
+/// attaches (docs/mcp.md, verify-on-call).
 fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
-    mcp.section
-        .servers
-        .get(server)
-        .is_some_and(|def| def.transport != Some(ServerTransport::Stdio))
+    mcp.section.servers.contains_key(server)
+}
+
+/// Whether a call to `server` the trust book serves (`verdict`, `DISTRUST_NONE`) at the reading `now` must look
+/// at the server's live tool list first: its last verification by this instance is `verify_ttl` old or older,
+/// never happened, or cannot be compared with `now` (docs/mcp.md: within `verify_ttl` the last sighting is
+/// reused; a stale server is re-verified on the call that names it). A registration this instance does not hold
+/// is due.
+fn stale_before_call(mcp: &Mcp, server: &str, verdict: u64, now: u64) -> bool {
+    verdict == u64::from(plane::DISTRUST_NONE)
+        && mcp.freshness.get(server).is_none_or(|fresh| fresh.due(now))
 }
 
 /// One MCP request in flight (the session type of IF 6.5).
@@ -450,6 +468,8 @@ pub struct Call {
     pages: admin::Pages,
     /// Where the listing's member is asked, and the scope its token is asked for, for the pages after the first.
     listing_url: String,
+    listing_nonce: Option<String>,
+    listing_end: Option<Sighting>,
     listing_scope: Option<String>,
     /// The child generation this call's attachment is on.
     generation: u64,
@@ -526,6 +546,8 @@ impl Call {
             watch: None,
             pages: admin::Pages::default(),
             listing_url: String::new(),
+            listing_nonce: None,
+            listing_end: None,
             listing_scope: None,
         }
     }
@@ -917,7 +939,7 @@ impl Plane for Mcp {
 
     fn upstream(
         &self,
-        _h: &Host,
+        h: &Host,
         s: &mut Call,
         target: &Target<'_>,
         out: &mut Out<'_>,
@@ -930,7 +952,7 @@ impl Plane for Mcp {
         s.template = None;
         s.up_scope = None;
         if let Some(member) = s.listing_member() {
-            return self.listing_upstream(s, &member, target, out);
+            return self.listing_upstream(h, s, &member, target, out);
         }
         if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
             return self.apps_upstream(s, target, out);
@@ -971,7 +993,7 @@ impl Plane for Mcp {
         }) {
             look.step = LookStep::Listing;
             look.base = crate::cold::text(target.base_path.get());
-            return self.look_upstream(s, &admitted, member, def, &url, out);
+            return self.look_upstream(h, s, &admitted, def, &url, out);
         }
         if s.look
             .as_ref()
@@ -995,7 +1017,7 @@ impl Plane for Mcp {
                 "the request could not be built for this member",
             );
         };
-        self.send_call(s, &admitted, member, def, template, out)
+        self.send_call(h, s, &admitted, def, template, out)
     }
 
     fn piece(
@@ -1135,14 +1157,14 @@ impl Plane for Mcp {
             // This opener has its own explicit probe admission in core.
             attach_channel(&mut call, member, out)?;
         } else {
-            self.listing_upstream(&mut call, member, target, out)?;
+            self.listing_upstream(h, &mut call, member, target, out)?;
         }
         Ok(call)
     }
 
     fn channel(
         &self,
-        _h: &Host,
+        h: &Host,
         s: &mut Call,
         target: &Target<'_>,
         out: &mut Out<'_>,
@@ -1567,6 +1589,7 @@ impl Mcp {
     /// listing over HTTP, or its stdio channel attached first.
     fn listing_upstream(
         &self,
+        h: &Host,
         s: &mut Call,
         member: &str,
         target: &Target<'_>,
@@ -1588,9 +1611,13 @@ impl Mcp {
             return Err(Fail::unsupported());
         }
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut list, &url, admin::LISTING_ID, None);
-        out.put_text(generic::H_METHOD, "POST")?;
-        out.put_text(generic::H_PATH, &crate::call::into_path(list.url))?;
+        s.pages = admin::Pages::default();
+        s.listing_nonce =
+            Some(URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?));
+        crate::client::jsonrpc::tools_list_id(&mut list, &url, &Self::listing_sent_id(s), None);
+        let list = crate::ladder::posted(list);
+        out.put_text(generic::H_METHOD, list.verb)?;
+        out.put_text(generic::H_PATH, &list.target)?;
         s.pages = admin::Pages::default();
         s.listing_url = url;
         s.listing_scope = None;
@@ -1600,10 +1627,11 @@ impl Mcp {
             out.put_text(tag::UP_SCOPE, &scope)?;
             s.listing_scope = Some(scope);
         }
-        for (name, value) in &list.headers {
+        for (name, value) in &list.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &list.body)?;
+        s.template = Some(list);
         Ok(())
     }
 
@@ -1611,16 +1639,16 @@ impl Mcp {
     /// message on its channel (stdio, id `<slot>.<page>`, whose slot `demux` reads).
     fn listing_next(&self, s: &mut Call, cursor: &str, out: &mut Out<'_>) -> Result<(), Fail> {
         if s.channel != Channel::None {
-            let id = crate::cold::owned!("{}.{}", s.slot, s.pages.next_id());
+            let id = Self::listing_sent_id(s);
             let mut page = crate::client::jsonrpc::OutboundRequest::default();
             crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor);
             return self.channel_write(out, &page.body, plane::MSG_TEXT | plane::MSG_ASK);
         }
-        let id = s.pages.next_id();
+        let id = Self::listing_sent_id(s);
         let mut page = crate::client::jsonrpc::OutboundRequest::default();
         crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
         // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
-        let first = if Self::looking(s) { LOOK_PAGES - 1 } else { 0 };
+        let first = LOOK_PAGES - 1;
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
@@ -1630,12 +1658,30 @@ impl Mcp {
                 _r: 0,
             },
         )?;
-        out.put_text(generic::H_METHOD, "POST")?;
-        out.put_text(generic::H_PATH, &crate::call::into_path(page.url))?;
+        let page = crate::ladder::posted(page);
+        // A look's page goes where its first page came to: on the `2024-11-05` stream the look holds, or in the
+        // member session it opened (or rode); otherwise stateless, as it was asked.
+        // A stream that ended while held carries nothing more: the page goes stateless, read as the first was.
+        let lowered = if !Self::listing(s) {
+            None
+        } else if let Some(link) = s.link.as_mut() {
+            let carried = link.carry(&page, true, None);
+            if carried.is_none() {
+                s.link = None;
+            }
+            carried
+        } else {
+            s.kept
+                .as_ref()
+                .map(|(revision, session)| crate::ladder::in_session(&page, *revision, session))
+        };
+        let page = lowered.as_ref().unwrap_or(&page);
+        out.put_text(generic::H_METHOD, page.verb)?;
+        out.put_text(generic::H_PATH, &page.target)?;
         if let Some(scope) = &s.listing_scope {
             out.put_text(tag::UP_SCOPE, scope)?;
         }
-        for (name, value) in &page.headers {
+        for (name, value) in &page.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &page.body)?;
@@ -1648,7 +1694,13 @@ impl Mcp {
     fn listing_sent_id(s: &Call) -> Raw {
         let page = s.pages.next_id();
         if s.channel != Channel::None {
-            Raw::of(&crate::cold::owned!("{}.{page}", s.slot))
+            if Self::looking(s) {
+                Raw::of(&crate::cold::owned!("{}.verify.{page}", s.slot))
+            } else {
+                Raw::of(&crate::cold::owned!("{}.{page}", s.slot))
+            }
+        } else if let Some(nonce) = &s.listing_nonce {
+            Raw::of(&crate::cold::owned!("{nonce}.{page}"))
         } else {
             Raw::of(&page)
         }
@@ -1673,7 +1725,12 @@ impl Mcp {
     /// The member's channel is attached: send the listing, its id `<slot>.1` (the id `demux` reads the slot from).
     fn channel_listing(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list_id(&mut list, "", &listing_channel_id(s.slot), None);
+        let id = if Self::looking(s) {
+            Self::listing_sent_id(s)
+        } else {
+            listing_channel_id(s.slot)
+        };
+        crate::client::jsonrpc::tools_list_id(&mut list, "", &id, None);
         s.channel = Channel::Calling;
         out.put_pod_tail(
             tag::EX_MSG,
@@ -1688,10 +1745,14 @@ impl Mcp {
     }
 
     /// The member's HTTP answer to the listing, piece by piece: no attempt verdict is given (a failed contact is
-    /// the view's `error`, never a retry or a refusal), the fetch ends with its body.
+    /// the view's `error`, never a retry or a refusal), the fetch ends with its body. A look's whole answer is
+    /// read as the call's conversation reads one (`answered`): a member that refuses the stateless revision is
+    /// climbed to, and the answer the climb comes to is the page.
     fn listing_piece(
         &self,
+        h: &Host,
         s: &mut Call,
+        exchange: u32,
         flags: u32,
         bytes: &[u8],
         out: &mut Out<'_>,
@@ -1736,6 +1797,9 @@ impl Mcp {
         }
         if flags & plane::P_END != 0 {
             let raw = std::mem::take(&mut s.raw);
+            if Self::listing(s) {
+                return self.answered(h, s, exchange, raw, out);
+            }
             let (status, sse) = (s.status, s.sse);
             return self.listing_page(s, status, &raw, sse, out);
         }
@@ -1752,6 +1816,17 @@ impl Mcp {
     ) -> Result<(), Fail> {
         if Self::looking(s) {
             return self.look_listed(s, &sighting, out);
+        }
+        if s.link.take().is_some_and(|link| link.held()) {
+            wire::up_cut(out)?;
+        }
+        if let Some(close) = s
+            .ladder
+            .as_mut()
+            .and_then(crate::ladder::Ladder::finish_listing)
+        {
+            s.listing_end = Some(sighting);
+            return Self::send_rung(s, &close, out);
         }
         if let Some(probe) = s.probe.as_mut() {
             probe.outcome = Some(sighting);
@@ -1806,24 +1881,39 @@ impl Mcp {
     /// whose `UP_NEW` the caller stated first.
     fn send_call(
         &self,
+        h: &Host,
         s: &mut Call,
         admitted: &AdmittedCall,
-        member: &str,
         def: &McpServerDefCfg,
         template: crate::call::OutboundCall,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let member = &*admitted.entry.server;
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
         // A session this caller's last call to the member opened and kept: the call goes out in it at once.
         let kept = s.kept.as_ref().filter(|_| continuation.is_none());
-        let call = match kept {
-            Some((revision, session)) => {
-                let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template, *revision, session.clone());
+        let carried_id = if s.link.as_ref().is_some_and(crate::link::Link::held) {
+            Some(fresh_request_id(h)?)
+        } else {
+            None
+        };
+        let carried = s
+            .link
+            .as_mut()
+            .and_then(|link| link.carry(&template, false, carried_id.as_ref()));
+        let call = match (carried, kept) {
+            (None, Some((revision, session))) => {
+                let (climb, resumed) = crate::ladder::Ladder::resume(
+                    template,
+                    *revision,
+                    session.clone(),
+                    fresh_request_id(h)?,
+                );
                 s.ladder = Some(climb);
                 resumed
             }
-            None => template,
+            (Some(carried), _) => carried,
+            (None, None) => template,
         };
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
@@ -1852,6 +1942,10 @@ impl Mcp {
         Ok(())
     }
 
+    fn listing(s: &Call) -> bool {
+        Self::looking(s) || s.listing_member().is_some()
+    }
+
     /// A look at the call's server is reading its tool list.
     fn looking(s: &Call) -> bool {
         s.look
@@ -1864,17 +1958,42 @@ impl Mcp {
     /// registration's.
     fn look_upstream(
         &self,
+        h: &Host,
         s: &mut Call,
         admitted: &AdmittedCall,
-        member: &str,
         def: &McpServerDefCfg,
         url: &str,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let member = &*admitted.entry.server;
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut list, url, admin::LISTING_ID, None);
-        out.put_text(generic::H_METHOD, "POST")?;
-        out.put_text(generic::H_PATH, &crate::call::into_path(list.url))?;
+        s.pages = admin::Pages::default();
+        s.listing_nonce =
+            Some(URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?));
+        crate::client::jsonrpc::tools_list_id(&mut list, url, &Self::listing_sent_id(s), None);
+        let template = crate::ladder::posted(list);
+        // The listing rides the member's session as the call would: in the session this caller's last call
+        // kept, or stateless first, climbing the ladder (or opening the `2024-11-05` link) when the member
+        // refuses it. The call itself follows in whatever session the look comes to.
+        s.ladder = None;
+        s.link = None;
+        let lowered;
+        let list = match s.kept.as_ref() {
+            Some((revision, session)) => {
+                let (climb, resumed) = crate::ladder::Ladder::resume(
+                    template.clone(),
+                    *revision,
+                    session.clone(),
+                    Self::listing_sent_id(s),
+                );
+                s.ladder = Some(climb);
+                lowered = resumed;
+                &lowered
+            }
+            None => &template,
+        };
+        out.put_text(generic::H_METHOD, list.verb)?;
+        out.put_text(generic::H_PATH, &list.target)?;
         s.pages = admin::Pages::default();
         s.listing_url = crate::cold::text(url);
         s.listing_scope = None;
@@ -1891,10 +2010,12 @@ impl Mcp {
             out.put_text(tag::UP_SCOPE, &scope)?;
             s.listing_scope = Some(scope);
         }
-        for (name, value) in &list.headers {
+        for (name, value) in &list.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &list.body)?;
+        // A member that refuses the stateless listing is climbed to with the listing as the template.
+        s.template = Some(template);
         Ok(())
     }
 
@@ -1938,7 +2059,13 @@ impl Mcp {
 
     /// The trust book's word on the tool a look just sighted: only `DISTRUST_NONE` sends the call, on
     /// [`LOOK_CALL`]; any other verdict refuses it in the admission's own words, with nothing of it sent.
-    fn look_judged(&self, s: &mut Call, verdict: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn look_judged(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        verdict: u32,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
@@ -1947,6 +2074,16 @@ impl Mcp {
                 look.step = LookStep::Done;
             }
             return self.look_refused(s, &refusal, line.as_ref(), out);
+        }
+        // A stdio member's look read its list on the call's own channel: the call follows on that channel.
+        if s.channel != Channel::None {
+            if let Some(look) = s.look.as_mut() {
+                look.step = LookStep::Passed;
+                if let Some(fresh) = self.freshness.get(&look.server) {
+                    fresh.passed(look.at);
+                }
+            }
+            return self.channel_call(h, s, out);
         }
         let base = s
             .look
@@ -1968,8 +2105,19 @@ impl Mcp {
         };
         if let Some(look) = s.look.as_mut() {
             look.step = LookStep::Passed;
+            // The book served the tool on the server's live tool list: later calls reuse this verification
+            // while it is younger than the server's `verify_ttl`.
+            if let Some(fresh) = self.freshness.get(&look.server) {
+                fresh.passed(look.at);
+            }
         }
-        // The listing's exchanges are over: the call's own answer is read afresh.
+        // The listing's exchanges are over: the call's own answer is read afresh. The look's ladder has done
+        // its work (the session it came to is `kept`); only a `2024-11-05` stream it still holds goes on, for
+        // the call to ride.
+        s.ladder = None;
+        if !s.link.as_ref().is_some_and(crate::link::Link::held) {
+            s.link = None;
+        }
         s.raw.clear();
         s.status = 0;
         s.sse = false;
@@ -1983,7 +2131,7 @@ impl Mcp {
                 _r: 0,
             },
         )?;
-        self.send_call(s, &admitted, &member, def, template, out)
+        self.send_call(h, s, &admitted, def, template, out)
     }
 
     /// A call a look refused: its call-log line, then the refusal (a task this session runs ends `failed`).
@@ -1994,6 +2142,10 @@ impl Mcp {
         line: Option<&CallLine>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // A `2024-11-05` stream the look held for the call is let go: nothing of the call is sent.
+        if s.link.take().is_some_and(|link| link.held()) {
+            wire::up_cut(out)?;
+        }
         if let Some(line) = line {
             self.record_line(out, &mut s.scratch, line)?;
         }
@@ -2182,7 +2334,7 @@ impl Mcp {
                 .is_some_and(|look| look.step == LookStep::Judging)
         {
             if let Some((verdict, _)) = admin::read_state(bytes, LOOK_CHECK) {
-                return self.look_judged(s, verdict, out);
+                return self.look_judged(h, s, verdict, out);
             }
         }
         if s.stage == Stage::Session {
@@ -2799,7 +2951,8 @@ impl Mcp {
                 .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                 .copied()
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
-            if verdict == u64::from(plane::DISTRUST_UNSIGHTED)
+            if (verdict == u64::from(plane::DISTRUST_UNSIGHTED)
+                || stale_before_call(self, &entry.server, verdict, s.wall_ns))
                 && looks_before_call(self, &entry.server)
             {
                 looked = Some(Look {
@@ -2807,6 +2960,7 @@ impl Mcp {
                     tool: entry.tool.clone(),
                     step: LookStep::Due,
                     base: String::new(),
+                    at: s.wall_ns,
                 });
                 return Trust::Verdict(u64::from(plane::DISTRUST_NONE));
             }
@@ -3409,6 +3563,31 @@ impl Mcp {
         if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
             return self.channel_apps_read(s, out);
         }
+        // VERIFY-ON-CALL: a call admitted on a look lists its server's tools from the child before anything of
+        // it is written (an attempt that attaches again mid-look starts the look again).
+        if let Some(look) = s.look.as_mut().filter(|look| {
+            matches!(
+                look.step,
+                LookStep::Due | LookStep::Listing | LookStep::Judging
+            )
+        }) {
+            look.step = LookStep::Listing;
+            s.pages = admin::Pages::default();
+            return self.channel_listing(s, out);
+        }
+        if s.look
+            .as_ref()
+            .is_some_and(|look| look.step == LookStep::Done)
+        {
+            // The look ended the call: nothing of it is written.
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "the call was refused",
+            );
+        }
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
@@ -3456,15 +3635,32 @@ impl Mcp {
         if s.channel != Channel::None {
             return self.piece_from_channel(h, s, flags, bytes, out);
         }
-        // A look's listing is read as a listing; while the trust book's word is owed, or once the look refused
-        // the call, nothing the member sends is the call's.
-        if Self::looking(s) {
-            return self.listing_piece(s, flags, bytes, out);
+        // A look's listing is read as a listing, on whichever exchange of the member's session ladder or
+        // `2024-11-05` link it rides; while the trust book's word is owed, or once the look refused the call,
+        // nothing the member sends is the call's (a held link's stream is still read, so it keeps its place).
+        if Self::listing(s) {
+            if s.link.is_some() {
+                return self.piece_from_link(h, s, exchange, flags, bytes, out);
+            }
+            if s.ladder.is_some()
+                && matches!(
+                    exchange,
+                    crate::ladder::exchange::INITIALIZE
+                        | crate::ladder::exchange::INITIALIZED
+                        | crate::ladder::exchange::CLOSE
+                )
+            {
+                return self.piece_from_rung(h, s, flags, bytes, out);
+            }
+            return self.listing_piece(h, s, exchange, flags, bytes, out);
         }
         if s.look
             .as_ref()
             .is_some_and(|look| matches!(look.step, LookStep::Judging | LookStep::Done))
         {
+            if exchange == crate::link::LINK && s.link.is_some() {
+                return self.piece_from_link(h, s, exchange, flags, bytes, out);
+            }
             return Ok(());
         }
         // After a look the call went out on LOOK_CALL: that is the attempt's call exchange.
@@ -3478,7 +3674,7 @@ impl Mcp {
             exchange
         };
         if s.listing_member().is_some() {
-            return self.listing_piece(s, flags, bytes, out);
+            return self.listing_piece(h, s, exchange, flags, bytes, out);
         }
         if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
             return self.apps_piece(s, flags, bytes, out);
@@ -3611,7 +3807,7 @@ impl Mcp {
         if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) && flags & plane::P_ERROR != 0 {
             return Self::apps_refused(s, out, "UI resource read failed.");
         }
-        if s.listing_member().is_some() && flags & plane::P_ERROR != 0 {
+        if (s.listing_member().is_some() || Self::looking(s)) && flags & plane::P_ERROR != 0 {
             return self.listing_done(
                 s,
                 Sighting::Failed(crate::cold::owned!("the member's channel failed")),
@@ -3687,8 +3883,17 @@ impl Mcp {
                 )?;
                 self.channel_call(h, s, out)
             }
-            Channel::Calling if s.listing_member().is_some() => {
+            Channel::Calling if s.listing_member().is_some() || Self::looking(s) => {
                 self.listing_page(s, 200, bytes, false, out)
+            }
+            // While the trust book's word on a look is owed, or once the look refused the call, nothing the
+            // child sends is the call's.
+            Channel::Calling
+                if s.look.as_ref().is_some_and(|look| {
+                    matches!(look.step, LookStep::Judging | LookStep::Done)
+                }) =>
+            {
+                Ok(())
             }
             Channel::Calling if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) => {
                 s.status = 200;
@@ -3935,12 +4140,21 @@ impl Mcp {
         sse: bool,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // A look's listing rode the call's own conversation (the stateless attempt, the session ladder, the
+        // `2024-11-05` link): the answer it came to is a page of the listing, not the call's.
+        if Self::listing(s) {
+            return self.listing_page(s, status, raw, sse, out);
+        }
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
         let def = self.section.servers.get(&*admitted.entry.server);
         let sent_id = if s.channel == Channel::None {
-            Raw::of(&crate::client::jsonrpc::dispatch_request_id(s.round))
+            s.ladder
+                .as_ref()
+                .map(|ladder| ladder.request_id().clone())
+                .or_else(|| s.link.as_ref().map(crate::link::Link::request_id))
+                .unwrap_or_else(|| Raw::of(&crate::client::jsonrpc::dispatch_request_id(s.round)))
         } else {
             Raw::of(&crate::cold::owned!("{}.{}", s.slot, s.round))
         };
@@ -4337,3 +4551,6 @@ mod admission_collection_tests {
         assert!(!needs_kept_session(None));
     }
 }
+#[cfg(test)]
+#[path = "tests/member_verify_tests.rs"]
+mod member_verify_tests;

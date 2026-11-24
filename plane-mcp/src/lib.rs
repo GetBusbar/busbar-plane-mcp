@@ -787,6 +787,48 @@ pub struct Mcp {
     carriers: carrier::Carriers,
     /// The held streams of each owner (a session's GET, the legacy stream, an HTTP listen).
     streams: std::sync::Arc<stream_quota::Streams>,
+    /// Each registration's verify-on-call clock: how long one verification of its live tool list is reused,
+    /// and when this instance last verified it.
+    pub(crate) freshness: std::collections::BTreeMap<String, Freshness>,
+}
+
+/// One registration's verify-on-call clock (docs/mcp.md: verify-on-call is bounded by `verify_ttl`).
+#[derive(Debug)]
+pub(crate) struct Freshness {
+    /// `verify_ttl` in nanoseconds; 0 = the server's tool list is looked at before every call.
+    ttl_ns: u64,
+    /// The wall reading (`h.now_ns`) of the call whose look last verified the server and was served by the
+    /// trust book; 0 = never (a reading of 0 is a failed clock read and is never recorded).
+    verified: std::sync::atomic::AtomicU64,
+}
+
+impl Freshness {
+    fn of(def: &tools_config::McpServerDefCfg) -> Freshness {
+        // A `verify_ttl:` that is not a duration was refused when the section was read; were one to reach here,
+        // zero (look before every call) is the strict reading.
+        let ttl_ms = def.verify_ttl_ms().unwrap_or(0);
+        Freshness {
+            ttl_ns: ttl_ms.saturating_mul(1_000_000),
+            verified: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Whether a call at the reading `now` must look at the server's live tool list before it goes out:
+    /// `verify_ttl` 0, never verified, a verification at least `verify_ttl` old, or a clock that failed (0)
+    /// or moved backwards since.
+    pub(crate) fn due(&self, now: u64) -> bool {
+        let last = self.verified.load(std::sync::atomic::Ordering::Acquire);
+        self.ttl_ns == 0 || now == 0 || last == 0 || now < last || now - last >= self.ttl_ns
+    }
+
+    /// A look taken at the reading `at` verified the server and the trust book served the call on it: later
+    /// calls reuse it while it is younger than `verify_ttl`. A failed clock read (0) records nothing.
+    pub(crate) fn passed(&self, at: u64) {
+        if at != 0 {
+            self.verified
+                .fetch_max(at, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -810,6 +852,12 @@ impl Open for Mcp {
             config.with(|bag| migrate::settle(bag).map(|s| (s, generation_of(bag))))?;
         let catalogue = catalogue::Catalogue::build(generation, &settled.section);
         let converted = settled.config.map(|config| Converted { config });
+        let freshness = settled
+            .section
+            .servers
+            .iter()
+            .map(|(name, def)| (name.clone(), Freshness::of(def)))
+            .collect();
         Ok(Mcp {
             section: settled.section,
             catalogue,
@@ -819,6 +867,7 @@ impl Open for Mcp {
             converted,
             ungoverned_stream_noted: std::sync::atomic::AtomicBool::new(false),
             streams: std::sync::Arc::default(),
+            freshness,
         })
     }
 

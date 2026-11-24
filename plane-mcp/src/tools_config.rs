@@ -454,6 +454,10 @@ const TOOL_APPROVALS_KEY: &str = "tools_allow";
 /// `docs/mcp.md`'s `timeout` row).
 pub const DEFAULT_UPSTREAM_TIMEOUT_MS: u64 = 30_000;
 
+/// THE DEFAULT `verify_ttl:` of a server that writes none (5 s, `docs/mcp.md`'s `verify_ttl` row): the
+/// longest one verification of its live tool list is reused on the `tools/call` path.
+pub const DEFAULT_VERIFY_TTL_MS: u64 = 5_000;
+
 /// One entry in the top-level `tools:` map: one registered external MCP server (operator intent only).
 ///
 /// Consumer configuration retains opaque secret custody and cannot be serialized.
@@ -1083,6 +1087,20 @@ impl McpServerDefCfg {
             .and_then(|t| busbar_contract::section::entry_timeout_ms(t).ok())
             .unwrap_or(DEFAULT_UPSTREAM_TIMEOUT_MS)
     }
+
+    /// How long one verification of the server's live tool list is reused on the `tools/call` path,
+    /// milliseconds: its `verify_ttl:` (`<n><s|m|h|d>`, `0s` = every call), else
+    /// [`DEFAULT_VERIFY_TTL_MS`]. `None` for a value that is not such a duration (refused at load by
+    /// [`validate_server`]).
+    #[must_use]
+    pub fn verify_ttl_ms(&self) -> Option<u64> {
+        match self.verify_ttl.as_deref() {
+            None => Some(DEFAULT_VERIFY_TTL_MS),
+            Some(written) => busbar_contract::duration::parse_duration_secs(written)
+                .ok()
+                .map(|secs| secs.saturating_mul(1_000)),
+        }
+    }
 }
 
 /// A configured-launch root is confined to a host-owned stdio program. The public material names
@@ -1163,6 +1181,11 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
     if let Some(timeout) = &def.timeout {
         busbar_contract::section::entry_timeout_ms(timeout)
             .map_err(|_| format!("{at}: invalid `timeout:` duration"))?;
+    }
+    if def.verify_ttl_ms().is_none() {
+        return Err(format!(
+            "{at}: invalid `verify_ttl:` duration (`<n><s|m|h|d>`, `0s` = re-verify every call)"
+        ));
     }
     def.sampling_bounds.validate(&at)?;
     if !def.core_upstream {
