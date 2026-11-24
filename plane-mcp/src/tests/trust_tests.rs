@@ -685,3 +685,62 @@ fn the_lazily_written_views_are_the_tree_views_bytes() {
         }
     }
 }
+
+#[test]
+fn normal_operator_views_walk_kernel_items_a_bounded_number_of_times() {
+    use std::cell::Cell;
+
+    struct Counted<'a> {
+        entries: Vec<KernelItem<'a>>,
+        visits: Cell<usize>,
+    }
+    impl<'a> Items<'a> for Counted<'a> {
+        fn items(&self) -> impl Iterator<Item = KernelItem<'a>> {
+            self.entries.iter().copied().inspect(|_| {
+                self.visits.set(self.visits.get() + 1);
+            })
+        }
+    }
+
+    let names: Vec<_> = (0..128).map(|i| format!("tool-{i:03}")).collect();
+    let digest = [0_u8; 32];
+    let items = Counted {
+        entries: names
+            .iter()
+            .map(|name| KernelItem {
+                item: name,
+                word: "same",
+                approved: Some(&digest),
+            })
+            .collect(),
+        visits: Cell::new(0),
+    };
+    let sighting = Sighting::Seen(Observation {
+        capabilities: names
+            .iter()
+            .map(|name| (name.clone(), String::new()))
+            .collect(),
+    });
+    let def = rooted(&format!("sha256:{}", "0".repeat(64)));
+    let old = old_items(&items.entries);
+    for trust in [false, true] {
+        items.visits.set(0);
+        let actual = if trust {
+            trust_view("fs", &def, &sighting, &items)
+        } else {
+            health_view("fs", &sighting, &items)
+        };
+        let expected = if trust {
+            reference::old_trust_view("fs", &def, &sighting, &old)
+        } else {
+            reference::old_health_view("fs", &sighting, &old)
+        };
+        assert_eq!(actual, expected.into_bytes());
+        assert!(
+            items.visits.get() <= 10 * names.len(),
+            "trust={trust}: {} kernel item visits for {} tools",
+            items.visits.get(),
+            names.len()
+        );
+    }
+}
