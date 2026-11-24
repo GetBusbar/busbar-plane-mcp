@@ -177,14 +177,19 @@ pub(crate) fn begins(status: u32, raw: &[u8]) -> bool {
 }
 
 /// Normalize an HTTP event stream against the ID of the operation that produced it.
-pub(crate) fn begins_on(status: u32, raw: &[u8], sse: bool, sent_id: u64) -> bool {
+pub(crate) fn begins_on(
+    status: u32,
+    raw: &[u8],
+    sse: bool,
+    sent_id: &impl serde::Serialize,
+) -> bool {
     if !sse {
         return begins(status, raw);
     }
-    let body = answer_body(raw, true, &sent_id);
+    let body = answer_body(raw, true, sent_id);
     // answer_body can return the last uncorrelated event for diagnostics. Only a response
     // to this operation can establish the member's revision.
-    if crate::client::jsonrpc::read_answer(&body, &crate::raw::Raw::of(&sent_id)).is_ok() {
+    if crate::client::jsonrpc::read_answer(&body, &crate::raw::Raw::of(sent_id)).is_ok() {
         begins(status, &body)
     } else {
         begins(status, &[])

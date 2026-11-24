@@ -599,7 +599,10 @@ A tripped server answers:
 
 Core owns the breaker policy for MCP registrations. Trip thresholds and cooldowns follow the
 host's effective breaker settings, and core accounts for upstream `Retry-After` when the plane
-reports it. See [Circuit breaker](/docs/circuit-breaker/) for configuration.
+reports it. During verify-on-call, if a native HTTP session handshake returns `429` or `503`
+before the tool call has gone out, the plane reports the status class and upstream delay to core.
+If the member issued a session ID, the plane first requests its release. A handshake refusal
+after dispatch is returned as a tool diagnostic. See [Circuit breaker](/docs/circuit-breaker/) for configuration.
 
 The HTTP call remains bound to its named registration. If the host exhausts the walk after that
 registration's breaker refuses the attempt, the caller gets the `503` with any `Retry-After`

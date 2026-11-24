@@ -85,10 +85,14 @@ fn a_correlated_modern_refusal_is_terminal_in_both_http_encodings() {
     let stream = format!(
         "data: {body}\n\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}}\n\n"
     );
-    assert!(!begins_on(400, body.as_bytes(), false, 41));
-    assert!(!begins_on(400, stream.as_bytes(), true, 41));
-    assert!(begins_on(400, stream.as_bytes(), true, 42));
-    assert!(begins_on(405, b"data: no session\n\n", true, 41));
+    assert!(!begins_on(400, body.as_bytes(), false, &41));
+    assert!(!begins_on(400, stream.as_bytes(), true, &41));
+    assert!(begins_on(400, stream.as_bytes(), true, &42));
+    assert!(begins_on(405, b"data: no session\n\n", true, &41));
+    let text_id = crate::raw::Raw::of(&"41");
+    let text_stream = stream.replace(r#""id":41"#, r#""id":"41""#);
+    assert!(!begins_on(400, text_stream.as_bytes(), true, &text_id));
+    assert!(begins_on(400, text_stream.as_bytes(), true, &41));
 }
 
 #[test]

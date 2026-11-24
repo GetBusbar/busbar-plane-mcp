@@ -50,7 +50,7 @@ impl Mcp {
         } else {
             crate::client::jsonrpc::dispatch_request_id(s.round)
         };
-        if exchange == 0 && s.ladder.is_none() && ladder::begins_on(status, &raw, sse, sent_id) {
+        if exchange == 0 && s.ladder.is_none() && ladder::begins_on(status, &raw, sse, &sent_id) {
             if let Some(template) = s.template.clone() {
                 let first = Answer { status, raw, sse };
                 let (climb, initialize) = Ladder::start(template, first);
@@ -93,6 +93,7 @@ impl Mcp {
             s.rung_session = None;
             s.rung_sse = false;
             s.raw.clear();
+            let mut retry_after = 0;
             for rec in Records::new(bytes).flatten() {
                 match rec.tag {
                     generic::H_STATUS => {
@@ -103,6 +104,8 @@ impl Mcp {
                             let value = String::from_utf8_lossy(value);
                             if name.eq_ignore_ascii_case(crate::adapt::H_SESSION_ID) {
                                 s.rung_session = Some(crate::cold::text(&value));
+                            } else if name.eq_ignore_ascii_case("retry-after") {
+                                retry_after = super::retry_delay(value.trim(), s.wall_ns);
                             } else if name.eq_ignore_ascii_case("content-type") {
                                 s.rung_sse = value
                                     .as_bytes()
@@ -113,6 +116,10 @@ impl Mcp {
                     }
                     _ => {}
                 }
+            }
+            if exchange != ladder::exchange::CLOSE {
+                s.rung_backoff =
+                    matches!(s.rung_status, 429 | 503).then_some((s.rung_status, retry_after));
             }
             return Ok(());
         }
@@ -192,6 +199,31 @@ impl Mcp {
                 self.send_rung(h, s, &exchange, out)
             }
             Next::Settle(answer) => {
+                // Core's retry verdict restarts the whole member attempt. A verification
+                // handshake precedes dispatch; a refused business request already went out.
+                if let Some((status, delay)) = s.rung_backoff.take().filter(|(status, _)| {
+                    *status == answer.status
+                        && !s.operation_sent
+                        && !s.responded
+                        && Self::looking(s)
+                }) {
+                    s.failed = true;
+                    if let Some(climb) = s.ladder.as_mut() {
+                        climb.reject_notification();
+                    }
+                    let class = if status == 429 {
+                        plane::FC_RATE_LIMIT
+                    } else {
+                        plane::FC_OVERLOADED
+                    };
+                    return crate::wire::attempt(
+                        out,
+                        plane::ATT_RETRY,
+                        class,
+                        delay,
+                        &crate::cold::owned!("the member handshake answered {status}"),
+                    );
+                }
                 if let Some((revision, session)) = s.ladder.as_ref().and_then(Ladder::kept) {
                     let value = ladder::kept_value(revision, session);
                     Self::update_kept(s, Some(value), out)?;
@@ -280,6 +312,12 @@ impl Mcp {
         s.progress.sent(&exchange.call.body);
         s.sent_bytes = s.sent_bytes.saturating_add(exchange.call.body.len() as u64);
         s.raw.clear();
+        s.rung_status = 0;
+        s.rung_sse = false;
+        s.rung_session = None;
+        if exchange.exchange != ladder::exchange::CLOSE {
+            s.rung_backoff = None;
+        }
         Ok(())
     }
 }

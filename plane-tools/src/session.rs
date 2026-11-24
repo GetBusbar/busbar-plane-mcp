@@ -506,6 +506,10 @@ pub struct Call {
     rung_status: u32,
     rung_session: Option<String>,
     rung_sse: bool,
+    /// A verification handshake's retryable status and delay, held through session cleanup.
+    rung_backoff: Option<(u32, u64)>,
+    /// Once a tool operation has been sent, a later handshake cannot authorize replaying it.
+    operation_sent: bool,
     pub(crate) status: u32,
     pub(crate) sse: bool,
     pub(crate) raw: Vec<u8>,
@@ -635,6 +639,8 @@ impl Call {
             rung_status: 0,
             rung_session: None,
             rung_sse: false,
+            rung_backoff: None,
+            operation_sent: false,
             task: None,
             carrier: 0,
             original: None,
@@ -1222,6 +1228,7 @@ impl Plane for Mcp {
         s.failed = false;
         s.raw.clear();
         s.status = 0;
+        s.rung_backoff = None;
         s.ladder = None;
         s.link = None;
         s.template = None;
@@ -2185,7 +2192,7 @@ impl Mcp {
                 && crate::ladder::listed(status, &raw, sse);
             if s.ladder.is_none()
                 && s.pages.read() == 0
-                && (crate::ladder::begins_on(status, &raw, sse, s.pages.next_id()) || discover)
+                && (crate::ladder::begins_on(status, &raw, sse, &s.pages.next_id()) || discover)
             {
                 if let Some(template) = s.template.take() {
                     let (climb, initialize) = crate::ladder::Ladder::start(
@@ -2317,6 +2324,7 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &call.body)?;
+        s.operation_sent = true;
         s.progress.sent(&call.body);
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
         // A member that refuses the stateless revision is climbed to with this request as the template.
@@ -2884,7 +2892,9 @@ impl Mcp {
                         .as_mut()
                         .filter(|cache| key == cache.key.as_bytes())
                     {
-                        cache.previous = Some(value.to_vec());
+                        let previous = cache.previous.get_or_insert_default();
+                        previous.clear();
+                        previous.extend_from_slice(value);
                         s.kept = crate::ladder::kept_of(value);
                     } else if let Some(job) = s.apps.as_mut().filter(|j| key == j.key.as_bytes()) {
                         job.mapping = json::parse(value).ok();
@@ -4304,6 +4314,7 @@ impl Mcp {
             &call.body,
         )?;
         // A task's caller has its answer once the member has the call.
+        s.operation_sent = true;
         self.task_respond(h, s, out)
     }
 
@@ -4354,20 +4365,16 @@ impl Mcp {
             if s.link.is_some() {
                 return self.piece_from_link(h, s, exchange, flags, bytes, out);
             }
-            let on_rung = if Self::looking(s) {
-                s.ladder.is_some()
-                    && matches!(
-                        exchange,
-                        crate::ladder::exchange::INITIALIZE
-                            | crate::ladder::exchange::INITIALIZED
-                            | crate::ladder::exchange::CLOSE
-                    )
-            } else {
-                s.ladder
-                    .as_ref()
-                    .is_some_and(|c| c.rung() != crate::ladder::Rung::Calling)
-            };
-            if on_rung {
+            if matches!(
+                exchange,
+                crate::ladder::exchange::INITIALIZE
+                    | crate::ladder::exchange::INITIALIZED
+                    | crate::ladder::exchange::CLOSE
+            ) || s
+                .ladder
+                .as_ref()
+                .is_some_and(|climb| climb.rung() != crate::ladder::Rung::Calling)
+            {
                 return self.piece_from_rung(h, s, exchange, flags, bytes, out);
             }
             return self.listing_piece(h, s, exchange, flags, bytes, out);
