@@ -167,12 +167,12 @@ function fail(error) {
  * several requests in flight before reading any answer, and a bridge that serialised them would
  * make every one of those tests a statement about this file.
  */
-async function forward(raw, sequence) {
+async function forward(raw, sequence, signal) {
   let parsed = null;
   try { parsed = JSON.parse(raw.toString('utf8')); } catch { /* forwarded verbatim; see header */ }
   let res;
   try {
-    res = await fetch(url, { method: 'POST', headers: headersFor(parsed), body: raw });
+    res = await fetch(url, { method: 'POST', headers: headersFor(parsed), body: raw, signal });
   } catch (e) {
     // A dead endpoint must look like a dead endpoint, never like a conformance verdict.
     throw new Error(`POST ${url} failed: ${e}`);
@@ -200,14 +200,13 @@ async function forward(raw, sequence) {
 // would sanitise exactly the input under test.
 let buf = Buffer.alloc(0);
 const inFlight = new Set();
-let inputEnded = false;
 let sequence = 0;
 function forwarded(raw) {
-  const work = forward(raw, ++sequence).catch(fail).finally(() => {
-    inFlight.delete(work);
-    if (inputEnded && inFlight.size === 0 && !failed) process.exitCode = 0;
-  });
-  inFlight.add(work);
+  const controller = new AbortController();
+  inFlight.add(controller);
+  forward(raw, ++sequence, controller.signal)
+    .catch(error => { if (!controller.signal.aborted) fail(error); })
+    .finally(() => inFlight.delete(controller));
 }
 process.stdin.on('data', (chunk) => {
   buf = Buffer.concat([buf, chunk]);
@@ -222,9 +221,11 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
-// EOF on stdin is the shutdown signal for a stdio server, and this adapter is what stands in for
-// one. Exiting keeps `SHUTDOWN`-shaped tests honest instead of hanging them to a failsafe.
+// Allow already-submitted finite replies to drain when stdin closes. A held SSE response
+// can stay open until the client disconnects, so cancel outstanding requests after that grace.
 process.stdin.on('end', () => {
-  inputEnded = true;
-  if (inFlight.size === 0 && !failed) process.exitCode = 0;
+  if (inFlight.size === 0) return;
+  setTimeout(() => {
+    for (const controller of inFlight) controller.abort();
+  }, 1000).unref();
 });
