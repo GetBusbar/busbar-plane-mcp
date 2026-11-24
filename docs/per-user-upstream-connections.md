@@ -1,6 +1,6 @@
 # Historical design for per-user upstream connections
 
-This note describes the plugin and SDK contract at revisions `141a42610a` and `f0f8155028`. Busbar now supports per-user upstream OAuth connections on HTTPS registrations through `upstream_credentials: connection`. MCP Apps support and its resource permissions are documented separately. For current configuration and behavior, see [upstream connections](connections.md) and [MCP Apps](../README.md#mcp-apps).
+This note describes the plugin and SDK contract at revisions `141a42610a` and `f0f8155028`. Busbar now supports per-user upstream OAuth connections on HTTPS registrations through `upstream_credentials: connection`. MCP Apps support and its resource permissions are documented separately. For current configuration and behavior, see [upstream connections](connections.md) and [MCP Apps](../README.md#mcp-apps-gateway).
 
 ## The user-visible distinction
 
