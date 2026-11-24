@@ -20,7 +20,7 @@ pub(crate) struct Projection {
     pub total_chars: u64,
     /// `PJ_MESSAGE_COUNT`: the turns (one).
     pub messages: u64,
-    /// `PJ_TOOL_COUNT`: the tool the call names (one).
+    /// `tool_count` (a PROJECT_FIELD this plane declares): the tool the call names (one).
     pub tools: u64,
     /// `PJ_SYSTEM_CHARS`: none, a call has no system prompt.
     pub system_chars: u64,

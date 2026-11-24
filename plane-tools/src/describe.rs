@@ -24,6 +24,9 @@ use crate::tool_claims::{DEFAULT_MOUNT, TASK_RUN_MOUNT};
 /// `BUSBAR-busbar-plane-tools-NNNN`; the texts live in the docs file, never in the binary.
 pub const ERRORS: &[u16] = &[7108];
 
+/// The projection key under which this plane states the tool count of a call (`D_PROJECT_KEY`).
+pub(crate) const TOOL_COUNT_KEY: &str = "tool_count";
+
 /// The JSON Schema of this instance's own settings (core validates the bag against it before `open`).
 pub(crate) const INSTANCE_SCHEMA: &str = include_str!("settings.schema.json");
 
@@ -263,6 +266,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // stating no protocol is taken by it (a single-word plane). The plane names no auth concept: the entry's
     // `auth` is core's (ARCH-X02), and no MCP entry is keyed, so the plane fills no outbound binding.
     d.item_text(tag::D_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL);
+    d.item_text(tag::D_PROJECT_KEY, TOOL_COUNT_KEY);
     d.item_text(tag::D_OUTPUT_CONTENT_TYPE, crate::output::CONTENT_TYPE);
     // The protected resource this instance is (D_MOUNT): core binds every route to `<public_url>/mcp` unless the
     // operator wrote the audience (`canonical_uri`, settled onto `routes.<id>.audience`). Since the route
