@@ -30,10 +30,17 @@ class UnpricedWitness(unittest.TestCase):
             ("409", error(code="internal")), ("409", error(unit="tool_calls")),
             ("409", error(lane="mcp_server:other")),
             ("409", error(lane="another-plane\x1fmcp_server:probe")),
-            ("409", dict(error(), spend_cents=0)),
         ]:
             with self.subTest(status=status, body=body), self.assertRaises(ValueError):
                 module.judge(status, body, WARNING)
+
+    def test_every_monetary_field_is_refused_in_both_envelopes(self):
+        for field in ("spend_cents", "spend_micros"):
+            for nested in (False, True):
+                body = error()
+                (body["error"] if nested else body)[field] = 0
+                with self.subTest(field=field, nested=nested), self.assertRaises(ValueError):
+                    module.judge("409", body, WARNING)
 
     def test_absent_wrong_or_unrelated_warning_cannot_pass(self):
         for log in ("", WARNING.replace("bytes", "tool_calls"),
