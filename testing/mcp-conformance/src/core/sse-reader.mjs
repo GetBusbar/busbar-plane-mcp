@@ -4,7 +4,8 @@ export function createSseReader(deliver) {
   let pending = '', data = [], delivered = 0;
   const line = (value) => {
     if (value === '') {
-      if (data.length && deliver(data.join('\n'))) delivered += 1;
+      const payload = data.join('\n');
+      if (payload.trim() !== '' && deliver(payload)) delivered += 1;
       data = [];
     } else if (value === 'data') data.push('');
     else if (value.startsWith('data:')) data.push(value.slice(value[5] === ' ' ? 6 : 5));
