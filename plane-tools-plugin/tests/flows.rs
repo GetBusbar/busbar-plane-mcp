@@ -1754,7 +1754,8 @@ fn a_live_child_input_request_settles_its_task_once() {
     assert!(!core
         .records
         .keys()
-        .any(|(owner, key)| owner == "alice" && key.starts_with(b"ask/")));
+        .any(|(owner, key)| owner == "alice"
+            && (key.starts_with(b"ask/") || key.starts_with(b"ask2/"))));
 }
 
 /// (c) an ask the operator never granted (`roots/list`; `kid` is granted sampling only) is refused on the
@@ -2286,7 +2287,12 @@ fn an_operator_park_requires_the_same_effective_cap_on_ordinary_asks() {
         &mut core,
         &first,
         "alice",
-        &tools_call("worksheet", json!({}), json!({}), worksheet_tasks()),
+        &tools_call(
+            "worksheet",
+            json!({"z":"caller argument"}),
+            json!({}),
+            worksheet_tasks(),
+        ),
         None,
     );
     let state = find_str(&asked.json(), "requestState").expect("an ordinary ask");
@@ -2296,13 +2302,20 @@ fn an_operator_park_requires_the_same_effective_cap_on_ordinary_asks() {
         "alice",
         &tools_call(
             "worksheet",
-            json!({}),
+            json!({"z":"caller argument"}),
             json!({"requestState":state,"inputResponses":{"confirm":{"action":"accept"}}}),
             worksheet_tasks(),
         ),
         None,
     );
     let task = find_str(&created.json(), "taskId").expect("a parked task");
+    // The ordinary answer "confirm" sorts before the caller's existing field "z".
+    let parked = worksheet_get(&mut core, &first, &task);
+    assert_eq!(parked["result"]["status"], "input_required");
+    assert_eq!(
+        parked["result"]["inputRequests"]["layout"]["method"],
+        "elicitation/create"
+    );
     let explicit_default = config.replace(
         "\"tools_allow\":",
         "\"max_caller_ask_rounds\":3,\"tools_allow\":",
@@ -2454,14 +2467,64 @@ fn legacy_operator_parks_can_be_read_and_cancelled_and_require_a_new_call_to_con
         &worksheet_answer("legacy-update", "layout", "grid"),
         None,
     );
-    assert_eq!(update.status, Some(200));
+    assert_eq!(update.status, Some(409));
     assert!(!update.forward);
-    let result = worksheet_get(&mut core, &node, "legacy-update");
-    assert_eq!(result["result"]["status"], "failed");
     assert_eq!(
-        result["result"]["error"]["message"],
+        update.json()["error"]["message"],
         "This task can no longer continue. Start a new tool call."
     );
+    let result = worksheet_get(&mut core, &node, "legacy-update");
+    assert_eq!(result["result"]["status"], "input_required");
+}
+
+#[test]
+fn an_unbound_historical_relay_cannot_follow_a_retargeted_alias_on_the_same_server() {
+    let mut core = Core::new();
+    core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+    let retargeted = WORKSHEET_TASK.replace("edit_sheet", "replacement_sheet");
+    let node = core.open("retargeted", retargeted.as_bytes());
+    let task = "old-relay";
+    let state = "AAAAAAAAAAAAAAAAAAAAAA";
+    let task_key = ("alice".to_owned(), format!("task/{task}").into_bytes());
+    let raw = b"input_required.1.1700000000000.0".to_vec();
+    core.records.insert(task_key.clone(), raw.clone());
+    core.records.insert(
+        ("alice".into(), format!("task/{task}/meta").into_bytes()),
+        b"m1|1700000000000|legacy".to_vec(),
+    );
+    let document = json!({
+        "digest":"original", "params":{"name":"worksheet","arguments":{}},
+        "relay":{"state":state,"keys":["layout"]}, "round":0,
+        "requests":[["layout",{"method":"elicitation/create","params":{}}]]
+    });
+    core.records.insert(
+        ("alice".into(), format!("task/{task}/q/1/0000").into_bytes()),
+        busbar_contract::json::to_vec(&document).unwrap(),
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sealed = json!({"p":"alice","m":"tools/call","c":"worksheet","d":"original","g":0,"r":0,
+        "n":state,"i":now,"t":86400,"u":{"m":"files","r":1}});
+    core.records.insert(
+        ("alice".into(), format!("ask/{state}").into_bytes()),
+        busbar_contract::json::to_vec(&sealed).unwrap(),
+    );
+    assert_eq!(
+        worksheet_get(&mut core, &node, task)["result"]["inputRequests"]["layout"]["method"],
+        "elicitation/create"
+    );
+    let result = one(
+        &mut core,
+        &node,
+        "alice",
+        &worksheet_answer(task, "layout", "grid"),
+        None,
+    );
+    assert_eq!(result.status, Some(409));
+    assert!(!result.forward);
+    assert_eq!(core.records[&task_key], raw);
 }
 
 // ---- #389 breaker refusal rendering (G1 and G3), in the shape docs/mcp.md promises (PS-7) ----

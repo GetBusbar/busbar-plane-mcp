@@ -282,43 +282,14 @@ impl Mcp {
             return s.refuse(out,&Refusal { id,status:409,code:tasks::TASK_PROTOCOL_ERROR_CODE,
                 message:"This task requests more answers than it can retain. Cancel it and start a new task after correcting the question configuration.".into(),data:None });
         }
-        if task.park.as_ref().is_some_and(|p| p.operator.is_none()) {
-            // A generation-zero, unbound legacy relay can acquire a current registration
-            // binding only when all three historical sources exclude operator inputs.
-            let no_saved_answers = task.answers().as_bytes() == b"{}";
-            let Some(park) = task.park.as_mut() else {
-                return self.restart_legacy(s, out);
-            };
-            let seal = task
-                .legacy_relay_record
-                .as_deref()
-                .and_then(|bytes| busbar_contract::json::parse::<crate::ask::AskState>(bytes).ok());
-            let current = park
-                .params
-                .text_at("/name")
-                .and_then(|name| self.projected_tool(s, &name));
-            let Some(entry) = current.filter(|entry| {
-                park.relay.is_some()
-                    && no_saved_answers
-                    && park
-                        .params
-                        .at("/arguments")
-                        .is_none_or(|a| a.as_bytes() == b"{}")
-                    && seal.as_ref().is_some_and(|state| {
-                        state.roots_epoch.is_none()
-                            && state.upstream.as_ref().is_some_and(|leg| {
-                                leg.member == entry.server.as_ref()
-                                    && leg.answers.as_ref().is_none_or(|a| a.as_bytes() == b"{}")
-                            })
-                    })
-            }) else {
-                return self.restart_legacy(s, out);
-            };
-            let Some(binding) = OperatorBinding::capture(entry, self.caller_ask_cap(&entry.server))
-            else {
-                return self.restart_legacy(s, out);
-            };
-            park.operator = Some(Arc::new(binding));
+        // The sealed legacy leg identifies a server but never attests the original
+        // tool behind a public alias. Only a persisted original binding can do that.
+        if task
+            .park
+            .as_ref()
+            .is_none_or(|park| park.operator.is_none())
+        {
+            return self.restart_legacy(s, out);
         }
         let ask = task.legacy_relay_record.take();
         if !task.prepare_legacy(nonce, ask) {

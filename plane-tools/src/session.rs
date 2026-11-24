@@ -4858,7 +4858,7 @@ impl Mcp {
         let task_mode = s.task.is_some();
         if admitted.roots_epoch == Some(0) {
             return Err(crate::call::AskRefusal::Malformed {
-                server: admitted.entry.server.to_string(),
+                server: crate::cold::text(&admitted.entry.server),
                 reason: "the earlier roots answer requires a fresh exchange".into(),
             });
         }

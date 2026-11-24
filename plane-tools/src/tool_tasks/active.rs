@@ -167,7 +167,10 @@ impl ParkBundle {
         if json_len(&envelope) > kept_bytes() {
             return None;
         }
-        let document = json::to_vec(&envelope).ok()?;
+        // Use the same representation the durable reader reconstructs for nested Raw
+        // values. An admitted merge can write caller fields before operator fields.
+        let written = json::to_vec(&envelope).ok()?;
+        let document = json::parse::<Raw>(&written).ok()?.into_bytes();
         if document.is_empty() || document.len() > kept_bytes() {
             return None;
         }

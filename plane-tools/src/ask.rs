@@ -711,8 +711,7 @@ impl std::fmt::Display for Described<'_> {
             ),
             AskRefusal::Unanswered { missing } => write!(
                 f,
-                "the retry of `{capability}` answered none of the requested inputs (expected \
-                 `{missing}`)."
+                "the retry of `{capability}` is missing requested inputs: `{missing}`."
             ),
             AskRefusal::NoSealer => write!(
                 f,
@@ -1024,18 +1023,31 @@ pub fn decide_digesting<'d>(
             return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::WrongRequest));
         };
         // Successful legacy single-capability rounds issued every configured key.
-        let keys: Vec<&str> = match issued.as_ref() {
-            Some(keys) => keys.iter().map(String::as_str).collect(),
-            None => previous_round.keys().map(String::as_str).collect(),
+        let keys = issued
+            .iter()
+            .flatten()
+            .chain(
+                issued
+                    .is_none()
+                    .then_some(previous_round)
+                    .into_iter()
+                    .flat_map(|round| round.keys()),
+            )
+            .map(String::as_str);
+        let unanswered = |missing| AskDecision::Refuse(AskRefusal::Unanswered { missing });
+        let Some(given) = retry.responses.filter(|m| is_object(m.as_bytes())) else {
+            return unanswered(crate::cold::fmt(format_args!("{}", Joined(keys))));
         };
-        let Some(given) = retry.responses.filter(|m| {
-            is_object(m.as_bytes()) && keys.iter().all(|key| has_member(m.as_bytes(), key))
-        }) else {
-            let missing = crate::cold::fmt(format_args!("{}", Joined(keys.iter())));
-            return AskDecision::Refuse(AskRefusal::Unanswered { missing });
-        };
+        let missing = keys
+            .clone()
+            .filter(|key| !has_member(given.as_bytes(), key));
+        if missing.clone().next().is_some() {
+            return unanswered(crate::cold::fmt(format_args!("{}", Joined(missing))));
+        }
         members(given.as_bytes(), |key, value| {
-            if keys.contains(&key.as_ref()) && !answers.contains_key(key.as_ref()) {
+            if keys.clone().any(|issued| issued == key.as_ref())
+                && !answers.contains_key(key.as_ref())
+            {
                 if previous_round
                     .get(key.as_ref())
                     .is_some_and(|cfg| cfg.method == ASK_ROOTS)
@@ -1061,12 +1073,11 @@ pub fn decide_digesting<'d>(
         return AskDecision::Answered(Raw::of(&answers), retained_epoch);
     };
     let mut request_roots = false;
-    let keys: Vec<_> = declared_asks(this_round, caller_capabilities)
-        .map(|(key, entry)| {
-            request_roots |= entry.method == ASK_ROOTS;
-            key
-        })
-        .collect();
+    let mut keys = Vec::with_capacity(this_round.len());
+    for (key, entry) in declared_asks(this_round, caller_capabilities) {
+        request_roots |= entry.method == ASK_ROOTS;
+        keys.push(key);
+    }
     if keys.is_empty() {
         let mut required = [None; 3];
         let mut named = 0;
