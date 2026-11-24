@@ -459,9 +459,6 @@ fn the_member_readers_read_what_a_tree_reads() {
     }
 }
 
-/// TWO IDS ARE ONE ID WHEN THE CONTRACT'S `read_response` SAYS SO, over every pair of the
-/// spellings below: a string only answers the same string, a number answers any spelling of its
-/// value (`1`, `1.0`, `10e-1`), zero answers zero under any sign and exponent.
 #[test]
 fn integer_values_keep_exact_decimal_and_exponent_semantics() {
     use super::wire_json::is_integer;
@@ -490,6 +487,9 @@ fn integer_values_keep_exact_decimal_and_exponent_semantics() {
     }
 }
 
+/// TWO IDS ARE ONE ID WHEN THE CONTRACT'S `read_response` SAYS SO, over every pair of the
+/// spellings below: a string only answers the same string, a number answers any spelling of its
+/// value (`1`, `1.0`, `10e-1`), zero answers zero under any sign and exponent.
 #[test]
 fn the_same_id_is_the_one_the_contract_correlates() {
     use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind};
