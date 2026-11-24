@@ -150,12 +150,12 @@ test('a 202 notification records its HTTP status without synthesizing an RPC res
   });
 });
 
-test('SSE progress and pending results retain their HTTP status and exact RPC envelopes', async () => {
+test('an open SSE response preserves its frames and releases the bridge on EOF', async () => {
   const progress = notification('notifications/progress', { progressToken: 'work', progress: 1 });
   const pending = { jsonrpc: '2.0', id: 'pending', result: { resultType: 'pending', taskId: 'work' } };
   await withHttp((_message, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end(`data: ${JSON.stringify(progress)}\n\ndata: ${JSON.stringify(pending)}\n\n`);
+    res.write(`data: ${JSON.stringify(progress)}\n\ndata: ${JSON.stringify(pending)}\n\n`);
   }, async (url) => {
     const peer = new StdioPeer(process.execPath, [bridge, url]).start();
     try {
