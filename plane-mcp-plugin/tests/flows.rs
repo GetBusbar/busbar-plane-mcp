@@ -18,6 +18,9 @@
 //! What only core's ledger can show (DETACH/SIGNAL fan-out across replicas, the channel's slot table, a
 //! decode FAULT) is core's side of the same cases (`busbar-plugin-test/tests/c_mcp_*.rs`).
 
+#[path = "support/member.rs"]
+mod member_fixture;
+
 use busbar_contract::json::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -594,6 +597,7 @@ fn tools_call(name: &str, arguments: Value, extra: Value, capabilities: Value) -
 
 /// One session in flight on one node.
 struct Flight {
+    tool_exchange: u32,
     port: Arc<dyn PlanePort>,
     session: Option<PlaneSession>,
     subject: String,
@@ -641,6 +645,7 @@ impl Flight {
         };
         core.settle(&**port, &mut session, subject, &mut told);
         Flight {
+            tool_exchange: 0,
             port: Arc::clone(port),
             session: Some(session),
             subject: subject.to_owned(),
@@ -655,6 +660,23 @@ impl Flight {
     /// Core's walk reached the member the plane named: `upstream` for attempt 0.
     fn upstream(&mut self, core: &mut Core) {
         self.reach(core, false);
+        let member = self.told.member.as_deref().expect("member");
+        if let Some(answer) = self
+            .told
+            .up_bodies
+            .last()
+            .and_then(|request| member_fixture::listing(request, CONFIG, member))
+        {
+            self.feed(core, 0, 200, &[&answer], true);
+            assert!(
+                self.told
+                    .up_bodies
+                    .last()
+                    .is_some_and(|body| String::from_utf8_lossy(body).contains("tools/call")),
+                "verification releases the fixture call"
+            );
+            self.tool_exchange = LOOK_CALL;
+        }
     }
 
     /// Core's walk reached a stdio member the plane named: its channel is prepared by the plane's
@@ -695,6 +717,11 @@ impl Flight {
 
     /// The member's answer on `exchange`: a head with `status`, then `pieces` as body, then (with `end`) its end.
     fn feed(&mut self, core: &mut Core, exchange: u32, status: u16, pieces: &[&[u8]], end: bool) {
+        let exchange = if exchange == 0 {
+            self.tool_exchange
+        } else {
+            exchange
+        };
         let mut head = Reply::new();
         encode_upstream_head(&mut head, status, &[], None, None).expect("a head fits");
         let mut steps: Vec<(u32, Vec<u8>)> = vec![(p::P_HEAD, head.as_bytes().to_vec())];
@@ -1041,8 +1068,8 @@ fn a_quarantined_tool_is_refused_fail_closed() {
 /// The exchange the call goes out on after a look (exchange 0 carried the server's tool list).
 const LOOK_CALL: u32 = 0x100;
 
-/// The server's live tool list, as `fs` answers a `tools/list` (id 1).
-const FS_TOOLS: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","description":"Reads a file.","inputSchema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}}}}]}}"#;
+/// The server's live tool list; each fixture response receives the emitted request ID.
+const FS_TOOLS: &[u8] = br#"{"jsonrpc":"2.0","id":null,"result":{"tools":[{"name":"read_file","description":"Reads a file.","inputSchema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}}}}]}}"#;
 
 /// A first call to an approved tool whose server the trust book never sighted, up to its look: admitted on
 /// everything else, FORWARDed, and its attempt's exchange 0 is the server's `tools/list`, not the call.
@@ -1058,7 +1085,7 @@ fn unsighted_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
         flight.told.forward && flight.told.status.is_none(),
         "an approved, unsighted tool is admitted on a look, not refused `pending`"
     );
-    flight.upstream(core);
+    flight.reach(core, false);
     assert_eq!(flight.told.up_bodies.len(), 1, "one request is out");
     let listing = String::from_utf8_lossy(&flight.told.up_bodies[0]).into_owned();
     assert!(
@@ -1081,7 +1108,11 @@ fn an_unsighted_servers_first_call_sights_it_then_is_judged_then_sent() {
     let mut flight = unsighted_call(&mut core, &node);
     // The trust book holds the sighting the plane is about to state: the tool now serves.
     core.distrust.remove(&unsighted);
-    flight.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+    let listing = member_fixture::correlate(
+        FS_TOOLS,
+        flight.told.up_bodies.last().expect("listing request"),
+    );
+    flight.feed(&mut core, 0, 200, &[&listing], true);
     assert_eq!(
         flight.told.exchanges,
         [LOOK_CALL],
@@ -1113,7 +1144,11 @@ fn a_look_the_trust_book_refuses_sends_nothing() {
     let node = core.node("node-a");
     let mut flight = unsighted_call(&mut core, &node);
     core.distrust.insert(unsighted, p::DISTRUST_CHANGED);
-    flight.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+    let listing = member_fixture::correlate(
+        FS_TOOLS,
+        flight.told.up_bodies.last().expect("listing request"),
+    );
+    flight.feed(&mut core, 0, 200, &[&listing], true);
     let told = flight.end(&mut core);
     assert_eq!(
         told.status,
@@ -1136,13 +1171,11 @@ fn a_failed_look_refuses_the_call_fail_closed() {
     );
     let node = core.node("node-a");
     let mut flight = unsighted_call(&mut core, &node);
-    flight.feed(
-        &mut core,
-        0,
-        500,
-        &[br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"down"}}"#],
-        true,
+    let failed = member_fixture::correlate(
+        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"down"}}"#,
+        flight.told.up_bodies.last().expect("listing request"),
     );
+    flight.feed(&mut core, 0, 500, &[&failed], true);
     let told = flight.end(&mut core);
     assert_eq!(
         told.status,
@@ -1154,19 +1187,57 @@ fn a_failed_look_refuses_the_call_fail_closed() {
     assert_eq!(told.up_bodies.len(), 1, "only the tool list was asked for");
 }
 
-/// A `transport: stdio` server is sighted by its probe and its operator's `connect`: an unsighted one is still
-/// refused `pending`, never FORWARDed.
+/// An unsighted stdio member is listed on its child before the admitted call is sent.
 #[test]
-fn an_unsighted_stdio_server_is_still_refused() {
+fn an_unsighted_stdio_server_is_verified_on_its_call_channel() {
     let mut core = Core::new();
     everyone(&mut core, "alice");
-    core.distrust
-        .insert(("kid".to_owned(), "work".to_owned()), p::DISTRUST_UNSIGHTED);
+    let key = ("kid".to_owned(), "work".to_owned());
+    core.distrust.insert(key.clone(), p::DISTRUST_UNSIGHTED);
     let node = core.node("node-a");
     let body = tools_call("kid_work", json!({}), json!({}), json!({}));
-    let told = one(&mut core, &node, "alice", &body, None);
-    assert!(!told.forward);
-    assert_eq!(told.status, Some(403));
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    assert!(flight.told.forward);
+    assert_eq!(flight.told.status, None);
+    flight.channel(&mut core);
+    flight.attach(&mut core, 3);
+    flight.child(&mut core, br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"child","version":"1"}}}"#);
+    let request = &flight.told.sent.last().expect("verification listing").1;
+    let listing =
+        member_fixture::listing(request, CONFIG, "kid").expect("child was asked for tools/list");
+    assert!(!flight
+        .told
+        .sent
+        .iter()
+        .any(|(_, body)| String::from_utf8_lossy(body).contains("tools/call")));
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"peer-ping","method":"ping"}"#,
+    );
+    let pong: Value =
+        busbar_contract::json::parse(&flight.told.sent.last().expect("ping response").1)
+            .expect("JSON response");
+    assert_eq!(pong["id"], "peer-ping");
+    assert_eq!(pong["result"], json!({}));
+    assert_eq!(
+        flight.told.status, None,
+        "the listing remains outstanding after ping"
+    );
+    assert!(!flight
+        .told
+        .sent
+        .iter()
+        .any(|(_, body)| String::from_utf8_lossy(body).contains("tools/call")));
+    core.distrust.remove(&key);
+    flight.child(&mut core, &listing);
+    let call = &flight.told.sent.last().expect("verified call").1;
+    assert!(String::from_utf8_lossy(call).contains("tools/call"));
+    let answer = member_fixture::correlate(
+        br#"{"jsonrpc":"2.0","id":null,"result":{"content":[]}}"#,
+        call,
+    );
+    flight.child(&mut core, &answer);
+    assert_eq!(flight.end(&mut core).status, Some(200));
 }
 
 // ---- C-MCP-CHANNEL (IF section 14, round 18) ----
@@ -1196,6 +1267,15 @@ fn stdio_call_with(core: &mut Core, node: &Arc<dyn PlanePort>, capabilities: Val
         core,
         br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"child","version":"1"}}}"#,
     );
+    if let Some(answer) = flight
+        .told
+        .sent
+        .last()
+        .and_then(|(_, request)| member_fixture::listing(request, CONFIG, "kid"))
+    {
+        flight.child(core, &answer);
+    }
+
     let call = String::from_utf8_lossy(&flight.told.sent.last().expect("the call").1).into_owned();
     assert!(
         call.contains("\"tools/call\"") && call.contains("\"3.1\""),
@@ -1565,10 +1645,11 @@ impl Flight {
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
         let mut told = Told::default();
+        let exchange = self.tool_exchange;
         port.piece(
             self.session(),
             p::FROM_UPSTREAM,
-            0,
+            exchange,
             p::P_ERROR,
             error.as_bytes(),
             &mut |out| told.take(out),
@@ -1758,6 +1839,11 @@ fn content_type(told: &Told) -> Option<String> {
 impl Flight {
     /// One `piece(FROM_UPSTREAM, ..)` on `exchange`: what that one answer wrote, absorbed as `feed` does.
     fn step(&mut self, core: &mut Core, exchange: u32, flags: u32, bytes: &[u8]) -> Told {
+        let exchange = if exchange == 0 {
+            self.tool_exchange
+        } else {
+            exchange
+        };
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
         let mut told = Told::default();
@@ -2115,10 +2201,11 @@ fn progress_i_a_member_that_fails_after_progress_is_answered_in_the_stream() {
     .expect("a refusal fits");
     let mut told = Told::default();
     let port = Arc::clone(&flight.port);
+    let exchange = flight.tool_exchange;
     port.piece(
         flight.session(),
         p::FROM_UPSTREAM,
-        0,
+        exchange,
         p::P_ERROR,
         refusal.as_bytes(),
         &mut |out| told.take(out),

@@ -75,6 +75,9 @@
 //! `busbar-plugin-test/tests/c_stdio_respawn.rs` `a_stdio_child_backs_off_then_trips`. The plane's half is here:
 //! [`c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_json_on_stdin`].
 
+#[path = "support/member.rs"]
+mod member_fixture;
+
 use busbar_contract::json::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -676,6 +679,7 @@ fn tools_call(name: &str, arguments: Value, extra: Value) -> Vec<u8> {
 
 /// One session in flight.
 struct Flight {
+    tool_exchange: u32,
     port: Arc<dyn PlanePort>,
     session: Option<PlaneSession>,
     subject: String,
@@ -717,6 +721,7 @@ impl Flight {
         });
         core.settle(&**port, &mut session, subject, &mut told);
         Flight {
+            tool_exchange: 0,
             port: Arc::clone(port),
             session: Some(session),
             subject: subject.to_owned(),
@@ -753,6 +758,17 @@ impl Flight {
         let subject = self.subject.clone();
         core.settle(&*port, self.session(), &subject, &mut told);
         self.told.absorb(told);
+        if !channel {
+            if let Some(answer) = self
+                .told
+                .up_bodies
+                .last()
+                .and_then(|request| member_fixture::listing(request, CONFIG, &member))
+            {
+                self.feed(core, &answer);
+                self.tool_exchange = 0x100;
+            }
+        }
     }
 
     /// The member's answer on exchange 0: a 200 head, `body`, its end.
@@ -764,6 +780,7 @@ impl Flight {
             (p::P_BODY, body.to_vec()),
             (p::P_END, Vec::new()),
         ];
+        let exchange = self.tool_exchange;
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
         for (flags, bytes) in steps {
@@ -771,7 +788,7 @@ impl Flight {
             port.piece(
                 self.session(),
                 p::FROM_UPSTREAM,
-                0,
+                exchange,
                 flags,
                 &bytes,
                 &mut |out| told.take(out),
@@ -811,6 +828,11 @@ impl Flight {
     }
 
     fn step(&mut self, core: &mut Core, from: u32, exchange: u32, flags: u32, bytes: &[u8]) {
+        let exchange = if from == p::FROM_UPSTREAM && exchange == 0 && flags & p::P_TEXT == 0 {
+            self.tool_exchange
+        } else {
+            exchange
+        };
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
         let mut told = Told::default();
@@ -1293,6 +1315,14 @@ fn c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_j
         &mut core,
         br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"child","version":"1"}}}"#,
     );
+    if let Some(answer) = flight
+        .told
+        .sent
+        .last()
+        .and_then(|(_, request)| member_fixture::listing(request, CONFIG, "kid"))
+    {
+        flight.child(&mut core, &answer);
+    }
     let (_, call) = flight.told.sent.last().expect("the call is written");
     let call: Value = busbar_contract::json::parse(call).expect("the call is JSON");
     assert_eq!(call["method"], "tools/call", "{call}");

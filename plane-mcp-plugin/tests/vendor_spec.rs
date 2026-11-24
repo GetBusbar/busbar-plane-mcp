@@ -26,6 +26,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+#[path = "support/member.rs"]
+mod member_fixture;
+
 use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
 use busbar_plugin_abi::records::{
@@ -708,6 +711,7 @@ const STATELESS_HEADERS: &[(&str, &str)] = &[
 
 /// One session in flight on one node.
 struct Flight {
+    tool_exchange: u32,
     port: Arc<dyn PlanePort>,
     session: Option<PlaneSession>,
     told: Told,
@@ -751,6 +755,7 @@ impl Flight {
         };
         core.settle(&**port, &mut session, SUBJECT, &mut told);
         Flight {
+            tool_exchange: 0,
             port: Arc::clone(port),
             session: Some(session),
             told,
@@ -819,10 +824,28 @@ impl Flight {
         reached.unwrap_or_else(|error| panic!("vendor_spec: reach: {}", why(&error)));
         core.settle(&*port, self.session(), SUBJECT, &mut told);
         self.told.absorb(told);
+        if !channel {
+            if let Some(answer) = self
+                .told
+                .ups
+                .last()
+                .and_then(|up| member_fixture::listing(&up.body, &config(), &member))
+            {
+                self.head(core, 0, 200, None);
+                self.body(core, 0, &answer);
+                self.finished(core, 0);
+                self.tool_exchange = 0x100;
+            }
+        }
     }
 
     /// One piece core hands the session (`from`, on `exchange`).
     fn piece(&mut self, core: &mut Core, from: u32, exchange: u32, flags: u32, bytes: &[u8]) {
+        let exchange = if from == p::FROM_UPSTREAM && exchange == 0 && flags & p::P_TEXT == 0 {
+            self.tool_exchange
+        } else {
+            exchange
+        };
         let port = Arc::clone(&self.port);
         let mut told = Told::default();
         port.piece(self.session(), from, exchange, flags, bytes, &mut |out| {
@@ -1300,10 +1323,20 @@ fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() 
         "serverInfo": {"name": "child", "version": "1"}}});
     conforms(&asked, "InitializeResult", &answer, &["result"]);
     flight.child(&mut core, &json::to_vec(&answer).expect("a document"));
-    assert_eq!(flight.told.sent.len(), 3, "the notification, then the call");
+    assert_eq!(
+        flight.told.sent.len(),
+        3,
+        "the notification, then verification"
+    );
+    let listing = one_line(&flight.told.sent[2]);
+    conforms(&asked, "ListToolsRequest", &listing, &[]);
+    let answer = member_fixture::listing(&flight.told.sent[2], &config(), "kid")
+        .expect("verification listing");
+    flight.child(&mut core, &answer);
+    assert_eq!(flight.told.sent.len(), 4, "verification releases the call");
     let initialized = one_line(&flight.told.sent[1]);
     conforms(&asked, "InitializedNotification", &initialized, &[]);
-    let call = one_line(&flight.told.sent[2]);
+    let call = one_line(&flight.told.sent[3]);
     conforms(&asked, "CallToolRequest", &call, &[]);
     assert_eq!(call["params"]["name"], "work", "{call}");
     let reply = json!({"jsonrpc": "2.0", "id": call["id"].clone(),
