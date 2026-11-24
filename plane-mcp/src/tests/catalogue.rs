@@ -378,3 +378,18 @@ fn hydrated_fingerprints_do_not_render_rows_again() {
     assert_eq!(first, cache.get(rows));
     assert_eq!(rendered.get(), 1);
 }
+
+#[test]
+fn uri_template_binds_every_segment_of_a_long_path() {
+    let mut template = String::from("notes://root");
+    let mut uri = template.clone();
+    let mut expected = BTreeMap::new();
+    for index in 0..66 {
+        let key = format!("p{index}");
+        let value = format!("é{index}");
+        template.push_str(&format!("/{{{key}}}"));
+        uri.push_str(&format!("/{value}"));
+        expected.insert(key, value);
+    }
+    assert_eq!(match_uri_template(&template, &uri), Some(expected));
+}
