@@ -141,7 +141,7 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 
 One round of `ask_caller` is a map from a server-assigned key to `{method, params?}`. `method` is one of `elicitation/create`, `sampling/createMessage`, `roots/list`. **`params` is cloned verbatim onto the wire — there is no templating and no substitution**, structurally, so an upstream's value can never flow into a demand Busbar makes in its own name (`tools_config.rs`).
 
-For a tool input annotated with `x-mcp-header`, the caller supplies the value in the original `params.arguments` and its matching HTTP header. Use a separate input name for an `ask_caller` answer. Busbar verifies the routing mirror on arrival and after merging answers, and a retry preserves the original arguments.
+On native stateless HTTP, for a tool input annotated with `x-mcp-header`, the caller supplies the value in the original `params.arguments` and its matching HTTP header. Use a separate input name for an `ask_caller` answer. Busbar verifies the routing mirror on arrival and after merging answers, and a retry preserves the original arguments.
 
 **`sampling_bounds`** (`tools_config.rs`): `max_messages` (default `64`; `0` refused), `max_prompt_bytes` (system prompt plus every message's content, default `65536`; `0` refused), `max_stop_sequences` (default `8`), `max_stop_sequence_bytes` (default `64`), `temperature_min_milli` / `temperature_max_milli` (thousandths, default `0` / `2000`; min above max is refused), and `max_input_response_bytes` (the caller's reply to an ask, with the `requestState` it carries, default `1048576`; `0` refused).
 
