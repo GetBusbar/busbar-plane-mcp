@@ -110,3 +110,34 @@ pub(crate) fn unserved_body(status: u32, description: &str) -> Vec<u8> {
     );
     json::to_vec(&doc).unwrap_or_default()
 }
+
+/// The `initialize` request busbar sends a stdio child on attach.
+#[cold]
+#[inline(never)]
+pub(crate) fn channel_initialize(
+    id: String,
+    protocol_version: &str,
+    version: &str,
+    capabilities: &crate::raw::Raw,
+) -> Value {
+    let mut info = Map::new();
+    info.insert("name", string("busbar"));
+    info.insert("version", string(version));
+    let mut params = Map::new();
+    params.insert("protocolVersion", string(protocol_version));
+    params.insert("capabilities", capabilities.to_value());
+    params.insert("clientInfo", Value::from(info));
+    let mut map = Map::new();
+    map.insert("jsonrpc", string("2.0"));
+    map.insert("id", id.as_str());
+    map.insert("method", string("initialize"));
+    map.insert("params", Value::from(params));
+    Value::from(map)
+}
+
+/// The `notifications/initialized` notification busbar sends a stdio child once it answered.
+#[cold]
+#[inline(never)]
+pub(crate) fn channel_initialized(method: &str) -> Value {
+    object2("jsonrpc", string("2.0"), "method", string(method))
+}

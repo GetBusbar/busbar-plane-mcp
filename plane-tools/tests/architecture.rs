@@ -92,6 +92,12 @@ fn tokens(source: &str) -> Vec<String> {
                 }
             }
         } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            if b[i..].starts_with(b"r#")
+                && b.get(i + 2)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            {
+                i += 2;
+            }
             let start = i;
             i += 1;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
@@ -137,6 +143,9 @@ fn paths(tokens: &[String], at: &mut usize, mut prefix: Vec<String>, out: &mut V
             *at += 2;
         } else {
             out.push(prefix.join("::"));
+            if tokens.get(*at).is_some_and(|token| token == "as") && tokens.get(*at + 1).is_some() {
+                *at += 2;
+            }
             break;
         }
     }
@@ -226,7 +235,7 @@ fn dependency_reader_handles_grouped_relative_and_commented_paths() {
         // crate::adapt::ignored
         /* outer /* crate::adapt::ignored */ comment */
         const S: &str = r#"crate::adapt::ignored"#;
-        use crate :: { codec::{json, wire_json::at}, revision::Revision };
+        use crate :: { codec::{json as r#value, wire_json::at as _}, revision::Revision };
         use super::jsonrpc::Headers;
         crate::dialects::r2024::read();
     "###;

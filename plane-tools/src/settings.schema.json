@@ -9,6 +9,7 @@
         "format": { "type": "integer" },
         "canonical_uri": { "type": "string" },
         "public_url": { "type": ["string", "null"] },
+        "caller_upstreams": { "$ref": "#/$defs/caller_upstreams" },
         "hooks": { "type": "array", "items": { "type": "string" } },
         "upstream_credentials": { "type": "string" },
         "resource": { "type": "object" },
@@ -24,6 +25,7 @@
     {
       "type": "object",
       "properties": {
+        "caller_upstreams": { "$ref": "#/$defs/caller_upstreams" },
         "tools": {
           "anyOf": [
             {
@@ -86,6 +88,26 @@
     }
   ],
   "$defs": {
+    "caller_upstreams": {
+      "description": "Core supplies this instance's binding facts before check and open. Earlier hosts supply only the caller-bound member names.",
+      "readOnly": true,
+      "oneOf": [
+        { "$ref": "#/$defs/bound_names" },
+        {
+          "type": "object",
+          "required": ["caller_upstreams", "token_exchange_upstreams"],
+          "properties": {
+            "caller_upstreams": { "$ref": "#/$defs/bound_names" },
+            "token_exchange_upstreams": { "$ref": "#/$defs/bound_names" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "bound_names": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
     "endpoint": {
       "description": "The adopted 1.5.5 mcp: block (D_ADOPTS_ROOT mcp -> endpoint). canonical_uri becomes core's routes.<id>.audience.",
       "type": "object",
@@ -100,6 +122,8 @@
     "section": {
       "type": "object",
       "properties": {
+        "caller_upstreams": { "$ref": "#/$defs/caller_upstreams" },
+        "public_url": { "type": ["string", "null"] },
         "endpoint": {
           "$ref": "#/$defs/endpoint"
         },
@@ -162,7 +186,9 @@
             "enum": [
               "hooks",
               "upstream_credentials",
-              "pools"
+              "pools",
+              "caller_upstreams",
+              "public_url"
             ]
           },
           {
@@ -187,6 +213,8 @@
               "hooks": {},
               "upstream_credentials": {},
               "pools": {},
+              "caller_upstreams": {},
+              "public_url": {},
               "endpoint": {},
               "routes": {}
             },
@@ -214,6 +242,8 @@
               "hooks": {},
               "upstream_credentials": {},
               "pools": {},
+              "caller_upstreams": {},
+              "public_url": {},
               "endpoint": {},
               "routes": {}
             },
@@ -963,6 +993,26 @@
         }
       ]
     },
+    "tool_schema_type": {
+      "enum": ["null", "boolean", "object", "array", "number", "string", "integer"]
+    },
+    "tool_schema": {
+      "type": ["object", "null"],
+      "properties": {
+        "$schema": { "type": "string" },
+        "type": {
+          "anyOf": [
+            { "$ref": "#/$defs/tool_schema_type" },
+            { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/tool_schema_type" } }
+          ]
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": { "type": ["object", "boolean"] }
+        },
+        "required": { "type": "array", "items": { "type": "string" } }
+      }
+    },
     "tool": {
       "type": "object",
       "properties": {
@@ -987,10 +1037,13 @@
           ]
         },
         "input_schema": {
-          "description": "Operator-approved tool input JSON Schema; schema annotations are also validated by the lifecycle."
+          "$ref": "#/$defs/tool_schema",
+          "properties": { "type": { "const": "object" } },
+          "description": "Approved input JSON Schema. A missing root type is published as object. The lifecycle also validates parameter-header annotations."
         },
         "output_schema": {
-          "description": "Opaque operator-supplied output JSON Schema."
+          "$ref": "#/$defs/tool_schema",
+          "description": "Operator-supplied output JSON Schema. Both 2025 revisions publish only object-typed output schemas. The 2024 revision omits outputSchema."
         },
         "publish_as": {
           "anyOf": [
@@ -1039,8 +1092,10 @@
         },
         "task_ask_caller": {
           "type": "array",
+          "description": "Question keys must be distinct across all rounds. A task can retain at most 48 operator answer keys.",
           "items": {
             "type": "object",
+            "maxProperties": 48,
             "additionalProperties": {
               "type": "object",
               "properties": {

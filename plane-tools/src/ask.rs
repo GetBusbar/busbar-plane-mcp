@@ -313,6 +313,12 @@ pub struct AskState {
     /// The principal's roots epoch at mint, when the exchange includes a roots ask.
     #[serde(rename = "e", default, skip_serializing_if = "Option::is_none")]
     pub roots_epoch: Option<u64>,
+    /// Keys actually issued for this round. A new upstream leg seals an empty list.
+    #[serde(rename = "k", default, skip_serializing_if = "Option::is_none")]
+    pub issued: Option<Vec<String>>,
+    /// An earlier accepted operator roots answer is present in the answer bag.
+    #[serde(rename = "b", default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_roots: bool,
     /// The upstream's ask relayed to the caller (busbar answers nothing on the caller's
     /// behalf): the member that asked, and its own `requestState`, nested in this one sealed state.
     /// Present only on a state minted for a relayed ask; busbar's own rounds were already answered.
@@ -339,9 +345,7 @@ pub struct UpstreamLeg {
     /// The upstream rounds relayed so far: the next request is round `round`.
     #[serde(rename = "r")]
     pub round: u32,
-    /// A STDIO CHILD'S OWN REQUESTS, relayed: present only when the ask was the child's JSON-RPC
-    /// request read while its call was in flight (not an `input_required` result). The retry
-    /// answers each on the child's input under the child's own id, then reads on for the call.
+    /// Historical standalone child correlation. Its presence prevents redemption on a fresh admission.
     #[serde(rename = "c", default, skip_serializing_if = "Option::is_none")]
     pub child: Option<ChildLeg>,
     /// BUSBAR'S OWN ANSWERS the call went out with (its `ask_caller` rounds' keys, as merged into
@@ -351,16 +355,10 @@ pub struct UpstreamLeg {
     pub answers: Option<crate::raw::Raw>,
 }
 
-/// THE CHILD'S SIDE OF A RELAYED ASK (across separate HTTP arrivals the
-/// ask is correlated with `work.*`): the child generation that asked (an answer is never written to
-/// the next), the id of the call the child still owes an answer to, each `inputRequests` key the
-/// caller was handed with the child's own request id, and the reference of the work handle the
-/// exchange is correlated under.
+/// The original wire shape retained to recognize and refuse historical native continuations.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChildLeg {
     /// The checked host (member incarnation, child generation), sealed as correlation metadata.
-    /// Rooted reuse also requires the originating plane's local child-work custody; this pair
-    /// does not authorize transfer across plane or host restarts. Missing proof refuses reuse.
     #[serde(rename = "l", default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<(u64, u64)>,
     /// The generation of the child that asked.
@@ -392,6 +390,10 @@ pub enum Rejected {
     AlreadySpent,
     /// Sealed under a roots epoch the caller has since moved.
     StaleRoots,
+    /// The native child owner cannot be resumed by another admission.
+    ChildContinuationUnavailable,
+    /// The store could not verify the records needed by the exchange.
+    Unavailable,
 }
 
 impl Rejected {
@@ -405,6 +407,8 @@ impl Rejected {
             Rejected::WrongGeneration => "state_wrong_generation",
             Rejected::AlreadySpent => "state_already_spent",
             Rejected::StaleRoots => "state_stale_roots",
+            Rejected::ChildContinuationUnavailable => crate::child::NO_OWNER,
+            Rejected::Unavailable => "state_unavailable",
         }
     }
 }
@@ -412,6 +416,10 @@ impl Rejected {
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Rejected::ChildContinuationUnavailable => f.write_str(crate::child::NO_OWNER_MESSAGE),
+            Rejected::Unavailable => {
+                f.write_str("The server could not verify the records for this input exchange.")
+            }
             Rejected::StaleRoots => f.write_str(
                 "`requestState` was minted before you sent `notifications/roots/list_changed`, and \
                  the exchange it continues includes a `roots/list` answer — which your notification \
@@ -430,7 +438,7 @@ impl std::fmt::Display for Rejected {
 
 /// THE SEALED PAYLOAD, AS IT IS MINTED: [`AskState`]'s members, borrowed from what the call holds
 /// (written in the same order, so the bytes are the record's).
-#[derive(serde::Serialize)]
+#[derive(Clone, Copy, serde::Serialize)]
 pub struct AskStateRef<'a> {
     #[serde(rename = "p")]
     principal: &'a str,
@@ -451,7 +459,11 @@ pub struct AskStateRef<'a> {
     #[serde(rename = "t")]
     ttl_secs: u64,
     #[serde(rename = "e", skip_serializing_if = "Option::is_none")]
-    roots_epoch: Option<u64>,
+    pub(crate) roots_epoch: Option<u64>,
+    #[serde(rename = "k", skip_serializing_if = "Option::is_none")]
+    issued: Option<&'a [&'a str]>,
+    #[serde(rename = "b", skip_serializing_if = "std::ops::Not::not")]
+    retained_roots: bool,
     #[serde(rename = "u", skip_serializing_if = "Option::is_none")]
     upstream: Option<&'a UpstreamLeg>,
     #[serde(rename = "a", skip_serializing_if = "Option::is_none")]
@@ -459,6 +471,10 @@ pub struct AskStateRef<'a> {
 }
 
 impl AskStateRef<'_> {
+    pub(crate) fn expires_at(&self) -> u64 {
+        self.issued_at.saturating_add(self.ttl_secs)
+    }
+
     /// Seconds of validity.
     #[must_use]
     pub fn ttl_secs(&self) -> u64 {
@@ -486,6 +502,8 @@ impl<'a> AskStateRef<'a> {
             issued_at: bind.now,
             ttl_secs,
             roots_epoch: None,
+            issued: None,
+            retained_roots: false,
             upstream: None,
             answers: None,
         }
@@ -548,7 +566,7 @@ pub enum AskDecision {
     Proceed,
     /// THE EXCHANGE COMPLETED: busbar's own asks were answered, every round's answers here (the
     /// sealed earlier rounds' and the last retry's), to be merged into the arguments.
-    Answered(Raw),
+    Answered(Raw, Option<u64>),
     /// Ask the caller.
     Ask {
         /// The round whose asks the caller is asked (those it can answer: [`input_required_result`]).
@@ -561,7 +579,7 @@ pub enum AskDecision {
     /// THE RETRY OF A RELAYED UPSTREAM ASK: the caller's answers go to the member that asked,
     /// with the upstream's own state, verbatim. Busbar's own rounds were answered before the call
     /// went out, and this state is spent once.
-    Relayed(UpstreamLeg),
+    Relayed(UpstreamLeg, Option<u64>),
 }
 
 /// Why the caller's side of the exchange was refused.
@@ -607,7 +625,9 @@ impl AskRefusal {
     }
 
     /// The refusal as the caller is answered: `400` `-32602` for refused state, `400` `-32021`
-    /// naming the capabilities for an undeclared one, `403` `-32000` otherwise.
+    /// naming the capabilities for an undeclared one, `409` for an unsupported native continuation,
+    /// `503` if the records are unavailable,
+    /// `403` `-32000` otherwise.
     #[must_use]
     pub fn refusal(
         &self,
@@ -618,6 +638,12 @@ impl AskRefusal {
             reason: self.audit_reason(),
         });
         let (status, code, data) = match self {
+            AskRefusal::StateRejected(Rejected::Unavailable) => {
+                (503, crate::codec::CODE_INTERNAL, reason)
+            }
+            AskRefusal::StateRejected(Rejected::ChildContinuationUnavailable) => {
+                (409, crate::codec::CODE_REFUSED, reason)
+            }
             AskRefusal::StateRejected(_) => (400, crate::codec::CODE_INVALID_PARAMS, reason),
             AskRefusal::NoDeclaredCapability { required, .. } => {
                 let mut caps: BTreeMap<&str, EmptyObject> = BTreeMap::new();
@@ -689,15 +715,11 @@ impl std::fmt::Display for Described<'_> {
             ),
             AskRefusal::Unanswered { missing } => write!(
                 f,
-                "the retry of `{capability}` answered none of the requested inputs (expected \
-                 `{missing}`)."
+                "the retry of `{capability}` is missing requested inputs: `{missing}`."
             ),
             AskRefusal::NoSealer => write!(
                 f,
-                "`{capability}` is configured to request input, but core has no sealing key \
-                 configured and therefore cannot mint the integrity-protected `requestState` \
-                 the protocol requires. The call is refused rather than served with unprotected \
-                 state."
+                "The server could not issue a `requestState` for the input requested by `{capability}`."
             ),
         }
     }
@@ -897,13 +919,33 @@ pub fn decide_digesting<'d>(
                     return AskDecision::Refuse(AskRefusal::StateRejected(e));
                 }
 
-                if let Some(missing) = leg.child.as_ref().and_then(|c| unanswered(c, retry)) {
-                    return AskDecision::Refuse(AskRefusal::Unanswered { missing });
+                let legacy_roots = opened.issued.is_none()
+                    && leg.answers.as_ref().is_some_and(|bag| {
+                        rounds
+                            .iter()
+                            .flat_map(|round| round.iter())
+                            .any(|(key, entry)| {
+                                entry.method == ASK_ROOTS && has_member(bag.as_bytes(), key)
+                            })
+                    });
+                if legacy_roots
+                    || opened
+                        .roots_epoch
+                        .is_some_and(|epoch| epoch != bind.roots_epoch || epoch == 0)
+                {
+                    return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::StaleRoots));
+                }
+                if leg.child.is_some() {
+                    // A sealed work key and generation do not confer the originating unit's
+                    // live command authority. Leave the state unspent for normal expiry.
+                    return AskDecision::Refuse(AskRefusal::StateRejected(
+                        Rejected::ChildContinuationUnavailable,
+                    ));
                 }
                 if !sealer.redeem(&opened.nonce, opened.expires_at(), bind.now) {
                     return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent));
                 }
-                return AskDecision::Relayed(leg);
+                return AskDecision::Relayed(leg, opened.roots_epoch);
             }
             opened_state = Some(opened);
         }
@@ -918,6 +960,9 @@ pub fn decide_digesting<'d>(
     let mut presented: Option<(String, u64)> = None;
     // BUSBAR'S OWN ANSWERS SO FAR, in key order, each value as written: the sealed earlier rounds'
     // (held in `sealed`, which the map borrows from) then the answers this retry gives.
+    let mut issued = None;
+    let mut retained_epoch = None;
+    let mut previous_epoch = None;
     let sealed: Option<Raw>;
     let mut answers: BTreeMap<Cow<'_, str>, Verbatim<'_>> = BTreeMap::new();
     let next_round = match retry.state {
@@ -936,6 +981,34 @@ pub fn decide_digesting<'d>(
                 return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::StaleRoots));
             }
             let expires_at = opened.expires_at();
+            previous_epoch = opened.roots_epoch;
+            let earlier_roots = opened.issued.is_none()
+                && opened.answers.as_ref().is_some_and(|bag| {
+                    rounds
+                        .iter()
+                        .take(opened.round as usize)
+                        .flat_map(|round| round.iter())
+                        .any(|(key, entry)| {
+                            entry.method == ASK_ROOTS && has_member(bag.as_bytes(), key)
+                        })
+                });
+            if opened.retained_roots || earlier_roots {
+                retained_epoch = opened.roots_epoch;
+            }
+            // An old mixed-capability round cannot attest which subset was issued.
+            if opened.issued.is_none()
+                && rounds
+                    .iter()
+                    .take((opened.round as usize).saturating_add(1))
+                    .any(|r| {
+                        let mut methods = r.values().map(|entry| capability_of(&entry.method));
+                        let first = methods.next();
+                        methods.any(|method| Some(method) != first)
+                    })
+            {
+                return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::WrongRequest));
+            }
+            issued = opened.issued;
             sealed = opened.answers;
             if let Some(earlier) = &sealed {
                 members(earlier.as_bytes(), |key, value| {
@@ -954,23 +1027,46 @@ pub fn decide_digesting<'d>(
         let Some(previous_round) = rounds.get(next_round as usize - 1) else {
             return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::WrongRequest));
         };
-        let answered = retry.responses.is_some_and(|m| {
-            is_object(m.as_bytes())
-                && declared_asks(previous_round, caller_capabilities)
-                    .all(|(key, _)| has_member(m.as_bytes(), key))
-        });
-        if !answered {
-            let previous = crate::cold::fmt(format_args!("{}", Joined(previous_round.keys())));
-            return AskDecision::Refuse(AskRefusal::Unanswered { missing: previous });
+        // Successful legacy single-capability rounds issued every configured key.
+        let keys = issued
+            .iter()
+            .flatten()
+            .chain(
+                issued
+                    .is_none()
+                    .then_some(previous_round)
+                    .into_iter()
+                    .flat_map(|round| round.keys()),
+            )
+            .map(String::as_str);
+        let unanswered = |missing| AskDecision::Refuse(AskRefusal::Unanswered { missing });
+        let Some(given) = retry.responses.filter(|m| is_object(m.as_bytes())) else {
+            return unanswered(crate::cold::fmt(format_args!("{}", Joined(keys))));
+        };
+        let missing = keys
+            .clone()
+            .filter(|key| !has_member(given.as_bytes(), key));
+        if missing.clone().next().is_some() {
+            return unanswered(crate::cold::fmt(format_args!("{}", Joined(missing))));
         }
-
-        if let Some(given) = retry.responses {
-            members(given.as_bytes(), |key, value| {
-                if previous_round.contains_key(&*key) {
-                    answers.entry(key).or_insert(Verbatim(value));
+        members(given.as_bytes(), |key, value| {
+            if keys.clone().any(|issued| issued == key.as_ref())
+                && !answers.contains_key(key.as_ref())
+            {
+                if previous_round
+                    .get(key.as_ref())
+                    .is_some_and(|cfg| cfg.method == ASK_ROOTS)
+                {
+                    retained_epoch = previous_epoch;
                 }
-            });
-        }
+                answers.insert(key, Verbatim(value));
+            }
+        });
+    }
+    // An old zero baseline has no positive anchor that can attest an earlier roots answer.
+    // A later round or relay must not give it the lifetime of a fresh marker.
+    if issued.is_none() && retained_epoch == Some(0) {
+        return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::StaleRoots));
     }
     let Some(this_round) = this_round else {
         let (Some((nonce, expires_at)), Some(seal)) = (presented, seal.as_deref_mut()) else {
@@ -979,12 +1075,15 @@ pub fn decide_digesting<'d>(
         if !seal.redeem(&nonce, expires_at, bind.now) {
             return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent));
         }
-        return AskDecision::Answered(Raw::of(&answers));
+        return AskDecision::Answered(Raw::of(&answers), retained_epoch);
     };
-    if declared_asks(this_round, caller_capabilities)
-        .next()
-        .is_none()
-    {
+    let mut request_roots = false;
+    let mut keys = Vec::with_capacity(this_round.len());
+    for (key, entry) in declared_asks(this_round, caller_capabilities) {
+        request_roots |= entry.method == ASK_ROOTS;
+        keys.push(key);
+    }
+    if keys.is_empty() {
         let mut required = [None; 3];
         let mut named = 0;
         for cfg in this_round.values() {
@@ -1008,18 +1107,21 @@ pub fn decide_digesting<'d>(
     let Some(nonce) = seal.nonce() else {
         return no_sealer();
     };
-    let exchange_asks_roots = rounds
-        .iter()
-        .flat_map(|round| round.values())
-        .any(|cfg| cfg.method == ASK_ROOTS);
     let answered = (!answers.is_empty()).then(|| Raw::of(&answers));
     let Some(request_state) = seal.mint(&AskStateRef {
-        roots_epoch: exchange_asks_roots.then_some(bind.roots_epoch),
+        roots_epoch: retained_epoch.or_else(|| request_roots.then_some(bind.roots_epoch)),
+        issued: Some(&keys),
+        retained_roots: retained_epoch.is_some(),
         answers: answered.as_ref(),
         ..AskStateRef::minted(bind, args_digest(), next_round, &nonce, DEFAULT_TTL_SECS)
     }) else {
         return no_sealer();
     };
+    if let Some((nonce, expires_at)) = presented {
+        if !seal.redeem(&nonce, expires_at, bind.now) {
+            return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent));
+        }
+    }
     AskDecision::Ask {
         round: next_round,
         request_state,
@@ -1084,47 +1186,6 @@ pub fn input_required_result(
     result_bytes(&json(id), &json(&result))
 }
 
-/// Whether the retry answers the child's request `key`.
-fn answered(retry: Retry<'_>, key: &str) -> bool {
-    retry
-        .responses
-        .is_some_and(|m| has_member(m.as_bytes(), key))
-}
-
-/// The keys of a child's requests the retry did not answer, joined; `None` when it answered all.
-fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
-    let missing = Missing {
-        child,
-        retry,
-        any: std::cell::Cell::new(false),
-    };
-    let joined = crate::cold::fmt(format_args!("{missing}"));
-    missing.any.get().then_some(joined)
-}
-
-/// A child's requests the retry did not answer, written `, `-separated in the order the child asked.
-struct Missing<'a> {
-    child: &'a ChildLeg,
-    retry: Retry<'a>,
-    /// Set when one was written.
-    any: std::cell::Cell<bool>,
-}
-
-impl std::fmt::Display for Missing<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (key, _) in &self.child.asks {
-            if answered(self.retry, key) {
-                continue;
-            }
-            if self.any.replace(true) {
-                f.write_str(", ")?;
-            }
-            f.write_str(key)?;
-        }
-        Ok(())
-    }
-}
-
 /// The items of an iterator, written `, `-separated.
 struct Joined<I>(I);
 
@@ -1152,12 +1213,18 @@ pub fn relay_state_for(
     bind: Bind<'_>,
     args_digest: &str,
     leg: &UpstreamLeg,
+    roots_epoch: Option<u64>,
     ttl_secs: u64,
     seal: &mut dyn Seal,
 ) -> Option<String> {
+    if leg.child.is_some() {
+        return None;
+    }
     let nonce = seal.nonce()?;
     seal.mint(&AskStateRef {
         upstream: Some(leg),
+        roots_epoch,
+        issued: Some(&[]),
         ..AskStateRef::minted(bind, args_digest, 0, &nonce, ttl_secs)
     })
 }

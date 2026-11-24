@@ -15,6 +15,7 @@ hooks='hooks:
     expose_message: true
     timeout_ms: 1000'
 status=0
+SUBJECT_ROUTE2_EXTRA=""
 for mode in plain strict first-window permit-unread; do
   definition="$hooks
     output_window_bytes: 1"
@@ -22,11 +23,10 @@ for mode in plain strict first-window permit-unread; do
   case "$mode" in
     plain) definition=''; attachment='' ;;
     first-window) definition=$hooks ;;
-    permit-unread) attachment+='
-  routes:
-    "2": { allow_unread_output: true }' ;;
+    permit-unread) SUBJECT_ROUTE2_EXTRA=", allow_unread_output: true" ;;
   esac
   h2_boot "$work/$mode" "$definition" "$attachment"
+  SUBJECT_ROUTE2_EXTRA=''
   read -r _ token <<<"$(h2_mint '')"
   [[ -n "$token" ]]
   bound="$(h2_bind "$token")"

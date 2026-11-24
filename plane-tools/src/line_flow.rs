@@ -25,7 +25,7 @@ use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::records::Out;
 
 use crate::adapt::{self, Lowered};
-use crate::carrier::Live;
+use crate::carrier::{Carriers, Live};
 use crate::line::{self, Era};
 use crate::revision::Revision;
 use crate::session::Call;
@@ -51,12 +51,13 @@ pub(crate) fn lowered<'a>(
     body: &'a [u8],
     revision: Revision,
     id: &crate::raw::Raw,
+    tool_call: bool,
 ) -> Cow<'a, [u8]> {
     if revision == Revision::R2026_07_28 {
         return Cow::Borrowed(body);
     }
     let mut spliced = Vec::new();
-    match adapt::lower_answer(body, &mut spliced) {
+    match adapt::lower_answer(body, tool_call.then_some(revision), &mut spliced) {
         Some(Lowered::Unchanged) | None => Cow::Borrowed(body),
         Some(Lowered::Spliced) => Cow::Owned(spliced),
         Some(Lowered::Inexpressible) => Cow::Owned(busbar_contract::jsonrpc::error_bytes(
@@ -65,6 +66,26 @@ pub(crate) fn lowered<'a>(
             "this result cannot be expressed in the revision this session negotiated",
             None,
         )),
+    }
+}
+
+/// Answer a stdio-era verb, recording a negotiated revision before acknowledging it.
+fn line_era_reply(carriers: &Carriers, carrier: u64, message: &Value) -> Option<Value> {
+    match line::era(message) {
+        Era::Dispatch => None,
+        Era::Answer(answer) => Some(answer),
+        Era::Opened(revision, answer) => {
+            if carriers.set_revision(carrier, revision) {
+                Some(answer)
+            } else {
+                Some(busbar_contract::jsonrpc::error_body(
+                    answer["id"].clone(),
+                    crate::codec::CODE_INTERNAL,
+                    "The line carrier table is full.",
+                    None,
+                ))
+            }
+        }
     }
 }
 
@@ -80,15 +101,13 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<bool, Fail> {
         let carrier = call.carrier;
-        let now = h.mono_ns();
-        call.now_ns = now;
         let Some(message) = value.as_mut() else {
             return Ok(false);
         };
         let negotiated = self.carriers.revision(carrier);
         let revision = negotiated.unwrap_or(crate::registry::Revision::R2026_07_28);
         if let Some(reply) = line::reply(revision, message) {
-            return match self.carriers.replied(carrier, reply, now) {
+            return match self.carriers.replied(carrier, reply, h.mono_ns()) {
                 Live::Nothing => self.line_answer(call, out, &[]),
                 Live::Ask(ask) => {
                     wire::emit(out, carrier, &ask)?;
@@ -107,25 +126,20 @@ impl Mcp {
         if let Some(id) = line::cancelled(revision, message) {
             self.carriers.cancel(carrier, &id);
         }
-        match line::era(message) {
-            Era::Dispatch => {}
-            Era::Answer(answer) => {
-                return self.line_answer(call, out, &crate::codec::json(&answer));
-            }
-            Era::Opened(revision, answer) => {
-                self.carriers.set_revision(carrier, revision);
-                return self.line_answer(call, out, &crate::codec::json(&answer));
-            }
+        if let Some(answer) = line_era_reply(&self.carriers, carrier, message) {
+            return self.line_answer(call, out, &crate::codec::json(&answer));
         }
         let stateless = json::pointer(message, "/params/_meta")
             .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))
             .is_some();
+        // The carrier fixes the reply revision, including for requests that already carry metadata.
+        call.revision = negotiated;
         if let Some(revision) = negotiated.filter(|_| !stateless) {
             let written = crate::raw::Raw::of(message);
             match adapt::raise(&written, revision) {
                 Ok(raised) => {
+                    // seam (lane D): the raised line as the tree the session lane still reads.
                     *message = raised.to_value();
-                    call.revision = Some(revision);
                 }
                 Err(error) => match crate::tool_arrival::request(&written) {
                     Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
@@ -160,6 +174,7 @@ impl Mcp {
     /// the request's answer as it is.
     pub(crate) fn answer_input_required(
         &self,
+        h: &Host,
         s: &mut Call,
         out: &mut Out<'_>,
         body: &[u8],
@@ -173,7 +188,7 @@ impl Mcp {
             let original = s.original.clone();
             if let (Some(original), Some(result)) = (original, result) {
                 let held = (original, body.to_vec(), s.live_round);
-                if let Some(first) = self.carriers.liven(s.carrier, held, result, s.now_ns) {
+                if let Some(first) = self.carriers.liven(s.carrier, held, result, h.mono_ns()) {
                     wire::emit(out, s.carrier, &first)?;
                     return s.answer(out, 200, &[]);
                 }

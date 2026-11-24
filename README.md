@@ -24,6 +24,9 @@ Canonical format 2 places registrations under `servers`. This image declares `/s
 The authored registration carries core's `url` or `command: {argv, env?, cwd?, pin?}`, `tls`, `auth`,
 `upstream_credentials`, and optional boolean `allow_private` (default false). Core consumes these fields
 before validating or opening the plane. The remaining fields describe MCP protocol policy.
+When an HTTP registration omits `upstream_credentials`, core uses the auth binding's style.
+`auth.connection` selects the caller's own upstream connection. Shared credentials and token exchange
+use `own`. An explicit mode must agree with the binding.
 There is no top-level core `upstreams:` section. `allow_private` is inapplicable to stdio;
 network permission applies only to that registration and never admits metadata or arbitrary tool URLs.
 A client identity is one secret reference containing the certificate chain and private key PEM;
@@ -66,9 +69,9 @@ The following describes the older input shape accepted for boot migration:
   - Private destinations: per-registration `allow_private` is a core-owned boolean, absent = false. A host a tool argument names is always judged strictly:
     it is never admitted to a private, loopback or cloud-metadata address. `token_exchange.token_url`
     is `https://`, or `http://` to a loopback host only.
-  - `tools.hooks`: hooks attached to every server; `tools.upstream_credentials: own`: the default
-    credential mode. `passthrough` is refused both here and per server: upstream access must use
-    the server's own credential or its configured token exchange.
+  - `tools.hooks` attaches hooks to every server. A legacy registration without its own credential
+    mode inherits `tools.upstream_credentials` when the section supplies it. MCP accepts `own` and
+    `connection` and refuses `passthrough`.
 - `mcp:` (owned beside it, and it selects the plane on its own): the endpoint block.
   - `canonical_uri`: the endpoint's RFC 8707 resource URI (its path is `/mcp`).
   - `authorization_servers`: the issuers that may mint tokens for it (optional; empty is no refusal, a malformed entry is).
@@ -82,10 +85,14 @@ and refuses a malformed one, but keeps the endpoint `open` read.
 ### MCP Apps gateway
 
 Each HTTP member may enable the [2026-01-26 Apps extension](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx)
-with `apps.enabled: true`. It requires `upstream_credentials: connection` and the member's
+with `apps.enabled: true`. Set `upstream_credentials: connection` for Apps alongside the member's
 OAuth registration. Downstream clients negotiate `io.modelcontextprotocol/ui` in an HTTP
-session's `initialize` capabilities; stateless and line clients keep the model projection.
-The gateway advertises only configured types the client supports. Defaults are:
+session's `initialize` capabilities, including on the 2024-11-05 message address.
+Stateless and line clients keep the model projection. The HTTP `initialize` response
+advertises the MIME types shared by the client and enabled members. The gateway records
+that decision for the session and applies current member policy on each request. Older
+session records use the model projection. To negotiate Apps, open a new HTTP session or
+initialize again on an existing 2024-11-05 message address. Defaults are:
 
 ```yaml
 apps:
@@ -115,11 +122,17 @@ non-Apps tool hashes remain unchanged. The deprecated flat resource key is accep
 with the explicit compatibility setting; conflicting old/new resource identities fail.
 
 UI resource addresses are opaque, session-specific `ui://busbar/...` mappings. The same
-upstream URI on two members, users, capability profiles or approval generations remains
-separate. Dynamic reads use MCP `resources/read` through the member's governed per-user
-connection, recheck authorization after the response, and preserve HTML bytes and approved
-CSP/permissions. Resource policies admit exact HTTPS/WSS origins and supported permission
-names; drift, unsupported MIME, invalid base64, non-UTF-8 or oversized content is refused.
+upstream URI stays separate across members, users, sessions, effective MIME profiles,
+public tool names and approval generations. After a mapping format update, fetch its
+tool listing or tool reply again to obtain the current address. Dynamic reads use MCP
+`resources/read` through the member's governed per-user connection. The gateway checks
+the caller's grants for the mapped server and public tool, and the underlying tool's trust
+verdict, before forwarding. It asks for all three decisions again after validating the reply
+and releases the HTML only when all three allow it. The release uses the session admitted at
+the start of the read. Core governs upstream OAuth credentials when making the fetch. The
+gateway preserves HTML bytes and approved CSP and permissions. Resource policies admit exact
+HTTPS/WSS origins and supported permission names. The gateway refuses drift, unsupported MIME,
+invalid base64, non-UTF-8 or oversized content.
 Resources without a content pin carry `_meta["io.busbar/mutable"]: true`. UI-only resources
 are discovered through tool metadata and may be omitted from `resources/list`.
 
@@ -136,28 +149,17 @@ use it. Stdio refuses `cert_spki` and `mtls` because no TLS handshake authentica
 The host runs the command directly with the admitted arguments and a cleared environment,
 resolves only its admitted environment references, and applies the admitted working directory.
 
-The host supplies the first successful lease head only after it has observed a live program
-handle from a successful spawn under that same ticket and checked supplier grant. The plane
-requires one canonical `generation`, `program-instance`, and base64 `program-identity` field
-from that head before sending a greeting or observing tools. A governed call or child reply
-opens with the expected checked incarnation and generation; the host compares them against the
-current live program before flushing any request body. A replacement or respawn refuses that
-open instead of receiving bytes owed to the earlier child. The plane also validates the actual
-call lease head before accepting its response. The identity
-contains only the configured command path. The private grant binds arguments, environment,
-and working directory; no public recipe hash or secret fingerprint is emitted. Missing,
-duplicate, unsuccessful, noncanonical, mismatched, repeated, or retired receipts refuse the
-exchange. Program incarnations are nonzero and never reused within a live host process; changing the launch recipe creates
-a new incarnation, so greeting and request caches cannot reuse an earlier recipe's generation.
-A rooted child reply additionally requires the originating plane's locally owned live work handle;
-a durable work row or a sealed numeric pair cannot transfer child custody to a fresh plane or
-host process.
+The plane requests a serial, newline-delimited command channel for the selected member.
+Core binds that channel to the live request admission. Its attachment supplies a slot,
+a generation and greeting information. The plane negotiates MCP on the attachment and
+checks the tool's live listing and trust before dispatch. These checks establish which
+operation a response belongs to within that admission. The host retains authority over
+the command, and the operator controls the executable and its inputs.
 
-This authenticates the operator's configured launch under the host grant. It assumes the selected
-stdio carrier preserves the host's framing semantics. It does not attest executable bytes, an
-inode, signatures, script contents, or arbitrary malicious carrier payloads. Keep the executable
-and its inputs under the operator's control. Tool content still requires the usual observation
-and approval; a valid launch receipt grants no tool approval on its own.
+A standalone interactive request from the child receives a refusal under its own request
+ID. A later admission cannot resume the original command attachment. Busbar refuses old
+native continuation handles before redemption. A stateless child can return an in-band
+input request and receive the caller's answers in a subsequent `tools/call`.
 
 ## Input and resource limits
 
@@ -187,7 +189,7 @@ previously spent approvals.
 ## Build
 
 ```bash
-cargo build --release -p busbar-plane-tools-plugin
+cargo build --release -p busbar-plane-tools-plugin --features dropped-in
 ```
 
 ## Tests

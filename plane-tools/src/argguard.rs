@@ -12,7 +12,7 @@ use busbar_contract::spans::Span;
 
 use crate::checks::{elements, text_of};
 use crate::codec::wire_json::{
-    each_element, each_member, is_bool, is_object, is_true, member, nth_element, text,
+    each_element, each_member, is_bool, is_object, is_true, member, text,
 };
 use crate::raw::Raw;
 use busbar_contract::net::{extract_normalized_host, url_host_to_ascii};
@@ -126,7 +126,7 @@ impl std::fmt::Display for ArgWhy {
             ),
             ArgWhy::DepthExceeded => write!(
                 f,
-                "the tool arguments nest deeper than {MAX_VALUE_DEPTH} levels, which is refused \
+                "the input schema or tool arguments nest deeper than {MAX_VALUE_DEPTH} levels, which is refused \
                  rather than walked partially"
             ),
             ArgWhy::WorkExceeded => write!(f, "the schema and arguments exceed the inspection work budget"),
@@ -152,7 +152,7 @@ impl std::fmt::Display for ArgWhy {
 /// problem rather than being handed the document back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArgRefusal {
-    /// RFC 6901 pointer, e.g. `/delivery/callbacks/1`.
+    /// Full RFC 6901 pointer, e.g. `/delivery/callbacks/1`. The displayed diagnostic abbreviates long paths.
     pub pointer: String,
     /// The schema-declared format that put this field in scope, or `None` when the field was
     /// caught by the undeclared `http(s)://` detector.
@@ -161,12 +161,22 @@ pub struct ArgRefusal {
     pub why: ArgWhy,
 }
 
+impl ArgRefusal {
+    pub(crate) fn abbreviated_location(&self) -> bool {
+        self.pointer.len() > EXCERPT_BYTES
+    }
+}
+
 impl std::fmt::Display for ArgRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown;
         let at = if self.pointer.is_empty() {
             "the argument"
-        } else {
+        } else if !self.abbreviated_location() {
             self.pointer.as_str()
+        } else {
+            shown = excerpt(&self.pointer);
+            shown.as_str()
         };
         match &self.declared_format {
             Some(fmt) => write!(
@@ -176,7 +186,8 @@ impl std::fmt::Display for ArgRefusal {
             ),
             None if matches!(
                 self.why,
-                ArgWhy::SchemaPattern
+                ArgWhy::DepthExceeded
+                    | ArgWhy::SchemaPattern
                     | ArgWhy::SchemaDepth
                     | ArgWhy::SchemaRef(_)
                     | ArgWhy::WorkExceeded
@@ -199,14 +210,13 @@ impl std::fmt::Display for ArgRefusal {
 /// this check exists to avoid being.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArgScan {
-    /// String values judged because the pinned schema declared a URL-ish format for them.
+    /// String values or property names judged under a destination format in the pinned schema.
     pub declared_judged: usize,
     /// String values judged because the value itself is a URL naming a host (it began `http://`
     /// or `https://`, or a WHATWG reader reads it as one) while the schema declared no URL-ish
     /// format there.
     pub undeclared_judged: usize,
-    /// Every string leaf the walk reached, judged or not. The denominator that makes the two
-    /// numerators above readable.
+    /// Every string value visited and every property name with a declared destination format.
     pub strings_seen: usize,
 }
 
@@ -284,10 +294,10 @@ impl SchemaPlan {
 /// expression that does not compile is kept as `None`, and still refuses only when a key reaches
 /// it). Keyed by the expression, so an entry answers the same for any schema that names it.
 #[derive(Default)]
-struct Patterns(std::sync::Mutex<BTreeMap<String, Compiled>>);
+struct Patterns(std::sync::Mutex<BTreeMap<String, PatternSlot>>);
 
-/// One expression as compiled: `None` where it does not compile.
-type Compiled = Option<std::sync::Arc<jsonschema::Validator>>;
+/// Shared by every occurrence of the same expression, including a failed compilation.
+type PatternSlot = std::sync::Arc<std::sync::OnceLock<Option<jsonschema::Validator>>>;
 
 /// [`guard`] with the schema half already planned: `plan` is [`SchemaPlan::new`] of `schema`.
 ///
@@ -465,17 +475,25 @@ fn weigh_written(value: &[u8], depth: usize, nodes: &mut usize) -> Result<(), Ar
     }
     match value.first() {
         Some(b'{') => {
-            let object = busbar_contract::spans::members(value, 0).ok_or(ArgWhy::WorkExceeded)?;
-            for member in &object.members {
-                *nodes = nodes.saturating_add(member.key.len());
-                if *nodes > MAX_INSPECTION_WORK {
-                    return Err(ArgWhy::WorkExceeded);
+            // The wire scanner borrows one member at a time, including after the budget fails.
+            let mut result = Ok(());
+            busbar_contract::spans::scan(value, 0, |member| {
+                if result.is_err() {
+                    return;
                 }
-                let child = value
-                    .get(member.value_start..member.value_end)
-                    .ok_or(ArgWhy::WorkExceeded)?;
-                weigh_written(child, depth + 1, nodes)?;
-            }
+                let Some(key) = text_of(member.raw_key) else {
+                    result = Err(ArgWhy::WorkExceeded);
+                    return;
+                };
+                *nodes = nodes.saturating_add(key.len());
+                result = if *nodes > MAX_INSPECTION_WORK {
+                    Err(ArgWhy::WorkExceeded)
+                } else {
+                    weigh_written(member.value().of(value), depth + 1, nodes)
+                };
+            })
+            .ok_or(ArgWhy::WorkExceeded)?;
+            result?;
         }
         Some(b'[') => {
             for child in elements(value).into_iter().flatten() {
@@ -507,17 +525,18 @@ fn inspection_budget(schema: Weight, arguments: &[u8]) -> Result<(), ArgWhy> {
 fn refusal(pointer: &str, declared_format: Option<&str>, why: ArgWhy) -> ArgRefusal {
     let declared_format = declared_format.map(|f| crate::cold::owned!("{f}"));
     ArgRefusal {
-        pointer: excerpt(pointer),
+        pointer: crate::cold::text(pointer),
         declared_format,
         why,
     }
 }
 
+const EXCERPT_BYTES: usize = 256;
+
 /// A bounded diagnostic excerpt; do not copy hostile argument strings into errors wholesale.
 /// Made only for a refusal.
 fn excerpt(value: &str) -> String {
-    const LIMIT: usize = 256;
-    let mut end = value.len().min(LIMIT);
+    let mut end = value.len().min(EXCERPT_BYTES);
     while !value.is_char_boundary(end) {
         end -= 1;
     }
@@ -554,25 +573,43 @@ fn walk(
 ) -> Result<(), ArgRefusal> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ArgRefusal {
-            pointer: excerpt(pointer),
+            pointer: crate::cold::text(pointer),
             declared_format: None,
             why: ArgWhy::DepthExceeded,
         });
     }
     inspect.work.nodes(|nodes| {
         expanded(inspect, schemas, nodes).map_err(|why| ArgRefusal {
-            pointer: excerpt(pointer),
+            pointer: crate::cold::text(pointer),
             declared_format: None,
             why,
         })?;
         let unreadable = |pointer: &str| ArgRefusal {
-            pointer: excerpt(pointer),
+            pointer: crate::cold::text(pointer),
             declared_format: None,
             why: ArgWhy::WorkExceeded,
         };
         if value.first() == Some(&b'{') {
             let object =
                 busbar_contract::spans::members(value, 0).ok_or_else(|| unreadable(pointer))?;
+            let Some(first) = object.members.first() else {
+                return Ok(());
+            };
+            let rules = object_rules(inspect, nodes);
+            let mut name_schemas = Vec::new();
+            name_schemas.extend(
+                nodes
+                    .iter()
+                    .filter_map(|n| get(inspect.doc, *n, "propertyNames")),
+            );
+            let mut names = Vec::new();
+            if !name_schemas.is_empty() {
+                expanded(inspect, &name_schemas, &mut names).map_err(|why| {
+                    pointer.push('/');
+                    push_token(pointer, &first.key);
+                    refusal(pointer, None, why)
+                })?;
+            }
             for member in &object.members {
                 let k = member.key.as_str();
                 let v = value
@@ -582,23 +619,29 @@ fn walk(
                 pointer.push('/');
                 push_token(pointer, k);
                 inspect.work.nodes(|children| {
-                    child_for_key(inspect, nodes, k, children).map_err(|why| ArgRefusal {
-                        pointer: excerpt(pointer),
-                        declared_format: None,
-                        why,
-                    })?;
+                    if !names.is_empty()
+                        && judge_declared(inspect.doc, &names, k.trim(), pointer, judge, scan)?
+                    {
+                        scan.strings_seen += 1;
+                    }
+                    child_for_key(inspect, &rules, k, children)
+                        .map_err(|why| refusal(pointer, None, why))?;
                     walk(children, v, pointer, depth + 1, judge, scan, inspect)
                 })?;
                 pointer.truncate(mark);
             }
             Ok(())
         } else if let Some(items) = elements(value) {
+            let mut rules = Vec::with_capacity(nodes.len());
+            rules.extend(nodes.iter().map(|n| ArrayRule::new(inspect.doc, *n)));
             for (i, v) in items.enumerate() {
                 let mark = pointer.len();
                 pointer.push('/');
                 let _ = write!(pointer, "{i}");
                 inspect.work.nodes(|children| {
-                    child_for_index(inspect, nodes, i, children);
+                    for rule in &mut rules {
+                        rule.select(inspect.doc, children);
+                    }
                     walk(children, v, pointer, depth + 1, judge, scan, inspect)
                 })?;
                 pointer.truncate(mark);
@@ -633,12 +676,7 @@ fn judge_string(
 ) -> Result<(), ArgRefusal> {
     scan.strings_seen += 1;
     let trimmed = s.trim();
-    let mut declared = urlish_formats(doc, nodes).peekable();
-    if declared.peek().is_some() {
-        scan.declared_judged += 1;
-        for (format, kind) in declared {
-            judge_argument(kind, trimmed, judge).map_err(refused_at(pointer, Some(&format)))?;
-        }
+    if judge_declared(doc, nodes, trimmed, pointer, judge, scan)? {
         return Ok(());
     }
     if starts_with_http(trimmed) {
@@ -656,6 +694,27 @@ fn judge_string(
         .map_err(refused_at(pointer, None));
     }
     Ok(())
+}
+
+/// Check all destination formats applied at this schema position. Only string values
+/// take the additional undeclared-URL path; property names require an explicit declaration.
+fn judge_declared(
+    doc: &[u8],
+    nodes: &[Node],
+    text: &str,
+    pointer: &str,
+    judge: &mut Judge<'_>,
+    scan: &mut ArgScan,
+) -> Result<bool, ArgRefusal> {
+    let mut declared = urlish_formats(doc, nodes).peekable();
+    if declared.peek().is_none() {
+        return Ok(false);
+    }
+    scan.declared_judged += 1;
+    for (format, kind) in declared {
+        judge_argument(kind, text, judge).map_err(refused_at(pointer, Some(&format)))?;
+    }
+    Ok(true)
 }
 
 /// THE WHATWG SPECIAL SCHEMES: the six a WHATWG URL reader reads by the web rules (a backslash is a
@@ -1102,18 +1161,14 @@ fn expand_into(
     seen: &mut std::collections::BTreeSet<usize>,
     budget: usize,
 ) -> Result<(), ArgWhy> {
-    if budget == 0 {
-        return if schemas.is_empty() {
-            Ok(())
-        } else {
-            Err(ArgWhy::SchemaDepth)
-        };
-    }
     let doc = inspect.doc;
     let references = inspect.references;
     for &node in schemas {
         if !is_object(doc, node) || !seen.insert(node.start) {
             continue;
+        }
+        if budget == 0 {
+            return Err(ArgWhy::SchemaDepth);
         }
         out.push(node);
         inspect.work.nodes(|applied| {
@@ -1497,58 +1552,79 @@ fn percent_decoded(fragment: &str) -> Option<std::borrow::Cow<'_, str>> {
     percent_encoding::percent_decode(bytes).decode_utf8().ok()
 }
 
-/// Named properties and every matching property pattern apply together. `additionalProperties`
-/// applies only when neither names the member, as JSON Schema requires, and
-/// `unevaluatedProperties` unless that schema itself evaluates the member. `nodes`
-/// is the position's schema set already [`expanded`]; the children are appended to `out`.
+struct ObjectRule<'a> {
+    named: Option<Node>,
+    patterns: Vec<(std::borrow::Cow<'a, str>, PatternSlot, Node)>,
+    additional: Option<Node>,
+    unevaluated: Option<Node>,
+}
+
+/// Bind the pattern slots once for the object. No cache lock is held while checking a
+/// name, compiling a regex, walking a child, or calling the destination judge.
+fn object_rules<'a>(inspect: &Inspect<'a>, nodes: &[Node]) -> Vec<ObjectRule<'a>> {
+    let doc = inspect.doc;
+    let mut cache = None;
+    let mut rules = Vec::with_capacity(nodes.len());
+    for &node in nodes {
+        let mut patterns = Vec::new();
+        if let Some(entries) = get(doc, node, "patternProperties") {
+            each_member(doc, entries, |pattern, child| {
+                let cache = cache.get_or_insert_with(|| {
+                    inspect
+                        .patterns
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
+                let slot = match cache.get(pattern.as_ref()) {
+                    Some(found) => found.clone(),
+                    None => {
+                        let slot = PatternSlot::default();
+                        cache.insert(crate::cold::text(&pattern), slot.clone());
+                        slot
+                    }
+                };
+                patterns.push((pattern, slot, child));
+            });
+        }
+        rules.push(ObjectRule {
+            named: get(doc, node, "properties"),
+            patterns,
+            additional: get(doc, node, "additionalProperties"),
+            unevaluated: get(doc, node, "unevaluatedProperties").filter(|s| is_object(doc, *s)),
+        });
+    }
+    rules
+}
+
+/// Named properties and every matching pattern apply together. Local coverage suppresses
+/// this rule's additional and unevaluated fallback, including boolean schemas.
 fn child_for_key(
     inspect: &Inspect<'_>,
-    nodes: &[Node],
+    rules: &[ObjectRule<'_>],
     key: &str,
     out: &mut Vec<Node>,
 ) -> Result<(), ArgWhy> {
     let doc = inspect.doc;
-    for &node in nodes {
+    let matches = matching_key(&inspect.work, key);
+    for rule in rules {
         let mut covered = false;
-        if let Some(named) =
-            get(doc, node, "properties").and_then(|props| member(doc, props.start, key))
-        {
+        if let Some(named) = rule.named.and_then(|props| member(doc, props.start, key)) {
             out.push(named);
             covered = true;
         }
-        if let Some(entries) = get(doc, node, "patternProperties") {
-            let mut failed = None;
-            each_member(doc, entries, |pattern, child| {
-                if failed.is_some() {
-                    return;
-                }
-                match pattern_matches(&pattern, key, inspect.patterns, &inspect.work.key) {
-                    Ok(true) => {
-                        out.push(child);
-                        covered = true;
-                    }
-                    Ok(false) => {}
-                    Err(why) => failed = Some(why),
-                }
-            });
-            if let Some(why) = failed {
-                return Err(why);
+        for (pattern, slot, child) in &rule.patterns {
+            if matches(pattern, slot)? {
+                out.push(*child);
+                covered = true;
             }
         }
         if !covered {
-            if let Some(extra) = get(doc, node, "additionalProperties") {
-                covered = true;
+            if let Some(extra) = rule.additional {
                 if is_object(doc, extra) {
                     out.push(extra);
                 }
-            }
-        }
-        // Only this schema's unconditional local evaluation suppresses its fallback.
-        // A sibling branch may fail and therefore contribute no evaluated properties.
-        if !covered {
-            if let Some(extra) =
-                get(doc, node, "unevaluatedProperties").filter(|s| is_object(doc, *s))
-            {
+            } else if let Some(extra) = rule.unevaluated {
                 out.push(extra);
             }
         }
@@ -1556,102 +1632,118 @@ fn child_for_key(
     Ok(())
 }
 
-/// The schema `{"pattern": <pattern>}` a `patternProperties` expression is compiled from.
-#[derive(serde::Serialize)]
-struct PatternSchema<'a> {
-    pattern: &'a str,
-}
-
-/// Use the fleet's JSON Schema engine's ECMA-262 translation, not Rust regex syntax. Compile each
-/// distinct expression once for the plan; no tool arguments survive the call.
-fn pattern_matches(
-    pattern: &str,
-    key: &str,
-    patterns: &Patterns,
-    scratch: &std::cell::RefCell<Vec<u8>>,
-) -> Result<bool, ArgWhy> {
-    let matcher = {
-        let mut compiled = patterns
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match compiled.get(pattern) {
-            Some(matcher) => matcher.clone(),
-            None => {
+/// One decoded key for all candidate expressions at this object position.
+fn matching_key<'a>(
+    work: &'a Work,
+    key: &'a str,
+) -> impl Fn(&str, &PatternSlot) -> Result<bool, ArgWhy> + 'a {
+    let instance = std::cell::OnceCell::new();
+    move |pattern, slot| {
+        let matcher = slot
+            .get_or_init(|| {
+                #[derive(serde::Serialize)]
+                struct PatternSchema<'p> {
+                    pattern: &'p str,
+                }
                 #[cfg(test)]
                 counts::bump(&counts::PATTERN_COMPILES);
-                // jsonschema builds only from its own tree: the schema enters through the facade's
-                // foreign door, so no other JSON library is named here.
-                let matcher = scratch
-                    .try_borrow_mut()
-                    .ok()
-                    .and_then(|mut bytes| {
-                        bytes.clear();
-                        json::to_writer(&mut *bytes, &PatternSchema { pattern }).ok()?;
-                        json::parse_foreign(&bytes[..]).ok()
-                    })
-                    .and_then(|schema| jsonschema::validator_for(&schema).ok())
-                    .map(std::sync::Arc::new);
-                compiled.insert(crate::cold::owned!("{pattern}"), matcher.clone());
-                matcher
+                let schema = pattern_input(work, &PatternSchema { pattern })?;
+                jsonschema::validator_for(&schema).ok()
+            })
+            .as_ref()
+            .ok_or(ArgWhy::SchemaPattern)?;
+        let instance = instance
+            .get_or_init(|| {
+                #[cfg(test)]
+                counts::bump(&counts::PATTERN_KEYS);
+                pattern_input(work, key)
+            })
+            .as_ref()
+            .ok_or(ArgWhy::SchemaPattern)?;
+        match matcher.validate(instance) {
+            Ok(()) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    jsonschema::error::ValidationErrorKind::Pattern { .. }
+                ) =>
+            {
+                Ok(false)
             }
+            Err(_) => Err(ArgWhy::SchemaPattern),
         }
-    };
-    let Some(matcher) = matcher else {
-        return Err(ArgWhy::SchemaPattern);
-    };
-    let Some(key) = scratch.try_borrow_mut().ok().and_then(|mut bytes| {
-        bytes.clear();
-        json::to_writer(&mut *bytes, key).ok()?;
-        json::parse_foreign(&bytes[..]).ok()
-    }) else {
-        return Err(ArgWhy::SchemaPattern);
-    };
-    let matched = matcher.validate(&key);
-    match matched {
-        Ok(()) => Ok(true),
-        Err(error)
-            if matches!(
-                error.kind(),
-                jsonschema::error::ValidationErrorKind::Pattern { .. }
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(_) => Err(ArgWhy::SchemaPattern),
     }
 }
 
-/// The schema(s) governing array element `index`: the tuple position where the schema gives one
-/// (`prefixItems`, or the legacy array form of `items`), otherwise the single `items` schema, and
-/// `contains` conservatively applies to every item, and `unevaluatedItems` applies unless that
-/// schema itself gives the element an unconditional item schema. `nodes` is
-/// the position's schema set already [`expanded`]; the children are appended to `out`.
-fn child_for_index(inspect: &Inspect<'_>, nodes: &[Node], index: usize, out: &mut Vec<Node>) {
-    let doc = inspect.doc;
-    for &node in nodes {
-        if let Some(contains) = get(doc, node, "contains").filter(|s| is_object(doc, *s)) {
-            out.push(contains);
+/// jsonschema consumes its own JSON tree. Reuse the call's byte buffer for that conversion.
+fn pattern_input<T: serde::de::DeserializeOwned>(
+    work: &Work,
+    value: &(impl serde::Serialize + ?Sized),
+) -> Option<T> {
+    let mut bytes = work.key.try_borrow_mut().ok()?;
+    bytes.clear();
+    json::to_writer(&mut *bytes, value).ok()?;
+    json::parse_foreign(&bytes[..]).ok()
+}
+
+struct Tuple<'a> {
+    start: usize,
+    items: crate::checks::Elements<'a>,
+}
+
+impl<'a> Tuple<'a> {
+    fn at(doc: &'a [u8], node: Node) -> Option<Self> {
+        Some(Self {
+            start: node.start,
+            items: elements(node.of(doc))?,
+        })
+    }
+
+    fn next(&mut self) -> Option<Node> {
+        let position = self.items.next_span()?;
+        Some(Span::new(
+            self.start + position.start,
+            self.start + position.end,
+        ))
+    }
+}
+
+struct ArrayRule<'a> {
+    contains: Option<Node>,
+    prefix: Option<Tuple<'a>>,
+    legacy: Option<Tuple<'a>>,
+    tail: Option<Node>,
+    unevaluated: Option<Node>,
+}
+
+impl<'a> ArrayRule<'a> {
+    /// Advance the tuple readers alongside the argument, including boolean or malformed
+    /// tuple entries whose presence determines which fallback is selected.
+    fn new(doc: &'a [u8], node: Node) -> Self {
+        let items = get(doc, node, "items");
+        let legacy = items.and_then(|s| Tuple::at(doc, s));
+        Self {
+            contains: get(doc, node, "contains").filter(|s| is_object(doc, *s)),
+            prefix: get(doc, node, "prefixItems").and_then(|s| Tuple::at(doc, s)),
+            tail: if legacy.is_some() {
+                get(doc, node, "additionalItems")
+            } else {
+                items
+            },
+            legacy,
+            unevaluated: get(doc, node, "unevaluatedItems").filter(|s| is_object(doc, *s)),
         }
-        let tuple = get(doc, node, "prefixItems");
-        let item = if let Some(at) = tuple.and_then(|tuple| nth_element(doc, tuple, index)) {
-            Some(at)
-        } else {
-            let items = get(doc, node, "items");
-            match items.filter(|i| i.of(doc).first() == Some(&b'[')) {
-                Some(tuple) => {
-                    nth_element(doc, tuple, index).or_else(|| get(doc, node, "additionalItems"))
-                }
-                None => items,
-            }
-        };
-        if let Some(item) = item.filter(|s| is_object(doc, *s) || is_bool(doc, *s)) {
-            out.push(item);
-        } else if let Some(extra) =
-            get(doc, node, "unevaluatedItems").filter(|s| is_object(doc, *s))
-        {
-            out.push(extra);
-        }
+    }
+
+    fn select(&mut self, doc: &[u8], out: &mut Vec<Node>) {
+        out.extend(self.contains);
+        let prefix = self.prefix.as_mut().and_then(Tuple::next);
+        let legacy = self.legacy.as_mut().and_then(Tuple::next);
+        let item = prefix.or(legacy).or(self.tail);
+        out.extend(
+            item.filter(|s| is_object(doc, *s) || is_bool(doc, *s))
+                .or(self.unevaluated),
+        );
     }
 }
 
@@ -1664,6 +1756,8 @@ pub(crate) mod counts {
     thread_local! {
         /// Weight walks of a pinned schema.
         pub(crate) static SCHEMA_WEIGHS: Cell<usize> = const { Cell::new(0) };
+        /// Object member names converted for the pattern matcher.
+        pub(crate) static PATTERN_KEYS: Cell<usize> = const { Cell::new(0) };
         /// `patternProperties` expressions compiled.
         pub(crate) static PATTERN_COMPILES: Cell<usize> = const { Cell::new(0) };
     }

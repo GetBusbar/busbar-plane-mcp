@@ -14,9 +14,15 @@ const SECTION: &[u8] = br#"{
     "pin": {"mechanism": "unpinned"},
     "prompts_allow": {
       "greet": {"description": "Greets.", "template": "Hello {who}<script>x</script> {missing}"},
+      "audio": {"messages": [
+        {"content": {"type": "text", "text": "Listen"}},
+        {"content": {"type": "audio", "data": "aGk=", "mime_type": "audio/wav"}}
+      ]},
       "typed": {"messages": [
         {"role": "assistant", "content": {"type": "text", "text": "Hi {who}"}},
-        {"content": {"type": "image", "data": "aGk=", "mime_type": "image/png"}}
+        {"content": {"type": "image", "data": "aGk=", "mime_type": "image/png"}},
+        {"content": {"type": "resource", "resource": {"uri": "file:///note/{who}"}}},
+        {"content": {"type": "resource", "resource": {"uri": "file:///data", "blob": "aGk="}}}
       ]}
     },
     "resources_allow": {"file:///shared": {"text": "fs copy"}},
@@ -57,7 +63,12 @@ fn prompts_get(
     id: &Value,
     params: Option<&Value>,
 ) -> Result<Vec<u8>, Refusal> {
-    super::prompts_get(prompt, id, params.map(Raw::of).as_ref())
+    super::prompts_get(
+        prompt,
+        id,
+        params.map(Raw::of).as_ref(),
+        crate::revision::Revision::R2026_07_28,
+    )
 }
 
 fn resources_read(
@@ -70,7 +81,7 @@ fn resources_read(
 }
 
 fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result<Cow<'t, str>, ()> {
-    super::substitute_arguments(template, params.map(Raw::of).as_ref())
+    Arguments::gather(params.map(Raw::of).as_ref()).substitute(template)
 }
 
 fn read(bytes: Vec<u8>) -> Value {
@@ -96,17 +107,54 @@ fn a_template_substitutes_once_then_normalises_and_keeps_unknown_placeholders() 
 #[test]
 fn a_typed_prompt_renders_each_message_and_leaves_media_untouched() {
     let c = catalogue();
+    let id = json!(1);
     let params = json!({"name": "fs_typed", "arguments": {"who": "Ann"}});
-    let prompt = prompt_named(&c, &json!(1), Some(&params), &everyone).expect("found");
-    let v = read(prompts_get(prompt, &json!(1), Some(&params)).unwrap());
+    let prompt = prompt_named(&c, &id, Some(&params), &everyone).expect("found");
+    let rendered = prompts_get(prompt, &id, Some(&params)).unwrap();
+    let legacy = super::prompts_get(
+        prompt,
+        &id,
+        Some(&Raw::of(&params)),
+        crate::revision::Revision::R2024_11_05,
+    )
+    .unwrap();
+    assert_eq!(legacy, rendered);
+    let v = read(rendered);
     assert_eq!(
         v["result"]["messages"],
         json!([
             {"role": "assistant", "content": {"type": "text", "text": "Hi Ann"}},
-            {"role": "user", "content": {"type": "image", "data": "aGk=", "mimeType": "image/png"}}
+            {"role": "user", "content": {"type": "image", "data": "aGk=", "mimeType": "image/png"}},
+            {"role": "user", "content": {"type": "resource", "resource": {"uri": "file:///note/Ann", "text": ""}}},
+            {"role": "user", "content": {"type": "resource", "resource": {"uri": "file:///data", "blob": "aGk="}}}
         ])
     );
     assert!(v["result"].get("description").is_none());
+}
+
+#[test]
+fn a_prompt_audio_message_requires_a_revision_that_can_express_it() {
+    use crate::revision::Revision;
+
+    let c = catalogue();
+    let id = json!(7);
+    let params = json!({"name": "fs_audio"});
+    let prompt = prompt_named(&c, &id, Some(&params), &everyone).expect("the visible audio prompt");
+    let refused = super::prompts_get(prompt, &id, None, Revision::R2024_11_05).unwrap_err();
+    assert_eq!(refused.id, Some(Raw::of(&id)));
+    assert_eq!(refused.code, crate::codec::CODE_INTERNAL);
+
+    for revision in [
+        Revision::R2025_06_18,
+        Revision::R2025_11_25,
+        Revision::R2026_07_28,
+    ] {
+        let reply = read(super::prompts_get(prompt, &id, None, revision).unwrap());
+        assert_eq!(
+            reply["result"]["messages"][1]["content"],
+            json!({"type": "audio", "data": "aGk=", "mimeType": "audio/wav"})
+        );
+    }
 }
 
 #[test]
@@ -304,7 +352,7 @@ fn absent_and_ungranted_resources_use_current_invalid_params_and_echo_only_reque
         );
 
         assert_eq!(
-            crate::adapt::lower_answer(&refused.body(), &mut Vec::new()),
+            crate::adapt::lower_answer(&refused.body(), None, &mut Vec::new()),
             Some(crate::adapt::Lowered::Unchanged),
         );
     }
@@ -347,4 +395,67 @@ fn unknown_prompt_is_invalid_params_and_oversized_selectors_are_not_echoed() {
     assert!(refusal.body().len() < 1024);
     let refusal = resources_read(&c, &json!(1), Some(&json!({"uri":long})), &everyone).unwrap_err();
     assert!(refusal.body().len() < 1024);
+}
+
+#[test]
+fn escaped_argument_names_and_values_share_the_last_binding_across_messages() {
+    // Raw preserves both spellings for this reader-level check.
+    let raw =
+        Raw::from_written(br#"{"name":"fs_typed","arguments":{"who":"Ann","w\u0068o":"A\"B"}}"#);
+    let c = catalogue();
+    let prompt = super::prompt_named(&c, &7, Some(&raw), &everyone).unwrap();
+    let response = read(
+        super::prompts_get(
+            prompt,
+            &7,
+            Some(&raw),
+            crate::revision::Revision::R2026_07_28,
+        )
+        .unwrap(),
+    );
+    let messages = &response["result"]["messages"];
+    assert_eq!(messages[0]["content"]["text"], "Hi A\"B");
+    assert_eq!(
+        messages[2]["content"]["resource"]["uri"],
+        "file:///note/A\"B"
+    );
+
+    let raw = Raw::from_written(br#"{"arguments":{"who":"Ann","who":null}}"#);
+    assert_eq!(
+        Arguments::gather(Some(&raw)).substitute("{who}").unwrap(),
+        "{who}"
+    );
+}
+
+#[test]
+fn static_text_is_normalised_and_template_text_is_normalised_after_substitution() {
+    let section = br#"{"docs":{"url":"https://docs.example/mcp","pin":{"mechanism":"unpinned"},
+        "prompts_allow":{"example":{"description":"An <b>example</b>","template":"<{tag}>example</{tag}>"}},
+        "resources_allow":{"docs://ref":{"name":"<b>title</b>","text":"<b>reference</b>"}},
+        "resource_templates_allow":{"docs://ref/{tag}":{"text":"<{tag}>reference</{tag}>"}}}}"#;
+    let c = Catalogue::build(
+        1,
+        &crate::statement::test_support::read_tools_section(section).unwrap(),
+    );
+    let params = json!({"name":"docs_example","arguments":{"tag":"b"}});
+    let prompt = prompt_named(&c, &json!(1), Some(&params), &everyone).unwrap();
+    let rendered = read(prompts_get(prompt, &json!(1), Some(&params)).unwrap());
+    assert_eq!(rendered["result"]["description"], "An example");
+    assert_eq!(
+        rendered["result"]["messages"][0]["content"]["text"],
+        "example"
+    );
+    let listed = read(c.prompts_list(&1, &everyone));
+    assert_eq!(listed["result"]["prompts"][0]["description"], "An example");
+    let concrete = match c.resource_by_uri(&everyone, "docs://ref") {
+        Lookup::One(res) => concrete_content(res),
+        _ => panic!("one resource"),
+    };
+    assert!(matches!(concrete.text, Some(Cow::Borrowed("reference"))));
+    for uri in ["docs://ref", "docs://ref/b"] {
+        let content =
+            read(resources_read(&c, &json!(1), Some(&json!({"uri":uri})), &everyone).unwrap());
+        assert_eq!(content["result"]["contents"][0]["text"], "reference");
+        assert_eq!(content["result"]["contents"][0]["uri"], uri);
+    }
 }

@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 use crate::answer::{complete_typed, TASKS_EXTENSION_ID};
-use crate::catalogue::{granted, Catalogue, ToolEntry};
+use crate::catalogue::{granted, ToolEntry};
 use crate::checks::{decode_sentinel, member, text_member, text_of};
 use crate::client::jsonrpc::{self as wire, AdvertisedCaps, RpcOutcome};
 use crate::codec::wire_json::read_raw;
@@ -40,7 +40,7 @@ use serde::Serialize;
 
 use crate::tool_arrival::Refusal;
 use crate::tools_config::{
-    McpServerDefCfg, SamplingBoundsCfg, TaskSupport, DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
+    McpServerDefCfg, SamplingBoundsCfg, TaskSupport, ToolsCfg, DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
 };
 use busbar_contract::vocab;
 use busbar_plugin_abi::fail::{fact, refused};
@@ -256,6 +256,10 @@ pub struct AdmittedCall {
     pub entry: std::sync::Arc<ToolEntry>,
     /// The arguments, with any declared answers merged in, as written.
     pub arguments: crate::raw::Raw,
+    /// Accepted operator answers carried into this call.
+    pub operator_answers: Option<Raw>,
+    /// The verified epoch of any retained operator roots answer.
+    pub roots_epoch: Option<u64>,
     /// The caller's request id, as written.
     pub id: crate::raw::Raw,
     /// The caller's own `progressToken`, as written, when it asked for progress.
@@ -284,9 +288,6 @@ pub struct RelayedRetry {
     pub round: u32,
     /// `{inputResponses, requestState}`, the caller's answers and the upstream's state verbatim, as written.
     pub continuation: crate::raw::Raw,
-    /// A stdio child's own requests the caller answered: each answer goes back to the child under
-    /// its request id, and the call the child still owes is read on ([`crate::ask::ChildLeg`]).
-    pub child: Option<crate::ask::ChildLeg>,
 }
 
 /// What [`admit`] decided.
@@ -547,49 +548,53 @@ pub fn custom_param_mismatch(
     }
     // The grammar and the repeats are judged above, so every annotation met here is a valid,
     // distinct token.
-    let refused = crate::adapt::for_each_annotation(entry.input_raw.as_ref(), |path, suffix| {
-        let property = || path;
-        let mut header_name = crate::cold::owned!("mcp-param-{suffix}");
-        header_name.make_ascii_lowercase();
-        let value = header(&header_name);
-        let header_value = value.as_deref().map(str::trim);
-        let body = path.argument_text(arguments.as_bytes());
-        let refusal = match (header_value, body.as_deref()) {
-            (None, None) => return ControlFlow::Continue(()),
-            (None, Some(_)) => crate::cold::owned!(
-                "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
+    let refused = crate::adapt::for_each_annotation(
+        entry.input_raw.as_ref(),
+        arguments,
+        true,
+        |path, suffix, body| {
+            let property = || path;
+            let mut header_name = crate::cold::owned!("mcp-param-{suffix}");
+            header_name.make_ascii_lowercase();
+            let value = header(&header_name);
+            let header_value = value.as_deref().map(str::trim);
+            let refusal = match (header_value, body.as_deref()) {
+                (None, None) => return ControlFlow::Continue(()),
+                (None, Some(_)) => crate::cold::owned!(
+                    "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
                  sets it must also carry the `Mcp-Param-{suffix}` header. Without it an \
                  intermediary routes on a parameter it cannot see.",
-                property = property()
-            ),
-            (Some(_), None) => crate::cold::owned!(
-                "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
+                    property = property()
+                ),
+                (Some(_), None) => crate::cold::owned!(
+                    "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
                  is absent or is not a string, an integer or a boolean, so there is nothing \
                  for it to mirror.",
-                property = property()
-            ),
-            (Some(header_value), Some(body)) => {
-                let Some(decoded) = decode_sentinel(header_value) else {
-                    return ControlFlow::Break(crate::cold::owned!(
+                    property = property()
+                ),
+                (Some(header_value), Some(body)) => {
+                    let Some(decoded) = decode_sentinel(header_value) else {
+                        return ControlFlow::Break(crate::cold::owned!(
                         "The `Mcp-Param-{suffix}` header carries a `=?base64?…?=` sentinel whose \
                          contents are not valid Base64. It is refused rather than decoded \
                          leniently: two intermediaries that disagree about the same bytes are two \
                          different requests."
                     ));
-                };
-                if decoded != body {
-                    crate::cold::owned!(
-                        "The `Mcp-Param-{suffix}` header does not match the body's \
+                    };
+                    if decoded != body {
+                        crate::cold::owned!(
+                            "The `Mcp-Param-{suffix}` header does not match the body's \
                          `arguments.{property}`.",
-                        property = property()
-                    )
-                } else {
-                    return ControlFlow::Continue(());
+                            property = property()
+                        )
+                    } else {
+                        return ControlFlow::Continue(());
+                    }
                 }
-            }
-        };
-        ControlFlow::Break(refusal)
-    });
+            };
+            ControlFlow::Break(refusal)
+        },
+    );
     match refused {
         ControlFlow::Break(refusal) => Some(Cow::Owned(refusal)),
         ControlFlow::Continue(()) => None,
@@ -675,8 +680,8 @@ fn trust_answer(
 /// kernel's Approve said of it ([`Trust`], `trust.serves` over the tool's registration and trust
 /// key after the door's re-fetch sighted it), rendered by [`trust_answer`]. `params` is the
 /// request's `params` as the facade writes it, read in place.
-pub fn admit_trusted(
-    catalogue: &Catalogue,
+pub fn admit_trusted<'a>(
+    tool: impl FnOnce(&str) -> Option<&'a std::sync::Arc<ToolEntry>>,
     id: &impl Serialize,
     params: Option<&Raw>,
     header: &impl Fn(&str) -> Option<String>,
@@ -714,7 +719,7 @@ pub fn admit_trusted(
         );
     }
 
-    let Some(entry) = catalogue.tool(name) else {
+    let Some(entry) = tool(name) else {
         return Admission::Refused(
             not_granted(id, name),
             Some(CallLine::asked(name, REASON_UNKNOWN_TOOL)),
@@ -778,18 +783,25 @@ pub fn admit_trusted(
 
     let mut relay = None;
     let mut answered = None;
+    let mut relayed_answers = None;
+    let mut roots_epoch = None;
     // Busbar's own ask is bound to the digest of the arguments as sent: computed once, above.
     match ask(entry, &sent_digest) {
         crate::ask::AskDecision::Proceed => {}
 
-        crate::ask::AskDecision::Answered(answers) => answered = Some(answers),
+        crate::ask::AskDecision::Answered(answers, epoch) => {
+            roots_epoch = epoch;
+            answered = Some(answers);
+        }
 
-        crate::ask::AskDecision::Relayed(leg) => {
+        crate::ask::AskDecision::Relayed(leg, epoch) => {
+            roots_epoch = epoch;
             if let Some(own) = &leg.answers {
                 if let Some(merged) = merged(arguments.as_bytes(), own.as_bytes()) {
                     arguments = merged;
                 }
             }
+            relayed_answers = leg.answers;
             let continuation = Continuation {
                 input_responses: call
                     .input_responses
@@ -800,7 +812,6 @@ pub fn admit_trusted(
                 member: leg.member,
                 round: leg.round,
                 continuation: Raw::of(&continuation),
-                child: leg.child,
             }));
         }
         crate::ask::AskDecision::Refuse(refusal) => {
@@ -880,11 +891,15 @@ pub fn admit_trusted(
         id: Raw::of(id),
         progress_token: meta
             .and_then(|m| member(m, "progressToken"))
-            .filter(|v| *v != b"null")
+            .filter(|v| {
+                v.len() <= PROGRESS_FRAME_MAX && crate::codec::wire_json::is_string_or_integer(v)
+            })
             .map(Raw::from_written),
         capabilities,
         sent_digest,
         initial_input_responses,
+        operator_answers: answered.or(relayed_answers),
+        roots_epoch,
         relay,
     })
 }
@@ -945,51 +960,10 @@ impl Serialize for Merged<'_> {
     }
 }
 
-/// BUSBAR'S OWN ANSWERS `admitted` goes out with: its arguments under the keys its tool's
-/// `ask_caller` rounds declare, as merged, written as an object.
+/// Answers admitted from the operator exchange, in their original map.
 #[must_use]
 pub fn own_answers(admitted: &AdmittedCall) -> Option<Raw> {
-    let arguments = busbar_contract::spans::members(admitted.arguments.as_bytes(), 0)?;
-    let own = OwnAnswers {
-        rounds: &admitted.entry.ask_caller,
-        bytes: admitted.arguments.as_bytes(),
-        arguments: &arguments,
-    };
-    own.rounds
-        .iter()
-        .flat_map(|round| round.keys())
-        .any(|key| arguments.last(key).is_some())
-        .then(|| Raw::of(&own))
-}
-
-/// The arguments under the keys the rounds declare, as one map (a key two rounds declare once).
-struct OwnAnswers<'a> {
-    rounds: &'a [crate::tools_config::AskRoundCfg],
-    bytes: &'a [u8],
-    arguments: &'a busbar_contract::spans::Object,
-}
-
-impl Serialize for OwnAnswers<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{Error as _, SerializeMap as _};
-        let mut map = serializer.serialize_map(None)?;
-        for (at, round) in self.rounds.iter().enumerate() {
-            for key in round.keys() {
-                let declared_before = self.rounds[..at].iter().any(|r| r.contains_key(key));
-                let Some(answer) = self.arguments.last(key).filter(|_| !declared_before) else {
-                    continue;
-                };
-                let value = self
-                    .bytes
-                    .get(answer.value_start..answer.value_end)
-                    .ok_or_else(|| S::Error::custom("a member outside its object"))?;
-                let value: busbar_contract::json::LazyValue<'_> =
-                    busbar_contract::json::parse(value).map_err(S::Error::custom)?;
-                map.serialize_entry(key, &value)?;
-            }
-        }
-        map.end()
-    }
+    admitted.operator_answers.clone()
 }
 
 /// The argument guard ([`crate::argguard`]) on an admitted call: the arguments that go out (the
@@ -1011,26 +985,41 @@ pub fn judge_arguments(
         &admitted.arguments,
         |dest| judge(entry, dest),
     )
+    .map_err(|refused| ("arguments", refused))
     .and_then(|scan| {
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
         let responses = continuation
             .and_then(|c| member(c.as_bytes(), "inputResponses"))
             .or_else(|| admitted.initial_input_responses.as_ref().map(Raw::as_bytes));
         if let Some(responses) = responses {
-            crate::argguard::guard_responses(responses, |dest| judge(entry, dest))?;
+            crate::argguard::guard_responses(responses, |dest| judge(entry, dest))
+                .map_err(|refused| ("inputResponses", refused))?;
         }
         Ok(scan)
     });
     match checked {
         Ok(_) => Admission::Go(admitted),
-        Err(refused) => {
+        Err((input, refused)) => {
+            #[derive(Serialize)]
+            struct Location {
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pointer: Option<String>,
+                reason: &'static str,
+            }
+            let data = Location {
+                pointer: refused
+                    .abbreviated_location()
+                    .then(|| crate::cold::owned!("/{input}{}", refused.pointer)),
+                reason: REASON_TOOL_ARGUMENT_REFUSED,
+            };
             let message: String = crate::cold::owned!("{}", refused);
             Admission::Refused(
-                catalogue_refusal(
+                error(
                     STATUS_FORBIDDEN,
                     &admitted.id,
+                    CODE_REFUSED,
                     message,
-                    REASON_TOOL_ARGUMENT_REFUSED,
+                    Some(Raw::of(&data)),
                 ),
                 Some(CallLine::resolved(
                     entry,
@@ -1044,7 +1033,7 @@ pub fn judge_arguments(
 
 /// What busbar declares to `def`'s server for `admitted`'s call: each ask kind the operator lets the
 /// server put to callers AND the caller declared it can answer (the ask is relayed, Law 11).
-fn advertised(admitted: &AdmittedCall, def: &McpServerDefCfg) -> AdvertisedCaps {
+pub(crate) fn advertised(admitted: &AdmittedCall, def: &McpServerDefCfg) -> AdvertisedCaps {
     let capabilities = admitted.capabilities.as_bytes();
     let declares = |k: &str| member(capabilities, k).is_some_and(|v| v != b"null");
     AdvertisedCaps {
@@ -1110,6 +1099,35 @@ pub struct OutboundCall {
     pub fields: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+}
+
+impl OutboundCall {
+    /// Rebind a locally generated HTTP operation before it enters an upstream session.
+    /// Edit only the two correlation fields so application-owned bytes keep their spelling.
+    pub(crate) fn bind_member_id(&mut self, id: &Raw) -> Option<()> {
+        use crate::codec::wire_json::member as field;
+        let at = field(&self.body, 0, "id")?;
+        let progress = field(&self.body, 0, "params")
+            .and_then(|p| field(&self.body, p.start, "_meta"))
+            .and_then(|m| field(&self.body, m.start, "progressToken"))
+            .filter(|s| s.of(&self.body) != b"null");
+        let replace = |body: &mut Vec<u8>, span: busbar_contract::spans::Span, bytes: &[u8]| {
+            body.splice(span.start..span.end, bytes.iter().copied());
+        };
+        if let Some(progress) = progress {
+            let token = Raw::of(&wire::ProgressToken(id));
+            let mut edits = [(at, id.as_bytes()), (progress, token.as_bytes())];
+            if at.start < progress.start {
+                edits.swap(0, 1);
+            }
+            for (span, bytes) in edits {
+                replace(&mut self.body, span, bytes);
+            }
+        } else {
+            replace(&mut self.body, at, id.as_bytes());
+        }
+        Some(())
+    }
 }
 
 /// The path and query of `url`: everything from the first `/` after the authority, or `/`; the
@@ -1274,6 +1292,14 @@ pub(crate) fn look_failed(admitted: &AdmittedCall, why: &str) -> (Refusal, Optio
         "MCP server `{}` could not be verified before the call ({why}), so the call was not sent",
         entry.server
     );
+    refused_before_dispatch(admitted, message)
+}
+
+/// A protocol failure before a member receives its tool call, including the refused call's audit row.
+pub(crate) fn refused_before_dispatch(
+    admitted: &AdmittedCall,
+    message: String,
+) -> (Refusal, Option<CallLine>) {
     (
         catalogue_refusal(
             STATUS_BAD_GATEWAY,
@@ -1282,7 +1308,7 @@ pub(crate) fn look_failed(admitted: &AdmittedCall, why: &str) -> (Refusal, Optio
             vocab::REASON_UPSTREAM_FAILED,
         ),
         Some(CallLine::resolved(
-            entry,
+            &admitted.entry,
             vocab::OUTCOME_REFUSED,
             vocab::REASON_UPSTREAM_FAILED,
         )),
@@ -1306,11 +1332,9 @@ fn failure_answer(
     }
 }
 
-/// The payload of the LAST `data:` field in an event-stream body: a POST answered as a stream may
-/// carry progress ahead of the response, and the response is what the stream was opened to
-/// deliver.
-#[must_use]
-pub fn last_sse_data(raw: &[u8]) -> Cow<'_, [u8]> {
+/// The payload of the last event, for the event-stream parser's tests.
+#[cfg(test)]
+fn last_sse_data(raw: &[u8]) -> Cow<'_, [u8]> {
     match String::from_utf8_lossy(raw) {
         Cow::Borrowed(text) => match event_stream_events(text).last() {
             Some(Cow::Owned(joined)) => Cow::Owned(joined.into_bytes()),
@@ -1336,7 +1360,7 @@ impl Found {
     /// `event` (one of `text`'s events, or none) located in `text`, borrowing nothing from it.
     fn of(text: &str, event: Option<Cow<'_, str>>) -> Self {
         match event {
-            None => Found::Nothing,
+            None | Some(Cow::Borrowed("")) => Found::Nothing,
             Some(Cow::Owned(joined)) => Found::Joined(joined),
             Some(Cow::Borrowed(data)) => {
                 let start = (data.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
@@ -1425,8 +1449,9 @@ fn event_stream_lines(text: &str) -> impl Iterator<Item = &str> {
 /// The most `notifications/progress` messages relayed to the caller of one call.
 pub(crate) const PROGRESS_MAX: u32 = 256;
 
-/// The longest member message (stdio) or event (HTTP event stream), in bytes as the member wrote
-/// it, that is read as a progress message.
+/// The limit for the deframed stdio JSON or the SSE input through its blank-line CR or LF,
+/// and for the outgoing EMIT JSON or full SSE event. Core adds a line terminator to EMIT;
+/// the LF after an SSE blank-line CR is consumed separately.
 pub(crate) const PROGRESS_FRAME_MAX: usize = 65_536;
 
 /// What busbar's own progress tokens begin with (`client::jsonrpc::ProgressToken` writes
@@ -1450,6 +1475,8 @@ pub(crate) enum ProgressTo {
 /// member's event stream stands, and the one buffer a relayed message is written in.
 #[derive(Debug, Default)]
 pub(crate) struct ProgressRelay {
+    /// Latest of the two endpoints' progress schemas. Each later revision adds optional fields.
+    pub(crate) schema_revision: Option<crate::revision::Revision>,
     /// `params._meta.progressToken` of the request now out to the member, as written.
     correlation: Option<(Raw, Revision, Revision)>,
     /// Messages relayed so far (never more than [`PROGRESS_MAX`]).
@@ -1573,7 +1600,10 @@ impl ProgressRelay {
         use crate::codec::wire_json::{canonical, same_id};
         use crate::ir::{Identifier, Json, Metadata, Notification, Operation};
         let message = message.trim_ascii();
-        if self.relayed >= PROGRESS_MAX || message.len() > PROGRESS_FRAME_MAX {
+        if self.relayed >= PROGRESS_MAX
+            || message.len() > PROGRESS_FRAME_MAX
+            || caller.as_bytes().len() > PROGRESS_FRAME_MAX
+        {
             return None;
         }
         let (sent, source, target) = self.correlation.as_ref()?;
@@ -1584,6 +1614,17 @@ impl ProgressRelay {
         };
         if !same_id(progress.token.json().bytes(), sent.as_bytes()) {
             return None;
+        }
+        if self.schema_revision.unwrap_or(Revision::R2026_07_28) == Revision::R2026_07_28 {
+            if let Some(params) = member(message, "params") {
+                let meta = Json::read(params).ok()?.single_member("_meta").ok()?;
+                // This notification belongs to the in-flight call. Only subscriptions/listen
+                // delivers notifications under the modern subscription identifier.
+                if meta.is_some_and(|meta| meta.member(crate::subscribe::SUBSCRIPTION_ID).is_some())
+                {
+                    return None;
+                }
+            }
         }
 
         // The caller owns the token. Only progress facts and metadata cross the relay.
@@ -1604,6 +1645,9 @@ impl ProgressRelay {
         canonical(&bytes, &mut self.out).ok()?;
         if to == ProgressTo::Stream {
             self.out.extend_from_slice(b"\n\n");
+        }
+        if self.out.len() > PROGRESS_FRAME_MAX {
+            return None;
         }
         self.relayed += 1;
         Some(&self.out)
@@ -1847,6 +1891,15 @@ impl AskRefusal {
             AskRefusal::SamplingBound { .. } => "sampling_bound_exceeded",
         }
     }
+
+    fn for_call(&self, admitted: &AdmittedCall) -> (Refusal, CallLine) {
+        let message: String = crate::cold::owned!("{}", self);
+        let reason = self.audit_reason();
+        (
+            catalogue_refusal(STATUS_FORBIDDEN, &admitted.id, message, reason),
+            CallLine::resolved(&admitted.entry, vocab::OUTCOME_REFUSED, reason),
+        )
+    }
 }
 
 /// What one far-end answer came to.
@@ -1869,10 +1922,16 @@ pub enum Settled {
         result: Raw,
         /// The upstream round it asked on.
         round: u32,
-        /// A stdio child's own requests, when that is what asked: `result` is then their
-        /// `inputRequests`, each verbatim ([`crate::tool_program::relayed_asks`]).
-        child: Option<crate::ask::ChildLeg>,
     },
+}
+
+/// One member response, with the dialect of the operation that produced it.
+#[derive(Clone, Copy)]
+pub(crate) struct MemberReply<'a> {
+    pub(crate) revision: crate::revision::Revision,
+    pub(crate) status: u32,
+    pub(crate) raw: &'a [u8],
+    pub(crate) sse: bool,
 }
 
 /// SETTLE ONE ROUND's far-end answer. `status` is the far end's, `sse` = its answer is an event
@@ -1880,15 +1939,20 @@ pub enum Settled {
 /// `sent_id` the id the round's request carried (a `transport: stdio` member's carries the unit's
 /// own, `crate::tool_program::call_id`).
 #[must_use]
-pub fn settle_call_as(
+pub(crate) fn settle_call_as(
     admitted: &AdmittedCall,
     def: Option<&McpServerDefCfg>,
-    status: u32,
-    raw: &[u8],
-    sse: bool,
+    reply: MemberReply<'_>,
+    caller_revision: crate::revision::Revision,
     round: u32,
     sent_id: &impl Serialize,
 ) -> Settled {
+    let MemberReply {
+        revision,
+        status,
+        raw,
+        sse,
+    } = reply;
     if (300..400).contains(&status) {
         let reason: String = crate::cold::owned!(
             "MCP upstream answered HTTP {status}, a redirect; busbar never follows one, and \
@@ -1897,22 +1961,38 @@ pub fn settle_call_as(
         return upstream_failed(admitted, &reason);
     }
     let body = answer_body(raw, sse, sent_id);
-    match wire::parse_response_id(&body, sent_id) {
-        RpcOutcome::Result(_) => completed(admitted, &body),
-        failure @ (RpcOutcome::Error { .. }
-        | RpcOutcome::Malformed(_)
-        | RpcOutcome::Uncorrelated(_)) => upstream_failed(
-            admitted,
-            &failure_reason(status, &failure).unwrap_or_default(),
-        ),
-        RpcOutcome::InputRequired { kind } => {
-            let payload = result_of(&body).unwrap_or_else(|| Raw::from_written(b"{}"));
-            match judge_ask(admitted, def, round, kind, payload) {
+    let failure = match wire::read_answer(&body, &Raw::of(sent_id)) {
+        Ok(wire::Answer::Result(_)) if !(200..300).contains(&status) => {
+            let reason: String = crate::cold::owned!("MCP upstream returned HTTP {status}");
+            return upstream_failed(admitted, &reason);
+        }
+        Ok(wire::Answer::Result(result)) => {
+            let bytes = result.of(&body);
+            if !crate::registry::is_input_required(bytes) {
+                return completed(admitted, &body, bytes, revision, caller_revision);
+            }
+            // Normalize only a retained ask. Duplicate request keys have the same last-wins
+            // interpretation in its grant decision and its forwarded payload.
+            let Some(payload) = crate::codec::wire_json::raw_at(&body, result) else {
+                return upstream_failed(
+                    admitted,
+                    "MCP upstream returned an unreadable input-required result",
+                );
+            };
+            let kind =
+                wire::input_required_kind(payload.as_bytes()).unwrap_or(wire::ServerAsk::Sampling);
+            return match judge_ask(admitted, def, round, kind, payload) {
                 Ok(settled) => settled,
                 Err(refusal) => ask_refused(admitted, &refusal),
-            }
+            };
         }
-    }
+        Ok(wire::Answer::Error(error)) => wire::response_error(&body, error),
+        Err(failure) => failure,
+    };
+    upstream_failed(
+        admitted,
+        &failure_reason(status, &failure).unwrap_or_default(),
+    )
 }
 
 /// The correlated response of an event stream, else the body itself. Notifications may follow
@@ -1938,11 +2018,15 @@ pub(crate) fn answer_body<'a>(raw: &'a [u8], sse: bool, sent_id: &impl Serialize
 fn answering_event<'t>(text: &'t str, sent_id: &impl Serialize) -> Option<Cow<'t, str>> {
     let mut answering: Option<Cow<'t, str>> = None;
     let mut last: Option<Cow<'t, str>> = None;
+    let sent = Raw::of(sent_id);
     for event in event_stream_events(text) {
-        if matches!(
-            wire::parse_response_id(event.as_bytes(), sent_id),
-            RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. } | RpcOutcome::Error { .. }
-        ) {
+        let bytes = event.as_bytes();
+        let correlated = match wire::read_answer(bytes, &sent) {
+            Ok(wire::Answer::Result(_)) => true,
+            Ok(wire::Answer::Error(error)) => wire::error_code(bytes, error).is_some(),
+            Err(_) => false,
+        };
+        if correlated {
             answering = Some(event);
             last = None;
         } else {
@@ -1973,7 +2057,7 @@ fn failure_reason(status: u32, outcome: &RpcOutcome) -> Option<String> {
 }
 
 /// What one round's far-end answer is to a TASK (SEP-2663's statuses, the served engine's task
-/// runner): the tool's own result, which the task inlines as it came; an upstream failure, which
+/// runner): the tool's own result for task settlement; an upstream failure, which
 /// fails the task; or an ask, which the rounds already judged.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Leg {
@@ -2091,12 +2175,31 @@ fn judge_ask(
     Ok(Settled::Relay {
         result: payload,
         round,
-        child: None,
     })
 }
 
+/// Bound the in-band answers and member state before dispatch on either transport.
+pub(crate) fn judge_continuation(admission: Admission, section: &ToolsCfg) -> Admission {
+    let Admission::Go(admitted) = admission else {
+        return admission;
+    };
+    let Some(relay) = &admitted.relay else {
+        return Admission::Go(admitted);
+    };
+    let server = &*admitted.entry.server;
+    let def = section.servers.get(server);
+    let bounds = def.map(|def| def.sampling_bounds).unwrap_or_default();
+    match judge_input_response(server, &bounds, relay.continuation.as_bytes().len()) {
+        Ok(()) => Admission::Go(admitted),
+        Err(refusal) => {
+            let (refusal, line) = refusal.for_call(&admitted);
+            Admission::Refused(refusal, Some(line))
+        }
+    }
+}
+
 /// THE CALLER'S REPLY TO AN ASK, bounded (`sampling_bounds.max_input_response_bytes`): `forwarded` is
-/// the serialised byte length of exactly what would be sent upstream.
+/// the serialised byte length of the reply for the selected transport.
 pub fn judge_input_response(
     server: &str,
     bounds: &SamplingBoundsCfg,
@@ -2114,10 +2217,8 @@ pub fn judge_input_response(
     Ok(())
 }
 
-/// The one judgement of a relayed ask's size, shared by the http path
-/// ([`judge_ask`]) and the stdio relay (the door's child-ask judgement): every request (its bytes,
-/// as the facade writes it) whose `method` is `sampling/createMessage` is measured against the
-/// server's `sampling_bounds`, and the first bound it exceeds is returned as a named refusal.
+/// Check each sampling request against the member's bounds. Both in-band input and unsolicited
+/// standalone requests receive the first applicable bound refusal.
 pub fn judge_sampling_bounds<'a>(
     source: Revision,
     server: &str,
@@ -2221,16 +2322,11 @@ pub fn judge_sampling_bounds<'a>(
 /// An upstream ask busbar declined: `403`, `-32000`, the refusal's words and reason.
 #[must_use]
 pub fn ask_refused(admitted: &AdmittedCall, refusal: &AskRefusal) -> Settled {
-    let message: String = crate::cold::owned!("{}", refusal);
-    forbidden(admitted, message, refusal.audit_reason())
-}
-
-/// `admitted`'s call refused after it went out: `403`, `-32000`, `message` and `reason`.
-fn forbidden(admitted: &AdmittedCall, message: String, reason: &'static str) -> Settled {
+    let (refusal, line) = refusal.for_call(admitted);
     Settled::Answer {
-        status: STATUS_FORBIDDEN,
-        body: catalogue_refusal(STATUS_FORBIDDEN, &admitted.id, message, reason).body(),
-        line: CallLine::resolved(&admitted.entry, vocab::OUTCOME_REFUSED, reason),
+        status: refusal.status,
+        body: refusal.body(),
+        line,
     }
 }
 
@@ -2253,17 +2349,24 @@ struct UrlElicitations<'a> {
     elicitations: [UrlElicitation<'a>; 1],
 }
 
-/// `admitted`'s call waits on the caller's own connection to the member's upstream, which core holds none of:
-/// MCP 2025-11-25 `URLElicitationRequiredError` (`-32042`) whose one URL-mode elicitation is core's consent
-/// address `url`, exactly as core wrote it, under `elicitation_id` (an opaque id of this answer). `200`: a
-/// JSON-RPC error the client reads and retries after, never a transport failure. The call log and the audit
-/// row carry the reason only, never the address.
-#[must_use]
-pub fn connect_required(admitted: &AdmittedCall, url: &str, elicitation_id: &str) -> Settled {
+/// The core-minted address can be rendered only on a reply delivered directly to the caller.
+pub(crate) fn connect_required(
+    id: &Raw,
+    server: &str,
+    elicitation: Option<(&str, &str)>,
+) -> Refusal {
+    let Some((url, elicitation_id)) = elicitation else {
+        return error(
+            STATUS_FORBIDDEN,
+            id,
+            CODE_REFUSED,
+            "This request needs a connection to its upstream. To connect, retry using Streamable HTTP with URL elicitation.",
+            None,
+        );
+    };
     let message: String = crate::cold::owned!(
-        "MCP server `{}` is reached with your own connection to its upstream, and none is held: open the \
-         address, consent there, then retry the call.",
-        admitted.entry.server
+        "MCP server `{server}` is reached with your own connection to its upstream, and none is held: open the \
+         address, consent there, then retry the call."
     );
     let data = Raw::of(&UrlElicitations {
         elicitations: [UrlElicitation {
@@ -2273,35 +2376,30 @@ pub fn connect_required(admitted: &AdmittedCall, url: &str, elicitation_id: &str
             message: &message,
         }],
     });
-    Settled::Answer {
-        status: STATUS_OK,
-        body: error(
-            STATUS_OK,
-            &admitted.id,
-            CODE_URL_ELICITATION_REQUIRED,
-            "This request needs a connection to its upstream first.",
-            Some(data),
-        )
-        .body(),
-        line: CallLine::resolved(
-            &admitted.entry,
-            vocab::OUTCOME_REFUSED,
-            REASON_CONNECT_REQUIRED,
-        ),
+    error(
+        STATUS_OK,
+        id,
+        CODE_URL_ELICITATION_REQUIRED,
+        "This request needs a connection to its upstream first.",
+        Some(data),
+    )
+}
+
+impl CallLine {
+    pub(crate) fn connect_required(entry: &ToolEntry) -> Self {
+        Self::resolved(entry, vocab::OUTCOME_REFUSED, REASON_CONNECT_REQUIRED)
     }
 }
 
 /// A finished result: the terminal ask check, then the upstream's result relayed as it came
 /// (Law 11). `body` is the upstream's answer, read where it lies.
-fn completed(admitted: &AdmittedCall, body: &[u8]) -> Settled {
-    let normalised;
-    let result: &[u8] = match result_bytes(body) {
-        Some(sent) => sent.as_bytes(),
-        None => {
-            normalised = result_of(body).unwrap_or_default();
-            normalised.as_bytes()
-        }
-    };
+fn completed(
+    admitted: &AdmittedCall,
+    body: &[u8],
+    result: &[u8],
+    member: crate::revision::Revision,
+    caller: crate::revision::Revision,
+) -> Settled {
     if let Some(field) = upstream_ask_field(result) {
         let message: String = crate::cold::owned!(
             "MCP server `{}` answered with a complete result that still carries an ask's \
@@ -2324,6 +2422,20 @@ fn completed(admitted: &AdmittedCall, body: &[u8]) -> Settled {
                 .body(),
             line,
         };
+    }
+    // Session callers have their own correlated lowering refusal at delivery. Modern callers
+    // and task records consume this result directly, so check their schema here too.
+    let checked = crate::registry::validate_member_complete(member, result).and_then(|()| {
+        if !caller.has_sessions() && member != caller {
+            crate::registry::validate_complete(caller, result)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(field) = checked {
+        let reason: String =
+            crate::cold::owned!("MCP upstream returned an invalid tools/call result at `{field}`");
+        return upstream_failed(admitted, &reason);
     }
     Settled::Answer {
         status: STATUS_OK,

@@ -196,7 +196,11 @@ pub enum Reply {
 
 /// The ask number busbar spelled into an id it minted.
 fn ask_of(id: &Value) -> Option<u64> {
-    id.as_str()?.strip_prefix(ASK_ID_PREFIX)?.parse().ok()
+    let suffix = id.as_str()?.strip_prefix(ASK_ID_PREFIX)?;
+    match suffix.as_bytes() {
+        b"0" | [b'1'..=b'9', ..] => suffix.parse().ok(),
+        _ => None,
+    }
 }
 
 /// Whether a line answers one of busbar's own requests, and which: a JSON-RPC RESPONSE (no
@@ -243,14 +247,19 @@ pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
 /// The request id a `notifications/cancelled` names.
 #[must_use]
 pub fn cancelled(revision: Revision, value: &Value) -> Option<Value> {
-    if value.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
+    let obj = value.as_object()?;
+    if obj.get(&"method").and_then(Value::as_str) != Some("notifications/cancelled")
+        || obj.contains_key(&"id")
+    {
         return None;
     }
     let bytes = crate::raw::Raw::of(value);
     let crate::ir::Notification::Cancelled(cancel) = notification(revision, &bytes)? else {
         return None;
     };
-    json::parse(cancel.id?.json().bytes()).ok()
+    json::parse(cancel.id?.json().bytes())
+        .ok()
+        .filter(|id| id.is_str() || id.is_number())
 }
 
 fn notification(revision: Revision, body: &crate::raw::Raw) -> Option<crate::ir::Notification<'_>> {

@@ -5,9 +5,9 @@ const base = process.env.BATTERY_SOURCE ? pathToFileURL(`${process.env.BATTERY_S
 const { sampleArgsFromSchema } = await import(new URL('src/suites/server-conformance.mjs', base));
 await import(new URL('src/suites/server-adversarial.mjs', base));
 const { allTests, runOne } = await import(new URL('src/core/runner.mjs', base));
-async function run(id, respond) {
+async function run(id, respond, observe = () => {}) {
   return runOne(allTests().find(t => t.id === id), { spawnServer() { return {
-    send() {}, async stop() {}, async waitForId(id) { return respond(id); },
+    send: observe, async stop() {}, async waitForId(id) { return respond(id); },
   }; } });
 }
 test('tool-list shape rejects missing and null tools', async () => {
@@ -40,4 +40,40 @@ test('forged-cursor error code is advisory', async () => {
     : { id, result: { resultType: 'complete', supportedVersions: ['2026-07-28'] } });
   assert.equal(result.verdict, 'PASS');
   assert.equal(result.recommendations.filter(r => r.key === 'PAGE.INVALID-CURSOR-32602' && !r.ok).length, 4);
+});
+
+test('cache observation reaches the listed resource and the template catalogue', async () => {
+  const sent = new Map();
+  const result = await run('SRV.CACHE.HINTS-ON-CACHEABLE-RESULTS', id => {
+    const req = sent.get(id);
+    return { result: {
+      resultType: 'complete', cacheScope: 'private',
+      ...(req.method === 'resources/read' ? {} : { ttlMs: 50 }),
+      ...(req.method === 'resources/list' ? { resources: [{ uri: 'notes://entry' }] } : {}),
+    } };
+  }, request => sent.set(request.id, request));
+  assert.equal(result.verdict, 'FAIL');
+  assert.ok([...sent.values()].some(req => req.method === 'resources/templates/list'));
+  assert.ok([...sent.values()].some(req => req.method === 'resources/read' && req.params.uri === 'notes://entry'));
+});
+
+test('a control clause requires an observed assertion and a skipped subject remains unmeasured', async () => {
+  const { compare } = await import(new URL('src/core/differential.mjs', base));
+  const row = { id: 'sample', role: 'server', verdict: 'PASS', assertions: [], variance: [] };
+  assert.equal(compare([row], [{ ...row, verdict: 'SKIP' }]).counts.incomplete, 1);
+  const failure = { clause: 'sample clause', ok: false };
+  const failed = { ...row, verdict: 'FAIL', assertions: [failure] };
+  assert.equal(compare([row], [failed]).failures[0].controlSatisfiedSameClause, null);
+  const seen = { ...row, assertions: [{ ...failure, ok: true }] };
+  assert.equal(compare([seen], [failed]).failures[0].controlSatisfiedSameClause, true);
+});
+
+test('stdout checks accept legacy results and require the negotiated modern discriminator', async () => {
+  const { isMcpEnvelope } = await import(new URL('src/core/jsonrpc.mjs', base));
+  const response = result => ({ jsonrpc: '2.0', id: 1, result });
+  assert.equal(isMcpEnvelope(response({})), true);
+  assert.equal(isMcpEnvelope(response({}), true), false);
+  assert.equal(isMcpEnvelope(response({ resultType: 5 }), true), false);
+  assert.equal(isMcpEnvelope(response({ resultType: 'complete' }), true), true);
+  assert.equal(isMcpEnvelope({ level: 'info' }), false);
 });

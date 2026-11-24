@@ -58,7 +58,7 @@ pub fn discover(
     id: &impl Serialize,
     admit: &impl Fn(&str, &str) -> bool,
 ) -> Vec<u8> {
-    discover_visible(catalogue, id, admit, |_| false)
+    discover_visible(catalogue, id, admit, |_| false, |_| false)
 }
 
 fn discover_visible(
@@ -66,24 +66,22 @@ fn discover_visible(
     id: &impl Serialize,
     admit: &impl Fn(&str, &str) -> bool,
     hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
+    app_sees: impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> Vec<u8> {
-    let listed = catalogue.tools_for(admit);
-    let tools = || {
-        listed
-            .iter()
-            .copied()
-            .filter(|tool| !hidden(tool) && crate::apps::model_visible(tool.meta.as_ref(), true))
-    };
+    let mut servers = std::collections::BTreeSet::new();
+    let mut tools = 0;
+    for tool in catalogue.tools_for(admit) {
+        if !hidden(tool) && tool.visible_to(&app_sees) {
+            servers.insert(tool.server.as_ref());
+            tools += 1;
+        }
+    }
     let prompts = catalogue.prompts_for(admit);
     let resources = catalogue.resources_for(admit);
     let templates = catalogue.resource_templates_for(admit);
-    let servers = SortedDistinct(|| {
-        tools()
-            .map(|t| &*t.server)
-            .chain(prompts.iter().map(|p| p.server.as_str()))
-            .chain(resources.iter().map(|r| r.server.as_str()))
-            .chain(templates.iter().map(|r| r.server.as_str()))
-    });
+    servers.extend(prompts.iter().map(|p| p.server.as_str()));
+    servers.extend(resources.iter().map(|r| r.server.as_str()));
+    servers.extend(templates.iter().map(|t| t.server.as_str()));
     let result = Discover {
         meta: DiscoverMeta {
             server_info: SERVER_INFO,
@@ -104,7 +102,7 @@ fn discover_visible(
             prompts: prompts.len(),
             resource_templates: templates.len(),
             resources: resources.len(),
-            tools: tools().count(),
+            tools,
         },
         methods: IMPLEMENTED_METHODS,
         protocol_version: PROTOCOL_VERSION,
@@ -122,6 +120,70 @@ fn discover_visible(
 /// members are declared in the byte order the DOM form sorted them in, so the bytes are the same.
 pub(crate) fn complete_typed(id: &impl Serialize, result: &impl Serialize) -> Vec<u8> {
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(result))
+}
+
+/// Maximum wire bytes of a locally rendered successful reply, including its JSON-RPC envelope.
+pub(crate) const MAX_LOCAL_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+struct ResponseBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for ResponseBuffer {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if chunk.len() > self.limit - self.bytes.len() {
+            return Err(std::io::Error::other("local response byte limit"));
+        }
+        let needed = self.bytes.len() + chunk.len();
+        if needed > self.bytes.capacity() {
+            let capacity = needed
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.limit);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stream one result directly into the response, counting escaped values, keys and punctuation.
+pub(crate) fn complete_bounded(
+    id: &impl Serialize,
+    result: &impl Serialize,
+) -> Result<Vec<u8>, Refusal> {
+    bounded_result(id, result, MAX_LOCAL_RESPONSE_BYTES).map_err(|()| reads::render_refusal(id))
+}
+
+pub(crate) fn bounded_result(
+    id: &impl Serialize,
+    result: &impl Serialize,
+    limit: usize,
+) -> Result<Vec<u8>, ()> {
+    #[derive(Serialize)]
+    struct Envelope<'a, I, R> {
+        id: &'a I,
+        jsonrpc: &'static str,
+        result: &'a R,
+    }
+    let mut output = ResponseBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    busbar_contract::json::to_writer(
+        &mut output,
+        &Envelope {
+            id,
+            jsonrpc: "2.0",
+            result,
+        },
+    )
+    .map_err(|_| ())?;
+    Ok(output.bytes)
 }
 
 /// `server/discover`'s result. Members in byte order (the order the DOM form wrote them in).
@@ -217,27 +279,6 @@ struct Counts {
     tools: usize,
 }
 
-/// The distinct strings an iterator yields, written in ascending order without collecting them:
-/// each element is the least one above the one before (the server names a caller reaches are few).
-struct SortedDistinct<F>(F);
-
-impl<'a, F, I> Serialize for SortedDistinct<F>
-where
-    F: Fn() -> I,
-    I: Iterator<Item = &'a str>,
-{
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(None)?;
-        let mut last: Option<&'a str> = None;
-        while let Some(next) = (self.0)().filter(|s| last.is_none_or(|l| *s > l)).min() {
-            seq.serialize_element(next)?;
-            last = Some(next);
-        }
-        seq.end()
-    }
-}
-
 /// `completion/complete`'s answer here: no values. Members in byte order.
 #[derive(Serialize)]
 struct CompletionResult {
@@ -269,10 +310,12 @@ const NO_COMPLETION: CompletionResult = CompletionResult {
 /// `hidden` is the kernel's trust verdict for a listed tool: `true` hides it.
 pub fn answer(
     disposition: &Disposition,
+    revision: crate::revision::Revision,
     params: Option<&Raw>,
     catalogue: &Catalogue,
     admit: &impl Fn(&str, &str) -> bool,
     hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
+    app_sees: impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> Answer {
     match disposition {
         Disposition::Refused(refusal) => Answer::refused(refusal),
@@ -282,15 +325,23 @@ pub fn answer(
         },
         Disposition::Request { row, id, .. } => {
             let op = row.op;
-            if op == OP_TOOLS_LIST {
-                Answer::ok(catalogue.tools_list(id, admit, hidden))
-            } else if op == OP_PROMPTS_LIST {
-                Answer::ok(catalogue.prompts_list(id, admit))
-            } else if op == OP_RESOURCES_LIST {
-                Answer::ok(catalogue.resources_list(id, admit))
-            } else if op == OP_RESOURCE_TEMPLATES_LIST {
-                Answer::ok(catalogue.resource_templates_list(id, admit))
-            } else if op == OP_RESOURCE_READ {
+            use crate::catalogue::ListKind;
+            let list = match op {
+                OP_TOOLS_LIST => Some(ListKind::Tools(revision, &hidden, &app_sees, &|_| {
+                    Ok(crate::catalogue::Projection::Original)
+                })),
+                OP_PROMPTS_LIST => Some(ListKind::Prompts),
+                OP_RESOURCES_LIST => Some(ListKind::Resources),
+                OP_RESOURCE_TEMPLATES_LIST => Some(ListKind::Templates),
+                _ => None,
+            };
+            if let Some(kind) = list {
+                return match catalogue.list_reply(id, kind, admit) {
+                    Ok(body) => Answer::ok(body),
+                    Err(refusal) => Answer::refused(&refusal),
+                };
+            }
+            if op == OP_RESOURCE_READ {
                 match reads::resources_read(catalogue, id, params, admit) {
                     Ok(body) => Answer::ok(body),
                     Err(refusal) => Answer::refused(&refusal),
@@ -303,7 +354,7 @@ pub fn answer(
                 match reads::prompt_named(catalogue, id, params, admit) {
                     Err(refusal) => Answer::refused(&refusal),
                     Ok(prompt) if !prompt.ask_caller.is_empty() || retried => Answer::Far,
-                    Ok(prompt) => match reads::prompts_get(prompt, id, params) {
+                    Ok(prompt) => match reads::prompts_get(prompt, id, params, revision) {
                         Ok(body) => Answer::ok(body),
                         Err(refusal) => Answer::refused(&refusal),
                     },
@@ -313,7 +364,7 @@ pub fn answer(
             } else if op == OP_COMPLETION {
                 Answer::ok(complete_typed(id, &NO_COMPLETION))
             } else if op == OP_DISCOVER {
-                Answer::ok(discover_visible(catalogue, id, admit, hidden))
+                Answer::ok(discover_visible(catalogue, id, admit, hidden, app_sees))
             } else {
                 Answer::Far
             }

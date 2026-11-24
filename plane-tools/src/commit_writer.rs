@@ -9,7 +9,7 @@
 use std::fmt::{self, Write as _};
 
 use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane::{self, tag, CommitRec, StoreRec};
+use busbar_plugin_abi::plane::{tag, CommitRec};
 use busbar_plugin_abi::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
@@ -75,6 +75,19 @@ impl<'b> CommitWriter<'b> {
             tail: Reply::new(),
             body: buf,
         }
+    }
+
+    /// An intermediate ask must still be live when its successor is minted.
+    pub(crate) fn pred_present(&mut self, key: &str) -> Result<(), Fail> {
+        self.tail.put_pod_tail(
+            generic::REC_PRED,
+            &RecPredRec {
+                flags: commit::PRED_PRESENT | commit::REC_CALLER,
+                key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
+            },
+            key.as_bytes(),
+        )?;
+        Ok(())
     }
 
     /// The operations written so far, as the COMMIT record's tail.
@@ -191,32 +204,6 @@ impl Ops for CommitWriter<'_> {
         )?;
         Ok(())
     }
-}
-
-/// STORE of one record in the caller's scope, its key formatted into `buf` (cleared first), expiring after
-/// `ttl_s`.
-///
-/// # Errors
-///
-/// A record the host's buffer cannot take.
-pub(crate) fn store_caller_key(
-    out: &mut Out<'_>,
-    buf: &mut Vec<u8>,
-    key: fmt::Arguments<'_>,
-    value: &[u8],
-    ttl_s: u64,
-) -> Result<(), Fail> {
-    let key_len = body_of(buf, key, value)?;
-    out.put_pod_tail(
-        tag::STORE,
-        &StoreRec {
-            flags: plane::LK_CALLER,
-            key_len,
-            ttl_s,
-        },
-        buf,
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

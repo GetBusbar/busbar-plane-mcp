@@ -10,7 +10,12 @@ fn classify_post(body: &Value, session: Option<&str>, at: Option<&str>) -> PostK
 }
 
 fn initialize_result(discovery: &Value, revision: Revision) -> Value {
-    super::initialize_result(&crate::codec::json(discovery), revision).to_value()
+    super::initialize_result(
+        &crate::codec::json(discovery),
+        revision,
+        &Default::default(),
+    )
+    .to_value()
 }
 
 fn validate_param_annotations(schema: Option<&Value>) -> Result<(), &'static str> {
@@ -31,7 +36,7 @@ fn param_mirror(schema: Option<&Value>, arguments: Option<&Raw>) -> Vec<(String,
 fn lower_result(result: &mut Value) -> bool {
     let answer = crate::codec::json(&json!({"id": 1, "result": result.clone()}));
     let mut out = Vec::new();
-    match super::lower_answer(&answer, &mut out) {
+    match super::lower_answer(&answer, None, &mut out) {
         Some(Lowered::Inexpressible) => false,
         Some(Lowered::Spliced) => {
             *result = crate::codec::wire_json::parse(&out).unwrap()["result"].clone();
@@ -167,8 +172,8 @@ fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
 
     let bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":[1]});
     assert_eq!(
-        raise(&Raw::of(&bad), Revision::R2025_11_25),
-        Err(crate::ir::Error("params"))
+        raise(&Raw::of(&bad), Revision::R2025_11_25).unwrap_err(),
+        crate::ir::Error("params")
     );
 }
 
@@ -267,6 +272,37 @@ fn the_param_mirror_names_every_annotated_string_integer_and_boolean_argument() 
     assert!(param_mirror(Some(&schema), None).is_empty());
 }
 
+#[test]
+fn the_annotation_walk_keeps_header_order_case_and_last_decoded_argument_names() {
+    let schema = br#"{"properties":{"opts":{"properties":{"zone":{"x-mcp-header":"Lower"},"Zone":{"x-mcp-header":"Upper"},"missing":{"x-mcp-header":"Missing"}}}}}"#;
+    let args = br#"{"opts":{"zone":"old group"},"op\u0074s":{"zone":"old","zo\u006ee":"last","Zone":"distinct","other":true}}"#;
+    let mut found = Vec::new();
+    let _: ControlFlow<()> = annotations(
+        schema,
+        Span::new(0, schema.len()),
+        Some(args),
+        None,
+        0,
+        true,
+        &mut |path, suffix, text| {
+            found.push((
+                path.to_string(),
+                suffix.to_string(),
+                text.map(|s| s.into_owned()),
+            ));
+            ControlFlow::Continue(())
+        },
+    );
+    assert_eq!(
+        found,
+        [
+            ("opts.zone".into(), "Lower".into(), Some("last".into())),
+            ("opts.Zone".into(), "Upper".into(), Some("distinct".into())),
+            ("opts.missing".into(), "Missing".into(), None),
+        ]
+    );
+}
+
 /// LOWERING CUTS ONLY THE STATELESS-ONLY MEMBERS' SPANS: an answer with nothing to lower is its own
 /// bytes; one with them keeps every other member's order, spacing and number spelling, wherever
 /// the cut members sit (first, between, last, all); an incomplete result is not expressible.
@@ -274,7 +310,10 @@ fn the_param_mirror_names_every_annotated_string_integer_and_boolean_argument() 
 fn lowering_an_answer_splices_its_own_bytes() {
     let plain = br#"{"id":1,"result":{"z":1.0,"a":1e3}}"#;
     let mut out = Vec::new();
-    assert_eq!(lower_answer(plain, &mut out), Some(Lowered::Unchanged));
+    assert_eq!(
+        lower_answer(plain, None, &mut out),
+        Some(Lowered::Unchanged)
+    );
     let cases: &[(&str, &str)] = &[
         (
             r#"{"id":1,"result":{"resultType":"complete","z":1.0,"a":1e3}}"#,
@@ -299,7 +338,7 @@ fn lowering_an_answer_splices_its_own_bytes() {
     ];
     for (given, lowered) in cases {
         assert_eq!(
-            lower_answer(given.as_bytes(), &mut out),
+            lower_answer(given.as_bytes(), None, &mut out),
             Some(Lowered::Spliced),
             "{given}"
         );
@@ -308,11 +347,12 @@ fn lowering_an_answer_splices_its_own_bytes() {
     assert_eq!(
         lower_answer(
             br#"{"id":1,"result":{"resultType":"input_required"}}"#,
+            None,
             &mut out,
         ),
         Some(Lowered::Inexpressible)
     );
-    assert_eq!(lower_answer(b"not json", &mut out), None);
+    assert_eq!(lower_answer(b"not json", None, &mut out), None);
 }
 /// M3-1: a bare CR is JSON whitespace, and every event-stream reader ends a line at one; a frame
 /// splits on CR, LF and CRLF alike, so no `data:` line carries a CR.
@@ -355,4 +395,9 @@ fn invalid_annotations_are_reported_instead_of_ignored() {
     assert!(validate_param_annotations(Some(&deep))
         .unwrap_err()
         .contains("depth"));
+    let mut plain = busbar_contract::json::json!({"properties":{"target":{"type":"string"}}});
+    for _ in 0..=MAX_PARAM_DEPTH {
+        plain = busbar_contract::json::json!({"properties":{"nested":plain}});
+    }
+    validate_param_annotations(Some(&plain)).expect("ordinary deep properties need no mirror");
 }

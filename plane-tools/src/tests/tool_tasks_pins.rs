@@ -33,6 +33,7 @@ fn parked(status_gen: u64, doc: &str, extra: Vec<(String, Vec<u8>)>) -> Vec<(Str
         gen: status_gen,
         at_ms: T0,
         chunks: 0,
+        active: None,
     };
     let mut hits = vec![
         ("task/t1".to_owned(), state.bytes()),
@@ -58,6 +59,7 @@ fn the_state_and_meta_records_are_these_bytes() {
         gen: 2,
         at_ms: T0,
         chunks: 0,
+        active: None,
     };
     assert_eq!(state.bytes(), b"input_required.2.1700000000000.0");
     assert_eq!(State::read(&state.bytes()), Some(state));
@@ -138,6 +140,7 @@ fn a_terminal_value_is_chunked_in_these_bytes_and_read_back() {
         gen: 1,
         at_ms: T0,
         chunks: 1,
+        active: None,
     };
     let mut hits = vec![
         ("task/t1".to_owned(), state.bytes()),
@@ -151,8 +154,16 @@ fn a_terminal_value_is_chunked_in_these_bytes_and_read_back() {
         ),
     ];
     hits.extend(chunks);
+    let document = TerminalLayout::Legacy
+        .document(
+            "t1",
+            state,
+            hits.iter()
+                .map(|(key, value)| (key.as_bytes(), value.as_slice())),
+        )
+        .expect("the legacy result");
     assert_eq!(
-        crate::codec::json(&read(&hits).detailed()),
+        crate::codec::json(&read(&hits).with_terminal(document).detailed()),
         br#"{"createdAt":"2023-11-14T22:13:20.000Z","lastUpdatedAt":"2023-11-14T22:13:20.000Z","pollIntervalMs":250,"result":{"content":[{"text":"hi","type":"text"}],"isError":false},"status":"completed","taskId":"t1","ttlMs":300000}"#
     );
 }
@@ -160,7 +171,10 @@ fn a_terminal_value_is_chunked_in_these_bytes_and_read_back() {
 #[test]
 fn a_failure_terminal_is_these_bytes() {
     assert_eq!(
-        crate::codec::json(&End::Failed("boom".into()).terminal()),
+        End::Failed("boom".into())
+            .terminal()
+            .expect("the failure document")
+            .as_bytes(),
         br#"{"error":{"code":-32603,"message":"boom"}}"#
     );
 }

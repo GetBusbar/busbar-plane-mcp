@@ -90,7 +90,10 @@ fn violations(file: &str, text: &str, strip_comments: bool) -> Vec<String> {
     let mut found = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let code = if strip_comments { code_of(line) } else { line };
-        let lower = code.to_ascii_lowercase();
+        // Core's resolved member list is an ABI field, not a provider configuration form.
+        let lower = code
+            .replace(r#""token_exchange_upstreams""#, "")
+            .to_ascii_lowercase();
         let hit = auth_masks(code)
             || FORBIDDEN_WORDS.iter().any(|w| lower.contains(w))
             || FORBIDDEN_PATHS.iter().any(|p| code.contains(p))
@@ -141,6 +144,20 @@ fn the_scan_sees_what_it_forbids() {
     );
     assert_eq!(violations("f", "pub oauth: Option<Cfg>,", true).len(), 1);
     assert_eq!(violations("f", "token_exchange: None,", true).len(), 1);
+    assert!(violations("f", r#""token_exchange_upstreams": {}"#, false).is_empty());
+    assert_eq!(
+        violations("f", r#""token_exchange_upstreams_extra": {}"#, false).len(),
+        1
+    );
+    assert_eq!(
+        violations(
+            "f",
+            r#""token_exchange_upstreams": {"token_exchange": {}}"#,
+            false
+        )
+        .len(),
+        1
+    );
     assert_eq!(
         violations("f", "use busbar_plugin_abi::abi::auth::X;", true).len(),
         1

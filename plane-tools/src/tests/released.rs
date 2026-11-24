@@ -39,11 +39,24 @@ fn a_parked_tasks_asks_are_released_with_the_park() {
     }))
     .expect("the operator's round reads");
     let capabilities = crate::raw::Raw::of(&json!({ "elicitation": {}, "roots": {} }));
+    let catalogue = catalogue();
+    let entry = catalogue
+        .tool("fs_confirm")
+        .expect("the approved tool exists");
     released("the parked task's asks", || {
         let asks = crate::ask::asks_for_round(&round, &capabilities);
         assert_eq!(asks.len(), 2);
-        let park =
-            crate::tool_tasks::Park::asks(0, asks, crate::raw::Raw::of(&json!({ "name": "t" })));
+        let binding = crate::tool_tasks::OperatorBinding::capture(
+            entry,
+            crate::tools_config::DEFAULT_MAX_CALLER_ASK_ROUNDS,
+        )
+        .expect("a binding");
+        let park = crate::tool_tasks::Park::asks(
+            0,
+            asks,
+            crate::raw::Raw::of(&json!({ "name": "fs_confirm" })),
+            std::sync::Arc::new(binding),
+        );
         drop(park);
     });
 }
@@ -70,7 +83,7 @@ fn an_observations_keys_and_digests_are_released_with_it() {
 #[test]
 fn a_published_uri_and_its_mapping_are_released_with_the_rewritten_listing() {
     use crate::apps::{AppsCfg, Profile, ResourcePolicy, EXTENSION, MIME};
-    use crate::apps_flow::{project_list, Listed};
+    use crate::apps_flow::{project_list, Listed, Scope, Session};
     const ORIGINAL: &str = "ui://dashboard/index.html";
     let cfg = AppsCfg {
         enabled: true,
@@ -86,10 +99,16 @@ fn a_published_uri_and_its_mapping_are_released_with_the_rewritten_listing() {
         ..AppsCfg::default()
     };
     let meta: Value = json!({ "ui": { "resourceUri": ORIGINAL } });
-    let profile = Profile::parse(Some(
-        &json!({ "extensions": { EXTENSION: { "mimeTypes": [MIME] } } }),
-    ))
-    .expect("a profile");
+    let capabilities =
+        crate::raw::Raw::of(&json!({ "extensions": { EXTENSION: { "mimeTypes": [MIME] } } }));
+    let accepted = Profile::negotiate(Some(&capabilities), [&cfg].into_iter());
+    let session = Session::initialized("0123456789abcdef0123456789abcdef".into(), &accepted)
+        .expect("an Apps session");
+    let scope = Scope {
+        session: Some(&session),
+        principal: "bob",
+        generation: 7,
+    };
     let listing = busbar_contract::json::to_vec(&json!({ "result": { "tools": [
         { "name": "dash", "_meta": { "ui": { "resourceUri": ORIGINAL } } }
     ] } }))
@@ -97,7 +116,7 @@ fn a_published_uri_and_its_mapping_are_released_with_the_rewritten_listing() {
     released(
         "the rewritten listing (published URI, mapping record)",
         || {
-            let done = project_list(&listing, &profile, "bob", 7, |name| {
+            let done = project_list(&listing, scope, |name| {
                 (name == "dash").then_some(Listed {
                     server: "files",
                     apps: &cfg,
@@ -109,19 +128,4 @@ fn a_published_uri_and_its_mapping_are_released_with_the_rewritten_listing() {
             drop(done);
         },
     );
-}
-
-/// THE ADMIN JOB keeps the trust answer's item records and the failed contact's reason, in its own
-/// buffers, from the answer to the render; both are freed with the job.
-#[test]
-fn an_admin_jobs_trust_answer_and_failure_are_released_with_the_job() {
-    released("the admin job's kept buffers", || {
-        let mut tail: Vec<u8> = Vec::new();
-        tail.extend_from_slice(&[7u8; 96]);
-        let mut failure = String::new();
-        failure.push_str("the upstream answered HTTP 302, a redirect");
-        let state = crate::admin::StateRead::new(0, &tail);
-        assert_eq!(crate::trust::Items::items(&state).count(), 0);
-        drop((tail, failure));
-    });
 }

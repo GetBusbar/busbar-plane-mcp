@@ -79,10 +79,9 @@ pub(crate) fn elements(array: &[u8]) -> Option<Elements<'_>> {
     (array.first() == Some(&b'[')).then_some(Elements { array, at: 1 })
 }
 
-impl<'a> Iterator for Elements<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<&'a [u8]> {
+impl Elements<'_> {
+    /// The next element's range relative to the array.
+    pub(crate) fn next_span(&mut self) -> Option<busbar_contract::spans::Span> {
         let blank = |at: usize| {
             self.array[at.min(self.array.len())..]
                 .iter()
@@ -95,14 +94,22 @@ impl<'a> Iterator for Elements<'a> {
             return None;
         }
         let end = busbar_contract::spans::value_end(self.array, start)?;
-        let item = self.array.get(start..end)?;
+        self.array.get(start..end)?;
         let after = end + blank(end);
         match self.array.get(after) {
             Some(b',') => self.at = after + 1,
             Some(b']') => self.at = after,
             _ => self.at = self.array.len(),
         }
-        Some(item)
+        Some(busbar_contract::spans::Span::new(start, end))
+    }
+}
+
+impl<'a> Iterator for Elements<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_span().map(|span| span.of(self.array))
     }
 }
 
@@ -173,12 +180,17 @@ pub fn check_request<'a>(
              negotiates per request, so the version cannot be inferred.",
         ));
     };
-    if member(meta, META_CLIENT_CAPABILITIES).is_none() {
+    let Some(capabilities) = member(meta, META_CLIENT_CAPABILITIES) else {
         return Err(Refused::invalid_params(
             "`params._meta` must carry `io.modelcontextprotocol/clientCapabilities`. With no \
              handshake there is no earlier message it could have been declared in, and this server \
              will not decide on a client's behalf what that client can do; send `{}` to declare \
              none.",
+        ));
+    };
+    if capabilities.first() != Some(&b'{') {
+        return Err(Refused::invalid_params(
+            "`params._meta.io.modelcontextprotocol/clientCapabilities` must be an object.",
         ));
     }
 

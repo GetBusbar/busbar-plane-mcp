@@ -5,16 +5,14 @@
 # Gating scenario `mcp.rig|h2-authenticate-refusal` -- H2 (BUSBAR-1.6.0.md THE DESIGN, §1 step 1, AUTHENTICATE)
 # for the MCP plane. Proves the Teller order at step 1: a bearer that fails the RFC 8707 audience
 # check (or is missing entirely) is refused with the plane's native 401 BEFORE step 2 (VERIFY) is
-# ever reached, so no egress reaches the registered upstream and no admission slot is drawn.
+# ever reached. The upstream must receive no tool calls during the refusals, and both
+# issued keys must retain their original request counts.
 #
 # docs/mcp.md's own audience-boundary proof (testing/mcp-conformance/mcp-subject/boot.sh::prove_the_boundary_is_intact)
 # asserts this same contract as a boot-time check on every official-subject run; this script promotes
 # it to a NAMED, LEDGERED scenario (see rigs-ledger.sh's run_mcp(), which folds this script's result
 # into the `mcp.rig|*` row set) with its own egress-capture proof, independent of that boot path.
 #
-# RED PROOF (see the report, never executed here): point this script's `H2_CANON` at a busbar built
-# from a commit where the audience check is bypassed and the no-credential / wrong-audience probes
-# below answer 200 instead of 401 -- the script fails loudly rather than silently passing.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=h2-lib.sh
@@ -30,56 +28,37 @@ H2_GROUPS_YAML="groups:
 
 h2_boot "$WORK" "$H2_GROUPS_YAML" || { echo "FAIL	boot failed, see $WORK/busbar.log" ; exit 1; }
 
-failures=0
-detail=""
+read -r wrong_id wrong <<<"$(h2_mint h2-oracle "${H2_CANON}-other")"
+read -r right_id right <<<"$(h2_mint h2-oracle)"
+[ -n "$wrong_id" ] && [ -n "$wrong" ] && [ -n "$right_id" ] && [ -n "$right" ] \
+  && [ "$wrong_id" != "$right_id" ] || h2_verdict FAIL "could not mint two distinct control keys"
 
-# A tools/call probe, never tools/list: tools/list is answered off busbar's cached catalogue and
-# never dials the upstream even when admitted, so it cannot distinguish "refused before dispatch"
-# from "admitted, but nothing was dispatched". tools/call is the step that actually reaches Route.
-probe() {
-  local bearer="$1"
-  local -a auth=()
-  [ -n "$bearer" ] && auth=(-H @/dev/fd/3)
-  curl -sS -o /dev/null -w '%{http_code}' -m 15 -X POST "$H2_CANON" \
-    -H 'content-type: application/json' -H 'mcp-method: tools/call' \
-    -H 'mcp-protocol-version: 2026-07-28' -H 'Mcp-Name: probe_ping' ${auth[@]+"${auth[@]}"} 3<<<"authorization: Bearer $bearer" \
-    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"probe_ping","arguments":{"label":"probe"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+wrong_before="$(h2_usage_field "$wrong_id" requests)" || h2_verdict FAIL "wrong-audience usage unavailable"
+right_before="$(h2_usage_field "$right_id" requests)" || h2_verdict FAIL "control usage unavailable"
+calls_before="$(h2_upstream_calls)" || h2_verdict FAIL "upstream call records unavailable"
+
+refused() {
+  local reply
+  reply="$(h2_call "$1" "$2")" || h2_verdict FAIL "$2 transport failed"
+  [ "${reply%% *}" = 401 ] || h2_verdict FAIL "$2 returned HTTP ${reply%% *}, expected 401"
 }
+denied_egress_before="$(h2_egress_count)" || h2_verdict FAIL "upstream request records unavailable"
+refused "" no-credential
+refused "not-a-real-token" garbage-bearer
+refused "$wrong" wrong-audience
 
-egress_before="$(h2_egress_count)" || h2_verdict FAIL "egress observer failed"
+denied_egress_after="$(h2_egress_count)" || h2_verdict FAIL "upstream request records unavailable"
+[ "$denied_egress_after" = "$denied_egress_before" ] || h2_verdict FAIL "a denied request reached the upstream"
+wrong_after="$(h2_usage_field "$wrong_id" requests)" || h2_verdict FAIL "wrong-audience usage unavailable"
+right_after="$(h2_usage_field "$right_id" requests)" || h2_verdict FAIL "control usage unavailable"
+calls_after="$(h2_upstream_calls)" || h2_verdict FAIL "upstream call records unavailable"
+[ "$wrong_after" = "$wrong_before" ] && [ "$right_after" = "$right_before" ] \
+  || h2_verdict FAIL "a refused request changed key usage"
+[ "$calls_after" = "$calls_before" ] || h2_verdict FAIL "a refused request reached upstream tools/call"
 
-got_none="$(probe "")"
-[ "$got_none" = "401" ] || { failures=$((failures+1)); detail="${detail}no-credential->${got_none}(want 401); "; }
-
-# A garbage bearer that decodes to nothing busbar minted.
-got_garbage="$(probe "not-a-real-token")"
-[ "$got_garbage" = "401" ] || { failures=$((failures+1)); detail="${detail}garbage-bearer->${got_garbage}(want 401); "; }
-
-# A real key, bound to the WRONG audience.
-read -r kid tok <<<"$(h2_mint h2-oracle)"
-if [ -z "$tok" ]; then
-  failures=$((failures+1)); detail="${detail}mint failed; "
-else
-  wrong_bound="$(node "${here}/mint-audience-token.mjs" "$H2_SIGNING_KEY" "http://127.0.0.1:${H2_DATA_PORT}/mcp-not-this-resource" 3<<<"$tok")"
-  got_wrong="$(probe "$wrong_bound")"
-  [ "$got_wrong" = "401" ] || { failures=$((failures+1)); detail="${detail}wrong-audience->${got_wrong}(want 401); "; }
-
-  # The control: the SAME key, bound to the RIGHT audience, must be admitted -- otherwise the three
-  # refusals above are equally consistent with a busbar that refuses everything, which would make
-  # this whole scenario vacuous.
-  right_bound="$(h2_bind "$tok")"
-  got_right="$(probe "$right_bound")"
-  [ "$got_right" = "200" ] || { failures=$((failures+1)); detail="${detail}right-audience->${got_right}(want 200); "; }
-fi
-
-egress_after="$(h2_egress_count)" || h2_verdict FAIL "egress observer failed"
-egress_delta="$((egress_after - egress_before))"
-# Exactly one egress request is expected: the ONE successful control probe above. Any egress beyond
-# that means one of the three refused probes reached the upstream before being refused.
-[ "$egress_delta" -eq 1 ] || { failures=$((failures+1)); detail="${detail}egress_delta=${egress_delta}(want 1, i.e. only the admitted control reached the upstream); "; }
-
-if [ "$failures" -eq 0 ]; then
-  h2_verdict PASS "no-credential, garbage-bearer and wrong-audience all 401; right-audience 200; egress delta 1 (only the admitted control)"
-else
-  h2_verdict FAIL "$detail"
-fi
+h2_served "$right" right-audience || h2_verdict FAIL "admitted control did not return its ping"
+right_after="$(h2_usage_field "$right_id" requests)" || h2_verdict FAIL "control usage unavailable"
+calls_after="$(h2_upstream_calls)" || h2_verdict FAIL "upstream call records unavailable"
+[ "$right_after" -eq "$((right_before + 1))" ] || h2_verdict FAIL "expected one request on the admitted key"
+[ "$calls_after" -eq "$((calls_before + 1))" ] || h2_verdict FAIL "expected one upstream tools/call"
+h2_verdict PASS "three 401 refusals left both keys and upstream calls unchanged. The admitted echo added one request and one upstream call"

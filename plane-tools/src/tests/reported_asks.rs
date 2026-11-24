@@ -58,7 +58,7 @@ fn a_later_rounds_key_cannot_complete_or_preempt_an_earlier_round() {
         panic!("next ask")
     };
     let final_answer = Raw::of(&json!({"later":"current"}));
-    let AskDecision::Answered(answers) = decide(
+    let AskDecision::Answered(answers, None) = decide(
         &rounds,
         3,
         &caps(),

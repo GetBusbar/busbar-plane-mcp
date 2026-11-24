@@ -6,7 +6,7 @@
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
     self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EmitRec, EntitleRec, Forward, JudgeRec,
-    LookupRec, Respond, SightRec, SignalRec, StoreRec, TrustRec, UsageRec, WakeAt,
+    LookupRec, Respond, SightRec, StoreRec, TrustRec, UsageRec, WakeAt,
 };
 use busbar_plugin_abi::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, U32Rec, Writer,
@@ -117,7 +117,7 @@ pub(crate) fn attempt(
 }
 
 /// ENTITLE: does the caller hold `grant`? `check` is echoed in the answer.
-pub(crate) fn entitle(out: &mut Out<'_>, check: u32, grant: &str) -> Result<(), Fail> {
+pub(crate) fn entitle(out: &mut impl Writer, check: u32, grant: &str) -> Result<(), Fail> {
     out.put_pod_tail(tag::ENTITLE, &EntitleRec { check, _r: 0 }, grant.as_bytes())?;
     Ok(())
 }
@@ -143,16 +143,17 @@ pub(crate) fn judge(
     Ok(())
 }
 
-/// TRUST(TRUST_SERVES) for one tool of one party, at its last sighting (an empty digest).
+/// Judge the observed digest, or consult the last sighting for an ordinary admission.
 pub(crate) fn trust_serves(
     out: &mut Out<'_>,
     check: u32,
     party: &str,
     item: &str,
+    digest: Option<&[u8; 32]>,
 ) -> Result<(), Fail> {
     let mut tail = Reply::new();
     tail.put_text(tag::TR_PARTY, party)?;
-    tail.put_pair(tag::TR_ITEM, item, &[])?;
+    tail.put_pair(tag::TR_ITEM, item, digest.map_or(&[][..], |hash| &hash[..]))?;
     out.put_pod_tail(
         tag::TRUST,
         &TrustRec {
@@ -170,6 +171,28 @@ pub(crate) fn trust_serves(
 pub(crate) fn handle(out: &mut Out<'_>, id: &str) -> Result<(), Fail> {
     out.put_text(tag::HANDLE, id)?;
     Ok(())
+}
+
+/// The value of the exact key in a lookup reply.
+pub(crate) fn lookup_value<'a>(bytes: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    for rec in busbar_plugin_abi::records::Records::new(bytes).flatten() {
+        if rec.tag != tag::LOOKUP_HIT {
+            continue;
+        }
+        let Ok((head, tail)) = rec.pod_tail::<plane::LookupHit>() else {
+            continue;
+        };
+        let Some((name, value)) = usize::try_from(head.key_len)
+            .ok()
+            .and_then(|n| tail.split_at_checked(n))
+        else {
+            continue;
+        };
+        if name == key.as_bytes() {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// LOOKUP of one record key in the caller's scope.
@@ -205,8 +228,13 @@ pub(crate) fn store_caller(
     Ok(())
 }
 
-/// COMMIT: redeem `key` once, in the caller's scope: the record must be present, and is deleted with it.
-pub(crate) fn commit_redeem(out: &mut Out<'_>, check: u32, key: &str) -> Result<(), Fail> {
+/// COMMIT: delete a present caller-scoped record once, with a roots predicate for a bound ask.
+pub(crate) fn commit_redeem(
+    out: &mut impl Writer,
+    check: u32,
+    key: &str,
+    roots: Option<crate::roots::Predicate>,
+) -> Result<(), Fail> {
     let mut tail = Reply::new();
     tail.put_pod_tail(
         generic::REC_PRED,
@@ -216,6 +244,24 @@ pub(crate) fn commit_redeem(out: &mut Out<'_>, check: u32, key: &str) -> Result<
         },
         key.as_bytes(),
     )?;
+    if let Some(roots) = roots {
+        let key = crate::roots::KEY.as_bytes();
+        let (flags, value): (u32, &[u8]) = match &roots {
+            crate::roots::Predicate::Absent => (commit::PRED_ABSENT, &[]),
+            crate::roots::Predicate::Equals(bytes) => (commit::PRED_EQUALS, bytes),
+        };
+        let mut body = Vec::with_capacity(key.len() + value.len());
+        body.extend_from_slice(key);
+        body.extend_from_slice(value);
+        tail.put_pod_tail(
+            generic::REC_PRED,
+            &RecPredRec {
+                flags: flags | commit::REC_CALLER,
+                key_len: len32(key.len())?,
+            },
+            &body,
+        )?;
+    }
     tail.put_pod_tail(
         generic::REC_DEL,
         &RecDelRec {
@@ -277,19 +323,6 @@ pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<
             op: plane::TRUST_STATE,
         },
         tail.as_bytes(),
-    )?;
-    Ok(())
-}
-
-/// SIGNAL `key` to the sessions of this instance registered under it, within the caller's verified subject.
-pub(crate) fn signal_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::SIGNAL,
-        &SignalRec {
-            flags: plane::LK_CALLER,
-            _r: 0,
-        },
-        key.as_bytes(),
     )?;
     Ok(())
 }

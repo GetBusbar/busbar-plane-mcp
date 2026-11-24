@@ -86,9 +86,8 @@ h2_boot "$WORK" "$H2_GROUPS_YAML" || {
 failures=0
 detail=""
 
-read -r kid tok <<<"$(h2_mint h2-oracle)"
-[ -n "$tok" ] || { h2_verdict FAIL "mint failed"; exit 1; }
-bound="$(h2_bind "$tok")"
+read -r kid bound <<<"$(h2_mint h2-oracle)"
+[ -n "$bound" ] || { h2_verdict FAIL "mint failed"; exit 1; }
 
 read -r call_status _ <<<"$(h2_call "$bound" "price")"
 [ "$call_status" = "200" ] || { failures=$((failures+1)); detail="${detail}call_status=${call_status}(want 200); "; }

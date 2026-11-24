@@ -27,6 +27,8 @@ fn full_state() -> AskState {
         issued_at: 1_700_000_000,
         ttl_secs: 300,
         roots_epoch: Some(2),
+        issued: None,
+        retained_roots: false,
         upstream: Some(UpstreamLeg {
             member: "fs".to_string(),
             state: Some(Raw::of(&json!("s1"))),
@@ -147,9 +149,14 @@ fn the_session_record_is_written_as_these_bytes_and_reads_back_unchanged() {
     let read = SessionRec::decode(FULL.as_bytes()).expect("the record reads");
     assert_eq!(read, rec);
     assert_eq!(String::from_utf8(read.encode()).unwrap(), FULL);
-    let fresh = SessionRec::new(crate::revision::Revision::R2025_11_25, false);
+    let mut fresh = SessionRec::new(crate::revision::Revision::R2025_11_25, false);
     assert_eq!(
         String::from_utf8(fresh.encode()).unwrap(),
         r#"{"v":"2025-11-25","legacy":false}"#
+    );
+    fresh.initialize(None, std::iter::empty());
+    assert_eq!(
+        String::from_utf8(fresh.encode()).unwrap(),
+        r#"{"v":"2025-11-25","legacy":false,"apps_mime_types":[]}"#
     );
 }

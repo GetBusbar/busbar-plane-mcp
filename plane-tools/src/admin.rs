@@ -4,7 +4,7 @@
 //! THE OPERATOR TRUST VERBS, PURE: what `connect`, `changes` and `health` read and write, and how a
 //! quarantined tool is hidden. The plane keeps no state of its own between requests: the kernel's trust
 //! book holds the approvals, every verdict and the last sighting, and answers `TRUST(TRUST_STATE)`; a
-//! listing fetched from a member is [`listing_sighting`], and what the trust book is told is
+//! listing fetched from a member is read by [`Pages::take`], and what the trust book is told is
 //! [`sight_catalogue`]. The `Plane` impl (`session`) drives these between its intents.
 
 use std::collections::BTreeSet;
@@ -53,7 +53,7 @@ pub(crate) fn subject(path: &str) -> Option<&str> {
 /// The digest `sha256:<64 hex>` as the 32 bytes the trust book keeps.
 pub(crate) fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
     let hex = digest.strip_prefix("sha256:")?;
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -165,9 +165,17 @@ impl<'a> StateRead<'a> {
         }
     }
 
-    /// The last contact, as far as the trust book remembers it: nothing sighted is `Never`. The trust book does
-    /// not remember a failed contact: that is [`Self::sighting_after`]'s record.
+    /// A sighted empty catalogue has a digest even though it has no current item rows.
+    /// Older hosts may return only the individual items.
     pub(crate) fn sighting(&self) -> Sighting<SightedIndex<'a>> {
+        let catalog = Records::new(self.tail)
+            .flatten()
+            .find(|record| record.tag == tag::TR_CATALOG && record.body.len() == 32);
+        if catalog
+            .is_some_and(|record| record.body == trust::catalogue_digest(&Observation::default()))
+        {
+            return Sighting::Seen(SightedIndex::default());
+        }
         let sighted = self.sighted();
         if sighted.0.is_empty() {
             Sighting::Never
@@ -213,24 +221,7 @@ pub(crate) fn contact_failure(value: &[u8]) -> Option<&str> {
 
 /// The failed contact among the records core answered a LOOKUP with: the hit at `key`.
 pub(crate) fn read_contact<'a>(bytes: &'a [u8], key: &str) -> Option<&'a str> {
-    for rec in Records::new(bytes).flatten() {
-        if rec.tag != tag::LOOKUP_HIT {
-            continue;
-        }
-        let Ok((head, tail)) = rec.pod_tail::<plane::LookupHit>() else {
-            continue;
-        };
-        let Some((name, value)) = usize::try_from(head.key_len)
-            .ok()
-            .and_then(|n| tail.split_at_checked(n))
-        else {
-            continue;
-        };
-        if name == key.as_bytes() {
-            return contact_failure(value);
-        }
-    }
-    None
+    crate::wire::lookup_value(bytes, key).and_then(contact_failure)
 }
 
 /// The `TRUST_ANS` for `check` among the records core answered with: its verdict on the server and its
@@ -248,51 +239,6 @@ pub(crate) fn read_state(bytes: &[u8], check: u32) -> Option<(u32, &[u8])> {
         }
     }
     None
-}
-
-/// A member's `tools/list` answer, as the sighting it is: the observation, or the reason there is none.
-pub(crate) fn listing_sighting(
-    status: u32,
-    raw: &[u8],
-    sse: bool,
-    sent_id: &impl serde::Serialize,
-) -> Sighting {
-    if (300..400).contains(&status) {
-        return Sighting::Failed(crate::cold::owned!(
-            "the upstream answered HTTP {status}, a redirect; busbar never follows one, and nothing \
-             it carried is read"
-        ));
-    }
-    let body = crate::call::answer_body(raw, sse, sent_id);
-    match parse_response_id(&body, sent_id) {
-        RpcOutcome::Result(value)
-            if member(value.as_bytes(), "nextCursor").is_some_and(|c| c != b"null") =>
-        {
-            Sighting::Failed(crate::cold::owned!(
-                "the tool list is paginated (it names a nextCursor); this build reads one page, and a first page is not the whole catalogue"
-            ))
-        }
-        RpcOutcome::Result(value) => match trust::observe(&value) {
-            Ok(observation) => Sighting::Seen(observation),
-            Err(reason) => Sighting::Failed(reason),
-        },
-        RpcOutcome::Error { code, message } => Sighting::Failed(crate::cold::owned!(
-            "the upstream answered JSON-RPC error {code}: {message}"
-        )),
-        RpcOutcome::InputRequired { kind } => Sighting::Failed(crate::cold::owned!(
-            "the upstream answered `tools/list` with an input-required result asking for `{}`; a \
-             tool list is not a dispatch and busbar has no round to meter that ask against, so it \
-             is refused here",
-            kind.key()
-        )),
-        RpcOutcome::Malformed(reason) => Sighting::Failed(crate::cold::owned!(
-            "the upstream returned HTTP {status} and a body that is not a JSON-RPC response: {reason}"
-        )),
-        RpcOutcome::Uncorrelated(reason) => Sighting::Failed(crate::cold::owned!(
-            "the upstream returned HTTP {status} and a JSON-RPC response busbar cannot correlate to \
-             this refresh: {reason}"
-        )),
-    }
 }
 
 /// The whole listing's hash a sighting tells the trust book; `None` unless every tool's digest is
@@ -357,11 +303,10 @@ pub(crate) enum Page {
 /// A listing read page by page: the tools every page so far named, and how many pages that was.
 #[derive(Debug, Default)]
 pub(crate) struct Pages {
-    /// The tools every page so far named, as their written bytes, comma-separated: the call's own
-    /// buffer, kept until the listing is whole and released with the call.
-    tools: Vec<u8>,
-    /// How many tools `tools` holds.
-    tool_count: usize,
+    /// The names and digests of accepted pages. Schemas are released after each page.
+    observation: Observation,
+    /// The cumulative wire bytes of the tools arrays accepted so far.
+    listed_bytes: usize,
     pages: u32,
 }
 
@@ -371,14 +316,14 @@ impl Pages {
         self.pages
     }
 
-    /// The JSON-RPC id the next page is asked under (the first page is [`LISTING_ID`]).
+    /// The numeric ID for the next stateless HTTP page (the first is [`LISTING_ID`]).
     pub(crate) fn next_id(&self) -> u64 {
         LISTING_ID + u64::from(self.pages)
     }
 
     /// THE NEXT PAGE's answer (`sent_id` the id it was asked under): its tools are gathered and either the next
-    /// page is asked for or the whole listing is the sighting. Anything but a tool list (an error, a redirect, a
-    /// malformed or uncorrelated answer, an ask) fails the listing in [`listing_sighting`]'s words.
+    /// page is asked for or the whole listing is the sighting. A non-2xx status or an answer that is
+    /// not a tool list fails the listing without exposing the member's diagnostic text.
     pub(crate) fn take(
         &mut self,
         status: u32,
@@ -387,37 +332,66 @@ impl Pages {
         sent_id: &impl serde::Serialize,
     ) -> Page {
         if (300..400).contains(&status) {
-            return Page::Done(listing_sighting(status, raw, sse, sent_id));
+            return Page::Done(Sighting::Failed(crate::cold::owned!(
+                "the upstream answered HTTP {status}, a redirect; busbar never follows one"
+            )));
         }
         let body = crate::call::answer_body(raw, sse, sent_id);
-        let RpcOutcome::Result(value) = parse_response_id(&body, sent_id) else {
-            return Page::Done(listing_sighting(status, raw, sse, sent_id));
+        let value = match parse_response_id(&body, sent_id) {
+            RpcOutcome::Result(value) if (200..300).contains(&status) => value,
+            response => {
+                let reason = match response {
+                    RpcOutcome::Result(_) => crate::cold::owned!("the upstream returned HTTP {status} for `tools/list`"),
+                    RpcOutcome::Error { code, .. } => crate::cold::owned!("the upstream returned HTTP {status} and JSON-RPC error {code} for `tools/list`"),
+                    RpcOutcome::InputRequired { .. } => crate::cold::text("the upstream requested input for `tools/list`, which does not accept an input round"),
+                    RpcOutcome::Malformed(_) => crate::cold::owned!("the upstream returned HTTP {status} and a body that is not a JSON-RPC response"),
+                    RpcOutcome::Uncorrelated(_) => crate::cold::owned!("the upstream returned HTTP {status} and a JSON-RPC response busbar cannot correlate to this refresh"),
+                };
+                return Page::Done(Sighting::Failed(reason));
+            }
         };
         self.pages = self.pages.saturating_add(1);
         let value = value.as_bytes();
-        let listed = member(value, "tools").and_then(|tools| {
-            elements(tools, |tool| {
-                if self.tools.is_empty() {
-                    self.tools.extend_from_slice(b"{\"tools\":[");
-                } else {
-                    self.tools.push(b',');
-                }
-                self.tools.extend_from_slice(tool);
-                self.tool_count += 1;
-            })
-        });
-        // Not a tool list: judged as one page is, and refused in its words.
-        if listed.is_none() {
-            return Page::Done(trust::observe(value).map_or_else(Sighting::Failed, Sighting::Seen));
+        let Some(tools) = member(value, "tools") else {
+            return Page::Done(Sighting::Failed(crate::cold::text(
+                "the `tools/list` result carries no `tools` array",
+            )));
+        };
+        // Charge the representation before decoding names or hashing any definitions.
+        let bytes = self.listed_bytes.saturating_add(tools.len());
+        if bytes > crate::session::ANSWER_MAX {
+            return Page::Done(Sighting::Failed(crate::cold::text(
+                "the tool list exceeds the aggregate catalogue byte limit",
+            )));
         }
-        if self.tool_count > MAX_LISTED_TOOLS {
+        let Some(count) = elements(tools, |_| {}) else {
+            return Page::Done(Sighting::Failed(crate::cold::text(
+                "the `tools/list` result carries no `tools` array",
+            )));
+        };
+        if self.observation.capabilities.len().saturating_add(count) > MAX_LISTED_TOOLS {
             return Page::Done(Sighting::Failed(crate::cold::owned!(
                 "the tool list names more than {MAX_LISTED_TOOLS} tools across its pages; busbar does not sight a catalogue that large"
             )));
         }
+        let page = match trust::observe(value) {
+            Ok(page) => page,
+            Err(reason) => return Page::Done(Sighting::Failed(reason)),
+        };
+        if page
+            .capabilities
+            .keys()
+            .any(|name| self.observation.capabilities.contains_key(name))
+        {
+            return Page::Done(Sighting::Failed(crate::cold::text(
+                "a `tools/list` result repeats a tool name",
+            )));
+        }
+        self.observation.capabilities.extend(page.capabilities);
+        self.listed_bytes = bytes;
         let cursor = member(value, "nextCursor");
         match cursor.map(|cursor| (text(cursor), cursor == b"null")) {
-            Some((Some(cursor), _)) if !cursor.is_empty() => {
+            Some((Some(cursor), _)) => {
                 if self.pages >= MAX_LISTING_PAGES {
                     Page::Done(Sighting::Failed(crate::cold::owned!(
                         "the tool list is paginated past {MAX_LISTING_PAGES} pages; busbar reads at most that many, and a part of a catalogue is not the catalogue"
@@ -428,18 +402,53 @@ impl Pages {
                 }
             }
             None | Some((None, true)) => {
-                if self.tools.is_empty() {
-                    self.tools.extend_from_slice(b"{\"tools\":[");
-                }
-                self.tools.extend_from_slice(b"]}");
-                Page::Done(
-                    trust::observe(self.tools.as_slice())
-                        .map_or_else(Sighting::Failed, Sighting::Seen),
-                )
+                Page::Done(Sighting::Seen(std::mem::take(&mut self.observation)))
             }
             Some(_) => Page::Done(Sighting::Failed(crate::cold::owned!(
-                "the tool list names a nextCursor that is not a non-empty string"
+                "the tool list names a nextCursor that is not a string"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod page_budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_catalogue_charges_every_page_before_accepting_its_tools() {
+        let tools = br#"[{"name":"last"}]"#;
+        let first = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"nextCursor":"last"}}"#;
+        let page = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"last"}]}}"#;
+        for extra in [0, 1] {
+            let mut pages = Pages::default();
+            pages.listed_bytes = crate::session::ANSWER_MAX - 2 - tools.len() + extra;
+            assert!(
+                matches!(pages.take(200, first, false, &LISTING_ID), Page::More(cursor) if cursor == "last")
+            );
+            let result = pages.take(200, page, false, &(LISTING_ID + 1));
+            if extra == 0 {
+                assert!(
+                    matches!(result, Page::Done(Sighting::Seen(obs)) if obs.capabilities.contains_key("last"))
+                );
+            } else {
+                assert!(
+                    matches!(result, Page::Done(Sighting::Failed(reason)) if reason.contains("byte limit"))
+                );
+                assert!(pages.observation.capabilities.is_empty());
+            }
+        }
+
+        let mut pages = Pages::default();
+        for index in 0..MAX_LISTED_TOOLS {
+            pages
+                .observation
+                .capabilities
+                .insert(index.to_string(), String::new());
+        }
+        assert!(
+            matches!(pages.take(200, page, false, &(LISTING_ID + 1)), Page::Done(Sighting::Failed(reason)) if reason.contains("more than"))
+        );
+        assert!(!pages.observation.capabilities.contains_key("last"));
     }
 }

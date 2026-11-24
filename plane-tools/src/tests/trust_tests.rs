@@ -17,6 +17,58 @@ fn a_present_nonstring_description_is_refused_not_hashed_as_absent() {
     assert!(observe(&json!({"tools":[{"name":"read","description":""}]})).is_ok());
 }
 
+#[test]
+fn a_non_object_input_schema_cannot_be_sighted() {
+    for schema in [
+        json!(null),
+        json!(false),
+        json!(7),
+        json!("object"),
+        json!([]),
+    ] {
+        let page = json!({"tools": [{"name":"read", "inputSchema": schema}]});
+        assert!(validate_tools(&page).is_err());
+        assert!(observe(&page).is_err());
+    }
+    assert_eq!(
+        observe(&json!({"tools":[{"name":"read"}]})),
+        observe(&json!({"tools":[{"name":"read","inputSchema":{}}]})),
+    );
+}
+
+#[test]
+fn a_previously_demoted_approved_tool_can_be_removed_from_the_live_catalogue() {
+    let digest = tool_digest("read", "", &json!({}));
+    let offered = seen(json!([{"name":"write"}]));
+    for state in ["drifted", "quarantined"] {
+        let items = [item("read", state, Some(&digest))];
+        let changes = drift(&items, &offered);
+        assert_eq!(changes.removed, ["read"]);
+        assert!(changes.changed.is_empty());
+        assert_eq!(drift(&items, &never()).changed, ["read"]);
+    }
+}
+
+#[test]
+fn the_last_kernel_row_decides_whether_a_missing_tool_is_reported_once() {
+    let digest = tool_digest("read", "", &json!({}));
+    let registration = rooted(&digest);
+    let offered = seen(json!([{"name":"write"}]));
+    let approved = item("read", "approved", Some(&digest));
+    let demoted = item("read", "drifted", Some(&digest));
+    let revoked = item("read", "new", Some(&digest));
+
+    for (rows, expected) in [
+        ([approved, demoted], json!(["read"])),
+        ([demoted, revoked], json!([])),
+    ] {
+        let view: Value =
+            busbar_contract::json::parse(&trust_view("fs", &registration, &offered, &rows))
+                .unwrap();
+        assert_eq!(view["removed"], expected);
+    }
+}
+
 fn def(doc: Value) -> McpServerDefCfg {
     busbar_contract::json::from_value(&doc).expect("a registration")
 }
@@ -299,7 +351,7 @@ mod reference {
 
     /// THE OBSERVATION a `tools/list` result carries, or why it is not one. Strict about the shape: a
     /// missing `description` is the empty string and a missing `inputSchema` is `{}`, both hashed at
-    /// their defaulted value, so an upstream that later supplies one has drifted.
+    /// their defaulted value. Publishing either default explicitly yields the same digest.
     ///
     /// # Errors
     ///
@@ -407,8 +459,10 @@ mod reference {
                 _ => d.added.push(name.clone()),
             }
         }
-        for i in items {
-            if i.serves() && !obs.capabilities.contains_key(&i.item) {
+        for i in indexed.values() {
+            if (i.serves() || (i.approved.is_some() && i.demoted()))
+                && !obs.capabilities.contains_key(&i.item)
+            {
                 d.removed.push(i.item.clone());
             }
         }

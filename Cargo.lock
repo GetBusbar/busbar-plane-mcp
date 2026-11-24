@@ -540,6 +540,7 @@ dependencies = [
  "busbar-plugin-abi",
  "busbar-plugin-test",
  "foldhash",
+ "httpdate",
  "indexmap",
  "jsonschema",
  "percent-encoding",

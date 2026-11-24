@@ -763,7 +763,7 @@ fn mtls_without_a_client_identity_is_refused_and_with_one_reads() {
     });
     let err = grammar(bare).expect_err("mtls with nothing to present");
     assert!(
-        err.contains("`pin.mechanism: mtls` needs `client_identity:`"),
+        err.contains("`pin.mechanism: mtls` needs `tls.client_identity:`"),
         "{err}"
     );
 
@@ -982,24 +982,20 @@ fn refusal_of(extra: Value) -> String {
     super::validate_server("canary", &def).expect_err("the registration is refused")
 }
 
-/// A `url:` refused for its scheme names the URL it refused, WITHOUT the userinfo an
-/// operator put in it: the refusal reaches stderr and the read-only admin validate
-/// endpoint, so a password in the URL would be handed to anyone who can read either.
+/// An invalid endpoint is identified by its setting; its path and the other operator-supplied fields stay private.
 #[test]
-fn a_refused_url_does_not_echo_its_userinfo() {
-    let err = refusal_of(json!({ "url": format!("ftp://user:{CANARY}@tools.internal/mcp") }));
-    assert!(
-        !err.contains(CANARY),
-        "the refusal echoes the credential: {err}"
-    );
-    assert!(
-        !err.contains("user:"),
-        "the refusal echoes the userinfo: {err}"
-    );
-    assert!(
-        err.contains("`url:` must be an http:// or https:// endpoint, got `<redacted URL>`"),
-        "the refusal keeps its words and the rest of the URL: {err}"
-    );
+fn a_refused_url_reports_only_the_setting_and_expected_scheme() {
+    for url in [
+        format!("ftp://user:{CANARY}@tools.internal/mcp"),
+        format!("ftp://tools.internal/{CANARY}"),
+        format!("ftp://tools.internal/mcp?access={CANARY}"),
+    ] {
+        let err = refusal_of(json!({ "url": url }));
+        assert_eq!(
+            err,
+            "`tools.canary`: `url:` must be an http:// or https:// endpoint"
+        );
+    }
 }
 
 /// The same for a 1.5.5 `token_exchange.token_url:`, refused for plaintext to a public host. The
@@ -1028,23 +1024,6 @@ fn a_refused_token_url_does_not_echo_its_userinfo() {
             && err.contains("plaintext http is permitted only to a loopback host"),
         "core's refusal keeps its words: {err}"
     );
-}
-
-/// A URL with no userinfo is echoed byte for byte: masking removes credential bytes and
-/// nothing else, so every refusal that never carried a credential reads exactly as it did.
-#[test]
-fn a_refused_url_without_userinfo_is_echoed_verbatim() {
-    assert_eq!(super::url_for_display("https://h/p"), "https://h/p");
-    for raw in [
-        "https:/u:secret@h",
-        "ftp://u:sec/ret@host",
-        "ftp://u:sec?ret@host",
-        "ftp://u:sec#ret@host",
-        "ftp://u:sec\\ret@host",
-        "u:p@h/x",
-    ] {
-        assert_eq!(super::url_for_display(raw), "<redacted URL>");
-    }
 }
 
 /// A stdio child's `env:` literal is not printed by `Debug`: a value an operator pasted
@@ -1082,7 +1061,7 @@ fn a_child_env_literal_is_sealed_at_parse_and_never_written_back() {
 fn registration(exchanged: bool) -> Value {
     let mut fs = json!({
         "url": "https://tools.internal/fs",
-        "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+        "pin": { "mechanism": "cert_spki", "key": "sha256/47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" },
         "tools_allow": { "read_file": {} }
     });
     if exchanged {
@@ -1342,6 +1321,44 @@ fn every_advertised_tool_name_fits_the_existing_call_limit() {
 }
 
 #[test]
+fn advertised_reads_fit_the_existing_selector_limit() {
+    let max = crate::reads::MAX_READ_SELECTOR_BYTES;
+    let prefix = "file:///";
+    for length in [max, max + 1] {
+        let prompt = format!("{}é", "p".repeat(length - "fs_".len() - "é".len()));
+        let uri = format!("{prefix}{}", "r".repeat(length - prefix.len()));
+        let template = format!(
+            "{prefix}{}{{parameter}}",
+            "t".repeat(length - prefix.len() - 1)
+        );
+        for (family, key, allow, method) in [
+            ("prompts_allow", prompt, json!({}), "prompts/get"),
+            (
+                "resources_allow",
+                uri,
+                json!({"name": "n".repeat(max + 1)}),
+                "resources/read",
+            ),
+            (
+                "resource_templates_allow",
+                template,
+                json!({"text": "Note {parameter}"}),
+                "resources/read",
+            ),
+        ] {
+            let section = json!({"fs": {"url": "https://mcp.example/rpc", "pin": {"mechanism": "unpinned"}, (family): {(key): allow}}});
+            let result = door_validate(&section);
+            if length == max {
+                result.expect("selector at the byte limit is readable");
+            } else {
+                let error = result.expect_err("selector past the byte limit is unreachable");
+                assert!(error.contains(family) && error.contains(method), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_uri_template_rejects_unmatched_closing_braces_in_every_literal_segment() {
     for template in [
         "file:///a}b/{name}",
@@ -1355,7 +1372,7 @@ fn a_uri_template_rejects_unmatched_closing_braces_in_every_literal_segment() {
 }
 
 #[test]
-fn audit_invalid_uri_templates_and_resource_indicators_are_refused() {
+fn invalid_uri_template_segments_are_refused() {
     for template in [
         "file:///{.ext}",
         "file:///{a.}",
@@ -1368,23 +1385,45 @@ fn audit_invalid_uri_templates_and_resource_indicators_are_refused() {
         );
     }
     assert!(super::validate_uri_template("test", "file:///{a.b}/{c}").is_ok());
-    for aud in ["https://", "http://", "https://example.com/mcp#frag"] {
-        assert!(door_validate(&json!({"s":{"url":"https://example.com/mcp", "aud":aud}})).is_err());
+}
+
+#[test]
+fn legacy_exchange_requires_an_absolute_resource_indicator_without_a_fragment() {
+    let mut section = json!({"fs": registration(true)});
+    legacy_grammar(section.clone()).expect("a valid exchange registration migrates");
+    for audience in ["https://", "http://", "https://example.com/mcp#frag"] {
+        section["fs"]["aud"] = json!(audience);
+        let error = legacy_grammar(section.clone()).expect_err("invalid resource indicator");
+        assert!(
+            error.contains("`aud:` is an RFC 8707 resource indicator"),
+            "{error}"
+        );
     }
-    assert!(
-        door_validate(&json!({"s":{"url":"https://example.com/mcp", "timeout":"nonsense"}}))
-            .is_err()
+}
+
+#[test]
+fn unreadable_timeout_is_refused_on_an_otherwise_valid_registration() {
+    let mut section = json!({"fs": registration(false)});
+    section["fs"]["timeout"] = json!("10s");
+    assert_eq!(
+        door_validate(&section).expect("valid timeout").servers["fs"].timeout_ms(),
+        10_000
     );
+    section["fs"]["timeout"] = json!("nonsense");
+    let error = door_validate(&section).expect_err("invalid timeout duration");
+    assert!(error.contains("invalid `timeout:` duration"), "{error}");
 }
 
 #[test]
 fn audit_prompt_content_refuses_unknown_keys() {
-    assert!(grammar(
-        json!({"s":{"url":"https://example.com/mcp", "prompts_allow":{"p":{
-            "messages":[{"content":{"type":"text", "text":"hello", "typo":true}}]
-        }}}})
-    )
-    .is_err());
+    let mut section = json!({"fs": registration(false)});
+    section["fs"]["prompts_allow"] = json!({"p":{
+        "messages":[{"content":{"type":"text", "text":"hello"}}]
+    }});
+    grammar(section.clone()).expect("valid text message");
+    section["fs"]["prompts_allow"]["p"]["messages"][0]["content"]["typo"] = json!(true);
+    let error = grammar(section).expect_err("unknown content member");
+    assert!(error.contains("unknown field `typo`"), "{error}");
 }
 
 #[test]
@@ -1617,6 +1656,34 @@ fn core_converted_apps_settles_with_core_connection_input() {
     );
 }
 
+/// Core's legacy converter owns transport and OAuth validation before the plane opens the member.
+#[test]
+fn c11_a_caller_connection_requires_an_https_endpoint_and_issuer() {
+    let registration = |scheme: &str, issuer: &str| {
+        json!({"web":{
+            "url": format!("{scheme}://mcp.example.com/mcp"),
+            "upstream_credentials": "connection",
+            "pin": {"mechanism":"unpinned"},
+            "oauth": {
+                "issuer": format!("{issuer}://auth.example.com"),
+                "resource": "https://mcp.example.com/mcp", "client_id":"busbar-public",
+                "redirect_uri":"https://gateway.example.com/connections/callback",
+                "authorization_endpoint":"https://auth.example.com/authorize",
+                "token_endpoint":"https://auth.example.com/token", "scopes":["mcp.read"]
+            }
+        }})
+    };
+    legacy_door_validate(&registration("https", "https")).expect("the HTTPS registration is valid");
+    for (scheme, issuer, reason) in [
+        ("http", "https", "HTTPS endpoint"),
+        ("https", "http", "invalid `oauth:`"),
+    ] {
+        let error = legacy_door_validate(&registration(scheme, issuer))
+            .expect_err("core refuses plaintext");
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
 /// Legacy consent metadata must have been consumed by core before the plane's typed read.
 #[test]
 fn plane_grammar_refuses_legacy_oauth_registration_metadata() {
@@ -1702,4 +1769,70 @@ fn a_registration_without_url_or_command_is_core_upstream_implicitly() {
         super::validate_server("files", &def)
             .unwrap_or_else(|e| panic!("core_upstream flag {flag:?}: refused: {e}"));
     }
+}
+
+#[test]
+fn configured_task_questions_have_distinct_keys_and_fit_the_answer_store() {
+    let config = |rounds: Vec<Value>| {
+        grammar(json!({"server": {
+            "url": "https://example.com/mcp", "pin": {"mechanism": "unpinned"},
+            "tools_allow": {"run": {"task_support": "optional", "task_ask_caller": rounds}}
+        }}))
+    };
+    let mut round = json!({});
+    for i in 0..crate::tool_tasks::MAX_TASK_ANSWERS {
+        round[format!("key{i}").as_str()] = json!({"method":"roots/list"});
+    }
+    config(vec![round.clone()]).expect("all configured answers can be retained");
+    let duplicate = config(vec![
+        round.clone(),
+        json!({"key0":{"method":"elicitation/create"}}),
+    ])
+    .expect_err("a later question needs its own key");
+    assert!(
+        duplicate.contains("repeats answer key `key0`"),
+        "{duplicate}"
+    );
+    let oversized = config(vec![round, json!({"extra":{"method":"roots/list"}})])
+        .expect_err("the task can never collect this many answers");
+    assert!(oversized.contains("answer keys per task"), "{oversized}");
+}
+
+#[test]
+fn a_uri_template_is_published_only_within_the_matchers_recursion_limit() {
+    let limit = crate::catalogue::MAX_TEMPLATE_DEPTH;
+    for (count, suffix, accepted) in [
+        (limit, "/end", true),
+        (limit + 1, "", true),
+        (limit + 1, "/end", false),
+        (limit + 2, "", false),
+    ] {
+        let names = (0..count)
+            .map(|i| format!("{{p{i}}}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let template = format!("file:///{names}{suffix}");
+        let uri = format!("file:///{}{suffix}", vec!["x"; count].join("/"));
+        assert_eq!(
+            super::validate_uri_template("test", &template).is_ok(),
+            accepted
+        );
+        assert_eq!(
+            crate::catalogue::match_uri_template(&template, &uri).is_some(),
+            accepted
+        );
+    }
+}
+
+#[test]
+fn an_apps_registration_requires_http_even_with_an_explicit_connection() {
+    let error = grammar(json!({"upstream_credentials":"connection", "s":{
+        "transport":"stdio", "command": ABS_PROGRAM, "pin":{"mechanism":"unpinned"},
+        "apps":{"enabled":true}
+    }}))
+    .expect_err("Apps requires an HTTP per-user connection");
+    assert!(
+        error.contains("Apps currently requires an HTTP per-user connection"),
+        "{error}"
+    );
 }

@@ -85,8 +85,11 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
         )
         .expect("an answer")
     };
-    let Live::Ask(second) = carriers.replied(7, answered(&n1, json!({ "action": "accept" })), 200)
-    else {
+    let Live::Ask(second) = carriers.replied(
+        7,
+        answered(&n1, json!({ "action": "accept" })),
+        100 + ASK_TIMEOUT_NS - 1,
+    ) else {
         panic!("the round has a second ask");
     };
     let second = line_of(&second);
@@ -94,8 +97,11 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     let n2 = second["id"].as_str().expect("an id").to_owned();
     assert_ne!(n1, n2, "every ask of busbar's is a fresh number");
 
-    let Live::Retry(retry, round) = carriers.replied(7, answered(&n2, json!({ "roots": [] })), 300)
-    else {
+    let Live::Retry(retry, round) = carriers.replied(
+        7,
+        answered(&n2, json!({ "roots": [] })),
+        100 + ASK_TIMEOUT_NS,
+    ) else {
         panic!("the last answer leads to the retry");
     };
     assert_eq!(round, 1);
@@ -106,7 +112,7 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     assert_eq!(retry["params"]["requestState"], "sealed");
     assert_eq!(retry["params"]["inputResponses"]["a"]["action"], "accept");
     assert_eq!(
-        carriers.replied(7, answered(&n2, json!({})), 400),
+        carriers.replied(7, answered(&n2, json!({})), 100 + ASK_TIMEOUT_NS + 1),
         Live::Nothing
     );
 }
@@ -155,6 +161,35 @@ fn an_ask_left_unanswered_is_lapsed_by_the_tick() {
     assert!(
         carriers.tick(u64::MAX, &cat, &|_| false).is_empty(),
         "lapsed once"
+    );
+}
+
+#[test]
+fn an_answer_at_the_deadline_releases_the_fallback_once() {
+    let carriers = Carriers::default();
+    let issued = 1_000;
+    let first = carriers
+        .liven(
+            2,
+            (crate::raw::Raw::of(&original()), fallback(), 0),
+            &input_required(),
+            issued,
+        )
+        .expect("a round");
+    let id = line_of(&first)["id"].clone();
+    let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"action": "accept"}});
+    let deadline = issued + ASK_TIMEOUT_NS;
+
+    assert_eq!(
+        carriers.replied(2, line::reply(&answer).expect("an answer"), deadline),
+        Live::Fallback(fallback()),
+    );
+    assert!(carriers
+        .tick(deadline, &catalogue(1, SECTION), &|_| false)
+        .is_empty());
+    assert_eq!(
+        carriers.replied(2, line::reply(&answer).expect("an answer"), deadline),
+        Live::Nothing,
     );
 }
 
@@ -240,7 +275,7 @@ fn a_cancel_drops_the_asks_of_its_request() {
 fn a_carrier_keeps_the_revision_it_negotiated() {
     let carriers = Carriers::default();
     assert_eq!(carriers.revision(9), None);
-    carriers.set_revision(9, Revision::R2025_06_18);
+    assert!(carriers.set_revision(9, Revision::R2025_06_18));
     assert_eq!(carriers.revision(9), Some(Revision::R2025_06_18));
     assert_eq!(carriers.revision(10), None);
 }
@@ -325,6 +360,7 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
 #[test]
 fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     let carriers = Carriers::default();
+    let mut held = Vec::new();
     let params = json!({ "notifications": { "toolsListChanged": true } });
     for n in 0..MAX_SUBSCRIPTIONS {
         let listen = Box::new(
@@ -336,9 +372,11 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
             )
             .expect("opens"),
         );
-        assert!(carriers
-            .subscribe_watched(1, listen, Default::default(), Default::default())
-            .is_some());
+        held.push(
+            carriers
+                .subscribe_watched(1, listen, Default::default(), Default::default())
+                .expect("within the subscription limit"),
+        );
     }
     let listen = Box::new(
         Listen::open(
@@ -352,6 +390,15 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     assert!(carriers
         .subscribe_watched(1, listen, Default::default(), Default::default())
         .is_none());
+    for sub in held {
+        assert!(carriers.regrant(
+            1,
+            sub,
+            Default::default(),
+            Default::default(),
+            Standing::Live
+        ));
+    }
 }
 
 /// (d) The end of a carrier drops everything it held, and only its own; the instance holds a bounded number
@@ -359,15 +406,18 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
 #[test]
 fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
     let carriers = Carriers::default();
-    carriers.set_revision(1, Revision::R2024_11_05);
-    carriers.set_revision(2, Revision::R2025_11_25);
+    assert!(carriers.set_revision(1, Revision::R2024_11_05));
+    assert!(carriers.set_revision(2, Revision::R2025_11_25));
     carriers.end(1);
     assert_eq!(carriers.revision(1), None);
     assert_eq!(carriers.revision(2), Some(Revision::R2025_11_25));
     carriers.end(1);
-    for id in 100..(100 + MAX_CARRIERS as u64) {
-        carriers.set_revision(id, Revision::R2025_06_18);
+    for id in 100..(100 + (MAX_CARRIERS - 1) as u64) {
+        assert!(carriers.set_revision(id, Revision::R2025_06_18));
     }
+    assert!(!carriers.set_revision(1_000_000, Revision::R2025_06_18));
+    assert!(carriers.set_revision(2, Revision::R2025_06_18));
+    assert_eq!(carriers.revision(2), Some(Revision::R2025_06_18));
     assert_eq!(
         carriers.revision(1_000_000),
         None,
@@ -382,7 +432,7 @@ fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
         )
         .is_none());
     carriers.end(100);
-    carriers.set_revision(1_000_000, Revision::R2025_06_18);
+    assert!(carriers.set_revision(1_000_000, Revision::R2025_06_18));
     assert_eq!(carriers.revision(1_000_000), Some(Revision::R2025_06_18));
 }
 
@@ -507,6 +557,26 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
         "notifications/tools/list_changed"
     );
 
+    let mut reduced = everything.clone();
+    assert_eq!(reduced.remove("mcp_server:fs"), Some(true));
+    let hidden = std::collections::BTreeSet::from([("fs".to_owned(), "stat".to_owned())]);
+    assert!(carriers.regrant(
+        1,
+        sub,
+        std::sync::Arc::new(by_kind(&reduced)),
+        hidden,
+        Standing::Live
+    ));
+    let owed = carriers.tick(3, &cat, &|_| false);
+    assert_eq!(
+        owed.len(),
+        1,
+        "changing only the grants changes the visible catalogue"
+    );
+    assert_eq!(
+        line_of(&owed[0].1)["method"],
+        "notifications/tools/list_changed"
+    );
     // Another carrier's number, or a subscription that is not held, is not re-granted.
     assert!(!carriers.regrant(
         2,

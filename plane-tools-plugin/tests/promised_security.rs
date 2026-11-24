@@ -78,6 +78,9 @@
 //! `busbar-plugin-test/tests/c_stdio_respawn.rs` `a_stdio_child_backs_off_then_trips`. The plane's half is here:
 //! [`c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_json_on_stdin`].
 
+#[path = "support/live_catalogue.rs"]
+mod live_catalogue;
+
 use busbar_contract::json::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -235,6 +238,7 @@ struct Told {
     sent: Vec<(u32, Vec<u8>)>,
     headers: Vec<(String, Vec<u8>)>,
     up_bodies: Vec<Vec<u8>>,
+    http_exchange: Option<u32>,
     unserved: Vec<&'static str>,
 }
 
@@ -272,6 +276,7 @@ impl Told {
             PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
             // A caller's upstream connection is core's: a plane that states CONNECT fails every case.
             PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
+            PlaneOut::UpNew { exchange, .. } => self.http_exchange = Some(exchange),
             PlaneOut::UpScope(scope) => self.scopes.push(scope.to_owned()),
             PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
             PlaneOut::Channel {
@@ -317,6 +322,7 @@ impl Told {
         self.sent.extend(next.sent);
         self.headers.extend(next.headers);
         self.up_bodies.extend(next.up_bodies);
+        self.http_exchange = next.http_exchange.or(self.http_exchange);
         self.unserved.extend(next.unserved);
     }
 
@@ -719,8 +725,8 @@ impl Flight {
         self.session.as_mut().expect("the session is open")
     }
 
-    /// Core's walk reached the member the plane named: `upstream` (http) or `channel` (stdio), attempt 0.
-    fn reach(&mut self, core: &mut Core, channel: bool) {
+    /// The first action core receives when its walk reaches this member.
+    fn begin_attempt(&mut self, core: &mut Core, channel: bool) -> Told {
         let member = self.told.member.clone().expect("FORWARD named a member");
         let target = TargetIn {
             attempt: 0,
@@ -743,25 +749,51 @@ impl Flight {
         reached.unwrap_or_else(|error| panic!("promised_security: reach: {}", why(&error)));
         let subject = self.subject.clone();
         core.settle(&*port, self.session(), &subject, &mut told);
-        if !channel && is_look(&told) {
-            // VERIFY-ON-CALL (docs/mcp.md): the attempt lists the member's tools before the call. The member
-            // answers its live list (this core serves every tool), the look's own request is set aside, and what
-            // follows it (the call) is the attempt.
-            let call = self.answered(core, LISTED);
+        told
+    }
+
+    fn reach(&mut self, core: &mut Core, channel: bool) {
+        let told = self.begin_attempt(core, channel);
+        if !channel && sends_method(&told, "tools/list") {
+            let member = self.told.member.as_deref().expect("FORWARD named a member");
+            let web = connection_config("https");
+            let config = if member == "web" {
+                web.as_slice()
+            } else {
+                CONFIG
+            };
+            let listed = live_catalogue::listed(config, member, &told.up_bodies[0]);
+            let exchange = told.http_exchange.unwrap_or(0);
+            if member == "ex" {
+                assert_eq!(
+                    told.scopes.len(),
+                    1,
+                    "the verification request states its scope"
+                );
+            }
+            self.told.absorb(told);
+            let call = self.answered(core, exchange, &listed);
+            assert!(
+                sends_method(&call, "tools/call"),
+                "the verified tool is called"
+            );
+            assert!(
+                call.http_exchange.is_some_and(|next| next != exchange),
+                "the tool has its own exchange"
+            );
             self.told.absorb(call);
             return;
         }
         self.told.absorb(told);
     }
 
-    /// The member's answer on exchange 0: a 200 head, `body`, its end.
+    /// Drive the reply on the exchange that issued the member request.
     fn feed(&mut self, core: &mut Core, body: &[u8]) {
-        let told = self.answered(core, body);
+        let told = self.answered(core, self.told.http_exchange.unwrap_or(0), body);
         self.told.absorb(told);
     }
 
-    /// What the plane told core across the member's answer `body` on exchange 0 ([`Self::feed`]).
-    fn answered(&mut self, core: &mut Core, body: &[u8]) -> Told {
+    fn answered(&mut self, core: &mut Core, exchange: u32, body: &[u8]) -> Told {
         let mut all = Told::default();
         let mut head = Reply::new();
         encode_upstream_head(&mut head, 200, &[], None, None).expect("a head fits");
@@ -777,7 +809,7 @@ impl Flight {
             port.piece(
                 self.session(),
                 p::FROM_UPSTREAM,
-                0,
+                exchange,
                 flags,
                 &bytes,
                 &mut |out| told.take(out),
@@ -867,15 +899,10 @@ fn one(
 
 const EMPTY_RESULT: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
 
-/// A member's live tool list, as it answers a look (verify-on-call's `tools/list` ahead of a call).
-const LISTED: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
-
-/// Whether an attempt's answer is a look: its one request is the member's `tools/list`.
-fn is_look(told: &Told) -> bool {
-    matches!(told.up_bodies.as_slice(), [body] if {
-        let text = String::from_utf8_lossy(body);
-        text.contains("tools/list") && !text.contains("tools/call")
-    })
+fn sends_method(told: &Told, method: &str) -> bool {
+    matches!(told.up_bodies.as_slice(), [body] if
+        busbar_contract::json::parse::<Value>(body).is_ok_and(|request| request["method"].as_str() == Some(method))
+    )
 }
 
 // ---- C10: the token exchange is down-scoped to the caller's own grants ----
@@ -893,11 +920,16 @@ fn stated_scope(core: &mut Core, node: &Arc<dyn PlanePort>, subject: &str, tool:
     assert_eq!(told.member.as_deref(), Some("ex"));
     assert_eq!(
         told.scopes.len(),
-        1,
-        "one scope is stated for the exchange: {:?}",
+        told.up_bodies.len(),
+        "one scope for each request"
+    );
+    let first = told.scopes.first().expect("the tool request has a scope");
+    assert!(
+        told.scopes.iter().all(|scope| scope == first),
+        "scopes diverged: {:?}",
         told.scopes
     );
-    told.scopes[0].clone()
+    first.clone()
 }
 
 /// A caller granted `ex_one` alone is down-scoped to `ex_one`: the exchange core performs can never yield a
@@ -1018,7 +1050,13 @@ fn c11_c_the_caller_is_handed_core_s_connect_address_and_no_pkce_material() {
         &tools_call("web_search", json!({}), json!({})),
     );
     assert!(flight.told.forward, "the call is forwarded to core's walk");
-    flight.reach(&mut core, false);
+    let attempt = flight.begin_attempt(&mut core, false);
+    assert!(
+        sends_method(&attempt, "tools/list"),
+        "the connection is required for the first verification listing"
+    );
+    let exchange = attempt.http_exchange.unwrap_or(0);
+    flight.told.absorb(attempt);
     let mut error = Reply::new();
     encode_refusal(
         &mut error,
@@ -1030,7 +1068,13 @@ fn c11_c_the_caller_is_handed_core_s_connect_address_and_no_pkce_material() {
     error
         .put_text(p::tag::RF_CONNECT_URL, CONNECT_URL)
         .expect("the URL fits");
-    flight.step(&mut core, p::FROM_UPSTREAM, 0, p::P_ERROR, error.as_bytes());
+    flight.step(
+        &mut core,
+        p::FROM_UPSTREAM,
+        exchange,
+        p::P_ERROR,
+        error.as_bytes(),
+    );
     let told = flight.end(&mut core);
     let answer = told.json();
     assert_eq!(answer["error"]["code"], json!(-32042), "{answer}");
@@ -1048,6 +1092,10 @@ fn c11_c_the_caller_is_handed_core_s_connect_address_and_no_pkce_material() {
     );
     for word in ["code_challenge", "code_verifier", "authorization_url"] {
         assert!(!holds(&told.body, word), "the answer carries {word}");
+        assert!(
+            told.up_bodies.iter().all(|body| !holds(body, word)),
+            "a member request carries {word}"
+        );
         for (name, value) in &told.headers {
             assert!(!holds(value, word), "header {name} carries {word}");
         }
@@ -1306,10 +1354,16 @@ fn c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_j
     flight.attach(&mut core, 3);
     flight.child(
         &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"kid","version":"1"}}}"#,
     );
-    // Verify-on-call (docs/mcp.md): the child is asked for its live tool list after the handshake and before
-    // anything of the call is written; the trust book serves the tool, so the call follows.
+    let ping: Value = busbar_contract::json::parse(&flight.told.sent.last().unwrap().1).unwrap();
+    assert_eq!(ping["method"], "ping");
+    let pong = json!({"jsonrpc":"2.0","id":ping["id"].clone(),"result":{}});
+    flight.child(&mut core, &busbar_contract::json::to_vec(&pong).unwrap());
+    flight.step(&mut core, p::FROM_CORE, 0, p::P_TIMER, &[]);
+    // Verify-on-call (docs/mcp.md): the child is asked for its live tool list after the handshake (and its
+    // confirmation) and before anything of the call is written; the trust book serves the tool, so the call
+    // follows.
     let (_, listing) = flight
         .told
         .sent
@@ -1317,10 +1371,19 @@ fn c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_j
         .expect("the look at the child's tools");
     let listing: Value = busbar_contract::json::parse(listing).expect("the look is JSON");
     assert_eq!(listing["method"], "tools/list", "{listing}");
-    assert_eq!(listing["id"], "3.1", "{listing}");
+    assert!(
+        !flight
+            .told
+            .sent
+            .iter()
+            .any(|(_, message)| String::from_utf8_lossy(message).contains("\"tools/call\"")),
+        "nothing of the call is written before the look"
+    );
+    let listed = json!({"jsonrpc":"2.0", "id":listing["id"].clone(),
+        "result":{"tools":[{"name":"work", "inputSchema":{"type":"object"}}]}});
     flight.child(
         &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.1","result":{"tools":[]}}"#,
+        &busbar_contract::json::to_vec(&listed).expect("a catalogue"),
     );
     let (_, call) = flight.told.sent.last().expect("the call is written");
     let call: Value = busbar_contract::json::parse(call).expect("the call is JSON");
@@ -1331,7 +1394,7 @@ fn c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_j
     );
     flight.child(
         &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.1","result":{"content":[]}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.2","result":{"content":[]}}"#,
     );
     let told = flight.end(&mut core);
     assert_eq!(told.status, Some(200));

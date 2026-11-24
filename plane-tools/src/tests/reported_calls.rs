@@ -113,10 +113,11 @@ fn an_http_target_never_carries_the_url_fragment() {
 
 #[test]
 fn a_resolved_distrust_keeps_its_server_and_digest_in_the_call_log() {
+    let catalogue = catalogue();
     for code in [DISTRUST_UNKNOWN_ITEM, DISTRUST_NOT_APPROVED] {
         let params = params("fs_read_file", json!({}));
         let (_, line) = refused(admit_trusted(
-            &catalogue(),
+            |name| catalogue.tool_seen(name, |_| false),
             &json!(4),
             Some(&Raw::of(&params)),
             &no_header,

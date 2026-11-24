@@ -53,6 +53,22 @@ fn the_answer_relayed_builds_is_released_with_the_call() {
 }
 
 #[test]
+fn classifying_a_completed_result_does_not_build_a_typed_vector_of_its_blocks() {
+    let blocks = vec![r#"{"type":"text","text":"a"}"#; 1024].join(",");
+    let result = format!(r#"{{"content":[{blocks}]}}"#);
+    let measured = ALLOCATOR.armed_here(b"", || {
+        assert!(!crate::registry::is_input_required(result.as_bytes()));
+        assert!(crate::registry::input_required_kind(result.as_bytes()).is_none());
+    });
+    assert!(
+        measured.alloc_bytes < result.len(),
+        "classifier allocated {} bytes for {} wire bytes",
+        measured.alloc_bytes,
+        result.len()
+    );
+}
+
+#[test]
 fn a_subscription_releases_its_frames_when_it_ends() {
     released("subscribe::Listen", || {
         let params = crate::raw::Raw::of(&json!({"notifications": {"toolsListChanged": true}}));
@@ -83,8 +99,8 @@ fn a_projection_releases_its_conversation_with_the_call() {
         let params = crate::raw::Raw::of(
             &json!({"name": "files_read", "arguments": {"path": "/secret/a", "token": "t-123"}}),
         );
-        let len = crate::projection::project(&params, |_, conversation| conversation.len());
-        assert!(len.is_some_and(|len| len > 0));
+        let len = crate::projection::project(&params, |_, conversation| Ok(conversation.len()));
+        assert!(len.unwrap().is_some_and(|len| len > 0));
     });
 }
 
@@ -114,7 +130,7 @@ fn the_argument_guard_releases_its_working_text_with_the_call() {
             "nested": {"target": "http://public.example/x", "peer": "https://[2001:db8::1]:8443/"}
         }}));
         let admission = crate::call::admit_trusted(
-            &catalogue,
+            |name| catalogue.tool_seen(name, |_| false),
             &json!(7),
             Some(&params),
             &|_: &str| None,

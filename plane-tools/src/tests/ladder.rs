@@ -79,6 +79,23 @@ fn only_a_refusal_that_names_no_session_moves_the_ladder() {
 }
 
 #[test]
+fn a_correlated_modern_refusal_is_terminal_in_both_http_encodings() {
+    let error = json!({"jsonrpc":"2.0","id":41,"error":{"code":crate::codec::CODE_HEADER_MISMATCH,"message":"version mismatch"}});
+    let body = error.to_string();
+    let stream = format!(
+        "data: {body}\n\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}}\n\n"
+    );
+    assert!(!begins_on(400, body.as_bytes(), false, &41));
+    assert!(!begins_on(400, stream.as_bytes(), true, &41));
+    assert!(begins_on(400, stream.as_bytes(), true, &42));
+    assert!(begins_on(405, b"data: no session\n\n", true, &41));
+    let text_id = crate::raw::Raw::of(&"41");
+    let text_stream = stream.replace(r#""id":41"#, r#""id":"41""#);
+    assert!(!begins_on(400, text_stream.as_bytes(), true, &text_id));
+    assert!(begins_on(400, text_stream.as_bytes(), true, &41));
+}
+
+#[test]
 fn a_successful_listing_is_preserved_when_session_discovery_is_refused() {
     for tools in [
         json!([]),
@@ -138,7 +155,10 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
         Some("2025-06-18")
     );
 
-    let call = ladder.notified().expect("the call is next");
+    let call = ladder
+        .notified(202, &[])
+        .expect("the call is next")
+        .expect("the call lowers");
     assert_eq!(ladder.rung(), Rung::Calling);
     assert_eq!(call.exchange, exchange::CALL);
     let sent = body(&call.call);
@@ -157,10 +177,39 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
 }
 
 #[test]
+fn an_initialize_event_is_used_when_a_notification_follows_it() {
+    let mut raw = b"data: ".to_vec();
+    raw.extend_from_slice(&offer("2025-06-18").raw);
+    raw.extend_from_slice(b"\n\ndata: ");
+    raw.extend_from_slice(
+        br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"Ready"}}"#,
+    );
+    raw.extend_from_slice(b"\n\n");
+    let answer = Answer {
+        status: 200,
+        raw,
+        sse: true,
+    };
+    let (mut ladder, _) = Ladder::start(template(), refused());
+    let Next::Send(note) = ladder.initialized(&answer, Some(SESSION)) else {
+        panic!("the initialize response carries a supported revision");
+    };
+    assert_eq!(note.exchange, exchange::INITIALIZED);
+    assert_eq!(field(&note.call, "mcp-session-id"), Some(SESSION));
+    assert_eq!(
+        field(&note.call, "mcp-protocol-version"),
+        Some("2025-06-18")
+    );
+}
+
+#[test]
 fn the_session_is_closed_before_the_answer_is_the_calls() {
     let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
     ladder.initialized(&offer("2025-11-25"), Some(SESSION));
-    ladder.notified().expect("the call");
+    ladder
+        .notified(202, &[])
+        .expect("the call")
+        .expect("the call lowers");
     let answer = Answer {
         status: 200,
         raw: br#"{"jsonrpc":"2.0","id":0,"result":{"content":[]}}"#.to_vec(),
@@ -178,11 +227,56 @@ fn the_session_is_closed_before_the_answer_is_the_calls() {
 }
 
 #[test]
+fn refused_or_missing_notification_acknowledgements_never_send_the_call_or_keep_the_session() {
+    for (status, body) in [
+        (0, &[][..]),
+        (200, &[]),
+        (202, b"{}"),
+        (302, &[]),
+        (401, &[]),
+        (404, &[]),
+        (500, &[]),
+    ] {
+        let (ladder, _) = Ladder::start(template(), refused());
+        let mut ladder = ladder.keeping();
+        assert!(matches!(
+            ladder.initialized(&offer("2025-11-25"), Some(SESSION)),
+            Next::Send(_)
+        ));
+        assert!(ladder.notified(status, body).is_none());
+        assert!(ladder.kept().is_none());
+        assert_eq!(ladder.rung(), Rung::Failed);
+        assert!(
+            ladder.notified(202, &[]).is_none(),
+            "a later end cannot send a call"
+        );
+        let failure = Answer::failure(status);
+        let Next::Send(close) = ladder.close(failure.clone()) else {
+            panic!("an issued session must be closed");
+        };
+        assert_eq!(close.exchange, exchange::CLOSE);
+        assert_eq!(close.call.verb, "DELETE");
+        assert_eq!(field(&close.call, "mcp-session-id"), Some(SESSION));
+        assert_eq!(ladder.closed(), Some(failure));
+        assert!(ladder.closed().is_none());
+    }
+}
+
+#[test]
 fn a_member_that_issues_no_session_needs_no_delete() {
     let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
     ladder.initialized(&offer("2025-11-25"), None);
-    let call = ladder.notified().expect("the call");
+    let call = ladder
+        .notified(202, &[])
+        .expect("the call")
+        .expect("the call lowers");
     assert_eq!(field(&call.call, "mcp-session-id"), None);
+    let followup = ladder
+        .lower_idless(&template())
+        .expect("the verified dialect");
+    assert_eq!(field(&followup, "mcp-session-id"), None);
+    assert_eq!(field(&followup, "mcp-protocol-version"), Some("2025-11-25"));
+    assert_eq!(field(&followup, "mcp-method"), None);
     let answer = offer("2025-11-25");
     assert_eq!(ladder.called(answer.clone()), Next::Settle(answer));
 }
@@ -193,16 +287,6 @@ fn a_member_that_cannot_be_spoken_to_leaves_the_stateless_answer_the_calls() {
         offer("1999-01-01"),
         // The stateless revision has no handshake: offering it is not a session.
         offer("2026-07-28"),
-        Answer {
-            status: 500,
-            raw: b"boom".to_vec(),
-            sse: false,
-        },
-        Answer {
-            status: 401,
-            raw: b"unauthorized".to_vec(),
-            sse: false,
-        },
     ] {
         let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
         assert_eq!(
@@ -211,6 +295,21 @@ fn a_member_that_cannot_be_spoken_to_leaves_the_stateless_answer_the_calls() {
             "{answer:?}"
         );
         assert_eq!(ladder.first(), refused());
+    }
+}
+
+#[test]
+fn a_terminal_initialize_http_failure_keeps_its_status() {
+    for status in [401, 429, 503] {
+        let (mut ladder, _) = Ladder::start(template(), refused());
+        let answer = Answer {
+            status,
+            ..offer("2025-11-25")
+        };
+        assert_eq!(
+            ladder.initialized(&answer, None),
+            Next::Settle(Answer::failure(status))
+        );
     }
 }
 
@@ -270,7 +369,10 @@ fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
         "nothing is kept before the member offered a session"
     );
     ladder.initialized(&offer("2025-11-25"), Some(SESSION));
-    ladder.notified().expect("the call");
+    ladder
+        .notified(202, &[])
+        .expect("the call")
+        .expect("the call lowers");
     assert_eq!(ladder.called(answered()), Next::Settle(answered()));
     assert_eq!(ladder.kept(), Some((Revision::R2025_11_25, SESSION)));
 
@@ -284,7 +386,10 @@ fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
     let (ladder, _) = Ladder::start(template(), refused()).unwrap();
     let mut ladder = ladder.keeping();
     ladder.initialized(&offer("2025-11-25"), None);
-    ladder.notified().expect("the call");
+    ladder
+        .notified(202, &[])
+        .expect("the call")
+        .expect("the call lowers");
     ladder.called(answered());
     assert_eq!(ladder.kept(), None);
 }
@@ -303,8 +408,73 @@ fn a_kept_record_reads_back_only_as_written() {
     ] {
         assert_eq!(kept_of(foreign), None, "{foreign:?}");
     }
-    let long = format!("2025-06-18 {}", "s".repeat(257));
-    assert_eq!(kept_of(long.as_bytes()), None);
+    let revision = Revision::R2025_06_18;
+    let max = KEPT_RECORD_MAX - revision.wire().len() - 1;
+    for len in [256, 257, max] {
+        let session = "s".repeat(len);
+        let (ladder, _) = Ladder::start(template(), refused());
+        let mut ladder = ladder.keeping();
+        assert!(matches!(
+            ladder.initialized(&offer(revision.wire()), Some(&session)),
+            Next::Send(_)
+        ));
+        ladder.notified(202, &[]).unwrap().unwrap();
+        assert_eq!(ladder.kept(), Some((revision, session.as_str())));
+        assert_eq!(
+            kept_of(&kept_value(revision, &session)),
+            Some((revision, session))
+        );
+    }
+    let large = "s".repeat(max + 1);
+    assert!(kept_of(&kept_value(revision, &large)).is_none());
+    let (ladder, _) = Ladder::start(template(), refused());
+    let mut ladder = ladder.keeping();
+    let Next::Send(close) = ladder.initialized(&offer(revision.wire()), Some(&large)) else {
+        panic!("close the session whose record exceeds the host bound");
+    };
+    assert_eq!(close.call.verb, "DELETE");
+    assert_eq!(field(&close.call, "mcp-session-id"), Some(large.as_str()));
+    assert_eq!(ladder.closed(), Some(Answer::failure(502)));
+}
+
+#[test]
+fn cache_mutations_compare_the_exact_selected_row_or_absence() {
+    use busbar_plugin_abi::records::{commit, tag, RecPredRec, Records};
+    for previous in [None, Some(b"2025-11-25 old".to_vec())] {
+        for next in [Some(&b"2025-11-25 new"[..]), None] {
+            let cache = KeptCache {
+                key: kept_key("fs"),
+                previous: previous.clone(),
+            };
+            crate::commit_writer::with_writer(&mut Vec::new(), |w| {
+                cache.change(w, next).unwrap();
+                let mut ops = Records::new(w.tail());
+                let pred = ops.next().unwrap().unwrap();
+                assert_eq!(pred.tag, tag::REC_PRED);
+                let (head, tail) = pred.pod_tail::<RecPredRec>().unwrap();
+                let expected = previous.as_deref().unwrap_or_default();
+                let flags = if previous.is_some() {
+                    commit::PRED_EQUALS
+                } else {
+                    commit::PRED_ABSENT
+                };
+                assert_eq!(head.flags, flags | commit::REC_CALLER);
+                assert_eq!(
+                    tail.split_at(head.key_len as usize),
+                    (&b"ups/fs"[..], expected)
+                );
+                assert_eq!(
+                    ops.next().unwrap().unwrap().tag,
+                    if next.is_some() {
+                        tag::REC_PUT
+                    } else {
+                        tag::REC_DEL
+                    }
+                );
+                assert!(ops.next().is_none());
+            });
+        }
+    }
 }
 
 /// The next call goes out in the kept session at once (lowered, carrying its id); its answer is the call's
@@ -351,7 +521,7 @@ fn an_unrepresentable_call_closes_the_new_session_and_returns_its_own_error() {
     let (ladder, _) = Ladder::start(call, refused()).unwrap();
     let mut ladder = ladder.keeping();
     ladder.initialized(&offer("2025-11-25"), Some(SESSION));
-    let error = ladder.notified().unwrap_err();
+    let error = ladder.notified(202, &[]).unwrap().unwrap_err();
     let Next::Send(close) = ladder.refused_operation(error) else {
         panic!("the new session must close");
     };

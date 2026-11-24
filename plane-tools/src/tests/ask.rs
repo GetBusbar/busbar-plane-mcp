@@ -17,7 +17,7 @@ fn relay_state(
     leg: UpstreamLeg,
     seal: &mut dyn Seal,
 ) -> Option<String> {
-    relay_state_for(bind, args_digest, &leg, DEFAULT_TTL_SECS, seal)
+    relay_state_for(bind, args_digest, &leg, None, DEFAULT_TTL_SECS, seal)
 }
 
 /// A seal that writes the state as JSON behind a marker and spends each nonce once (the ask
@@ -180,7 +180,10 @@ fn the_exchange_asks_then_proceeds_once() {
         "d",
         Some(&mut seal),
     );
-    assert_eq!(d, AskDecision::Answered(Raw::of(&json!({"ok": true}))));
+    assert_eq!(
+        d,
+        AskDecision::Answered(Raw::of(&json!({"ok": true})), None)
+    );
     let AskDecision::Refuse(r) = decide(
         &confirm(),
         3,
@@ -397,13 +400,13 @@ fn a_relayed_asks_retry_is_pinned_spent_once_and_bound_to_its_caller() {
         let mut fresh = Plain::default();
         assert_eq!(
             decide(&rounds, 3, &caps(), retry, bind("k"), "d", Some(&mut fresh)),
-            AskDecision::Relayed(leg.clone())
+            AskDecision::Relayed(leg.clone(), None)
         );
     }
 
     assert_eq!(
         decide(&[], 3, &caps(), retry, bind("k"), "d", Some(&mut seal)),
-        AskDecision::Relayed(leg.clone())
+        AskDecision::Relayed(leg.clone(), None)
     );
     assert_eq!(
         decide(&[], 3, &caps(), retry, bind("k"), "d", Some(&mut seal)),
@@ -474,51 +477,36 @@ fn child_leg() -> UpstreamLeg {
     }
 }
 
-/// LAW 11, A STDIO CHILD'S OWN REQUESTS: busbar writes none of them, so a retry that
-/// leaves one unanswered is refused (`ask_unanswered`) BEFORE its state is spent, and the caller can
-/// still answer it; the complete retry is the relayed retry, carrying the child's leg, spent once.
-/// a forged state, and a spent one, are refused.
 #[test]
-fn a_childs_relayed_ask_is_answered_whole_by_the_caller_and_spent_once() {
-    let mut seal = Plain::default();
-    let leg = child_leg();
-    let state = relay_state(bind("k"), "d", leg.clone(), &mut seal).expect("sealed");
-    let partial = Raw::of(&json!({ "srv-1": { "action": "accept" } }));
-    let retry = Retry {
-        responses: Some(&partial),
-        state: Some(&state),
-    };
-    let AskDecision::Refuse(refused) =
-        decide(&[], 3, &caps(), retry, bind("k"), "d", Some(&mut seal))
-    else {
-        panic!("a partial answer is refused");
-    };
-    assert_eq!(refused.audit_reason(), "ask_unanswered");
-    assert!(matches!(&refused, AskRefusal::Unanswered { missing, .. } if missing == "9"));
-
-    let whole = Raw::of(&json!({ "srv-1": { "action": "accept" }, "9": { "roots": [] } }));
-    let retry = Retry {
-        responses: Some(&whole),
-        state: Some(&state),
-    };
-    assert_eq!(
-        decide(&[], 3, &caps(), retry, bind("k"), "d", Some(&mut seal)),
-        AskDecision::Relayed(leg)
-    );
-    assert_eq!(
-        decide(&[], 3, &caps(), retry, bind("k"), "d", Some(&mut seal)),
-        AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent)),
-        "a spent state is refused"
-    );
-    let forged = Retry {
-        responses: Some(&whole),
-        state: Some("forged"),
-    };
-    assert_eq!(
-        decide(&[], 3, &caps(), forged, bind("k"), "d", Some(&mut seal)),
-        AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent)),
-        "a forged state is explicitly rejected"
-    );
+fn historical_native_child_state_requires_its_original_owner_and_stays_unspent() {
+    for launch in [None, Some((11, 3))] {
+        let mut seal = Plain::default();
+        let mut leg = child_leg();
+        leg.child.as_mut().unwrap().launch = launch;
+        assert!(relay_state_for(bind("k"), "d", &leg, None, DEFAULT_TTL_SECS, &mut seal).is_none());
+        assert_eq!(seal.next, 0);
+        let state = seal
+            .mint(&AskStateRef {
+                upstream: Some(&leg),
+                ..AskStateRef::minted(bind("k"), "d", 0, "old", DEFAULT_TTL_SECS)
+            })
+            .unwrap();
+        let answers = Raw::of(&json!({"srv-1":{"action":"accept"}, "9":{"roots":[]}}));
+        let retry = Retry {
+            responses: Some(&answers),
+            state: Some(&state),
+        };
+        for (subject, why) in [
+            ("other", Rejected::WrongPrincipal),
+            ("k", Rejected::ChildContinuationUnavailable),
+        ] {
+            assert_eq!(
+                decide(&[], 3, &caps(), retry, bind(subject), "d", Some(&mut seal)),
+                AskDecision::Refuse(AskRefusal::StateRejected(why))
+            );
+        }
+        assert!(seal.spent.is_empty());
+    }
 }
 
 /// THE LAST ROUND'S ANSWER (BUSBAR-1.6.0 spec lines 379-390, the ask's gate; ask.rs's promise that a
@@ -572,7 +560,7 @@ fn the_final_rounds_state_re_sent_without_answers_does_not_proceed() {
             "d",
             Some(&mut seal),
         );
-        assert_eq!(d, AskDecision::Answered(answered));
+        assert_eq!(d, AskDecision::Answered(answered, None));
     }
 }
 
@@ -634,6 +622,137 @@ fn a_minted_state_is_the_stored_records_bytes() {
     };
     let written = request_state.strip_prefix(MARK).expect("marked");
     let state: AskState = busbar_contract::json::parse_str(written).expect("a record");
-    assert_eq!(state.roots_epoch, Some(0));
+    assert_eq!(state.roots_epoch, None);
+    assert_eq!(state.issued, Some(vec!["a".to_owned()]));
     assert_eq!(busbar_contract::json::to_string(&state).unwrap(), written);
+}
+
+#[test]
+fn each_successor_requires_its_issued_keys_and_retains_the_accepted_epoch() {
+    let rounds = [
+        round(&[
+            ("approval", crate::tools_config::ASK_ELICITATION),
+            ("locations", crate::tools_config::ASK_ROOTS),
+        ]),
+        round(&[("workspace", crate::tools_config::ASK_ROOTS)]),
+        round(&[("confirmation", crate::tools_config::ASK_ELICITATION)]),
+    ];
+    let all = Raw::of(&json!({"elicitation": {}, "roots": {}}));
+    let mut seal = Plain::default();
+    let binding = Bind {
+        roots_epoch: 13,
+        ..bind("k")
+    };
+    let AskDecision::Ask {
+        request_state: first,
+        ..
+    } = decide(
+        &rounds,
+        3,
+        &caps(),
+        Retry::default(),
+        binding,
+        "d",
+        Some(&mut seal),
+    )
+    else {
+        panic!("first round")
+    };
+    let initial = seal.open(&first).unwrap();
+    assert_eq!(
+        initial.issued.as_deref(),
+        Some(&["approval".to_owned()][..])
+    );
+    assert_eq!(initial.roots_epoch, None);
+
+    let submitted = Raw::of(&json!({"approval": true, "locations": []}));
+    let retry = Retry {
+        state: Some(&first),
+        responses: Some(&submitted),
+    };
+    let AskDecision::Ask {
+        request_state: second,
+        ..
+    } = decide(&rounds, 3, &all, retry, binding, "d", Some(&mut seal))
+    else {
+        panic!("roots round")
+    };
+    assert_eq!(
+        seal.open(&second).unwrap().answers.unwrap().to_value(),
+        json!({"approval":true})
+    );
+    assert_eq!(seal.open(&second).unwrap().roots_epoch, Some(13));
+    assert_eq!(
+        decide(&rounds, 3, &all, retry, binding, "d", Some(&mut seal)),
+        AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent))
+    );
+
+    let missing = Raw::of(&json!({}));
+    let retry = Retry {
+        state: Some(&second),
+        responses: Some(&missing),
+    };
+    assert!(matches!(
+        decide(&rounds, 3, &caps(), retry, binding, "d", Some(&mut seal)),
+        AskDecision::Refuse(AskRefusal::Unanswered { .. })
+    ));
+
+    let locations = Raw::of(&json!({"workspace":[]}));
+    let retry = Retry {
+        state: Some(&second),
+        responses: Some(&locations),
+    };
+    let AskDecision::Ask {
+        request_state: third,
+        ..
+    } = decide(&rounds, 3, &caps(), retry, binding, "d", Some(&mut seal))
+    else {
+        panic!("confirmation")
+    };
+    let retained = seal.open(&third).unwrap();
+    assert!(retained.retained_roots);
+    assert_eq!(retained.roots_epoch, Some(13));
+
+    let confirmation = Raw::of(&json!({"confirmation": true}));
+    let retry = Retry {
+        state: Some(&third),
+        responses: Some(&confirmation),
+    };
+    assert!(matches!(
+        decide(&rounds, 3, &caps(), retry, binding, "d", Some(&mut seal)),
+        AskDecision::Answered(_, Some(13))
+    ));
+}
+
+#[test]
+fn relays_keep_the_epoch_of_the_accepted_operator_roots() {
+    let mut seal = Plain::default();
+    let binding = Bind {
+        roots_epoch: 17,
+        ..bind("k")
+    };
+    let leg = UpstreamLeg {
+        member: "fs".to_owned(),
+        state: None,
+        round: 1,
+        child: None,
+        answers: Some(Raw::of(&json!({"workspace":[]}))),
+    };
+    let state = relay_state_for(binding, "d", &leg, Some(17), DEFAULT_TTL_SECS, &mut seal).unwrap();
+    let retry = Retry {
+        state: Some(&state),
+        responses: None,
+    };
+    let moved = Bind {
+        roots_epoch: 21,
+        ..binding
+    };
+    assert_eq!(
+        decide(&[], 3, &caps(), retry, moved, "d", Some(&mut seal)),
+        AskDecision::Refuse(AskRefusal::StateRejected(Rejected::StaleRoots))
+    );
+    assert_eq!(
+        decide(&[], 3, &caps(), retry, binding, "d", Some(&mut seal)),
+        AskDecision::Relayed(leg, Some(17))
+    );
 }

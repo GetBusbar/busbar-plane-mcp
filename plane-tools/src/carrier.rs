@@ -19,8 +19,8 @@
 //!   round's answers, and a caller whose permission lapsed is ended on the next tick, saying so.
 //!
 //! The table is bounded: a carrier holds at most [`MAX_LIVE_ASKS`] asks and [`MAX_SUBSCRIPTIONS`]
-//! subscriptions, and the instance at most [`MAX_CARRIERS`] carriers; a request past a bound is handed back as
-//! it is, never evicting another's.
+//! subscriptions, and the instance at most [`MAX_CARRIERS`] carriers. Hitting a bound leaves existing state
+//! in place.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -82,7 +82,7 @@ pub enum Live {
     Ask(Vec<u8>),
     /// Every ask is answered: the request, retried with the answers, and the round it is.
     Retry(Value, u32),
-    /// The ask failed (the caller answered it with an error): the caller is handed the `input_required`
+    /// The ask expired or was answered with an error: the caller is handed the `input_required`
     /// result as the answer of the request it asked for.
     Fallback(Vec<u8>),
 }
@@ -115,9 +115,11 @@ impl Carriers {
         self.peek(id, |c| c.revision).flatten()
     }
 
-    /// Carrier `id` negotiated `revision`.
-    pub fn set_revision(&self, id: u64, revision: Revision) {
-        self.make(id, |c| c.revision = Some(revision));
+    /// Record the negotiated revision, returning `false` when the carrier table is full and has no entry
+    /// for `id`.
+    #[must_use]
+    pub fn set_revision(&self, id: u64, revision: Revision) -> bool {
+        self.make(id, |c| c.revision = Some(revision)).is_some()
     }
 
     /// An `input_required` result on carrier `id` for `original`, whose answer would have been `fallback`:
@@ -158,6 +160,9 @@ impl Carriers {
             let Some(mut ask) = c.asks.remove(&n) else {
                 return Live::Nothing;
             };
+            if ask.lapsed(now_ns) {
+                return Live::Fallback(ask.fallback);
+            }
             match reply {
                 Reply::Failed(_) => Live::Fallback(ask.fallback),
                 Reply::Answered(_, response) => {

@@ -175,7 +175,7 @@ fn an_address_on_another_origin_is_never_followed() {
 }
 
 #[test]
-fn a_head_that_is_no_event_stream_a_failed_post_and_an_early_end_abandon_the_link() {
+fn a_bad_stream_abandons_the_link_and_a_failed_post_keeps_its_status() {
     assert_eq!(link().opened(200, false), LinkStep::Abandon);
     assert_eq!(link().opened(404, true), LinkStep::Abandon);
     assert_eq!(link().broken(), LinkStep::Abandon);
@@ -183,8 +183,25 @@ fn a_head_that_is_no_event_stream_a_failed_post_and_an_early_end_abandon_the_lin
     sent(link.feed(&event("endpoint", "/m?s=1")));
     assert_eq!(
         link.posted(ladder::exchange::INITIALIZE, 500),
-        LinkStep::Abandon
+        LinkStep::Settle(Answer::failure(500))
     );
+}
+
+#[test]
+fn each_post_uses_its_own_acknowledgement() {
+    let mut link = link();
+    sent(link.feed(&event("endpoint", "/messages")));
+    sent(link.feed(&message(&offer())));
+    link.post_head(ladder::exchange::INITIALIZED, 202);
+    link.post_head(ladder::exchange::INITIALIZE, 503);
+    assert_eq!(link.post_end(ladder::exchange::INITIALIZE), LinkStep::Wait);
+    let call = sent(link.post_end(ladder::exchange::INITIALIZED));
+    link.post_head(call.exchange, 429);
+    assert_eq!(
+        link.post_end(call.exchange),
+        LinkStep::Settle(Answer::failure(429))
+    );
+    assert!(link.over());
 }
 
 #[test]

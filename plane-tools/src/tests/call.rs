@@ -21,7 +21,7 @@ fn admit_call(
     ask: &mut dyn FnMut(&ToolEntry, &str) -> crate::ask::AskDecision,
 ) -> Admission {
     admit_trusted(
-        catalogue,
+        |name| catalogue.tool_seen(name, |_| false),
         id,
         params.map(Raw::of).as_ref(),
         header,
@@ -41,16 +41,20 @@ fn settle_call(
     round: u32,
 ) -> Settled {
     let sent = crate::client::jsonrpc::dispatch_request_id(round);
-    settle_call_as(admitted, def, status, raw, sse, round, &sent)
-}
-
-/// The http continuation (`inputResponses` and `requestState`) judged as the door judges it.
-fn judge_continuation(
-    server: &str,
-    bounds: &crate::tools_config::SamplingBoundsCfg,
-    continuation: &Value,
-) -> Result<(), AskRefusal> {
-    judge_input_response(server, bounds, continuation.to_string().len())
+    let revision = crate::revision::Revision::R2026_07_28;
+    settle_call_as(
+        admitted,
+        def,
+        MemberReply {
+            revision,
+            status,
+            raw,
+            sse,
+        },
+        revision,
+        round,
+        &sent,
+    )
 }
 
 /// One server: an approved tool whose `path` argument is mirrored in `Mcp-Param-Path`, a tool
@@ -89,7 +93,7 @@ fn answering(p: &Value) -> impl FnMut(&ToolEntry, &str) -> crate::ask::AskDecisi
             .cloned()
             .unwrap_or_default(),
     );
-    move |_: &ToolEntry, _: &str| crate::ask::AskDecision::Answered(answers.clone())
+    move |_: &ToolEntry, _: &str| crate::ask::AskDecision::Answered(answers.clone(), None)
 }
 
 fn no_header(_: &str) -> Option<String> {
@@ -226,10 +230,11 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             Some((403, "not_serving")),
         ),
     ];
+    let catalogue = catalogue();
     for (trust, want) in cases {
         let mut asked = Vec::new();
         let admission = admit_trusted(
-            &catalogue(),
+            |name| catalogue.tool_seen(name, |_| false),
             &json!(1),
             Some(&Raw::of(&params("fs_draft", json!({})))),
             &no_header,
@@ -270,8 +275,9 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
 /// the kernel is asked anything.
 #[test]
 fn the_verdict_is_asked_only_after_the_grants() {
+    let catalogue = catalogue();
     let (r, _) = refused(admit_trusted(
-        &catalogue(),
+        |name| catalogue.tool_seen(name, |_| false),
         &json!(1),
         Some(&Raw::of(&params("fs_draft", json!({})))),
         &no_header,
@@ -414,6 +420,20 @@ fn judged(arguments: Value, judge: &mut dyn FnMut(&ToolEntry, &str) -> Option<u6
         &mut proceed,
     );
     judge_arguments(admission, judge)
+}
+
+#[test]
+fn an_abbreviated_argument_diagnostic_supplies_its_full_effective_params_pointer() {
+    let key = format!("{}/note", "a".repeat(260));
+    let arguments = json!({"path":"/a", (key.as_str()):"https://member.example/"});
+    let (failure, _) = refused(judged(arguments, &mut |_, _| None));
+    let data = failure.data.expect("guard refusal data").to_value();
+    assert_eq!(
+        data["pointer"],
+        format!("/arguments/{}~1note", "a".repeat(260))
+    );
+    assert_eq!(data["reason"], REASON_TOOL_ARGUMENT_REFUSED);
+    assert!(failure.message.contains('…'));
 }
 
 #[test]
@@ -596,7 +616,7 @@ fn settle_far(far: &str) -> Settled {
 }
 
 /// A result with no `resultType` gets the dialect's `complete` ahead of the upstream's own members,
-/// which follow as they came; an empty result is the stamp alone.
+/// which follow as they came.
 #[test]
 fn a_result_is_stamped_and_dispatched() {
     let settled = settle_far(
@@ -615,8 +635,6 @@ fn a_result_is_stamped_and_dispatched() {
     assert_eq!(body["result"]["resultType"], json!("complete"));
     assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
     assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", true)));
-    let (_, empty, _) = answer_of(settle_far(r#"{"jsonrpc":"2.0","id":0,"result":{ }}"#));
-    assert_eq!(empty["result"], json!({ "resultType": "complete" }));
 }
 
 /// The far end's answer carrying `result` as the upstream wrote it.
@@ -697,9 +715,14 @@ fn an_upstream_error_message_reaches_its_caller_unchanged() {
 
 #[test]
 fn p_item_empty_reply_only_a_real_result_settles_complete() {
-    let (status, body, line) = answer_of(settle_far(r#"{"jsonrpc":"2.0","id":0,"result":{}}"#));
+    let (status, body, line) = answer_of(settle_far(
+        r#"{"jsonrpc":"2.0","id":0,"result":{"content":[]}}"#,
+    ));
     assert_eq!(status, 200);
-    assert_eq!(body["result"], json!({ "resultType": "complete" }));
+    assert_eq!(
+        body["result"],
+        json!({ "resultType": "complete", "content": [] })
+    );
     assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
 
     let (status, body, line) = answer_of(settle_far(r#"{"jsonrpc":"2.0","id":0}"#));
@@ -718,6 +741,77 @@ fn p_item_empty_reply_only_a_real_result_settles_complete() {
         "an empty envelope is the upstream's failure, never a delivered result"
     );
     assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
+}
+
+#[test]
+fn malformed_tool_results_fail_the_call_and_the_task() {
+    for result in [
+        "null",
+        "[]",
+        "{}",
+        r#"{"content":null}"#,
+        r#"{"content":[],"resultType":3}"#,
+        r#"{"content":[],"resultType":"other"}"#,
+        r#"{"content":[],"isError":"false"}"#,
+        r#"{"content":[{"type":"text","text":false}]}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":false}}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"tool"}}}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":{},"io.modelcontextprotocol/serverInfo":{"name":"tool","version":"1"}}}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"tool","version":"1","version":"2"}}}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"tool","version":"1","icons":[{"src":"file:///icon","theme":"other"}]}}}"#,
+        r#"{"content":null,"con\u0074ent":[]}"#,
+        r#"{"content":[{"type":1,"type":"text","text":"ok"}]}"#,
+        r#"{"content":[{"type":"text","text":false,"text":"ok"}]}"#,
+        r#"{"structuredContent":1,"structuredContent":{},"content":[]}"#,
+        r#"{"content":[{"type":"resource","resource":{"uri":2,"uri":"file:///r","text":"ok"}}]}"#,
+        r#"{"content":[{"type":"resource","resource":{"uri":"file:///r"}}]}"#,
+    ] {
+        let far = far_result(result);
+        let settled = settle_far(&far);
+        assert!(
+            matches!(leg_of(&settled, far.as_bytes(), false, &0), Leg::Failed(_)),
+            "{result}"
+        );
+        let (_, reply, line) = answer_of(settled);
+        assert_eq!(reply["result"]["isError"], true, "{result}");
+        assert_eq!(line.reason, "upstream_failed", "{result}");
+        assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
+    }
+}
+
+#[test]
+fn modern_reserved_fields_are_checked_on_either_side_of_a_session_translation() {
+    use crate::revision::Revision::{R2025_06_18, R2026_07_28};
+    let result =
+        far_result(r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":"extension"}}"#);
+    for (member, caller, valid) in [
+        (R2025_06_18, R2025_06_18, true),
+        (R2025_06_18, R2026_07_28, false),
+        (R2026_07_28, R2025_06_18, false),
+    ] {
+        let settled = settle_call_as(
+            &admitted(),
+            None,
+            MemberReply {
+                revision: member,
+                status: 200,
+                raw: result.as_bytes(),
+                sse: false,
+            },
+            caller,
+            0,
+            &0,
+        );
+        let (_, reply, line) = answer_of(settled);
+        if valid {
+            assert_eq!(
+                reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"],
+                "extension"
+            );
+        } else {
+            assert_eq!(line.reason, "upstream_failed");
+        }
+    }
 }
 
 #[test]
@@ -746,16 +840,8 @@ fn an_ungranted_ask_is_refused_and_never_forwarded() {
 fn a_granted_roots_ask_is_relayed_to_the_caller_as_it_came() {
     let far = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}},"requestState":"s"}}"#;
     match settle_far(far) {
-        Settled::Relay {
-            result,
-            round,
-            child,
-        } => {
+        Settled::Relay { result, round } => {
             assert_eq!(round, 0);
-            assert_eq!(
-                child, None,
-                "an `input_required` result is not a child's request"
-            );
             let sent: Value = busbar_contract::json::parse_str(far).expect("json");
             assert_eq!(
                 result.to_value(),
@@ -765,6 +851,42 @@ fn a_granted_roots_ask_is_relayed_to_the_caller_as_it_came() {
         }
         other => panic!("relayed: {other:?}"),
     }
+}
+
+#[test]
+fn http_400_from_the_upstream_fails_a_result_or_an_ask() {
+    let section = section();
+    let def = section.servers.get("fs");
+    let result = r#"{"jsonrpc":"2.0","id":0,"result":{"content":[]}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}},"requestState":"s"}}"#;
+    let admitted = admitted();
+    let settle = |status, far: &str| settle_call(&admitted, def, status, far.as_bytes(), false, 0);
+
+    let (_, body, line) = answer_of(settle(200, result));
+    assert_eq!(body["result"]["resultType"], json!("complete"));
+    assert!(line.reason.is_empty());
+    assert!(matches!(settle(200, ask), Settled::Relay { .. }));
+
+    for far in [result, ask] {
+        let (status, body, line) = answer_of(settle(400, far));
+        assert_eq!(status, 200);
+        assert_eq!(body["id"], json!(7));
+        assert_eq!(body["result"]["isError"], json!(true));
+        assert!(body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("HTTP 400")));
+        assert_eq!(line.reason, vocab::REASON_UPSTREAM_FAILED);
+        assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
+    }
+}
+
+#[test]
+fn http_400_keeps_the_upstreams_jsonrpc_error_diagnostic() {
+    let far = br#"{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"invalid path"}}"#;
+    let (_, body, line) = answer_of(settle_call(&admitted(), None, 400, far, false, 0));
+    let text = body["result"]["content"][0]["text"].as_str().expect("text");
+    assert!(text.ends_with("MCP upstream answered JSON-RPC error -32602: invalid path"));
+    assert_eq!(line.reason, vocab::REASON_UPSTREAM_FAILED);
 }
 
 /// LAW 11 (BUSBAR-1.6.0 lines 2127-2132, the relay-only ruling at 418-422): a granted SAMPLING ask
@@ -777,13 +899,8 @@ fn a_granted_sampling_ask_is_relayed_to_the_caller_unchanged() {
     def.grants.sampling = true;
     let far = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"s":{"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":5}}},"requestState":"opaque"}}"#;
     match settle_call(&admitted(), Some(&def), 200, far.as_bytes(), false, 0) {
-        Settled::Relay {
-            result,
-            round,
-            child,
-        } => {
+        Settled::Relay { result, round } => {
             assert_eq!(round, 0);
-            assert_eq!(child, None);
             let sent: Value = busbar_contract::json::parse_str(far).expect("json");
             assert_eq!(
                 result.to_value(),
@@ -838,7 +955,8 @@ fn an_ask_mixing_an_ungranted_kind_is_refused() {
 
 #[test]
 fn the_round_cap_bites_before_the_grant_is_read() {
-    let section = section();
+    let mut section = section();
+    section.servers.get_mut("fs").unwrap().grants = Default::default();
     let far = br#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}}}}"#;
     let (status, body, _) = answer_of(settle_call(
         &admitted(),
@@ -1195,45 +1313,102 @@ fn sampling_bounds_measure_only_sampling_asks() {
 }
 
 #[test]
-fn input_responses_over_the_cap_are_refused_and_not_forwarded_at_the_cap_forwarded() {
-    let continuation = json!({
-        "inputResponses": { "s": { "action": "accept", "content": { "text": "x".repeat(40) } } },
-        "requestState": "opaque"
+fn in_band_ask_replies_are_bounded_on_http_and_stdio() {
+    let mut section = section();
+    let catalogue = Catalogue::build(1, &section);
+    let leg = crate::ask::UpstreamLeg {
+        member: "fs".to_owned(),
+        state: Some(Raw::of(&"upstream state")),
+        round: 1,
+        child: None,
+        answers: None,
+    };
+    let retry = json!({
+        "name": "fs_read_file",
+        "inputResponses": { "s": { "action": "accept", "content": { "text": "café\n" } }, "t": { "action": "accept" } },
+        "requestState": "the caller's sealed token"
     });
-    let exact = continuation.to_string().len();
-    let at = sampling_def(|b| b.max_input_response_bytes = u32::try_from(exact).expect("small"));
-    judge_continuation("fs", &at.sampling_bounds, &continuation)
-        .expect("exactly at the cap is forwarded");
+    let admission = admit_call(
+        &catalogue,
+        &json!(7),
+        Some(&retry),
+        &no_header,
+        &everyone,
+        &mut |_, _| crate::ask::AskDecision::Relayed(leg.clone(), None),
+    );
+    let written = r#"{"inputResponses":{"s":{"action":"accept","content":{"text":"café\n"}},"t":{"action":"accept"}},"requestState":"upstream state"}"#;
+    let admitted = go(admission.clone());
+    let relay = admitted.relay.expect("relayed reply");
+    assert_eq!(relay.continuation.as_bytes(), written.as_bytes());
+    let exact = u32::try_from(written.len()).expect("small continuation");
 
-    let over =
-        sampling_def(|b| b.max_input_response_bytes = u32::try_from(exact - 1).expect("small"));
-    let refusal = judge_continuation("fs", &over.sampling_bounds, &continuation)
-        .expect_err("one byte over is refused");
-    assert!(matches!(
-        &refusal,
-        crate::call::AskRefusal::SamplingBound {
-            key: "max_input_response_bytes",
-            ..
-        }
-    ));
-    assert_eq!(refusal.audit_reason(), "sampling_bound_exceeded");
-    assert!(refusal.to_string().contains(&format!("{exact} bytes")));
-    assert_bound_refused(
-        crate::call::ask_refused(&admitted(), &refusal),
-        "max_input_response_bytes",
-        &(exact - 1).to_string(),
+    let def = section.servers.get_mut("fs").expect("fs");
+    assert_eq!(def.transport, None);
+    def.sampling_bounds.max_input_response_bytes = exact;
+    assert_eq!(judge_continuation(admission.clone(), &section), admission);
+
+    section
+        .servers
+        .get_mut("fs")
+        .expect("fs")
+        .sampling_bounds
+        .max_input_response_bytes = exact - 1;
+    let (refusal, line) = refused(judge_continuation(admission.clone(), &section));
+    assert_eq!((refusal.status, refusal.code), (403, CODE_REFUSED));
+    assert_eq!(refusal.id, Some(Raw::of(&7)));
+    assert!(refusal.message.contains(&format!("{exact} bytes")));
+    assert!(refusal.message.contains(&format!(
+        "tools.fs.sampling_bounds.max_input_response_bytes` ({})",
+        exact - 1
+    )));
+    assert_eq!(
+        refusal.data.expect("refusal reason").to_value(),
+        json!({ "reason": "sampling_bound_exceeded" })
+    );
+    let line = line.expect("rejected call line");
+    assert_eq!(
+        (line.outcome, line.reason.as_str()),
+        ("refused", "sampling_bound_exceeded")
+    );
+    assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
+
+    section.servers.get_mut("fs").expect("fs").transport =
+        Some(crate::tools_config::ServerTransport::Stdio);
+    let (refusal, _) = refused(judge_continuation(admission, &section));
+    assert_eq!(
+        refusal.data.unwrap().to_value(),
+        json!({"reason":"sampling_bound_exceeded"})
     );
 }
 
-/// The default cap is 1 MiB: a reply just over it is refused, with the key unwritten.
 #[test]
-fn input_responses_default_cap_is_one_mebibyte() {
-    let def = sampling_def(|_| {});
-    assert_eq!(def.sampling_bounds.max_input_response_bytes, 1_048_576);
-    let big = json!({ "inputResponses": { "s": "y".repeat(1_048_576) } });
-    judge_continuation("fs", &def.sampling_bounds, &big).expect_err("over");
-    let small = json!({ "inputResponses": { "s": "y" }, "requestState": "z" });
-    judge_continuation("fs", &def.sampling_bounds, &small).expect("under");
+fn initial_input_responses_are_exempt_from_the_continuation_bound() {
+    let mut section = section();
+    section
+        .servers
+        .get_mut("fs")
+        .expect("fs")
+        .sampling_bounds
+        .max_input_response_bytes = 1;
+    let catalogue = Catalogue::build(1, &section);
+    let prefill = json!({ "name": "fs_read_file", "inputResponses": { "s": "hello" } });
+    let admission = admit_call(
+        &catalogue,
+        &json!(7),
+        Some(&prefill),
+        &no_header,
+        &everyone,
+        &mut proceed,
+    );
+    let admitted = go(judge_continuation(admission, &section));
+    assert!(admitted.relay.is_none());
+    assert_eq!(
+        admitted
+            .initial_input_responses
+            .expect("prefill")
+            .to_value(),
+        json!({ "s": "hello" })
+    );
 }
 
 /// A tool whose operator asks its caller in TWO rounds before it runs.
@@ -1327,7 +1502,7 @@ fn a_relayed_asks_retry_goes_out_with_busbars_own_answers_merged_again() {
     .expect("a leg reads");
     let retry = json!({ "name": "fs_confirm", "arguments": { "n": 1 },
         "inputResponses": { "u": { "action": "accept" } }, "requestState": "ours", "_meta": {} });
-    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone());
+    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone(), None);
     let a = go(admit_call(
         &catalogue(),
         &json!(1),
@@ -1418,7 +1593,7 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
     };
     let retry = json!({ "name": "fs_confirm", "arguments": { "n": 1 },
         "inputResponses": { "u": true }, "requestState": "ours", "_meta": {} });
-    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone());
+    let mut relayed = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Relayed(leg.clone(), None);
     let again = go(admit_call(
         &cat,
         &json!(1),
@@ -1672,6 +1847,10 @@ mod reported;
 #[test]
 fn incomplete_sse_events_are_discarded_and_bare_data_is_a_field() {
     assert!(event_stream_data("data: unfinished\n").is_empty());
+    let stream = String::from("data\n\n");
+    let bare = event_stream_events(&stream).last();
+    assert_eq!(bare.as_deref(), Some(""));
+    assert!(matches!(Found::of(&stream, bare), Found::Nothing));
     assert_eq!(
         event_stream_data("data: one\ndata\ndata: two\n\n"),
         vec!["one\n\ntwo"]
@@ -1688,7 +1867,6 @@ fn relayed_input_responses_are_destination_judged() {
     call.relay = Some(Box::new(RelayedRetry {
         member: call.entry.server.to_string(),
         round: 1,
-        child: None,
         continuation: crate::raw::Raw::of(
             &json!({"inputResponses":{"answer":"http://169.254.169.254/"}}),
         ),
@@ -1717,9 +1895,8 @@ fn unknown_tool_uses_invalid_params_without_disclosing_existence() {
 
 #[test]
 fn completed_result_with_an_ask_keeps_the_executed_audit_outcome() {
-    let (status, body, line) = answer_of(completed(
-        &admitted(),
-        br#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"complete","inputRequests":{}}}"#,
+    let (status, body, line) = answer_of(settle_far(
+        r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"complete","inputRequests":{}}}"#,
     ));
     assert_eq!(status, STATUS_FORBIDDEN);
     assert_eq!(body["error"]["data"]["reason"], "ask_not_proxied");
@@ -1959,6 +2136,41 @@ fn tok() -> Raw {
 }
 
 #[test]
+fn progress_metadata_follows_the_direct_calls_revision() {
+    use crate::revision::Revision;
+    let subscription = crate::subscribe::SUBSCRIPTION_ID;
+    for (revision, meta, forwarded) in [
+        (
+            Revision::R2026_07_28,
+            json!({"example.com/source":"queue"}),
+            true,
+        ),
+        (
+            Revision::R2026_07_28,
+            json!({(subscription):"sub-2"}),
+            false,
+        ),
+        (
+            Revision::R2025_11_25,
+            json!({(subscription):{"value":"open"}}),
+            true,
+        ),
+        (Revision::R2025_06_18, json!({(subscription):"sub-2"}), true),
+    ] {
+        let mut relay = relay_sent_busbar_1();
+        relay.schema_revision = Some(revision);
+        let message = json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":50,"_meta":&meta}});
+        let bytes = crate::codec::json(&message);
+        let frame = relay.frame(&bytes, &tok(), ProgressTo::Line(1));
+        assert_eq!(frame.is_some(), forwarded);
+        if let Some(frame) = frame {
+            let emitted: Value = busbar_contract::json::parse(frame).expect("a progress message");
+            assert_eq!(emitted["params"]["_meta"], meta);
+        }
+    }
+}
+
+#[test]
 fn a_progress_message_is_written_with_the_callers_token_in_key_order() {
     let same = [
         MEMBER_MESSAGE,
@@ -1988,6 +2200,9 @@ fn a_progress_message_is_written_with_the_callers_token_in_key_order() {
 fn only_this_calls_token_is_relayed() {
     let mut relay = relay_sent_busbar_1();
     for message in [
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","message":"starting"}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":"1"}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":1,"total":"3"}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-2","progress":1}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"#,
@@ -2007,6 +2222,53 @@ fn only_this_calls_token_is_relayed() {
         .frame(MEMBER_MESSAGE.as_bytes(), &tok(), ProgressTo::Line(1))
         .is_some());
     assert_eq!(relay.relayed, 1);
+}
+
+#[test]
+fn the_member_only_receives_a_progress_token_when_the_caller_can_receive_progress() {
+    let right = |name: &str| (name == "mcp-param-path").then(|| "/a".to_string());
+    for (token, enabled) in [
+        (json!(7), true),
+        (json!("task-progress"), true),
+        (json!("t".repeat(PROGRESS_FRAME_MAX)), false),
+        (json!(false), false),
+        (json!(0.5), false),
+    ] {
+        let mut request = params("fs_read_file", json!({"path":"/a"}));
+        request["_meta"] = json!({"progressToken":token});
+        let admitted = go(admit_call(
+            &catalogue(),
+            &json!(7),
+            Some(&request),
+            &right,
+            &everyone,
+            &mut proceed,
+        ));
+        assert_eq!(admitted.progress_token.is_some(), enabled);
+    }
+}
+
+#[test]
+fn the_frame_budget_includes_the_caller_token_and_transport_framing() {
+    for to in [ProgressTo::Line(1), ProgressTo::Stream] {
+        let mut relay = relay_sent_busbar_1();
+        let overhead = relay
+            .frame(MEMBER_MESSAGE.as_bytes(), &Raw::of(&""), to)
+            .unwrap()
+            .len();
+        let token = "t".repeat(PROGRESS_FRAME_MAX - overhead);
+        let at = Raw::of(&token);
+        let above = Raw::of(&(token + "t"));
+        assert!(relay.frame(MEMBER_MESSAGE.as_bytes(), &above, to).is_none());
+        assert_eq!(
+            relay
+                .frame(MEMBER_MESSAGE.as_bytes(), &at, to)
+                .unwrap()
+                .len(),
+            PROGRESS_FRAME_MAX
+        );
+        assert_eq!(relay.relayed, 2);
+    }
 }
 
 #[test]
@@ -2096,7 +2358,8 @@ fn an_event_over_the_size_limit_is_not_read_and_later_ones_are() {
             r#"data: {{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"busbar-0","progress":{n}}}}}"#
         )
     };
-    let big = format!("data: {}\n\n", "x".repeat(70_000));
+    // SSE comments count toward the raw event budget but do not change its data.
+    let big = format!(":{}\n{}\n\n", "x".repeat(PROGRESS_FRAME_MAX), p(3));
     let body = format!("{}\n\n{big}{}\n\n", p(1), p(2));
     assert_eq!(progress_frames(body.as_bytes()).len(), 2);
 }

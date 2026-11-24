@@ -8,7 +8,7 @@
 //! method (and target name) into request headers. A session revision states those facts once, in
 //! `initialize`, and then relies on the session. So a session request is RAISED into the stateless
 //! shape before dispatch ([`raise`]), and the answer is LOWERED back into the session revision after
-//! it ([`lower_result`]). There is no second dispatch table.
+//! it ([`lower_answer`]). There is no second dispatch table.
 //!
 //! What a session client is allowed to reach is decided here too ([`session_method`]): the methods
 //! the session revisions define. The stateless revision's own methods (`server/discover`,
@@ -17,7 +17,7 @@
 //! verbs (`resources/subscribe`, `resources/unsubscribe`, `logging/setLevel`) stay for the old
 //! revisions and are answered from the session's state.
 //!
-//! The `2024-11-05` event-stream framing lives here as values ([`frame`], [`endpoint_event`]);
+//! The `2024-11-05` event-stream framing is written here ([`with_frame`], [`with_endpoint_event`]);
 //! writing them to a connection is the caller's.
 
 use std::borrow::Cow;
@@ -36,7 +36,6 @@ use crate::revision::Revision;
 /// The method that opens a session.
 pub use crate::registry::METHOD_INITIALIZE;
 /// The notification that completes the opening.
-#[cfg(test)]
 pub use crate::registry::METHOD_INITIALIZED;
 /// The liveness request every session revision defines.
 pub const METHOD_PING: &str = "ping";
@@ -149,6 +148,9 @@ pub fn session_method(method: Option<&str>, has_id: bool) -> SessionMethod {
 /// `params._meta` gains the stateless revision and an EMPTY client-capability declaration (a session
 /// client's own capabilities would read as consent to an input-required answer it cannot receive).
 /// A malformed or unrepresentable operation names the member that prevented dispatch.
+///
+/// # Errors
+/// Returns the invalid field when the session request cannot be raised.
 pub fn raise(message: &Raw, revision: Revision) -> Result<Raw, crate::ir::Error> {
     Raw::built(|out| crate::registry::raise_session_request(revision, message.as_bytes(), out))
 }
@@ -164,27 +166,6 @@ pub struct ParamPath<'p> {
     key: &'p str,
 }
 
-impl<'p> ParamPath<'p> {
-    fn child(parent: Option<&'p ParamPath<'p>>, key: &'p str) -> Self {
-        Self { parent, key }
-    }
-
-    /// The text of the argument this path names in `arguments` (the bytes they are written as),
-    /// read in place ([`param_text`]).
-    #[must_use]
-    pub fn argument_text<'v>(&self, arguments: &'v [u8]) -> Option<Cow<'v, str>> {
-        param_text(self.argument(arguments)?)
-    }
-
-    fn argument<'v>(&self, arguments: &'v [u8]) -> Option<&'v [u8]> {
-        let within = match self.parent {
-            Some(parent) => parent.argument(arguments)?,
-            None => arguments,
-        };
-        crate::checks::member(within, self.key)
-    }
-}
-
 impl std::fmt::Display for ParamPath<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(parent) = self.parent {
@@ -195,20 +176,27 @@ impl std::fmt::Display for ParamPath<'_> {
 }
 
 /// THE `x-mcp-header` ANNOTATIONS of a tool's `inputSchema` (the bytes it is written as): each
-/// annotated property's path and its header suffix, in schema order, until `each` breaks.
-pub fn for_each_annotation<B>(
+/// annotated property's path, header suffix and mirrorable argument, in schema order.
+/// Inbound comparison includes absent arguments so an unmatched header is diagnosed.
+pub(crate) fn for_each_annotation<B>(
     input_schema: Option<&Raw>,
-    mut each: impl FnMut(&ParamPath<'_>, &str) -> ControlFlow<B>,
+    arguments: &Raw,
+    include_absent: bool,
+    mut each: impl FnMut(&ParamPath<'_>, &str, Option<Cow<'_, str>>) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
-    match input_schema {
-        Some(schema) => annotations(
-            schema.as_bytes(),
-            Span::new(0, schema.as_bytes().len()),
-            None,
-            &mut each,
-        ),
-        None => ControlFlow::Continue(()),
-    }
+    let Some(schema) = input_schema else {
+        return ControlFlow::Continue(());
+    };
+    let doc = schema.as_bytes();
+    annotations(
+        doc,
+        Span::new(0, doc.len()),
+        Some(arguments.as_bytes()),
+        None,
+        0,
+        include_absent,
+        &mut each,
+    )
 }
 
 /// A header suffix is a nonempty HTTP token, since it becomes part of a field name.
@@ -236,10 +224,28 @@ pub(crate) fn validate_param_annotations(schema: Option<&Raw>) -> Result<(), &'s
         else {
             return Ok(());
         };
-        let mut any = false;
-        each_member(doc, properties, |_, _| any = true);
-        if depth >= MAX_PARAM_DEPTH && any {
-            return Err("The tool's header annotations exceed the supported property depth.");
+        if depth >= MAX_PARAM_DEPTH {
+            // Plain properties may be deeper than the mirror. Only a header declaration
+            // beyond its reach makes the configured header contract incomplete.
+            let mut pending = vec![properties];
+            while let Some(properties) = pending.pop() {
+                let mut annotated = false;
+                each_member(doc, properties, |_, definition| {
+                    if member(doc, definition.start, "x-mcp-header").is_some() {
+                        annotated = true;
+                    } else if let Some(children) = member(doc, definition.start, "properties")
+                        .filter(|span| is_object_at(doc, *span))
+                    {
+                        pending.push(children);
+                    }
+                });
+                if annotated {
+                    return Err(
+                        "The tool's header annotations exceed the supported property depth.",
+                    );
+                }
+            }
+            return Ok(());
         }
         let mut failed = None;
         each_member(doc, properties, |_, definition| {
@@ -309,35 +315,65 @@ impl Ord for Folded<'_> {
 fn annotations<B>(
     doc: &[u8],
     schema: Span,
+    arguments: Option<&[u8]>,
     path: Option<&ParamPath<'_>>,
-    each: &mut dyn FnMut(&ParamPath<'_>, &str) -> ControlFlow<B>,
+    depth: usize,
+    include_absent: bool,
+    each: &mut impl FnMut(&ParamPath<'_>, &str, Option<Cow<'_, str>>) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
-    if path.map_or(0, depth_of) >= MAX_PARAM_DEPTH {
+    if depth >= MAX_PARAM_DEPTH {
         return ControlFlow::Continue(());
     }
     let Some(props) = member(doc, schema.start, "properties").filter(|p| is_object_at(doc, *p))
     else {
         return ControlFlow::Continue(());
     };
-    let mut flow = ControlFlow::Continue(());
-    each_member(doc, props, |property, definition| {
-        if flow.is_break() {
-            return;
-        }
-        let here = ParamPath::child(path, &property);
+    // Index only names requested by the schema, even for very wide caller input. Keep
+    // declaration order for diagnostics and the last decoded occurrence for argument values.
+    let mut fields = Vec::new();
+    each_member(doc, props, |key, definition| {
         let suffix = member(doc, definition.start, "x-mcp-header")
             .and_then(|s| crate::codec::wire_json::text(doc, s));
-        flow = match suffix {
-            Some(suffix) => each(&here, &suffix),
-            None => annotations(doc, definition, Some(&here), each),
-        };
+        if suffix.is_some() || member(doc, definition.start, "properties").is_some() {
+            fields.push((key, definition, suffix));
+        }
     });
-    flow
-}
-
-/// How many keys the path holds.
-fn depth_of(path: &ParamPath<'_>) -> usize {
-    1 + path.parent.map_or(0, depth_of)
+    if fields.is_empty() {
+        return ControlFlow::Continue(());
+    }
+    let mut values = std::collections::BTreeMap::<&str, _>::new();
+    if let Some(args) = arguments {
+        values.extend(fields.iter().map(|(key, _, _)| (key.as_ref(), None)));
+        if each_member(args, Span::new(0, args.len()), |key, span| {
+            if let Some(slot) = values.get_mut(key.as_ref()) {
+                *slot = Some(span.of(args));
+            }
+        })
+        .is_none()
+        {
+            values.clear();
+        }
+    }
+    for (key, definition, suffix) in &fields {
+        let here = ParamPath { parent: path, key };
+        let argument = values.get(key.as_ref()).copied().flatten();
+        if argument.is_none() && !include_absent {
+            continue;
+        }
+        match suffix {
+            Some(suffix) => each(&here, suffix, argument.and_then(param_text))?,
+            None => annotations(
+                doc,
+                *definition,
+                argument,
+                Some(&here),
+                depth + 1,
+                include_absent,
+                each,
+            )?,
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 /// THE TEXT AN `Mcp-Param-*` HEADER CARRIES for one argument value (its bytes as written): a string
@@ -370,52 +406,15 @@ pub fn param_mirror(
     arguments: Option<&Raw>,
     mut each: impl FnMut(&str, &str),
 ) {
-    if let (Some(schema), Some(arguments)) = (input_schema, arguments) {
-        let doc = schema.as_bytes();
-        mirror_into(
-            doc,
-            Span::new(0, doc.len()),
-            arguments.as_bytes(),
-            0,
-            &mut each,
-        );
-    }
-}
-
-/// The mirror's walk: the schema's `properties` and the arguments side by side, so an annotation
-/// is read where its argument is and no path to it is built ([`annotations`]'s order and depth).
-fn mirror_into(
-    doc: &[u8],
-    schema: Span,
-    arguments: &[u8],
-    depth: usize,
-    each: &mut dyn FnMut(&str, &str),
-) {
-    if depth >= MAX_PARAM_DEPTH {
-        return;
-    }
-    let Some(props) = member(doc, schema.start, "properties").filter(|p| is_object_at(doc, *p))
-    else {
-        return;
-    };
-    each_member(doc, props, |property, definition| {
-        let Some(argument) = crate::checks::member(arguments, &property) else {
-            return;
-        };
-        let suffix = member(doc, definition.start, "x-mcp-header")
-            .and_then(|s| crate::codec::wire_json::text(doc, s));
-        match suffix {
-            Some(suffix) => {
-                if !param_suffix_valid(&suffix) {
-                    return;
+    if let Some(arguments) = arguments {
+        let _: ControlFlow<()> =
+            for_each_annotation(input_schema, arguments, false, |_, suffix, value| {
+                if let Some(text) = value.filter(|_| param_suffix_valid(suffix)) {
+                    each(suffix, &text);
                 }
-                if let Some(text) = param_text(argument) {
-                    each(&suffix, &text);
-                }
-            }
-            None => mirror_into(doc, definition, argument, depth + 1, each),
-        }
-    });
+                ControlFlow::Continue(())
+            });
+    }
 }
 
 /// The stateless revision's result members no session revision defines.
@@ -440,14 +439,36 @@ pub enum Lowered {
 /// answer's own text into `out`, so every other member keeps its order, its spacing and its
 /// numbers' spelling.
 #[must_use]
-pub fn lower_answer(answer: &[u8], out: &mut Vec<u8>) -> Option<Lowered> {
+pub fn lower_answer(
+    answer: &[u8],
+    tool_revision: Option<Revision>,
+    out: &mut Vec<u8>,
+) -> Option<Lowered> {
     let text = std::str::from_utf8(answer).ok()?;
     if !crate::codec::wire_json::valid(answer) {
         return None;
     }
-    let Some(result) = member(answer, 0, "result").filter(|r| is_object_at(answer, *r)) else {
+    let mut result = None;
+    let mut repeated = false;
+    let _ = busbar_contract::spans::scan(answer, 0, |m| {
+        if m.is("result") {
+            repeated |= result.replace(m.value()).is_some();
+        }
+    });
+    if repeated && tool_revision.is_some() {
+        return Some(Lowered::Inexpressible);
+    }
+    let Some(result) = result else {
         return Some(Lowered::Unchanged);
     };
+    if tool_revision.is_some_and(|revision| {
+        crate::registry::validate_complete(revision, result.of(answer)).is_err()
+    }) {
+        return Some(Lowered::Inexpressible);
+    }
+    if !is_object_at(answer, result) {
+        return Some(Lowered::Unchanged);
+    }
     let result_type = member(answer, result.start, "resultType")
         .and_then(|t| crate::codec::wire_json::text(answer, t));
     match result_type.as_deref() {
@@ -541,6 +562,8 @@ struct Capabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     completions: Option<Declared>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<Raw>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     logging: Option<Declared>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompts: Option<Group>,
@@ -578,9 +601,14 @@ enum ServerInfo<'a> {
 /// Builds the `initialize` result from the stateless discovery document's `result` (the bytes it
 /// is written as), for `revision`: only the capability groups the session revisions define and
 /// discovery declared (`tools`, `prompts`, `resources` with `subscribe`, `logging`, and from
-/// `2025-06-18` `completions`); no list-changed notifications are offered.
+/// `2025-06-18` `completions`), plus the negotiated HTTP Apps extension. List-changed
+/// notifications are disabled.
 #[must_use]
-pub fn initialize_result(discovery: &[u8], revision: Revision) -> Raw {
+pub(crate) fn initialize_result(
+    discovery: &[u8],
+    revision: Revision,
+    apps: &crate::apps::Profile,
+) -> Raw {
     let has = |group: &str| {
         crate::codec::wire_json::at(discovery, "/capabilities")
             .and_then(|caps| member(discovery, caps.start, group))
@@ -594,6 +622,7 @@ pub fn initialize_result(discovery: &[u8], revision: Revision) -> Raw {
     let declared = |name: &str| has(name).then_some(Declared {});
     let capabilities = Capabilities {
         completions: declared("completions").filter(|_| revision != Revision::R2024_11_05),
+        extensions: apps.extensions(),
         logging: declared("logging"),
         prompts: group("prompts"),
         resources: has("resources").then_some(ResourcesGroup {

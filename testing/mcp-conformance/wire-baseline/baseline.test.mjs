@@ -143,12 +143,13 @@ test('pinned comparison rejects substituted originals, stale candidates, incompl
   candidate.source.commit = 'a'.repeat(40);
   const encoded = Buffer.from(JSON.stringify(candidate));
   const completed = evidence(candidate, encoded);
-  const check = (p = pin, original = bytes, fresh = encoded, proof = completed, commit = candidate.source.commit) =>
-    provenance.check(p, original, receipt, fresh, proof, table, commit, candidate.source.core_pin);
+  const check = (p = pin, original = bytes, fresh = encoded, proof = completed, commit = candidate.source.commit, engine = value.source.core_pin) =>
+    provenance.check(p, original, receipt, fresh, proof, table, commit, engine);
   check();
   assert.throws(() => check(pin, Buffer.concat([bytes, Buffer.from('\n')])));
   assert.throws(() => check({ ...pin, job_id: 0 }));
   assert.throws(() => check(pin, bytes, encoded, completed, 'b'.repeat(40)));
+  assert.throws(() => check(pin, bytes, encoded, completed, candidate.source.commit, 'b'.repeat(40)));
   const partial = structuredClone(completed);
   partial.cells[0].caller.closed = false;
   assert.throws(() => check(pin, bytes, encoded, partial));

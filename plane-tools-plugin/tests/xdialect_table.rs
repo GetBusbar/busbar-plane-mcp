@@ -50,7 +50,15 @@ fn every_revision_by_every_upstream_form_has_a_row_per_operation() {
     let revisions = implemented_revisions();
     assert_eq!(revisions.len(), 4, "revision::ALL: {revisions:?}");
     let forms: Vec<&str> = rows(SHAPES).iter().map(|r| r[0]).collect();
-    assert_eq!(forms.len(), 5, "five upstream forms: {forms:?}");
+    let expected = BTreeSet::from([
+        "member-2026-07-28",
+        "member-counters-2025-11-25",
+        "member-counters-2025-06-18",
+        "member-2024-11-05-sse",
+        "stdio-child",
+    ]);
+    assert_eq!(forms.len(), expected.len(), "upstream forms: {forms:?}");
+    assert_eq!(forms.iter().copied().collect::<BTreeSet<_>>(), expected);
     let have: BTreeSet<(String, String, String)> = rows(CELLS)
         .iter()
         .map(|r| (r[0].to_owned(), r[1].to_owned(), r[2].to_owned()))
@@ -72,7 +80,19 @@ fn a_row_is_pass_only_with_evidence_and_every_status_is_known() {
     for r in rows(CELLS) {
         assert_eq!(r.len(), 5, "five columns: {r:?}");
         match r[3] {
-            "pass" => assert!(!r[4].is_empty(), "pass without evidence: {r:?}"),
+            "pass" => {
+                let proof = r[4].trim();
+                let (project, job) = proof
+                    .split_once("/-/jobs/")
+                    .expect("pass evidence names a GitLab job");
+                assert!(
+                    project
+                        .strip_prefix("https://")
+                        .is_some_and(|path| path.contains('/'))
+                        && job.parse::<u64>().is_ok_and(|id| id > 0),
+                    "invalid job evidence: {r:?}"
+                );
+            }
             "unrun" | "red" => {}
             s if s.starts_with("needs:") => {}
             other => panic!("unknown status {other:?} in {r:?}"),

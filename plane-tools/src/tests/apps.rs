@@ -254,27 +254,30 @@ fn resource_csp_drift_and_unsafe_security_metadata_are_refused() {
 #[test]
 fn immutable_resources_pin_decoded_bytes_and_override_mutability_claims() {
     let text = "<html>approved</html>";
-    let pin = format!(
-        "sha256:{}",
-        busbar_contract::redacted::sha256_hex(text.as_bytes())
-    );
-    let cfg = config(json!({}), Some(pin));
-    cfg.validate().unwrap();
-    let mut result = html(text, json!({}));
-    result["contents"][0]["_meta"]["io.busbar/mutable"] = json!(true);
-    resource_result(&mut result, ORIGINAL, PUBLISHED, &cfg).unwrap();
-    assert_eq!(result["contents"][0]["_meta"]["io.busbar/mutable"], false);
-    assert!(resource_result(
-        &mut html("<html>changed</html>", json!({})),
-        ORIGINAL,
-        PUBLISHED,
-        &cfg
-    )
-    .is_err());
+    let hex = busbar_contract::redacted::sha256_hex(text.as_bytes());
+    let (first_half, second_half) = hex.split_at(32);
+    let mixed_case = format!("{}{second_half}", first_half.to_ascii_uppercase());
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-    let mut blob = json!({"contents": [{"uri": ORIGINAL, "mimeType": MIME, "blob": encoded}]});
-    resource_result(&mut blob, ORIGINAL, PUBLISHED, &cfg).unwrap();
-    assert_eq!(blob["contents"][0]["_meta"]["io.busbar/mutable"], false);
+    for hex in [hex.to_ascii_uppercase(), hex, mixed_case] {
+        let cfg = config(json!({}), Some(format!("sha256:{hex}")));
+        cfg.validate().unwrap();
+        let mut result = html(text, json!({}));
+        result["contents"][0]["_meta"]["io.busbar/mutable"] = json!(true);
+        resource_result(&mut result, ORIGINAL, PUBLISHED, &cfg).unwrap();
+        assert_eq!(result["contents"][0]["_meta"]["io.busbar/mutable"], false);
+        assert_eq!(
+            resource_result(
+                &mut html("<html>changed</html>", json!({})),
+                ORIGINAL,
+                PUBLISHED,
+                &cfg
+            ),
+            Err("UI resource content digest drifted".into())
+        );
+        let mut blob = json!({"contents": [{"uri": ORIGINAL, "mimeType": MIME, "blob": encoded}]});
+        resource_result(&mut blob, ORIGINAL, PUBLISHED, &cfg).unwrap();
+        assert_eq!(blob["contents"][0]["_meta"]["io.busbar/mutable"], false);
+    }
 }
 
 #[test]
@@ -297,7 +300,8 @@ fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy(
             .map_err(|e| e.to_string())
     }
     let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
-    let schema = json!({"type":"object"});
+    // Existing approvals cover the original properties-only spelling.
+    let schema = json!({"properties":{"path":{"type":"string"}}});
     let hash = digest("refresh", "", &schema, Some(&meta), false).unwrap();
     let cfg = json!({"s":{
         "core_upstream": true, "pin":{"mechanism":"unpinned"}, "upstream_credentials":"connection",

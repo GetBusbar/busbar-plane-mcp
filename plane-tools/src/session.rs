@@ -14,14 +14,9 @@
 //!    `piece(FROM_UPSTREAM)` classifies the answer (`ATTEMPT`), settles it and relays it, reports `USAGE`.
 //! 4. `demux` says which attachment of a member's channel an inbound message belongs to; `render` states a core
 //!    refusal as a JSON-RPC error.
-//! 5. A stdio member's own request while a call is outstanding (sampling, elicitation, roots: `child.rs`) reaches
-//!    that call as `FROM_UPSTREAM`. A granted one is relayed to the caller: the call answers its client
-//!    `input_required` (the state is a record, as for any ask), stays DETACHed under the exchange's key and keeps
-//!    reading the child. The caller's retry is a new call: it redeems the state, attaches to the same child,
-//!    writes the answers to it under the child's own ids (`EX_MSG` without `MSG_ASK`, so they never queue behind
-//!    the call waiting for them), registers under its own key, SIGNALs the call that asked and waits. What the
-//!    call that asked settles (the member's answer, or the child's next ask) is one record under the state the
-//!    retry redeemed, plus a SIGNAL: the retry answers its client with it.
+//! 5. A standalone child ask receives a correlated refusal on the outstanding call's attachment.
+//!    An ordinary tool can still finish or request in-band input. A task that requires a standalone
+//!    reply fails because its caller cannot resume the original command attachment.
 //!
 //! busbar's own ask is never signed: its `requestState` is an opaque random id and the state is a record in
 //! the asking caller's scope (`ask/<id>`, 300 s), redeemed once by a predicated `COMMIT`.
@@ -33,8 +28,8 @@ use busbar_contract::json::{self, JsonValueTrait as _, Value};
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
-    self, tag, ChanAttach, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq,
-    RefusalRec, Target, UpNew, UsageRec,
+    self, tag, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq, RefusalRec,
+    Target, UpNew, UsageRec,
 };
 use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
 use busbar_plugin_abi::types::{Bytes, Str};
@@ -44,17 +39,15 @@ use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
 use crate::ask::{AskDecision, AskState, AskStateRef, Bind, Rejected, Retry, Seal};
 use crate::call::{
-    admit_trusted, judge_arguments, outbound, outbound_program, settle_call_as, Admission,
-    AdmittedCall, CallLine, Settled, Trust,
+    admit_trusted, judge_arguments, judge_continuation, outbound, outbound_program, settle_call_as,
+    Admission, AdmittedCall, CallLine, MemberReply, Settled, Trust,
 };
 use crate::catalogue::ToolEntry;
-use crate::child::{
-    child_replies, judge_replies, out_key, out_pack, out_unpack, react, relayed_asks, unowned,
-    waiter_key, ChildAsk, Reaction,
-};
+use crate::child::{react, unowned, Reaction};
 use crate::describe::id as route;
 use crate::projection;
 use crate::raw::Raw;
+use crate::roots::Observed as RootsEpoch;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 use crate::tool_arrival::{decide, Disposition, Refusal};
 use crate::tool_ops::{
@@ -67,6 +60,8 @@ use crate::wire;
 use crate::Mcp;
 
 mod flows;
+mod greeting;
+use greeting::Greeting;
 mod rungs;
 mod streams;
 
@@ -77,7 +72,7 @@ fn unrepresentable(error: crate::ir::Error) -> Fail {
 /// How long busbar's own ask state lives (`ask/<id>`).
 const ASK_TTL_S: u64 = crate::ask::DEFAULT_TTL_SECS;
 /// The most of a member's answer the plane holds.
-const ANSWER_MAX: usize = 16 * 1024 * 1024;
+pub(crate) const ANSWER_MAX: usize = 16 * 1024 * 1024;
 /// The most a client message may be.
 const BODY_MAX: usize = 4 * 1024 * 1024;
 /// A destination longer than this is refused unjudged (core's JUDGE bound is 2,048 bytes).
@@ -86,13 +81,8 @@ const DEST_MAX: usize = 2_048;
 /// two reads are not audited).
 const CONNECT_ACTION: &str = "connect";
 
-/// The id of the listing sent on a stdio member's channel: `<slot>.1`, the slot `demux` reads the reply's owner from.
-fn listing_channel_id(slot: u64) -> Raw {
-    Raw::of(&crate::cold::owned!("{slot}.1"))
-}
-
 /// A member's HTTP head: its status, its content type (lower-case) and its `Retry-After` seconds.
-fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
+fn read_head(bytes: &[u8], wall_ns: u64) -> (Option<u32>, String, u64) {
     let mut status = None;
     let mut content_type = String::new();
     let mut retry_after = 0u64;
@@ -107,7 +97,7 @@ fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
                     if name.eq_ignore_ascii_case("content-type") {
                         content_type = crate::cold::lower(&value);
                     } else if name.eq_ignore_ascii_case("retry-after") {
-                        retry_after = value.trim().parse().unwrap_or(0);
+                        retry_after = retry_delay(value.trim(), wall_ns);
                     }
                 }
             }
@@ -130,6 +120,22 @@ fn head_verdict(status: u32) -> (u32, u32) {
     }
 }
 
+/// Compute a member's requested delay against this callback's host wall clock.
+fn retry_delay(value: &str, wall_ns: u64) -> u64 {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse().unwrap_or(u64::MAX);
+    }
+    if wall_ns == 0 {
+        return 0;
+    }
+    httpdate::parse_http_date(value)
+        .ok()
+        .and_then(|date| date.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |date| {
+            date.as_secs().saturating_sub(wall_ns / 1_000_000_000)
+        })
+}
+
 /// The method a prompt's ask is bound to.
 const METHOD_PROMPTS_GET: &str = "prompts/get";
 
@@ -149,7 +155,7 @@ struct Standing<'a> {
     now: u64,
     /// A task's continuation: its state is not bound to the configuration generation.
     task_mode: bool,
-    roots_epoch: u64,
+    roots_epoch: RootsEpoch,
 }
 
 /// Where a request's `params` carry the client's declared capabilities (RFC 6901: the key's `/` is `~1`).
@@ -185,8 +191,87 @@ pub(crate) fn cleared<K: Ord, V>(map: &mut std::sync::Arc<BTreeMap<K, V>>) {
 }
 
 /// The record key of one ask state.
-fn ask_key(id: &str) -> String {
-    crate::cold::owned!("ask/{id}")
+pub(crate) fn ask_key(id: &str) -> String {
+    if id.starts_with("v2.") {
+        crate::cold::owned!("ask2/{id}")
+    } else {
+        crate::cold::owned!("ask/{id}")
+    }
+}
+
+/// The awaited commit's check. Optional session maintenance uses a separate check.
+const COMMIT_CHECK: u32 = 1;
+/// Optional publication, renewal or eviction of a negotiated Apps session.
+const APPS_CACHE_CHECK: u32 = 5;
+
+#[derive(Default)]
+struct CommitBatch {
+    awaited: Option<CommittedRec>,
+    invalid_awaited: bool,
+    touched: bool,
+    heartbeat: Option<bool>,
+}
+
+impl CommitBatch {
+    fn maintenance_only(&self) -> bool {
+        !self.invalid_awaited
+            && self.awaited.is_none()
+            && (self.touched || self.heartbeat.is_some())
+    }
+}
+
+fn read_committed(bytes: &[u8]) -> CommitBatch {
+    let mut batch = CommitBatch::default();
+    for rec in Records::new(bytes) {
+        let Ok(rec) = rec else {
+            batch.invalid_awaited = true;
+            break;
+        };
+        if rec.tag != tag::COMMITTED {
+            continue;
+        }
+        let Ok(done) = rec.pod::<CommittedRec>() else {
+            batch.invalid_awaited = true;
+            continue;
+        };
+        match done.check {
+            COMMIT_CHECK => {
+                batch.invalid_awaited |= batch.awaited.is_some();
+                batch.awaited = Some(done);
+            }
+            crate::tool_tasks::HEARTBEAT_CHECK => {
+                batch.heartbeat = Some(
+                    batch.heartbeat.is_none()
+                        && done.status == 0
+                        && done.outcome == commit::APPLIED,
+                );
+            }
+            flows::SESSION_TOUCH_CHECK | APPS_CACHE_CHECK | rungs::KEPT_CHECK => {
+                batch.touched = true
+            }
+            _ => {}
+        }
+    }
+    if batch.invalid_awaited {
+        batch.awaited = None;
+        if batch.heartbeat.is_some() {
+            batch.heartbeat = Some(false);
+        }
+    }
+    batch
+}
+
+fn ask_redeemed(committed: Option<CommittedRec>, roots_bound: bool) -> Result<(), Rejected> {
+    let Some(done) = committed.filter(|done| done.check == COMMIT_CHECK && done.status == 0) else {
+        return Err(Rejected::Unavailable);
+    };
+    // The ask must be present first. A bound ask's roots predicate is next.
+    match (done.outcome, done.failed) {
+        (commit::APPLIED, _) => Ok(()),
+        (commit::CONFLICT, 0) => Err(Rejected::AlreadySpent),
+        (commit::CONFLICT, 1) if roots_bound => Err(Rejected::StaleRoots),
+        _ => Err(Rejected::Unavailable),
+    }
 }
 
 /// What a call is waiting on, one bit per kind of core answer.
@@ -205,21 +290,25 @@ pub(crate) enum Stage {
     Answered,
     /// Waiting on the first round of core answers (grants, trust, a presented state).
     Gathering,
-    /// Waiting on the redeeming COMMIT of a completed ask.
-    Redeeming,
-    /// A `prompts/get` whose caller answered busbar's ask waits on the redeeming COMMIT, then renders.
-    PromptRedeeming,
+    /// Waiting on the redeeming COMMIT of a completed tool or prompt ask.
+    Redeeming { prompt: bool, roots_bound: bool },
     /// Waiting on the destination verdicts.
     Judging,
     /// A published `ui://` read waits on its mapping record.
     AppsMap,
     /// A published `ui://` read waits on the grants and the trust verdict of its tool.
     AppsGrant,
+    /// Apps admission issued FORWARD and core has yet to open its exchange.
+    AppsForwarded,
+    /// An approved Apps response is held until the release grants and trust verdict arrive.
+    AppsRelease,
+    /// The Apps read has answered or its caller has departed.
+    AppsDone,
     /// An admin verb waits on the trust book's state, to render its view.
     Viewing,
     /// FORWARD answered; core drives upstream attempts.
     Forwarded,
-    /// Waiting on the session record (or the DELETE that ends it).
+    /// Waiting on a session record lookup or commit.
     Session,
     /// A task verb waits on its read of the task.
     TaskRead,
@@ -232,38 +321,19 @@ pub(crate) enum Stage {
 pub(crate) enum Channel {
     None,
     Attaching,
-    Greeting,
+    Greeting(Greeting),
+    Listing,
+    Idle,
+    /// The host is applying CH_READY before it schedules the next carrier turn.
+    Publishing(crate::revision::Revision),
+    Failed,
     Calling,
-    /// The call that continues a relayed exchange: its answers are written to the child, and it waits for what
-    /// the call that asked settles.
-    Replying,
 }
 
-/// The most asks a child may have waiting for a caller who has not come back.
-const PENDING_ASKS_MAX: usize = 16;
-
-/// The call whose stdio child asked busbar's caller: it answered its client with `input_required` and stays
-/// DETACHed (under `exchange`) so the member's answer still has a session to reach. The call that continues
-/// (the caller's retry) writes the answers to the child and waits; this call hands it what the member settles.
-#[derive(Debug)]
-struct Parked {
-    /// The key this call is registered under: the exchange's, minted when the first ask was relayed.
-    exchange: String,
-    /// The state the latest relayed ask was minted under: what the continuing call redeems and reads under.
-    state: String,
-    /// The continuing call has written its answers and waits.
-    waiter: bool,
-    /// Asks the child sent after this call answered its client, for the continuing call.
-    pending: Vec<ChildAsk>,
-    /// The asks this call has relayed so far: rounds of the exchange beyond the one it began on.
-    rounds: u32,
-}
-
-/// The call that continues a relayed exchange, waiting for the call that asked.
-#[derive(Debug)]
-struct Awaiting {
-    exchange: String,
-    state: String,
+impl Channel {
+    fn negotiating(self) -> bool {
+        matches!(self, Self::Greeting(_) | Self::Publishing(_))
+    }
 }
 
 /// An operator trust verb in flight: which, for whom, and the contact `connect` made.
@@ -287,7 +357,48 @@ struct AppsJob {
     key: String,
     published: String,
     mapping: Option<crate::apps_flow::Mapping>,
+    pending: Option<(u32, Vec<u8>)>,
+    /// The independent request ID used on the member's HTTP session.
+    sent: Option<Raw>,
+    cache: Option<AppsSessionCache>,
 }
+
+/// Only a read initialized with this effective declaration may publish or renew this row.
+#[derive(Debug)]
+struct AppsSessionCache {
+    key: String,
+    observed: Option<Vec<u8>>,
+}
+
+impl AppsSessionCache {
+    /// Best-effort post-dispatch cache maintenance. A competing reader keeps its winning row.
+    fn update(
+        &mut self,
+        buf: &mut Vec<u8>,
+        out: &mut Out<'_>,
+        value: Option<&[u8]>,
+    ) -> Result<(), Fail> {
+        use crate::tool_tasks::Ops;
+        let key = &self.key;
+        let expected = self.observed.take();
+        crate::commit_writer::with_writer(buf, |writer| {
+            match expected.as_deref() {
+                Some(old) => writer.pred_equals(format_args!("{key}"), old)?,
+                None if value.is_some() => writer.pred_absent(format_args!("{key}"))?,
+                None => return Ok(()),
+            }
+            if let Some(value) = value {
+                writer.put(format_args!("{key}"), value, crate::ladder::KEPT_TTL_S)?;
+            } else {
+                writer.del(format_args!("{key}"))?;
+            }
+            writer.finish(out, APPS_CACHE_CHECK)
+        })
+    }
+}
+
+/// Separate the release grant and trust check numbers from the initial checks.
+const APPS_RELEASE_CHECK_START: u32 = 2;
 
 /// A health probe in flight: the member it asks and what its listing answered.
 #[derive(Debug)]
@@ -303,8 +414,8 @@ struct ProbeJob {
 /// rung of the session ladder and no exchange of the `2024-11-05` link is numbered this high.
 const LOOK_CALL: u32 = 0x100;
 const LOOK_PAGES: u32 = 0x101;
-/// The check number of the trust book's word on the tool a look just sighted (no admission check is this high).
-const LOOK_CHECK: u32 = 0xFFFF_FF00;
+/// Check numbers for freshly observed tool digests start above ordinary admission checks.
+const LOOK_CHECK_BASE: u32 = 0x8000_0000;
 
 /// Where a look at a call's server stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,8 +426,7 @@ enum LookStep {
     Listing,
     /// The listing is sighted and TRUST(TRUST_SERVES) is stated: the trust book's word is owed.
     Judging,
-    /// The trust book serves the tool just sighted: the call went out on [`LOOK_CALL`]. A later attempt of
-    /// the same call sends it as its exchange 0 (the verification is fresh within the call).
+    /// The trust book served the observed tool. An HTTP attempt may reuse its current verified digest.
     Passed,
     /// The look ended without the call: the caller was answered.
     Done,
@@ -333,6 +443,8 @@ enum LookStep {
 struct Look {
     server: String,
     tool: String,
+    /// The complete HTTP observation this look may mark verified.
+    observation: Option<u64>,
     step: LookStep,
     /// The member's base path core's target named, kept for the call the look sends.
     base: String,
@@ -348,18 +460,6 @@ fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
     mcp.section.servers.contains_key(server)
 }
 
-/// Whether a call to `server` at the reading `now` must look at the server's live tool list first: the trust
-/// book serves the tool (`DISTRUST_NONE`) or holds it drifted from its approval (`DISTRUST_CHANGED`,
-/// `DISTRUST_QUARANTINED`), and this instance's last verification of the server is `verify_ttl` old or older,
-/// never happened, or cannot be compared with `now` (docs/mcp.md: within `verify_ttl` the last sighting is
-/// reused; a stale server is re-verified on the call that names it). A drifted tool is looked at too: the call
-/// is still refused unless the book serves the sighting, but each refusal rests on a live observation
-/// (`verify_ttl: 0s` re-verifies every call), and the first observation that agrees with the approval again
-/// clears the demotion on the call path. A registration this instance does not hold is due.
-fn stale_before_call(mcp: &Mcp, server: &str, verdict: u64, now: u64) -> bool {
-    reverified_on_call(verdict) && mcp.freshness.get(server).is_none_or(|fresh| fresh.due(now))
-}
-
 /// The verdicts a stale server is re-verified under before the call is judged: served, or drifted from the
 /// approval. Every other verdict (not approved, unknown) is a person's to change, not an observation's.
 fn reverified_on_call(verdict: u64) -> bool {
@@ -372,11 +472,38 @@ fn reverified_on_call(verdict: u64) -> bool {
     .any(|v| u64::from(*v) == verdict)
 }
 
+/// Independent admissions sharing a cached member session need separate ID namespaces.
+#[derive(Debug, Default)]
+struct HttpOperationIds {
+    nonce: Option<String>,
+    sequence: u64,
+}
+
+impl HttpOperationIds {
+    fn next(&mut self, kind: &str, random: impl FnOnce() -> Option<[u8; 16]>) -> Result<Raw, Fail> {
+        if self.nonce.is_none() {
+            self.nonce = Some(URL_SAFE_NO_PAD.encode(random().ok_or_else(Fail::unsupported)?));
+        }
+        let nonce = self.nonce.as_deref().ok_or_else(Fail::unsupported)?;
+        self.sequence = self.sequence.checked_add(1).ok_or_else(Fail::unsupported)?;
+        Ok(Raw::of(&crate::cold::owned!(
+            "mcp.{nonce}.{kind}.{}",
+            self.sequence
+        )))
+    }
+}
+
+fn emitted_id(body: &[u8]) -> Result<Raw, Fail> {
+    crate::checks::member(body, "id")
+        .map(Raw::from_written)
+        .ok_or_else(Fail::unsupported)
+}
+
 /// One MCP request in flight (the session type of IF 6.5).
 #[derive(Debug)]
 pub struct Call {
     pub(crate) stage: Stage,
-    /// A hook screens this request on its projection (`RQ_PROJECT`).
+    /// The original host projection request (`RQ_PROJECT`), including during later callbacks.
     project: bool,
     /// The answered attempt must state its output IR.
     pub(crate) output: bool,
@@ -388,10 +515,16 @@ pub struct Call {
     probe: Option<ProbeJob>,
     /// The look at the called server this call's attempt takes before the call goes out.
     look: Option<Look>,
+    /// Check numbers stay unique across attempts and re-admissions of this same session.
+    look_check: u32,
+    /// The digest this call asked core to judge, from a recent or freshly fetched listing.
+    checked_digest: Option<[u8; 32]>,
     /// The `ui://` read in flight.
     apps: Option<AppsJob>,
-    /// The caller's roots epoch, read with the first round of answers (0 = never moved).
-    roots_epoch: u64,
+    /// Apps eligibility established by initialization of the admitted HTTP session.
+    apps_session: Option<crate::apps_flow::Session>,
+    /// The caller's roots row, read with the first round of answers.
+    pub(crate) roots_epoch: RootsEpoch,
     /// Head fields, lower-case names: every `mcp-` field after the others, from [`Self::mirrored_at`] on.
     pub(crate) fields: Vec<(String, String)>,
     /// Where the `mcp-` head fields (the stateless revision's mirrors) start in [`Self::fields`].
@@ -400,11 +533,11 @@ pub struct Call {
     /// The request's `params`, as written.
     pub(crate) params: Option<Raw>,
     pub(crate) waiting: u8,
-    /// `ENTITLE` check number -> grant text.
+    /// Grant text in check-number order within the current round.
     pub(crate) grants: Vec<String>,
     /// The grant answers, shared (a copy handed to a reader is a reference count, not the map).
     pub(crate) entitled: std::sync::Arc<Grants>,
-    /// `TRUST` check number -> (server, tool).
+    /// (Server, tool) in trust check-number order within the current round.
     pub(crate) trusts: Vec<(String, String)>,
     /// (server, tool) -> the trust book's verdict, shared as `entitled` is.
     pub(crate) trusted: std::sync::Arc<BTreeMap<(String, String), u64>>,
@@ -416,11 +549,12 @@ pub struct Call {
     /// The ask state a presented `requestState` names, once looked up.
     pub(crate) loaded: Option<(String, AskState)>,
     /// What the seal minted or redeemed deciding this call.
-    pub(crate) minted: Vec<(String, Vec<u8>, u64)>,
+    pub(crate) minted: Vec<Minted>,
+    publication: Option<PendingAsk>,
     pub(crate) redeemed: Option<String>,
     /// The admission that waits on the redeem or the verdicts.
     pub(crate) admission: Option<Admission>,
-    pub(crate) dests: Vec<String>,
+    pub(crate) dests: indexmap::IndexSet<String>,
     pub(crate) judged: BTreeMap<String, u64>,
     /// The admitted call, shared: a step that needs it beside the call's own state takes a reference
     /// count, never a copy of its arguments.
@@ -431,18 +565,30 @@ pub struct Call {
     ses: Option<flows::Ses>,
     /// The request sent to the member, as built for the stateless revision.
     template: Option<crate::call::OutboundCall>,
+    http_ids: HttpOperationIds,
+    /// Exact ID on the last HTTP business or listing POST, independent of handshake traffic.
+    http_sent: Option<Raw>,
+    /// ID of the original answer the legacy link may return if negotiation fails.
+    link_fallback_id: Option<Raw>,
     /// The scope the member's token is asked for (every exchange of the call carries it).
     up_scope: Option<String>,
     /// The climb to a member that needs a session.
     ladder: Option<crate::ladder::Ladder>,
+    // A verified tool can reuse an idless negotiation after its listing ladder is released.
+    idless_revision: Option<crate::revision::Revision>,
     /// The session the caller's last call to this member opened and kept, read back with the first answers.
     kept: Option<(crate::revision::Revision, String)>,
+    kept_cache: Option<crate::ladder::KeptCache>,
     /// The member's `2024-11-05` event stream, once its `initialize` was refused as one that may speak it.
     link: Option<crate::link::Link>,
     /// What the ladder's current exchange answered in its head.
     rung_status: u32,
     rung_session: Option<String>,
     rung_sse: bool,
+    /// A verification handshake's retryable status and delay, held through session cleanup.
+    rung_backoff: Option<(u32, u64)>,
+    /// Once a tool operation has been sent, a later handshake cannot authorize replaying it.
+    operation_sent: bool,
     pub(crate) status: u32,
     pub(crate) sse: bool,
     pub(crate) raw: Vec<u8>,
@@ -453,21 +599,19 @@ pub struct Call {
     channel_revision: crate::registry::Revision,
     pub(crate) slot: u64,
     pub(crate) sent_bytes: u64,
-    pub(crate) now: u64,
     /// The host's wall clock (Unix ns), read once at the entry of the op in progress (request, probe,
     /// piece; the ops that read the wall clock): every later reading in the op is this value.
     pub(crate) wall_ns: u64,
+    pub(crate) callback_mono_ns: u64,
     /// What the task this session is, or acts on, keeps.
     pub(crate) task: Option<crate::task_flow::TaskCall>,
     /// The line carrier this request is a line of (0 = not a line).
     pub(crate) carrier: u64,
-    /// The host's monotonic clock when the line arrived.
-    pub(crate) now_ns: u64,
     /// The request as the line carried it (after being raised), as written: what a livened ask retries.
     pub(crate) original: Option<crate::raw::Raw>,
     /// The live ask round this request is the retry of.
     pub(crate) live_round: u32,
-    /// The session revision the carrier negotiated, which this request's answer is lowered into.
+    /// The negotiated downstream revision for line and HTTP session requests.
     pub(crate) revision: Option<crate::revision::Revision>,
     /// The subscription this session is, on HTTP.
     pub(crate) listen: Option<crate::listen_flow::ListenCall>,
@@ -482,22 +626,173 @@ pub struct Call {
     listing_scope: Option<String>,
     /// The complete sighting held until the listing's upstream session has been released.
     listing_sighting: Option<Sighting>,
-    /// The child generation this call's attachment is on.
-    generation: u64,
-    /// Set once this call relayed its stdio child's ask and answered its client.
-    parked: Option<Parked>,
-    /// Set once this call continues a relayed exchange.
-    awaiting: Option<Awaiting>,
+    /// The upstream child revision established for this attachment.
+    child_revision: Option<crate::revision::Revision>,
+    child_capabilities: Option<Raw>,
+    child_features: greeting::Features,
+    pub(crate) child_expected: Option<Raw>,
+    child_ordinal: u64,
+    child_finished: bool,
+    child_joining: bool,
+    pub(crate) runner_due: Option<u64>,
+    child_deadline: Option<u64>,
 }
 
 impl Call {
+    fn member_revision(&self) -> crate::revision::Revision {
+        use crate::revision::Revision;
+        if self.channel != Channel::None {
+            return self.child_revision.unwrap_or(Revision::R2026_07_28);
+        }
+        if self.link.is_some() {
+            return Revision::R2024_11_05;
+        }
+        self.ladder
+            .as_ref()
+            .and_then(crate::ladder::Ladder::operation_revision)
+            .or(self.idless_revision)
+            .unwrap_or(Revision::R2026_07_28)
+    }
+
+    fn caller_revision(&self) -> crate::revision::Revision {
+        if self.task.as_ref().is_some_and(|task| task.runner) {
+            return crate::revision::Revision::R2026_07_28;
+        }
+        self.revision
+            .unwrap_or(crate::revision::Revision::R2026_07_28)
+    }
+
+    /// Native hook screening requests a projection. Journaling can set this flag as well.
+    pub(crate) fn may_screen_task_writes(&self) -> bool {
+        self.project
+    }
+
+    fn release_channel(&mut self, next: Channel) {
+        self.channel = next;
+        self.child_features = Default::default();
+        self.child_expected = None;
+        self.child_ordinal = 0;
+        self.child_joining = false;
+        self.child_revision = None;
+        self.child_capabilities = None;
+        self.child_deadline = None;
+        self.slot = 0;
+    }
+
+    fn next_child_id(&mut self) -> Result<Raw, Fail> {
+        if self.slot == 0 || self.child_finished {
+            return Err(Fail::unsupported());
+        }
+        self.child_ordinal = self
+            .child_ordinal
+            .checked_add(1)
+            .ok_or_else(Fail::unsupported)?;
+        let id = Raw::of(&crate::cold::owned!("{}.{}", self.slot, self.child_ordinal));
+        self.child_expected = Some(id.clone());
+        Ok(id)
+    }
+
+    pub(crate) fn finish(&mut self, out: &mut Out<'_>) -> Result<(), Fail> {
+        if self.child_finished {
+            return Ok(());
+        }
+        self.child_finished = true;
+        self.release_channel(Channel::Failed);
+        self.runner_due = None;
+        wire::finish(out)
+    }
+
+    pub(crate) fn arm_runner(&mut self, out: &mut Out<'_>, at: u64) -> Result<(), Fail> {
+        let at = self
+            .task
+            .as_ref()
+            .filter(|t| t.live)
+            .map_or(at, |t| t.limit_wake(at));
+        self.runner_due = Some(at);
+        wire::wake_at(out, self.runner_wake(at))
+    }
+
+    fn greeting_expired(&self, now: u64) -> bool {
+        self.child_deadline.is_none_or(|deadline| now >= deadline)
+    }
+
+    fn channel_member(&self) -> Option<&str> {
+        self.listing_member()
+            .or_else(|| self.admitted.as_ref().map(|a| a.entry.server.as_ref()))
+    }
+
+    fn channel_runner_live(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| t.live && !t.settling)
+    }
+
+    /// The runner and its greeting share the carrier's single wake time.
+    pub(crate) fn runner_wake(&self, at: u64) -> u64 {
+        if matches!(self.channel, Channel::Publishing(_)) {
+            return 0;
+        }
+        self.child_deadline.map_or(at, |deadline| deadline.min(at))
+    }
+
+    fn greeting_wake(&self, now: u64) -> u64 {
+        self.runner_due.map_or_else(
+            || self.child_deadline.unwrap_or(now),
+            |at| self.runner_wake(at),
+        )
+    }
+
+    fn apps_scope(&self, generation: u64) -> crate::apps_flow::Scope<'_> {
+        crate::apps_flow::Scope {
+            session: self.apps_session.as_ref(),
+            principal: &self.principal,
+            generation,
+        }
+    }
+
+    fn connection_refusal(&self, h: &Host, id: &Raw, server: &str, url: Option<&str>) -> Refusal {
+        let Some(url) = url else {
+            return crate::call::error(403, id, crate::codec::CODE_REFUSED,
+                "This request needs an upstream connection. The consent address is unavailable. Retry later.", None);
+        };
+        // A legacy mailbox stores the reply. Only a direct reply can carry the URL.
+        let direct = !self
+            .ses
+            .as_ref()
+            .is_some_and(flows::Ses::delivers_to_mailbox);
+        let nonce = if direct {
+            h.random::<16>()
+                .ok()
+                .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+        } else {
+            None
+        };
+        crate::call::connect_required(id, server, nonce.as_deref().map(|nonce| (url, nonce)))
+    }
+
+    fn apps_read(&self) -> bool {
+        self.apps.is_some() || self.stage == Stage::AppsDone
+    }
+
+    fn close_apps(&mut self) {
+        self.ladder = None;
+        self.template = None;
+        self.link = None;
+        self.stage = Stage::AppsDone;
+        self.apps = None;
+        self.raw = Vec::new();
+        self.waiting = 0;
+        self.clear_access_checks();
+    }
+
     fn new(line: bool, principal: String) -> Self {
         Call {
             admin: None,
             apps: None,
+            apps_session: None,
             probe: None,
             look: None,
-            roots_epoch: 0,
+            look_check: LOOK_CHECK_BASE,
+            checked_digest: None,
+            roots_epoch: RootsEpoch::Missing,
             project: false,
             output: false,
             output_answer: None,
@@ -518,9 +813,10 @@ impl Call {
             progress: crate::call::ProgressRelay::default(),
             loaded: None,
             minted: Vec::new(),
+            publication: None,
             redeemed: None,
             admission: None,
-            dests: Vec::new(),
+            dests: indexmap::IndexSet::new(),
             judged: BTreeMap::new(),
             admitted: None,
             round: 1,
@@ -532,24 +828,36 @@ impl Call {
             channel: Channel::None,
             channel_revision: crate::ladder::ASKED,
             slot: 0,
-            generation: 0,
-            parked: None,
-            awaiting: None,
+            child_revision: None,
+            child_capabilities: None,
+            child_features: Default::default(),
+            child_expected: None,
+            child_ordinal: 0,
+            child_finished: false,
+            child_joining: false,
+            runner_due: None,
+            child_deadline: None,
             sent_bytes: 0,
-            now: 0,
             wall_ns: 0,
+            callback_mono_ns: 0,
             ses: None,
             template: None,
+            http_ids: HttpOperationIds::default(),
+            http_sent: None,
+            link_fallback_id: None,
             up_scope: None,
             ladder: None,
+            idless_revision: None,
             kept: None,
+            kept_cache: None,
             link: None,
             rung_status: 0,
             rung_session: None,
             rung_sse: false,
+            rung_backoff: None,
+            operation_sent: false,
             task: None,
             carrier: 0,
-            now_ns: 0,
             original: None,
             live_round: 0,
             revision: None,
@@ -577,14 +885,24 @@ impl Call {
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
-        if self.output && self.ses.as_ref().is_some_and(flows::Ses::mailbox) {
+        if self.output
+            && self
+                .ses
+                .as_ref()
+                .is_some_and(flows::Ses::delivers_to_mailbox)
+        {
             return refuse_unscreened(self, out);
         }
         if self.output {
             crate::output::state(self.output_answer.take().as_ref(), out)?;
         }
-        self.stage = Stage::Answered;
+        if self.apps.is_some() {
+            self.close_apps();
+        } else {
+            self.stage = Stage::Answered;
+        }
         self.responded = true;
+        let tool_call = matches!(&self.disposition, Some(Disposition::Request { row, .. }) if row.op == OP_TOOL_CALL);
         if self.line {
             let body = crate::line_flow::one_line(body);
             match self.revision {
@@ -593,16 +911,17 @@ impl Call {
                         Some(Disposition::Request { id, .. }) => id.clone(),
                         _ => Raw::null(),
                     };
-                    let lowered = crate::line_flow::lowered(&body, revision, &id);
+                    let lowered = crate::line_flow::lowered(&body, revision, &id, tool_call);
                     wire::respond_line(out, &lowered)
                 }
                 _ => wire::respond_line(out, &body),
             }
         } else if let Some(ses) = self.ses.as_mut().filter(|s| s.serving()) {
-            if self.progress.streaming() && !ses.mailbox() {
+            let tool_revision = self.revision.filter(|_| tool_call);
+            if self.progress.streaming() && !ses.delivers_to_mailbox() {
                 // The session caller's response began as an event stream with the first relayed
                 // progress message: the answer, lowered into the session's shape, is its last event.
-                let (_, lowered) = crate::sessions::lowered(status, body);
+                let (_, lowered) = crate::sessions::lowered(status, body, tool_revision);
                 let event = self.progress.last_event(&lowered);
                 if !event.is_empty() {
                     wire::body(out, event)?;
@@ -610,7 +929,7 @@ impl Call {
                 out.put(tag::END, &[])?;
                 return Ok(());
             }
-            ses.deliver(out, &mut self.scratch, status, body)
+            ses.deliver(out, &mut self.scratch, status, body, tool_revision)
         } else if self.progress.streaming() {
             // The response began as an event stream with the first relayed progress message: the
             // answer is its last event.
@@ -633,7 +952,7 @@ impl Call {
     }
 
     /// The member whose `tools/list` this session fetches: an operator `connect`, or a probe.
-    fn listing_member(&self) -> Option<String> {
+    fn listing_member(&self) -> Option<&str> {
         match (&self.admin, &self.probe) {
             (
                 Some(AdminJob {
@@ -642,15 +961,56 @@ impl Call {
                     ..
                 }),
                 _,
-            ) => Some(name.clone()),
-            (_, Some(probe)) => Some(probe.name.clone()),
+            ) => Some(name),
+            (_, Some(probe)) => Some(&probe.name),
             _ => None,
         }
+    }
+
+    /// Move the epoch in the caller's scope so root answers sealed under the old epoch become stale.
+    fn rotate_roots(&mut self, h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+        let epoch = crate::roots::moved(h.random::<8>().map_err(|_| Fail::unsupported())?);
+        wire::store_caller(
+            out,
+            &mut self.scratch,
+            crate::roots::KEY,
+            &epoch,
+            crate::roots::TTL_S,
+        )
+    }
+
+    /// Spend the validated ask before using its answers for admission or rendering.
+    fn redeem_ask(&mut self, out: &mut Out<'_>, id: &str, prompt: bool) -> Result<(), Fail> {
+        let Some((_, state)) = self
+            .loaded
+            .as_ref()
+            .filter(|(loaded, _)| loaded.as_str() == id)
+        else {
+            let refusal = ask_refusal_for(self, Rejected::AlreadySpent);
+            return self.refuse(out, &refusal);
+        };
+        let roots = match self.roots_epoch.predicate(state.roots_epoch) {
+            Ok(roots) => roots,
+            Err(why) => {
+                let refusal = ask_refusal_for(self, why);
+                return self.refuse(out, &refusal);
+            }
+        };
+        wire::commit_redeem(out, COMMIT_CHECK, &ask_key(id), roots)?;
+        self.waiting |= wait::COMMIT;
+        self.stage = Stage::Redeeming {
+            prompt,
+            roots_bound: roots.is_some(),
+        };
+        Ok(())
     }
 
     /// Refuse the request. A task this session runs is not refused to its caller, who has its answer already
     /// or is owed the task: it ends `failed`, in the refusal's words.
     pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
+        if let Some(ses) = self.ses.as_mut() {
+            ses.session_touch = None;
+        }
         if self.task.as_ref().is_some_and(|t| t.runner) {
             let end = crate::tool_tasks::End::Failed(refusal.message.clone());
             return crate::task_flow::end_task(self, out, end);
@@ -661,26 +1021,43 @@ impl Call {
     /// Forget what the admission of one call gathered, so a continued call is admitted afresh.
     pub(crate) fn reset_for_admission(&mut self) {
         self.waiting = 0;
-        self.grants.clear();
-        cleared(&mut self.entitled);
-        self.trusts.clear();
-        cleared(&mut self.trusted);
+        self.clear_access_checks();
         self.loaded = None;
+        self.roots_epoch = RootsEpoch::Missing;
         self.minted.clear();
+        self.publication = None;
         self.redeemed = None;
         self.admission = None;
         self.dests.clear();
         self.judged.clear();
         self.admitted = None;
         self.look = None;
+        self.checked_digest = None;
+    }
+
+    fn clear_access_checks(&mut self) {
+        self.grants.clear();
+        cleared(&mut self.entitled);
+        self.trusts.clear();
+        cleared(&mut self.trusted);
     }
 
     /// Ask core about grant `kind:name`, once a call: not when it is answered already or still asked.
     pub(crate) fn ask_grant(
         &mut self,
         out: &mut Out<'_>,
-        kind: &str,
+        kind: &'static str,
         name: &str,
+    ) -> Result<(), Fail> {
+        self.ask_grant_at(out, kind, name, 0)
+    }
+
+    fn ask_grant_at(
+        &mut self,
+        out: &mut impl Writer,
+        kind: &'static str,
+        name: &str,
+        start: u32,
     ) -> Result<(), Fail> {
         if self
             .entitled
@@ -690,11 +1067,16 @@ impl Call {
             return Ok(());
         }
         let grant = crate::cold::owned!("{kind}:{name}");
-        if self.grants.contains(&grant) {
-            return Ok(());
-        }
-        let check = u32::try_from(self.grants.len()).map_err(|_| Fail::unsupported())?;
+        let check = u32::try_from(self.grants.len())
+            .ok()
+            .and_then(|i| start.checked_add(i))
+            .ok_or_else(Fail::unsupported)?;
         wire::entitle(out, check, &grant)?;
+        // A pending grant is denied until its numbered answer explicitly allows it.
+        std::sync::Arc::make_mut(&mut self.entitled)
+            .entry(kind)
+            .or_default()
+            .insert(crate::cold::text(name), false);
         self.grants.push(grant);
         self.waiting |= wait::ENTITLE;
         Ok(())
@@ -703,7 +1085,13 @@ impl Call {
 
 /// Attach the session's exchange 1 to `member`'s stdio channel (one child per member).
 fn attach_channel(s: &mut Call, member: &str, out: &mut impl Writer) -> Result<(), Fail> {
-    s.channel = Channel::Attaching;
+    if s.child_finished {
+        return Ok(());
+    }
+    if let Some(look) = s.look.as_mut().filter(|look| look.step != LookStep::Done) {
+        look.step = LookStep::Due;
+    }
+    s.release_channel(Channel::Attaching);
     let mut tail = busbar_plugin_abi::records::Reply::new();
     tail.put_text(generic::TEXT, member)?;
     out.put_pod_tail(
@@ -728,21 +1116,7 @@ fn selected_channel(
     out: &mut impl Writer,
 ) -> Result<(), Fail> {
     let member = target.upstream.get();
-    let expected = s.listing_member().or_else(|| {
-        s.apps
-            .as_ref()
-            .and_then(|a| a.mapping.as_ref())
-            .map(|mapping| mapping.server.clone())
-    });
-    // The admitted call's member is compared in place: the last of the three it may be.
-    let selected = match expected {
-        Some(expected) => expected == member,
-        None => s
-            .admitted
-            .as_ref()
-            .is_some_and(|admitted| *admitted.entry.server == *member),
-    };
-    if !selected
+    if s.channel_member() != Some(member)
         || !section
             .servers
             .get(member)
@@ -756,9 +1130,11 @@ fn selected_channel(
     s.failed = false;
     s.raw.clear();
     s.status = 0;
+    s.rung_backoff = None;
     s.ladder = None;
     s.link = None;
     s.template = None;
+    s.idless_revision = None;
     s.up_scope = None;
     attach_channel(s, member, out)
 }
@@ -777,25 +1153,135 @@ fn principal_of(identity: &[u8]) -> String {
     crate::cold::text(crate::ask::UNGOVERNED)
 }
 
+#[derive(Debug)]
+pub(crate) struct Minted {
+    pub(crate) expires_at: u64,
+    pub(crate) id: String,
+    pub(crate) value: Vec<u8>,
+    pub(crate) ttl: u64,
+    pub(crate) roots: Option<crate::roots::Binding>,
+}
+
+/// A hook-screened local reply cannot wait on a mutation at the pinned host. For a
+/// roots-free projected successor preserve the existing STORE alongside its reply and
+/// let the predecessor expire. A roots-dependent transition always needs its receipt.
+fn needs_issuance_receipt(project: bool, predecessor: bool, roots_bound: bool) -> bool {
+    roots_bound || (predecessor && !project)
+}
+
+impl Minted {
+    fn transition(
+        &self,
+        w: &mut crate::commit_writer::CommitWriter<'_>,
+        previous: Option<&str>,
+        predicate: Option<crate::roots::Predicate>,
+    ) -> Result<(), Fail> {
+        use crate::tool_tasks::Ops as _;
+        let key = ask_key(&self.id);
+        if let Some(old) = previous {
+            w.pred_present(old)?;
+        }
+        if let Some(binding) = self.roots {
+            binding.check(w)?;
+        } else if let Some(predicate) = predicate {
+            match predicate {
+                crate::roots::Predicate::Absent => {
+                    w.pred_absent(format_args!("{}", crate::roots::KEY))?
+                }
+                crate::roots::Predicate::Equals(bytes) => {
+                    w.pred_equals(format_args!("{}", crate::roots::KEY), &bytes)?
+                }
+            }
+        }
+        w.pred_absent(format_args!("{key}"))?;
+        if let Some(old) = previous {
+            w.del(format_args!("{old}"))?;
+        }
+        if let Some(binding) = self.roots {
+            binding.renew(w)?;
+        }
+        w.put(format_args!("{key}"), &self.value, self.ttl)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+enum PublishAsk {
+    Tool(Vec<u8>, CallLine),
+    Prompt(Vec<u8>, String),
+    Relay(Vec<u8>),
+}
+
+#[derive(Debug)]
+struct PendingAsk {
+    expires_at: u64,
+    action: PublishAsk,
+    previous: bool,
+    bound: bool,
+}
+
 /// busbar's own ask state, as records: every operation is recorded here and written by the call.
 struct RecordSeal<'a> {
     h: &'a Host,
     loaded: Option<&'a (String, AskState)>,
-    minted: Vec<(String, Vec<u8>, u64)>,
+    original_params: Option<&'a Raw>,
+    minted: Vec<Minted>,
+    observation: RootsEpoch,
     redeemed: Option<String>,
 }
 
 impl Seal for RecordSeal<'_> {
     fn mint(&mut self, state: &AskStateRef<'_>) -> Option<String> {
-        let id = URL_SAFE_NO_PAD.encode(self.h.random::<16>().ok()?);
-        let value = json::to_vec(state).ok()?;
-        self.minted.push((id.clone(), value, state.ttl_secs()));
+        let mut state = *state;
+        let roots = match state.roots_epoch {
+            None => None,
+            Some(epoch) => {
+                let inherited = (epoch != 0).then_some(epoch);
+                let binding = self
+                    .observation
+                    .bind(inherited, || self.h.random::<8>().ok())
+                    .ok()?;
+                state.roots_epoch = Some(binding.epoch);
+                Some(binding)
+            }
+        };
+        let random = URL_SAFE_NO_PAD.encode(self.h.random::<16>().ok()?);
+        let id = crate::cold::owned!("v2.{random}");
+        let value = json::to_vec(&state).ok()?;
+        self.minted.push(Minted {
+            expires_at: state.expires_at(),
+            id: id.clone(),
+            value,
+            ttl: state.ttl_secs(),
+            roots,
+        });
         Some(id)
     }
 
     fn open(&mut self, blob: &str) -> Result<AskState, Rejected> {
         match self.loaded {
-            Some((id, state)) if id == blob => Ok(state.clone()),
+            Some((id, state)) if id == blob => {
+                let mut state = state.clone();
+                // Old ordinary relay legs selected values by configured name from merged
+                // arguments. The bound request digest identifies the original inputs. An
+                // accepted operator answer could never overwrite one of those inputs.
+                if state.issued.is_none() {
+                    if let (Some(leg), Some(params)) =
+                        (state.upstream.as_mut(), self.original_params)
+                    {
+                        if let (Some(bag), Some(original)) =
+                            (leg.answers.as_ref(), params.at("/arguments"))
+                        {
+                            let mut accepted = crate::ask::read::map_of(bag.as_bytes());
+                            accepted.retain(|key, _| {
+                                !crate::ask::read::has_member(original.as_bytes(), key)
+                            });
+                            leg.answers = (!accepted.is_empty()).then(|| Raw::of(&accepted));
+                        }
+                    }
+                }
+                Ok(state)
+            }
             // A miss is unknown, spent or expired: one refusal, as before.
             _ => Err(Rejected::AlreadySpent),
         }
@@ -815,14 +1301,6 @@ impl Seal for RecordSeal<'_> {
             None => false,
         }
     }
-}
-
-/// The request whose message the `tools/call` carries: its tool entry, if the name is published.
-fn called_entry<'a>(mcp: &'a Mcp, params: Option<&Raw>) -> Option<&'a ToolEntry> {
-    params
-        .and_then(|p| p.text_at("/name"))
-        .and_then(|name| mcp.catalogue.tool(&name))
-        .map(|entry| &**entry)
 }
 
 /// The registration `member` and the synthetic address its path rides on (none for a stdio member): the url
@@ -856,7 +1334,6 @@ impl Plane for Mcp {
         let mut call = Call::new(line, principal_of(req.identity.get()));
         call.output = req.flags & plane::RQ_OUTPUT != 0;
         call.wall_ns = h.now_ns();
-        call.now = call.wall_ns / 1_000_000_000;
         match req.route {
             route::MCP | route::LINE => {}
             route::ADMIN_CONNECT | route::ADMIN_CHANGES | route::ADMIN_HEALTH => {
@@ -948,23 +1425,42 @@ impl Plane for Mcp {
 
     fn upstream(
         &self,
-        _h: &Host,
+        h: &Host,
         s: &mut Call,
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.child_finished {
+            return Ok(());
+        }
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "task no longer owns the run",
+            );
+        }
+        if s.apps_read() {
+            return self.apps_upstream(s, target, out);
+        }
         s.failed = false;
         s.raw.clear();
         s.status = 0;
+        s.rung_backoff = None;
         s.ladder = None;
         s.link = None;
         s.template = None;
+        s.idless_revision = None;
         s.up_scope = None;
-        if let Some(member) = s.listing_member() {
+        s.http_sent = None;
+        s.link_fallback_id = None;
+        if let Some(member) = s.listing_member().map(crate::cold::text) {
             return self.listing_upstream(s, &member, target, out);
-        }
-        if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
-            return self.apps_upstream(s, target, out);
         }
         let Some(admitted) = s.admitted.clone() else {
             return wire::attempt(
@@ -992,6 +1488,18 @@ impl Plane for Mcp {
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
+        // A retry or a delayed attempt may outlive the cached observation used at admission.
+        if let Some(look) = s.look.as_mut().filter(|look| look.step == LookStep::Passed) {
+            let now = h.now_ns();
+            let current = self
+                .freshness
+                .get(member)
+                .and_then(|fresh| fresh.digest(&look.tool, now));
+            if current.is_none() || current != s.checked_digest {
+                look.step = LookStep::Due;
+                look.at = now;
+            }
+        }
         // VERIFY-ON-CALL: a call admitted on a look lists its server's tools before anything of it is sent (an
         // attempt that starts again mid-look starts the look again).
         if let Some(look) = s.look.as_mut().filter(|look| {
@@ -1002,7 +1510,7 @@ impl Plane for Mcp {
         }) {
             look.step = LookStep::Listing;
             look.base = crate::cold::text(target.base_path.get());
-            return self.look_upstream(s, &admitted, member, def, &url, out);
+            return self.look_upstream(h, s, &admitted, def, &url, out);
         }
         if s.look
             .as_ref()
@@ -1026,7 +1534,19 @@ impl Plane for Mcp {
                 "the request could not be built for this member",
             );
         };
-        self.send_call(s, &admitted, member, def, template, out)
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "task no longer owns the run",
+            );
+        }
+        self.send_call(h, s, &admitted, def, template, out)
     }
 
     fn piece(
@@ -1040,12 +1560,90 @@ impl Plane for Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         s.wall_ns = h.now_ns();
-        let bytes = bytes.get();
-        match from {
-            plane::FROM_UPSTREAM => self.piece_from_upstream(h, s, exchange, flags, bytes, out),
-            plane::FROM_CORE => self.piece_from_core(h, s, flags, bytes, out),
-            _ => Ok(()),
+        if s.task.is_some() {
+            s.callback_mono_ns = h.mono_ns();
         }
+        let bytes = bytes.get();
+        if s.child_finished {
+            return Ok(());
+        }
+        if from == plane::FROM_CORE
+            && (flags & plane::P_CHANNEL != 0
+                || s.channel.negotiating() && flags & plane::P_TIMER != 0)
+            && s.task
+                .as_ref()
+                .is_some_and(|t| t.live && !t.may_send(s.callback_mono_ns))
+        {
+            return self.task_send_stopped(s, out);
+        }
+        let held = s.channel != Channel::None;
+        match from {
+            plane::FROM_UPSTREAM
+                if s.task
+                    .as_ref()
+                    .is_some_and(|t| t.live && !t.may_send(s.callback_mono_ns)) =>
+            {
+                self.task_send_stopped(s, out)
+            }
+            plane::FROM_UPSTREAM => self.piece_from_upstream(h, s, exchange, flags, bytes, out),
+            plane::FROM_CORE if flags & plane::P_CHANNEL != 0 && exchange != 1 => Ok(()),
+            plane::FROM_CORE => {
+                let responded = s.responded;
+                match s.channel {
+                    channel
+                        if exchange == 1
+                            && flags & plane::P_ERROR != 0
+                            && channel != Channel::None =>
+                    {
+                        self.channel_error(h, s, out)?;
+                    }
+                    Channel::Greeting(_) if flags & plane::P_TIMER != 0 => {
+                        let now = h.mono_ns();
+                        if s.greeting_expired(now) {
+                            self.channel_failed(
+                                s,
+                                out,
+                                "the member did not complete MCP negotiation before its deadline",
+                            )?;
+                        } else if s.channel_runner_live()
+                            && s.runner_due.is_some_and(|due| now >= due)
+                        {
+                            s.runner_due = None;
+                            wire::wake_at(out, s.child_deadline.unwrap_or(now))?;
+                            self.task_tick(h, s, out)?;
+                        } else {
+                            wire::wake_at(out, s.greeting_wake(now))?;
+                        }
+                    }
+                    Channel::Publishing(revision) if flags & plane::P_TIMER != 0 => {
+                        s.child_revision = Some(revision);
+                        s.channel_revision = revision;
+                        self.channel_negotiated(h, s, out)?;
+                        if let Some(due) = s.runner_due.filter(|_| s.channel_runner_live()) {
+                            wire::wake_at(out, due)?;
+                        }
+                    }
+                    _ => self.piece_from_core(h, s, flags, bytes, out)?,
+                }
+                if !responded && s.responded && s.waiting == 0 {
+                    s.touch_session(out);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }?;
+        if held
+            && !s.child_finished
+            && !s.task.as_ref().is_some_and(|t| t.runner)
+            && (s
+                .probe
+                .as_ref()
+                .is_some_and(|probe| probe.outcome.is_some())
+                || s.responded && s.stage == Stage::Answered)
+        {
+            s.finish(out)?;
+        }
+        Ok(())
     }
 
     fn end(&self, _h: &Host, mut s: Call, out: &mut Out<'_>) -> Result<(), Fail> {
@@ -1069,6 +1667,9 @@ impl Plane for Mcp {
         out.put_fact(plane::F_PROBE_OK, u64::from(outcome.seen().is_some()))?;
         if let (true, Some(observation)) = (probe.sight, outcome.seen()) {
             if let Some(catalogue) = admin::sight_catalogue(observation) {
+                if let Some(fresh) = self.freshness.get(&probe.name) {
+                    let _ = fresh.invalidate();
+                }
                 wire::sight(
                     out,
                     &probe.name,
@@ -1098,7 +1699,11 @@ impl Plane for Mcp {
         else {
             return Err(refuse("this request holds no call to rewrite"));
         };
-        if admitted.relay.is_some() || !admitted.entry.ask_caller.is_empty() {
+        if admitted.relay.is_some()
+            || !admitted.entry.ask_caller.is_empty()
+            || admitted.operator_answers.is_some()
+            || admitted.roots_epoch.is_some()
+        {
             return Err(refuse("a call in an ask exchange is not rewritten"));
         }
         let Some(rewritten) = crate::call::rewritten(params, conversation.get()) else {
@@ -1133,7 +1738,7 @@ impl Plane for Mcp {
         };
         let mut proceed = |_: &ToolEntry, _: &str| AskDecision::Proceed;
         let admission = admit_trusted(
-            &self.catalogue,
+            |name| self.projected_tool(s, name),
             id,
             Some(&rewritten),
             &header,
@@ -1159,7 +1764,6 @@ impl Plane for Mcp {
         let member = target.upstream.get();
         let mut call = Call::new(false, crate::cold::text(crate::ask::UNGOVERNED));
         call.wall_ns = h.now_ns();
-        call.now = call.wall_ns / 1_000_000_000;
         call.probe = Some(ProbeJob {
             name: crate::cold::text(member),
             sight: target.flags & plane::TGT_SIGHT != 0,
@@ -1181,11 +1785,20 @@ impl Plane for Mcp {
 
     fn channel(
         &self,
-        _h: &Host,
+        h: &Host,
         s: &mut Call,
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return Err(Fail::refused_because(
+                refused::R_INVALID,
+                "task no longer owns the run",
+            ));
+        }
         selected_channel(&self.section, s, target, out)
     }
 
@@ -1349,7 +1962,7 @@ fn progress_to(s: &Call) -> Option<crate::call::ProgressTo> {
         if !ses.serving() || s.output {
             return None;
         }
-        if ses.mailbox() {
+        if ses.delivers_to_mailbox() {
             return Some(crate::call::ProgressTo::Mailbox);
         }
     }
@@ -1434,6 +2047,7 @@ fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
         return Ok(());
     };
+    s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
     let mut begun = s.progress.streaming();
     crate::call::progress_frames_bounded(&s.raw, &mut s.progress, caller, to, &mut |frame| {
         write_progress(out, to, &mut begun, s.ses.as_mut(), &mut s.scratch, frame)
@@ -1453,6 +2067,7 @@ fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), 
     let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
         return Ok(());
     };
+    s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
     let mut begun = s.progress.streaming();
     if s.output {
         return refuse_unscreened(s, out);
@@ -1570,16 +2185,7 @@ impl Mcp {
                 call.stage = Stage::Answered;
                 call.responded = true;
                 if *announces_roots {
-                    // The caller's roots moved: a fresh epoch, so every ask sealed under the old one is stale.
-                    let epoch =
-                        crate::roots::moved(h.random::<8>().map_err(|_| Fail::unsupported())?);
-                    wire::store_caller(
-                        out,
-                        &mut call.scratch,
-                        crate::roots::KEY,
-                        &epoch,
-                        crate::roots::TTL_S,
-                    )?;
+                    call.rotate_roots(h, out)?;
                 }
                 if line {
                     wire::respond_line(out, &[])?;
@@ -1592,8 +2198,12 @@ impl Mcp {
         }
         call.params = message.and_then(|m| m.at("/params"));
         call.disposition = Some(disposition);
-        if call.project {
-            self.project(call, out)?;
+        // HTTP session arrivals already supplied the projection during the request callback.
+        if call.project
+            && call.ses.is_none()
+            && matches!(&call.disposition, Some(Disposition::Request { row, .. }) if row.op == OP_TOOL_CALL)
+        {
+            Self::project(call.params.as_ref(), out)?;
         }
         self.gather(h, call, out)?;
         Ok(())
@@ -1738,6 +2348,7 @@ impl Mcp {
         for (name, value) in &list.headers {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
+        s.http_sent = Some(emitted_id(&list.body)?);
         out.put(tag::UP_BODY, &list.body)?;
         s.template = Some(crate::call::OutboundCall {
             verb: "POST",
@@ -1749,21 +2360,49 @@ impl Mcp {
     }
 
     /// A listing's member named a next page: ask for it on the next exchange (HTTP, `UP_NEW`), or as the next
-    /// message on its channel (stdio, id `<slot>.<page>`, whose slot `demux` reads).
-    fn listing_next(&self, s: &mut Call, cursor: &str, out: &mut Out<'_>) -> Result<(), Fail> {
+    /// message on its channel (stdio, whose ID carries the slot and operation ordinal).
+    fn listing_next(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        cursor: &str,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
         if s.channel != Channel::None {
-            let id = crate::cold::owned!("{}.{}", s.slot, s.pages.next_id());
+            let id = s.next_child_id()?;
             let mut page = crate::client::jsonrpc::OutboundRequest::default();
             crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor)
                 .map_err(unrepresentable)?;
-            return self.channel_write(out, &page.body, plane::MSG_TEXT | plane::MSG_ASK);
+            return self.channel_read_request(s, page.body, out);
         }
-        let id = s.pages.next_id();
+        Self::listing_http_page(s, cursor, || h.random::<16>().ok(), out)
+    }
+
+    fn listing_http_page(
+        s: &mut Call,
+        cursor: &str,
+        random: impl FnOnce() -> Option<[u8; 16]>,
+        out: &mut impl Writer,
+    ) -> Result<(), Fail> {
+        let negotiated = s.link.as_ref().is_some_and(crate::link::Link::held)
+            || s.ladder
+                .as_ref()
+                .is_some_and(|climb| climb.rung() == crate::ladder::Rung::Calling)
+            || (Self::looking(s) && s.kept.is_some());
+        let id = if negotiated {
+            s.http_ids.next("list", random)?
+        } else {
+            Raw::of(&s.pages.next_id())
+        };
         let mut page = crate::client::jsonrpc::OutboundRequest::default();
         crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor)
             .map_err(unrepresentable)?;
-        // A member listing's further page rides the session its climb negotiated; a look's is placed below.
-        if let Some(climb) = s.ladder.as_ref().filter(|_| !Self::looking(s)) {
+        // The negotiated dialect remains in force even if the member did not issue a session ID.
+        let climb = s
+            .ladder
+            .as_ref()
+            .filter(|climb| climb.rung() == crate::ladder::Rung::Calling);
+        if let Some(climb) = climb {
             page = climb.lower(page).map_err(unrepresentable)?;
         }
         // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
@@ -1781,20 +2420,22 @@ impl Mcp {
         // A look's page goes where its first page came to: on the `2024-11-05` stream the look holds, or in the
         // member session it opened (or rode); otherwise stateless, as it was asked.
         // A stream that ended while held carries nothing more: the page goes stateless, read as the first was.
-        let lowered = if !Self::looking(s) {
-            None
-        } else if let Some(link) = s.link.as_mut() {
-            let carried = link.carry(&page, true).map_err(unrepresentable)?;
+        let lowered = if let Some(link) = s.link.as_mut() {
+            let carried = link
+                .carry(&page, true, first + s.pages.read())
+                .map_err(unrepresentable)?;
             if carried.is_none() {
                 s.link = None;
             }
             carried
-        } else {
+        } else if climb.is_none() && Self::looking(s) {
             s.kept
                 .as_ref()
                 .map(|(revision, session)| crate::ladder::in_session(&page, *revision, session))
                 .transpose()
                 .map_err(unrepresentable)?
+        } else {
+            None
         };
         let page = lowered.as_ref().unwrap_or(&page);
         out.put_text(generic::H_METHOD, page.verb)?;
@@ -1805,20 +2446,21 @@ impl Mcp {
         for (name, value) in &page.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
+        s.http_sent = Some(emitted_id(&page.body)?);
         out.put(tag::UP_BODY, &page.body)?;
         s.raw.clear();
         s.failed = false;
         Ok(())
     }
 
-    /// The id the page in flight was asked under: on a channel `<slot>.<page>`, over HTTP the page number.
-    fn listing_sent_id(s: &Call) -> Raw {
-        let page = s.pages.next_id();
+    /// The exact emitted operation ID for the selected carrier.
+    fn sent_operation_id(s: &Call) -> Result<&Raw, Fail> {
         if s.channel != Channel::None {
-            Raw::of(&crate::cold::owned!("{}.{page}", s.slot))
+            s.child_expected.as_ref()
         } else {
-            Raw::of(&page)
+            s.http_sent.as_ref()
         }
+        .ok_or_else(Fail::unsupported)
     }
 
     /// One page of a listing answered: the next asked for, or the listing's outcome.
@@ -1831,9 +2473,9 @@ impl Mcp {
         sse: bool,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let sent = Self::listing_sent_id(s);
+        let sent = Self::sent_operation_id(s)?.clone();
         match s.pages.take(status, raw, sse, &sent) {
-            admin::Page::More(cursor) => self.listing_next(s, &cursor, out),
+            admin::Page::More(cursor) => self.listing_next(h, s, &cursor, out),
             admin::Page::Done(sighting) => self.listing_finish(h, s, sighting, out),
         }
     }
@@ -1849,6 +2491,13 @@ impl Mcp {
         // A look's session stays with the call it serves (the call follows in it); a member listing's is
         // released before its sighting is published.
         let looking = Self::looking(s);
+        if !looking {
+            if let Some(link) = s.link.as_mut().filter(|link| link.held()) {
+                wire::up_cut(out)?;
+                link.release();
+                return self.listing_done(s, sighting, out);
+            }
+        }
         if let Some(climb) = s
             .ladder
             .as_mut()
@@ -1866,22 +2515,31 @@ impl Mcp {
         }
     }
 
-    /// The member's channel is attached: send the listing, its id `<slot>.1` (the id `demux` reads the slot from).
+    /// The member's channel is attached: send the listing, its next attachment-local ID.
     fn channel_listing(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list_id(&mut list, "", &listing_channel_id(s.slot), None)
-            .map_err(unrepresentable)?;
-        s.channel = Channel::Calling;
-        out.put_pod_tail(
-            tag::EX_MSG,
-            &ExMsg {
-                exchange: 1,
-                flags: plane::MSG_TEXT | plane::MSG_ASK,
-                stream: 0,
-            },
-            &list.body,
-        )?;
-        Ok(())
+        let id = s.next_child_id()?;
+        crate::client::jsonrpc::tools_list_id(&mut list, "", &id, None).map_err(unrepresentable)?;
+        s.channel = Channel::Listing;
+        self.channel_read_request(s, list.body, out)
+    }
+
+    fn channel_read_request(
+        &self,
+        s: &mut Call,
+        body: Vec<u8>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(body) = s.child_revision.and_then(|revision| {
+            greeting::request_body(revision, body, s.child_capabilities.as_ref()?)
+        }) else {
+            return self.channel_failed(
+                s,
+                out,
+                "the member's negotiated revision cannot carry this read",
+            );
+        };
+        self.channel_write(out, &body, plane::MSG_TEXT | plane::MSG_ASK)
     }
 
     /// The member's HTTP answer to the listing, piece by piece: no attempt verdict is given (a failed contact is
@@ -1903,7 +2561,7 @@ impl Mcp {
         // Only a list that was answered and cannot be sighted is the look's own refusal.
         let looking = Self::looking(s);
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, retry_after) = read_head(bytes);
+            let (status, content_type, retry_after) = read_head(bytes, s.wall_ns);
             let Some(status) = status else {
                 s.failed = true;
                 if looking {
@@ -1989,15 +2647,21 @@ impl Mcp {
                     .is_some_and(|job| job.verb == Verb::Connect)
                 && s.pages.read() == 0
                 && crate::ladder::listed(status, &raw, sse);
-            if s.ladder.is_none() && (crate::ladder::begins(status, &raw) || discover) {
-                if let Some(template) = s.template.take() {
+            if s.ladder.is_none()
+                && s.pages.read() == 0
+                && (crate::ladder::begins_on(status, &raw, sse, Self::sent_operation_id(s)?)
+                    || discover)
+            {
+                if let Some(mut template) = s.template.take() {
+                    let id = s.http_ids.next("list", || h.random::<16>().ok())?;
+                    template.bind_member_id(&id).ok_or_else(Fail::unsupported)?;
                     let (climb, initialize) = crate::ladder::Ladder::start(
                         template,
                         crate::ladder::Answer { status, raw, sse },
                     )
                     .map_err(unrepresentable)?;
                     s.ladder = Some(climb);
-                    return Self::send_rung(s, &initialize, out);
+                    return self.send_rung(h, s, &initialize, out);
                 }
             }
             return self.listing_page(h, s, status, &raw, sse, out);
@@ -2013,6 +2677,9 @@ impl Mcp {
         sighting: Sighting,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.channel == Channel::Listing {
+            s.channel = Channel::Idle;
+        }
         if Self::looking(s) {
             return self.look_listed(s, &sighting, out);
         }
@@ -2025,6 +2692,9 @@ impl Mcp {
         };
         let sighting = match sighting.seen().map(|o| (o, admin::sight_catalogue(o))) {
             Some((observation, Some(catalogue))) => {
+                if let Some(fresh) = self.freshness.get(&job.name) {
+                    let _ = fresh.invalidate();
+                }
                 wire::sight(out, &job.name, &catalogue, admin::sight_items(observation))?;
                 sighting
             }
@@ -2069,21 +2739,24 @@ impl Mcp {
     /// whose `UP_NEW` the caller stated first.
     fn send_call(
         &self,
+        h: &Host,
         s: &mut Call,
         admitted: &AdmittedCall,
-        member: &str,
         def: &McpServerDefCfg,
-        template: crate::call::OutboundCall,
+        mut template: crate::call::OutboundCall,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
-        // A look that held the member's `2024-11-05` stream: the call rides it, its answer read from the stream.
-        // A session this caller's last call to the member (or the look) opened and kept: the call goes out in
-        // it at once. Otherwise the template itself is what is sent: it is read here, not copied.
+        let member = &*admitted.entry.server;
+        let warm = s.kept.as_ref().filter(|_| admitted.relay.is_none());
+        let held = s.link.as_ref().is_some_and(crate::link::Link::held);
+        if held || warm.is_some() || s.idless_revision.is_some() {
+            let id = s.http_ids.next("call", || h.random::<16>().ok())?;
+            template.bind_member_id(&id).ok_or_else(Fail::unsupported)?;
+        }
         let carried = s
             .link
             .as_mut()
-            .map(|link| link.carry(&template, false))
+            .map(|link| link.carry(&template, false, 0))
             .transpose()
             .map_err(unrepresentable)?
             .flatten();
@@ -2091,17 +2764,17 @@ impl Mcp {
         let call = if let Some(carried) = carried {
             lowered = carried;
             &lowered
-        } else if let Some((revision, session)) = s.kept.clone().filter(|_| continuation.is_none())
-        {
+        } else if let Some((revision, session)) = warm {
             let (climb, resumed) =
-                crate::ladder::Ladder::resume(template.clone(), revision, session)
+                crate::ladder::Ladder::resume(template, *revision, session.clone())
                     .map_err(unrepresentable)?;
             s.ladder = Some(climb);
             lowered = resumed;
             &lowered
         } else {
-            &template
+            s.template.insert(template)
         };
+        s.http_sent = Some(emitted_id(&call.body)?);
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
         // The scope this call asks the member's token for (round 22): derived, never configured.
@@ -2122,10 +2795,9 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &call.body)?;
+        s.operation_sent = true;
         s.progress.sent_http(call, s.revision);
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
-        // A member that refuses the stateless revision is climbed to with this request as the template.
-        s.template = Some(template);
         Ok(())
     }
 
@@ -2141,34 +2813,38 @@ impl Mcp {
     /// registration's.
     fn look_upstream(
         &self,
+        h: &Host,
         s: &mut Call,
         admitted: &AdmittedCall,
-        member: &str,
         def: &McpServerDefCfg,
         url: &str,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let member = &*admitted.entry.server;
+        let id = if s.kept.is_some() {
+            s.http_ids.next("list", || h.random::<16>().ok())?
+        } else {
+            Raw::of(&admin::LISTING_ID)
+        };
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut list, url, admin::LISTING_ID, None)
+        crate::client::jsonrpc::tools_list_id(&mut list, url, &id, None)
             .map_err(unrepresentable)?;
         let template = crate::ladder::posted(list);
-        // The listing rides the member's session as the call would: in the session this caller's last call
-        // kept, or stateless first, climbing the ladder (or opening the `2024-11-05` link) when the member
-        // refuses it. The call itself follows in whatever session the look comes to.
         s.ladder = None;
         s.link = None;
         let lowered;
         let list = match s.kept.as_ref() {
             Some((revision, session)) => {
                 let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template.clone(), *revision, session.clone())
+                    crate::ladder::Ladder::resume(template, *revision, session.clone())
                         .map_err(unrepresentable)?;
                 s.ladder = Some(climb);
                 lowered = resumed;
                 &lowered
             }
-            None => &template,
+            None => s.template.insert(template),
         };
+        s.http_sent = Some(emitted_id(&list.body)?);
         out.put_text(generic::H_METHOD, list.verb)?;
         out.put_text(generic::H_PATH, &list.target)?;
         s.pages = admin::Pages::default();
@@ -2191,8 +2867,6 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &list.body)?;
-        // A member that refuses the stateless listing is climbed to with the listing as the template.
-        s.template = Some(template);
         Ok(())
     }
 
@@ -2211,6 +2885,11 @@ impl Mcp {
         let Some(look) = s.look.as_mut() else {
             return Ok(());
         };
+        look.observation = self
+            .freshness
+            .get(&look.server)
+            .and_then(super::Freshness::invalidate);
+        s.checked_digest = None;
         let why = match sighting.seen().map(|o| (o, admin::sight_catalogue(o))) {
             Some((observation, Some(catalogue))) => {
                 wire::sight(
@@ -2219,9 +2898,18 @@ impl Mcp {
                     &catalogue,
                     admin::sight_items(observation),
                 )?;
-                wire::trust_serves(out, LOOK_CHECK, &look.server, &look.tool)?;
-                look.step = LookStep::Judging;
-                return Ok(());
+                if let Some(digest) = observation
+                    .capabilities
+                    .get(&look.tool)
+                    .and_then(|text| admin::digest_bytes(text))
+                {
+                    s.look_check = s.look_check.checked_add(1).ok_or_else(Fail::unsupported)?;
+                    s.checked_digest = Some(digest);
+                    wire::trust_serves(out, s.look_check, &look.server, &look.tool, Some(&digest))?;
+                    look.step = LookStep::Judging;
+                    return Ok(());
+                }
+                crate::cold::owned!("the called tool was absent from the completed live listing")
             }
             Some((_, None)) => crate::cold::owned!("a tool digest is not a sha256 digest"),
             None => match sighting {
@@ -2231,7 +2919,7 @@ impl Mcp {
         };
         look.step = LookStep::Done;
         let (refusal, line) = crate::call::look_failed(&admitted, &why);
-        self.look_refused(s, &refusal, line.as_ref(), out)
+        self.refuse_before_dispatch(s, &refusal, line.as_ref(), out)
     }
 
     /// The trust book's word on the tool a look just sighted: only `DISTRUST_NONE` sends the call, on
@@ -2243,6 +2931,13 @@ impl Mcp {
         verdict: u32,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return self.task_send_stopped(s, out);
+        }
+
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
@@ -2250,7 +2945,7 @@ impl Mcp {
             if let Some(look) = s.look.as_mut() {
                 look.step = LookStep::Done;
             }
-            return self.look_refused(s, &refusal, line.as_ref(), out);
+            return self.refuse_before_dispatch(s, &refusal, line.as_ref(), out);
         }
         // A stdio member's look read its list on the call's own channel: the call follows on that channel.
         if s.channel != Channel::None {
@@ -2275,16 +2970,26 @@ impl Mcp {
                 &admitted,
                 "the request could not be built for this member",
             );
-            return self.look_refused(s, &refusal, line.as_ref(), out);
+            return self.refuse_before_dispatch(s, &refusal, line.as_ref(), out);
         };
         if let Some(look) = s.look.as_mut() {
             look.step = LookStep::Passed;
-            // The book served the tool on the server's live tool list: later calls reuse this verification
-            // while it is younger than the server's `verify_ttl`.
-            if let Some(fresh) = self.freshness.get(&look.server) {
-                fresh.passed(look.at);
+            // Only the latest completed observation may supply the approved digest to later calls.
+            if let (Some(fresh), Some(observation), Some(digest)) = (
+                self.freshness.get(&look.server),
+                look.observation,
+                s.checked_digest,
+            ) {
+                fresh.passed(observation, &look.tool, digest, look.at);
             }
         }
+        let idless = s
+            .ladder
+            .as_ref()
+            .filter(|_| admitted.relay.is_none())
+            .and_then(|climb| Some((climb.operation_revision()?, climb.lower_idless(&template)?)));
+        s.idless_revision = idless.as_ref().map(|(revision, _)| *revision);
+        let template = idless.map_or(template, |(_, call)| call);
         // The listing's exchanges are over: the call's own answer is read afresh. The look's ladder has done
         // its work (the session it came to is `kept`); only a `2024-11-05` stream it still holds goes on, for
         // the call to ride.
@@ -2296,6 +3001,12 @@ impl Mcp {
         s.status = 0;
         s.sse = false;
         s.failed = false;
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return self.task_send_stopped(s, out);
+        }
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
@@ -2305,11 +3016,11 @@ impl Mcp {
                 _r: 0,
             },
         )?;
-        self.send_call(s, &admitted, &member, def, template, out)
+        self.send_call(h, s, &admitted, def, template, out)
     }
 
-    /// A call a look refused: its call-log line, then the refusal (a task this session runs ends `failed`).
-    fn look_refused(
+    /// Record a refusal before tool dispatch. A runner settles the task as failed.
+    fn refuse_before_dispatch(
         &self,
         s: &mut Call,
         refusal: &Refusal,
@@ -2340,14 +3051,8 @@ impl Mcp {
     }
 
     /// The projection a hook screens a `tools/call` on: size facts and the conversation (`RQ_PROJECT`).
-    fn project(&self, call: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(Disposition::Request { row, .. }) = &call.disposition else {
-            return Ok(());
-        };
-        if row.op != OP_TOOL_CALL {
-            return Ok(());
-        }
-        let Some(params) = call.params.as_ref() else {
+    fn project(params: Option<&Raw>, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(params) = params else {
             return Ok(());
         };
         projection::project(params, |p, conversation| -> Result<(), Fail> {
@@ -2361,16 +3066,17 @@ impl Mcp {
             out.put(generic::CONVERSATION, conversation)?;
             Ok(())
         })
-        .unwrap_or(Ok(()))
+        .map(|_| ())
     }
 
     /// State what core must answer before the request can be: grants, trust, a presented ask state.
     pub(crate) fn gather(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        call.roots_epoch = RootsEpoch::Missing;
         let Some(Disposition::Request { row, id }) = call.disposition.clone() else {
             return Ok(());
         };
         if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
-            return self.task_gather(call, out, row.op, &id);
+            return self.task_gather(h, call, out, row.op, &id);
         }
         if row.op == OP_RESOURCE_READ && self.apps_on() {
             let uri = call
@@ -2381,12 +3087,16 @@ impl Mcp {
             if let Some((uri, key)) =
                 uri.and_then(|u| crate::apps_flow::record_key(&u).map(|k| (u, k)))
             {
+                if call.apps_session.is_none() {
+                    return Self::apps_refused(call, out, "Unknown session UI resource.");
+                }
                 return self.apps_gather(call, out, key, uri);
             }
         }
         call.stage = Stage::Gathering;
         if row.op == OP_TOOL_CALL {
-            if let Some(entry) = called_entry(self, call.params.as_ref()) {
+            let name = call.params.as_ref().and_then(|p| p.text_at("/name"));
+            if let Some(entry) = name.and_then(|name| self.projected_tool(call, &name)) {
                 call.ask_grant(out, SCOPE, &entry.server)?;
                 call.ask_grant(out, SCOPE_TOOL, &entry.namespaced)?;
                 // A member bound to the token exchange states the scope its caller may reach: every tool
@@ -2400,12 +3110,28 @@ impl Mcp {
                     call.ask_grant(out, SCOPE_TOOL, crate::tool_scope::ALL_ITEMS)?;
                 }
                 let check = u32::try_from(call.trusts.len()).map_err(|_| Fail::unsupported())?;
-                wire::trust_serves(out, check, &entry.server, &entry.tool)?;
+                call.checked_digest = self
+                    .freshness
+                    .get(&*entry.server)
+                    .and_then(|fresh| fresh.digest(&entry.tool, call.wall_ns));
+                wire::trust_serves(
+                    out,
+                    check,
+                    &entry.server,
+                    &entry.tool,
+                    call.checked_digest.as_ref(),
+                )?;
                 call.trusts
                     .push((entry.server.to_string(), entry.tool.clone()));
                 call.waiting |= wait::TRUST;
                 // The session this caller's last call to the member opened and kept, if it kept one.
-                wire::lookup_caller(out, &crate::ladder::kept_key(&entry.server))?;
+                let key = crate::ladder::kept_key(&entry.server);
+                wire::lookup_caller(out, &key)?;
+                call.kept_cache = Some(crate::ladder::KeptCache {
+                    key,
+                    previous: None,
+                });
+                call.kept = None;
                 call.waiting |= wait::LOOKUP;
             }
             // The epoch an ask state is sealed under, and a presented one is judged against.
@@ -2421,7 +3147,7 @@ impl Mcp {
                 call.waiting |= wait::LOOKUP;
             }
         } else {
-            for (kind, name) in self.catalogue.grants() {
+            for (kind, name) in self.catalogue.grant_names() {
                 call.ask_grant(out, kind, name)?;
             }
             // A prompt may ask its caller first, as a tool may: the roots epoch its ask is sealed under, and the
@@ -2456,13 +3182,67 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        flags: u32,
+        mut flags: u32,
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // A held stream, an HTTP subscription or a line subscription's watcher: its own timer, announcements
-        // and re-asked grants.
-        if s.hold.is_some() || s.listen.is_some() || s.watch.is_some() {
+        // A held stream owns its retention receipt and any coalesced core answers.
+        if s.hold.is_some() {
+            return self.stream_piece(h, s, flags, bytes, out);
+        }
+        let mut committed = None;
+        if flags & plane::P_COMMITTED != 0 {
+            let batch = read_committed(bytes);
+            committed = batch.awaited;
+            if let Some(applied) = batch.heartbeat {
+                self.task_heartbeat(h, s, out, applied)?;
+            }
+            if batch.maintenance_only() {
+                flags &= !plane::P_COMMITTED;
+                if flags == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        if flags & plane::P_COMMITTED != 0 {
+            if let Some(pending) = s.publication.take() {
+                s.waiting &= !wait::COMMIT;
+                let why = match committed.filter(|done| done.status == 0) {
+                    Some(done) if done.outcome == commit::APPLIED => {
+                        if pending.expires_at > s.wall_ns / 1_000_000_000 {
+                            return self.published(h, s, out, pending.action);
+                        }
+                        Rejected::Expired
+                    }
+                    Some(done)
+                        if done.outcome == commit::CONFLICT
+                            && done.failed == 0
+                            && pending.previous =>
+                    {
+                        Rejected::AlreadySpent
+                    }
+                    Some(done)
+                        if done.outcome == commit::CONFLICT
+                            && pending.bound
+                            && done.failed == u32::from(pending.previous) =>
+                    {
+                        Rejected::StaleRoots
+                    }
+                    _ => Rejected::Unavailable,
+                };
+                let refusal = ask_refusal_for(s, why);
+                return s.refuse(out, &refusal);
+            }
+        }
+        if s.stage == Stage::AppsDone {
+            return Ok(());
+        }
+        if s.apps.is_some() && flags & plane::P_CLIENT_GONE != 0 {
+            s.close_apps();
+            return Ok(());
+        }
+        // HTTP and line subscriptions handle their own timer, announcements and re-asked grants.
+        if s.listen.is_some() || s.watch.is_some() {
             streams::absorb(s, bytes);
             if flags & plane::P_ENTITLE != 0 {
                 s.waiting &= !wait::ENTITLE;
@@ -2472,26 +3252,31 @@ impl Mcp {
             }
             return if s.listen.is_some() {
                 self.listen_piece(h, s, flags, bytes, out)
-            } else if s.watch.is_some() {
-                self.watch_piece(h, s, flags, out)
             } else {
-                self.stream_piece(h, s, flags, bytes, out)
+                self.watch_piece(h, s, flags, out)
             };
         }
-        // The trust book's word on the tool a look just sighted.
-        if flags & plane::P_TRUST != 0
-            && s.look
-                .as_ref()
-                .is_some_and(|look| look.step == LookStep::Judging)
-        {
-            if let Some((verdict, _)) = admin::read_state(bytes, LOOK_CHECK) {
-                return self.look_judged(h, s, verdict, out);
-            }
-        }
         if s.stage == Stage::Session {
-            return self.session_core(h, s, flags, bytes, out);
+            return self.session_core(
+                h,
+                s,
+                flags,
+                committed
+                    .filter(|done| done.status == 0)
+                    .map(|done| done.outcome),
+                bytes,
+                out,
+            );
         }
         if flags & plane::P_EXHAUSTED != 0 {
+            if s.admitted.is_some() || s.apps_read() {
+                if let Some(refusal) = crate::connect::required(bytes) {
+                    return self.connection_required(h, s, refusal.url, out);
+                }
+            }
+            if let Some(look) = s.look.as_mut() {
+                look.step = LookStep::Done;
+            }
             let server = s
                 .admitted
                 .as_ref()
@@ -2503,28 +3288,34 @@ impl Mcp {
             let refusal = crate::call::exhausted(bytes, server.as_deref(), id);
             return s.refuse(out, &refusal);
         }
+        // A verification answer belongs to one session-wide check and one active look. Obsolete
+        // answers must not complete the ordinary trust read of a subsequent task admission.
+        if flags & plane::P_TRUST != 0 && s.look_check > LOOK_CHECK_BASE {
+            if !s.failed
+                && s.look
+                    .as_ref()
+                    .is_some_and(|look| look.step == LookStep::Judging)
+            {
+                if let Some((verdict, _)) = admin::read_state(bytes, s.look_check) {
+                    return self.look_judged(h, s, verdict, out);
+                }
+            }
+            // This session requests its called tool's ordinary admission at check zero.
+            if admin::read_state(bytes, 0).is_none() {
+                flags &= !plane::P_TRUST;
+                if flags == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        if s.apps.is_some() {
+            return self.apps_core(h, s, flags, bytes, out);
+        }
         if flags & plane::P_CHANNEL != 0 {
             return self.channel_attached(h, s, bytes, out);
         }
-        if flags & plane::P_CLIENT_GONE != 0 {
-            // The caller that continues a relayed exchange went away: nobody is left to answer.
-            return if s.awaiting.is_some() {
-                s.awaiting = None;
-                wire::finish(out)
-            } else {
-                Ok(())
-            };
-        }
-        if flags & plane::P_SIGNAL != 0 {
-            // With P_TEXT it is a member's broadcast, for listening sessions (none here); otherwise the key.
-            return if flags & plane::P_TEXT == 0 {
-                self.signalled(h, s, bytes, out)
-            } else {
-                Ok(())
-            };
-        }
-        if s.awaiting.is_some() && flags & plane::P_LOOKUP != 0 {
-            return self.awaited(s, bytes, out);
+        if flags & (plane::P_CLIENT_GONE | plane::P_SIGNAL) != 0 {
+            return Ok(());
         }
         if flags & plane::P_ENTITLE != 0 {
             s.waiting &= !wait::ENTITLE;
@@ -2543,47 +3334,54 @@ impl Mcp {
         }
         streams::absorb(s, bytes);
         let mut miss_lookup = flags & plane::P_LOOKUP != 0;
-        let mut committed: Option<bool> = None;
-        for rec in Records::new(bytes).flatten() {
+        for item in Records::new(bytes) {
+            let Ok(rec) = item else {
+                crate::task_flow::malformed_read(s);
+                continue;
+            };
             match rec.tag {
                 tag::LOOKUP_HIT => {
-                    if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
-                        if crate::task_flow::hit(s, &head, tail) {
-                            continue;
-                        }
-                        let value = usize::try_from(head.key_len)
-                            .ok()
-                            .and_then(|n| tail.get(n..));
-                        let key = usize::try_from(head.key_len)
-                            .ok()
-                            .and_then(|n| tail.get(..n));
-                        if key == Some(crate::roots::KEY.as_bytes()) {
-                            s.roots_epoch = value.map_or(0, crate::roots::epoch);
-                        } else if key.is_some_and(|k| k.starts_with(b"ups/")) {
-                            s.kept = value.and_then(crate::ladder::kept_of);
-                        } else if let (Some(value), Some(job)) = (
-                            value,
-                            s.apps.as_mut().filter(|j| key == Some(j.key.as_bytes())),
-                        ) {
-                            job.mapping = json::parse(value).ok();
-                        } else if let (Some(value), Some((id, _))) = (value, s.loaded.as_ref()) {
-                            if let Ok(state) = json::parse::<AskState>(value) {
-                                let id = id.clone();
-                                s.loaded = Some((id, state));
-                                miss_lookup = false;
-                            }
-                        }
+                    let Ok((head, tail)) = rec.pod_tail::<LookupHit>() else {
+                        crate::task_flow::malformed_read(s);
+                        continue;
+                    };
+                    if crate::task_flow::hit(s, &head, tail) {
+                        continue;
                     }
-                }
-                tag::COMMITTED => {
-                    if let Ok(done) = rec.pod::<CommittedRec>() {
-                        committed = Some(done.outcome == commit::APPLIED);
+                    let Some((key, value)) = usize::try_from(head.key_len)
+                        .ok()
+                        .and_then(|n| tail.split_at_checked(n))
+                    else {
+                        continue;
+                    };
+                    if key == crate::roots::KEY.as_bytes() {
+                        s.roots_epoch = RootsEpoch::read(value);
+                    } else if let Some(cache) = s
+                        .kept_cache
+                        .as_mut()
+                        .filter(|cache| key == cache.key.as_bytes())
+                    {
+                        let previous = cache.previous.get_or_insert_default();
+                        previous.clear();
+                        previous.extend_from_slice(value);
+                        s.kept = crate::ladder::kept_of(value);
+                    } else if let Some((id, _)) = s
+                        .loaded
+                        .as_ref()
+                        .filter(|(id, _)| key == ask_key(id).as_bytes())
+                    {
+                        if let Ok(state) = json::parse::<AskState>(value) {
+                            let id = id.clone();
+                            s.loaded = Some((id, state));
+                            miss_lookup = false;
+                        }
                     }
                 }
                 tag::JUDGE_ANS => {
                     if let Ok(ans) = rec.pod::<JudgeAns>() {
-                        if let Some(dest) =
-                            usize::try_from(ans.check).ok().and_then(|i| s.dests.get(i))
+                        if let Some(dest) = usize::try_from(ans.check)
+                            .ok()
+                            .and_then(|i| s.dests.get_index(i))
                         {
                             s.judged.insert(dest.clone(), u64::from(ans.verdict));
                         }
@@ -2607,16 +3405,27 @@ impl Mcp {
             // The state is unknown, spent or expired: no hit leaves the placeholder, which opens to nothing.
             s.loaded = s.loaded.take().map(|(id, _)| (id, placeholder_state()));
         }
+        let publishing_park = s
+            .task
+            .as_ref()
+            .is_some_and(crate::task_flow::TaskCall::publishing_park);
+        let task_outcome = committed
+            .filter(|done| {
+                done.status == 0
+                    && !(publishing_park && done.outcome == commit::CONFLICT && done.failed != 0)
+            })
+            .map(|done| done.outcome);
         // A task this session runs, its call out: the runner's clock, its read of the task, its settle.
         if s.task.as_ref().is_some_and(|t| t.live) {
+            if flags & plane::P_COMMITTED != 0 {
+                return self.task_settled(s, out, task_outcome);
+            }
             if flags & plane::P_TIMER != 0 {
+                s.runner_due = None;
                 return self.task_tick(h, s, out);
             }
             if flags & plane::P_LOOKUP != 0 {
                 return self.task_tick_read(h, s, out);
-            }
-            if flags & plane::P_COMMITTED != 0 {
-                return self.task_settled(s, out);
             }
             return Ok(());
         }
@@ -2625,29 +3434,23 @@ impl Mcp {
         }
         match s.stage {
             Stage::TaskRead => self.task_read_done(s, out),
-            Stage::TaskCommit => self.task_committed(h, s, committed, out),
+            Stage::TaskCommit => {
+                self.task_committed(h, s, task_outcome, committed.map(|done| done.failed), out)
+            }
             Stage::Gathering => self.evaluate(h, s, out),
-            Stage::Redeeming => {
-                if committed == Some(true) {
-                    self.judge_phase(h, s, out)
-                } else {
-                    // CONFLICT: spent by another call (or another replica) first.
-                    let refusal = ask_refusal_for(s, Rejected::AlreadySpent);
+            Stage::Redeeming {
+                prompt,
+                roots_bound,
+            } => match ask_redeemed(committed, roots_bound) {
+                Ok(()) if prompt => self.prompt_render(s, out),
+                Ok(()) => self.judge_phase(h, s, out),
+                Err(why) => {
+                    let refusal = ask_refusal_for(s, why);
                     s.refuse(out, &refusal)
                 }
-            }
-            Stage::PromptRedeeming => {
-                if committed == Some(true) {
-                    self.prompt_render(s, out)
-                } else {
-                    let refusal = ask_refusal_for(s, Rejected::AlreadySpent);
-                    s.refuse(out, &refusal)
-                }
-            }
+            },
             Stage::Judging => self.after_judge(h, s, out),
             Stage::Viewing => self.render_view(s, out),
-            Stage::AppsMap => self.apps_mapped(s, out),
-            Stage::AppsGrant => self.apps_granted(s, out),
             _ => Ok(()),
         }
     }
@@ -2655,6 +3458,23 @@ impl Mcp {
     /// Whether any member has the Apps gateway enabled (it is off unless an operator turns it on).
     fn apps_on(&self) -> bool {
         self.section.servers.values().any(|d| d.apps.enabled)
+    }
+
+    fn app_sees(&self, call: &Call, entry: &ToolEntry) -> bool {
+        self.section.servers.get(&*entry.server).is_some_and(|def| {
+            call.apps_scope(self.catalogue.generation())
+                .effective(&def.apps)
+                .enabled()
+        })
+    }
+
+    pub(crate) fn projected_tool<'a>(
+        &'a self,
+        call: &Call,
+        name: &str,
+    ) -> Option<&'a std::sync::Arc<ToolEntry>> {
+        self.catalogue
+            .tool_seen(name, |entry| self.app_sees(call, entry))
     }
 
     /// A `resources/read` of a published `ui://` URI: its mapping record is read back first.
@@ -2672,93 +3492,209 @@ impl Mcp {
             key,
             published,
             mapping: None,
+            pending: None,
+            sent: None,
+            cache: None,
         });
         Ok(())
     }
 
     /// The `ui://` read refused (`403`).
     fn apps_refused(s: &mut Call, out: &mut Out<'_>, why: &str) -> Result<(), Fail> {
+        Self::apps_error(s, out, 403, crate::codec::CODE_REFUSED, why)
+    }
+
+    fn apps_error(
+        s: &mut Call,
+        out: &mut Out<'_>,
+        status: u32,
+        code: i64,
+        why: &str,
+    ) -> Result<(), Fail> {
         let id = match &s.disposition {
             Some(Disposition::Request { id, .. }) => id.clone(),
             _ => Raw::null(),
         };
-        s.apps = None;
-        let refusal = crate::call::error(
-            403,
-            &id,
-            crate::codec::CODE_REFUSED,
-            crate::cold::owned!("{why}"),
-            None,
-        );
+        let refusal = crate::call::error(status, &id, code, crate::cold::owned!("{why}"), None);
         s.refuse(out, &refusal)
     }
 
-    /// The mapping record is read: a published URI of this catalogue names a tool the caller must be granted
-    /// and the trust book must still approve.
-    fn apps_mapped(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
+    /// The mapped tool must still be visible in this session and match the published identity.
+    fn apps_entry(&self, s: &Call) -> Option<&ToolEntry> {
+        let job = s.apps.as_ref()?;
+        let mapping = job.mapping.as_ref()?;
+        let scope = s.apps_scope(self.catalogue.generation());
+        let entry = self.catalogue.tool(&mapping.tool)?;
+        let def = self.section.servers.get(&*entry.server)?;
+        (entry.visible_to(|entry| self.app_sees(s, entry))
+            && scope.matches(&job.published, mapping, entry, &def.apps))
+        .then_some(entry.as_ref())
+    }
+
+    /// Ask core about just the mapped server, public tool, and underlying tool's trust verdict.
+    fn apps_check_access(&self, s: &mut Call, out: &mut Out<'_>, stage: Stage) -> Result<(), Fail> {
+        if s.apps
+            .as_ref()
+            .and_then(|job| job.mapping.as_ref())
+            .is_none()
+        {
             return Self::apps_refused(s, out, "Unknown session UI resource.");
-        };
-        let Some(entry) = self
-            .catalogue
-            .tool(&mapping.tool)
-            .filter(|e| *e.server == *mapping.server)
-        else {
-            return Self::apps_refused(
-                s,
-                out,
-                "UI resource is not currently authorized in this session.",
-            );
-        };
-        if mapping.generation != self.catalogue.generation() {
-            return Self::apps_refused(
-                s,
-                out,
-                "UI resource is not currently authorized in this session.",
-            );
         }
-        s.ask_grant(out, SCOPE, &mapping.server)?;
-        s.ask_grant(out, SCOPE_TOOL, &mapping.tool)?;
-        let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
-        wire::trust_serves(out, check, &entry.server, &entry.tool)?;
+        let Some(entry) = self.apps_entry(s) else {
+            return Self::apps_refused(
+                s,
+                out,
+                "UI resource is not currently authorized in this session.",
+            );
+        };
+        s.clear_access_checks();
+        let start = if stage == Stage::AppsRelease {
+            APPS_RELEASE_CHECK_START
+        } else {
+            0
+        };
+        let requested = (|| {
+            if stage == Stage::AppsGrant {
+                if let Some(def) = self
+                    .section
+                    .servers
+                    .get(&*entry.server)
+                    .filter(|def| !def.transport.is_some_and(ServerTransport::spawns_child))
+                {
+                    let generation = self.catalogue.generation();
+                    let effective = s.apps_scope(generation).effective(&def.apps);
+                    let key = crate::apps_flow::session_cache_key(
+                        generation,
+                        &entry.server,
+                        def.exchanges_token.then_some(entry.namespaced.as_ref()),
+                        &effective,
+                    );
+                    wire::lookup_caller(out, &key)?;
+                    if let Some(job) = s.apps.as_mut() {
+                        job.cache = Some(AppsSessionCache {
+                            key,
+                            observed: None,
+                        });
+                    }
+                    s.waiting |= wait::LOOKUP;
+                }
+            }
+            s.ask_grant_at(out, SCOPE, &entry.server, start)?;
+            s.ask_grant_at(out, SCOPE_TOOL, &entry.namespaced, start)?;
+            wire::trust_serves(out, start, &entry.server, &entry.tool, None)
+        })();
+        if let Err(error) = requested {
+            s.close_apps();
+            return Err(error);
+        }
         s.trusts
             .push((entry.server.to_string(), entry.tool.clone()));
         s.waiting |= wait::TRUST;
-        s.stage = Stage::AppsGrant;
+        s.stage = stage;
         Ok(())
     }
 
-    /// The grants and the trust verdict are in: the read goes to the member only if the caller declared the
-    /// extension, the member is enabled and the URI is one the operator approved.
-    fn apps_granted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
-            return Ok(());
+    /// The Apps read only consumes callback classes owed in its current stage.
+    fn apps_core(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if s.stage == Stage::AppsMap {
+            if flags & plane::P_LOOKUP == 0 {
+                return Ok(());
+            }
+            if let Some(job) = s.apps.as_mut() {
+                job.mapping =
+                    wire::lookup_value(bytes, &job.key).and_then(|value| json::parse(value).ok());
+            }
+            s.waiting &= !wait::LOOKUP;
+            return self.apps_check_access(s, out, Stage::AppsGrant);
+        }
+        let start = match s.stage {
+            Stage::AppsGrant => 0,
+            Stage::AppsRelease => APPS_RELEASE_CHECK_START,
+            _ => return Ok(()),
         };
-        let granted = |kind: &str, name: &str| granted(&s.entitled, kind, name);
-        let approved = self
-            .catalogue
-            .tool(&mapping.tool)
-            .and_then(|e| s.trusted.get(&e.key() as &dyn crate::catalogue::ToolPair))
-            == Some(&u64::from(plane::DISTRUST_NONE));
-        let enabled = self.section.servers.get(&mapping.server).is_some_and(|d| {
-            crate::apps_flow::profile_of(s.params.as_ref())
-                .effective(&d.apps)
-                .enabled()
-                && d.apps.resources.contains_key(&mapping.original)
+        let mut completed = 0;
+        if flags & plane::P_LOOKUP != 0 && s.waiting & wait::LOOKUP != 0 {
+            if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
+                if let Some(value) = wire::lookup_value(bytes, &cache.key) {
+                    s.kept = crate::ladder::kept_of(value);
+                    if s.kept.is_some() {
+                        cache.observed = Some(Vec::from(value));
+                    }
+                }
+            }
+            completed |= wait::LOOKUP;
+        }
+        if flags & plane::P_ENTITLE != 0 {
+            completed |= wait::ENTITLE;
+        }
+        if flags & plane::P_TRUST != 0 {
+            completed |= wait::TRUST;
+        }
+        completed &= s.waiting;
+        if completed == 0 {
+            return Ok(());
+        }
+        streams::absorb_access(s, bytes, start, completed);
+        s.waiting &= !completed;
+        if s.waiting == 0 {
+            return self.apps_granted(h, s, out);
+        }
+        Ok(())
+    }
+
+    /// Forward once at admission, or release a validated body once both fresh verdict classes arrive.
+    fn apps_granted(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let entry = self.apps_entry(s).filter(|entry| {
+            granted(&s.entitled, SCOPE, &entry.server)
+                && granted(&s.entitled, SCOPE_TOOL, &entry.namespaced)
+                && s.trusted
+                    .get(&entry.key() as &dyn crate::catalogue::ToolPair)
+                    == Some(&u64::from(plane::DISTRUST_NONE))
         });
-        if !granted(SCOPE, &mapping.server)
-            || !granted(SCOPE_TOOL, &mapping.tool)
-            || !approved
-            || !enabled
-        {
+        let Some(entry) = entry else {
             return Self::apps_refused(
                 s,
                 out,
                 "UI resource is not currently authorized in this session.",
             );
+        };
+        if s.stage == Stage::AppsRelease {
+            let Some((status, body)) = s.apps.as_mut().and_then(|job| job.pending.take()) else {
+                return Self::apps_refused(s, out, "UI resource read failed.");
+            };
+            if let (Some(cache), Some((revision, session))) = (
+                s.apps.as_mut().and_then(|job| job.cache.as_mut()),
+                s.ladder.as_ref().and_then(crate::ladder::Ladder::kept),
+            ) {
+                // Authorization covers sanitized errors and connection requests too. Only the
+                // locally validated resource result establishes this session as usable for reads.
+                if status != 200 || crate::codec::wire_json::member(&body, 0, "result").is_none() {
+                    return s.answer(out, status, &body);
+                }
+                let value = crate::ladder::kept_value(revision, session);
+                if crate::ladder::kept_of(&value).is_some() {
+                    cache.update(&mut s.scratch, out, Some(&value))?;
+                }
+            }
+            return s.answer(out, status, &body);
         }
-        wire::forward(out, &mapping.server, false)?;
-        s.stage = Stage::Forwarded;
+        if let Some(job) = s.apps.as_mut().filter(|job| job.cache.is_some()) {
+            let nonce = h.random::<16>().map_err(|_| Fail::unsupported())?;
+            job.sent = Some(Raw::of(&URL_SAFE_NO_PAD.encode(nonce)));
+        }
+        if let Err(error) = wire::forward(out, &entry.server, false) {
+            s.close_apps();
+            return Err(error);
+        }
+        s.stage = Stage::AppsForwarded;
+        s.touch_session(out);
         Ok(())
     }
 
@@ -2769,8 +3705,19 @@ impl Mcp {
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
-            return Ok(());
+        let Some(mapping) = s
+            .apps
+            .as_ref()
+            .and_then(|a| a.mapping.as_ref())
+            .filter(|_| s.stage == Stage::AppsForwarded)
+        else {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "this UI resource read is not awaiting an exchange",
+            );
         };
         let member = target.upstream.get();
         let def = member_def(self, member, target.base_path.get());
@@ -2783,36 +3730,79 @@ impl Mcp {
                 "not the member this UI resource is published for",
             );
         };
-        // A stdio member's UI resource is read on its channel, once attached (`channel_apps_read`).
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
-        let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Raw::null(),
+        let Some(id) = s.apps.as_ref().and_then(|job| job.sent.as_ref()) else {
+            return Err(Fail::unsupported());
         };
-        let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(&def.apps);
-        let request = crate::apps_flow::read_request(&url, &id, &mapping, &effective);
-        out.put_text(generic::H_METHOD, "POST")?;
-        out.put_text(generic::H_PATH, &crate::call::into_path(request.url))?;
-        for (name, value) in &request.headers {
+        let effective = s
+            .apps_scope(self.catalogue.generation())
+            .effective(&def.apps);
+        let request = crate::apps_flow::read_request(&url, id, mapping, &effective);
+        let template = crate::ladder::posted(request);
+        let resumed;
+        let call = if let Some((revision, session)) = s.kept.take() {
+            let (ladder, call) = crate::ladder::Ladder::resume(template, revision, session)
+                .map_err(unrepresentable)?;
+            s.ladder = Some(ladder);
+            resumed = call;
+            &resumed
+        } else {
+            s.template.insert(template)
+        };
+        out.put_text(generic::H_METHOD, call.verb)?;
+        out.put_text(generic::H_PATH, &call.target)?;
+        if def.exchanges_token {
+            out.put_text(tag::UP_SCOPE, &mapping.tool)?;
+            s.up_scope = Some(mapping.tool.clone());
+        }
+        for (name, value) in &call.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
-        out.put(tag::UP_BODY, &request.body)?;
+        out.put(tag::UP_BODY, &call.body)?;
+        s.stage = Stage::Forwarded;
         Ok(())
     }
 
-    /// The member's HTTP answer to the relayed read, piece by piece; its end judges and answers it.
+    /// The member's HTTP answer to the relayed read, piece by piece; its end validates it for release.
     fn apps_piece(
         &self,
+        h: &Host,
         s: &mut Call,
+        exchange: u32,
         flags: u32,
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         const FAILED: &str = "UI resource read failed.";
+        use crate::ladder::{exchange as rung, Rung};
+
+        let expected = match s
+            .ladder
+            .as_ref()
+            .map(|ladder| (ladder.rung(), ladder.resumed()))
+        {
+            None | Some((Rung::Calling, true)) => 0,
+            Some((Rung::Calling, false)) => rung::CALL,
+            Some((Rung::Initializing, _)) => rung::INITIALIZE,
+            Some((Rung::Initialized, _)) => rung::INITIALIZED,
+            Some((Rung::Closing, _)) => rung::CLOSE,
+            Some((Rung::Failed, _)) => return Ok(()),
+        };
+        if exchange != expected {
+            return Ok(());
+        }
+        if flags == plane::P_ERROR {
+            if let Some(refusal) = crate::connect::required(bytes) {
+                return self.connection_required(h, s, refusal.url, out);
+            }
+        }
+        if matches!(exchange, rung::INITIALIZE | rung::INITIALIZED | rung::CLOSE) {
+            return self.piece_from_rung(h, s, exchange, flags, bytes, out);
+        }
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, _) = read_head(bytes);
+            let (status, content_type, _) = read_head(bytes, s.wall_ns);
             s.status = status.unwrap_or(0);
             s.sse = content_type.starts_with("text/event-stream");
             return Ok(());
@@ -2839,30 +3829,11 @@ impl Mcp {
             return Ok(());
         }
         let raw = std::mem::take(&mut s.raw);
-        let sent = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Raw::null(),
-        };
-        self.apps_finish(s, &raw, &sent, out)
-    }
-
-    /// The member's channel is attached: the read of the UI resource, under `<slot>.1` (the id `demux` reads).
-    fn channel_apps_read(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(mapping) = s.apps.as_ref().and_then(|a| a.mapping.clone()) else {
-            return Ok(());
-        };
-        let Some(cfg) = self.section.servers.get(&mapping.server).map(|d| &d.apps) else {
-            return Self::apps_refused(s, out, "UI resource read failed.");
-        };
-        let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(cfg);
-        let request =
-            crate::apps_flow::read_request("", &listing_channel_id(s.slot), &mapping, &effective);
-        s.channel = Channel::Calling;
-        self.channel_write(out, &request.body, plane::MSG_TEXT | plane::MSG_ASK)
+        self.answered(h, s, exchange, raw, out)
     }
 
     /// The member's whole answer to the relayed read (`sent` = the id it was asked under): judged against the
-    /// approved policy and answered under the published URI, or refused.
+    /// approved policy and held under the published URI for the final access decision, or refused.
     fn apps_finish(
         &self,
         s: &mut Call,
@@ -2871,10 +3842,10 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         const FAILED: &str = "UI resource read failed.";
-        let Some(job) = s.apps.take() else {
+        let Some(job) = s.apps.as_ref() else {
             return Ok(());
         };
-        let (Some(mapping), true) = (job.mapping, (200..300).contains(&s.status)) else {
+        let (Some(mapping), true) = (job.mapping.as_ref(), (200..300).contains(&s.status)) else {
             return Self::apps_refused(s, out, FAILED);
         };
         let id = match &s.disposition {
@@ -2885,11 +3856,33 @@ impl Mcp {
             return Self::apps_refused(s, out, FAILED);
         };
         let read =
-            crate::apps_flow::finish_read_as(raw, s.sse, &sent, &id, &mapping, &job.published, cfg);
-        match read {
-            Ok(body) => s.answer(out, 200, &body),
-            Err(why) => Self::apps_refused(s, out, &why),
+            crate::apps_flow::finish_read_as(raw, s.sse, sent, &id, mapping, &job.published, cfg);
+        use crate::apps_flow::ReadError;
+        let why = match read {
+            Ok(body) => return self.apps_release(s, out, 200, body),
+            Err(ReadError::Policy(why)) => return Self::apps_refused(s, out, &why),
+            Err(ReadError::Upstream(code)) => {
+                crate::cold::owned!("The UI resource server returned JSON-RPC error {code}.")
+            }
+            Err(ReadError::Invalid) => {
+                crate::cold::text("The UI resource server returned an invalid response.")
+            }
+        };
+        let refusal = crate::call::error(502, &id, crate::codec::CODE_INTERNAL, why, None);
+        self.apps_release(s, out, refusal.status, refusal.body())
+    }
+
+    fn apps_release(
+        &self,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        status: u32,
+        body: Vec<u8>,
+    ) -> Result<(), Fail> {
+        if let Some(job) = s.apps.as_mut() {
+            job.pending = Some((status, body));
         }
+        self.apps_check_access(s, out, Stage::AppsRelease)
     }
 
     /// Write the mapping records a rewritten document needs, in the caller's scope.
@@ -2905,39 +3898,50 @@ impl Mcp {
         Ok(())
     }
 
-    /// A `tools/list` answer, with each Apps tool's metadata stated for this caller.
-    fn apps_listing(
-        &self,
-        s: &mut Call,
-        out: &mut Out<'_>,
-        status: u32,
-        body: &[u8],
-    ) -> Result<(), Fail> {
-        if status != 200 || !self.apps_on() {
-            return s.answer(out, status, body);
+    /// Project each visible tool while encoding the bounded response. A failed listing
+    /// cannot publish mappings accumulated by earlier entries.
+    fn apps_listing(&self, s: &mut Call, out: &mut Out<'_>, id: &Raw) -> Result<(), Fail> {
+        use crate::catalogue::{ListKind, Projection};
+        use std::cell::RefCell;
+
+        let mappings = RefCell::new(Vec::new());
+        let failure = RefCell::new(None);
+        let body = {
+            let scope = s.apps_scope(self.catalogue.generation());
+            let project = |tool: &ToolEntry| {
+                let Some(def) = self.section.servers.get(&*tool.server) else {
+                    return Ok(Projection::Original);
+                };
+                crate::apps_flow::list_projection(
+                    tool,
+                    &def.apps,
+                    scope,
+                    &mut mappings.borrow_mut(),
+                )
+                .inspect_err(|why| *failure.borrow_mut() = Some(crate::cold::text(why)))
+            };
+            let hidden = |entry: &ToolEntry| {
+                s.trusted
+                    .get(&entry.key() as &dyn crate::catalogue::ToolPair)
+                    .is_some_and(|verdict| admin::hides(*verdict))
+            };
+            let app_sees = |entry: &ToolEntry| self.app_sees(s, entry);
+            let revision = s.revision.unwrap_or(crate::revision::Revision::R2026_07_28);
+            self.catalogue.list_reply(
+                id,
+                ListKind::Tools(revision, &hidden, &app_sees, &project),
+                &|kind, name| granted(&s.entitled, kind, name),
+            )
+        };
+        if let Some(why) = failure.into_inner() {
+            return Self::apps_refused(s, out, &why);
         }
-        let profile = crate::apps_flow::profile_of(s.params.as_ref());
-        let projected = crate::apps_flow::project_list(
-            body,
-            &profile,
-            &s.principal,
-            self.catalogue.generation(),
-            |name| {
-                let entry = self.catalogue.tool(name)?;
-                let def = self.section.servers.get(&*entry.server)?;
-                Some(crate::apps_flow::Listed {
-                    server: &entry.server,
-                    apps: &def.apps,
-                    meta: entry.meta.as_ref(),
-                })
-            },
-        );
-        match projected {
-            Ok(done) => {
-                Self::apps_records(out, &mut s.scratch, &done.mappings)?;
-                s.answer(out, 200, &done.body)
+        match body {
+            Ok(body) => {
+                Self::apps_records(out, &mut s.scratch, &mappings.into_inner())?;
+                s.answer(out, 200, &body)
             }
-            Err(why) => Self::apps_refused(s, out, &why),
+            Err(refusal) => s.answer(out, refusal.status, &refusal.body()),
         }
     }
 
@@ -2959,17 +3963,12 @@ impl Mcp {
         else {
             return Ok((status, body));
         };
-        let enabled = crate::apps_flow::profile_of(s.params.as_ref())
-            .effective(cfg)
-            .enabled();
         match crate::apps_flow::rewrite_reply(
             &body,
             &admitted.entry.server,
             &admitted.entry.namespaced,
             cfg,
-            enabled,
-            &s.principal,
-            self.catalogue.generation(),
+            s.apps_scope(self.catalogue.generation()),
         ) {
             Ok(done) => {
                 Self::apps_records(out, &mut s.scratch, &done.mappings)?;
@@ -2991,13 +3990,14 @@ impl Mcp {
         let Some(disposition) = s.disposition.clone() else {
             return Ok(());
         };
-        let entitled = s.entitled.clone();
-        let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
         let Disposition::Request { row, id } = &disposition else {
             return Ok(());
         };
         if row.op == OP_SUBSCRIPTIONS_LISTEN {
             return self.listen_open(h, s, out);
+        }
+        if row.op == OP_TOOLS_LIST && self.apps_on() {
+            return self.apps_listing(s, out, id);
         }
         if row.op != OP_TOOL_CALL {
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
@@ -3006,33 +4006,17 @@ impl Mcp {
                     .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                     .is_some_and(|verdict| admin::hides(*verdict))
             };
-            // A host that renders MCP Apps is listed the tools only its apps call (it keeps them from the model).
-            if row.op == OP_TOOLS_LIST && self.apps_on() {
-                let profile = crate::apps_flow::profile_of(s.params.as_ref());
-                let app_sees = |entry: &ToolEntry| {
-                    self.section
-                        .servers
-                        .get(&*entry.server)
-                        .is_some_and(|d| d.apps.enabled && profile.effective(&d.apps).enabled())
-                };
-                let body = self.catalogue.tools_list_seen(id, &admit, hidden, app_sees);
-                return self.apps_listing(s, out, 200, &body);
-            }
             let answered = answer(
                 &disposition,
+                s.revision.unwrap_or(crate::revision::Revision::R2026_07_28),
                 s.params.as_ref(),
                 &self.catalogue,
-                &admit,
+                &|kind, name| granted(&s.entitled, kind, name),
                 hidden,
+                |entry| self.app_sees(s, entry),
             );
             return match answered {
-                Answer::Here { status, body } => {
-                    if row.op == OP_TOOLS_LIST {
-                        self.apps_listing(s, out, status, &body)
-                    } else {
-                        s.answer(out, status, &body)
-                    }
-                }
+                Answer::Here { status, body } => s.answer(out, status, &body),
                 Answer::Far if row.op == OP_PROMPT_GET => self.prompt_ask(h, s, out),
                 Answer::Far => {
                     let refusal = Refusal {
@@ -3049,6 +4033,43 @@ impl Mcp {
                     s.refuse(out, &refusal)
                 }
             };
+        }
+        let entitled = s.entitled.clone();
+        let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
+        if let Some(t) = s.task.as_ref().filter(|t| t.resume.is_some()) {
+            if let Some(epoch) = t.inputs.as_ref().and_then(|inputs| inputs.roots_epoch) {
+                if s.roots_epoch.predicate(Some(epoch)).is_err() {
+                    return crate::task_flow::reject_changed_operator_task(s, out);
+                }
+            }
+            if matches!(t.resume, Some(crate::task_flow::Resume::Relay(_))) {
+                if let Some((_, seal)) = &s.loaded {
+                    let leg_answers = seal.upstream.as_ref().and_then(|leg| leg.answers.as_ref());
+                    let valid = match &t.inputs {
+                        Some(inputs) => {
+                            seal.issued.is_some()
+                                && inputs.answers.as_ref() == leg_answers
+                                && inputs.roots_epoch == seal.roots_epoch
+                        }
+                        None => {
+                            seal.roots_epoch.is_none()
+                                && !leg_answers.is_some_and(|answers| {
+                                    t.unbound_relay()
+                                        || self.projected_tool(s, &seal.capability).is_none_or(
+                                            |entry| {
+                                                crate::task_flow::operator_roots_present(
+                                                    entry, answers, None,
+                                                )
+                                            },
+                                        )
+                                })
+                        }
+                    };
+                    if !valid {
+                        return crate::task_flow::reject_changed_operator_task(s, out);
+                    }
+                }
+            }
         }
         // The admission reads the call's own head fields, params, presented state and principal where they
         // are: nothing of the call is copied to decide it.
@@ -3072,13 +4093,24 @@ impl Mcp {
                 .get(&entry.key() as &dyn crate::catalogue::ToolPair)
                 .copied()
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
-            let due = verdict == u64::from(plane::DISTRUST_UNSIGHTED)
-                || stale_before_call(self, &entry.server, verdict, looked_at);
-            if due && looks_before_call(self, &entry.server) {
+            let served = verdict == u64::from(plane::DISTRUST_NONE);
+            // A drifted tool (CHANGED, QUARANTINED) is re-verified on the call too: it is still refused unless
+            // the book serves the sighting, but each refusal rests on a live observation, and the first
+            // observation that agrees with the approval again clears the demotion on the call path.
+            if (reverified_on_call(verdict) || verdict == u64::from(plane::DISTRUST_UNSIGHTED))
+                && looks_before_call(self, &entry.server)
+            {
+                // Dispatch rechecks freshness after this cached digest's serving answer.
+                let cached = served && s.checked_digest.is_some();
                 looked = Some(Look {
                     server: entry.server.to_string(),
                     tool: entry.tool.clone(),
-                    step: LookStep::Due,
+                    observation: None,
+                    step: if cached {
+                        LookStep::Passed
+                    } else {
+                        LookStep::Due
+                    },
                     base: String::new(),
                     at: looked_at,
                 });
@@ -3089,7 +4121,7 @@ impl Mcp {
         let params = s.params.as_ref();
         let loaded = s.loaded.as_ref();
         let principal = s.principal.as_str();
-        let now = s.now;
+        let now = s.wall_ns / 1_000_000_000;
         let resume = s.task.as_ref().and_then(|t| t.resume.as_ref());
         let task_mode = s.task.is_some();
         let roots_epoch = s.roots_epoch;
@@ -3106,6 +4138,8 @@ impl Mcp {
                 let mut seal = RecordSeal {
                     h,
                     loaded,
+                    original_params: if task_mode { None } else { params },
+                    observation: roots_epoch,
                     minted: Vec::new(),
                     redeemed: None,
                 };
@@ -3120,7 +4154,7 @@ impl Mcp {
                 decision
             };
             admit_trusted(
-                &self.catalogue,
+                |name| self.projected_tool(s, name),
                 id,
                 params,
                 &header,
@@ -3140,17 +4174,22 @@ impl Mcp {
                 s.refuse(out, &refusal)
             }
             Admission::Asked(body, line) => {
-                self.write_minted(s, out)?;
-                self.record_line(out, &mut s.scratch, &line)?;
-                self.answer_input_required(s, out, &body)
+                self.publish_ask(h, s, out, PublishAsk::Tool(body, line))
             }
-            go @ Admission::Go(_) => {
-                s.admission = Some(go);
+            Admission::Go(mut go) => {
+                if let Some(t) = s.task.as_ref().filter(|t| t.resume.is_some()) {
+                    if let Some(inputs) = &t.inputs {
+                        go.operator_answers = inputs.answers.clone();
+                        go.roots_epoch = inputs.roots_epoch;
+                    } else if matches!(t.resume, Some(crate::task_flow::Resume::Relay(_))) {
+                        // Legacy relay params already carry their original merged arguments.
+                        // An old extracted map cannot attest which values were operator answers.
+                        go.operator_answers = None;
+                    }
+                }
+                s.admission = Some(Admission::Go(go));
                 if let Some(state) = s.redeemed.clone() {
-                    wire::commit_redeem(out, 1, &ask_key(&state))?;
-                    s.waiting |= wait::COMMIT;
-                    s.stage = Stage::Redeeming;
-                    return Ok(());
+                    return s.redeem_ask(out, &state, false);
                 }
                 self.judge_phase(h, s, out)
             }
@@ -3159,21 +4198,99 @@ impl Mcp {
 
     /// STORE the ask states the seal minted, in the asking caller's scope.
     pub(crate) fn write_minted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        for (id, value, ttl) in std::mem::take(&mut s.minted) {
-            let ceiling = if s.task.is_some() {
-                crate::tool_tasks::TASK_RELAY_TTL_SECS
-            } else {
-                ASK_TTL_S
-            };
+        for mint in std::mem::take(&mut s.minted) {
+            // Bound asks require a checked mint; task transactions may also consume them directly.
+            if mint.roots.is_some() {
+                return Err(Fail::unsupported());
+            }
             wire::store_caller(
                 out,
                 &mut s.scratch,
-                &ask_key(&id),
-                &value,
-                ttl.min(ceiling).max(1),
+                &ask_key(&mint.id),
+                &mint.value,
+                mint.ttl,
             )?;
         }
         Ok(())
+    }
+
+    fn publish_ask(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        action: PublishAsk,
+    ) -> Result<(), Fail> {
+        let [mint]: [Minted; 1] = std::mem::take(&mut s.minted)
+            .try_into()
+            .map_err(|_: Vec<Minted>| Fail::unsupported())?;
+        let previous = match &action {
+            PublishAsk::Tool(..) | PublishAsk::Prompt(..) => s.redeemed.as_deref(),
+            _ => None,
+        };
+        let old_epoch = match previous {
+            Some(id) => {
+                let Some((_, old)) = s.loaded.as_ref().filter(|(loaded, _)| loaded == id) else {
+                    return s.refuse(out, &ask_refusal_for(s, Rejected::AlreadySpent));
+                };
+                old.roots_epoch
+            }
+            None => None,
+        };
+        let predicate = match s.roots_epoch.predicate(old_epoch) {
+            Ok(predicate) => predicate,
+            Err(why) => return s.refuse(out, &ask_refusal_for(s, why)),
+        };
+        let bound = predicate.is_some() || mint.roots.is_some();
+        if !needs_issuance_receipt(s.project, previous.is_some(), bound) {
+            wire::store_caller(
+                out,
+                &mut s.scratch,
+                &ask_key(&mint.id),
+                &mint.value,
+                mint.ttl,
+            )?;
+            return self.published(h, s, out, action);
+        }
+        let previous = previous.map(ask_key);
+        crate::commit_writer::with_writer(&mut s.scratch, |w| {
+            mint.transition(w, previous.as_deref(), predicate)?;
+            w.finish(out, COMMIT_CHECK)
+        })?;
+        s.publication = Some(PendingAsk {
+            expires_at: mint.expires_at,
+            action,
+            previous: previous.is_some(),
+            bound,
+        });
+        s.waiting |= wait::COMMIT;
+        Ok(())
+    }
+
+    fn published(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        action: PublishAsk,
+    ) -> Result<(), Fail> {
+        match action {
+            PublishAsk::Tool(body, line) => {
+                self.record_line(out, &mut s.scratch, &line)?;
+                self.answer_input_required(h, s, out, &body)
+            }
+            PublishAsk::Prompt(body, resource) => {
+                wire::audit(
+                    out,
+                    &mut s.scratch,
+                    plane::AUDIT_APPLIED,
+                    crate::call::ACTION_CALLER_ASK,
+                    &resource,
+                )?;
+                self.answer_input_required(h, s, out, &body)
+            }
+            PublishAsk::Relay(body) => self.answer_input_required(h, s, out, &body),
+        }
     }
 
     /// busbar's own ask for one call: the pure decision, over records.
@@ -3194,6 +4311,15 @@ impl Mcp {
         self.decide_ask_for(&asked, params, args_digest, standing, seal)
     }
 
+    /// The server's effective limit for ordinary caller asks.
+    pub(crate) fn caller_ask_cap(&self, server: &str) -> u32 {
+        self.section
+            .servers
+            .get(server)
+            .and_then(|d| d.max_caller_ask_rounds)
+            .unwrap_or(crate::tools_config::DEFAULT_MAX_CALLER_ASK_ROUNDS)
+    }
+
     /// busbar's own ask before `asked` (a tool's call, or a prompt's rendering): the pure decision, over records.
     fn decide_ask_for(
         &self,
@@ -3209,12 +4335,7 @@ impl Mcp {
             task_mode,
             roots_epoch,
         } = *standing;
-        let cap = self
-            .section
-            .servers
-            .get(asked.server)
-            .and_then(|d| d.max_caller_ask_rounds)
-            .unwrap_or(crate::tools_config::DEFAULT_MAX_CALLER_ASK_ROUNDS);
+        let cap = self.caller_ask_cap(asked.server);
         let capabilities = params
             .and_then(|p| p.at(CLIENT_CAPABILITIES_POINTER))
             .unwrap_or_else(Raw::null);
@@ -3231,6 +4352,15 @@ impl Mcp {
             responses: responses.as_ref(),
             state: state.as_deref(),
         };
+        let roots_unavailable =
+            || AskDecision::Refuse(crate::ask::AskRefusal::StateRejected(Rejected::Unavailable));
+        if roots_epoch == RootsEpoch::Malformed
+            && seal.loaded.is_some_and(|(id, state)| {
+                retry.state == Some(id.as_str()) && state.roots_epoch.is_some()
+            })
+        {
+            return roots_unavailable();
+        }
         let bind = Bind {
             principal,
             method: asked.method,
@@ -3242,9 +4372,9 @@ impl Mcp {
                 self.catalogue.generation()
             },
             now,
-            roots_epoch,
+            roots_epoch: roots_epoch.epoch().unwrap_or(0),
         };
-        crate::ask::decide_digesting(
+        let decision = crate::ask::decide_digesting(
             asked.rounds,
             cap,
             &capabilities,
@@ -3252,7 +4382,16 @@ impl Mcp {
             bind,
             &|| std::borrow::Cow::Borrowed(args_digest),
             Some(seal as &mut dyn Seal),
-        )
+        );
+        if roots_epoch == RootsEpoch::Malformed
+            && matches!(
+                decision,
+                AskDecision::Refuse(crate::ask::AskRefusal::NoSealer)
+            )
+        {
+            return roots_unavailable();
+        }
+        decision
     }
 
     /// `prompts/get` of a prompt whose operator asks its caller first (or a retry presenting the state of that
@@ -3283,12 +4422,14 @@ impl Mcp {
         let mut seal = RecordSeal {
             h,
             loaded: s.loaded.as_ref(),
+            original_params: None,
+            observation: s.roots_epoch,
             minted: Vec::new(),
             redeemed: None,
         };
         let standing = Standing {
             principal: &s.principal,
-            now: s.now,
+            now: s.wall_ns / 1_000_000_000,
             task_mode: false,
             roots_epoch: s.roots_epoch,
         };
@@ -3297,12 +4438,9 @@ impl Mcp {
         let (minted, redeemed) = (seal.minted, seal.redeemed);
         let resource = crate::cold::owned!("mcp_prompt:{}", prompt.namespaced);
         match decision {
-            AskDecision::Proceed | AskDecision::Answered(_) => {
+            AskDecision::Proceed | AskDecision::Answered(..) => {
                 if let Some(state) = redeemed {
-                    wire::commit_redeem(out, 1, &ask_key(&state))?;
-                    s.waiting |= wait::COMMIT;
-                    s.stage = Stage::PromptRedeeming;
-                    return Ok(());
+                    return s.redeem_ask(out, &state, true);
                 }
                 self.prompt_render(s, out)
             }
@@ -3316,7 +4454,7 @@ impl Mcp {
                 )?;
                 s.refuse(out, &refusal.refusal(&prompt.namespaced, &id))
             }
-            AskDecision::Relayed(_) => {
+            AskDecision::Relayed(..) => {
                 wire::audit(
                     out,
                     &mut s.scratch,
@@ -3332,14 +4470,7 @@ impl Mcp {
                 request_state,
             } => {
                 s.minted = minted;
-                self.write_minted(s, out)?;
-                wire::audit(
-                    out,
-                    &mut s.scratch,
-                    plane::AUDIT_APPLIED,
-                    crate::call::ACTION_CALLER_ASK,
-                    &resource,
-                )?;
+                s.redeemed = redeemed;
                 let capabilities = s
                     .params
                     .as_ref()
@@ -3351,7 +4482,7 @@ impl Mcp {
                     .map_or_else(Vec::new, |cfg| {
                         crate::ask::input_required_result(&id, cfg, &capabilities, &request_state)
                     });
-                self.answer_input_required(s, out, &body)
+                self.publish_ask(h, s, out, PublishAsk::Prompt(body, resource))
             }
         }
     }
@@ -3364,8 +4495,9 @@ impl Mcp {
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
         let written = s.params.as_ref();
+        let revision = s.revision.unwrap_or(crate::revision::Revision::R2026_07_28);
         let rendered = crate::reads::prompt_named(&self.catalogue, &id, written, &admit)
-            .and_then(|prompt| crate::reads::prompts_get(prompt, &id, written));
+            .and_then(|prompt| crate::reads::prompts_get(prompt, &id, written, revision));
         match rendered {
             Ok(body) => s.answer(out, 200, &body),
             Err(refusal) => s.refuse(out, &refusal),
@@ -3377,10 +4509,10 @@ impl Mcp {
         let Some(admission) = s.admission.clone() else {
             return Ok(());
         };
-        let mut found: Vec<String> = Vec::new();
+        let mut found = indexmap::IndexSet::new();
         let _ = judge_arguments(admission, &mut |_, dest| {
-            if !found.iter().any(|d| d == dest) {
-                found.push(crate::cold::text(dest));
+            if !found.contains(dest) {
+                found.insert(crate::cold::text(dest));
             }
             Some(u64::from(plane::DEST_ALLOWED))
         });
@@ -3415,7 +4547,7 @@ impl Mcp {
         };
         let judged = s.judged.clone();
         let verdict = judge_arguments(admission, &mut |_, dest| judged.get(dest).copied());
-        match verdict {
+        match judge_continuation(verdict, &self.section) {
             Admission::Refused(refusal, line) => {
                 if let Some(line) = line {
                     self.record_line(out, &mut s.scratch, &line)?;
@@ -3451,6 +4583,7 @@ impl Mcp {
                 }
                 s.admitted = Some(std::sync::Arc::new(admitted));
                 s.stage = Stage::Forwarded;
+                s.touch_session(out);
                 Ok(())
             }
             other => {
@@ -3486,6 +4619,31 @@ impl Mcp {
         Ok(())
     }
 
+    fn child_declaration(&self, s: &Call, revision: crate::revision::Revision) -> Option<Raw> {
+        let def = self.section.servers.get(s.channel_member()?)?;
+        let grants = s
+            .admitted
+            .as_ref()
+            .map(|a| crate::call::advertised(a, def))
+            .unwrap_or_default();
+        let empty = Raw::empty_object();
+        let source = s.admitted.as_ref().map_or(&empty, |a| &a.capabilities);
+        Some(greeting::capabilities(source, grants, revision))
+    }
+
+    fn child_discover(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let revision = crate::revision::Revision::R2026_07_28;
+        let caps = self
+            .child_declaration(s, revision)
+            .ok_or_else(Fail::unsupported)?;
+        let id = Raw::of(&Greeting::Discover.id(s.slot));
+        let message = greeting::declare(crate::client::jsonrpc::channel_discover(&id), &caps)
+            .ok_or_else(Fail::unsupported)?;
+        s.child_capabilities = Some(caps);
+        s.channel = Channel::Greeting(Greeting::Discover);
+        self.channel_write(out, &message, plane::MSG_TEXT | plane::MSG_ASK)
+    }
+
     /// The channel attached (`P_CHANNEL`): greet it, or send the call.
     fn channel_attached(
         &self,
@@ -3494,55 +4652,99 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let mut attach = None;
-        for rec in Records::new(bytes).flatten() {
-            if rec.tag == tag::CH_ATTACH {
-                attach = rec.pod_tail::<ChanAttach>().ok();
-            }
+        if s.child_finished
+            || s.task.as_ref().is_some_and(|t| t.runner && t.settling)
+            || s.channel != Channel::Attaching
+        {
+            return Ok(());
         }
-        let Some((attach, ready)) = attach else {
-            return wire::attempt(
+        let Some(def) = s
+            .channel_member()
+            .and_then(|member| self.section.servers.get(member))
+        else {
+            return self.channel_failed(s, out, "the channel's member registration is unavailable");
+        };
+        let offer = self
+            .child_declaration(s, crate::ladder::ASKED)
+            .ok_or_else(Fail::unsupported)?;
+        let Some((attach, negotiated)) = greeting::attachment(bytes, |revision| {
+            Raw::of(&(&offer, self.child_declaration(s, revision)))
+        }) else {
+            return self.channel_failed(
+                s,
                 out,
-                plane::ATT_RETRY,
-                plane::FC_PROTOCOL,
-                0,
-                "the member's channel carried no attachment",
+                "the member's channel lacks confirmed negotiation for this caller's capabilities",
             );
         };
-        if attach.greet == 0 {
-            let revision = Records::new(ready)
-                .flatten()
-                .find(|r| r.tag == generic::TEXT)
-                .and_then(|r| crate::registry::initialized_revision(r.body))
-                .ok_or_else(|| unrepresentable(crate::ir::Error("protocolVersion")))?;
-            s.channel_revision = revision;
-        }
         s.slot = attach.slot;
-        s.generation = attach.generation;
-        // The caller's retry of a relayed child ask: its answers go to the child that asked, not a call.
-        let continuing = s
-            .admitted
-            .as_ref()
-            .and_then(|a| a.relay.as_ref())
-            .and_then(|r| r.child.clone());
-        if let Some(child) = continuing {
-            return self.channel_continue(h, s, &child, out);
+        s.child_joining = negotiated.is_some();
+        if let Some((revision, features)) = negotiated {
+            s.child_features = features;
+            s.child_revision = Some(revision);
+            s.channel_revision = revision;
+            s.child_capabilities = self.child_declaration(s, revision);
+            if revision.has_sessions() {
+                return self.channel_negotiated(h, s, out);
+            }
         }
-        if attach.greet == 1 {
-            s.channel = Channel::Greeting;
-            // `initialize` names the latest revision that has one (the stateless revision opens with no
-            // handshake, so its schema defines no `initialize`): the latest session revision, as the ladder asks.
-            let id = Raw::of(&crate::cold::owned!("{}.0", attach.slot));
-            let init = crate::registry::initialize(
-                crate::ladder::ASKED,
-                id.as_bytes(),
-                crate::ir::Json::EMPTY_OBJECT,
-                env!("CARGO_PKG_VERSION"),
-            )
-            .map_err(unrepresentable)?;
-            return self.channel_write(out, &init, plane::MSG_TEXT | plane::MSG_ASK);
+        let now = h.mono_ns();
+        let budget_ms = def
+            .timeout_ms()
+            .min(crate::tools_config::DEFAULT_UPSTREAM_TIMEOUT_MS);
+        s.child_deadline = Some(now.saturating_add(budget_ms.saturating_mul(1_000_000)));
+        wire::wake_at(out, s.greeting_wake(now))?;
+        if s.child_joining {
+            return self.child_discover(s, out);
+        }
+        let init = crate::cold::channel_initialize(
+            Greeting::Initialize.id(attach.slot),
+            crate::ladder::ASKED.wire(),
+            env!("CARGO_PKG_VERSION"),
+            &offer,
+        );
+        s.channel = Channel::Greeting(Greeting::Initialize);
+        self.channel_send(out, &init, plane::MSG_TEXT | plane::MSG_ASK)
+    }
+
+    fn channel_negotiated(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        if s.child_finished || s.task.as_ref().is_some_and(|t| t.runner && t.settling) {
+            return Ok(());
+        }
+        s.channel = Channel::Calling;
+        if !s.child_features.tools {
+            return self.channel_failed(
+                s,
+                out,
+                "the member did not advertise the capability required for this operation",
+            );
         }
         self.channel_call(h, s, out)
+    }
+
+    fn channel_failed(
+        &self,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        why: &'static str,
+    ) -> Result<(), Fail> {
+        s.release_channel(Channel::Failed);
+        s.failed = true;
+        if s.listing_member().is_some() || Self::looking(s) {
+            self.listing_done(s, Sighting::Failed(crate::cold::text(why)), out)?;
+        } else if let Some(admitted) = s.admitted.clone() {
+            if let Some(look) = s.look.as_mut() {
+                look.step = LookStep::Done;
+            }
+            let (refusal, line) =
+                crate::call::refused_before_dispatch(&admitted, crate::cold::text(why));
+            self.refuse_before_dispatch(s, &refusal, line.as_ref(), out)?;
+        }
+        // The carrier pump releases the held greeter on FINISH. Task runners emit their own
+        // FINISH when the terminal task record has committed.
+        if s.task.as_ref().is_some_and(|t| t.runner) || s.stage == Stage::Viewing {
+            return Ok(());
+        }
+        s.finish(out)
     }
 
     pub(crate) fn channel_send(
@@ -3568,117 +4770,20 @@ impl Mcp {
         Ok(())
     }
 
-    /// The caller's retry of a relayed child ask, attached: the answers are written to the child, under its own
-    /// ids and without `MSG_ASK`, and this call waits for what the call that asked settles. An answer is never
-    /// written to another generation's child.
-    fn channel_continue(
-        &self,
-        h: &Host,
-        s: &mut Call,
-        child: &crate::ask::ChildLeg,
-        out: &mut Out<'_>,
-    ) -> Result<(), Fail> {
-        let Some(admitted) = s.admitted.clone() else {
-            return Ok(());
-        };
-        let member = &*admitted.entry.server;
-        let def = self.section.servers.get(member);
-        let exchange = child
-            .work
-            .clone()
-            .filter(|_| child.generation == s.generation);
-        let Some(exchange) = exchange else {
-            let settled = crate::call::upstream_failed(
-                &admitted,
-                "the member's program restarted while its ask was open, so the ask cannot be answered",
-            );
-            return self.conclude(h, s, &admitted, settled, 0, out);
-        };
-        let responses = admitted
-            .relay
-            .as_ref()
-            .and_then(|r| r.continuation.to_value().get("inputResponses").cloned());
-        let replies = child_replies(child, responses.as_ref());
-        if let Err(refusal) = judge_replies(&member, def, &replies) {
-            let settled = crate::call::ask_refused(&admitted, &refusal);
-            return self.conclude(h, s, &admitted, settled, 0, out);
-        }
-        let state = s.redeemed.clone().unwrap_or_default();
-        s.channel = Channel::Replying;
-        // Registered before anything is written: what the call that asked settles can then only find us.
-        wire::detach(out, ASK_TTL_S, &waiter_key(&exchange))?;
-        for reply in &replies {
-            self.channel_write(out, reply, plane::MSG_TEXT)?;
-        }
-        wire::signal_caller(out, &exchange)?;
-        // The call that asked may have settled already.
-        wire::lookup_caller(out, &out_key(&exchange, &state))?;
-        s.awaiting = Some(Awaiting { exchange, state });
-        Ok(())
-    }
-
-    /// A SIGNAL reached this session (its key).
-    fn signalled(&self, h: &Host, s: &mut Call, key: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
-        if let Some(parked) = s.parked.as_mut() {
-            if key == parked.exchange.as_bytes() {
-                // The caller came back and has answered: what the child asks next goes to it.
-                parked.waiter = true;
-                if !parked.pending.is_empty() {
-                    return self.relay_pending(h, s, out);
-                }
-            }
-            return Ok(());
-        }
-        if let Some(awaiting) = &s.awaiting {
-            if key == waiter_key(&awaiting.exchange).as_bytes() {
-                // What the call that asked settled is a record under the state we redeemed.
-                return wire::lookup_caller(out, &out_key(&awaiting.exchange, &awaiting.state));
-            }
-        }
-        Ok(())
-    }
-
-    /// The hand-over record, looked up: the call that asked settled, so this call answers its client with it.
-    fn awaited(&self, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(awaiting) = &s.awaiting else {
-            return Ok(());
-        };
-        let key = out_key(&awaiting.exchange, &awaiting.state);
-        for rec in Records::new(bytes).flatten() {
-            if rec.tag != tag::LOOKUP_HIT {
-                continue;
-            }
-            let Ok((head, tail)) = rec.pod_tail::<LookupHit>() else {
-                continue;
-            };
-            let Some(n) = usize::try_from(head.key_len)
-                .ok()
-                .filter(|n| *n <= tail.len())
-            else {
-                continue;
-            };
-            let (hit, value) = tail.split_at(n);
-            if hit != key.as_bytes() {
-                continue;
-            }
-            let Some((status, body)) = out_unpack(value) else {
-                continue;
-            };
-            s.awaiting = None;
-            wire::delete_caller(out, &key)?;
-            s.answer(out, status, body)?;
-            return wire::finish(out);
-        }
-        Ok(())
-    }
-
-    /// Send the admitted call on the attached channel, its id `<slot>.<round>`.
+    /// Send the admitted call on the attached channel, with the next attachment-local ID.
     fn channel_call(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        if s.child_finished || s.channel == Channel::Failed {
+            return Ok(());
+        }
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return self.task_send_stopped(s, out);
+        }
+
         if s.listing_member().is_some() {
             return self.channel_listing(s, out);
-        }
-        if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
-            return self.channel_apps_read(s, out);
         }
         // VERIFY-ON-CALL: a call admitted on a look lists its server's tools from the child before anything of
         // it is written (an attempt that attaches again mid-look starts the look again).
@@ -3706,39 +4811,98 @@ impl Mcp {
             );
         }
         let Some(admitted) = s.admitted.clone() else {
-            return Ok(());
+            return self.channel_failed(s, out, "the channel has no admitted tool call");
         };
         let member = &*admitted.entry.server;
         let Some(def) = self.section.servers.get(member) else {
-            return Ok(());
+            return self.channel_failed(s, out, "the channel member registration is unavailable");
         };
-        let id = crate::cold::owned!("{}.{}", s.slot, s.round);
+        let id = s.next_child_id()?;
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
         let Some(call) = outbound_program(&admitted, member, def, continuation, &id) else {
-            return wire::attempt(
+            return self.channel_failed(s, out, "the request could not be built for this member");
+        };
+        let Some(body) = s.child_revision.and_then(|revision| {
+            greeting::request_body(revision, call.body, s.child_capabilities.as_ref()?)
+        }) else {
+            return self.channel_failed(
+                s,
                 out,
-                plane::ATT_DECLINE,
-                plane::FC_CLIENT,
-                0,
-                "the request could not be built for this member",
+                "the member's negotiated revision cannot carry this tool request",
             );
         };
         // Stdio keeps the original request bytes when the negotiated codec can carry them.
-        crate::registry::read_request(s.channel_revision, &call.body).map_err(unrepresentable)?;
+        crate::registry::read_request(s.channel_revision, &body).map_err(unrepresentable)?;
         s.channel = Channel::Calling;
-        s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
-        s.progress.sent(&call.body, s.channel_revision, s.revision);
-        out.put_pod_tail(
-            tag::EX_MSG,
-            &ExMsg {
-                exchange: 1,
-                flags: plane::MSG_TEXT | plane::MSG_ASK,
-                stream: 0,
-            },
-            &call.body,
-        )?;
-        // A task's caller has its answer once the member has the call.
+        self.channel_write(out, &body, plane::MSG_TEXT | plane::MSG_ASK)?;
+        s.operation_sent = true;
+        s.progress.sent(&body, s.channel_revision, s.revision);
+        s.sent_bytes = s.sent_bytes.saturating_add(body.len() as u64);
+        // A task can acknowledge dispatch once the plane has emitted its write intent.
         self.task_respond(h, s, out)
+    }
+
+    /// Core can state R_CONNECT_REQUIRED on exchange zero, or when the entire walk is exhausted.
+    fn connection_required(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        url: Option<&str>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if s.apps_read() {
+            if !matches!(s.stage, Stage::AppsForwarded | Stage::Forwarded) {
+                return Ok(());
+            }
+            let Some(entry) = self.apps_entry(s) else {
+                return Self::apps_refused(
+                    s,
+                    out,
+                    "UI resource is not currently authorized in this session.",
+                );
+            };
+            let Some(Disposition::Request { id, .. }) = &s.disposition else {
+                return Self::apps_refused(s, out, "UI resource read failed.");
+            };
+            let refusal = s.connection_refusal(h, id, &entry.server, url);
+            return self.apps_release(s, out, refusal.status, refusal.body());
+        }
+        let Some(admitted) = s.admitted.clone() else {
+            return Ok(());
+        };
+        let runner = s.task.as_ref().is_some_and(|t| t.runner);
+        if s.task.as_ref().is_some_and(|t| t.settling) || (s.responded && !runner) {
+            return Ok(());
+        }
+        s.failed = true;
+        if let Some(look) = s.look.as_mut() {
+            look.step = LookStep::Done;
+        }
+        let refusal = (!s.responded)
+            .then(|| s.connection_refusal(h, &admitted.id, &admitted.entry.server, url));
+        if runner {
+            if !s.responded {
+                self.record_line(
+                    out,
+                    &mut s.scratch,
+                    &CallLine::connect_required(&admitted.entry),
+                )?;
+            }
+            let end = crate::tool_tasks::End::Failed(
+                "This task requires an upstream connection. Connect and start a new tool call."
+                    .into(),
+            );
+            return crate::task_flow::end_task_with_reply(s, out, end, refusal);
+        }
+        if let Some(refusal) = refusal {
+            let settled = Settled::Answer {
+                status: refusal.status,
+                body: refusal.body(),
+                line: CallLine::connect_required(&admitted.entry),
+            };
+            return self.conclude(h, s, &admitted, settled, 0, out);
+        }
+        Ok(())
     }
 
     /// The member's answer, piece by piece (IF 8.6 attempt rule).
@@ -3751,6 +4915,9 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.task.as_ref().is_some_and(|t| t.settling) {
+            return Ok(());
+        }
         if s.output && s.progress.streaming() && flags & plane::P_ERROR != 0 {
             if let Some((head, text)) = refusal_record(bytes).filter(|(head, _)| {
                 head.code == refused::R_POLICY
@@ -3764,24 +4931,29 @@ impl Mcp {
         if s.output && ((s.failed && s.responded) || s.gated_stream == GatedStream::Settled) {
             return Ok(());
         }
-        // Core's missing caller connection applies to every exchange of the admitted call,
-        // including verification and session negotiation. Read it before those exchanges can
-        // turn the refusal into a generic upstream failure. Consent grants no trust approval.
-        if flags & plane::P_ERROR != 0 && !s.responded {
-            if let Some(url) = crate::connect::required_url(bytes) {
-                if let Some(admitted) = s.admitted.clone() {
-                    s.failed = true;
-                    if let Some(look) = s.look.as_mut() {
-                        look.step = LookStep::Done;
+        if s.apps_read() {
+            return match (s.stage, exchange) {
+                // A refused initial open can arrive before core asks the plane to encode exchange zero.
+                (Stage::AppsForwarded, 0) if flags == plane::P_ERROR => {
+                    match crate::connect::required(bytes) {
+                        Some(refusal) => self.connection_required(h, s, refusal.url, out),
+                        None => Ok(()),
                     }
-                    let elicitation =
-                        URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?);
-                    let settled = crate::call::connect_required(&admitted, url, &elicitation);
-                    return self.conclude(h, s, &admitted, settled, 0, out);
                 }
+                (Stage::Forwarded, _) => self.apps_piece(h, s, exchange, flags, bytes, out),
+                _ => Ok(()),
+            };
+        }
+        // An admitted tool call can receive a structured refusal on a verification or negotiation leg.
+        if flags == plane::P_ERROR && s.channel == Channel::None && s.admitted.is_some() {
+            if let Some(refusal) = crate::connect::required(bytes) {
+                return self.connection_required(h, s, refusal.url, out);
             }
         }
         if s.channel != Channel::None {
+            if exchange != 1 {
+                return Ok(());
+            }
             return self.piece_from_channel(h, s, flags, bytes, out);
         }
         // A look's listing, or a member listing, is read as a listing, on whichever exchange of the member's
@@ -3792,21 +4964,17 @@ impl Mcp {
             if s.link.is_some() {
                 return self.piece_from_link(h, s, exchange, flags, bytes, out);
             }
-            let on_rung = if Self::looking(s) {
-                s.ladder.is_some()
-                    && matches!(
-                        exchange,
-                        crate::ladder::exchange::INITIALIZE
-                            | crate::ladder::exchange::INITIALIZED
-                            | crate::ladder::exchange::CLOSE
-                    )
-            } else {
-                s.ladder
-                    .as_ref()
-                    .is_some_and(|c| c.rung() != crate::ladder::Rung::Calling)
-            };
-            if on_rung {
-                return self.piece_from_rung(h, s, flags, bytes, out);
+            if matches!(
+                exchange,
+                crate::ladder::exchange::INITIALIZE
+                    | crate::ladder::exchange::INITIALIZED
+                    | crate::ladder::exchange::CLOSE
+            ) || s
+                .ladder
+                .as_ref()
+                .is_some_and(|climb| climb.rung() != crate::ladder::Rung::Calling)
+            {
+                return self.piece_from_rung(h, s, exchange, flags, bytes, out);
             }
             return self.listing_piece(h, s, exchange, flags, bytes, out);
         }
@@ -3829,17 +4997,14 @@ impl Mcp {
         } else {
             exchange
         };
-        if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) {
-            return self.apps_piece(s, flags, bytes, out);
-        }
         if s.link.is_some() {
             return self.piece_from_link(h, s, exchange, flags, bytes, out);
         }
         if s.ladder.is_some() && exchange != 0 && exchange != crate::ladder::exchange::CALL {
-            return self.piece_from_rung(h, s, flags, bytes, out);
+            return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, retry_after) = read_head(bytes);
+            let (status, content_type, retry_after) = read_head(bytes, s.wall_ns);
             let Some(status) = status else {
                 s.failed = true;
                 return wire::attempt(
@@ -3955,6 +5120,51 @@ impl Mcp {
         Ok(())
     }
 
+    /// Failed channel writes and EOF have the same native error. Once a call or continuation
+    /// was submitted, its completion is uncertain and the exchange must terminate without replay.
+    fn channel_error(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        match s.channel {
+            Channel::None | Channel::Failed => return Ok(()),
+            Channel::Attaching | Channel::Greeting(_) | Channel::Publishing(_) => {
+                return self.channel_failed(
+                    s,
+                    out,
+                    "the member's channel failed during negotiation",
+                );
+            }
+            Channel::Listing => {
+                return self.channel_failed(s, out, "the member's channel failed during the read");
+            }
+            Channel::Idle => {
+                if s.look
+                    .as_ref()
+                    .is_some_and(|look| look.step == LookStep::Judging)
+                {
+                    return self.channel_failed(
+                        s,
+                        out,
+                        "the member's channel closed before tool dispatch",
+                    );
+                }
+                return Ok(());
+            }
+            Channel::Calling => {}
+        }
+        s.release_channel(Channel::Failed);
+        s.failed = true;
+        const WHY: &str = "the member's channel failed after submission; completion is unknown";
+        if s.task.as_ref().is_some_and(|t| t.runner) {
+            return crate::task_flow::end_task(s, out, crate::tool_tasks::End::Failed(WHY.into()));
+        }
+        if !s.responded {
+            if let Some(admitted) = s.admitted.clone() {
+                let settled = crate::call::upstream_failed(&admitted, WHY);
+                self.conclude(h, s, &admitted, settled, 0, out)?;
+            }
+        }
+        s.finish(out)
+    }
+
     /// An answer message from a stdio member's channel.
     fn piece_from_channel(
         &self,
@@ -3964,69 +5174,57 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        if flags & plane::P_ERROR != 0 && s.task.as_ref().is_some_and(|t| t.runner) && s.responded {
-            let end = crate::tool_tasks::End::Failed(std::borrow::Cow::Borrowed(
-                "the member's channel failed",
-            ));
-            return crate::task_flow::end_task(s, out, end);
+        if flags & plane::P_ERROR != 0 {
+            return self.channel_error(h, s, out);
         }
-        if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) && flags & plane::P_ERROR != 0 {
-            return Self::apps_refused(s, out, "UI resource read failed.");
-        }
-        if (s.listing_member().is_some() || Self::looking(s)) && flags & plane::P_ERROR != 0 {
-            return self.listing_done(
+        if matches!(s.channel, Channel::Greeting(_)) && s.greeting_expired(h.mono_ns()) {
+            return self.channel_failed(
                 s,
-                Sighting::Failed(crate::cold::owned!("the member's channel failed")),
                 out,
-            );
-        }
-        if flags & plane::P_ERROR != 0 && (s.parked.is_some() || s.awaiting.is_some()) {
-            // The child died with a relayed exchange open: its call is lost, and its caller is told so.
-            let Some(admitted) = s.admitted.clone() else {
-                return Ok(());
-            };
-            let settled =
-                crate::call::upstream_failed(&admitted, "the member's channel failed mid-call");
-            return self.conclude(h, s, &admitted, settled, 0, out);
-        }
-        if flags & plane::P_ERROR != 0 && s.progress.streaming() && !s.responded {
-            return self.fail_streaming(h, s, "the member's channel failed mid-call", out);
-        }
-        if flags & plane::P_ERROR != 0 && !s.responded {
-            s.failed = true;
-            return wire::attempt(
-                out,
-                plane::ATT_RETRY,
-                plane::FC_SERVER,
-                0,
-                "the member's channel failed",
+                "the member did not complete MCP negotiation before its deadline",
             );
         }
         if flags & plane::P_TEXT == 0 {
             return Ok(());
         }
+        if s.child_finished || s.channel == Channel::Failed {
+            return Ok(());
+        }
+        let greeting = s.channel.negotiating();
+        let no_tool_caller = greeting
+            || s.listing_member().is_some()
+            || s.look.as_ref().is_some_and(|look| {
+                matches!(
+                    look.step,
+                    LookStep::Listing | LookStep::Judging | LookStep::Done
+                )
+            });
+        if no_tool_caller {
+            if let Some(message) = crate::client::peer::classify(bytes) {
+                let member = s.channel_member();
+                if let Some(member) = member {
+                    if let Some(reply) = crate::child::unattributed(
+                        Some(message),
+                        member,
+                        self.section.servers.get(member),
+                    ) {
+                        self.channel_write(out, &reply, plane::MSG_TEXT)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if s.channel == Channel::Listing
+            && !s
+                .child_expected
+                .as_ref()
+                .is_some_and(|id| greeting::strict_answer(bytes, id).is_some())
+        {
+            return Ok(());
+        }
         match s.channel {
-            Channel::Greeting => {
-                // The initialize answer: acknowledge it, open the channel to the others, then ask.
-                s.channel_revision = crate::registry::initialized_revision(bytes)
-                    .ok_or_else(|| unrepresentable(crate::ir::Error("protocolVersion")))?;
-                let ready =
-                    crate::registry::initialized(s.channel_revision).map_err(unrepresentable)?;
-                self.channel_write(out, &ready, plane::MSG_TEXT)?;
-                // CH_READY is a U32Rec naming the exchange, then the nested TEXT later attachers are handed:
-                // the initialize answer.
-                let mut handed = busbar_plugin_abi::records::Reply::new();
-                handed.put(generic::TEXT, bytes)?;
-                out.put_pod_tail(
-                    tag::CH_READY,
-                    &U32Rec { value: 1, _r: 0 },
-                    handed.as_bytes(),
-                )?;
-                self.channel_call(h, s, out)
-            }
-            Channel::Calling if s.listing_member().is_some() || Self::looking(s) => {
-                self.listing_page(h, s, 200, bytes, false, out)
-            }
+            Channel::Greeting(phase) => self.channel_greeting(h, s, phase, bytes, out),
+            Channel::Listing => self.listing_page(h, s, 200, bytes, false, out),
             // While the trust book's word on a look is owed, or once the look refused the call, nothing the
             // child sends is the call's.
             Channel::Calling
@@ -4036,19 +5234,100 @@ impl Mcp {
             {
                 Ok(())
             }
-            Channel::Calling if s.apps.as_ref().is_some_and(|a| a.mapping.is_some()) => {
-                s.status = 200;
-                s.sse = false;
-                let sent = listing_channel_id(s.slot);
-                self.apps_finish(s, bytes, &sent, out)
-            }
             Channel::Calling => self.channel_message(h, s, bytes, out),
             _ => Ok(()),
         }
     }
 
+    fn channel_greeting(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        phase: Greeting,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if s.task.as_ref().is_some_and(|t| t.runner && t.settling) {
+            return Ok(());
+        }
+        let id = Raw::of(&phase.id(s.slot));
+        match phase.answer(bytes, &id) {
+            Some(greeting::Next::Discover) => self.child_discover(s, out),
+            Some(greeting::Next::Ready(revision, features)) if revision.has_sessions() => {
+                s.child_features = features;
+                s.child_capabilities = self.child_declaration(s, revision);
+                let Ok(nonce) = h.random::<16>() else {
+                    return self.channel_failed(
+                        s,
+                        out,
+                        "the host could not create the greeting confirmation challenge",
+                    );
+                };
+                // Both frames enter the same native FIFO. A correlated fresh challenge response
+                // can arrive only after the peer has read the earlier acknowledgement on this slot.
+                let phase = Greeting::Confirm(revision, nonce);
+                let id = Raw::of(&phase.id(s.slot));
+                let ping = busbar_contract::jsonrpc::request_bytes(id.as_bytes(), "ping", None);
+                let initialized =
+                    crate::cold::channel_initialized(crate::adapt::METHOD_INITIALIZED);
+                self.channel_send(out, &initialized, plane::MSG_TEXT)?;
+                s.channel = Channel::Greeting(phase);
+                self.channel_write(out, &ping, plane::MSG_TEXT | plane::MSG_ASK)
+            }
+            Some(greeting::Next::Ready(revision, features)) => {
+                // Discovery is scoped to this admission. Retain only the dialect across attachments.
+                s.child_features = features;
+                if s.child_joining {
+                    s.child_deadline = None;
+                    return self.channel_negotiated(h, s, out);
+                }
+                self.channel_publish(h, s, revision, out)
+            }
+            Some(greeting::Next::Confirmed(revision)) => self.channel_publish(h, s, revision, out),
+            None => self.channel_failed(
+                s,
+                out,
+                "the member did not return a valid correlated negotiation response",
+            ),
+        }
+    }
+
+    fn channel_publish(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        revision: crate::revision::Revision,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(capabilities) = s.child_capabilities.as_ref() else {
+            return self.channel_failed(
+                s,
+                out,
+                "the channel's capability declaration is unavailable",
+            );
+        };
+        let mut handed = busbar_plugin_abi::records::Reply::new();
+        let offer = self
+            .child_declaration(s, crate::ladder::ASKED)
+            .ok_or_else(Fail::unsupported)?;
+        let profile = Raw::of(&(&offer, capabilities));
+        handed.put_text(
+            generic::TEXT,
+            &greeting::receipt(revision, &profile, s.child_features),
+        )?;
+        out.put_pod_tail(
+            tag::CH_READY,
+            &U32Rec { value: 1, _r: 0 },
+            handed.as_bytes(),
+        )?;
+        // Core reports refusal while resolving this callback. Start work only after resolution.
+        s.channel = Channel::Publishing(revision);
+        s.child_deadline = None;
+        wire::wake_at(out, h.mono_ns())
+    }
+
     /// One message from the member's child while this call's own is outstanding: its answer settles the call;
-    /// a request of its own is answered here or relayed to the caller (`child.rs`).
+    /// a standalone child request receives its own correlated response (`child.rs`).
     fn channel_message(
         &self,
         h: &Host,
@@ -4056,8 +5335,6 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // The message is classified once. The member's answer (the usual message) is settled from its bytes:
-        // only a request or notice of the child's own is read as a tree.
         let class = crate::client::peer::classify(bytes);
         if s.output && class.is_some() {
             return refuse_unscreened(s, out);
@@ -4069,187 +5346,45 @@ impl Mcp {
         ) {
             return relay_message(s, bytes, out);
         }
-        let message = match class {
-            Some(_) => crate::codec::wire_json::parse(bytes).ok(),
-            None => None,
-        };
-        let Some(message) = message else {
+        let Some(message) = class else {
+            if !s
+                .child_expected
+                .as_ref()
+                .is_some_and(|id| greeting::strict_answer(bytes, id).is_some())
+            {
+                return Ok(());
+            }
             return self.settle(h, s, 200, bytes, false, out);
         };
-        let Some(admitted) = s.admitted.clone() else {
+        let Some(admitted) = s.admitted.as_ref() else {
             return Ok(());
         };
         let member = &*admitted.entry.server;
         match react(
-            &message,
+            message,
+            bytes,
             member,
             self.section.servers.get(member),
             s.channel_revision,
         ) {
             Reaction::Pass => Ok(()),
             Reaction::Reply(reply) => self.channel_write(out, &reply, plane::MSG_TEXT),
-            Reaction::Relay(ask) => self.child_asked(h, s, &admitted, ask, out),
-        }
-    }
-
-    /// A granted ask of the child's own, for busbar's caller. The first answers the caller (`input_required`) and
-    /// parks this call; one that comes later waits for the caller to come back and is handed to it.
-    fn child_asked(
-        &self,
-        h: &Host,
-        s: &mut Call,
-        admitted: &AdmittedCall,
-        ask: ChildAsk,
-        out: &mut Out<'_>,
-    ) -> Result<(), Fail> {
-        let cap = self
-            .section
-            .servers
-            .get(&*admitted.entry.server)
-            .and_then(|d| d.max_input_required_rounds)
-            .unwrap_or(crate::tools_config::DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);
-        // The rounds this exchange has used: the retries that led here, and the asks this call already relayed.
-        let used = s
-            .round
-            .saturating_add(s.parked.as_ref().map_or(0, |p| p.rounds));
-        let over_cap = used >= cap;
-        let waiting = s.parked.as_ref().map(|p| p.pending.len());
-        if over_cap || waiting.is_some_and(|n| n >= PENDING_ASKS_MAX) {
-            // Refused on the child's input, which goes on to its answer: the ask has nowhere to go.
-            let refusal = if over_cap {
-                let why = crate::call::AskRefusal::RoundCapExceeded {
-                    server: crate::cold::owned!("{}", admitted.entry.server),
-                    cap,
-                };
-                crate::client::peer::refused(
-                    &crate::raw::Raw::of(&ask.id),
-                    why.audit_reason(),
-                    &crate::cold::owned!("{}", why),
-                )
-            } else {
-                crate::client::peer::refused(
-                    &crate::raw::Raw::of(&ask.id),
-                    crate::child::UNATTRIBUTED,
-                    "the child has more asks waiting for its caller than are held",
-                )
-            };
-            return self.channel_write(out, &refusal, plane::MSG_TEXT);
-        }
-        if let Some(parked) = s.parked.as_mut() {
-            parked.pending.push(ask);
-            return if parked.waiter {
-                self.relay_pending(h, s, out)
-            } else {
+            Reaction::NeedsOwner(id) => {
+                let reply = crate::client::peer::refused(
+                    &id,
+                    crate::child::NO_OWNER,
+                    crate::child::NO_OWNER_MESSAGE,
+                );
+                self.channel_write(out, &reply, plane::MSG_TEXT)?;
+                if s.task.as_ref().is_some_and(|t| t.runner) {
+                    return crate::task_flow::end_task(
+                        s,
+                        out,
+                        crate::tool_tasks::End::Failed(crate::child::NO_OWNER_MESSAGE.into()),
+                    );
+                }
                 Ok(())
-            };
-        }
-        self.relay_child(h, s, admitted, &[ask], out)
-    }
-
-    /// The asks that waited for the caller, relayed now that it is back.
-    fn relay_pending(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let (Some(admitted), Some(parked)) = (s.admitted.clone(), s.parked.as_mut()) else {
-            return Ok(());
-        };
-        let asks = std::mem::take(&mut parked.pending);
-        parked.waiter = false;
-        self.relay_child(h, s, &admitted, &asks, out)
-    }
-
-    /// Relay `asks` to busbar's caller: their requests verbatim under the child's own ids, the child's side kept
-    /// in the ask state. The first answers the client and parks this call (DETACHed under the exchange's key,
-    /// so the child's answer and the caller's retry still find a session); a later one is handed to the call
-    /// that continues.
-    fn relay_child(
-        &self,
-        h: &Host,
-        s: &mut Call,
-        admitted: &AdmittedCall,
-        asks: &[ChildAsk],
-        out: &mut Out<'_>,
-    ) -> Result<(), Fail> {
-        let (result, keys) = relayed_asks(asks);
-        let result = Raw::of(&result);
-        let exchange = match s.parked.as_ref() {
-            Some(parked) => parked.exchange.clone(),
-            None => URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?),
-        };
-        let leg = crate::ask::ChildLeg {
-            launch: None,
-            generation: s.generation,
-            wait: crate::raw::Raw::of(&crate::cold::owned!("{}.{}", s.slot, s.round)),
-            asks: keys,
-            work: Some(exchange.clone()),
-        };
-        let round = s
-            .round
-            .saturating_add(s.parked.as_ref().map_or(0, |p| p.rounds));
-        let state = match self.relay_state(h, s, admitted, &result, round, Some(leg)) {
-            Ok(state) => state,
-            Err(refusal) => {
-                let settled = crate::call::ask_refused(admitted, &refusal);
-                return self.conclude(h, s, admitted, settled, 0, out);
             }
-        };
-        self.write_minted(s, out)?;
-        let body = crate::ask::relayed_result(&admitted.id, &result, &state);
-        if s.parked.is_some() {
-            self.hand_over(s, out, 200, &body)?;
-            if let Some(parked) = s.parked.as_mut() {
-                parked.state = state;
-                parked.rounds = parked.rounds.saturating_add(1);
-            }
-            return Ok(());
-        }
-        s.answer(out, 200, &body)?;
-        wire::detach(out, ASK_TTL_S, &exchange)?;
-        s.parked = Some(Parked {
-            exchange,
-            state,
-            waiter: false,
-            pending: Vec::new(),
-            rounds: 1,
-        });
-        Ok(())
-    }
-
-    /// What this call settled, left for the call that continues: one record under the state it redeemed, and a
-    /// SIGNAL to wake it. The record is there even if the caller has not come back yet.
-    fn hand_over(
-        &self,
-        s: &mut Call,
-        out: &mut Out<'_>,
-        status: u32,
-        body: &[u8],
-    ) -> Result<(), Fail> {
-        let Some(parked) = s.parked.as_mut() else {
-            return Ok(());
-        };
-        parked.waiter = false;
-        let key = out_key(&parked.exchange, &parked.state);
-        wire::store_caller(
-            out,
-            &mut s.scratch,
-            &key,
-            &out_pack(status, body),
-            ASK_TTL_S,
-        )?;
-        wire::signal_caller(out, &waiter_key(&parked.exchange))
-    }
-
-    /// The client's answer for this call: written to the client, or, for a call that already answered its
-    /// client with a relayed ask, handed to the call that continues.
-    fn deliver(
-        &self,
-        s: &mut Call,
-        out: &mut Out<'_>,
-        status: u32,
-        body: &[u8],
-    ) -> Result<(), Fail> {
-        if s.parked.is_some() {
-            self.hand_over(s, out, status, body)
-        } else {
-            s.answer(out, status, body)
         }
     }
 
@@ -4263,6 +5398,38 @@ impl Mcp {
         sse: bool,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let revision = s.member_revision();
+        self.settle_member(
+            h,
+            s,
+            MemberReply {
+                revision,
+                status,
+                raw,
+                sse,
+            },
+            out,
+        )
+    }
+
+    fn settle_member(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        reply: MemberReply<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let MemberReply {
+            raw, status, sse, ..
+        } = reply;
+        if let Some(job) = s.apps.as_ref() {
+            let Some(sent) = job.sent.clone() else {
+                return Self::apps_refused(s, out, "UI resource read failed.");
+            };
+            s.status = status;
+            s.sse = sse;
+            return self.apps_finish(s, raw, &sent, out);
+        }
         if let Some(sighting) = s.listing_sighting.take() {
             s.ladder = None;
             return self.listing_done(s, sighting, out);
@@ -4274,11 +5441,7 @@ impl Mcp {
             return Ok(());
         };
         let def = self.section.servers.get(&*admitted.entry.server);
-        let sent_id = if s.channel == Channel::None {
-            Raw::of(&crate::client::jsonrpc::dispatch_request_id(s.round))
-        } else {
-            Raw::of(&crate::cold::owned!("{}.{}", s.slot, s.round))
-        };
+        let sent_id = Self::sent_operation_id(s)?.clone();
         let task_leg = s
             .task
             .as_ref()
@@ -4288,7 +5451,24 @@ impl Mcp {
             let body = crate::call::answer_body(raw, sse, &sent_id);
             s.output_answer = crate::output::raise(&body);
         }
-        let settled = settle_call_as(&admitted, def, status, raw, sse, s.round, &sent_id);
+        let caller = s.caller_revision();
+        let settled = settle_call_as(&admitted, def, reply, caller, s.round, &sent_id);
+        let settled = match (&s.child_capabilities, &settled) {
+            (Some(caps), Settled::Relay { result, .. })
+                if !greeting::allows_result(caps, result) =>
+            {
+                crate::call::ask_refused(
+                    &admitted,
+                    &crate::call::AskRefusal::Malformed {
+                        server: crate::cold::text(&admitted.entry.server),
+                        reason: std::borrow::Cow::Borrowed(
+                            "the caller did not offer the requested input capability",
+                        ),
+                    },
+                )
+            }
+            _ => settled,
+        };
         let bytes_in = raw.len() as u64;
         if let Some(sent_id) = task_leg {
             let leg = crate::call::leg_of(&settled, raw, sse, &sent_id);
@@ -4297,9 +5477,6 @@ impl Mcp {
         self.conclude(h, s, &admitted, settled, bytes_in, out)
     }
 
-    /// What the call settled to, said to whoever holds its client: the client itself, or, for a call that
-    /// already answered its client with a relayed child ask, the call that continues (`deliver`). A parked
-    /// call is over once it has delivered a final answer.
     /// The member failed after this call's answer began as an event stream: the failure is the
     /// stream's last event, the call's own failure answer.
     fn fail_streaming(
@@ -4333,37 +5510,16 @@ impl Mcp {
                     s.output_answer = None;
                 }
                 let (status, body) = self.apps_reply(s, admitted, out, status, body)?;
-                if s.awaiting.take().is_some() {
-                    // The caller's retry could not be carried to the child: its answer is this refusal.
-                    s.answer(out, status, &body)?;
-                    return wire::finish(out);
-                }
-                self.deliver(s, out, status, &body)?;
+                s.answer(out, status, &body)?;
                 self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
-                if s.parked.is_some() {
-                    return wire::finish(out);
-                }
                 Ok(())
             }
-            Settled::Relay {
-                result,
-                round,
-                child,
-            } => {
+            Settled::Relay { result, round } => {
                 // The member asks busbar's caller: its state is a record in the caller's scope.
-                match self.relay_state(h, s, admitted, &result, round, child) {
+                match self.relay_state(h, s, admitted, &result, round) {
                     Ok(state) => {
-                        self.write_minted(s, out)?;
                         let body = crate::ask::relayed_result(&admitted.id, &result, &state);
-                        if s.parked.is_some() {
-                            self.deliver(s, out, 200, &body)?;
-                            if let Some(parked) = s.parked.as_mut() {
-                                parked.state = state;
-                            }
-                            Ok(())
-                        } else {
-                            self.answer_input_required(s, out, &body)
-                        }
+                        self.publish_ask(h, s, out, PublishAsk::Relay(body))
                     }
                     Err(refusal) => {
                         let refused = crate::call::ask_refused(admitted, &refusal);
@@ -4382,19 +5538,33 @@ impl Mcp {
         admitted: &AdmittedCall,
         result: &Raw,
         round: u32,
-        child: Option<crate::ask::ChildLeg>,
     ) -> Result<String, crate::call::AskRefusal> {
         let task_mode = s.task.is_some();
+        if admitted.roots_epoch == Some(0) {
+            return Err(crate::call::AskRefusal::Malformed {
+                server: crate::cold::text(&admitted.entry.server),
+                reason: "the earlier roots answer requires a fresh exchange".into(),
+            });
+        }
+        let ttl = if task_mode {
+            crate::tool_tasks::TASK_RELAY_TTL_SECS
+        } else {
+            ASK_TTL_S
+        };
         let leg = crate::ask::UpstreamLeg {
             member: admitted.entry.server.to_string(),
             state: result.at("/requestState"),
             round: round.saturating_add(1),
-            child,
+            child: None,
             answers: crate::call::own_answers(admitted),
         };
         let mut seal = RecordSeal {
             h,
             loaded: None,
+            original_params: None,
+            observation: admitted
+                .roots_epoch
+                .map_or(s.roots_epoch, |e| RootsEpoch::Present(e.to_le_bytes())),
             minted: Vec::new(),
             redeemed: None,
         };
@@ -4408,15 +5578,17 @@ impl Mcp {
             } else {
                 self.catalogue.generation()
             },
-            now: s.now,
-            roots_epoch: s.roots_epoch,
+            now: s.wall_ns / 1_000_000_000,
+            roots_epoch: s.roots_epoch.epoch().unwrap_or(0),
         };
-        let ttl = if task_mode {
-            crate::tool_tasks::TASK_RELAY_TTL_SECS
-        } else {
-            ASK_TTL_S
-        };
-        let state = crate::ask::relay_state_for(bind, &admitted.sent_digest, &leg, ttl, &mut seal);
+        let state = crate::ask::relay_state_for(
+            bind,
+            &admitted.sent_digest,
+            &leg,
+            admitted.roots_epoch,
+            ttl,
+            &mut seal,
+        );
         s.minted.extend(seal.minted);
         state.ok_or_else(|| crate::call::AskRefusal::Malformed {
             server: crate::cold::owned!("{}", admitted.entry.server),
@@ -4454,6 +5626,8 @@ fn placeholder_state() -> AskState {
         issued_at: 0,
         ttl_secs: 0,
         roots_epoch: None,
+        issued: None,
+        retained_roots: false,
         upstream: None,
         answers: None,
     }
@@ -4468,9 +5642,201 @@ fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
 }
 
 #[cfg(test)]
+mod ask_redemption_tests {
+    use super::*;
+    use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn duplicate_awaited_commit_records_cannot_authorize_a_transition() {
+        let mut reply = Reply::new();
+        for outcome in [commit::CONFLICT, commit::APPLIED] {
+            reply
+                .put_pod(
+                    tag::COMMITTED,
+                    &CommittedRec {
+                        check: COMMIT_CHECK,
+                        outcome,
+                        failed: 0,
+                        status: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let batch = read_committed(reply.as_bytes());
+        assert!(batch.invalid_awaited);
+        assert!(batch.awaited.is_none());
+    }
+
+    #[test]
+    fn projected_successors_keep_the_roots_free_publication_path() {
+        for project in [false, true] {
+            for predecessor in [false, true] {
+                assert!(needs_issuance_receipt(project, predecessor, true));
+            }
+            assert!(!needs_issuance_receipt(project, false, false));
+        }
+        assert!(needs_issuance_receipt(false, true, false));
+        assert!(!needs_issuance_receipt(true, true, false));
+    }
+
+    #[test]
+    fn intermediate_transition_commits_the_spend_anchor_and_successor_together() {
+        use busbar_plugin_abi::records::{RecDelRec, RecPredRec, RecPutRec};
+        let binding = RootsEpoch::Missing.bind(None, || Some([3; 8])).unwrap();
+        let mint = Minted {
+            expires_at: ASK_TTL_S,
+            id: "v2.next".into(),
+            value: b"state".to_vec(),
+            ttl: ASK_TTL_S,
+            roots: Some(binding),
+        };
+        let mut scratch = Vec::new();
+        crate::commit_writer::with_writer(&mut scratch, |w| {
+            mint.transition(w, Some("ask2/v2.old"), None).unwrap();
+            let mut ops = Records::new(w.tail());
+            for (flags, key) in [
+                (commit::PRED_PRESENT, "ask2/v2.old"),
+                (commit::PRED_ABSENT, crate::roots::KEY),
+                (commit::PRED_ABSENT, "ask2/v2.next"),
+            ] {
+                let record = ops.next().unwrap().unwrap();
+                assert_eq!(record.tag, generic::REC_PRED);
+                let (head, body) = record.pod_tail::<RecPredRec>().unwrap();
+                assert_eq!(head.flags, flags | commit::REC_CALLER);
+                assert_eq!(body, key.as_bytes());
+            }
+            let record = ops.next().unwrap().unwrap();
+            assert_eq!(record.tag, generic::REC_DEL);
+            let (del, key) = record.pod_tail::<RecDelRec>().unwrap();
+            assert_eq!(del.flags, commit::REC_CALLER);
+            assert_eq!(key, b"ask2/v2.old");
+            let epoch = binding.epoch.to_le_bytes();
+            for (key, value, ttl) in [
+                (crate::roots::KEY, epoch.as_slice(), crate::roots::TTL_S),
+                ("ask2/v2.next", b"state".as_slice(), ASK_TTL_S),
+            ] {
+                let record = ops.next().unwrap().unwrap();
+                assert_eq!(record.tag, generic::REC_PUT);
+                let (head, body) = record.pod_tail::<RecPutRec>().unwrap();
+                assert_eq!((head.flags, head.ttl_s), (commit::REC_CALLER, ttl));
+                assert_eq!(
+                    body.split_at(head.key_len as usize),
+                    (key.as_bytes(), value)
+                );
+            }
+            assert!(ops.next().is_none());
+        });
+    }
+
+    #[test]
+    fn versioned_handles_use_an_independent_physical_key() {
+        assert_eq!(ask_key("older"), "ask/older");
+        assert_eq!(ask_key("v2.new"), "ask2/v2.new");
+    }
+
+    #[test]
+    fn only_the_awaited_commit_reports_the_redemption_result() {
+        let mut reply = Reply::new();
+        reply
+            .put_pod(
+                tag::COMMITTED,
+                &CommittedRec {
+                    check: flows::SESSION_TOUCH_CHECK,
+                    outcome: commit::APPLIED,
+                    failed: 0,
+                    status: 0,
+                },
+            )
+            .unwrap();
+        let batch = read_committed(reply.as_bytes());
+        assert!(batch.maintenance_only());
+        assert!(batch.awaited.is_none());
+        assert_eq!(
+            ask_redeemed(
+                Some(CommittedRec {
+                    check: flows::SESSION_TOUCH_CHECK,
+                    outcome: commit::APPLIED,
+                    failed: 0,
+                    status: 0,
+                }),
+                true,
+            ),
+            Err(Rejected::Unavailable)
+        );
+
+        reply
+            .put_pod(
+                tag::COMMITTED,
+                &CommittedRec {
+                    check: COMMIT_CHECK,
+                    outcome: commit::CONFLICT,
+                    failed: 1,
+                    status: 0,
+                },
+            )
+            .unwrap();
+        let batch = read_committed(reply.as_bytes());
+        let done = batch.awaited;
+        let touched = batch.touched;
+        assert!(touched);
+        assert_eq!(ask_redeemed(done, true), Err(Rejected::StaleRoots));
+        reply
+            .put_pod(
+                tag::COMMITTED,
+                &CommittedRec {
+                    check: COMMIT_CHECK,
+                    outcome: commit::APPLIED,
+                    failed: 0,
+                    status: 0,
+                },
+            )
+            .unwrap();
+        let batch = read_committed(reply.as_bytes());
+        assert!(batch.invalid_awaited && batch.touched && batch.awaited.is_none());
+        assert!(!batch.maintenance_only());
+    }
+
+    #[test]
+    fn redemption_requires_applied_and_checks_conflict_indices() {
+        for (outcome, failed, status, roots_bound, expected) in [
+            (commit::APPLIED, 0, 0, true, Ok(())),
+            (commit::APPLIED, 0, 0, false, Ok(())),
+            (commit::CONFLICT, 0, 0, true, Err(Rejected::AlreadySpent)),
+            (commit::CONFLICT, 1, 0, true, Err(Rejected::StaleRoots)),
+            (commit::CONFLICT, 1, 0, false, Err(Rejected::Unavailable)),
+            (commit::CONFLICT, 2, 0, true, Err(Rejected::Unavailable)),
+            (commit::APPLIED, 0, 1, true, Err(Rejected::Unavailable)),
+            (commit::CONFLICT, 0, 1, true, Err(Rejected::Unavailable)),
+            (0, 0, 1, false, Err(Rejected::Unavailable)),
+        ] {
+            let done = CommittedRec {
+                check: COMMIT_CHECK,
+                outcome,
+                failed,
+                status,
+            };
+            assert_eq!(ask_redeemed(Some(done), roots_bound), expected);
+        }
+        assert_eq!(ask_redeemed(None, false), Err(Rejected::Unavailable));
+    }
+}
+
+#[cfg(test)]
 mod channel_record_tests {
     use super::*;
     use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn ordinary_http_and_line_calls_have_the_model_projection() {
+        let config = crate::apps::AppsCfg {
+            enabled: true,
+            ..crate::apps::AppsCfg::default()
+        };
+        for line in [false, true] {
+            let call = Call::new(line, "caller".into());
+            assert!(!call.apps_scope(1).effective(&config).enabled());
+        }
+    }
 
     #[test]
     fn selected_callback_matches_the_retained_request_before_emitting() {
@@ -4516,6 +5882,31 @@ mod channel_record_tests {
         let mut refused = Reply::new();
         assert!(selected_channel(&section, &mut call, &target, &mut refused).is_err());
         assert!(refused.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn new_attachments_require_new_tool_verification() {
+        for prior in [LookStep::Passed, LookStep::Judging, LookStep::Done] {
+            let mut call = Call::new(false, String::new());
+            call.look = Some(Look {
+                server: "kid".into(),
+                tool: "work".into(),
+                step: prior,
+                observation: None,
+                base: String::new(),
+                at: 0,
+            });
+            attach_channel(&mut call, "kid", &mut Reply::new()).unwrap();
+            let step = call.look.as_ref().unwrap().step;
+            assert_eq!(
+                step,
+                if prior == LookStep::Done {
+                    LookStep::Done
+                } else {
+                    LookStep::Due
+                }
+            );
+        }
     }
 
     #[test]
@@ -4603,3 +5994,178 @@ mod stdio_greeting_tests;
 #[cfg(test)]
 #[path = "tests/core_refusal_tests.rs"]
 mod core_refusal_tests;
+
+#[cfg(test)]
+mod listing_page_transport_tests {
+    use super::*;
+    use crate::ladder::{Answer, Ladder};
+    use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn rebinding_a_session_tool_call_updates_only_its_id_and_existing_progress_token() {
+        let id = Raw::of(&"next.operation");
+        for body in [
+            br#"{"id":1,"method":"tools/call","params":{"_meta":{"progressToken":"busbar-1"},"arguments":{"id":1.00}}}"#.as_slice(),
+            br#"{"params":{"arguments":{"id":1.00},"_meta":{"progressToken":1}},"method":"tools/call","id":1}"#,
+        ] {
+            let mut call = crate::ladder::posted(crate::client::jsonrpc::OutboundRequest {
+                body: Vec::from(body), ..Default::default()
+            });
+            call.bind_member_id(&id).unwrap();
+            assert_eq!(emitted_id(&call.body).unwrap(), id);
+            let params = crate::checks::member(&call.body, "params").unwrap();
+            let meta = crate::checks::member(params, "_meta").unwrap();
+            assert_eq!(crate::checks::member(meta, "progressToken"), Some(br#""busbar-next.operation""#.as_slice()));
+            assert_eq!(crate::checks::member(params, "arguments"), Some(br#"{"id":1.00}"#.as_slice()));
+        }
+    }
+
+    #[test]
+    fn session_ids_require_entropy_and_do_not_wrap() {
+        let mut ids = HttpOperationIds::default();
+        assert!(ids.next("call", || None).is_err());
+        let first = ids.next("call", || Some([1; 16])).unwrap();
+        let second = ids
+            .next("call", || panic!("the admission already has its nonce"))
+            .unwrap();
+        assert_ne!(first, second);
+        ids.sequence = u64::MAX;
+        assert!(ids.next("call", || None).is_err());
+    }
+
+    fn listing() -> Call {
+        let mut s = Call::new(false, String::new());
+        s.listing_url = "/mcp".to_string();
+        let mut req = crate::client::jsonrpc::OutboundRequest::default();
+        crate::client::jsonrpc::tools_list(&mut req, "/mcp", admin::LISTING_ID, None)
+            .expect("listing");
+        let (ladder, _) = Ladder::start(
+            crate::ladder::posted(req),
+            Answer {
+                status: 405,
+                raw: Vec::new(),
+                sse: false,
+            },
+        )
+        .expect("ladder");
+        s.ladder = Some(ladder);
+        s
+    }
+
+    fn receive_first_page(s: &mut Call) {
+        let page = json::json!({"jsonrpc":"2.0","id":admin::LISTING_ID,"result":{"tools":[],"nextCursor":"second"}});
+        assert!(
+            matches!(s.pages.take(200,&json::to_vec(&page).unwrap(),false,&Raw::of(&admin::LISTING_ID)),admin::Page::More(cursor) if cursor == "second")
+        );
+    }
+
+    #[test]
+    fn operator_pages_use_the_named_legacy_post_address_until_the_last_sighting() {
+        let mut s = listing();
+        s.probe = Some(ProbeJob {
+            name: "member".into(),
+            sight: true,
+            outcome: None,
+        });
+        Mcp::open_legacy_link(&mut s);
+        let link = s.link.as_mut().unwrap();
+        link.opened(200, true);
+        link.feed(b"event: endpoint\ndata: /messages?session=one\n\n");
+        let offered = json::json!({"jsonrpc":"2.0","id":crate::client::compat::INITIALIZE_ID,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"member","version":"1"}}});
+        link.feed(format!("data: {offered}\n\n").as_bytes());
+        link.posted(crate::ladder::exchange::INITIALIZED, 202);
+        let page = json::json!({"jsonrpc":"2.0","id":admin::LISTING_ID,"result":{"tools":[],"nextCursor":"second"}});
+        assert!(matches!(
+            link.feed(format!("data: {page}\n\n").as_bytes()),
+            crate::link::LinkStep::Settle(_)
+        ));
+        assert!(link.held());
+        receive_first_page(&mut s);
+        let mut out = Reply::new();
+        Mcp::listing_http_page(&mut s, "second", || Some([9; 16]), &mut out).unwrap();
+        let path = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == generic::H_PATH)
+            .unwrap();
+        assert_eq!(path.text().unwrap(), "/messages?session=one");
+        let id = Mcp::sent_operation_id(&s).unwrap().clone();
+        let final_page = json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}});
+        let link = s.link.as_mut().unwrap();
+        let crate::link::LinkStep::Settle(answer) =
+            link.feed(format!("data: {final_page}\n\n").as_bytes())
+        else {
+            panic!("second page")
+        };
+        assert!(matches!(
+            s.pages
+                .take(answer.status, &answer.raw, answer.sse, &Raw::of(&id)),
+            admin::Page::Done(Sighting::Seen(_))
+        ));
+        link.release();
+        assert!(matches!(
+            link.posted(LOOK_PAGES, 202),
+            crate::link::LinkStep::Wait
+        ));
+        assert!(link.over());
+    }
+
+    #[test]
+    fn verification_pages_keep_the_offered_revision_without_a_session_id() {
+        let mut s = listing();
+        s.look = Some(Look {
+            server: "member".into(),
+            tool: "read".into(),
+            observation: None,
+            step: LookStep::Listing,
+            base: String::new(),
+            at: 0,
+        });
+        let climb = s.ladder.as_mut().unwrap();
+        let offer = json::json!({"jsonrpc":"2.0","id":crate::client::compat::INITIALIZE_ID,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"member","version":"1"}}});
+        let answer = Answer {
+            status: 200,
+            raw: json::to_vec(&offer).unwrap(),
+            sse: false,
+        };
+        climb.initialized(&answer, None);
+        assert!(climb.notified(202, &[]).is_some());
+        receive_first_page(&mut s);
+        let mut out = Reply::new();
+        Mcp::listing_http_page(&mut s, "second", || Some([9; 16]), &mut out).unwrap();
+        let fields: Vec<_> = Records::new(out.as_bytes())
+            .flatten()
+            .filter(|r| r.tag == generic::PAIR)
+            .map(|r| r.pair().unwrap())
+            .collect();
+        assert!(fields.iter().any(|(name, value)| name
+            .eq_ignore_ascii_case("mcp-protocol-version")
+            && *value == b"2025-11-25"));
+        assert!(!fields
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id")));
+    }
+}
+
+#[cfg(test)]
+mod attempt_head_tests {
+    use super::*;
+    use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn retry_after_accepts_a_delay_or_a_member_date() {
+        let now = 784111770 * 1_000_000_000_u64;
+        for (field, clock, seconds) in [
+            ("Sun, 06 Nov 1994 08:49:37 GMT", now, 7),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", now + 10_000_000_000, 0),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", 0, 0),
+            (" 120 ", 0, 120),
+            ("invalid", now, 0),
+        ] {
+            let mut records = Reply::new();
+            records
+                .put_pair(generic::PAIR, "Retry-After", field.as_bytes())
+                .unwrap();
+            assert_eq!(read_head(records.as_bytes(), clock).2, seconds);
+        }
+    }
+}

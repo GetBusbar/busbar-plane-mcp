@@ -19,28 +19,39 @@
 //! | key | value |
 //! |-----|-------|
 //! | `task/<id>` | [`State`]: status, generation, last update, result chunk count: exact, so a `PRED_EQUALS` on it is |
-//! | `task/<id>/meta` | [`Meta`]: created-at and the digest of the call it runs |
-//! | `task/<id>/lease` | present while a runner holds the task (ttl [`RUN_LEASE_MS`]) |
-//! | `task/<id>/run/<gen>` | the one-time run claim of generation `gen` (`PRED_ABSENT`) |
-//! | `task/<id>/r/<n>` | the terminal value, in chunks |
-//! | `task/<id>/q/<gen>/<n>` | the [`Park`] document of the park at `gen`, in chunks |
-//! | `task/<id>/a/<h>`, `task/<id>/x/<h>` | one answer to the task's own ask, or to its upstream's ask |
+//! | `task/<id>/meta` | [`Meta`]: created-at and the digest of the call it runs, retained with terminal state |
+//! | `task/<id>/v2/<nonce>/lease` | exact working state, renewed under the state and lease predicates |
+//! | `task/<id>/v2/<nonce>/<gen>/run` | per-incarnation, one-time run claim |
+//! | `task/<id>/v2/<nonce>/<gen>/park/<n>` | exact chunks of the current versioned park |
+//! | `task/<id>/v2/<nonce>/<gen>/{owner,relay}` | tagged cumulative operator and current member answers |
+//! | `task/<id>/lease`, `task/<id>/run/<gen>` | historical working lease and run claim |
+//! | `task/<id>/layout` | the terminal result layout, absent on legacy records |
+//! | `task/<id>/r/!<n>` | the terminal value, in chunks committed with the state |
+//! | `task/<id>/q/<gen>/<n>` | historical park document at `gen`, in chunks |
+//! | `task/<id>/a/<h>`, `task/<id>/x/<h>` | historical operator or member answer |
 //!
 //! Every verb and the runner move the state by a `COMMIT` predicated on the state bytes it read, so a
 //! cancel committed first always wins and a late result never overwrites it.
 
+mod active;
+pub(crate) use active::{ActiveV2, ParkBundle, ParkRead, Progress, RelayPermit, HEARTBEAT_CHECK};
+
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use busbar_contract::json;
 
 use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::records::Out;
-use serde::{ser::SerializeMap as _, Serialize};
+use serde::{ser::SerializeMap as _, Deserialize, Serialize};
 
 use crate::ask::CallerAsk;
-use crate::checks::{elements, member, text_member, text_of};
+use crate::catalogue::ToolEntry;
+#[cfg(test)]
+use crate::checks::text_of;
+use crate::checks::{elements, member, text_member};
 use crate::raw::Raw;
+use crate::tools_config::{AskRoundCfg, TaskSupport};
 
 /// How long a terminal task's records stand, and the `ttlMs` its wire shape states.
 pub const TASK_TTL_MS: u64 = 300_000;
@@ -70,12 +81,16 @@ const RUN_CLAIM_TTL_MS: u64 = ACTIVE_TASK_ABANDON_MS + TASK_TTL_MS;
 /// stay parked on its caller, a human's answer included.
 pub const TASK_RELAY_TTL_SECS: u64 = ACTIVE_TASK_ABANDON_MS / 1000;
 
-/// The bytes of one record of a chunked value (a result, a park document).
+/// The bytes of one legacy result chunk, park chunk or answer record.
 pub const RESULT_CHUNK_BYTES: usize = 480;
 
 /// The most chunks one value is written in: a task whose result is longer settles `failed`, in words
 /// ([`kept_bytes`]), never held only in hand.
 pub const MAX_RESULT_CHUNKS: usize = 480;
+
+/// Terminal chunks share one COMMIT with the terminal state and fit its operation limit.
+const TERMINAL_CHUNK_BYTES: usize = 4_096;
+const TERMINAL_LAYOUT_MARKER: &[u8] = b"r1";
 
 /// How long a runner may go unheard from before another reader takes its task as left behind (the process
 /// running it gone): beyond its member's own timeout. Re-stored every third of it.
@@ -83,9 +98,6 @@ pub const RUN_LEASE_MS: u64 = 300_000;
 
 /// How often a runner reads its task's record: a cancel from any replica stops it within one of these.
 pub const RUNNER_TICK_NS: u64 = 1_000_000_000;
-
-/// The most records one `LOOKUP` of a task's prefix reads.
-pub const READ_LIMIT: u32 = 1_024;
 
 /// The most bytes a task keeps in the records, its result or one park document.
 #[must_use]
@@ -154,10 +166,25 @@ pub struct State {
     pub at_ms: u64,
     /// How many result chunks a terminal state is read back from.
     pub chunks: u32,
+    /// Versioned active record. Terminal and historical records use the four-field grammar.
+    pub(crate) active: Option<ActiveV2>,
 }
 
 impl fmt::Display for State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(active) = self.active {
+            return write!(
+                f,
+                "v2.{:032x}.{}.{}.{}.{}.{}.{}",
+                active.incarnation,
+                self.status.token(),
+                self.gen,
+                active.revision,
+                self.at_ms,
+                active.chunks(),
+                active.park_bytes
+            );
+        }
         write!(
             f,
             "{}.{}.{}.{}",
@@ -178,6 +205,7 @@ impl State {
             gen,
             at_ms,
             chunks: 0,
+            active: None,
         }
     }
 
@@ -187,6 +215,11 @@ impl State {
         State {
             status,
             at_ms,
+            active: if status.is_terminal() {
+                None
+            } else {
+                self.active
+            },
             ..self
         }
     }
@@ -201,12 +234,16 @@ impl State {
     /// A state read back; `None` for bytes that are not one.
     #[must_use]
     pub fn read(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(b"v2.") {
+            return ActiveV2::decode(bytes);
+        }
         let mut parts = std::str::from_utf8(bytes).ok()?.split('.');
         let state = State {
             status: Status::of_token(parts.next()?)?,
             gen: parts.next()?.parse().ok()?,
             at_ms: parts.next()?.parse().ok()?,
             chunks: parts.next()?.parse().ok()?,
+            active: None,
         };
         parts.next().is_none().then_some(state)
     }
@@ -240,7 +277,6 @@ impl fmt::Display for Meta {
 
 impl Meta {
     /// The record's bytes ([`Meta`]'s `Display`): `m1|<created>|<digest>`.
-    #[cfg(test)]
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
         format!("{self}").into_bytes()
@@ -290,18 +326,11 @@ pub fn run_key(id: &str, gen: u64) -> String {
     format!("task/{id}/run/{gen}")
 }
 
-/// The key of chunk `n` of task `id`'s terminal value: ordered, so a listing reads them back in order.
-struct ChunkKey<'a>(&'a str, u32);
-
-impl fmt::Display for ChunkKey<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "task/{}/r/{:04}", self.0, self.1)
-    }
-}
-
 /// The key of chunk `n` of the park document of generation `gen`.
+#[cfg(test)]
 struct ParkKey<'a>(&'a str, u64, u32);
 
+#[cfg(test)]
 impl fmt::Display for ParkKey<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "task/{}/q/{}/{:04}", self.0, self.1, self.2)
@@ -333,7 +362,7 @@ impl fmt::Display for AnswerKey<'_> {
 #[cfg(test)]
 #[must_use]
 fn chunk_key(id: &str, n: u32) -> String {
-    format!("{}", ChunkKey(id, n))
+    format!("task/{id}/r/{n:04}")
 }
 
 /// [`ParkKey`] as a `String`.
@@ -344,10 +373,9 @@ fn park_key(id: &str, gen: u64, n: u32) -> String {
 }
 
 /// [`AnswerKey`] as a `String`.
-#[cfg(test)]
 #[must_use]
-fn answer_key(id: &str, relay: bool, key: &str) -> String {
-    format!("{}", AnswerKey { id, relay, key })
+pub(crate) fn answer_key(id: &str, relay: bool, key: &str) -> String {
+    crate::cold::owned!("{}", AnswerKey { id, relay, key })
 }
 
 /// The record one answer is kept in: `[key, value]`, written by the facade.
@@ -371,21 +399,6 @@ pub(crate) fn is_prefix(key: &[u8], id: &str) -> bool {
     key.strip_prefix(b"task/".as_slice()) == Some(id.as_bytes())
 }
 
-/// STORE the lease of task `id`: a runner holds the task while it stands.
-///
-/// # Errors
-///
-/// A record the host's buffer cannot take.
-pub(crate) fn store_lease(out: &mut Out<'_>, buf: &mut Vec<u8>, id: &str) -> Result<(), Fail> {
-    crate::commit_writer::store_caller_key(
-        out,
-        buf,
-        format_args!("task/{id}/lease"),
-        &[],
-        RUN_LEASE_MS / 1000,
-    )
-}
-
 /// One record: key and value.
 #[cfg(test)]
 pub type Records = Vec<(String, Vec<u8>)>;
@@ -402,59 +415,6 @@ pub fn document(value: &impl Serialize) -> Result<Vec<u8>, usize> {
         return Err(bytes.len());
     }
     Ok(bytes)
-}
-
-/// STORE the terminal document `bytes` of task `id` in chunks, in the caller's scope: the number of records.
-///
-/// # Errors
-///
-/// A record the host's buffer cannot take.
-pub(crate) fn store_result(
-    out: &mut Out<'_>,
-    buf: &mut Vec<u8>,
-    id: &str,
-    bytes: &[u8],
-) -> Result<u32, Fail> {
-    store_chunks(out, buf, bytes, |n| ChunkKey(id, n), TASK_TTL_MS / 1000)
-}
-
-/// STORE the park document `bytes` of generation `gen` of task `id` in chunks, in the caller's scope.
-///
-/// # Errors
-///
-/// A record the host's buffer cannot take.
-pub(crate) fn store_park(
-    out: &mut Out<'_>,
-    buf: &mut Vec<u8>,
-    id: &str,
-    gen: u64,
-    bytes: &[u8],
-) -> Result<(), Fail> {
-    store_chunks(
-        out,
-        buf,
-        bytes,
-        |n| ParkKey(id, gen, n),
-        ACTIVE_TASK_ABANDON_MS / 1000,
-    )
-    .map(|_| ())
-}
-
-/// `bytes` stored in records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`: how many.
-fn store_chunks<K: fmt::Display>(
-    out: &mut Out<'_>,
-    buf: &mut Vec<u8>,
-    bytes: &[u8],
-    key: impl Fn(u32) -> K,
-    ttl_s: u64,
-) -> Result<u32, Fail> {
-    let mut count = 0u32;
-    for chunk in bytes.chunks(RESULT_CHUNK_BYTES) {
-        let key = key(count);
-        crate::commit_writer::store_caller_key(out, buf, format_args!("{key}"), chunk, ttl_s)?;
-        count += 1;
-    }
-    Ok(count)
 }
 
 /// `value`'s bytes cut into records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`.
@@ -483,6 +443,7 @@ pub fn result_chunks(id: &str, terminal: &impl Serialize) -> Result<Records, usi
 }
 
 /// The chunks' bytes as one buffer: the one chunk itself, or the chunks joined.
+#[cfg(test)]
 fn joined<'a>(mut chunks: impl Iterator<Item = &'a [u8]>) -> std::borrow::Cow<'a, [u8]> {
     let Some(first) = chunks.next() else {
         return std::borrow::Cow::Borrowed(&[]);
@@ -498,9 +459,105 @@ fn joined<'a>(mut chunks: impl Iterator<Item = &'a [u8]>) -> std::borrow::Cow<'a
     std::borrow::Cow::Owned(all)
 }
 
+/// The chunk layout selected by the terminal record's marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalLayout {
+    Legacy,
+    Atomic,
+}
+
+impl TerminalLayout {
+    pub(crate) fn from_records(state: &[u8], marker: Option<&[u8]>) -> Option<Self> {
+        // The numeric sign is accepted by older readers. It also prevents a missing marker from
+        // making an atomic publication look like a legacy record during a partial read.
+        let atomic = state.rsplit(|&byte| byte == b'.').next()?.starts_with(b"+");
+        match (atomic, marker) {
+            (false, None) => Some(Self::Legacy),
+            (true, Some(bytes)) if bytes == TERMINAL_LAYOUT_MARKER => Some(Self::Atomic),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lookup_prefix(self, id: &str) -> String {
+        let start = match self {
+            Self::Legacy => '0',
+            Self::Atomic => '!',
+        };
+        format!("task/{id}/r/{start}")
+    }
+
+    pub(crate) fn chunk_bytes(self) -> usize {
+        match self {
+            Self::Legacy => RESULT_CHUNK_BYTES,
+            Self::Atomic => TERMINAL_CHUNK_BYTES,
+        }
+    }
+
+    pub(crate) fn limit(self, state: State) -> Option<u32> {
+        let max = u32::try_from(kept_bytes().div_ceil(self.chunk_bytes())).ok()?;
+        (1..=max).contains(&state.chunks).then_some(state.chunks)
+    }
+
+    /// Read exactly the committed indices in the selected layout.
+    pub(crate) fn document<'a>(
+        self,
+        id: &str,
+        state: State,
+        hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Option<Raw> {
+        let expected = match state.status {
+            Status::Completed => "result",
+            Status::Failed => "error",
+            _ => return None,
+        };
+        let count = usize::try_from(self.limit(state)?).ok()?;
+        let prefix = self.lookup_prefix(id);
+        let digits = match self {
+            Self::Legacy => 3, // The lookup prefix includes the first zero.
+            Self::Atomic => 4,
+        };
+        let mut chunks = vec![None; count];
+        for (key, value) in hits {
+            let Some(suffix) = key.strip_prefix(prefix.as_bytes()) else {
+                continue;
+            };
+            if suffix.len() != digits || !suffix.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let index: usize = std::str::from_utf8(suffix).ok()?.parse().ok()?;
+            if let Some(chunk) = chunks.get_mut(index) {
+                if chunk.replace(value).is_some() {
+                    return None;
+                }
+            }
+        }
+        let chunk_bytes = self.chunk_bytes();
+        let mut document = Vec::with_capacity((count * chunk_bytes).min(kept_bytes()));
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let chunk = chunk?;
+            let remaining = kept_bytes() - document.len();
+            if chunk.is_empty()
+                || chunk.len() > chunk_bytes.min(remaining)
+                || (index + 1 < count && chunk.len() != chunk_bytes)
+            {
+                return None;
+            }
+            document.extend_from_slice(chunk);
+        }
+        let object = busbar_contract::spans::members(&document, 0)?;
+        if object.close + 1 != document.len()
+            || !matches!(object.members.as_slice(), [member] if member.key == expected)
+        {
+            return None;
+        }
+        json::parse::<Raw>(&document).ok()
+    }
+}
+
 /// The first JSON document the chunks' bytes hold (an earlier, longer value's chunks past it are not read),
 /// as the facade writes it; `None` when they hold none.
 #[must_use]
+#[cfg(test)]
 pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> {
     let bytes = joined(chunks);
     let end = busbar_contract::spans::value_end(&bytes, 0)?;
@@ -508,12 +565,113 @@ pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> 
 }
 /// What an upstream's ask a task is parked on keeps: busbar's sealed state the retry presents, and the keys
 /// the upstream asked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Relay {
     /// Busbar's sealed state the retry presents.
     pub state: String,
     /// The upstream's `inputRequests` keys, in its order.
     pub keys: Vec<String>,
+}
+
+/// The admitted registration and upstream tool, and the contract under which the caller answered.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct OperatorBinding {
+    contract_digest: String,
+    server: String,
+    tool: String,
+}
+
+impl OperatorBinding {
+    pub(crate) fn capture(entry: &ToolEntry, caller_ask_cap: u32) -> Option<Self> {
+        Some(Self {
+            contract_digest: Self::contract_digest(entry, caller_ask_cap)?,
+            server: crate::cold::text(&entry.server),
+            tool: entry.tool.clone(),
+        })
+    }
+
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
+    pub(crate) fn matches_identity(&self, entry: &ToolEntry) -> bool {
+        entry.key() == (self.server.as_str(), self.tool.as_str())
+    }
+
+    pub(crate) fn matches(&self, entry: &ToolEntry, caller_ask_cap: u32) -> bool {
+        self.matches_identity(entry)
+            && Self::contract_digest(entry, caller_ask_cap)
+                .is_some_and(|digest| digest == self.contract_digest)
+    }
+
+    fn contract_digest(entry: &ToolEntry, caller_ask_cap: u32) -> Option<String> {
+        let bytes = json::to_vec(&OperatorContract {
+            ask_caller: OrderedRounds(&entry.ask_caller),
+            caller_ask_cap: (!entry.ask_caller.is_empty()).then_some(caller_ask_cap),
+            input_schema: lazy(entry.configured_schema())?,
+            schema_hash: entry.schema_hash.as_deref(),
+            task_ask_caller: OrderedRounds(&entry.task_ask_caller),
+            task_support: entry.task_support,
+            version: 1,
+        })
+        .ok()?;
+        // Sort object members inside ask params and the input schema while preserving array order.
+        let mut canonical = Vec::with_capacity(bytes.len());
+        crate::codec::wire_json::canonical(&bytes, &mut canonical).ok()?;
+        Some(busbar_contract::redacted::sha256_hex(&canonical))
+    }
+}
+
+#[derive(Serialize)]
+struct OperatorContract<'a> {
+    ask_caller: OrderedRounds<'a>,
+    caller_ask_cap: Option<u32>,
+    input_schema: json::LazyValue<'a>,
+    schema_hash: Option<&'a str>,
+    task_ask_caller: OrderedRounds<'a>,
+    task_support: TaskSupport,
+    version: u8,
+}
+
+struct OrderedRounds<'a>(&'a [AskRoundCfg]);
+
+impl Serialize for OrderedRounds<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(OrderedRound))
+    }
+}
+
+// Ask order is significant. Encode each round as an array of ordered key/entry pairs.
+struct OrderedRound<'a>(&'a AskRoundCfg);
+
+impl Serialize for OrderedRound<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter())
+    }
+}
+
+/// Operator answers that actually entered the admitted arguments. The current own
+/// round's epoch also covers roots it asks for but has not received yet.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OperatorInputs {
+    pub(crate) answers: Option<Raw>,
+    pub(crate) roots_epoch: Option<u64>,
+    pub(crate) issued_epoch: Option<u64>,
+}
+
+impl OperatorInputs {
+    pub(crate) fn admitted(call: &crate::call::AdmittedCall) -> Self {
+        Self {
+            answers: call.operator_answers.clone(),
+            roots_epoch: call.roots_epoch,
+            issued_epoch: None,
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> Option<u64> {
+        self.roots_epoch.or(self.issued_epoch)
+    }
 }
 
 /// THE PARK DOCUMENT: why a task is `input_required`, and the call its resume runs.
@@ -530,12 +688,20 @@ pub struct Park {
     pub params: Raw,
     /// The digest of the arguments as the caller sent them, which a relayed state is bound to.
     pub digest: String,
+    /// The original admitted contract carried through both operator parks and subsequent relays.
+    pub(crate) operator: Option<Arc<OperatorBinding>>,
+    pub(crate) inputs: Option<OperatorInputs>,
 }
 
 impl Park {
     /// A park on a round of the task's own asks.
     #[must_use]
-    pub fn asks(round: usize, asks: Vec<CallerAsk>, params: Raw) -> Self {
+    pub(crate) fn asks(
+        round: usize,
+        asks: Vec<CallerAsk>,
+        params: Raw,
+        operator: Arc<OperatorBinding>,
+    ) -> Self {
         let requests = asks
             .into_iter()
             .map(|a| {
@@ -557,13 +723,21 @@ impl Park {
             round,
             params,
             digest: String::new(),
+            operator: Some(operator),
+            inputs: None,
         }
     }
 
     /// A park on the upstream's ask, relayed: its `inputRequests` verbatim and in its order, under busbar's
     /// sealed `state`; the retry runs `params`.
     #[must_use]
-    pub fn relayed(result: &Raw, state: String, params: Raw, digest: String) -> Self {
+    pub(crate) fn relayed(
+        result: &Raw,
+        state: String,
+        params: Raw,
+        digest: String,
+        operator: Option<Arc<OperatorBinding>>,
+    ) -> Self {
         let bytes = member(result.as_bytes(), "inputRequests").unwrap_or_default();
         let requests: Vec<(String, Raw)> = busbar_contract::spans::members(bytes, 0)
             .into_iter()
@@ -582,14 +756,76 @@ impl Park {
             round: 0,
             params,
             digest,
+            operator,
+            inputs: None,
         }
+    }
+
+    pub(crate) fn asks_roots(&self) -> bool {
+        self.relay.is_none()
+            && self.requests.iter().any(|(_, req)| {
+                req.text_at("/method").as_deref() == Some(crate::tools_config::ASK_ROOTS)
+            })
+    }
+
+    /// Capture the exact accepted map at publication and anchor this round's actual own asks.
+    pub(crate) fn bind_inputs(
+        &mut self,
+        admitted: &crate::call::AdmittedCall,
+        observation: crate::roots::Observed,
+        fresh: impl FnOnce() -> Option<[u8; 8]>,
+    ) -> Result<Option<crate::roots::Binding>, crate::ask::Rejected> {
+        let mut inputs = OperatorInputs::admitted(admitted);
+        let asking = self.asks_roots();
+        let binding = if asking || inputs.roots_epoch.is_some() {
+            let binding = observation.bind(inputs.roots_epoch, fresh)?;
+            inputs.issued_epoch = asking.then_some(binding.epoch);
+            Some(binding)
+        } else {
+            None
+        };
+        self.inputs = Some(inputs);
+        Ok(binding)
+    }
+
+    /// A task answer only contributes provenance if it actually entered the arguments.
+    /// Existing inputs win the merge, even when an issued key has the same spelling.
+    pub(crate) fn continued_inputs(&self, answers: &Raw) -> Option<OperatorInputs> {
+        let mut inputs = self.inputs.clone().unwrap_or_default();
+        let issued_epoch = inputs.issued_epoch.take();
+        if self.relay.is_some() {
+            return Some(inputs);
+        }
+        let original = member(self.params.as_bytes(), "arguments").unwrap_or(b"{}");
+        let mut accepted = inputs
+            .answers
+            .as_ref()
+            .map_or_else(BTreeMap::new, |a| crate::ask::read::map_of(a.as_bytes()));
+        for (key, req) in &self.requests {
+            let value = member(answers.as_bytes(), key)?;
+            if member(original, key).is_none() {
+                accepted.insert(
+                    std::borrow::Cow::Borrowed(key.as_str()),
+                    crate::ask::read::Verbatim(value),
+                );
+                if req.text_at("/method").as_deref() == Some(crate::tools_config::ASK_ROOTS) {
+                    inputs.roots_epoch = Some(issued_epoch?);
+                }
+            }
+        }
+        inputs.answers = (!accepted.is_empty()).then(|| Raw::of(&accepted));
+        Some(inputs)
     }
 
     /// The document, as it is written.
     fn doc(&self) -> ParkDoc<'_> {
         ParkDoc {
             digest: &self.digest,
-            params: &self.params,
+            operator_v1: self.operator.as_deref().map(|binding| OperatorParkDoc {
+                binding,
+                params: &self.params,
+            }),
+            params: self.operator.is_none().then_some(&self.params),
             relay: self.relay.as_ref().map(|r| RelayDoc {
                 keys: &r.keys,
                 state: &r.state,
@@ -599,45 +835,111 @@ impl Park {
         }
     }
 
-    /// The document's bytes, which a park keeps in chunks ([`store_park`]).
+    /// The legacy park document bytes.
     ///
     /// # Errors
     ///
     /// The document's length, when the records do not keep it.
+    #[cfg(test)]
     pub fn kept(&self) -> Result<Vec<u8>, usize> {
         document(&self.doc())
     }
 
-    /// A park read back from the document's bytes (the first document the chunks hold); `None` for a
-    /// document that is not one.
+    /// Decode one complete legacy or bound park. Each request and relay key participates in the
+    /// continuation, so accepting a subset would change which questions the caller must answer.
     #[must_use]
     pub fn read(document: &[u8]) -> Option<Self> {
-        let requests = elements(member(document, "requests")?)?
-            .filter_map(|pair| {
-                let mut pair = elements(pair)?;
-                let key = text_of(pair.next()?)?;
-                let value = json::parse::<Raw>(pair.next()?).ok()?;
-                Some((key.into_owned(), value))
-            })
-            .collect();
-        let relay = match member(document, "relay").filter(|r| r.first() == Some(&b'{')) {
-            Some(r) => Some(Relay {
-                state: text_member(r, "state")?.into_owned(),
-                keys: elements(member(r, "keys")?)?
-                    .filter_map(|k| text_of(k).map(std::borrow::Cow::into_owned))
-                    .collect(),
-            }),
-            _ => None,
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StoredPark {
+            digest: String,
+            params: Option<Raw>,
+            operator_v1: Option<StoredOperator>,
+            relay: Option<Relay>,
+            requests: Vec<(String, Raw)>,
+            round: usize,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StoredOperator {
+            binding: OperatorBinding,
+            params: Raw,
+        }
+
+        if busbar_contract::spans::value_end(document, 0)? != document.len() {
+            return None;
+        }
+        let stored: StoredPark = json::parse(document).ok()?;
+        let (params, operator) = match (stored.params, stored.operator_v1) {
+            (Some(params), None) if member(document, "operator_v1").is_none() => (params, None),
+            (None, Some(bound)) if member(document, "params").is_none() => {
+                let binding = bound.binding;
+                if binding.server.is_empty()
+                    || binding.tool.is_empty()
+                    || binding.contract_digest.len() != 64
+                    || !binding
+                        .contract_digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return None;
+                }
+                (bound.params, Some(Arc::new(binding)))
+            }
+            _ => return None,
         };
+        let container = member(document, "operator_v1").unwrap_or(document);
+        let params_bytes = member(container, "params")?;
+        if !unique_object_members(params_bytes) {
+            return None;
+        }
+        if text_member(params_bytes, "name")?.is_empty()
+            || ["arguments", "_meta", "inputResponses"]
+                .iter()
+                .any(|key| member(params_bytes, key).is_some_and(|v| v.first() != Some(&b'{')))
+            || stored.requests.is_empty()
+        {
+            return None;
+        }
+        let mut names = std::collections::BTreeSet::new();
+        let mut pairs = elements(member(document, "requests")?)?;
+        for (key, _) in &stored.requests {
+            let mut pair = elements(pairs.next()?)?;
+            pair.next()?;
+            let bytes = pair.next()?;
+            if pair.next().is_some() || !unique_object_members(bytes) {
+                return None;
+            }
+            let method = text_member(bytes, "method")?;
+            if !names.insert(key)
+                || !crate::tools_config::ASK_METHODS.contains(&method.as_ref())
+                || match stored.relay {
+                    None => member(bytes, "params").is_none(),
+                    Some(_) => member(bytes, "params").is_some_and(|v| v.first() != Some(&b'{')),
+                }
+            {
+                return None;
+            }
+        }
+        if let Some(relay) = &stored.relay {
+            if relay.state.is_empty()
+                || stored.round != 0
+                || !relay
+                    .keys
+                    .iter()
+                    .eq(stored.requests.iter().map(|(key, _)| key))
+            {
+                return None;
+            }
+        }
         Some(Park {
-            requests,
-            relay,
-            round: std::str::from_utf8(member(document, "round")?)
-                .ok()?
-                .parse()
-                .ok()?,
-            params: json::parse::<Raw>(member(document, "params")?).ok()?,
-            digest: text_member(document, "digest")?.into_owned(),
+            requests: stored.requests,
+            relay: stored.relay,
+            round: stored.round,
+            params,
+            digest: stored.digest,
+            operator,
+            inputs: None,
         })
     }
 
@@ -652,6 +954,19 @@ impl Park {
     }
 }
 
+/// A duplicate in the saved call or request must not select a different name or method when
+/// the JSON facade canonicalizes the value for continuation.
+fn unique_object_members(bytes: &[u8]) -> bool {
+    let Some(object) = busbar_contract::spans::members(bytes, 0) else {
+        return false;
+    };
+    let mut names = std::collections::BTreeSet::new();
+    object
+        .members
+        .iter()
+        .all(|field| names.insert(field.key.as_str()))
+}
+
 /// One ask of a park, as its document keeps it. Members in byte order.
 #[derive(Serialize)]
 struct AskRequest {
@@ -663,10 +978,20 @@ struct AskRequest {
 #[derive(Serialize)]
 struct ParkDoc<'a> {
     digest: &'a str,
-    params: &'a Raw,
+    // Old readers require top-level params. Nest them so they cannot resume a bound park.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operator_v1: Option<OperatorParkDoc<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'a Raw>,
     relay: Option<RelayDoc<'a>>,
     requests: Pairs<'a>,
     round: usize,
+}
+
+#[derive(Serialize)]
+struct OperatorParkDoc<'a> {
+    binding: &'a OperatorBinding,
+    params: &'a Raw,
 }
 
 /// The relay member of a park document. Members in byte order.
@@ -689,54 +1014,6 @@ impl<'a, I: Iterator<Item = (&'a str, &'a Raw)> + Clone> Serialize for Members<I
     }
 }
 
-/// The answers `held`, with the `accepted` members of a written object (`bytes`) set over them, as one object
-/// in key order.
-struct Merged<'a, I> {
-    held: &'a BTreeMap<String, Raw>,
-    accepted: I,
-    bytes: &'a [u8],
-}
-
-impl<'a, I: Iterator<Item = &'a busbar_contract::spans::Member> + Clone> Serialize
-    for Merged<'a, I>
-{
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::Error as _;
-        let mut map = serializer.serialize_map(None)?;
-        let mut held = self.held.iter().peekable();
-        let mut accepted = self.accepted.clone().peekable();
-        loop {
-            let take_held = match (held.peek(), accepted.peek()) {
-                (Some((h, _)), Some(a)) => {
-                    if **h == a.key {
-                        held.next();
-                        false
-                    } else {
-                        h.as_str() < a.key.as_str()
-                    }
-                }
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-            if take_held {
-                if let Some((k, v)) = held.next() {
-                    map.serialize_entry(k, v)?;
-                }
-            } else if let Some(m) = accepted.next() {
-                let value = self
-                    .bytes
-                    .get(m.value_start..m.value_end)
-                    .ok_or_else(|| S::Error::custom("a member outside its object"))?;
-                let value: busbar_contract::json::LazyValue<'_> =
-                    json::parse(value).map_err(S::Error::custom)?;
-                map.serialize_entry(&m.key, &value)?;
-            }
-        }
-        map.end()
-    }
-}
-
 /// A park's requests written as an array of `[key, value]` arrays.
 struct Pairs<'a>(&'a [(String, Raw)]);
 
@@ -747,18 +1024,18 @@ impl Serialize for Pairs<'_> {
 }
 
 /// What a read of task `id`'s records found, before it is judged.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct Rows<'a> {
-    state_raw: &'a [u8],
-    state: Option<State>,
-    meta: Option<Meta>,
+    state_raw: Option<&'a [u8]>,
+    meta_raw: Option<&'a [u8]>,
     leased: bool,
-    result: BTreeMap<&'a str, &'a [u8]>,
     park: BTreeMap<&'a str, &'a [u8]>,
     own: BTreeMap<String, Raw>,
     relayed: BTreeMap<String, Raw>,
 }
 
+#[cfg(test)]
 impl<'a> Rows<'a> {
     /// The records one prefix `LOOKUP` of `task/<id>` answered, `(key, value)` each; the rows borrow them.
     #[must_use]
@@ -773,11 +1050,8 @@ impl<'a> Rows<'a> {
                 continue;
             };
             match rest {
-                "" => {
-                    rows.state = State::read(value);
-                    rows.state_raw = value;
-                }
-                "/meta" => rows.meta = Meta::read(value),
+                "" => rows.state_raw = Some(value),
+                "/meta" => rows.meta_raw = Some(value),
                 "/lease" => rows.leased = true,
                 _ => {
                     let Some(rest) = rest.strip_prefix('/') else {
@@ -785,9 +1059,6 @@ impl<'a> Rows<'a> {
                     };
                     let (kind, tail) = rest.split_once('/').unwrap_or((rest, ""));
                     match kind {
-                        "r" => {
-                            rows.result.insert(tail, value);
-                        }
                         "q" => {
                             rows.park.insert(tail, value);
                         }
@@ -815,18 +1086,10 @@ impl<'a> Rows<'a> {
     /// The task, if the records hold one.
     #[must_use]
     pub fn task(self, id: &str) -> Option<Task> {
-        let state = self.state?;
-        let meta = self.meta?;
-        let terminal = if state.status.is_terminal() && state.chunks > 0 {
-            let chunks = self
-                .result
-                .values()
-                .take(usize::try_from(state.chunks).unwrap_or(usize::MAX))
-                .copied();
-            read_document(chunks)
-        } else {
-            None
-        };
+        let state_raw = self.state_raw?;
+        let state = State::read(state_raw)?;
+        let meta_raw = self.meta_raw?;
+        let meta = Meta::read(meta_raw)?;
         let park = if state.status == Status::InputRequired {
             let chunks = joined(
                 self.park
@@ -847,11 +1110,15 @@ impl<'a> Rows<'a> {
         Some(Task {
             id: id.to_owned(),
             state,
-            raw: Vec::from(self.state_raw),
+            raw: state_raw.to_vec(),
             meta,
+            meta_raw: meta_raw.to_vec(),
             leased: self.leased,
-            terminal,
+            bundle: None,
+            legacy_relay_record: None,
+            terminal: None,
             park,
+            legacy_answer_proof: Vec::new(),
             own: self.own,
             relayed: self.relayed,
         })
@@ -869,11 +1136,18 @@ pub struct Task {
     pub raw: Vec<u8>,
     /// What never changed.
     pub meta: Meta,
+    /// The validated metadata bytes, copied unchanged when the terminal record is retained.
+    meta_raw: Vec<u8>,
     leased: bool,
+    bundle: Option<ParkBundle>,
+    pub(crate) legacy_relay_record: Option<Vec<u8>>,
     /// The terminal value, `{"result": ...}` or `{"error": ...}`; `None` for a task with neither.
     terminal: Option<Raw>,
     /// What it is parked on, when it is `input_required`.
     pub park: Option<Park>,
+    /// Original park chunks and proved answer slots for a historical park. More than MAX_OPS
+    /// entries means the complete snapshot cannot be compared in a single migration transaction.
+    pub(crate) legacy_answer_proof: Vec<(String, Option<Vec<u8>>)>,
     /// The answers to its own asks, by key.
     own: BTreeMap<String, Raw>,
     /// The answers to its upstream's ask, by key.
@@ -881,6 +1155,62 @@ pub struct Task {
 }
 
 impl Task {
+    /// Decode the exact caller-scoped header, preserving the bytes used by comparisons and retention.
+    pub(crate) fn from_header(id: &str, raw: Vec<u8>, meta_raw: Vec<u8>) -> Option<Self> {
+        Some(Self {
+            id: String::from(id),
+            state: State::read(&raw)?,
+            meta: Meta::read(&meta_raw)?,
+            raw,
+            meta_raw,
+            leased: false,
+            bundle: None,
+            legacy_relay_record: None,
+            terminal: None,
+            park: None,
+            legacy_answer_proof: Vec::new(),
+            own: BTreeMap::new(),
+            relayed: BTreeMap::new(),
+        })
+    }
+
+    /// Keep one entry beyond the native operation limit to distinguish an unpublishable snapshot.
+    pub(crate) fn keep_legacy_predicate(&mut self, key: String, bytes: Option<Vec<u8>>) -> bool {
+        if self.legacy_answer_proof.len() > busbar_plugin_abi::records::commit::MAX_OPS as usize {
+            return false;
+        }
+        self.legacy_answer_proof.push((key, bytes));
+        true
+    }
+
+    pub(crate) fn meta_matches(&self, bytes: &[u8]) -> bool {
+        self.meta_raw == bytes
+    }
+
+    pub(crate) fn has_relay_answer(&self, name: &str) -> bool {
+        self.relayed.contains_key(name)
+    }
+
+    pub(crate) fn set_leased(&mut self) {
+        self.leased = true;
+    }
+
+    /// Read an exact answer slot selected from the producing park or operator contract.
+    pub(crate) fn take_answer(&mut self, relay: bool, name: &str, bytes: &[u8]) -> bool {
+        if bytes.len() > RESULT_CHUNK_BYTES {
+            return false;
+        }
+        let Ok((stored, value)) = json::parse::<(String, Raw)>(bytes) else {
+            return false;
+        };
+        let held = if relay {
+            &mut self.relayed
+        } else {
+            &mut self.own
+        };
+        stored == name && held.len() < MAX_TASK_ANSWERS && held.insert(stored, value).is_none()
+    }
+
     /// A task as its creator holds it the moment it is created: no records read, nothing parked.
     #[must_use]
     pub fn new(id: &str, state: State, meta: Meta) -> Self {
@@ -888,10 +1218,14 @@ impl Task {
             id: id.to_owned(),
             raw: state.bytes(),
             state,
+            meta_raw: meta.bytes(),
             meta,
             leased: true,
+            bundle: None,
+            legacy_relay_record: None,
             terminal: None,
             park: None,
+            legacy_answer_proof: Vec::new(),
             own: BTreeMap::new(),
             relayed: BTreeMap::new(),
         }
@@ -904,10 +1238,19 @@ impl Task {
             raw: state.bytes(),
             state,
             leased: false,
+            bundle: None,
+            legacy_relay_record: None,
+            relayed: BTreeMap::new(),
             terminal,
+            legacy_answer_proof: Vec::new(),
             park: None,
             ..self.clone()
         }
+    }
+
+    pub(crate) fn with_terminal(mut self, document: Raw) -> Self {
+        self.terminal = Some(document);
+        self
     }
 
     /// Whether a runner holds it.
@@ -951,24 +1294,6 @@ impl Task {
     #[must_use]
     pub fn relay_answers(&self) -> Raw {
         Raw::of(&Members(self.relayed.iter().map(|(k, v)| (k.as_str(), v))))
-    }
-
-    /// The answers held on one side (`relay`: the upstream's, else its own) with those of `responses` (an
-    /// object as written) that name an ask still open added, an answer to a held key replacing it.
-    #[must_use]
-    pub fn answered(&self, relay: bool, responses: &Raw) -> Raw {
-        let held = if relay { &self.relayed } else { &self.own };
-        let given = busbar_contract::spans::members(responses.as_bytes(), 0);
-        let given: &[busbar_contract::spans::Member] = given.as_ref().map_or(&[], |o| &o.members);
-        // The held answers, then the accepted ones, merged in key order (both are in it already).
-        let accepted = given
-            .iter()
-            .filter(|m| self.open_asks().any(|(k, _)| *k == m.key));
-        Raw::of(&Merged {
-            held,
-            accepted: accepted.clone(),
-            bytes: responses.as_bytes(),
-        })
     }
 
     /// The `DetailedTask` a `tasks/get` answers with, minus the `resultType` the response builder stamps
@@ -1098,58 +1423,95 @@ struct ErrorBody<'a> {
     message: &'a str,
 }
 
-impl End {
-    /// The terminal value its chunks carry: `{"result": ...}` or `{"error": ...}`.
-    #[must_use]
-    pub fn terminal(&self) -> Raw {
-        match self {
-            End::Completed(result) => Raw::of(&ResultTerminal { result }),
-            End::Failed(message) => Raw::of(&ErrorTerminal {
+fn failed_document(message: &str) -> Result<Raw, Fail> {
+    Raw::built(|bytes| {
+        json::to_writer(
+            bytes,
+            &ErrorTerminal {
                 error: ErrorBody {
                     code: TASK_PROTOCOL_ERROR_CODE,
-                    message: message.as_ref(),
+                    message,
                 },
-            }),
+            },
+        )
+    })
+    .map_err(|_| Fail::unsupported())
+}
+
+impl End {
+    /// The terminal value its chunks carry: `{"result": ...}` or `{"error": ...}`.
+    fn terminal(&self) -> Result<Raw, Fail> {
+        match self {
+            End::Completed(result) => {
+                Raw::built(|bytes| json::to_writer(bytes, &ResultTerminal { result }))
+                    .map_err(|_| Fail::unsupported())
+            }
+            End::Failed(message) => failed_document(message),
         }
     }
 
     /// The status it settles the task in.
     #[must_use]
-    pub fn status(&self) -> Status {
+    fn status(&self) -> Status {
         match self {
             End::Completed(_) => Status::Completed,
             End::Failed(_) => Status::Failed,
         }
     }
 
-    /// The end as the records keep it: a result longer than they keep settles the task `failed` in words, the
-    /// same on every node; a failure's words longer than they keep are cut to what they keep.
-    #[must_use]
-    pub fn kept(self) -> End {
-        match document(&self.terminal()) {
-            Ok(_) => self,
-            Err(bytes) => match self {
-                End::Completed(_) => End::Failed(not_kept("result", bytes).into()),
-                // A char is at most 4 UTF-8 bytes and 6 once JSON-escaped (`\u001f`): an eighth of the kept
-                // bytes in chars leaves room for the escaping and the error's envelope.
-                End::Failed(message) => {
-                    let cut = message
-                        .char_indices()
-                        .nth(kept_bytes() / 8)
-                        .map_or(message.len(), |(at, _)| at);
-                    End::Failed(match message {
-                        std::borrow::Cow::Borrowed(text) => {
-                            std::borrow::Cow::Borrowed(&text[..cut])
-                        }
-                        std::borrow::Cow::Owned(mut text) => {
-                            text.truncate(cut);
-                            std::borrow::Cow::Owned(text)
-                        }
-                    })
-                }
-            },
+    /// The end as the records keep it. Oversized results become protocol failures. Oversized failure
+    /// messages are truncated at a character boundary.
+    fn kept(&self) -> Result<(Status, Raw), Fail> {
+        let document = self.terminal()?;
+        let size = document.as_bytes().len();
+        if size <= kept_bytes() {
+            return Ok((self.status(), document));
         }
+        let words = match self {
+            End::Completed(_) => not_kept("result", size).into(),
+            End::Failed(message) => {
+                // A JSON-escaped character takes up to six bytes. Leave space for the error envelope.
+                let cut = message
+                    .char_indices()
+                    .nth(kept_bytes() / 8)
+                    .map_or(message.len(), |(at, _)| at);
+                std::borrow::Cow::Borrowed(&message[..cut])
+            }
+        };
+        Ok((Status::Failed, failed_document(&words)?))
     }
+}
+
+/// The state and serialized document to publish together.
+pub(crate) struct TerminalRecord {
+    pub(crate) state: State,
+    pub(crate) document: Raw,
+}
+
+impl TerminalRecord {
+    pub(crate) fn new(task: &Task, at_ms: u64, end: &End) -> Result<Self, Fail> {
+        if task.state.status != Status::Working {
+            return Err(Fail::unsupported());
+        }
+        let at_ms = at_ms.max(task.state.at_ms).max(task.meta.created_ms);
+        let (status, document) = end.kept()?;
+        let chunks = u32::try_from(document.as_bytes().len().div_ceil(TERMINAL_CHUNK_BYTES))
+            .map_err(|_| Fail::unsupported())?;
+        Ok(Self {
+            state: State {
+                chunks,
+                ..task.state.moved(status, at_ms)
+            },
+            document,
+        })
+    }
+}
+
+/// A runner can settle the state it owns. A recovery also requires the lease to be absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settle {
+    Runner,
+    MissingLease,
 }
 
 /// The words of a value the records do not keep.
@@ -1199,6 +1561,7 @@ fn put_state(o: &mut impl Ops, id: &str, state: &State) -> Result<(), Fail> {
 
 /// START: claim the id, write the state, the meta and (for a task that runs) generation 1's run claim and the
 /// lease.
+#[cfg(test)]
 pub(crate) fn start_ops(
     o: &mut impl Ops,
     id: &str,
@@ -1226,17 +1589,22 @@ pub(crate) fn start_ops(
 
 /// CANCEL a task read as `seen`: only if it still is, to `cancelled`, its lease dropped.
 pub(crate) fn cancel_ops(o: &mut impl Ops, id: &str, seen: &Task, now_ms: u64) -> Result<(), Fail> {
-    transition_ops(
-        o,
-        id,
-        &seen.raw,
-        seen.state.moved(Status::Cancelled, now_ms),
-    )
+    let state = seen.state.moved(
+        Status::Cancelled,
+        now_ms.max(seen.state.at_ms).max(seen.meta.created_ms),
+    );
+    o.pred_equals(format_args!("task/{id}"), &seen.raw)?;
+    put_state(o, id, &state)?;
+    o.put(
+        format_args!("task/{id}/meta"),
+        &seen.meta_raw,
+        state.ttl_s(),
+    )?;
+    o.del(format_args!("{}", seen.state.lease_key(id)))
 }
 
-/// Move a task whose state record holds exactly `seen` to `next`, dropping its lease: a settle, a cancel or a
-/// park, whichever `next` says. The runner's own writes all go through here, so a cancel committed first
-/// always wins.
+/// Park a task whose state record holds exactly `seen`, dropping its lease.
+#[cfg(test)]
 pub(crate) fn transition_ops(
     o: &mut impl Ops,
     id: &str,
@@ -1246,6 +1614,50 @@ pub(crate) fn transition_ops(
     o.pred_equals(format_args!("task/{id}"), seen)?;
     put_state(o, id, &next)?;
     o.del(format_args!("task/{id}/lease"))
+}
+
+/// Publish every part of a terminal record in one caller-scoped commit.
+pub(crate) fn terminal_ops(
+    o: &mut impl Ops,
+    task: &Task,
+    expected: &[u8],
+    terminal: &TerminalRecord,
+    settle: Settle,
+) -> Result<(), Fail> {
+    let id = &task.id;
+    o.pred_equals(format_args!("task/{id}"), expected)?;
+    if settle == Settle::MissingLease {
+        o.pred_absent(format_args!("{}", task.state.lease_key(id)))?;
+    }
+    let state = terminal.state;
+    let ttl_s = state.ttl_s();
+    let State {
+        status,
+        gen,
+        at_ms,
+        chunks,
+        ..
+    } = state;
+    o.put_args(
+        format_args!("task/{id}"),
+        format_args!("{}.{gen}.{at_ms}.+{chunks}", status.token()),
+        ttl_s,
+    )?;
+    o.put(format_args!("task/{id}/meta"), &task.meta_raw, ttl_s)?;
+    o.put(
+        format_args!("task/{id}/layout"),
+        TERMINAL_LAYOUT_MARKER,
+        ttl_s,
+    )?;
+    for (index, chunk) in terminal
+        .document
+        .as_bytes()
+        .chunks(TERMINAL_CHUNK_BYTES)
+        .enumerate()
+    {
+        o.put(format_args!("task/{id}/r/!{index:04}"), chunk, ttl_s)?;
+    }
+    o.del(format_args!("{}", task.state.lease_key(id)))
 }
 
 /// `value` (written bytes) as a borrowed value that serializes as itself.
@@ -1274,6 +1686,7 @@ fn json_len(value: &impl Serialize) -> usize {
 }
 
 /// The answers `accepted` (`(key, value bytes)`), each written as its `[key, value]` record.
+#[cfg(test)]
 fn put_answers<'a>(
     o: &mut impl Ops,
     id: &str,
@@ -1292,7 +1705,12 @@ fn put_answers<'a>(
 
 /// What a `tasks/update` came to.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(test)]
 pub enum Update {
+    /// The observed park cannot be safely resumed.
+    Unavailable,
+    /// A retained operator park can never fit its requested answers. The caller can cancel the task.
+    Unanswerable,
     /// The words of an update refused whole.
     Refused(String),
     /// Nothing to change: the task is terminal, or not parked, or no answer names an ask it holds.
@@ -1328,6 +1746,7 @@ pub enum Next {
 /// # Errors
 ///
 /// A writer that cannot take an operation.
+#[cfg(test)]
 pub(crate) fn plan_update(
     o: &mut impl Ops,
     task: &Task,
@@ -1338,10 +1757,24 @@ pub(crate) fn plan_update(
         return Ok(Update::Ack);
     }
     let Some(park) = &task.park else {
-        return Ok(Update::Ack);
+        return Ok(Update::Unavailable);
     };
+    if park.requests.len() > MAX_TASK_ANSWERS {
+        return Ok(Update::Unanswerable);
+    }
     let relay = park.relay.is_some();
     let held = if relay { &task.relayed } else { &task.own };
+    // Older configurations could publish more distinct operator questions than the store can retain.
+    if !relay {
+        let outstanding = park
+            .requests
+            .iter()
+            .filter(|(key, _)| !held.contains_key(key))
+            .count();
+        if held.len().saturating_add(outstanding) > MAX_TASK_ANSWERS {
+            return Ok(Update::Unanswerable);
+        }
+    }
     let open = |key: &str| {
         park.requests
             .iter()
@@ -1358,8 +1791,8 @@ pub(crate) fn plan_update(
     let new_keys = accepted().filter(|(k, _)| !held.contains_key(*k)).count();
     if held.len() + new_keys > MAX_TASK_ANSWERS {
         return Ok(Update::Refused(crate::cold::owned!(
-            "this task already holds {} answer keys, the most one task retains. `inputResponses` may \
-             still update any of its existing keys, but adding a new one past that ceiling is refused.",
+            "This task already holds {} answers. Adding the requested answers would exceed the limit of \
+             {MAX_TASK_ANSWERS} distinct keys. Previously accepted answers remain in place.",
             held.len()
         )));
     }
@@ -1372,6 +1805,9 @@ pub(crate) fn plan_update(
         }
     }
     if accepted().next().is_none() {
+        if task.open_asks().next().is_none() {
+            return Ok(Update::Unavailable);
+        }
         return Ok(Update::Ack);
     }
     let id = task.id.as_str();
@@ -1382,7 +1818,9 @@ pub(crate) fn plan_update(
         .all(|(k, _)| given.iter().any(|m| m.key == *k));
     o.pred_equals(format_args!("task/{id}"), &task.raw)?;
     if complete {
-        let gen = task.state.gen + 1;
+        let Some(gen) = task.state.gen.checked_add(1) else {
+            return Ok(Update::Unavailable);
+        };
         let state = State::working(gen, now_ms);
         o.pred_absent(format_args!("task/{id}/run/{gen}"))?;
         put_answers(o, id, relay, accepted())?;

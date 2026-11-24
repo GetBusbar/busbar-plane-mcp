@@ -17,6 +17,8 @@ use busbar_contract::json::{
 use serde::{Deserialize, Serialize};
 
 use crate::adapt::{self, PostKind, SessionMethod};
+use crate::apps::{AppsCfg, Profile};
+use crate::raw::Raw;
 use crate::revision::{self, Revision};
 use crate::tool_arrival::Refusal;
 
@@ -109,10 +111,13 @@ pub(crate) struct SessionRec {
     /// The resources `resources/subscribe` named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subs: Vec<String>,
-    /// The capabilities the client declared in its `initialize`: what every message of the session is decided
-    /// under when it declares none of its own (an ask the client can answer, the tasks extension, MCP Apps).
+    /// The client's initialize declaration for the generic session request adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caps: Option<crate::raw::Raw>,
+    pub caps: Option<Raw>,
+    /// The accepted Apps MIME set. An empty set is a completed decision. A missing one is an
+    /// older record or a legacy stream whose client has yet to initialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps_mime_types: Option<Profile>,
 }
 
 impl SessionRec {
@@ -124,6 +129,7 @@ impl SessionRec {
             log: None,
             subs: Vec::new(),
             caps: None,
+            apps_mime_types: None,
         }
     }
 
@@ -132,13 +138,60 @@ impl SessionRec {
         Revision::parse(&self.v)
     }
 
+    /// Record the handshake once. A repeated legacy initialize returns the accepted profile.
+    pub(crate) fn initialize<'a>(
+        &mut self,
+        offered_caps: Option<Raw>,
+        members: impl Iterator<Item = &'a AppsCfg>,
+    ) -> &Profile {
+        let stored_caps = &mut self.caps;
+        self.apps_mime_types.get_or_insert_with(|| {
+            let accepted = Profile::negotiate(offered_caps.as_ref(), members);
+            *stored_caps = offered_caps;
+            accepted
+        })
+    }
+
+    /// The Apps state for a call after its HTTP session record is admitted.
+    pub(crate) fn apps_session(&self, id: String) -> Option<crate::apps_flow::Session> {
+        crate::apps_flow::Session::initialized(id, self.apps_mime_types.as_ref()?)
+    }
+
     /// The record's value.
     pub(crate) fn encode(&self) -> Vec<u8> {
         json::to_vec(self).unwrap_or_default()
     }
 
+    /// Replace only the named fields of a typed edit. A newer writer may own other
+    /// fields, and an older row may omit fields that now have defaults.
+    pub(crate) fn edit_fields<'a>(
+        &self,
+        expected: &'a [u8],
+        fields: &[&'static str],
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        use crate::codec::wire_json::Part;
+        use std::borrow::Cow;
+        if fields.is_empty() {
+            return Some(Cow::Borrowed(expected));
+        }
+        let encoded = json::to_vec(self).ok()?;
+        let mut row = Part::object_of(expected)?;
+        let mut changed = Part::object_of(&encoded)?;
+        for &field in fields {
+            if let Some(value) = changed.remove(field) {
+                row.insert(field.into(), value);
+            } else {
+                row.remove(field);
+            }
+        }
+        json::to_vec(&Part::Object(row)).ok().map(Cow::Owned)
+    }
+
     /// Reads a record's value back.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
         json::parse(bytes).ok()
     }
 }
@@ -172,8 +225,8 @@ pub(crate) enum Arrival {
     Open {
         /// The request id.
         id: Value,
-        /// The revision the client asked for.
-        requested: Option<String>,
+        /// The negotiated Streamable HTTP revision.
+        revision: Revision,
     },
     /// A malformed opening message.
     Rejected(Refusal),
@@ -198,16 +251,100 @@ pub(crate) enum Arrival {
     NotAllowed,
 }
 
-/// READ ONE ARRIVAL on the endpoint. `session` is the `Mcp-Session-Id` header, `version` the
-/// `MCP-Protocol-Version` header, `accept` the `Accept` header, `query` the request's query string.
-pub(crate) fn arrive(
+/// Split HTTP list members or parameters without treating quoted delimiters as separators.
+fn http_split(value: &str, delimiter: char) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    value.split(move |ch| {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted && ch == delimiter {
+            return true;
+        }
+        false
+    })
+}
+
+/// Whether an HTTP qvalue (up to three decimal digits) gives a representation positive weight.
+fn positive_quality(value: &str) -> bool {
+    match value.as_bytes() {
+        b"1" => true,
+        [b'1', b'.', digits @ ..] => digits.len() <= 3 && digits.iter().all(|digit| *digit == b'0'),
+        [b'0', b'.', digits @ ..] => {
+            digits.len() <= 3
+                && digits.iter().all(u8::is_ascii_digit)
+                && digits.iter().any(|digit| *digit != b'0')
+        }
+        _ => false,
+    }
+}
+
+/// A GET client explicitly lists the event-stream representation with nonzero quality. The
+/// response's Content-Type is bare text/event-stream, so ranges with media parameters do not match.
+fn accepts_event_stream(accept: &str) -> bool {
+    http_split(accept, ',').any(|range| {
+        let mut parts = http_split(range, ';').map(str::trim_ascii);
+        if !parts
+            .next()
+            .is_some_and(|media| media.eq_ignore_ascii_case("text/event-stream"))
+        {
+            return false;
+        }
+        let mut quality = None;
+        for parameter in parts.filter(|part| !part.is_empty()) {
+            let Some((name, value)) = parameter.split_once('=') else {
+                return false;
+            };
+            if !name.trim_ascii().eq_ignore_ascii_case("q") || quality.is_some() {
+                return false;
+            }
+            quality = Some(value.trim_ascii());
+        }
+        quality.is_none_or(positive_quality)
+    })
+}
+
+/// Required lifecycle parameters on a session transport. The envelope reader has already
+/// checked the types of supplied fields.
+fn initialize_version<'a>(value: &'a Value, id: &impl Serialize) -> Result<&'a str, Refusal> {
+    let missing = |name| Refusal {
+        status: STATUS_BAD_REQUEST,
+        id: Some(Raw::of(id)),
+        code: crate::codec::CODE_INVALID_PARAMS,
+        message: crate::cold::owned!("HTTP initialize requires `params.{name}`.").into(),
+        data: None,
+    };
+    for (path, name) in [
+        ("/params/capabilities", "capabilities"),
+        ("/params/clientInfo/name", "clientInfo.name"),
+        ("/params/clientInfo/version", "clientInfo.version"),
+    ] {
+        if json::pointer(value, path).is_none() {
+            return Err(missing(name));
+        }
+    }
+    json::pointer(value, "/params/protocolVersion")
+        .and_then(Value::as_str)
+        .ok_or_else(|| missing("protocolVersion"))
+}
+
+/// READ ONE ARRIVAL on the endpoint. The session and version are their corresponding MCP headers,
+/// `accept` holds the Accept field values, and `query` is the request's query string.
+pub(crate) fn arrive<'a>(
     verb: &str,
     query: &str,
-    accept: Option<&str>,
+    accept: impl IntoIterator<Item = &'a str>,
     session: Option<&str>,
-    version: Option<&str>,
+    versions: impl IntoIterator<Item = &'a str>,
     body: Option<&Value>,
 ) -> Arrival {
+    let mut versions = versions.into_iter();
+    let version = versions.next();
+    let repeated_version = versions.next().is_some();
     let session = session.filter(|s| !s.is_empty());
     let known = |id: &str, carriage: Carriage, then: Then| {
         if valid_id(id) {
@@ -223,7 +360,7 @@ pub(crate) fn arrive(
     };
     match verb {
         "GET" => {
-            let streams = accept.is_some_and(|a| a.contains("text/event-stream"));
+            let streams = accept.into_iter().any(accepts_event_stream);
             match session {
                 None if streams && revision::sessionless_get_streams(version) => {
                     Arrival::OpenStream
@@ -247,13 +384,47 @@ pub(crate) fn arrive(
             };
             match (kind, body) {
                 (PostKind::Initialize, Some(value)) => {
-                    match crate::tool_arrival::request(&crate::raw::Raw::of(value)) {
-                        Ok(crate::tool_arrival::Envelope::Request { id, .. }) => Arrival::Open {
-                            id: id.to_value(),
-                            requested: json::pointer(value, "/params/protocolVersion")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                        },
+                    let written = Raw::of(value);
+                    let request = crate::tool_arrival::request(&written);
+                    if repeated_version
+                        || version.is_some_and(|header| Revision::parse(header).is_none())
+                    {
+                        let id = match request {
+                            Ok(crate::tool_arrival::Envelope::Request { id, .. }) => Some(id),
+                            Err(refusal) => refusal.id,
+                            Ok(crate::tool_arrival::Envelope::Notification { .. }) => None,
+                        };
+                        return Arrival::Rejected(Refusal {
+                            status: STATUS_BAD_REQUEST,
+                            id,
+                            code: crate::codec::CODE_UNSUPPORTED_PROTOCOL_VERSION,
+                            message: "MCP-Protocol-Version must name one supported revision."
+                                .into(),
+                            data: None,
+                        });
+                    }
+                    match request {
+                        Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
+                            match initialize_version(value, &id) {
+                                Ok(asked)
+                                    if Revision::parse(asked) == Some(Revision::R2024_11_05) =>
+                                {
+                                    // The pinned client fallback opens the legacy GET after a 400.
+                                    Arrival::Rejected(Refusal {
+                                        status: STATUS_BAD_REQUEST,
+                                        id: Some(id),
+                                        code: crate::codec::CODE_UNSUPPORTED_PROTOCOL_VERSION,
+                                        message: "2024-11-05 uses the event stream and its announced message address.".into(),
+                                        data: None,
+                                    })
+                                }
+                                Ok(asked) => Arrival::Open {
+                                    id: id.to_value(),
+                                    revision: revision::negotiate(Some(asked)),
+                                },
+                                Err(refusal) => Arrival::Rejected(refusal),
+                            }
+                        }
                         Ok(crate::tool_arrival::Envelope::Notification { .. }) => Arrival::Notice,
                         Err(refusal) => Arrival::Rejected(refusal),
                     }
@@ -298,6 +469,8 @@ pub(crate) fn admits(
 pub(crate) enum Step {
     /// A notification or a client's response: accepted (`202`), never answered.
     Accepted,
+    /// The caller announced a change to its roots.
+    RootsChanged,
     /// `ping`: an empty result.
     Ping(Value),
     /// A request the one dispatch answers, already raised into the stateless shape.
@@ -306,6 +479,8 @@ pub(crate) enum Step {
     Initialize {
         /// The request id.
         id: Value,
+        /// The capabilities declared at initialization.
+        caps: Option<Raw>,
     },
     /// A verb of the session's own state.
     State {
@@ -320,8 +495,8 @@ pub(crate) enum Step {
     Refuse(Refusal),
 }
 
-/// Reads one message of a session. `legacy` = it arrived at the message address.
-pub(crate) fn step(message: Option<crate::raw::Raw>, revision: Revision, legacy: bool) -> Step {
+/// Reads one message in its negotiated revision. `legacy` = it arrived at the message address.
+pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> Step {
     // The message was read and written by the facade when it arrived: it reads back.
     let Some(mut value) = message.and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok())
     else {
@@ -333,18 +508,32 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, revision: Revision, legacy:
             data: None,
         });
     };
+    let written = Raw::of(&value);
     if value.get("method").is_none() {
-        // A client's response to a request of the server's.
-        return Step::Accepted;
+        return match crate::tool_arrival::response(&written, revision) {
+            Ok(()) => Step::Accepted,
+            Err(refusal) => Step::Refuse(refusal),
+        };
     }
-    let written = crate::raw::Raw::of(&value);
     let (id, method) = match crate::tool_arrival::request(&written) {
-        Ok(crate::tool_arrival::Envelope::Notification { .. }) => return Step::Accepted,
+        Ok(crate::tool_arrival::Envelope::Notification { method }) => {
+            return if crate::roots::announces(&method, &written) {
+                Step::RootsChanged
+            } else {
+                Step::Accepted
+            };
+        }
         Ok(crate::tool_arrival::Envelope::Request { id, method }) => (id.to_value(), method),
         Err(refusal) => return Step::Refuse(refusal),
     };
     if legacy && method == adapt::METHOD_INITIALIZE {
-        return Step::Initialize { id };
+        if let Err(refusal) = initialize_version(&value, &id) {
+            return Step::Refuse(refusal);
+        }
+        return Step::Initialize {
+            id,
+            caps: initialize_caps(&value),
+        };
     }
     match adapt::session_method(Some(&method), true) {
         SessionMethod::Accept => Step::Accepted,
@@ -357,11 +546,19 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, revision: Revision, legacy:
                         status: STATUS_BAD_REQUEST,
                         id: Some(crate::raw::Raw::of(&id)),
                         code: crate::codec::CODE_INVALID_PARAMS,
-                        message: crate::cold::owned!(
-                            "Cannot translate `{error}` from MCP {}.",
-                            revision.wire()
-                        )
-                        .into(),
+                        message: match error.0 {
+                            "params" => "`params` must be an object when present.".into(),
+                            "params._meta" => "`params._meta` must be an object when present.".into(),
+                            "params._meta.protocolVersion" => {
+                                "`params._meta.io.modelcontextprotocol/protocolVersion` must be a string."
+                                    .into()
+                            }
+                            _ => crate::cold::owned!(
+                                "Cannot translate `{error}` from MCP {}.",
+                                revision.wire()
+                            )
+                            .into(),
+                        },
                         data: None,
                     })
                 }
@@ -387,13 +584,13 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, revision: Revision, legacy:
     }
 }
 
-/// What a session's own verb did to its record, and the answer it gives.
+/// Apply a session state verb and report the record fields it changed.
 pub(crate) fn state_verb(
     rec: &mut SessionRec,
     id: &Value,
     method: &str,
     params: Option<&Value>,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<&'static [&'static str], Refusal> {
     let invalid = |message: &str| Refusal {
         status: 200,
         id: Some(crate::raw::Raw::of(&id)),
@@ -411,34 +608,51 @@ pub(crate) fn state_verb(
             if uri.len() > MAX_URI_BYTES {
                 return Err(invalid("`params.uri` is longer than this server keeps."));
             }
-            if method == "resources/subscribe" {
-                if !rec.subs.iter().any(|s| s == uri) {
-                    if rec.subs.len() >= MAX_SUBSCRIPTIONS {
-                        return Err(invalid(
-                            "This session already holds the most subscriptions.",
-                        ));
-                    }
-                    rec.subs.push(uri.to_owned());
-                }
-            } else {
-                rec.subs.retain(|s| s != uri);
+            let present = rec.subs.iter().any(|s| s == uri);
+            if present == (method == "resources/subscribe") {
+                return Ok(&[]);
             }
+            if present {
+                rec.subs.retain(|s| s != uri);
+            } else {
+                if rec.subs.len() >= MAX_SUBSCRIPTIONS {
+                    return Err(invalid(
+                        "This session already holds the most subscriptions.",
+                    ));
+                }
+                rec.subs.push(uri.to_owned());
+            }
+            Ok(&["subs"])
         }
-        _ => {
-            let level = params
-                .and_then(|p| p.get("level"))
-                .and_then(Value::as_str)
-                .filter(|l| !l.is_empty())
-                .ok_or_else(|| invalid("`params.level` must be a non-empty string."))?;
+        "logging/setLevel" => {
+            let level = params.and_then(|p| p.get("level")).and_then(Value::as_str);
+            let Some(
+                level @ ("debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert"
+                | "emergency"),
+            ) = level
+            else {
+                return Err(invalid("`params.level` must name an MCP logging level."));
+            };
+            if rec.log.as_deref() == Some(level) {
+                return Ok(&[]);
+            }
             rec.log = Some(level.to_owned());
+            Ok(&["log"])
         }
+        _ => Err(invalid("Unknown session state method.")),
     }
-    Ok(empty_result(id))
 }
 
 /// A JSON-RPC answer whose result is the empty object.
 pub(crate) fn empty_result(id: &Value) -> Vec<u8> {
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), b"{}")
+}
+
+/// A client's initialize capabilities as written, when supplied as an object.
+pub(crate) fn initialize_caps(value: &Value) -> Option<Raw> {
+    json::pointer(value, "/params/capabilities")
+        .filter(|caps| caps.is_object())
+        .map(Raw::of)
 }
 
 /// The `initialize` answer for `id`, at `revision`, from the discovery answer's bytes: `None` when
@@ -447,46 +661,66 @@ pub(crate) fn initialize_answer(
     id: &crate::raw::Raw,
     discovery: &[u8],
     revision: Revision,
+    apps: &crate::apps::Profile,
 ) -> Option<Vec<u8>> {
     if !crate::codec::wire_json::valid(discovery) {
         return None;
     }
     let result = crate::codec::wire_json::at(discovery, "/result")?;
-    let result = adapt::initialize_result(result.of(discovery), revision);
+    let result = adapt::initialize_result(result.of(discovery), revision, apps);
     Some(busbar_contract::jsonrpc::result_bytes(
         id.as_bytes(),
         result.as_bytes(),
     ))
 }
 
+/// A November 2025 endpoint refusal without a usable request ID omits the ID member.
+pub(crate) fn unidentified_error(refusal: &Refusal) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Error<'a> {
+        code: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<&'a Raw>,
+        message: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        error: Error<'a>,
+        jsonrpc: &'static str,
+    }
+    crate::codec::json(&Envelope {
+        error: Error {
+            code: refusal.code,
+            data: refusal.data.as_ref(),
+            message: &refusal.message,
+        },
+        jsonrpc: "2.0",
+    })
+}
+
 /// The status and body a session's client receives for one dispatch answer: the result in the session
 /// revision's shape (one it cannot carry becomes an error), every JSON-RPC answer at `200` but a
 /// malformed message, which keeps its refusal status.
-pub(crate) fn lowered(status: u32, body: &[u8]) -> (u32, Vec<u8>) {
-    let Ok(parsed) = json::parse_value(body) else {
+pub(crate) fn lowered(status: u32, body: &[u8], tool_revision: Option<Revision>) -> (u32, Vec<u8>) {
+    use crate::codec::wire_json::{at, int, member, valid};
+    if !valid(body) || member(body, 0, "jsonrpc").is_none() {
         return (status, body.to_vec());
-    };
-    let Some(envelope) = parsed.as_object().filter(|o| o.contains_key(&"jsonrpc")) else {
-        return (status, body.to_vec());
-    };
-    let id = envelope.get(&"id").cloned().unwrap_or_default();
-    let malformed = envelope
-        .get(&"error")
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_i64)
+    }
+    let malformed = at(body, "/error/code")
+        .and_then(|code| int(body, code))
         .is_some_and(|code| {
             code == busbar_contract::jsonrpc::PARSE_ERROR
                 || code == crate::codec::CODE_INVALID_REQUEST
         });
     let kept = if malformed { status } else { 200 };
     let mut spliced = Vec::new();
-    match adapt::lower_answer(body, &mut spliced) {
+    match adapt::lower_answer(body, tool_revision, &mut spliced) {
         None | Some(adapt::Lowered::Unchanged) => (kept, body.to_vec()),
         Some(adapt::Lowered::Spliced) => (kept, spliced),
         Some(adapt::Lowered::Inexpressible) => (
             200,
             busbar_contract::jsonrpc::error_bytes(
-                &crate::codec::json(&id),
+                member(body, 0, "id").map_or(b"null", |id| id.of(body)),
                 crate::codec::CODE_INTERNAL,
                 "This answer needs a revision that this session's revision does not define.",
                 None,

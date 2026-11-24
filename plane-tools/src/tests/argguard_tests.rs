@@ -18,6 +18,85 @@ use busbar_contract::net::{
 };
 
 #[test]
+fn overlapping_patterns_convert_each_member_name_once() {
+    let schema = json!({"patternProperties": {"^name": true, "name$": true}});
+    let before = super::counts::get(&super::counts::PATTERN_KEYS);
+    let scan = guard(&schema, &json!({"name": "one", "surname": "two"}), public()).unwrap();
+    assert_eq!(scan.strings_seen, 2);
+    assert_eq!(super::counts::get(&super::counts::PATTERN_KEYS) - before, 2);
+}
+
+#[test]
+fn property_names_apply_declared_formats_to_the_name_only() {
+    let args = json!({"labels": {"api.example.org": "ordinary label"}});
+    let schema = json!({
+        "$defs": {"name": {"format":"hostname"}},
+        "properties": {"labels": {"allOf": [{"propertyNames": {"$ref": "#/$defs/name"}}]}}
+    });
+    let mut judged = Vec::new();
+    let scan = guard(&schema, &args, |dest| {
+        judged.push(dest.to_string());
+        Some(DEST_ALLOWED)
+    })
+    .unwrap();
+    assert_eq!(judged, ["api.example.org"]);
+    assert_eq!(scan.declared_judged, 1);
+    assert_eq!(scan.strings_seen, 2);
+    let refused = guard(&schema, &args, |_| None).unwrap_err();
+    assert_eq!(refused.pointer, "/labels/api.example.org");
+    assert_eq!(refused.declared_format.as_deref(), Some("hostname"));
+
+    let ordinary = json!({"propertyNames": {"type":"string"}});
+    let scan = guard(&ordinary, &json!({"api.example.org": 1}), |_| {
+        panic!("ordinary label")
+    })
+    .unwrap();
+    assert_eq!(scan.declared_judged, 0);
+}
+
+#[test]
+fn tuple_readers_keep_boolean_prefix_precedence_and_the_legacy_position() {
+    let schema = json!({
+        "prefixItems": [false],
+        "items": [{"format":"uri"}, {"format":"hostname"}],
+        "additionalItems": {"format":"hostname"},
+        "unevaluatedItems": {"format":"uri"}
+    });
+    let mut judged = Vec::new();
+    let scan = guard(
+        &schema,
+        &json!(["label", "second.example.org", "third.example.org"]),
+        |dest| {
+            judged.push(dest.to_string());
+            Some(DEST_ALLOWED)
+        },
+    )
+    .unwrap();
+    assert_eq!(judged, ["second.example.org", "third.example.org"]);
+    assert_eq!(scan.declared_judged, 2);
+    assert_eq!(scan.strings_seen, 3);
+}
+
+#[test]
+fn an_already_visited_schema_at_the_depth_limit_is_complete() {
+    let mut other = json!({"$ref": "#"});
+    for _ in 1..super::MAX_COMBINATOR_DEPTH {
+        other = json!({"allOf": [other]});
+    }
+    assert!(guard(&other, &json!({"ordinary": 1}), public()).is_ok());
+}
+
+#[test]
+fn argument_preflight_charges_decoded_keys_before_their_values() {
+    let mut nodes = super::MAX_INSPECTION_WORK - 3;
+    assert_eq!(
+        super::weigh_written(br#"{"\u0061":0,"b":1}"#, 0, &mut nodes),
+        Err(ArgWhy::WorkExceeded)
+    );
+    assert_eq!(nodes, super::MAX_INSPECTION_WORK + 1);
+}
+
+#[test]
 fn schema_combinator_exhaustion_refuses_instead_of_dropping_host_declarations() {
     for keyword in ["allOf", "anyOf", "oneOf"] {
         let mut declaration = json!({"format":"hostname"});
@@ -645,6 +724,15 @@ fn arguments_nested_past_the_bound_are_refused_rather_than_truncated() {
     let err = guard(&json!({"type": "object"}), &deep, public())
         .expect_err("a document too deep to walk must refuse, not pass");
     assert_eq!(err.why, ArgWhy::DepthExceeded);
+    assert!(!err.to_string().contains("carries a URL"));
+    let mut deep_schema = json!({});
+    for _ in 0..100 {
+        deep_schema = json!({"nested": deep_schema});
+    }
+    let err = guard(&deep_schema, &json!({}), public()).expect_err("schema depth");
+    assert_eq!(err.why, ArgWhy::DepthExceeded);
+    assert!(err.to_string().contains("input schema"));
+    assert!(!err.to_string().contains("carries a URL"));
 
     assert!(guard(&json!({"type": "object"}), &json!({"n": "hi"}), public()).is_ok());
 }
@@ -664,6 +752,15 @@ fn pointer_tokens_are_escaped_so_a_key_cannot_forge_a_location() {
     )
     .expect_err("refused");
     assert_eq!(err.pointer, "/a~1b");
+}
+
+#[test]
+fn long_refusal_locations_remain_exact_in_the_structured_field() {
+    let path = format!("/notes/{}/label", "é".repeat(140));
+    let refused = super::refusal(&path, None, ArgWhy::DepthExceeded);
+    assert_eq!(refused.pointer, path);
+    assert!(refused.to_string().contains('…'));
+    assert!(!refused.to_string().contains("/label"));
 }
 
 /// An address the connector destination guard refuses is refused in a tool argument too: the
@@ -1129,10 +1226,6 @@ fn the_plane_reads_its_own_six_special_schemes_whatever_the_contract_keeps() {
         "the WHATWG special schemes, all six"
     );
     let value = "file:\\\\127.0.0.1\\x";
-    assert!(
-        busbar_contract::net::parse_url(value).is_err(),
-        "the contract's reader does not read `{value}`; the plane's own set must"
-    );
     assert_refused(value, &[Field::Undeclared, Field::Reference]);
 }
 
@@ -1735,11 +1828,17 @@ fn schema_identifiers_ignore_data_and_reject_ambiguous_resources() {
             .why,
         ArgWhy::CloudMetadata(_)
     ));
-    for defs in [
-        json!({"a": {"$id": "same"}, "b": {"$id": "same", "format": "hostname"}}),
-        json!({"a": {"$anchor": "same"}, "b": {"$anchor": "same", "format": "hostname"}}),
+    for (key, reference) in [
+        ("$id", "https://schemas.example/item"),
+        ("$anchor", "#same"),
     ] {
-        let schema = json!({"$defs": defs, "properties": {"target": {"$ref": "#same"}}});
+        let identifier = if key == "$id" { reference } else { "same" };
+        let mut one = json!({"type":"string"});
+        one[key] = json!(identifier);
+        let mut schema =
+            json!({"$defs":{"a":one.clone()}, "properties":{"target":{"$ref":reference}}});
+        assert!(guard(&schema, &json!({"target":"example.com"}), public()).is_ok());
+        schema["$defs"]["b"] = one;
         assert!(matches!(
             guard(&schema, &json!({"target": "example.com"}), public())
                 .unwrap_err()

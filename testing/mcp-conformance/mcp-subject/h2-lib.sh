@@ -12,16 +12,14 @@
 # without also proving the other scenario ran first in some order. Isolation costs a few seconds of
 # boot time and buys scenarios that are readable and reorderable independently.
 #
-# The virtual-key scope grammar this file exercises (`allowed_pools`, C6 semantics) is core's own —
-# see busbar-api's `VirtualKey::scope_allowed`: an OMITTED list grants every scope kind, an explicit
-# EMPTY list grants none of them (cross-kind, not per-kind), which is what h2-verify-refusal.sh uses
-# to mint a key with no mcp_server/mcp_tool entitlement at all, through the admin API exactly as an
-# operator would.
+# Positive controls are granted the registered server and its published tool explicitly.
 set -uo pipefail
 H2_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 H2_REPO="$(cd "${H2_HERE}/../../.." && pwd)"
 # shellcheck source=fixture-tls.sh
 source "${H2_HERE}/fixture-tls.sh"
+# shellcheck source=subject-config.sh
+source "${H2_HERE}/subject-config.sh"
 H2_UPSTREAM_PID=""
 H2_BUSBAR_PID=""
 
@@ -65,7 +63,7 @@ print(" ".join(str(p) for p in ports))
 PY
 }
 
-# h2_boot <workdir> <group-yaml-block>
+# h2_boot <workdir> <group-yaml-block> [<extra tools: lines>]
 # Boots busbar with one registered MCP server "probe", one tool "ping", `tools.fees.per_request: 1` (so a
 # served call posts a real, non-zero priced figure -- see h2-meter-row.sh), and the group(s) named
 # in <group-yaml-block> (indented under `groups:`, caller's responsibility to indent correctly).
@@ -81,7 +79,7 @@ h2_boot() {
   mkdir -p "$H2_EGRESS_DIR"
 
   read -r H2_DATA_PORT H2_ADMIN_PORT H2_UPSTREAM_PORT <<<"$(h2_free_ports)"
-  H2_CANON="http://127.0.0.1:${H2_DATA_PORT}/mcp"
+  H2_CANON="$(subject_canonical_uri "$H2_DATA_PORT")"
   H2_SIGNING_KEY="$dir/signing.key"
   H2_ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 
@@ -93,57 +91,36 @@ h2_boot() {
   ( umask 077; "$H2_BIN" --generate-signing-key >"$H2_SIGNING_KEY" 2>"$dir/genkey.log" ) \
     || { cat "$dir/genkey.log" >&2; return 1; }
 
-  local digest
-  digest="$(node "${H2_HERE}/tool-digest.mjs" "https://127.0.0.1:${H2_UPSTREAM_PORT}/mcp" | awk '{print $2}')"
-  [ -n "$digest" ] || { echo "H2: could not digest the h2 mock upstream's served tools" >&2; return 1; }
-
-  cat >"$dir/providers.yaml" <<'YAML'
-{}
-YAML
-  # The 1.6 shape, stamped like boot.sh's header: the plane's block is its section `tools:`, flat
-  # (the 1.6 binary refuses `mcp:`, the instance name, as a key, BUSBAR-9007); no `models:` (a 1.5
-  # section 1.6 refuses) and no `pools:` (the LLM plane's; this subject needs none, like boot.sh's
-  # header). Stamped, so the boot reads this file as written and never migrates it: the helpers
-  # below re-read it (apply body, rate-card validate).
-  cat >"$dir/config.yaml" <<YAML
-config_version: 1
-listen: "127.0.0.1:${H2_DATA_PORT}"
-admin_listen: "127.0.0.1:${H2_ADMIN_PORT}"
-# A config names its store (Q-STORE = (B), THE DESIGN §4): the compiled-in RAM store.
-store: { module: memory }
-providers: {}
-identity-providers:
-  admin-tokens: { module: admin-tokens, token: { env: BUSBAR_ADMIN_TOKEN } }
-auth:
-  chain: [keys]
-  admin_auth: [admin-tokens]
-  signing_key: { file: ${H2_SIGNING_KEY} }
-${groups_yaml}
-tools:
-${3:-}
-  canonical_uri: "${H2_CANON}"
-  authorization_servers:
-    - "http://127.0.0.1:${H2_ADMIN_PORT}"
-  scopes_supported: ["mcp:tools:list", "mcp:tools:call"]
-  fees: { per_request: 1 }
-${H2_RATE_CARD_YAML:-$H2_RATE_CARD_DEFAULT}
+  local SUBJECT_DIGESTS="$dir/digests.txt" SUBJECT_ADMIN_SHA256
+  SUBJECT_ADMIN_SHA256="$(printf '%s' "$H2_ADMIN_TOKEN" | openssl dgst -sha256 -r | cut -c1-64)" || return 1
+  node "${H2_HERE}/tool-digest.mjs" "https://127.0.0.1:${H2_UPSTREAM_PORT}/mcp" \
+    | sed 's/^/probe /' > "$SUBJECT_DIGESTS" || return 1
+  subject_write_header "$dir" "$H2_DATA_PORT" "$H2_DATA_PORT" "$H2_ADMIN_PORT" || return 1
+  printf '%s\n' "$groups_yaml" >> "$dir/config.yaml" || return 1
+  cat > "$dir/servers.yaml" <<YAML
   probe:
     url: "https://127.0.0.1:${H2_UPSTREAM_PORT}/mcp"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "$MCP_FIXTURE_KEY_PIN"
     tools_allow:
       ping:
-        schema_hash: "${digest}"
         description: "Returns the label it was given."
+        input_schema:
+          type: object
+          properties: { label: { type: string } }
+          additionalProperties: false
 YAML
+  # A third argument is extra `tools:` lines (e.g. an output-gate attachment), stated before the fees.
+  subject_finish_config "$dir" "$H2_DATA_PORT" "$H2_ADMIN_PORT" "${3:+$3
+}  fees: { per_request: 1 }
+${H2_RATE_CARD_YAML:-$H2_RATE_CARD_DEFAULT}" || return 1
 
-  BUSBAR_CONFIG="$dir/config.yaml" BUSBAR_ADMIN_TOKEN="$H2_ADMIN_TOKEN" RUST_LOG=warn \
-    nohup "$H2_BIN" >"$dir/busbar.log" 2>&1 &
+  RUST_LOG=warn "$H2_BIN" -c "$dir/config.yaml" --providers "$dir/providers.yaml" >"$dir/busbar.log" 2>&1 &
   H2_BUSBAR_PID=$!
 
   local started=$SECONDS waited=0
@@ -166,14 +143,12 @@ YAML
 # starts unapproved again. Re-running the ceremony is what an operator does after a config change,
 # so a leg that re-approves is driving the real path rather than working around it.
 h2_approve_server() {
-  local view
-  view="$(curl -s --max-time 30 -X POST "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/tools/probe/connect" \
-            -H @/dev/fd/3 3<<<"authorization: Bearer $H2_ADMIN_TOKEN")"
-  case "$view" in
-    *'"state":"approved"'*) ;;
-    *) echo "H2: the connect of 'probe' did not land approved: $view" >&2; return 1 ;;
-  esac
-  return 0
+  curl -fsS --max-time 30 -X POST "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/tools/probe/connect" \
+    -H @/dev/fd/3 3<<<"authorization: Bearer $H2_ADMIN_TOKEN" \
+    | python3 -c 'import json,sys
+view = json.load(sys.stdin)
+if view.get("name") != "probe" or view.get("state") != "approved" or view.get("observed_tools") != 1:
+    raise SystemExit("H2: expected probe to approve its single observed tool")'
 }
 
 h2_stop() {
@@ -185,43 +160,57 @@ h2_stop() {
   done
 }
 
-# h2_mint <group-or-empty> <extra-json-fields-or-empty> -> prints "id token" on one line
+# Print the id and native, audience-bound token issued for this fixture.
 h2_mint() {
-  local group="$1" extra="${2:-}" body
-  if [ -n "$group" ]; then
-    body="{\"name\":\"h2-key\",\"group\":\"$group\"${extra:+,${extra}}}"
-  else
-    body="{\"name\":\"h2-key\"${extra:+,${extra}}}"
-  fi
-  local resp
-  resp="$(curl -sS -m 10 -X POST "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/keys" \
-            -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" -H 'Content-Type: application/json' -d "$body")"
-  local kid tok
-  kid="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id") or "")' <<<"$resp")"
-  tok="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or "")' <<<"$resp")"
-  printf '%s %s\n' "$kid" "$tok"
-}
-
-# h2_bind <plain-token> -> prints an audience-bound bearer for H2_CANON
-h2_bind() {
-  node "${H2_HERE}/mint-audience-token.mjs" "$H2_SIGNING_KEY" "$H2_CANON" 3<<<"$1"
+  local group="$1" audience="${2:-$H2_CANON}" grants="${3:-probe}" body
+  body="$(python3 -c 'import json,sys
+group, audience, grants = sys.argv[1:]
+names = {"probe": ["probe", "probe_ping"], "server-only": ["probe"]}
+print(json.dumps({"name": "h2-key", "group": group, "audience": audience, "allowed_tools": names[grants]}))' "$group" "$audience" "$grants")" || return 1
+  curl -fsS -m 10 -X POST "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/keys" \
+    -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" -H 'Content-Type: application/json' -d "$body" \
+    | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+if not all(isinstance(d.get(k), str) and d[k] for k in ("id", "token")):
+    raise SystemExit("mint response missing id or token")
+print(d["id"], d["token"])'
 }
 
 # h2_call <bound-token> <label> -> prints "<status> <body>" (body on one line, JSON-compact)
 h2_call() {
   local tok="$1" label="$2" out status
+  local -a auth=()
+  [ -z "$tok" ] || auth=(-H @/dev/fd/3)
   out="${H2_WORKDIR}/call.$$.$RANDOM"
   status="$(curl -sS -m 20 -o "$out" -w '%{http_code}' -X POST "$H2_CANON" \
-    -H @/dev/fd/3 3<<<"authorization: Bearer $tok" -H 'content-type: application/json' \
+    ${auth[@]+"${auth[@]}"} 3<<<"authorization: Bearer $tok" -H 'content-type: application/json' \
     -H 'mcp-method: tools/call' -H 'mcp-protocol-version: 2026-07-28' -H 'Mcp-Name: probe_ping' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"probe_ping\",\"arguments\":{\"label\":\"$label\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")"
+  local transfer=$?
+  if [ "$transfer" -ne 0 ]; then rm -f "$out"; return "$transfer"; fi
   printf '%s %s\n' "$status" "$(tr -d '\n' <"$out")"
   rm -f "$out"
 }
 
+# The positive control must carry the upstream reply to this particular call.
+h2_served() {
+  local label="$2" reply status body
+  reply="$(h2_call "$1" "$label")" || return 1
+  read -r status body <<<"$reply"
+  [ "$status" = 200 ] || { echo "ping $label returned HTTP $status" >&2; return 1; }
+  python3 -c 'import json,sys
+d = json.load(sys.stdin)
+r = d.get("result", {})
+if not (d.get("jsonrpc") == "2.0" and type(d.get("id")) is int and d["id"] == 1
+        and "error" not in d and "method" not in d and r.get("resultType") == "complete"
+        and r.get("isError", False) is False
+        and r.get("content") == [{"type": "text", "text": "ping: " + sys.argv[1]}]):
+    raise SystemExit("missing successful ping echo for " + sys.argv[1])' "$label" <<<"$body"
+}
+
 h2_usage() {
   local kid="$1"
-  curl -sS -m 10 -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
+  curl -fsS -m 10 -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
     "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/keys/${kid}/usage"
 }
 
@@ -239,15 +228,19 @@ field = sys.argv[1]
 d = json.load(sys.stdin)
 if not isinstance(d, dict) or field not in d:
     raise SystemExit("usage response has no " + field)
+if sys.argv[2] and d.get("id") != sys.argv[2]:
+    raise SystemExit("usage response belongs to another key")
 value = d[field]
+if field == "requests" and type(value) is not int:
+    raise SystemExit("request count must be an integer")
 if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
     raise SystemExit("usage field is not a nonnegative number: " + field)
-print(value)' "$1"
+print(value)' "$1" "${2:-}"
 }
 
 h2_usage_field() {
   local kid="$1" field="$2"
-  h2_usage "$kid" | h2_read_usage_field "$field"
+  h2_usage "$kid" | h2_read_usage_field "$field" "$kid"
 }
 
 # One field of the `by_model` row `GET /api/v1/admin/usage` carries for (model, provider), or `-`
@@ -489,7 +482,7 @@ sys.stdout.write(src.replace(needle, os.environ['CARD']))" "${H2_WORKDIR}/config
     return
   fi
   local res rc
-  res="$(BUSBAR_CONFIG="$out" BUSBAR_ADMIN_TOKEN="$H2_ADMIN_TOKEN" "$H2_BIN" --validate 2>&1)"
+  res="$("$H2_BIN" -c "$out" --providers "${H2_WORKDIR}/providers.yaml" --validate 2>&1)"
   rc=$?
   rm -f "$out"
   # THE EXIT CODE IS THE ANSWER, AND A SUBSTRING MATCH IS NOT. `--validate`'s refusal banner reads
@@ -519,28 +512,44 @@ h2_egress_count() {
   printf '%s\n' "$count"
 }
 
+# Ignore the initial catalogue and any periodic refresh when counting tool dispatches.
+h2_upstream_calls() {
+  h2_egress_count >/dev/null || return 1
+  python3 -c 'import json, pathlib, sys
+count = 0
+for file in pathlib.Path(sys.argv[1]).glob("*.json"):
+    record = json.loads(file.read_text())
+    if record["method"] == "POST" and json.loads(record["body"]).get("method") == "tools/call":
+        count += 1
+print(count)' "$H2_EGRESS_DIR"
+}
+
 # h2_audit_max_seq -> the current top seq of the admin audit chain (0 if empty)
 h2_audit_max_seq() {
-  curl -sS -m 10 -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
+  curl -fsS -m 10 -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
     "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/audit?limit=1" \
     | python3 -c 'import json,sys
 d=json.load(sys.stdin)
-items=d.get("items") or []
+items=d["items"]
+if not isinstance(items, list): raise SystemExit("invalid audit page")
 print(items[0]["seq"] if items else 0)'
 }
 
 # h2_audit_rows_since <seq> <action> <resource> -> count of rows with seq > <seq> matching action+resource
 h2_audit_rows_since() {
-  local since="$1" action="$2" resource="$3"
-  curl -sS -m 10 -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
+  local since="$1" action="$2" resource="$3" principal="${4:-}"
+  curl -fsS -m 10 -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
+    --get --data-urlencode "action=$action" --data-urlencode "resource=$resource" \
     "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/audit?limit=50" \
-    | python3 -c "import json,sys
-d=json.load(sys.stdin)
-since=$since
-action=\"$action\"
-resource=\"$resource\"
-items=d.get('items') or []
-print(sum(1 for r in items if r.get('seq',0) > since and r.get('action')==action and r.get('resource')==resource))"
+    | python3 -c 'import json,sys
+since, action, resource, principal = sys.argv[1:]
+page = json.load(sys.stdin)
+rows = page["items"]
+if not isinstance(rows, list): raise SystemExit("invalid audit page")
+new = [r for r in rows if r["seq"] > int(since) and r["action"] == action and r["resource"] == resource]
+if principal and any(r["principal"] != principal or r["outcome"] != "applied" for r in new):
+    raise SystemExit("unexpected principal or outcome on tool-call audit row")
+print(len(new))' "$since" "$action" "$resource" "$principal"
 }
 
 # h2_int_is <value> <test-op> <n> -- true ONLY when <value> is a base-10 integer AND `[ value op n ]`

@@ -6,10 +6,12 @@
 //! `upstream_credentials` are reserved at the section level as on every plane. A published wire
 //! name resolves to exactly one `(server, tool)`, enforced by [`validate_published_names`].
 
-use busbar_contract::json::{json, Value};
+use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 use busbar_contract::{config::UpstreamCreds, section::split_section};
 
 use serde::{Deserialize, Serialize};
+
+use crate::reads::MAX_READ_SELECTOR_BYTES;
 
 /// `tools.<server>.grants`: whether the operator lets a server put each ask to callers, consulted
 /// on every relay. All false at construction; deny-by-default is a property of the type.
@@ -214,7 +216,7 @@ pub struct ToolAllowCfg {
     /// The description busbar publishes; never an input to routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// The tool's JSON Schema, echoed verbatim in `tools/list`. Opaque to busbar.
+    /// The approved input JSON Schema. A missing root type becomes `object` in the catalogue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
     /// The tool's OUTPUT JSON Schema, published as `outputSchema`; the operator's, never the
@@ -679,16 +681,6 @@ pub(crate) fn http_to_loopback(url: &str) -> bool {
     }
 }
 
-/// A URL safe for diagnostics: any possible userinfo suppresses the entire URL.
-pub(crate) fn url_for_display(url: &str) -> std::borrow::Cow<'_, str> {
-    // Malformed URLs have no trustworthy authority boundary. Never echo a possible credential.
-    if url.contains('@') {
-        std::borrow::Cow::Borrowed("<redacted URL>")
-    } else {
-        std::borrow::Cow::Borrowed(url)
-    }
-}
-
 /// The top-level `tools:` map, carrying the two `RESERVED_SECTION_KEYS`
 /// alongside the servers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -717,34 +709,51 @@ impl<'de> Deserialize<'de> for ToolsCfg {
     where
         D: serde::Deserializer<'de>,
     {
-        let section = split_section::<D, McpServerDefCfg>(
-            deserializer,
-            SECTION,
-            SUBJECT_NOUN,
-            validate_server,
-        )?;
-
-        for (name, def) in &section.entries {
-            validate_connection(
-                name,
-                def,
-                def.upstream_credentials.or(section.upstream_credentials),
-            )
-            .map_err(serde::de::Error::custom)?;
-        }
-
-        Ok(ToolsCfg {
-            all_server_hooks: section.hooks,
-            all_server_upstream_credentials: section.upstream_credentials,
-            servers: section.entries,
-        })
+        read_section(deserializer, false)
     }
+}
+
+/// The older authored section is checked before the migration adds core's ownership marker.
+pub(crate) struct LegacyToolsCfg(pub ToolsCfg);
+
+impl<'de> Deserialize<'de> for LegacyToolsCfg {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        read_section(deserializer, true).map(Self)
+    }
+}
+
+fn read_section<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    migrating_legacy: bool,
+) -> Result<ToolsCfg, D::Error> {
+    let section =
+        split_section::<D, McpServerDefCfg>(deserializer, SECTION, SUBJECT_NOUN, validate_server)?;
+
+    for (name, def) in &section.entries {
+        validate_connection(
+            name,
+            def,
+            def.upstream_credentials.or(section.upstream_credentials),
+            migrating_legacy,
+        )
+        .map_err(serde::de::Error::custom)?;
+    }
+
+    Ok(ToolsCfg {
+        all_server_hooks: section.hooks,
+        all_server_upstream_credentials: section.upstream_credentials,
+        servers: section.entries,
+    })
 }
 
 fn validate_connection(
     name: &str,
     def: &McpServerDefCfg,
     mode: Option<UpstreamCreds>,
+    migrating_legacy: bool,
 ) -> Result<(), String> {
     let at = format!("tools.{name}");
     if def.apps.enabled
@@ -759,7 +768,7 @@ fn validate_connection(
         return Ok(());
     }
     if def.transport.is_some_and(ServerTransport::spawns_child)
-        || ((!def.core_upstream || !def.url.is_empty())
+        || ((migrating_legacy || !def.core_upstream || !def.url.is_empty())
             && !url::Url::parse(&def.url).is_ok_and(|url| {
                 url.scheme() == "https"
                     && url.host_str().is_some()
@@ -772,7 +781,7 @@ fn validate_connection(
             "{at}: `upstream_credentials: connection` requires an HTTPS MCP endpoint"
         ));
     }
-    if !def.core_upstream {
+    if !migrating_legacy && !def.core_upstream {
         return Err(format!(
             "{at}: a per-user connection requires a core-owned upstream registration"
         ));
@@ -806,8 +815,7 @@ fn validate_endpoint(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
 
         if !(def.url.starts_with("https://") || def.url.starts_with("http://")) {
             return Err(format!(
-                "{at}: `url:` must be an http:// or https:// endpoint, got `{}`",
-                url_for_display(&def.url)
+                "{at}: `url:` must be an http:// or https:// endpoint"
             ));
         }
         if def.url.starts_with("http://")
@@ -971,11 +979,8 @@ fn validate_client_identity(at: &str, def: &McpServerDefCfg) -> Result<(), Strin
         def.client_identity.is_some() || def.tls.as_ref().is_some_and(McpTlsCfg::presents_identity);
     if def.pin.mechanism == McpPinMechanism::ClientCertBinding && !presents {
         return Err(format!(
-            "{at}: `pin.mechanism: mtls` needs `client_identity:` — the `cert:` and `key:` \
-             references to the certificate busbar PRESENTS to this server (or core's \
-             `tls.client_identity:`, one reference to the PEM chain and key). `mtls` means the server \
-             is served behind mutual TLS, and a client with nothing to present is refused at the \
-             handshake with `CertificateRequired`, not at the pin."
+            "{at}: `pin.mechanism: mtls` needs `tls.client_identity:`, a single secret reference \
+             to the PEM certificate chain and private key presented to this server."
         ));
     }
     if def.client_identity.is_some() && def.url.starts_with("http://") {
@@ -1078,6 +1083,59 @@ fn validate_local_program(at: &str, def: &McpServerDefCfg) -> Result<(), String>
     Ok(())
 }
 
+/// The JSON Schema `type` keyword is a primitive type name or a nonempty set of them.
+fn schema_types_valid(value: &Value) -> bool {
+    let type_name = |v: &Value| {
+        matches!(
+            v.as_str(),
+            Some("null" | "boolean" | "object" | "array" | "number" | "string" | "integer")
+        )
+    };
+    if type_name(value) {
+        return true;
+    }
+    let Some(types) = value.as_array() else {
+        return false;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    !types.is_empty()
+        && types
+            .iter()
+            .all(|item| type_name(item) && seen.insert(item.as_str()))
+}
+
+/// The root fields MCP tool schemas expose across revisions. Subschemas and extension keywords
+/// remain the operator's. The optional settings fields already decode JSON null as absent.
+fn validate_tool_schema(schema: &Value) -> Result<(), &'static str> {
+    if !schema.is_object() {
+        return Err("expected a JSON Schema object");
+    }
+    if schema.get("type").is_some_and(|t| !schema_types_valid(t)) {
+        return Err(
+            "`type` must name a JSON Schema type or a nonempty array of distinct type names",
+        );
+    }
+    if schema.get("$schema").is_some_and(|v| !v.is_str()) {
+        return Err("`$schema` must be a string");
+    }
+    if schema.get("properties").is_some_and(|props| {
+        props.as_object().is_none_or(|obj| {
+            obj.iter()
+                .any(|(_, prop)| !prop.is_object() && !prop.is_boolean())
+        })
+    }) {
+        return Err("`properties` must map names to object or boolean schemas");
+    }
+    if schema.get("required").is_some_and(|required| {
+        required
+            .as_array()
+            .is_none_or(|a| a.iter().any(|item| !item.is_str()))
+    }) {
+        return Err("`required` must be an array of strings");
+    }
+    Ok(())
+}
+
 /// THE VALUE-LEVEL RULES for one `tools:` entry, run at boot and by the admin write path alike.
 pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> {
     let at = format!("`tools.{name}`");
@@ -1133,6 +1191,23 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
     }
 
     for (tool, allow) in &def.tools_allow {
+        if let Some(schema) = &allow.input_schema {
+            validate_tool_schema(schema)
+                .and_then(|()| {
+                    if schema
+                        .get("type")
+                        .is_some_and(|t| t.as_str() != Some("object"))
+                    {
+                        return Err("the root `type` must be `object`");
+                    }
+                    crate::adapt::validate_param_annotations(Some(&crate::raw::Raw::of(schema)))
+                })
+                .map_err(|reason| format!("{at}: `tools_allow.{tool}.input_schema`: {reason}"))?;
+        }
+        if let Some(schema) = &allow.output_schema {
+            validate_tool_schema(schema)
+                .map_err(|reason| format!("{at}: `tools_allow.{tool}.output_schema`: {reason}"))?;
+        }
         if let Some(ui) =
             crate::apps::tool_meta(allow.meta.as_ref(), def.apps.allow_legacy_resource_meta)?
         {
@@ -1161,10 +1236,6 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
                 }
             }
         }
-        if let Some(schema) = &allow.input_schema {
-            crate::adapt::validate_param_annotations(Some(&crate::raw::Raw::of(schema)))
-                .map_err(|reason| format!("{at}: `tools_allow.{tool}.input_schema`: {reason}"))?;
-        }
         validate_capability_name(&at, TOOL_APPROVALS_KEY, tool)?;
         crate::identity::ToolKey::new(id.clone(), tool)
             .map_err(|e| format!("{at}: `tools_allow.{tool}`: {e}"))?;
@@ -1182,6 +1253,22 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
                  creates one. The ask would never be emitted. Set `task_support: optional` (or \
                  `required`), or move the rounds to `ask_caller:` for the synchronous exchange."
             ));
+        }
+
+        // Each operator answer becomes one named argument and is retained across all task rounds.
+        let mut task_keys = std::collections::BTreeSet::new();
+        for key in allow.task_ask_caller.iter().flat_map(|round| round.keys()) {
+            if !task_keys.insert(key) {
+                return Err(format!(
+                    "{at}: `tools_allow.{tool}.task_ask_caller` repeats answer key `{key}`; give each question a distinct key"
+                ));
+            }
+            if task_keys.len() > crate::tool_tasks::MAX_TASK_ANSWERS {
+                return Err(format!(
+                    "{at}: `tools_allow.{tool}.task_ask_caller` exceeds the limit of {} answer keys per task",
+                    crate::tool_tasks::MAX_TASK_ANSWERS
+                ));
+            }
         }
 
         if let Some(publish_as) = &allow.publish_as {
@@ -1303,6 +1390,8 @@ impl PublishedName {
 /// THE UNIQUENESS INVARIANT, once, over the WHOLE registry: one published wire name resolves to
 /// exactly one `(server, capability)`.
 ///
+/// Also checks that tools, prompts and concrete resources fit their request selector byte limits.
+///
 /// EVERY CAPABILITY, not only tools. A prompt, a resource and a resource template are published
 /// under `{server}_{name}` too, and each is admitted by an `mcp_tool:` grant on that published name
 /// (`catalogue::Catalogue::grants`): a tool published as `bar_greet` on server `foo` and a prompt
@@ -1357,8 +1446,25 @@ pub fn validate_published_names(cfg: &ToolsCfg) -> Result<(), String> {
         for (name, family, capability, overridden) in
             tools.chain(prompts).chain(resources).chain(templates)
         {
-            if family == TOOL_APPROVALS_KEY && name.len() > crate::call::MAX_TOOL_NAME_BYTES {
-                return Err(format!("`tools.{server}.{family}.{capability}` publishes a name of {} bytes, longer than the {} bytes `tools/call` accepts; shorten the name or set `publish_as`", name.len(), crate::call::MAX_TOOL_NAME_BYTES));
+            match family {
+                TOOL_APPROVALS_KEY if name.len() > crate::call::MAX_TOOL_NAME_BYTES => {
+                    return Err(format!("`tools.{server}.{family}.{capability}` publishes a name of {} bytes, longer than the {} bytes `tools/call` accepts; shorten the name or set `publish_as`", name.len(), crate::call::MAX_TOOL_NAME_BYTES));
+                }
+                "prompts_allow" if name.len() > MAX_READ_SELECTOR_BYTES => {
+                    return Err(format!(
+                        "`tools.{server}.{family}.{capability}` publishes a name of {} bytes, \
+                         longer than the {MAX_READ_SELECTOR_BYTES} bytes `prompts/get` accepts",
+                        name.len()
+                    ));
+                }
+                "resources_allow" if capability.len() > MAX_READ_SELECTOR_BYTES => {
+                    return Err(format!(
+                        "`tools.{server}.{family}.{capability}` has a URI of {} bytes, \
+                         longer than the {MAX_READ_SELECTOR_BYTES} bytes `resources/read` accepts",
+                        capability.len()
+                    ));
+                }
+                _ => {}
             }
             let claim = PublishedName {
                 server: server.clone(),
@@ -1497,6 +1603,14 @@ fn validate_uri_template<'t>(at: &str, template: &'t str) -> Result<Vec<&'t str>
         }
         names.push(name);
         rest = &after[close + 1..];
+        // A final placeholder without a literal suffix is matched without another recursive call.
+        let recursive_steps = names.len() - usize::from(rest.is_empty());
+        if recursive_steps > crate::catalogue::MAX_TEMPLATE_DEPTH {
+            return Err(format!(
+                "{at}: `resource_templates_allow.{template}` exceeds the resource matcher depth of {}",
+                crate::catalogue::MAX_TEMPLATE_DEPTH
+            ));
+        }
         if rest.starts_with('{') {
             return Err(format!(
                 "{at}: adjacent URI-template parameters need a literal separator"
@@ -1512,6 +1626,14 @@ fn validate_uri_template<'t>(at: &str, template: &'t str) -> Result<Vec<&'t str>
     if rest.contains('}') {
         return Err(format!(
             "{at}: `resource_templates_allow.{template}` has a `}}` with no matching `{{`"
+        ));
+    }
+    // The matcher requires a nonempty binding. Each `{name}` can shrink to one byte.
+    let min_uri_bytes = template.len() - names.iter().map(|name| name.len() + 1).sum::<usize>();
+    if min_uri_bytes > MAX_READ_SELECTOR_BYTES {
+        return Err(format!(
+            "{at}: `resource_templates_allow.{template}` expands to at least {min_uri_bytes} bytes, \
+             longer than the {MAX_READ_SELECTOR_BYTES} bytes `resources/read` accepts"
         ));
     }
     Ok(names)
