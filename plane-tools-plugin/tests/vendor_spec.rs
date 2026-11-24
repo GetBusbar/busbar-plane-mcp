@@ -401,6 +401,8 @@ struct Told {
     trusts: Vec<(u32, String, Option<String>)>,
     commits: Vec<(u32, Vec<Op>)>,
     detached: bool,
+    detach_keys: Vec<Vec<u8>>,
+    finished: bool,
     cut: bool,
     channel: Option<u32>,
     /// The messages written to a stdio child, in order.
@@ -447,7 +449,11 @@ impl Told {
                 item.map(|(name, _)| name.to_owned()),
             )),
             PlaneOut::Commit { check, ops } => self.commits.push((check, ops_of(ops))),
-            PlaneOut::Detach { .. } => self.detached = true,
+            PlaneOut::Detach { key, .. } => {
+                self.detach_keys.push(key.to_vec());
+                self.detached = true;
+            }
+            PlaneOut::Finish => self.finished = true,
             PlaneOut::UpCut => self.cut = true,
             PlaneOut::Channel { exchange, .. } => self.channel = Some(exchange),
             PlaneOut::ExMsg { flags, bytes, .. } => self.sent.push((flags, bytes.to_vec())),
@@ -478,6 +484,8 @@ impl Told {
         self.trusts.extend(next.trusts);
         self.commits.extend(next.commits);
         self.detached |= next.detached;
+        self.detach_keys.extend(next.detach_keys);
+        self.finished |= next.finished;
         self.cut |= next.cut;
         self.channel = next.channel.or(self.channel);
         self.sent.extend(next.sent);
@@ -1148,6 +1156,297 @@ fn open_legacy_stream(core: &mut Core, node: &Arc<dyn PlanePort>, origin: Option
     )
 }
 
+/// A paid route can screen the preparatory reads only while there are no held opaque writes.
+fn assert_held_get_reads(told: &Told) {
+    assert!(told.status.is_none() && told.body.is_empty() && !told.detached);
+    assert!(told.commits.is_empty() && told.stores.is_empty() && told.deletes.is_empty());
+}
+
+/// Advance a notification only to the point at which the plane asks for its retention transaction.
+fn staged_update(core: &mut Core, stream: &mut Flight, notice: &[u8]) -> Told {
+    stream.piece(core, p::FROM_CORE, 0, p::P_SIGNAL | p::P_TEXT, notice);
+    let mut refresh = stream.unsettled(p::FROM_CORE, 0, p::P_TIMER, &[]);
+    let port = Arc::clone(&stream.port);
+    let write = core.answer(&*port, stream.session(), SUBJECT, &mut refresh);
+    assert!(write.body.is_empty() && write.commits.len() == 1);
+    write
+}
+
+/// After event one, fill a writer's window and refuse its next atomic rotation.
+fn failed_retention_keeps_the_live_stream_open(
+    core: &mut Core,
+    stream: &mut Flight,
+    notice: &[u8],
+    session: &str,
+) {
+    for _ in 2..=64 {
+        stream.piece(core, p::FROM_CORE, 0, p::P_SIGNAL | p::P_TEXT, notice);
+        stream.timer(core);
+    }
+    let pending = staged_update(core, stream, notice);
+    let [(check, ops)] = pending.commits.as_slice() else {
+        panic!("one retention commit")
+    };
+    let [Op::Put {
+        key, ttl_s, flags, ..
+    }, Op::Del {
+        key: old,
+        flags: old_flags,
+    }] = ops.as_slice()
+    else {
+        panic!("atomic append and prune")
+    };
+    assert_eq!(
+        (*ttl_s, *flags, *old_flags),
+        (300, commit::REC_CALLER, commit::REC_CALLER)
+    );
+    let key_text = std::str::from_utf8(key).unwrap();
+    let (prefix, seq) = key_text.rsplit_once('/').unwrap();
+    assert_eq!(seq, format!("{:020}", 65));
+    assert!(prefix.starts_with(&format!("sev/{session}/")));
+    let prefix = format!("{prefix}/");
+    assert_eq!(old.as_slice(), format!("{prefix}{:020}", 1).as_bytes());
+    let mut reply = Reply::new();
+    encode_committed(&mut reply, &[(*check, 0, 0, 1)]).unwrap();
+    let first = stream.answered(core, p::FROM_CORE, 0, p::P_COMMITTED, reply.as_bytes());
+    assert!(first.body.starts_with(b"event: message\ndata: "));
+    assert_eq!(events(&first.body).len(), 1);
+    assert!(!first.finished);
+
+    stream.piece(core, p::FROM_CORE, 0, p::P_SIGNAL | p::P_TEXT, notice);
+    let after = stream.answered(core, p::FROM_CORE, 0, p::P_TIMER, &[]);
+    assert_eq!(
+        after.body, first.body,
+        "subsequent live frames also omit the ID"
+    );
+    assert!(!after.finished);
+    let remaining = core
+        .records
+        .keys()
+        .filter(|(owner, k)| owner == SUBJECT && k.starts_with(prefix.as_bytes()))
+        .count();
+    assert_eq!(remaining, 64);
+    assert!(core
+        .records
+        .contains_key(&(SUBJECT.to_owned(), old.clone())));
+    stream.told.body.clear();
+}
+
+/// Drive a real GET through its serialized replay lookup and separately delivered access answers.
+#[test]
+fn a_modern_get_replays_authorized_sources_and_rotates_its_writer() {
+    const ID: &str = "abcdef0123456789abcdef0123456789";
+    const OLD: &str = "123456789abcdef0123456789abcdef0";
+    const URI: &str = "file:///readme";
+    let mut core = Core::new();
+    let mut config = parsed(&core.config);
+    config["servers"]["kid"]["resources_allow"] =
+        json!({"file:///readme":{"name":"readme","text":"hi"}});
+    core.config = json::to_vec(&config).unwrap();
+    let grant = (SUBJECT.to_owned(), format!("mcp_tool:kid_{URI}"));
+    core.grants.insert(grant.clone());
+    let session_key = (SUBJECT.to_owned(), format!("ses/{ID}").into_bytes());
+    core.records.insert(
+        session_key.clone(),
+        json::to_vec(&json!({"v":"2025-11-25","subs":[URI]})).unwrap(),
+    );
+    let prefix = format!("sev/{ID}/{OLD}/");
+    for (n, value) in [
+        (2, &b"bare SSE"[..]),
+        (3, b"\x01kid\nfile:///readme"),
+        (4, b"\x01other\nfile:///readme"),
+        (5, b"\x01kid\nfile:///other"),
+        (6, b"\x01kid\nfile:///readme"),
+    ] {
+        core.records.insert(
+            (SUBJECT.to_owned(), format!("{prefix}{n:020}").into_bytes()),
+            value.to_vec(),
+        );
+    }
+    let node = core.node();
+    let cursor = format!("{OLD}-1");
+    let req = Req {
+        method: "GET",
+        path: "/mcp",
+        query: "",
+        headers: &[
+            ("accept", "text/event-stream"),
+            ("mcp-session-id", ID),
+            ("last-event-id", &cursor),
+        ],
+        body: &[],
+    };
+    let mut initial = Flight::begin(
+        &node,
+        &Req {
+            headers: &[("accept", "text/event-stream"), ("mcp-session-id", ID)],
+            ..req
+        },
+    );
+    assert_held_get_reads(&initial.told);
+    initial.answer_core(&mut core);
+    assert_held_get_reads(&initial.told);
+    assert!(!initial.told.lookups.is_empty() && !initial.told.entitles.is_empty());
+    initial.answer_core(&mut core);
+    assert_eq!(initial.told.status, Some(200));
+    assert!(
+        initial.told.detached
+            && initial.told.lookups.is_empty()
+            && initial.told.entitles.is_empty()
+    );
+    assert_idle_renewal(&initial.told, &session_key.1, &core.records[&session_key]);
+    initial.settle_core(&mut core);
+    initial.end(&mut core);
+
+    let open = |core: &mut Core, grants_last: bool| {
+        let mut stream = Flight::begin(&node, &req);
+        assert_held_get_reads(&stream.told);
+        stream.answer_core(core);
+        assert_held_get_reads(&stream.told);
+        assert_eq!(
+            stream.told.lookups,
+            [(p::LK_CALLER | p::LK_PREFIX, prefix.as_bytes().to_vec())]
+        );
+        stream.answer_core(core);
+        assert_held_get_reads(&stream.told);
+        assert!(!stream.told.lookups.is_empty() && !stream.told.entitles.is_empty());
+        // A newer encoding of the same row must be the renewal's exact compare value.
+        core.records.get_mut(&session_key).unwrap().push(b' ');
+        if grants_last {
+            let grants = std::mem::take(&mut stream.told.entitles);
+            stream.answer_core(core);
+            assert_held_get_reads(&stream.told);
+            stream.told.entitles = grants;
+        } else {
+            let lookup = std::mem::take(&mut stream.told.lookups);
+            stream.answer_core(core);
+            assert_held_get_reads(&stream.told);
+            stream.told.lookups = lookup;
+        }
+        stream.answer_core(core);
+        assert_eq!(stream.told.status, Some(200));
+        assert!(
+            stream.told.detached
+                && stream.told.lookups.is_empty()
+                && stream.told.entitles.is_empty()
+        );
+        assert_idle_renewal(&stream.told, &session_key.1, &core.records[&session_key]);
+        // The response has opened even if the renewal loses a race with another session request.
+        let mut newer = core.records[&session_key].clone();
+        newer.push(b'\n');
+        core.records.insert(session_key.clone(), newer.clone());
+        stream.settle_core(core);
+        assert_eq!(core.records[&session_key], newer);
+        assert_eq!(stream.told.status, Some(200));
+        stream
+    };
+    let mut cancelled = Flight::begin(&node, &req);
+    cancelled.answer_core(&mut core);
+    let gone = cancelled.unsettled(p::FROM_CORE, 0, p::P_CLIENT_GONE, &[]);
+    assert!(gone.finished && gone.body.is_empty());
+    cancelled.settle_core(&mut core);
+    assert!(!cancelled.told.detached && cancelled.told.body.is_empty());
+    cancelled.end(&mut core);
+
+    let mut first = open(&mut core, true);
+    let mut second = open(&mut core, false);
+    assert_eq!(first.told.status, Some(200));
+    assert_eq!(first.told.detach_keys, [b"kid\nfile:///readme".to_vec()]);
+    assert_eq!(first.told.body, second.told.body);
+    let replay = std::str::from_utf8(&first.told.body).unwrap();
+    let ids: Vec<_> = replay
+        .lines()
+        .filter_map(|s| s.strip_prefix("id: "))
+        .collect();
+    assert_eq!(ids, [format!("{OLD}-3"), format!("{OLD}-6")]);
+    for (_, frame) in events(&first.told.body) {
+        assert_eq!(parsed(frame.as_bytes())["params"]["uri"], URI);
+    }
+
+    let notice = br#"{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"file:///readme"}}"#;
+    // Use the plane's demux result as the test host's routing key.
+    let mut broadcast = Vec::new();
+    node.demux("kid", notice, &mut |out| {
+        if let PlaneOut::Demux { flags, tail, .. } = out {
+            assert_eq!(flags, p::DX_BROADCAST);
+            broadcast.extend_from_slice(tail);
+        }
+    })
+    .expect("demux");
+    let mut fresh = BTreeSet::new();
+    for stream in [&mut first, &mut second] {
+        assert_eq!(
+            stream.told.detach_keys.as_slice(),
+            std::slice::from_ref(&broadcast)
+        );
+        stream.told.body.clear();
+        let mut pending = staged_update(&mut core, stream, notice);
+        // A wake and another notification can arrive before the commit. Neither starts a second write.
+        let wake = stream.unsettled(p::FROM_CORE, 0, p::P_TIMER, &[]);
+        assert!(wake.lookups.is_empty() && wake.commits.is_empty() && wake.body.is_empty());
+        let heard = stream.unsettled(p::FROM_CORE, 0, p::P_SIGNAL | p::P_TEXT, notice);
+        assert!(heard.body.is_empty() && heard.commits.is_empty());
+        let mut applied = core.answer(&*node, stream.session(), SUBJECT, &mut pending);
+        assert!(
+            applied.body.is_empty() && !applied.lookups.is_empty() && !applied.entitles.is_empty()
+        );
+        let released = core.answer(&*node, stream.session(), SUBJECT, &mut applied);
+        stream.told.absorb(released);
+        let id = std::str::from_utf8(&stream.told.body)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("id: ")
+            .unwrap();
+        let nonce = id.strip_suffix("-1").unwrap();
+        assert_eq!(nonce.len(), 32);
+        assert_ne!(nonce, OLD);
+        assert!(fresh.insert(nonce.to_owned()));
+        let key = (
+            SUBJECT.to_owned(),
+            format!("sev/{ID}/{nonce}/{:020}", 1).into_bytes(),
+        );
+        assert_eq!(&core.records[&key], b"\x01kid\nfile:///readme");
+        stream.told.body.clear();
+    }
+    let mut closing = open(&mut core, true);
+    closing.told.body.clear();
+    let mut pending = staged_update(&mut core, &mut closing, notice);
+    let gone = closing.unsettled(p::FROM_CORE, 0, p::P_CLIENT_GONE, &[]);
+    assert!(gone.finished && gone.body.is_empty());
+    let late = core.answer(&*node, closing.session(), SUBJECT, &mut pending);
+    assert!(late.body.is_empty() && !late.wants_core());
+    assert!(closing.end(&mut core).body.is_empty());
+
+    failed_retention_keeps_the_live_stream_open(&mut core, &mut second, notice, ID);
+    let mut pending = staged_update(&mut core, &mut first, notice);
+    let mut applied = core.answer(&*node, first.session(), SUBJECT, &mut pending);
+    core.grants.remove(&grant);
+    let revoked = core.answer(&*node, first.session(), SUBJECT, &mut applied);
+    assert!(
+        revoked.body.is_empty(),
+        "a committed update still requires current access"
+    );
+    let denied = open(&mut core, true);
+    assert!(denied.told.body.is_empty());
+    assert_eq!(denied.told.detach_keys, [ID.as_bytes().to_vec()]);
+    denied.end(&mut core);
+
+    let mut expired = Flight::begin(&node, &req);
+    expired.answer_core(&mut core);
+    expired.answer_core(&mut core);
+    core.records.remove(&session_key);
+    expired.settle_core(&mut core);
+    assert_eq!(expired.told.status, Some(404));
+    assert!(!expired.told.detached);
+    expired.end(&mut core);
+    first.timer(&mut core);
+    assert!(first.told.finished && first.told.body.is_empty());
+    first.end(&mut core);
+    second.end(&mut core);
+}
+
 /// The stream opens with an `endpoint` event naming a same-origin address (a path on the endpoint's own
 /// origin) for the client's messages.
 #[test]
@@ -1343,7 +1642,7 @@ fn begin_legacy_post(
     )
 }
 
-fn assert_legacy_touch(told: &Told, key: &[u8], row: &[u8]) -> u32 {
+fn assert_idle_renewal(told: &Told, key: &[u8], row: &[u8]) -> u32 {
     let [(check, ops)] = told.commits.as_slice() else {
         panic!("one idle renewal");
     };
@@ -1409,7 +1708,7 @@ fn vendor_spec_m4_legacy_dispatch_renews_alongside_its_completed_route() {
     assert!(list.told.commits.is_empty() && list.told.wants_core());
     list.answer_core(&mut core);
     assert_eq!(list.told.status, Some(202));
-    let touch_check = assert_legacy_touch(&list.told, &key.1, &row);
+    let touch_check = assert_idle_renewal(&list.told, &key.1, &row);
     list.settle_core(&mut core);
     assert_eq!(list.end(&mut core).status, Some(202));
     assert_eq!(core.records[&key], row);
@@ -1473,7 +1772,7 @@ fn vendor_spec_m4_legacy_dispatch_renews_alongside_its_completed_route() {
                 "no conversation in piece"
             );
             assert_eq!(posted.told.status, None);
-            assert_eq!(assert_legacy_touch(&posted.told, &key.1, &row), touch_check);
+            assert_eq!(assert_idle_renewal(&posted.told, &key.1, &row), touch_check);
             // A failed optional renewal produces no follow-up work or replacement response.
             posted.told.commits.clear();
             let mut ack = Reply::new();

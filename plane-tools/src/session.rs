@@ -2427,7 +2427,10 @@ impl Mcp {
         }
         // A held stream, an HTTP subscription or a line subscription's watcher: its own timer, announcements
         // and re-asked grants.
-        if s.hold.is_some() || s.listen.is_some() || s.watch.is_some() {
+        if s.hold.is_some() {
+            return self.stream_piece(h, s, flags, bytes, out);
+        }
+        if s.listen.is_some() || s.watch.is_some() {
             streams::absorb(s, bytes);
             if flags & plane::P_ENTITLE != 0 {
                 s.waiting &= !wait::ENTITLE;
@@ -2437,10 +2440,8 @@ impl Mcp {
             }
             return if s.listen.is_some() {
                 self.listen_piece(h, s, flags, bytes, out)
-            } else if s.watch.is_some() {
-                self.watch_piece(h, s, flags, out)
             } else {
-                self.stream_piece(h, s, flags, bytes, out)
+                self.watch_piece(h, s, flags, out)
             };
         }
         // The trust book's word on the tool a look just sighted.
