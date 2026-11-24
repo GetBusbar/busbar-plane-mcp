@@ -1,4 +1,3 @@
-| `-32000` | `502` | `data.reason` `legacy_transport_unscopable`: the server speaks only the 2024-11-05 transport and the call's credential is asked for a per-caller scope; nothing is sent ([Known limits in 1.6.0](#known-limits-in-160), `call.rs`). |
 # Tools over MCP
 
 Busbar is an MCP server, and a governed gateway in front of the MCP tool servers you already run. An agent connects to Busbar exactly as it connects to any OAuth 2.1 protected resource: with no credential first, which earns a `401` carrying the discovery document's URL; it follows that to your identity provider, comes back with a token, and from there every tool call rides the machinery a model request already rides — the caller's key, its grants, its budget, hooks, the audit chain, and the circuit breaker.
@@ -651,6 +650,7 @@ reported by core (`session.rs`).
 | Code | Status | When |
 |---|---|---|
 | `-32000` | varies | A governance refusal: well-formed request, method exists, server declined by policy (`codec.rs`). |
+| `-32000` | `502` | `data.reason` `legacy_transport_unscopable`: the server speaks only the 2024-11-05 transport and the call's credential is asked for a per-caller scope; nothing is sent ([Known limits in 1.6.0](#known-limits-in-160), `call.rs`). |
 | `-32020` | `400` | A mirrored routing header disagrees with the body (`codec.rs`, `checks.rs`). |
 | `-32021` | `400` | The caller did not declare a client capability a `task_support: required` tool needs; `data.requiredCapabilities` names it. The status is fixed by the spec, not chosen (`call.rs`). |
 | `-32022` | `400` | Unsupported protocol version; `data` carries `requested` and `supported` (`checks.rs`). |
