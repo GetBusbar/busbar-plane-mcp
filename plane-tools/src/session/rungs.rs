@@ -612,4 +612,31 @@ mod send_gate_tests {
             "a settled task sends nothing more, the held link included"
         );
     }
+
+    /// A stopped task holds nothing: with no scope the gate would let `hold_link` hold the stream
+    /// (`Open(None)`), but a task whose lease ran out, or that settled, is `Stopped` first, scoped or not, so no
+    /// CHANNEL is asked for and no GET goes out (`hold_link` answers `task_send_stopped`, which sends nothing).
+    #[test]
+    fn a_stopped_task_holds_no_stream_scoped_or_not() {
+        let sent = 900_000_000_000;
+        for scope in [None, Some(String::from("fs_read_file"))] {
+            let mut call = Call::new(false, String::new());
+            call.up_scope = scope.clone();
+            call.task = Some(TaskCall::live_for_test(sent));
+            assert!(
+                matches!(
+                    call.send_gate(sent + RUN_LEASE_MS * 1_000_000),
+                    SendGate::Stopped
+                ),
+                "scope={scope:?}: a task whose lease ran out holds no stream"
+            );
+            if let Some(task) = call.task.as_mut() {
+                task.settling = true;
+            }
+            assert!(
+                matches!(call.send_gate(sent + 1), SendGate::Stopped),
+                "scope={scope:?}: a settled task holds no stream"
+            );
+        }
+    }
 }

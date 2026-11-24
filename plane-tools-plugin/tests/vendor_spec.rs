@@ -482,6 +482,8 @@ struct Told {
     channel_key: Option<String>,
     /// The messages written to a stdio child, in order.
     sent: Vec<ChildFrame>,
+    /// The audit rows the plane wrote (verdict, action, resource), in order.
+    audits: Vec<(u32, String, String)>,
     ups: Vec<Up>,
 }
 
@@ -529,6 +531,13 @@ impl Told {
                 self.detached = true;
             }
             PlaneOut::Finish => self.finished = true,
+            PlaneOut::Audit {
+                verdict,
+                action,
+                resource,
+            } => self
+                .audits
+                .push((verdict, action.to_owned(), resource.to_owned())),
             PlaneOut::UpCut => self.cut = true,
             PlaneOut::ExMsg {
                 exchange,
@@ -588,6 +597,7 @@ impl Told {
         }
         self.channel = next.channel.or(self.channel);
         self.sent.extend(next.sent);
+        self.audits.extend(next.audits);
         self.ups.extend(next.ups);
     }
 
@@ -2586,11 +2596,23 @@ fn scoped_config() -> Vec<u8> {
     json::to_vec(&doc).expect("the configuration is written")
 }
 
+/// The published reason word of a call refused because its member speaks only `2024-11-05` and its credential is
+/// asked for a per-caller scope (`data.reason`, the call log's reason; docs/mcp.md, Known limits).
+const LEGACY_TRANSPORT_UNSCOPABLE: &str = "legacy_transport_unscopable";
+
+/// The stated reason a scoped call or look on a `2024-11-05`-only member is refused with.
+const UNSCOPABLE_WHY: &str =
+    "this member's 2024-11-05 transport cannot carry a per-caller credential scope";
+
 /// A call (or the look before it) whose credential is asked for a per-caller scope never has the member's
 /// `2024-11-05` event stream held for it: core's held CHANNEL head carries no `UP_SCOPE`, so the GET would reach
 /// the member under a credential the call was not asked under. Every exchange that went out carried the scope;
-/// no channel is asked for; the caller is refused, naming why. (Without a scope the GET and
-/// the POSTs ride the one shared credential: [`vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_stream_names`].)
+/// no channel is asked for and no GET goes out as an exchange either (zero requests to the stream endpoint);
+/// the caller is refused under the published reason word, naming why. A look fails its sighting with that
+/// reason: the call is refused as unverified, nothing of it sent. The refusal names the operator's server name
+/// and nothing of the caller's scope; the audit row is the refused call's own (its tool, rejected). (Without a
+/// scope the GET and the POSTs ride the one shared credential:
+/// [`vendor_spec_m7_an_unscoped_call_still_holds_the_2024_11_05_stream`].)
 #[test]
 fn vendor_spec_m7_a_scoped_call_never_holds_an_unscoped_2024_11_05_stream() {
     for verify_over_link in [false, true] {
@@ -2616,16 +2638,87 @@ fn vendor_spec_m7_a_scoped_call_never_holds_an_unscoped_2024_11_05_stream() {
             flight.told.channel, None,
             "verify_over_link={verify_over_link}: no unscoped GET is held"
         );
+        assert!(
+            !flight
+                .told
+                .ups
+                .iter()
+                .any(|up| up.method.eq_ignore_ascii_case("GET")),
+            "verify_over_link={verify_over_link}: zero requests to the member's stream endpoint: {:?}",
+            flight
+                .told
+                .ups
+                .iter()
+                .map(|up| (up.exchange, up.method.clone(), up.path.clone()))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(
             flight.told.status,
             Some(502),
             "verify_over_link={verify_over_link}: {}",
             String::from_utf8_lossy(&flight.told.body)
         );
+        let answer = flight.told.json();
+        assert_eq!(
+            answer["error"]["data"]["reason"], LEGACY_TRANSPORT_UNSCOPABLE,
+            "verify_over_link={verify_over_link}: the refusal carries the published reason word: {answer}"
+        );
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
         assert!(
-            String::from_utf8_lossy(&flight.told.body).contains("per-caller credential scope"),
-            "verify_over_link={verify_over_link}: the refusal names why: {}",
-            String::from_utf8_lossy(&flight.told.body)
+            message.starts_with("MCP server `fs`") && message.contains(UNSCOPABLE_WHY),
+            "verify_over_link={verify_over_link}: the refusal names the server and why: {message}"
+        );
+        if verify_over_link {
+            assert!(
+                message.contains("could not be verified before the call"),
+                "the look fails its sighting with the stated reason: {message}"
+            );
+        }
+        for scope in flight.told.ups.iter().filter_map(|up| up.scope.as_deref()) {
+            assert!(
+                !String::from_utf8_lossy(&flight.told.body).contains(scope),
+                "verify_over_link={verify_over_link}: nothing of the caller's scope reaches the refusal: {scope}"
+            );
+        }
+        let rows: Vec<&(u32, String, String)> = flight
+            .told
+            .audits
+            .iter()
+            .filter(|(_, action, _)| action.starts_with("mcp_tool."))
+            .collect();
+        assert_eq!(
+            rows,
+            [&(
+                p::AUDIT_REJECTED,
+                String::from("mcp_tool.call"),
+                String::from("mcp_tool:fs_read_file")
+            )],
+            "verify_over_link={verify_over_link}: the one audit row is the refused call's own"
+        );
+        flight.end(&mut core);
+    }
+}
+
+/// The same refused `initialize` without a per-caller scope still holds the member's event stream: the GET is the
+/// session's CHANNEL (SSE, a key of the link's own), never an exchange, and nothing states a scope.
+#[test]
+fn vendor_spec_m7_an_unscoped_call_still_holds_the_2024_11_05_stream() {
+    for verify_over_link in [false, true] {
+        let mut core = Core::new();
+        let node = core.node();
+        let (flight, link) = linked_call(&mut core, &node, verify_over_link);
+        assert_eq!(flight.told.channel, Some(link));
+        assert!(
+            !flight
+                .told
+                .ups
+                .iter()
+                .any(|up| up.method.eq_ignore_ascii_case("GET") || up.scope.is_some()),
+            "verify_over_link={verify_over_link}: the GET is the held channel, and nothing is scoped"
+        );
+        assert_eq!(
+            flight.told.status, None,
+            "verify_over_link={verify_over_link}: not refused"
         );
         flight.end(&mut core);
     }

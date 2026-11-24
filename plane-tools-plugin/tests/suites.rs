@@ -224,3 +224,40 @@ fn the_plane_states_its_member_sets_and_the_words_it_names_them_by() {
     .collect();
     assert_eq!(words, want);
 }
+
+/// The refusal of a per-caller-scoped call or look on a member that speaks only `2024-11-05` is counted: the plane
+/// declares one counter for it (D_METRIC), labelled by the operator's server name and nothing of the caller.
+#[test]
+fn the_plane_declares_the_counter_of_its_legacy_transport_scope_refusals() {
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_tools::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let declared: Vec<(u32, Vec<String>)> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == busbar_plugin_abi::records::tag::D_METRIC)
+        .map(|(_, bytes)| {
+            let kind = u32::from_le_bytes(bytes[4..8].try_into().expect("a MetricDecl"));
+            let texts: Vec<String> = busbar_plugin_abi::records::Records::new(&bytes[8..])
+                .flatten()
+                .map(|rec| String::from_utf8(rec.body.to_vec()).expect("text"))
+                .collect();
+            (kind, texts)
+        })
+        .collect();
+    let counter = declared
+        .iter()
+        .find(|(_, texts)| {
+            texts.first().map(String::as_str) == Some("mcp_legacy_transport_unscopable_total")
+        })
+        .unwrap_or_else(|| panic!("the counter is declared: {declared:?}"));
+    assert_eq!(counter.0, busbar_plugin_abi::records::metric::MX_COUNTER);
+    assert_eq!(counter.1.get(2).map(String::as_str), Some("server"));
+    assert_eq!(counter.1.len(), 3, "name, help and the one label key");
+}
