@@ -161,7 +161,9 @@ test('SSE progress and pending results retain their HTTP status and exact RPC en
     try {
       peer.send(request('pending', 'tools/call', { name: 'work', arguments: {} }));
       assert.deepEqual(await peer.waitForId('pending'), pending);
-      await peer.stop();
+      peer.closeStdin();
+      await peer.waitForExit(5000);
+      assert.equal(peer.exitCode, 0);
       assert.deepEqual(peer.messages, [progress, pending]);
       assert.deepEqual(peer.httpStatuses, [{ sequence: 1, id: 'pending', status: 200 }]);
       assert.equal(peer.badLines.length, 0);
