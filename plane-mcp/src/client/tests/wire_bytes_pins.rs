@@ -577,9 +577,17 @@ fn pin_what_the_answers_make_of_awkward_documents() {
             "1",
         ),
         (
-            "an error message past 512 characters",
+            "a non-conforming error object past 512 characters",
             &format!(
                 r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":5,"message":null,"data":"{}"}}}}"#,
+                "x".repeat(600)
+            ),
+            "1",
+        ),
+        (
+            "an error message past 512 characters",
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":5,"message":"{}"}}}}"#,
                 "x".repeat(600)
             ),
             "1",

@@ -1319,7 +1319,20 @@ fn a_caller_without_sampling_receives_only_the_tools_result() {
     let reply: Value = busbar_contract::json::parse(&flight.told.sent.last().unwrap().1).unwrap();
     assert_eq!(reply["id"], "sample");
     assert!(reply.get("error").is_some());
-    flight.end(&mut core);
+    assert!(flight.told.body.is_empty());
+    flight.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"3.1","result":{"content":[]}}"#,
+    );
+    let told = flight.end(&mut core);
+    assert_eq!(told.status, Some(200));
+    assert!(told.ended);
+    let result: Value =
+        busbar_contract::json::parse(&told.body).expect("exactly one JSON-RPC answer");
+    assert_eq!(
+        result,
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"resultType": "complete", "content": []}})
+    );
 }
 
 /// (c) an ask the operator never granted (`roots/list`; `kid` is granted sampling only) is refused on the

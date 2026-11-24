@@ -703,13 +703,12 @@ fn the_run_digest_names_the_call() {
 fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
     let mut store = Store::default();
     let task = started(&mut store, true);
-    let requests: Map = busbar_contract::json::from_value(&json!({
+    let requests = json!({
         "draft": {"method": "sampling/createMessage", "params": {"maxTokens": 9}},
         "ok": {"method": "elicitation/create", "params": {"message": "sure?"}},
-    }))
-    .expect("map");
+    });
     let doc = Park::relayed(
-        &raw(json!({ "inputRequests": requests })),
+        &raw(json!({ "inputRequests": &requests })),
         "sealed".into(),
         raw(json!({ "name": "fs_x" })),
         "sent".into(),
@@ -722,16 +721,7 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
         task.state.moved(Status::InputRequired, T0 + 5)
     )));
     let task = store.read(ID).expect("task");
-    assert_eq!(
-        task.detailed().tree()["inputRequests"],
-        task.detailed().tree()["inputRequests"]
-    );
-    assert_eq!(
-        task.detailed().tree()["inputRequests"]
-            .as_object()
-            .map(Map::len),
-        Some(2)
-    );
+    assert_eq!(task.detailed().tree()["inputRequests"], requests);
 
     let first: Map =
         busbar_contract::json::from_value(&json!({ "draft": { "x": 1 } })).expect("map");
