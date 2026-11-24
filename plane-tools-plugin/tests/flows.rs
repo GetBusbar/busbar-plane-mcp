@@ -167,6 +167,7 @@ struct Told {
     up_bodies: Vec<Vec<u8>>,
     /// How many ATTEMPT records the plane stated.
     attempts: usize,
+    retry: Option<(u32, u64)>,
 }
 
 impl Told {
@@ -252,7 +253,17 @@ impl Told {
             PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
             PlaneOut::Demux { slot, flags, .. } => self.demux = Some((slot, flags)),
             PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
-            PlaneOut::Attempt { .. } => self.attempts += 1,
+            PlaneOut::Attempt {
+                verdict,
+                class,
+                retry_after_s,
+                ..
+            } => {
+                self.attempts += 1;
+                if verdict == p::ATT_RETRY {
+                    self.retry = Some((class, retry_after_s));
+                }
+            }
             _ => {}
         }
     }
@@ -287,6 +298,7 @@ impl Told {
         self.demux = next.demux.or(self.demux);
         self.up_bodies.extend(next.up_bodies);
         self.attempts += next.attempts;
+        self.retry = next.retry.or(self.retry);
     }
 
     fn wants_core(&self) -> bool {
@@ -1417,6 +1429,140 @@ fn unsighted_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
         "exchange 0 of the attempt is the server's tool list: {listing}"
     );
     flight
+}
+
+fn handshake_head(status: u16, name: &str, value: &str) -> Reply {
+    let mut head = Reply::new();
+    let field = Pair {
+        name: Str::new(name),
+        value: Bytes::new(value.as_bytes()),
+    };
+    encode_upstream_head(&mut head, status, &[field], None, None).unwrap();
+    head
+}
+
+fn offer_member_session(flight: &mut Flight, core: &mut Core) {
+    flight.feed(core, 0, 405, &[], true);
+    let init: Value = busbar_contract::json::parse(flight.told.up_bodies.last().unwrap()).unwrap();
+    assert_eq!(init["method"], "initialize");
+    let offer = json!({"jsonrpc":"2.0","id":init["id"].clone(),"result":{
+        "protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"fs","version":"1"}}});
+    flight.step(
+        core,
+        1,
+        p::P_HEAD,
+        handshake_head(202, "mcp-session-id", "fs-session").as_bytes(),
+    );
+    flight.step(
+        core,
+        1,
+        p::P_BODY,
+        &busbar_contract::json::to_vec(&offer).unwrap(),
+    );
+    flight.step(core, 1, p::P_END, &[]);
+    assert_eq!(flight.told.exchanges, [1, 2]);
+}
+
+#[test]
+fn a_member_listing_requires_its_own_notification_head_and_ignores_an_obsolete_end() {
+    for acknowledged in [false, true] {
+        let mut core = Core::new();
+        let node = core.node("node-a");
+        let target = TargetIn {
+            attempt: 0,
+            flags: p::TGT_SIGHT,
+            dialect: "",
+            model: "",
+            base_path: "",
+            upstream: "fs",
+            provider: "",
+            params: &[],
+            admission: &[],
+        };
+        let mut told = Told::default();
+        let session = node.probe(&target, &mut |out| told.take(out)).unwrap();
+        let mut flight = Flight {
+            port: node,
+            session: Some(session),
+            subject: String::new(),
+            told,
+        };
+        offer_member_session(&mut flight, &mut core);
+        if acknowledged {
+            flight.feed(&mut core, 2, 202, &[], true);
+            assert_eq!(flight.told.exchanges, [1, 2, 3]);
+            // The real page is in flight. A duplicate notification end must not finish it.
+            flight.step(&mut core, 2, p::P_END, &[]);
+            assert_eq!(flight.told.exchanges, [1, 2, 3]);
+            flight.feed(&mut core, 3, 200, &[FS_TOOLS], true);
+            assert_eq!(flight.told.exchanges, [1, 2, 3, 4]);
+        } else {
+            // Initialize itself answered 202. A bare END cannot borrow that response head.
+            flight.step(&mut core, 2, p::P_END, &[]);
+            assert_eq!(flight.told.exchanges, [1, 2, 4]);
+        }
+        flight.feed(&mut core, 4, 204, &[], true);
+        flight.step(&mut core, 2, p::P_END, &[]);
+        assert_eq!(!flight.end(&mut core).sightings.is_empty(), acknowledged);
+    }
+}
+
+#[test]
+fn a_verification_handshake_reports_member_backoff_after_releasing_its_session() {
+    for (status, class) in [(429, p::FC_RATE_LIMIT), (503, p::FC_OVERLOADED)] {
+        let mut core = Core::new();
+        everyone(&mut core, "alice");
+        core.distrust.insert(
+            ("fs".to_owned(), "read_file".to_owned()),
+            p::DISTRUST_UNSIGHTED,
+        );
+        let node = core.node("node-a");
+        let mut flight = unsighted_call(&mut core, &node);
+        offer_member_session(&mut flight, &mut core);
+        flight.step(
+            &mut core,
+            2,
+            p::P_HEAD,
+            handshake_head(status, "retry-after", "19").as_bytes(),
+        );
+        if status == 503 {
+            let chunk = vec![b' '; 64 * 1024];
+            for _ in 0..=256 {
+                flight.step(&mut core, 2, p::P_BODY, &chunk);
+            }
+        }
+        flight.step(&mut core, 2, p::P_END, &[]);
+        assert_eq!(flight.told.exchanges, [1, 2, 4]);
+        assert_eq!(flight.told.retry, None, "core must drive DELETE first");
+        flight.feed(&mut core, 4, 204, &[], true);
+        let told = flight.end(&mut core);
+        assert_eq!(told.retry, Some((class, 19)));
+        assert!(told.status.is_none());
+    }
+}
+
+#[test]
+fn an_initialize_refusal_after_dispatch_keeps_the_status_without_authorizing_replay() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut flight = served_call(&mut core, &node);
+    flight.feed(&mut core, 0, 200, &[FS_TOOLS], true);
+    assert_eq!(flight.told.exchanges, [LOOK_CALL]);
+    let call: Value = busbar_contract::json::parse(flight.told.up_bodies.last().unwrap()).unwrap();
+    assert_eq!(call["method"], "tools/call");
+    flight.feed(&mut core, LOOK_CALL, 405, &[], true);
+    flight.step(
+        &mut core,
+        1,
+        p::P_HEAD,
+        handshake_head(503, "retry-after", "19").as_bytes(),
+    );
+    flight.step(&mut core, 1, p::P_END, &[]);
+    let told = flight.end(&mut core);
+    assert_eq!(told.retry, None);
+    assert_eq!(told.status, Some(200));
+    assert!(told.json().to_string().contains("HTTP 503"));
 }
 
 /// The look sights the server, the trust book serves the tool at that sighting, and only then does the call go

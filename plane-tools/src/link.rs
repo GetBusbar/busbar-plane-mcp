@@ -76,6 +76,8 @@ pub(crate) struct Link {
     /// The message in flight was carried on a held stream ([`Link::carry`]): it has no stateless answer of
     /// its own to fall back to.
     carried: bool,
+    /// The POST whose acknowledgement may still affect this stage, with its own response head.
+    pending_post: Option<(u32, u32)>,
 }
 
 fn request_of(call: &OutboundCall) -> OutboundRequest {
@@ -153,6 +155,7 @@ impl Link {
             call_id,
             keep: false,
             carried: false,
+            pending_post: None,
         }
     }
 
@@ -175,7 +178,12 @@ impl Link {
     /// A further message on a held link (`call`, the stateless request as the dialect builds it): it is
     /// POSTed to the stream's address, lowered, and its answer is read from the stream as the first one was.
     /// `keep` holds the stream again once it is answered. `None` when the link holds no stream.
-    pub(crate) fn carry(&mut self, call: &OutboundCall, keep: bool) -> Option<OutboundCall> {
+    pub(crate) fn carry(
+        &mut self,
+        call: &OutboundCall,
+        keep: bool,
+        exchange: u32,
+    ) -> Option<OutboundCall> {
         if self.stage != Stage::Held {
             return None;
         }
@@ -183,6 +191,7 @@ impl Link {
         self.keep = keep;
         self.stage = Stage::Calling;
         self.carried = true;
+        self.pending_post = Some((exchange, 0));
         let mut request = OutboundRequest::default();
         compat::lower_request(
             &mut request,
@@ -272,6 +281,7 @@ impl Link {
                 };
                 self.address = path;
                 self.stage = Stage::Initializing;
+                self.pending_post = Some((ladder::exchange::INITIALIZE, 0));
                 let mut request = OutboundRequest::default();
                 compat::initialize_request(
                     &mut request,
@@ -286,6 +296,7 @@ impl Link {
                 match compat::offered_revision(data.as_bytes()) {
                     Some(_) => {
                         self.stage = Stage::Notifying;
+                        self.pending_post = Some((ladder::exchange::INITIALIZED, 0));
                         let mut request = OutboundRequest::default();
                         compat::initialized_notification(
                             &mut request,
@@ -304,6 +315,7 @@ impl Link {
             Stage::Calling
                 if (name.is_none() || name == Some("message")) && self.answers_call(data) =>
             {
+                self.pending_post = None;
                 let answer = LinkStep::Settle(Answer {
                     status: 200,
                     raw: data.as_bytes().to_vec(),
@@ -334,17 +346,33 @@ impl Link {
                 .is_some_and(|v| v.get("method").is_none() && v.get("id") == Some(&self.call_id))
     }
 
+    pub(crate) fn post_head(&mut self, exchange: u32, status: u32) {
+        if let Some((id, head)) = &mut self.pending_post {
+            if *id == exchange {
+                *head = status;
+            }
+        }
+    }
+
+    pub(crate) fn post_end(&mut self, exchange: u32) -> LinkStep {
+        let status = self.pending_post.map_or(0, |(_, head)| head);
+        self.posted(exchange, status)
+    }
+
     /// A POST of the link ended with `status`: the notification's ending sends the call.
     pub(crate) fn posted(&mut self, exchange: u32, status: u32) -> LinkStep {
-        // A held link's POSTs are of a message already answered on the stream.
-        if matches!(self.stage, Stage::Over | Stage::Held) {
+        if matches!(self.stage, Stage::Over | Stage::Held)
+            || !self.pending_post.is_some_and(|(id, _)| id == exchange)
+        {
             return LinkStep::Wait;
         }
+        self.pending_post = None;
         if !(200..300).contains(&status) {
-            return self.end(LinkStep::Abandon);
+            return self.end(LinkStep::Settle(Answer::failure(status)));
         }
         if self.stage == Stage::Notifying && exchange == ladder::exchange::INITIALIZED {
             self.stage = Stage::Calling;
+            self.pending_post = Some((ladder::exchange::CALL, 0));
             let mut request = OutboundRequest::default();
             compat::lower_request(
                 &mut request,
