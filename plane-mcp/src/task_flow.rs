@@ -1022,3 +1022,46 @@ mod child_ask_tests {
         assert!(task.child_ask_end().is_none());
     }
 }
+
+#[cfg(test)]
+mod lifecycle_regressions {
+    use super::*;
+
+    #[test]
+    fn callback_milliseconds_and_timestamp_floor_are_retained() {
+        let task = Task::new(
+            "clock",
+            State::working(1, 1_700_000_000_100),
+            Meta {
+                created_ms: 1_700_000_000_000,
+                digest: String::new(),
+            },
+        );
+        for status in [Status::InputRequired, Status::Completed, Status::Failed] {
+            assert_eq!(
+                runner_transition(&task, status, 1_700_000_001_234).at_ms,
+                1_700_000_001_234
+            );
+            assert_eq!(
+                runner_transition(&task, status, 1_700_000_000_050).at_ms,
+                task.state.at_ms
+            );
+        }
+    }
+
+    #[test]
+    fn third_large_park_reads_only_current_generation() {
+        let state = State::working(3, 1).moved(Status::InputRequired, 2);
+        let reads = task_read_keys("large", state);
+        let current = "task/large/q/3/";
+        assert!(reads.iter().any(|(key, prefix)| *prefix && key == current));
+        for generation in [1, 2] {
+            let stale = format!("task/large/q/{generation}/0000");
+            assert!(!reads.iter().any(|(key, prefix)| if *prefix {
+                stale.starts_with(key)
+            } else {
+                stale == *key
+            }));
+        }
+    }
+}

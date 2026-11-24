@@ -838,3 +838,79 @@ fn another_callers_scope_holds_no_such_task() {
     assert!(mine.read(ID).is_some());
     assert!(theirs.read(ID).is_none());
 }
+
+#[test]
+fn relayed_question_key_can_be_answered_again_in_the_next_generation() {
+    let mut store = Store::default();
+    let mut task = started(&mut store, true);
+    for generation in 1..=3 {
+        let doc = Park::relayed(
+            &raw(
+                json!({"inputRequests": {"confirm": {"method": "elicitation/create", "params": {"message": "continue?"}}}}),
+            ),
+            format!("sealed-{generation}"),
+            raw(json!({"name": "fs_x"})),
+            "sent".into(),
+        );
+        store.put_all(doc.records(ID, generation).expect("kept"));
+        assert!(store.commit(&transition_ops(
+            ID,
+            &task.raw,
+            task.state.moved(Status::InputRequired, T0 + generation)
+        )));
+        task = store.read(ID).expect("parked");
+        assert!(task.detailed().tree()["inputRequests"]
+            .get("confirm")
+            .is_some());
+        let answers = busbar_contract::json::from_value(&json!({"confirm": {"action": "accept"}}))
+            .expect("map");
+        let Planned::Commit {
+            ops,
+            next: Next::Continue { .. },
+        } = plan_update(&task, &answers, T0 + generation + 1)
+        else {
+            panic!("each round accepts its own answer to the repeated key");
+        };
+        assert!(store.commit(&ops));
+        task = store.read(ID).expect("resumed");
+    }
+}
+
+#[test]
+fn renewing_a_parked_task_renews_its_creation_metadata() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let task = park(
+        &mut store,
+        &task,
+        vec![elicitation("first"), elicitation("second")],
+    );
+    let answers =
+        busbar_contract::json::from_value(&json!({"first": {"action": "accept"}})).expect("map");
+    let Planned::Commit { ops, .. } = plan_update(&task, &answers, T0 + ACTIVE_TASK_ABANDON_MS - 1)
+    else {
+        panic!("partial answer commits")
+    };
+    assert!(ops.iter().any(|op| matches!(op, Op::Put(key, value, ttl) if key == &format!("task/{ID}/meta") && value == &task.meta.bytes() && *ttl >= task.state.ttl_s())));
+}
+
+#[test]
+fn a_losing_terminal_writer_cannot_replace_the_winning_body() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    assert!(finish(
+        &mut store,
+        &task,
+        completed(json!({"content": [{"type": "text", "text": "completed normally"}]}))
+    ));
+    let winner = store.read(ID).expect("completed").detailed().tree();
+    assert!(!finish(
+        &mut store,
+        &task,
+        End::Failed("runner lease expired".into())
+    ));
+    assert_eq!(
+        store.read(ID).expect("winner retained").detailed().tree(),
+        winner
+    );
+}
