@@ -129,6 +129,35 @@ fn delete_names_a_session_or_is_405() {
 }
 
 #[test]
+fn a_get_requires_an_explicit_acceptable_event_stream_range() {
+    for accept in [
+        "application/json, TEXT/Event-Stream; charset=utf-8; Q=0.5",
+        "text/event-stream;q=0, text/event-stream;q=1.000",
+        r#"text/event-stream;profile="a,b;q=0";q=0.001"#,
+    ] {
+        assert_eq!(
+            arrive("GET", "", Some(accept), None, None, None),
+            Arrival::OpenStream,
+            "{accept}"
+        );
+    }
+    for accept in [
+        "*/*",
+        "text/event-streaming",
+        "x-text/event-stream",
+        "text/event-stream; Q=0.000",
+        "application/json;comment=text/event-stream",
+        r#"application/json;profile="x,text/event-stream,y""#,
+    ] {
+        assert_eq!(
+            arrive("GET", "", Some(accept), None, None, None),
+            Arrival::NotAllowed,
+            "{accept}"
+        );
+    }
+}
+
+#[test]
 fn a_get_is_the_legacy_stream_a_sessions_held_stream_or_405() {
     assert_eq!(
         arrive("GET", "", Some(ACCEPT_STREAM), None, None, None),

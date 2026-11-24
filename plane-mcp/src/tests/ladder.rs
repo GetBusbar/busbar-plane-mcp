@@ -369,11 +369,11 @@ fn a_listing_is_negotiated_and_its_next_page_keeps_the_session() {
     assert_eq!(body(&first.call)["id"], "listing-nonce.1");
     assert_eq!(field(&first.call, "mcp-session-id"), Some(SESSION));
     let mut request = crate::client::jsonrpc::OutboundRequest::default();
-    crate::client::jsonrpc::tools_list_page(&mut request, "/mcp", &"listing-nonce.2", "page-two");
+    crate::client::jsonrpc::tools_list_page(&mut request, "/mcp", &"listing-nonce.2", "");
     let next = in_session(&posted(request), Revision::R2025_11_25, SESSION);
     assert_eq!(field(&next, "mcp-session-id"), Some(SESSION));
     assert_eq!(body(&next)["id"], "listing-nonce.2");
-    assert_eq!(body(&next)["params"]["cursor"], "page-two");
+    assert_eq!(body(&next)["params"]["cursor"], "");
     let close = ladder
         .finish_listing()
         .expect("discovery releases its session");

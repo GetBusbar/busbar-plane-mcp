@@ -459,15 +459,15 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
         );
     }
     assert!(matches!(last, Page::Done(Sighting::Failed(reason)) if reason.contains("paginated")));
-    // An empty cursor is no cursor a member may page with.
+    // An empty cursor is an opaque token that still names the next page.
     let mut pages = Pages::default();
-    assert!(matches!(
+    assert_eq!(
         pages.take(
             200,
             &page(1, json!([{"name": "a"}]), Some("")),
             false,
             &json!(1)
         ),
-        Page::Done(Sighting::Failed(_))
-    ));
+        Page::More(String::new())
+    );
 }
