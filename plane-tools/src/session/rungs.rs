@@ -5,7 +5,7 @@
 //! The rules (which answer moves the ladder, what is sent on each rung) are `ladder`.
 
 use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::Host;
+use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, UpNew};
 use busbar_plugin_abi::records::{tag as generic, Out, Records, U32Rec, Writer};
 

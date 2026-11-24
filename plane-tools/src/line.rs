@@ -257,7 +257,7 @@ pub fn cancelled(revision: Revision, value: &Value) -> Option<Value> {
     let crate::ir::Notification::Cancelled(cancel) = notification(revision, &bytes)? else {
         return None;
     };
-    json::parse(cancel.id?.json().bytes())
+    json::parse::<Value>(cancel.id?.json().bytes())
         .ok()
         .filter(|id| id.is_str() || id.is_number())
 }

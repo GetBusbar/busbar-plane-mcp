@@ -8,7 +8,7 @@
 // would produce -- truncated frames, duplicate ids, lone surrogates. busbar has no stdio MCP
 // surface and is not going to grow one to be tested: it is an OAuth resource server whose MCP plane
 // is HTTP POST, deliberately. So the battery and the subject speak two different transports, and
-// for the whole of 1.5.5 the consequence was that the leg was simply never armed --
+// until this bridge the consequence was that the leg was simply never armed --
 // `MCP_SUBJECT_SERVER_CMD` wanted a command nobody could write.
 //
 // THIS IS THE MISSING HALF OF THE CLIENT, NOT A STAND-IN FOR THE SERVER. It is the same class of

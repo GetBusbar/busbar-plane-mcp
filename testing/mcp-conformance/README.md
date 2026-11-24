@@ -98,8 +98,8 @@ Or `MCP_SUBJECT_SERVER_CMD=... ./scripts/run-subject.sh` to do both and diff.
 
 ## How busbar itself is armed, and why it is not a variable
 
-For the whole of 1.5.5 the release gate's subject leg reported `NOT ARMED, SO
-NOT RUN` — correctly, and every day. It wanted `MCP_SUBJECT_SERVER_CMD`, a
+Until it was armed by a build, the release gate's subject leg reported `NOT ARMED,
+SO NOT RUN` — correctly, and every day. It wanted `MCP_SUBJECT_SERVER_CMD`, a
 repository variable naming *a command that starts an MCP server on stdio*, and
 no such command exists: **busbar has no stdio MCP surface.** Its MCP plane is an
 HTTP OAuth resource server, deliberately. A variable nobody can fill in from a

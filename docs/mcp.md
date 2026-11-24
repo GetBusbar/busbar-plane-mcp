@@ -122,12 +122,11 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 |---|---|---|---|---|
 | `pin` | object | **yes** | — | The out-of-band trust root. Required even when it is `unpinned`. |
 | `pin.mechanism` | `cert_spki` \| `mtls` \| `local_program` \| `unpinned` | **yes** | — | A pin whose mechanism is inferred is a pin whose meaning changes when the inference changes. `cert_spki` and `mtls` are checked **on top of** certificate chain validation, never instead of it: the server's certificate must still chain to a root Busbar trusts for it (the bundled public roots plus this registration's `tls.trust`), and the pin then narrows that chain to one key. The key itself is core's `tls.pin_spki`. `local_program` authenticates a host-launched `transport: stdio` program only. `pinned_pubkey` is refused until MCP manifest signatures are verified (`tools_config.rs`, BUSBAR-9007). |
-| `pin.key` | string | required for `local_program`; for `cert_spki` and `mtls` the key may be written here (the 1.5.x spelling, moved to `tls.pin_spki`) or in `tls.pin_spki`, never both; **refused** for `unpinned` | — | Certificate SPKI hash, or for `local_program` the exact absolute `command:` path. For `cert_spki` and `mtls` the key is the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, written `sha256/<base64>` (canonical, standard base64 with padding); the plain `<base64>` is accepted as an alias. Anything that is not one 32-byte digest in either spelling is refused when the registration is sealed (the configuration is not loaded). |
-| `tls` | object | no; HTTPS members only | absent | This server's TLS identity in core's upstream grammar (`upstreams.<name>.tls`, [configuration](/docs/configuration/)), the same keys on every plane. The migration hands each value to core exactly as written and core judges it; a key outside the four below is refused. |
-| `tls.pin_spki` | list of strings | no | absent | The far end's key pins: the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, as `sha256/<base64>` (or its plain base64 alias) or `sha256:<64 hex>` (or the 64 hex digits alone). Any match passes, on top of chain, name and validity verification, never instead of it. Writing a key here **and** in `pin.key` is refused: write it once, here. |
+| `pin.key` | string | required for `local_program`; **refused** for `cert_spki` and `mtls` (the far end's key is `tls.pin_spki`) and for `unpinned` | — | For `local_program`, the exact absolute `command:` path. |
+| `tls` | object | no; HTTPS members only | absent | This server's TLS identity in core's upstream grammar (`upstreams.<name>.tls`, [configuration](/docs/configuration/)), the same keys on every plane. Core judges each value as written; a key outside the three below is refused. |
+| `tls.pin_spki` | list of strings | no | absent | The far end's key pins: the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, as `sha256/<base64>` (or its plain base64 alias) or `sha256:<64 hex>` (or the 64 hex digits alone). Any match passes, on top of chain, name and validity verification, never instead of it. A `pin.key` beside `cert_spki` or `mtls` is refused: the key is written here. |
 | `tls.trust` | string (PEM certificate bundle) | no | absent | Extra public trust roots for this server alone, added to the bundled public roots. The chain, name and validity are still verified, and any pin is still checked on top. Public certificates only, never a private key or a secret reference. See [A self-signed upstream](#a-self-signed-upstream). |
-| `tls.ca_cert_pem` | string (PEM certificate bundle) | no | absent | The 1.5.x spelling of `tls.trust`, moved there by the migration. Writing both is refused. |
-| `tls.client_identity` | secret reference | required under `pin.mechanism: mtls` (or the 1.5.x sibling `client_identity:`, which the migration refuses with the current form named) | absent | One reference to the PEM certificate chain and private key busbar presents to this server. |
+| `tls.client_identity` | secret reference | required under `pin.mechanism: mtls` | absent | One reference to the PEM certificate chain and private key busbar presents to this server. |
 | `transport` | `streamable_http` \| `stdio` | no | `streamable_http` | See [Transports](#transports). |
 | `url` | string | **yes** for `streamable_http`; **refused** for `stdio` | `""` | `http://` or `https://`. |
 | `command` | string | **yes** for `stdio`; **refused** otherwise | — | ABSOLUTE path of the binary Busbar spawns. |
@@ -153,7 +152,7 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `schema_hash` | string | absent | **Approves nothing.** The 1.5.5 approval slot: the upgrade moves its digest to `trust.tools.<server>.items.<tool>`, the only place a tool is approved. An allowed tool with no approval there is `pending` and does not serve. |
+| `schema_hash` | string | absent | **Approves nothing.** A tool is approved only at `trust.tools.<server>.items.<tool>`. An allowed tool with no approval there is `pending` and does not serve. |
 | `description` | string | absent | The OPERATOR's description, published in the catalogue. Markup-normalised on the way out. Never an input to a routing decision. |
 | `input_schema` | JSON object | absent | Published as `inputSchema`. Busbar supplies the root `"type":"object"` when omitted and uses the same schema for the argument guard. The full default is `{"type":"object"}`. The Apps approval digest uses the configured input before this normalization. |
 | `output_schema` | JSON object | absent | Published as `outputSchema` on 2026-07-28. The 2025 revisions publish it when its root declares `"type":"object"`. The 2024 revision omits it. The caller receives the upstream’s `structuredContent` and judges it against the published schema. |
@@ -231,11 +230,8 @@ trust:                                     # core's approvals (docs/configuratio
 (the digest is defined under [The trust lifecycle](#the-trust-lifecycle-pins-hashes-drift-and-quarantine)).
 That is the only place core's Approve reads; the plane states the tool and the digest it sighted and
 core judges them. `tools_allow` says which tools are allowed and how they are published; an allowed
-tool with no approval in core's trust is `pending` and does not serve. A 1.5.5 configuration's
-`tools_allow.<tool>.schema_hash` is moved there by the upgrade (busbar-migrate): an approval already
-in core's trust is kept, and a value that is not a `sha256:` digest, or one at a registration with no
-authenticity root (`pin.mechanism: unpinned`), approved nothing on 1.5.5 and is removed. In a current
-configuration `schema_hash` approves nothing.
+tool with no approval in core's trust is `pending` and does not serve. `tools_allow.<tool>.schema_hash`
+approves nothing.
 
 #### A self-signed upstream
 
@@ -341,7 +337,8 @@ All of these are checked by `validate_server` / `validate_endpoint`, which is ca
 | `cwd:` not absolute | |
 | `env:` name empty, or containing `=` or NUL | not a variable an exec can carry |
 | `upstream_credentials:` on `stdio` | stdio makes no network hop |
-| rooted `pin.mechanism` with no `pin.key` | a pin with nothing to verify with is not a pin |
+| `local_program` with no `pin.key` equal to `command:` | a pin with nothing to verify with is not a pin |
+| `pin.key` beside `cert_spki` or `mtls` | the far end's key is core's `tls.pin_spki`; a key nothing compares reads as protection that does not exist |
 | `pin.mechanism: unpinned` carrying `pin.key` | key material never verified against reads as protection that does not exist |
 | `verify_ttl:` unparseable | parsed at boot so it lands on the operator, not on a silent fallback later |
 | `timeout:` unparseable, or `0` | zero would refuse every call before it was sent. There is deliberately no spelling for "unlimited" |

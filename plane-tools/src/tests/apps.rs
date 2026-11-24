@@ -289,9 +289,7 @@ fn scalar_ui_with_legacy_alias_is_refused_without_indexing_it() {
 
 /// The plane's own Apps approval rules, over the registration as core hands it (format 2: core owns the
 /// url, the connection's consent metadata and the item approvals, so the entry reads `core_upstream` and
-/// carries no `oauth:`). A legacy 1.5.5 section is not the place to prove the hash rule: core's one-time
-/// conversion moves every `tools_allow.*.schema_hash` into core's `trust:` (or drops it at an unpinned
-/// registration) before the plane reads it, so a legacy hash never reaches this check through it.
+/// carries no `oauth:`).
 #[test]
 fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy() {
     fn plane(cfg: &Value) -> Result<crate::tools_config::ToolsCfg, String> {

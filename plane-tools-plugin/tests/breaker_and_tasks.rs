@@ -35,7 +35,6 @@ use busbar_plugin_abi::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Records, Reply, Writer,
 };
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
-use busbar_plugin_abi::vocab::route1;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
@@ -44,10 +43,6 @@ use busbar_ports::codec::plane::{
 };
 use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, TrustAnswer};
 use busbar_ports::{FactRef, PortError};
-
-/// What core writes in `PlaneReq.auth` for a verified holder on a data route: the mask its caller class
-/// stands for (`route1::caller_mask`, the one class-to-mask rule; the plane states classes, never a mask).
-const HOLDER_MASK: u32 = route1::caller_mask(p::CALLER_HOLDER, 0);
 
 /// `describe::id`: the endpoint.
 const ROUTE_MCP: u32 = 2;
@@ -226,15 +221,13 @@ impl Told {
             } => {
                 self.audits.push((verdict, action.to_owned()));
             }
-            // A caller's upstream connection is core's: a plane that states CONNECT fails every case.
-            PlaneOut::Connect { .. } => self.unserved.push("CONNECT"),
             PlaneOut::Detach { .. } => self.detached = true,
             PlaneOut::WakeAt(_) => self.woken = true,
             PlaneOut::Finish => self.finished = true,
             PlaneOut::UpCut => self.cut = true,
-            // Nor does it ask core for a credential, in the retired form (MINT) or its 1.6 successor
-            // (I_ISSUE_FOR_RESOURCE): the MCP plane issues nothing, so either fails every case.
-            PlaneOut::Mint { .. } => self.unserved.push("MINT"),
+            // A caller's upstream connection is core's (the plane only renders RF_CONNECT_URL), and the retired
+            // CONNECT and MINT no longer exist (the loader refuses them). The MCP plane issues no credential either:
+            // a plane that asks core to issue one (I_ISSUE_FOR_RESOURCE) fails every case.
             PlaneOut::IssueForResource { .. } => self.unserved.push("I_ISSUE_FOR_RESOURCE"),
             PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Work { .. } => self.unserved.push("WORK"),
@@ -692,7 +685,7 @@ impl Flight {
         let req = PlaneIn {
             route: ROUTE_MCP,
             flags: if core.projected { p::RQ_PROJECT } else { 0 },
-            auth: HOLDER_MASK,
+            auth: p::CALLER_HOLDER,
             method: "POST",
             path: "/mcp",
             query: "",
@@ -768,8 +761,8 @@ impl Flight {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "",
-            model: "",
+            protocol: "",
+            member: "",
             base_path: "",
             upstream: &member,
             provider: "",

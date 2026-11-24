@@ -70,9 +70,11 @@ fn every_route_states_a_caller_class_and_no_auth_mask() {
 /// The describe tags 1.6.0 retires that a plane could state at the top level, by number (the names leave the
 /// ABI with the retire): `D_ROUTE_CRED_HEADER` 0x018E (a signed route's carrier is its bound auth instance's
 /// `D_CARRIER`), `D_ROUTE_CHALLENGE` 0x019B (core answers the 401 and serves the RFC 9728 document itself), and
-/// the `DA_*` rows 0x0187..=0x018D, which never stand alone. `D_DIALECT` 0x0181 and `D_DIALECT_AUTH` 0x0186 wait
-/// on the owner's ruling for their successor and are not judged here.
+/// `D_DIALECT` 0x0181 (succeeded by `D_PROVIDER_PROTOCOL`), `D_DIALECT_AUTH` 0x0186 and the `DA_*` rows
+/// 0x0187..=0x018D (gone: a keyed member's outbound binding is its `auth:`, never a plane row).
 const RETIRED_DESCRIBE_TAGS: &[(u16, &str)] = &[
+    (0x0181, "D_DIALECT"),
+    (0x0186, "D_DIALECT_AUTH"),
     (0x0187, "DA_KEY_HEADER"),
     (0x0188, "DA_OWN_HEADER"),
     (0x0189, "DA_PASSTHROUGH_HEADER"),
@@ -95,10 +97,28 @@ fn the_describe_states_no_retired_tag_and_no_route_challenge() {
             "the plane states the retired {name} ({number:#06x})"
         );
     }
+    // And none the ABI itself lists as retired for the plane kind.
+    for (t, _) in &items {
+        assert!(
+            !p::RETIRED_TAGS.contains(t),
+            "the plane states the retired tag {t:#06x}"
+        );
+    }
     assert!(
         items.iter().any(|(t, _)| *t == tag::D_ROUTE),
         "the scan reads the plane's routes"
     );
+}
+
+/// The plane's one provider protocol word is stated in the successor item, `D_PROVIDER_PROTOCOL`.
+#[test]
+fn the_provider_protocol_word_is_stated_in_the_successor_item() {
+    let words: Vec<Vec<u8>> = described()
+        .into_iter()
+        .filter(|(t, _)| *t == tag::D_PROVIDER_PROTOCOL)
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(words, [b"mcp".to_vec()]);
 }
 
 /// The route challenge left the plane, so the plane names the resource it is by its mount (D_MOUNT, stated once,

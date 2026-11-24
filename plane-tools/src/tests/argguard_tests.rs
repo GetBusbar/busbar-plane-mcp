@@ -764,7 +764,7 @@ fn long_refusal_locations_remain_exact_in_the_structured_field() {
 }
 
 /// An address the connector destination guard refuses is refused in a tool argument too: the
-/// argument check used the 1.5.5 plaintext predicate, which misses these ranges. The zone forms
+/// argument check once used a narrower plaintext predicate, which misses these ranges. The zone forms
 /// are spelled `%25lo` as a URL carries them; the host reader percent-decodes to `%lo` and
 /// `host_ip` strips the zone before parsing.
 #[test]

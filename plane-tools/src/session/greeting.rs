@@ -377,14 +377,11 @@ pub(super) fn request_body(revision: Revision, body: Vec<u8>, caps: &Raw) -> Opt
         return declare(body, caps);
     }
     let request = crate::registry::read_request(MODERN, &body).ok()?;
-    if request.method == "tools/call"
-        && request.parameters.as_ref().is_some_and(|params| {
-            params
-                .members
-                .iter()
-                .any(|(key, _)| matches!(&**key, "inputResponses" | "requestState"))
-        })
-    {
+    if matches!(
+        &request.operation,
+        crate::ir::Operation::CallTool(call)
+            if call.input_responses.is_some() || call.request_state.is_some()
+    ) {
         return None;
     }
     let mut lowered = Vec::new();
