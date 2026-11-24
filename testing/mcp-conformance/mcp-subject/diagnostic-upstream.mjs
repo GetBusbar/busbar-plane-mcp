@@ -33,7 +33,7 @@
 import { createServer } from "./fixture-server.mjs";
 
 const PORT = Number(process.argv[2]);
-if (!PORT) {
+if (process.argv[2] === undefined || !/^\d+$/.test(process.argv[2]) || !Number.isInteger(PORT) || PORT > 65535) {
   console.error("usage: diagnostic-upstream.mjs <port>");
   process.exit(2);
 }
@@ -607,5 +607,5 @@ server.keepAliveTimeout = 0;
 server.headersTimeout = 0;
 server.requestTimeout = 0;
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`diagnostic upstream listening on 127.0.0.1:${PORT}`);
+  console.log(`diagnostic upstream listening on 127.0.0.1:${server.address().port}`);
 });
