@@ -153,6 +153,7 @@ pub(crate) fn record_key(uri: &str) -> Option<String> {
 }
 
 /// A listed tool, as the catalogue and the member's registration hold it.
+#[cfg(test)]
 pub(crate) struct Listed<'a> {
     pub server: &'a str,
     pub apps: &'a AppsCfg,
@@ -211,6 +212,7 @@ fn edited<'a>(bytes: &'a [u8], edits: impl Iterator<Item = (&'a str, Option<&'a 
 }
 
 /// `bytes` (an array) with each element that has a replacement in `replaced` (by position) replaced.
+#[cfg(test)]
 fn with_element(bytes: &[u8], replaced: &[Option<Raw>]) -> Raw {
     let mut kept: Vec<Verbatim<'_>> = Vec::with_capacity(replaced.len());
     let mut at = 0;
@@ -232,6 +234,7 @@ fn document(body: &[u8], what: &'static str) -> Result<Raw, String> {
 /// A `tools/list` answer with each Apps tool's `_meta.ui` stated for this caller: its `resourceUri` published
 /// (and a mapping made) when the member is enabled and the caller declared the extension, the UI metadata
 /// stripped when it did not. A tool of a member that is not enabled is left as it is.
+#[cfg(test)]
 pub(crate) fn project_list<'x>(
     body: &[u8],
     scope: Scope<'_>,
@@ -277,6 +280,7 @@ pub(crate) fn project_list<'x>(
 }
 
 /// One listed tool, rewritten: `None` when it is left as it is.
+#[cfg(test)]
 fn project_tool<'x>(
     tool: &[u8],
     scope: Scope<'_>,

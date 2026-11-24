@@ -3535,36 +3535,86 @@ impl Mcp {
         Ok(())
     }
 
-    /// A `tools/list` answer, with each Apps tool's metadata stated for this caller.
+    /// Project each visible tool while encoding the bounded response. A failed listing
+    /// cannot publish mappings accumulated by earlier entries.
     fn apps_listing(
         &self,
         s: &mut Call,
         out: &mut Out<'_>,
-        status: u32,
-        body: &[u8],
+        id: &Raw,
+        admit: &impl Fn(&str, &str) -> bool,
     ) -> Result<(), Fail> {
-        if status != 200 || !self.apps_on() {
-            return s.answer(out, status, body);
-        }
-        let projected = crate::apps_flow::project_list(
-            body,
-            s.apps_scope(self.catalogue.generation()),
-            |name| {
-                let entry = self.catalogue.tool(name)?;
-                let def = self.section.servers.get(&*entry.server)?;
-                Some(crate::apps_flow::Listed {
-                    server: &entry.server,
-                    apps: &def.apps,
-                    meta: entry.meta.as_ref(),
+        use crate::catalogue::{ListKind, Projection};
+        use std::cell::RefCell;
+
+        let mappings = RefCell::new(Vec::new());
+        let failure = RefCell::new(None);
+        let body = {
+            let scope = s.apps_scope(self.catalogue.generation());
+            let project = |tool: &ToolEntry| {
+                let Some(def) = self
+                    .section
+                    .servers
+                    .get(&*tool.server)
+                    .filter(|d| d.apps.enabled)
+                else {
+                    return Ok(Projection::Original);
+                };
+                if !tool.meta.as_ref().is_some_and(Value::is_object) {
+                    return Ok(Projection::Original);
+                }
+                let profile = scope.effective(&def.apps);
+                if !profile.enabled() {
+                    return Ok(Projection::StripUi);
+                }
+                let result = (|| {
+                    let Some(ui) = tool.listed_ui.as_ref().map_err(|why| why.as_str())? else {
+                        return Ok(Projection::Original);
+                    };
+                    let uri = ui.get("resourceUri").and_then(Value::as_str);
+                    let published = match uri {
+                        Some(original) => Some(
+                            crate::apps_flow::mapping_for(
+                                &mut mappings.borrow_mut(),
+                                scope,
+                                &profile,
+                                &tool.server,
+                                &tool.namespaced,
+                                original,
+                            )
+                            .ok_or("The Apps resource could not be published.")?,
+                        ),
+                        None => None,
+                    };
+                    Ok::<_, &str>(Projection::Publish(published))
+                })();
+                result.map_err(|why| {
+                    *failure.borrow_mut() = Some(crate::cold::text(why));
+                    crate::cold::text(why)
                 })
-            },
-        );
-        match projected {
-            Ok(done) => {
-                Self::apps_records(out, &mut s.scratch, &done.mappings)?;
-                s.answer(out, 200, &done.body)
+            };
+            let hidden = |entry: &ToolEntry| {
+                s.trusted
+                    .get(&entry.key() as &dyn crate::catalogue::ToolPair)
+                    .is_some_and(|verdict| admin::hides(*verdict))
+            };
+            let app_sees = |entry: &ToolEntry| self.app_sees(s, entry);
+            let revision = s.revision.unwrap_or(crate::revision::Revision::R2026_07_28);
+            self.catalogue.list_reply(
+                id,
+                ListKind::Tools(revision, &hidden, &app_sees, &project),
+                admit,
+            )
+        };
+        if let Some(why) = failure.into_inner() {
+            return Self::apps_refused(s, out, &why);
+        }
+        match body {
+            Ok(body) => {
+                Self::apps_records(out, &mut s.scratch, &mappings.into_inner())?;
+                s.answer(out, 200, &body)
             }
-            Err(why) => Self::apps_refused(s, out, &why),
+            Err(refusal) => s.refuse(out, &refusal),
         }
     }
 
@@ -3621,6 +3671,9 @@ impl Mcp {
         if row.op == OP_SUBSCRIPTIONS_LISTEN {
             return self.listen_open(h, s, out);
         }
+        if row.op == OP_TOOLS_LIST && self.apps_on() {
+            return self.apps_listing(s, out, id, &admit);
+        }
         if row.op != OP_TOOL_CALL {
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
             let hidden = |entry: &ToolEntry| {
@@ -3638,13 +3691,7 @@ impl Mcp {
                 |entry| self.app_sees(s, entry),
             );
             return match answered {
-                Answer::Here { status, body } => {
-                    if row.op == OP_TOOLS_LIST {
-                        self.apps_listing(s, out, status, &body)
-                    } else {
-                        s.answer(out, status, &body)
-                    }
-                }
+                Answer::Here { status, body } => s.answer(out, status, &body),
                 Answer::Far if row.op == OP_PROMPT_GET => self.prompt_ask(h, s, out),
                 Answer::Far => {
                     let refusal = Refusal {

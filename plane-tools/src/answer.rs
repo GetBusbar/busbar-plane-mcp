@@ -261,15 +261,23 @@ pub fn answer(
         },
         Disposition::Request { row, id, .. } => {
             let op = row.op;
-            if op == OP_TOOLS_LIST {
-                Answer::ok(catalogue.tools_list_seen(id, revision, admit, hidden, app_sees))
-            } else if op == OP_PROMPTS_LIST {
-                Answer::ok(catalogue.prompts_list(id, admit))
-            } else if op == OP_RESOURCES_LIST {
-                Answer::ok(catalogue.resources_list(id, admit))
-            } else if op == OP_RESOURCE_TEMPLATES_LIST {
-                Answer::ok(catalogue.resource_templates_list(id, admit))
-            } else if op == OP_RESOURCE_READ {
+            use crate::catalogue::ListKind;
+            let list = match op {
+                OP_TOOLS_LIST => Some(ListKind::Tools(revision, &hidden, &app_sees, &|_| {
+                    Ok(crate::catalogue::Projection::Original)
+                })),
+                OP_PROMPTS_LIST => Some(ListKind::Prompts),
+                OP_RESOURCES_LIST => Some(ListKind::Resources),
+                OP_RESOURCE_TEMPLATES_LIST => Some(ListKind::Templates),
+                _ => None,
+            };
+            if let Some(kind) = list {
+                return match catalogue.list_reply(id, kind, admit) {
+                    Ok(body) => Answer::ok(body),
+                    Err(refusal) => Answer::refused(&refusal),
+                };
+            }
+            if op == OP_RESOURCE_READ {
                 match reads::resources_read(catalogue, id, params, admit) {
                     Ok(body) => Answer::ok(body),
                     Err(refusal) => Answer::refused(&refusal),
