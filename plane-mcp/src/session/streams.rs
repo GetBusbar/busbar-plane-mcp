@@ -41,7 +41,7 @@ pub(super) struct HeldCall {
     /// Rounds of grants and session record begun: nothing is said before one has been answered.
     rounds: u32,
     /// A reconnection's replay is out: the events after this one, read back from their records.
-    replay: Option<u64>,
+    replay: Option<(String, u64)>,
 }
 
 impl HeldCall {
@@ -151,6 +151,13 @@ impl Mcp {
             let refusal = self.streams.refusal_for(&s.principal, None);
             return s.direct(out, refusal.status, &refusal.body());
         };
+        // Replayed events keep the old stream's IDs. Every new GET owns a fresh live
+        // namespace, so simultaneous reconnects cannot overwrite retained events.
+        let resumed = s.field("last-event-id").and_then(held::parse_event_id);
+        let nonce = sessions::hex(&h.random::<16>().map_err(|_| Fail::unsupported())?);
+        if resumed.as_ref().is_some_and(|(old, _)| old == &nonce) {
+            return Err(Fail::unsupported());
+        }
         wire::store_caller(
             out,
             &mut s.scratch,
@@ -163,28 +170,16 @@ impl Mcp {
         s.responded = true;
         wire::detach(out, sessions::SESSION_TTL_S, id)?;
         wire::wake_at(out, h.mono_ns().saturating_add(TICK_NS))?;
-        // A client reconnecting with the id of the last event it saw is replayed what followed it on that
-        // stream (from the records each event was kept in), and the stream goes on numbering after it.
-        let resumed = s.field("last-event-id").and_then(held::parse_event_id);
-        let (nonce, next) = match &resumed {
-            Some((nonce, last)) => (nonce.clone(), last.saturating_add(1)),
-            None => (
-                h.random::<8>()
-                    .map(|b| sessions::hex(&b))
-                    .map_err(|_| Fail::unsupported())?,
-                1,
-            ),
-        };
         let mut hc = HeldCall::new(
-            Held::new(slot, h.mono_ns()).numbered(nonce.clone(), next),
+            Held::new(slot, h.mono_ns()).numbered(nonce, 1),
             crate::cold::text(id),
             false,
             rec.subs.clone(),
         );
-        if let Some((_, last)) = resumed {
+        if let Some((nonce, last)) = resumed {
             let limit = u32::try_from(held::REPLAY_MAX).unwrap_or(u32::MAX);
             wire::lookup_prefix_caller(out, &held::replay_prefix(id, &nonce), limit)?;
-            hc.replay = Some(last);
+            hc.replay = Some((nonce, last));
         }
         s.hold = Some(hc);
         Ok(())
@@ -231,11 +226,7 @@ impl Mcp {
         }
         // A reconnection's replay: what followed the last event its client saw, in order, before anything new.
         if flags & plane::P_LOOKUP != 0 {
-            if let Some((after, nonce)) = s.hold.as_mut().and_then(|hc| {
-                hc.replay
-                    .take()
-                    .map(|after| (after, crate::cold::text(hc.held.nonce())))
-            }) {
+            if let Some((nonce, after)) = s.hold.as_mut().and_then(|hc| hc.replay.take()) {
                 let prefix = held::replay_prefix(&id, &nonce);
                 let hits = Records::new(bytes)
                     .flatten()
@@ -304,6 +295,10 @@ impl Mcp {
         let Some(hc) = s.hold.as_mut() else {
             return Ok(());
         };
+        // Finish the replay before issuing another lookup or generating live events.
+        if hc.replay.is_some() {
+            return Ok(());
+        }
         let stepped = (hc.rounds > 0).then(|| {
             hc.held.note_grants(&s.entitled);
             let standing = hc.held.standing(&s.principal, &s.entitled);
