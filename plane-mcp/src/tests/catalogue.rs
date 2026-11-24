@@ -306,8 +306,10 @@ fn watch_fingerprints_are_built_from_the_exact_listed_rows() {
             .map(|t| row_fingerprint(&t.render()))
             .collect(),
     ];
-    assert_eq!(c.list_fingerprints, expected);
     let all = c.change_keys_visible(&everyone, &|_| false, [true; 3]);
+    for (cached, expected) in c.list_fingerprints.iter().zip(expected) {
+        assert_eq!(cached.0.get().unwrap().as_ref(), expected.as_slice());
+    }
     assert_eq!(all, c.change_keys_visible(&everyone, &|_| false, [true; 3]));
     assert_eq!(
         [0; 3],
@@ -318,4 +320,63 @@ fn watch_fingerprints_are_built_from_the_exact_listed_rows() {
     assert_eq!(hidden[0], denied[0]);
     assert_ne!(all[0], hidden[0]);
     assert_eq!(&all[1..], &hidden[1..]);
+}
+
+#[test]
+fn watch_fingerprints_initialize_only_watched_families_and_clones_start_cold() {
+    let c = catalogue(1, SECTION);
+    let cold = c.clone();
+    assert!(c
+        .list_fingerprints
+        .iter()
+        .all(|cache| cache.0.get().is_none()));
+    c.change_keys_visible(&everyone, &|_| false, [false; 3]);
+    assert!(c
+        .list_fingerprints
+        .iter()
+        .all(|cache| cache.0.get().is_none()));
+    c.change_keys_visible(&everyone, &|_| false, [true, false, false]);
+    assert!(c.list_fingerprints[0].0.get().is_some());
+    assert!(c.list_fingerprints[1..]
+        .iter()
+        .all(|cache| cache.0.get().is_none()));
+    let first = c.list_fingerprints[0].0.get().unwrap().as_ptr();
+    c.change_keys_visible(&everyone, &|_| false, [true, false, false]);
+    assert_eq!(first, c.list_fingerprints[0].0.get().unwrap().as_ptr());
+    assert_eq!(
+        c, cold,
+        "derived cache hydration must not affect catalogue equality"
+    );
+    let cloned = c.clone();
+    assert_eq!(c, cloned);
+    assert!(cloned
+        .list_fingerprints
+        .iter()
+        .all(|cache| cache.0.get().is_none()));
+    c.change_keys_visible(&everyone, &|_| false, [false, true, false]);
+    assert!(c.list_fingerprints[1].0.get().is_some());
+    assert!(c.list_fingerprints[2..]
+        .iter()
+        .all(|cache| cache.0.get().is_none()));
+    c.change_keys_visible(&everyone, &|_| false, [false, false, true]);
+    assert!(c
+        .list_fingerprints
+        .iter()
+        .all(|cache| cache.0.get().is_some()));
+}
+
+#[test]
+fn hydrated_fingerprints_do_not_render_rows_again() {
+    let cache = RowFingerprints::default();
+    let rendered = std::cell::Cell::new(0);
+    let rows = || {
+        std::iter::once_with(|| {
+            rendered.set(rendered.get() + 1);
+            json!({"name": "one"})
+        })
+    };
+    let first = cache.get(rows);
+    assert_eq!(rendered.get(), 1);
+    assert_eq!(first, cache.get(rows));
+    assert_eq!(rendered.get(), 1);
 }
