@@ -89,7 +89,7 @@ record!(ToolResult {
 
 impl<'a> Decode<'a> for Content<'a> {
     fn decode(value: Json<'a>, _: &'static str) -> Result<Self, Error> {
-        content(value)
+        content(value, extensions)
     }
 }
 impl Encode for Content<'_> {
@@ -111,7 +111,9 @@ impl<'a> Decode<'a> for SamplingBlock<'a> {
                 result.extensions.retain(|(key, _)| key != "type");
                 SamplingBlockKind::Result(result)
             }
-            Some("text" | "image" | "audio") => SamplingBlockKind::Media(content(value)?),
+            Some("text" | "image" | "audio") => {
+                SamplingBlockKind::Media(content(value, extensions)?)
+            }
             _ => return Err(Error("messages[].content.type")),
         };
         let prompt_bytes = match &kind {
