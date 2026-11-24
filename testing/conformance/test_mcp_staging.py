@@ -22,7 +22,7 @@ class McpStaging(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.base = Path(self.scratch.name)
 
-    def build(self, status=0, artifact=True, explicit_target=True):
+    def build(self, status=0, artifact=True, explicit_target=True, triple=None):
         commands = self.base / "commands"
         commands.mkdir()
         cargo = commands / "cargo"
@@ -35,10 +35,12 @@ class McpStaging(unittest.TestCase):
             "print('compiler-progress-witness', file=sys.stderr, flush=True)\n"
             "target = pathlib.Path(args[args.index('--target-dir') + 1])\n"
             "if os.environ['MAKE_ARTIFACT'] == '1':\n"
-            "    binary = target / 'debug/busbar'\n"
+            "    binary = target / os.environ['ARTIFACT_TRIPLE'] / 'debug/busbar'\n"
             "    binary.parent.mkdir(parents=True, exist_ok=True)\n"
             "    binary.write_text('#!/bin/sh\\nexit 0\\n')\n"
             "    binary.chmod(0o755)\n"
+            "    print(json.dumps({'reason': 'compiler-artifact', "
+            "'target': {'name': 'busbar', 'kind': ['bin']}, 'executable': str(binary)}))\n"
             "sys.exit(int(os.environ['BUILD_EXIT']))\n"
         )
         cargo.chmod(0o755)
@@ -46,14 +48,16 @@ class McpStaging(unittest.TestCase):
         manifest.parent.mkdir(parents=True)
         manifest.write_text("# staged full distribution\n")
         target = self.base / "confined target" if explicit_target else manifest.parent / "target"
-        stale = target / "release/busbar"
-        stale.parent.mkdir(parents=True)
-        stale.write_text("#!/bin/sh\nexit 0\n")
-        stale.chmod(0o755)
+        for profile in ("release", "debug"):
+            stale = target / profile / "busbar"
+            stale.parent.mkdir(parents=True)
+            stale.write_text("#!/bin/sh\nexit 0\n")
+            stale.chmod(0o755)
         record = self.base / "cargo-call.json"
         log = self.base / "build.log"
         env = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"],
-                   CALL_RECORD=str(record), MAKE_ARTIFACT=str(int(artifact)), BUILD_EXIT=str(status))
+                   CALL_RECORD=str(record), MAKE_ARTIFACT=str(int(artifact)), BUILD_EXIT=str(status),
+                   ARTIFACT_TRIPLE=triple or "")
         env.pop("CARGO_TARGET_DIR", None)
         if explicit_target:
             env["CARGO_TARGET_DIR"] = str(target)
@@ -63,7 +67,7 @@ class McpStaging(unittest.TestCase):
         self.assertIn("compiler-progress-witness", log.read_text())
         self.assertEqual(json.loads(record.read_text()), {
             "argv": ["build", "--manifest-path", str(manifest), "--bin", "busbar",
-                     "--target-dir", str(target)], "debug": "0",
+                     "--target-dir", str(target), "--message-format=json-render-diagnostics"], "debug": "0",
         })
         return result, target
 
@@ -77,12 +81,18 @@ class McpStaging(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), str(target / "debug/busbar"))
 
+    def test_build_uses_the_cargo_reported_target_triple_artifact(self):
+        triple = "x86_64-unknown-linux-gnu"
+        result, target = self.build(triple=triple)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(target / triple / "debug/busbar"))
+
     def test_build_failure_is_not_hidden_by_tee_or_stale_binary(self):
         result, _ = self.build(status=42)
         self.assertEqual(result.returncode, 42)
         self.assertEqual(result.stdout, "")
 
-    def test_build_success_without_debug_artifact_refuses_stale_release_binary(self):
+    def test_build_success_without_artifact_message_refuses_stale_binaries(self):
         result, _ = self.build(artifact=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")

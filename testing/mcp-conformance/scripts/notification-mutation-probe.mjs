@@ -3,6 +3,7 @@
 // Missing notifications remain failures; no frames or verdicts are synthesized.
 import { readFileSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
+import { SUBSCRIPTION_ID_KEY } from '../src/core/jsonrpc.mjs';
 const [url, bearerFile, output] = process.argv.slice(2);
 if (!url || !bearerFile || !output) throw new Error('usage: notification-mutation-probe.mjs <actual-url> <bearer-file> <receipt>');
 const token = readFileSync(bearerFile, 'utf8').trim();
@@ -36,6 +37,7 @@ for (const [kind, filter, tool, target] of [
   const controller = new AbortController();
   const started = Date.now();
   let reader, pump;
+  let mutationStarted = false;
   let ackResolve, changedResolve;
   const ack = new Promise((resolve) => { ackResolve = resolve; });
   const changed = new Promise((resolve) => { changedResolve = resolve; });
@@ -69,14 +71,20 @@ for (const [kind, filter, tool, target] of [
             if (!line.startsWith('data:')) continue;
             const frame = JSON.parse(line.slice(5).trim());
             trial.frames.push({ elapsed_ms: Date.now() - started, message: frame });
+            if (frame?.jsonrpc !== '2.0' || Object.hasOwn(frame, 'id')
+                || frame.params?._meta?.[SUBSCRIPTION_ID_KEY] !== opened.id) continue;
             if (frame.method === 'notifications/subscriptions/acknowledged') ackResolve(true);
-            if (frame.method === `notifications/${kind}/list_changed`) changedResolve(true);
+            if (mutationStarted && frame.method === `notifications/${kind}/list_changed`) {
+              trial.matching_change_frame ??= trial.frames.length - 1;
+              changedResolve(true);
+            }
           }
         }
       } catch (error) { if (!controller.signal.aborted) trial.stream_error = String(error); }
     })();
     assert.equal(await wait(ack, 2000), true, 'real subscription must acknowledge before mutation');
     trial.mutation_started_ms = Date.now() - started;
+    mutationStarted = true;
     trial.mutation = await rpc('tools/call', { name: tool, arguments: {} });
     assert.equal(trial.mutation.status, 200, 'operator/routed mutation must succeed');
     assert.ok(trial.mutation.body.result && !trial.mutation.body.result.isError);

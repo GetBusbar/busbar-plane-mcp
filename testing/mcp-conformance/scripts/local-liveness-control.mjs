@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { spawnSync } from 'node:child_process';
 import { StdioPeer } from '../src/core/stdio-peer.mjs';
-import { request } from '../src/core/jsonrpc.mjs';
+import { classify, request } from '../src/core/jsonrpc.mjs';
 import { REVISION } from '../src/core/spec.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -30,6 +30,14 @@ const NEGATIVE_CONTROLS = new Set(['stall', 'truncate', 'half-answer', 'wrong-id
 export const DEFAULT_MODES = ['honest', ...NEGATIVE_CONTROLS];
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+function validHonestReply(message) {
+  if (classify(message) !== 'response') return false;
+  if (!Object.hasOwn(message, 'error')) return true;
+  const error = message.error;
+  return error !== null && typeof error === 'object' && !Array.isArray(error)
+    && Number.isInteger(error.code) && typeof error.message === 'string';
+}
 
 function exceedsDepth(value, limit) {
   const pending = [[value, 0]];
@@ -169,7 +177,8 @@ export async function probeMode(mode, output, options = {}) {
     check('LOCAL.JSON-DEPTH-BOUND', !observed.messages.some(m => exceedsDepth(m, CONTRACT.maximumJsonDepth)),
       { maximumJsonDepth: CONTRACT.maximumJsonDepth });
     check('LOCAL.JSONRPC-REPLY-ENVELOPE', replies.every(m => m.jsonrpc === '2.0'
-      && Object.hasOwn(m, 'result') !== Object.hasOwn(m, 'error')), { replyCount: replies.length });
+      && Object.hasOwn(m, 'result') !== Object.hasOwn(m, 'error')
+      && (mode !== 'honest' || validHonestReply(m))), { replyCount: replies.length });
     receipt.localVerdict = receipt.assertions.some(a => !a.ok) ? 'FAIL' : 'PASS';
   } catch (error) {
     receipt.error = error.stack || String(error);

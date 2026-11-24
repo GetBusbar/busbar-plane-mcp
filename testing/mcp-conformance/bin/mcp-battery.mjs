@@ -321,7 +321,10 @@ Do ONE of these, and either way the choice is now visible in the log and in the 
       // Not selected by this run's tier/area filter: legitimately absent, not
       // drift. The full-tier run is what checks it.
       if (!r) continue;
-      if (r.verdict === 'SKIP') continue;   // nothing observed; not a drift
+      if (r.verdict === 'SKIP') {
+        pinDrift.push({ ...p, actual: '<selected scenario skipped>' });
+        continue;
+      }
       pinsChecked += 1;
       const v = r.variance.find((x) => x.key === p.variancePoint);
       const actual = v ? v.value : '<variance point not recorded>';

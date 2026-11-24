@@ -8,20 +8,26 @@
 # (a tools: registration, each tool approved as the upstream serves it, a grant for the caller key).
 # For each revision the suite lists scenarios for (`list --server <selector>`), the suite runs ONCE against
 # that reference server directly (control) and ONCE against Busbar (subject). A revision the pin has no
-# scenarios for is written `no third-party scenarios at this pin`. No scenario is excluded and no
-# --expected-failures baseline is used: a red stays red.
+# scenarios for is written `no third-party scenarios at this pin`. The judge may run supplemental
+# scenarios alongside required ones. The listing establishes which results contribute to the
+# verdict. This wrapper uses no --expected-failures baseline.
 #
 # Env: MCP_OFFICIAL_CLI, MCP_SDK_FIXTURE (testing/conformance/mcp-tools/runtime.sh), MCP_SUBJECT_BUSBAR_BIN,
 #      MCP_REVISIONS_OUT (evidence directory). Run from the staged harness root (mcp.sh does).
 # Writes $MCP_REVISIONS_OUT/summary.tsv (one row per revision and leg), failures.tsv (one row per red check:
 # revision, scenario, check id, description), <rev>/{control,subject}/ suite output.
 # Exit 0 only when every control is whole and every subject scenario of every revision is whole.
-set -u
+set -euo pipefail
 : "${MCP_OFFICIAL_CLI:?}" "${MCP_SDK_FIXTURE:?}" "${MCP_SUBJECT_BUSBAR_BIN:?}" "${MCP_REVISIONS_OUT:?}"
 REVISIONS="${MCP_REVISIONS:-2026-07-28 2025-11-25 2025-06-18 2024-11-05}"
-R="$MCP_REVISIONS_OUT"; rm -rf "$R"; mkdir -p "$R"; R="$(cd "$R" && pwd)"
+evidence="$(dirname "${BASH_SOURCE[0]}")/scripts/official-suite-evidence.py"
 say() { printf '%s\n' "$*"; }
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+[[ "$REVISIONS" =~ [^[:space:]] ]] || die "no revisions selected"
+R="$MCP_REVISIONS_OUT"
+rm -rf "$R"
+mkdir -p "$R"
+R="$(cd "$R" && pwd)"
 SUBJECT_PIDS=""
 cleanup() {
   for p in $SUBJECT_PIDS ${PEER:-}; do kill "$p" 2>/dev/null || true; done
@@ -81,44 +87,38 @@ done
 # shellcheck source=/dev/null
 . testing/mcp-conformance/mcp-subject/boot.sh
 boot_busbar_subject
-set +e +o pipefail   # boot.sh sets -e; a suite run that fails is a result, not a stop
 [ -s "$R/subject-boot/reference-registration.yaml" ] || die "the reference server was not registered (no reference-registration.yaml)"
-
-# summ <dir>: whole scenarios, checks passed/failed/warned/skipped; failures appended to failures.tsv
-summ() { # summ <dir> <revision>
-  node -e '
-    const fs = require("fs"), p = require("path"), [d, rev, fail] = process.argv.slice(1), n = { SUCCESS: 0, FAILURE: 0, WARNING: 0, SKIPPED: 0 };
-    let whole = 0;
-    for (const s of fs.readdirSync(d)) { let cs; try { cs = JSON.parse(fs.readFileSync(p.join(d, s, "checks.json"), "utf8")); } catch { continue; }
-      const name = s.replace(/^server-/, "").replace(/-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z$/, "");
-      for (const c of cs) { if (c.status in n) n[c.status]++;
-        if (c.status === "FAILURE" && fail) fs.appendFileSync(fail, [rev, name, c.id, String(c.description || c.errorMessage || "").replace(/\s+/g, " ").slice(0, 200)].join("\t") + "\n"); }
-      if (cs.some((c) => c.status === "SUCCESS") && cs.every((c) => c.status === "SUCCESS" || c.status === "INFO")) whole++; }
-    process.stdout.write([whole, n.SUCCESS, n.FAILURE, n.WARNING, n.SKIPPED].join("\t"));' "$1" "$2" "${3:-}"
-}
 
 printf 'revision\tleg\tselector\tscenarios_listed\tscenarios_run\tscenarios_whole\tchecks_passed\tchecks_failed\tchecks_warned\tchecks_skipped\trc\n' > "$R/summary.tsv"
 printf 'revision\tscenario\tcheck\tdescription\n' > "$R/failures.tsv"
 bad=""
 for rev in $REVISIONS; do
-  sel=(--spec-version "$rev"); [ -f "$(dirname "$MCP_OFFICIAL_CLI")/../requirements/$rev.yaml" ] && sel=(--requirements "$rev")
-  node "$MCP_OFFICIAL_CLI" list --server "${sel[@]}" > "$R/list-$rev.txt" 2>&1
-  n=$(grep -c '^  - ' "$R/list-$rev.txt")
-  if [ "$n" = 0 ]; then
-    printf '%s\t-\t%s\t0\t-\t-\t-\t-\t-\t-\tno third-party scenarios at this pin\n' "$rev" "${sel[*]}" >> "$R/summary.tsv"; continue
+  sel=--spec-version
+  [ -f "$(dirname "$MCP_OFFICIAL_CLI")/../requirements/$rev.yaml" ] && sel=--requirements
+  expected="$R/list-$rev.scenarios"
+  unscored="$R/list-$rev.unscored"
+  if ! node "$MCP_OFFICIAL_CLI" list --server "$sel" "$rev" > "$R/list-$rev.txt" 2> "$R/list-$rev.stderr" \
+      || ! python3 "$evidence" list-server "$R/list-$rev.txt" "$rev" "$sel" "$expected" "$unscored"; then
+    bad="$bad $rev/list"
+    printf '%s\t-\t%s\t-\t-\t-\t-\t-\t-\t-\tlist error\n' "$rev" "$sel $rev" >> "$R/summary.tsv"
+    continue
   fi
+  if [ ! -s "$expected" ]; then
+    printf '%s\t-\t%s\t0\t-\t-\t-\t-\t-\t-\tno third-party scenarios at this pin\n' "$rev" "$sel $rev" >> "$R/summary.tsv"
+    continue
+  fi
+  n="$(awk 'END { print NR }' "$expected")"
   for leg in control subject; do
     url="http://localhost:$peer_port/mcp"; [ "$leg" = subject ] && url="$SUBJECT_URL"
     mkdir -p "$R/$rev/$leg"
-    MCP_REVISION_ERRORS="$R/$rev/$leg-errors.jsonl" node --import "$R/record-errors.mjs" "$MCP_OFFICIAL_CLI" server --url "$url" "${sel[@]}" -o "$R/$rev/$leg" > "$R/$rev/$leg.log" 2>&1; rc=$?
-    ran=$(find "$R/$rev/$leg" -maxdepth 1 -type d -name 'server-*' | wc -l)
+    rc=0
+    MCP_REVISION_ERRORS="$R/$rev/$leg-errors.jsonl" node --import "$R/record-errors.mjs" "$MCP_OFFICIAL_CLI" server --url "$url" "$sel" "$rev" -o "$R/$rev/$leg" > "$R/$rev/$leg.log" 2>&1 || rc=$?
     f=""; [ "$leg" = subject ] && f="$R/failures.tsv"
-    row="$(summ "$R/$rev/$leg" "$rev" "$f")"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rev" "$leg" "${sel[*]}" "$n" "$ran" "$row" "$rc" >> "$R/summary.tsv"
-    whole="${row%%$'\t'*}"
-    if [ "$ran" -lt "$n" ]; then bad="$bad $rev/$leg:ran-$ran-of-$n"
-    elif [ "$leg" = control ] && { [ "$whole" -ne "$n" ] || [ "$rc" -ne 0 ]; }; then bad="$bad $rev/control-not-whole(harness)"
-    elif [ "$leg" = subject ] && { [ "$whole" -ne "$n" ] || [ "$rc" -ne 0 ]; }; then bad="$bad $rev/subject-$whole-of-${n}-scenarios-whole"; fi
+    if ! row="$(python3 "$evidence" summarize-server "$R/$rev/$leg" "$expected" "$unscored" "$rev" "$f")"; then
+      bad="$bad $rev/$leg:evidence"
+    fi
+    [ "$rc" -eq 0 ] || bad="$bad $rev/$leg:exit-$rc"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$rev" "$leg" "$sel $rev" "$n" "${row:-$'-\t-\t-\t-\t-\t-'}" "$rc" >> "$R/summary.tsv"
   done
 done
 cat "$R/summary.tsv"

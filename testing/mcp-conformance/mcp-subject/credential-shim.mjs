@@ -103,15 +103,25 @@ const server = http.createServer(async (req, res) => {
   if (mutate && req.method === 'POST' && MUTATIONS.has(req.headers['mcp-name'])
       && (!req.headers.authorization || req.headers.authorization === `Bearer ${token}`)) {
     const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
+    try {
+      for await (const chunk of req) chunks.push(chunk);
+    } catch (error) {
+      res.destroy(error);
+      return;
+    }
     buffered = Buffer.concat(chunks);
     let message;
     try { message = JSON.parse(buffered.toString('utf8')); } catch { /* forwarded as-is */ }
     if (message?.method === 'tools/call' && message.params?.name === req.headers['mcp-name']) {
       try { await mutate(message.params.name); }
-      catch (error) { console.error(`fixture operator: ${error.message}`); res.writeHead(502, { 'content-type': 'text/plain' }).end(`fixture operator: ${error.message}`); return; }
+      catch (error) {
+        console.error(`fixture operator: ${error.message}`);
+        if (!res.destroyed) res.writeHead(502, { 'content-type': 'text/plain' }).end(`fixture operator: ${error.message}`);
+        return;
+      }
     }
   }
+  if (res.destroyed) return;
   // Optional, hash-only witness for the credential seam. Observe the client's
   // supplied header before adding our fallback; never persist credential bytes
   // or request bodies, including on the negative forwarding case.
@@ -144,22 +154,30 @@ const server = http.createServer(async (req, res) => {
   const upstream = http.request(
     { host: '127.0.0.1', port: Number(upstreamPort), path: req.url, method: req.method, headers },
     (upstreamRes) => {
+      if (res.destroyed) { upstreamRes.destroy(); return; }
       res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
       upstreamRes.on('error', (error) => res.destroy(error));
       upstreamRes.on('aborted', () => res.destroy());
       upstreamRes.pipe(res);
     },
   );
+  res.once('close', () => {
+    if (!res.writableFinished) upstream.destroy();
+  });
   // A dead upstream must look like a dead upstream, never like a conformance verdict: `502` with
   // the reason, so a scenario that fails because busbar exited says so instead of being read as a
   // protocol defect.
   upstream.on('error', (e) => {
+    if (res.destroyed) return;
     if (res.headersSent) { res.destroy(e); return; }
     res.writeHead(502, { 'content-type': 'text/plain' });
     res.end(`credential-shim: upstream busbar at 127.0.0.1:${upstreamPort} did not answer: ${e}`);
   });
   if (buffered) upstream.end(buffered);
-  else req.pipe(upstream);
+  else {
+    req.once('error', (error) => upstream.destroy(error));
+    req.pipe(upstream);
+  }
 });
 
 server.on('error', (error) => {

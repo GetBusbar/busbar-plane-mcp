@@ -27,6 +27,7 @@
 //   tool-digest.mjs <tools-list-url>    POST tools/list, print "<name> <digest>" per served tool
 
 import { createHash } from 'node:crypto';
+import { listingReply } from './rpc-listing-reply.mjs';
 
 // `serde_json`'s rendering of a string (used for both keys and string scalars) and of scalars
 // agrees with JSON.stringify for everything these fixtures can contain; the selftest is what makes
@@ -106,10 +107,9 @@ const body = JSON.stringify({
 });
 // The caller knows whether this is a session peer. Open that conversation BEFORE listing:
 // a successful (even empty) tools/list is not evidence that initialize is optional.
-const readBody = async (r) => {
-  const text = await r.text();
-  const data = text.split('\n').find((l) => l.startsWith('data:'));
-  try { return JSON.parse(data ? data.slice(5) : text); } catch { return {}; }
+const readBody = async (response, id) => {
+  try { return listingReply(await response.text(), id); }
+  catch (error) { throw new Error(`invalid JSON-RPC response (HTTP ${response.status}): ${error.message}`); }
 };
 const sessionRevision = process.env.MCP_DIGEST_SESSION_REVISION;
 const headers = {
@@ -123,7 +123,7 @@ const tools = [];
 try {
   if (sessionRevision) {
     const init = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: sessionRevision, capabilities: {}, clientInfo: { name: 'tool-digest', version: '1' } } });
-    const initialized = await readBody(init);
+    const initialized = await readBody(init, 1);
     const negotiated = initialized?.result?.protocolVersion;
     if (!init.ok || typeof negotiated !== 'string' || !negotiated) {
       throw new Error(`initialize failed (HTTP ${init.status}): ${JSON.stringify(initialized)}`);
@@ -147,8 +147,8 @@ try {
       : JSON.parse(body);
     if (cursor !== undefined) request.params.cursor = cursor;
     res = await post(request);
-    answer = await readBody(res);
-    if (!res.ok || answer?.id !== request.id || !Array.isArray(answer?.result?.tools)) {
+    answer = await readBody(res, request.id);
+    if (!res.ok || !Array.isArray(answer?.result?.tools)) {
       throw new Error(`tools/list failed (HTTP ${res.status}): ${JSON.stringify(answer)}`);
     }
     tools.push(...answer.result.tools);
