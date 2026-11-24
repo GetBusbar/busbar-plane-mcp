@@ -24,11 +24,8 @@
 //! | `task/<id>/v2/<nonce>/<gen>/run` | per-incarnation, one-time run claim |
 //! | `task/<id>/v2/<nonce>/<gen>/park/<n>` | exact chunks of the current versioned park |
 //! | `task/<id>/v2/<nonce>/<gen>/{owner,relay}` | tagged cumulative operator and current member answers |
-//! | `task/<id>/lease`, `task/<id>/run/<gen>` | historical working lease and run claim |
-//! | `task/<id>/layout` | the terminal result layout, absent on legacy records |
+//! | `task/<id>/layout` | the terminal result layout marker |
 //! | `task/<id>/r/!<n>` | the terminal value, in chunks committed with the state |
-//! | `task/<id>/q/<gen>/<n>` | historical park document at `gen`, in chunks |
-//! | `task/<id>/a/<h>`, `task/<id>/x/<h>` | historical operator or member answer |
 //!
 //! Every verb and the runner move the state by a `COMMIT` predicated on the state bytes it read, so a
 //! cancel committed first always wins and a late result never overwrites it.
@@ -81,7 +78,7 @@ const RUN_CLAIM_TTL_MS: u64 = ACTIVE_TASK_ABANDON_MS + TASK_TTL_MS;
 /// stay parked on its caller, a human's answer included.
 pub const TASK_RELAY_TTL_SECS: u64 = ACTIVE_TASK_ABANDON_MS / 1000;
 
-/// The bytes of one legacy result chunk, park chunk or answer record.
+/// The bytes one answer record keeps (and one chunk of the test model's unversioned records).
 pub const RESULT_CHUNK_BYTES: usize = 480;
 
 /// The most chunks one value is written in: a task whose result is longer settles `failed`, in words
@@ -166,7 +163,7 @@ pub struct State {
     pub at_ms: u64,
     /// How many result chunks a terminal state is read back from.
     pub chunks: u32,
-    /// Versioned active record. Terminal and historical records use the four-field grammar.
+    /// Versioned active record. Terminal records use the four-field grammar.
     pub(crate) active: Option<ActiveV2>,
 }
 
@@ -339,12 +336,14 @@ impl fmt::Display for ParkKey<'_> {
 
 /// The key one answer to `key` is kept under: `relay` answers belong to the task's upstream's ask, the others
 /// to its own.
+#[cfg(test)]
 struct AnswerKey<'a> {
     id: &'a str,
     relay: bool,
     key: &'a str,
 }
 
+#[cfg(test)]
 impl fmt::Display for AnswerKey<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let digest = busbar_contract::redacted::sha256_hex(self.key.as_bytes());
@@ -373,6 +372,7 @@ fn park_key(id: &str, gen: u64, n: u32) -> String {
 }
 
 /// [`AnswerKey`] as a `String`.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn answer_key(id: &str, relay: bool, key: &str) -> String {
     crate::cold::owned!("{}", AnswerKey { id, relay, key })
@@ -459,36 +459,32 @@ fn joined<'a>(mut chunks: impl Iterator<Item = &'a [u8]>) -> std::borrow::Cow<'a
     std::borrow::Cow::Owned(all)
 }
 
-/// The chunk layout selected by the terminal record's marker.
+/// The chunk layout selected by the terminal record's marker. Only the atomic layout is read: the
+/// pre-release unmarked chunks were never in a released store (1.5.5 had no MCP plane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TerminalLayout {
-    Legacy,
     Atomic,
 }
 
 impl TerminalLayout {
     pub(crate) fn from_records(state: &[u8], marker: Option<&[u8]>) -> Option<Self> {
-        // The numeric sign is accepted by older readers. It also prevents a missing marker from
-        // making an atomic publication look like a legacy record during a partial read.
+        // The signed count and the marker are published by one commit; either alone is a
+        // partial read or a record this build does not read.
         let atomic = state.rsplit(|&byte| byte == b'.').next()?.starts_with(b"+");
         match (atomic, marker) {
-            (false, None) => Some(Self::Legacy),
             (true, Some(bytes)) if bytes == TERMINAL_LAYOUT_MARKER => Some(Self::Atomic),
             _ => None,
         }
     }
 
     pub(crate) fn lookup_prefix(self, id: &str) -> String {
-        let start = match self {
-            Self::Legacy => '0',
-            Self::Atomic => '!',
-        };
-        format!("task/{id}/r/{start}")
+        match self {
+            Self::Atomic => format!("task/{id}/r/!"),
+        }
     }
 
     pub(crate) fn chunk_bytes(self) -> usize {
         match self {
-            Self::Legacy => RESULT_CHUNK_BYTES,
             Self::Atomic => TERMINAL_CHUNK_BYTES,
         }
     }
@@ -513,7 +509,6 @@ impl TerminalLayout {
         let count = usize::try_from(self.limit(state)?).ok()?;
         let prefix = self.lookup_prefix(id);
         let digits = match self {
-            Self::Legacy => 3, // The lookup prefix includes the first zero.
             Self::Atomic => 4,
         };
         let mut chunks = vec![None; count];
@@ -1115,10 +1110,8 @@ impl<'a> Rows<'a> {
             meta_raw: meta_raw.to_vec(),
             leased: self.leased,
             bundle: None,
-            legacy_relay_record: None,
             terminal: None,
             park,
-            legacy_answer_proof: Vec::new(),
             own: self.own,
             relayed: self.relayed,
         })
@@ -1140,14 +1133,10 @@ pub struct Task {
     meta_raw: Vec<u8>,
     leased: bool,
     bundle: Option<ParkBundle>,
-    pub(crate) legacy_relay_record: Option<Vec<u8>>,
     /// The terminal value, `{"result": ...}` or `{"error": ...}`; `None` for a task with neither.
     terminal: Option<Raw>,
     /// What it is parked on, when it is `input_required`.
     pub park: Option<Park>,
-    /// Original park chunks and proved answer slots for a historical park. More than MAX_OPS
-    /// entries means the complete snapshot cannot be compared in a single migration transaction.
-    pub(crate) legacy_answer_proof: Vec<(String, Option<Vec<u8>>)>,
     /// The answers to its own asks, by key.
     own: BTreeMap<String, Raw>,
     /// The answers to its upstream's ask, by key.
@@ -1156,59 +1145,30 @@ pub struct Task {
 
 impl Task {
     /// Decode the exact caller-scoped header, preserving the bytes used by comparisons and retention.
+    /// Active work is read only from a versioned header: the pre-release four-field active state
+    /// was never in a released store (1.5.5 had no MCP plane), so it reads as no task.
     pub(crate) fn from_header(id: &str, raw: Vec<u8>, meta_raw: Vec<u8>) -> Option<Self> {
+        let state = State::read(&raw)?;
+        if !state.status.is_terminal() && state.active.is_none() {
+            return None;
+        }
         Some(Self {
             id: String::from(id),
-            state: State::read(&raw)?,
+            state,
             meta: Meta::read(&meta_raw)?,
             raw,
             meta_raw,
             leased: false,
             bundle: None,
-            legacy_relay_record: None,
             terminal: None,
             park: None,
-            legacy_answer_proof: Vec::new(),
             own: BTreeMap::new(),
             relayed: BTreeMap::new(),
         })
     }
 
-    /// Keep one entry beyond the native operation limit to distinguish an unpublishable snapshot.
-    pub(crate) fn keep_legacy_predicate(&mut self, key: String, bytes: Option<Vec<u8>>) -> bool {
-        if self.legacy_answer_proof.len() > busbar_plugin_abi::records::commit::MAX_OPS as usize {
-            return false;
-        }
-        self.legacy_answer_proof.push((key, bytes));
-        true
-    }
-
     pub(crate) fn meta_matches(&self, bytes: &[u8]) -> bool {
         self.meta_raw == bytes
-    }
-
-    pub(crate) fn has_relay_answer(&self, name: &str) -> bool {
-        self.relayed.contains_key(name)
-    }
-
-    pub(crate) fn set_leased(&mut self) {
-        self.leased = true;
-    }
-
-    /// Read an exact answer slot selected from the producing park or operator contract.
-    pub(crate) fn take_answer(&mut self, relay: bool, name: &str, bytes: &[u8]) -> bool {
-        if bytes.len() > RESULT_CHUNK_BYTES {
-            return false;
-        }
-        let Ok((stored, value)) = json::parse::<(String, Raw)>(bytes) else {
-            return false;
-        };
-        let held = if relay {
-            &mut self.relayed
-        } else {
-            &mut self.own
-        };
-        stored == name && held.len() < MAX_TASK_ANSWERS && held.insert(stored, value).is_none()
     }
 
     /// A task as its creator holds it the moment it is created: no records read, nothing parked.
@@ -1222,10 +1182,8 @@ impl Task {
             meta,
             leased: true,
             bundle: None,
-            legacy_relay_record: None,
             terminal: None,
             park: None,
-            legacy_answer_proof: Vec::new(),
             own: BTreeMap::new(),
             relayed: BTreeMap::new(),
         }
@@ -1239,10 +1197,8 @@ impl Task {
             state,
             leased: false,
             bundle: None,
-            legacy_relay_record: None,
             relayed: BTreeMap::new(),
             terminal,
-            legacy_answer_proof: Vec::new(),
             park: None,
             ..self.clone()
         }

@@ -3080,7 +3080,7 @@ impl Mcp {
             return Ok(());
         };
         if row.op == OP_TASK_GET || row.op == OP_TASK_UPDATE || row.op == OP_TASK_CANCEL {
-            return self.task_gather(h, call, out, row.op, &id);
+            return self.task_gather(call, out, row.op, &id);
         }
         if row.op == OP_RESOURCE_READ && self.apps_on() {
             let uri = call

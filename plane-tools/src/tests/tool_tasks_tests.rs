@@ -696,9 +696,9 @@ fn versioned_progress_advances_at_equal_wall_time_and_stops_at_the_last_generati
         Ok(Progress::Unavailable)
     ));
     assert!(final_round.0.is_empty());
+    // An unversioned state is never progressed.
     parked.state.active = None;
     parked.raw = parked.state.bytes();
-    assert!(parked.prepare_legacy([9; 16], None));
     assert!(matches!(
         parked.progress(
             &mut final_round,
@@ -1189,36 +1189,6 @@ fn relay_requests() -> Value {
         "draft": {"method": "sampling/createMessage", "params": {"maxTokens": 9}},
         "ok": {"method": "elicitation/create", "params": {"message": "sure?"}},
     })
-}
-
-#[test]
-fn a_historical_unbound_relay_is_readable_but_cannot_be_migrated_for_continuation() {
-    let mut store = Store::default();
-    let working = started(&mut store, true);
-    let requests = relay_requests();
-    let doc = Park::relayed(
-        &raw(json!({"inputRequests": &requests})),
-        "v2.AAAAAAAAAAAAAAAAAAAAAA".into(),
-        raw(json!({"name":"fs_x"})),
-        "sent".into(),
-        None,
-    );
-    store.put_all(doc.records(ID, 1).expect("historical park"));
-    assert!(store.commit(&transition_ops(
-        ID,
-        &working.raw,
-        working.state.moved(Status::InputRequired, T0 + 5)
-    )));
-    let mut held = store.read(ID).expect("historical task");
-    assert_eq!(held.detailed().tree()["inputRequests"], requests);
-    let ask = raw(
-        json!({"p":"alice","m":"tools/call","c":"fs_x","d":"sent","g":0,"r":0,"n":"nonce","i": T0 / 1000,"t":TASK_RELAY_TTL_SECS,"k":[],"u":{"m":"fs","r":1,"a":{}}}),
-    );
-    let permit = RelayPermit::from_ask(ask.as_bytes()).expect("valid live relay record");
-    let mut bound = doc;
-    bound.operator = Some(operator_binding());
-    assert!(ParkBundle::encode(&bound, Some(permit)).is_some());
-    assert!(!held.prepare_legacy([9; 16], Some(ask.into_bytes())));
 }
 
 /// A shorter document staged over a longer one leaves a mixed park until all slots agree.

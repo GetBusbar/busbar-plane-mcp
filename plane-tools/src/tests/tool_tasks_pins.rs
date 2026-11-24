@@ -135,15 +135,12 @@ fn a_terminal_value_is_chunked_in_these_bytes_and_read_back() {
             br#"{"result":{"content":[{"text":"hi","type":"text"}],"isError":false}}"#.to_vec()
         )]
     );
-    let state = State {
-        status: Status::Completed,
-        gen: 1,
-        at_ms: T0,
-        chunks: 1,
-        active: None,
-    };
+    // Only the atomic layout is read back: the signed count and the marker, one commit.
+    let state_raw = format!("completed.1.{T0}.+1").into_bytes();
+    let state = State::read(&state_raw).expect("an atomic terminal state");
+    let layout = TerminalLayout::from_records(&state_raw, Some(b"r1".as_slice())).expect("marked");
     let mut hits = vec![
-        ("task/t1".to_owned(), state.bytes()),
+        ("task/t1".to_owned(), state_raw),
         (
             "task/t1/meta".to_owned(),
             Meta {
@@ -152,16 +149,21 @@ fn a_terminal_value_is_chunked_in_these_bytes_and_read_back() {
             }
             .bytes(),
         ),
+        ("task/t1/layout".to_owned(), b"r1".to_vec()),
     ];
-    hits.extend(chunks);
-    let document = TerminalLayout::Legacy
+    hits.extend(
+        chunks
+            .into_iter()
+            .map(|(_, value)| ("task/t1/r/!0000".to_owned(), value)),
+    );
+    let document = layout
         .document(
             "t1",
             state,
             hits.iter()
                 .map(|(key, value)| (key.as_bytes(), value.as_slice())),
         )
-        .expect("the legacy result");
+        .expect("the atomic result");
     assert_eq!(
         crate::codec::json(&read(&hits).with_terminal(document).detailed()),
         br#"{"createdAt":"2023-11-14T22:13:20.000Z","lastUpdatedAt":"2023-11-14T22:13:20.000Z","pollIntervalMs":250,"result":{"content":[{"text":"hi","type":"text"}],"isError":false},"status":"completed","taskId":"t1","ttlMs":300000}"#

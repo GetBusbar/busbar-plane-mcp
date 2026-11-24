@@ -20,7 +20,6 @@ pub(super) enum DependencyRead {
 pub(super) enum Exact {
     Lease,
     Ask,
-    LegacyAsk,
 }
 
 impl DependencyRead {
@@ -38,7 +37,7 @@ impl DependencyRead {
                 invalid,
             } => {
                 let limit = match kind {
-                    Exact::Ask | Exact::LegacyAsk => 64 * 1024,
+                    Exact::Ask => 64 * 1024,
                     Exact::Lease => task.raw.len().max(140),
                 };
                 if let Some((_, v)) = hit.filter(|(k, v)| {
@@ -169,18 +168,6 @@ impl Mcp {
                         }
                         task.set_versioned_lease(value.is_some());
                     }
-                    Exact::LegacyAsk => {
-                        let Some(bytes) = value else {
-                            return self.versioned_unavailable(s, out);
-                        };
-                        let Some(_) = tasks::RelayPermit::from_ask(&bytes) else {
-                            return self.versioned_unavailable(s, out);
-                        };
-                        if !self.task_relay_matches(s, &task, &bytes) {
-                            return self.versioned_unavailable(s, out);
-                        }
-                        task.legacy_relay_record = Some(bytes);
-                    }
                     Exact::Ask => {
                         if let Some(value) = value {
                             if !self.task_relay_matches(s, &task, &value)
@@ -199,22 +186,17 @@ impl Mcp {
                 task
             }
         };
-        ActiveRead::confirm(s, out, *task, true)
+        ActiveRead::confirm(s, out, *task)
     }
 
-    /// Both formats recheck the original state and metadata before using relay evidence.
+    /// The original state and metadata are rechecked before relay evidence is used.
     pub(super) fn confirmed_task_ready(
         &self,
         s: &mut Call,
         out: &mut Out<'_>,
         task: Task,
     ) -> Result<(), Fail> {
-        let deadline = task.relay_permit().map(|(_, p)| p.expires_at).or_else(|| {
-            task.legacy_relay_record
-                .as_deref()
-                .and_then(tasks::RelayPermit::from_ask)
-                .map(|p| p.expires_at)
-        });
+        let deadline = task.relay_permit().map(|(_, p)| p.expires_at);
         if deadline.is_some_and(|d| wall_ms(s) / 1000 > d) {
             return self.relay_expired(s, out);
         }
@@ -231,28 +213,13 @@ impl Mcp {
                 .zip(park.operator.as_ref())
                 .is_some_and(|(entry, b)| b.matches_identity(entry))
             {
-                return self.restart_legacy(s, out);
+                return self.restart_task(s, out);
             }
         }
         self.task_read_ready(s, out, task)
     }
 
-    pub(super) fn read_legacy_ask(
-        &self,
-        s: &mut Call,
-        out: &mut Out<'_>,
-        task: Task,
-    ) -> Result<(), Fail> {
-        let Some(relay) = task.park.as_ref().and_then(|p| p.relay.as_ref()) else {
-            return self.versioned_unavailable(s, out);
-        };
-        let Some(key) = relay_ask_key(&relay.state) else {
-            return self.versioned_unavailable(s, out);
-        };
-        self.versioned_exact(s, out, Box::new(task), Exact::LegacyAsk, key)
-    }
-
-    pub(super) fn restart_legacy(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(super) fn restart_task(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let id = s.task.as_ref().map(|t| t.rpc_id.clone());
         s.refuse(
             out,
@@ -266,38 +233,6 @@ impl Mcp {
         )
     }
 
-    pub(super) fn legacy_update(
-        &self,
-        s: &mut Call,
-        out: &mut Out<'_>,
-        mut task: Task,
-        responses: &Raw,
-        now: u64,
-    ) -> Result<(), Fail> {
-        let Some(nonce) = s.task.as_ref().and_then(|t| t.migration_nonce) else {
-            return self.versioned_unavailable(s, out);
-        };
-        if task.capacity_exceeded() {
-            let id = s.task.as_ref().map(|t| t.rpc_id.clone());
-            return s.refuse(out,&Refusal { id,status:409,code:tasks::TASK_PROTOCOL_ERROR_CODE,
-                message:"This task requests more answers than it can retain. Cancel it and start a new task after correcting the question configuration.".into(),data:None });
-        }
-        // The sealed legacy leg identifies a server but never attests the original
-        // tool behind a public alias. Only a persisted original binding can do that.
-        if task
-            .park
-            .as_ref()
-            .is_none_or(|park| park.operator.is_none())
-        {
-            return self.restart_legacy(s, out);
-        }
-        let ask = task.legacy_relay_record.take();
-        if !task.prepare_legacy(nonce, ask) {
-            return self.restart_legacy(s, out);
-        }
-        self.versioned_update(s, out, task, responses, now)
-    }
-
     pub(super) fn versioned_update(
         &self,
         s: &mut Call,
@@ -307,7 +242,7 @@ impl Mcp {
         now: u64,
     ) -> Result<(), Fail> {
         if let Some(park) = task.park.as_ref().filter(|park| park.inputs.is_none()) {
-            // A historical park has no root anchor. Establish that its issuing contract
+            // A park without bound inputs has no root anchor. Establish that its issuing contract
             // and saved data cannot supply a root before allowing any partial or final write.
             let current = park
                 .params
@@ -325,7 +260,7 @@ impl Mcp {
                         )
                 });
             if !valid {
-                return self.restart_legacy(s, out);
+                return self.restart_task(s, out);
             }
         }
         let progress = crate::commit_writer::with_writer(&mut s.scratch, |w| {
@@ -341,7 +276,6 @@ impl Mcp {
             Ok::<_, Fail>(progress)
         })?;
         match progress {
-            Progress::Restart => self.restart_legacy(s, out),
             Progress::Unavailable => self.versioned_unavailable(s, out),
             Progress::Refused(words) => {
                 let Some(id) = s.task.as_ref().map(|t| t.rpc_id.clone()) else {

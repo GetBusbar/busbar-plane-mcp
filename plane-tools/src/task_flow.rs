@@ -28,7 +28,7 @@
 mod active_read;
 mod versioned;
 
-use active_read::{ActiveRead, AnswerRead, ParkTail};
+use active_read::ActiveRead;
 use versioned::DependencyRead;
 
 use std::sync::Arc;
@@ -86,9 +86,6 @@ enum Then {
     },
     /// Return a recovered terminal task once its commit has landed.
     Recovered(Vec<u8>),
-    /// A caller-scoped read-only transaction verified a batch of legacy answer slots.
-    AnswerProof(Box<AnswerRead>),
-    ParkProof(Box<ParkTail>),
     /// A cancel: the empty acknowledgement and its audit row.
     Cancelled,
     Partial,
@@ -113,8 +110,9 @@ enum Then {
 enum TaskRead {
     /// Exact lookups of the task's state, metadata and terminal layout.
     Header,
-    /// The exact dependencies selected by the active header.
+    /// The re-read of the state and metadata that confirms a versioned read.
     Active(Box<ActiveRead>),
+    /// The exact dependencies selected by the versioned active header.
     Versioned(DependencyRead),
     /// The selected terminal namespace and a confirmation of the state record.
     Terminal {
@@ -148,7 +146,7 @@ pub(crate) struct TaskCall {
     /// The records of the read in flight, `(key, value)`.
     hits: Vec<(Vec<u8>, Vec<u8>)>,
     read: TaskRead,
-    /// Shared across all legacy lookups, proofs and the one header restart.
+    /// Shared across all dependency lookups and the one header restart.
     read_rounds_left: u8,
     read_bad: bool,
     retried: bool,
@@ -156,7 +154,6 @@ pub(crate) struct TaskCall {
     initial_inputs: Option<Raw>,
     heartbeat_sent_ns: Option<u64>,
     lease_until_ns: u64,
-    migration_nonce: Option<[u8; 16]>,
     then: Option<Then>,
     /// The task as this session last wrote it.
     pub local: Option<Task>,
@@ -196,7 +193,6 @@ impl TaskCall {
             initial_inputs: None,
             heartbeat_sent_ns: None,
             lease_until_ns: 0,
-            migration_nonce: None,
             then: None,
             local: None,
             own: Vec::new(),
@@ -544,7 +540,6 @@ impl Mcp {
     /// A `tasks/get`, `tasks/update` or `tasks/cancel`: check the declaration and id before reading the task.
     pub(crate) fn task_gather(
         &self,
-        h: &Host,
         call: &mut Call,
         out: &mut Out<'_>,
         op: busbar_contract::ids::OpClassId,
@@ -569,11 +564,7 @@ impl Mcp {
         } else {
             Verb::Cancel
         };
-        let mut t = TaskCall::new(task_id, Some(verb), id.clone(), Ack::Updated);
-        if verb == Verb::Update {
-            t.migration_nonce = h.random::<16>().ok();
-        }
-        call.task = Some(t);
+        call.task = Some(TaskCall::new(task_id, Some(verb), id.clone(), Ack::Updated));
         self.task_read(call, out)
     }
 
@@ -680,8 +671,8 @@ impl Mcp {
         let verb = t.verb;
         let id = &task.id;
         if verb == Some(Verb::Update) {
-            // Capture the first observed park before reading any dependency. A legacy
-            // migration or a new incarnation must not reinterpret this request's answers.
+            // Capture the first observed park before reading any dependency. A new
+            // incarnation must not reinterpret this request's answers.
             let identity = task.state.park_identity();
             if t.update_park.is_some_and(|original| {
                 task.status() != Status::InputRequired || original != identity
@@ -714,18 +705,11 @@ impl Mcp {
             s.waiting |= wait::LOOKUP;
             return Ok(());
         }
+        // `Task::from_header` reads active work only from a versioned header.
         match (verb, task.status()) {
-            (Some(Verb::Get), Status::Working) if task.state.active.is_some() => {
-                self.read_versioned_lease(s, out, task)
-            }
-            (Some(Verb::Get | Verb::Update), Status::InputRequired)
-                if task.state.active.is_some() =>
-            {
-                self.read_versioned_park(s, out, task)
-            }
-            (Some(Verb::Get), Status::Working) => ActiveRead::lease(s, out, task),
+            (Some(Verb::Get), Status::Working) => self.read_versioned_lease(s, out, task),
             (Some(Verb::Get | Verb::Update), Status::InputRequired) => {
-                ActiveRead::park(s, out, task)
+                self.read_versioned_park(s, out, task)
             }
             _ => self.task_read_ready(s, out, task),
         }
@@ -738,15 +722,6 @@ impl Mcp {
         };
         let (verb, rpc_id) = (t.verb, t.rpc_id.clone());
         let id = task.id.as_str();
-        if matches!(verb, Some(Verb::Get | Verb::Update))
-            && task.state.active.is_none()
-            && task.status() == Status::InputRequired
-            && task.legacy_relay_record.is_none()
-            && task.park.as_ref().is_some_and(|p| p.relay.is_some())
-            && !(verb == Some(Verb::Update) && task.capacity_exceeded())
-        {
-            return self.read_legacy_ask(s, out, task);
-        }
         match verb {
             Some(Verb::Get) => {
                 if task.status() != Status::Working || task.leased() {
@@ -785,10 +760,7 @@ impl Mcp {
                 if task.status() != Status::InputRequired {
                     return self.task_ack(s, out, false);
                 }
-                if task.state.active.is_some() {
-                    return self.versioned_update(s, out, task, &responses, now);
-                }
-                self.legacy_update(s, out, task, &responses, now)
+                self.versioned_update(s, out, task, &responses, now)
             }
             None => Ok(()),
         }
@@ -839,13 +811,6 @@ impl Mcp {
             return Ok(());
         };
         let rpc_id = t.rpc_id.clone();
-        if matches!(then, Then::AnswerProof(_) | Then::ParkProof(_)) && !t.charge_read_round() {
-            let refusal = task_unavailable(
-                &t.rpc_id,
-                "this task exceeds the available read budget; start a new tool call",
-            );
-            return s.refuse(out, &refusal);
-        }
         // In a versioned update the header predicate comes first, then a relay's exact
         // record when present, then the epoch. A moved anchor leaves the park unchanged.
         if committed == Some(outcome::CONFLICT)
@@ -859,7 +824,7 @@ impl Mcp {
                     .is_some()
                     && failed == Some(1 + u32::from(park.relay.is_some()))
                 {
-                    return self.restart_legacy(s, out);
+                    return self.restart_task(s, out);
                 }
             }
         }
@@ -870,14 +835,6 @@ impl Mcp {
                 Then::Start { .. } => {
                     s.task = None;
                     s.refuse(out, &start_unavailable(rpc_id))
-                }
-                Then::AnswerProof(_) | Then::ParkProof(_)
-                    if committed == Some(outcome::CONFLICT) =>
-                {
-                    self.task_read_retry(s, out)
-                }
-                Then::AnswerProof(_) | Then::ParkProof(_) => {
-                    s.refuse(out, &unreadable_task(&rpc_id))
                 }
                 Then::DispatchRoots => reject_changed_operator_task(s, out),
                 Then::Parked => finish_park(s, out, committed),
@@ -901,8 +858,6 @@ impl Mcp {
             };
         }
         match then {
-            Then::AnswerProof(read) => self.answer_batch_proved(s, out, *read),
-            Then::ParkProof(tail) => self.prove_park_tail(s, out, *tail),
             Then::Start { parked } => self.task_started(h, s, out, parked),
             Then::DispatchRoots => {
                 let admitted = s.admitted.clone().ok_or_else(Fail::unsupported)?;

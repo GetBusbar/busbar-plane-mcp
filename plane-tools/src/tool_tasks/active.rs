@@ -21,7 +21,7 @@ pub(crate) struct ActiveV2 {
 }
 
 // A full V2 park has at most 15 document chunks. Even a repark with a relay and a
-// roots anchor fits all predicates and mutations. Legacy proofs are charged separately.
+// roots anchor fits all predicates and mutations.
 const _: () = assert!(
     kept_bytes().div_ceil(PARK_CHUNK) + 10 <= busbar_plugin_abi::records::commit::MAX_OPS as usize
 );
@@ -526,7 +526,6 @@ pub(crate) enum Progress {
     Ack,
     Refused(String),
     Unavailable,
-    Restart,
     Partial,
     Resume {
         local: Box<Task>,
@@ -552,24 +551,6 @@ impl Task {
                 .filter(|(k, _)| !held.contains_key(k))
                 .count()
             > MAX_TASK_ANSWERS
-    }
-
-    pub(crate) fn prepare_legacy(&mut self, nonce: [u8; 16], ask: Option<Vec<u8>>) -> bool {
-        let Some(park) = self.park.as_ref() else {
-            return false;
-        };
-        let permit = ask.as_deref().and_then(RelayPermit::from_ask);
-        let Some(mut bundle) = ParkBundle::encode(park, permit) else {
-            return false;
-        };
-        bundle.ask_record = ask;
-        self.state.active = Some(ActiveV2 {
-            incarnation: u128::from_be_bytes(nonce),
-            revision: 0,
-            park_bytes: bundle.document.len(),
-        });
-        self.bundle = Some(bundle);
-        true
     }
 
     /// Write one CAS derived from a single validated set of distinct, newly accepted keys.
@@ -618,8 +599,7 @@ impl Task {
             return Ok(Progress::Unavailable);
         }
         let complete = park.requests.iter().all(|(k, _)| answers.contains_key(k));
-        let migrating = !self.raw.starts_with(b"v2.");
-        if !changed && !(complete && migrating) {
+        if !changed {
             return Ok(Progress::Ack);
         }
         let at_ms = now.max(self.state.at_ms).max(self.meta.created_ms);
@@ -653,33 +633,6 @@ impl Task {
             expected: crate::roots::Predicate::Equals(epoch.to_le_bytes()),
             epoch,
         });
-        if migrating {
-            let base = crate::cold::owned!("task/{}/q/{}/", self.id, self.state.gen);
-            let chunk_proof = self
-                .legacy_answer_proof
-                .iter()
-                .any(|(k, v)| k.starts_with(&base) && v.is_some());
-            // Base ops include state CAS, both views on partial, or two claim predicates on completion.
-            let operations = if complete { 8 } else { 5 + active.chunks() };
-            let total = operations
-                + 1
-                + usize::from(park.relay.is_some())
-                + 2 * usize::from(roots.is_some())
-                + self.legacy_answer_proof.len();
-            if !chunk_proof || total > busbar_plugin_abi::records::commit::MAX_OPS as usize {
-                return Ok(Progress::Restart);
-            }
-            o.pred_equals(format_args!("task/{}/meta", self.id), &self.meta_raw)?;
-            for (key, bytes) in &self.legacy_answer_proof {
-                match bytes {
-                    Some(bytes) => o.pred_equals(format_args!("{key}"), bytes)?,
-                    None => o.pred_absent(format_args!("{key}"))?,
-                }
-            }
-            if complete {
-                o.pred_absent(format_args!("task/{}/run/{}", self.id, state.gen))?;
-            }
-        }
         o.pred_equals(format_args!("task/{}", self.id), &self.raw)?;
         if let Some(relay) = &park.relay {
             let Some(bytes) = self.bundle.as_ref().and_then(|b| b.ask_record.as_ref()) else {
