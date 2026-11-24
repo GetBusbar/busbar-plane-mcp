@@ -442,7 +442,7 @@ The identity is **frozen for the life of the session**: a key revoked mid-sessio
 
 Busbar's log stream is always stderr, so stdout carries the MCP channel and nothing else (`busbar_kernel::observability::init_logging`).
 
-`--stdio` requires the plane instance that serves the line route (the `mcp:` block, for the MCP plane). Two live asks and one round cap are transport-local belts: a 30-second timeout on one live ask, and a cap of 8 live MRTR rounds per request on top of the operator's own `max_caller_ask_rounds` (`line.rs`).
+`--stdio` requires the plane instance that serves the line route (the `mcp:` block for the MCP plane). Each carrier holds up to 64 live asks. Each ask times out after 30 seconds. A request can use up to eight live MRTR rounds, subject to the operator’s `max_caller_ask_rounds` setting (`carrier.rs`, `line.rs`).
 
 ### Outbound: `transport: streamable_http`
 
@@ -488,7 +488,7 @@ The plane runs no background re-fetch: a stale server is re-verified on the call
 
 **A quarantine survives a restart.** What is written to the store is not "this server is quarantined" but "a live observation of this server disagreed with the approval, at this time" — an observation replayed at boot, with the derivation running unchanged on top of it. The demotion rows are host-held records and the trust state they feed is the kernel's (`tool_records.rs`, `crates/busbar-kernel/src/trust/demotion.rs`). A server with no record replays as nothing at all and falls back to the declarative approval, exactly as before: the absence of a row is not a demotion. The record is cleared by the first observation that agrees with the approval again — the record is written on the call path, so the first call after a fix clears it. A restart does not silently re-open it: `tools/list` does not itself re-verify, so the persisted demotion keeps a drifted tool un-advertised until an operator works it.
 
-> **Stated gap.** Drift has two axes and the fetch path observes one of them. The **capability** axis (digests over name, description and input schema) is fully observed. The **identity** axis is not: an MCP hop through the host connector presents no certificate key the plane could compare a `cert_spki`/`mtls` pin against, so the trust view reports `pin_changed: false` and a certificate rotation is invisible to it (`trust.rs`).
+With `cert_spki` or `mtls`, the connector checks the configured public-key pin during the TLS handshake. A certificate renewed with the same key still meets that pin. A different key causes contact to fail before Busbar sends a request. The trust view reports that contact as `error` and keeps `pin_changed: false`. Schema drift is checked after a successful connection (`trust.rs`).
 
 ### Operator surfaces
 
