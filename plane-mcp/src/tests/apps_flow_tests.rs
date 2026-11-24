@@ -581,3 +581,52 @@ fn the_byte_rewriters_answer_as_the_tree_rewriters_did() {
         }
     }
 }
+
+#[test]
+fn negotiated_consumers_publish_stable_session_and_profile_addresses() {
+    let profile = offered();
+    let scope = crate::apps_flow::consumer("bob", "session-one", &profile);
+    assert_eq!(
+        scope,
+        crate::apps_flow::consumer("bob", "session-one", &profile)
+    );
+    let first = published(&scope, 7, "files", ORIGINAL);
+    let second = published(
+        &crate::apps_flow::consumer("bob", "session-two", &profile),
+        7,
+        "files",
+        ORIGINAL,
+    );
+    assert_ne!(first, second);
+    let other = Profile::parse(Some(
+        &json!({"extensions": {EXTENSION: {"mimeTypes": [MIME, "text/html"]}}}),
+    ))
+    .unwrap();
+    assert_ne!(
+        first,
+        published(
+            &crate::apps_flow::consumer("bob", "session-one", &other),
+            7,
+            "files",
+            ORIGINAL
+        )
+    );
+}
+
+#[test]
+fn model_and_negotiated_app_tools_are_callable_in_their_projection() {
+    let cfg = enabled_cfg();
+    let model = json!({"ui": {"visibility": ["model"]}});
+    let app = json!({"ui": {"visibility": ["app"]}});
+    assert!(crate::apps_flow::call_visible(
+        Some(&model),
+        &cfg,
+        &Profile::default()
+    ));
+    assert!(crate::apps_flow::call_visible(
+        Some(&model),
+        &cfg,
+        &offered()
+    ));
+    assert!(crate::apps_flow::call_visible(Some(&app), &cfg, &offered()));
+}
