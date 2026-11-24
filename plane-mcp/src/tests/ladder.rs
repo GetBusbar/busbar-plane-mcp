@@ -374,4 +374,10 @@ fn a_listing_is_negotiated_and_its_next_page_keeps_the_session() {
     assert_eq!(field(&next, "mcp-session-id"), Some(SESSION));
     assert_eq!(body(&next)["id"], "listing-nonce.2");
     assert_eq!(body(&next)["params"]["cursor"], "page-two");
+    let close = ladder
+        .finish_listing()
+        .expect("discovery releases its session");
+    assert_eq!(close.call.verb, "DELETE");
+    assert_eq!(field(&close.call, "mcp-session-id"), Some(SESSION));
+    assert!(ladder.finish_listing().is_none());
 }

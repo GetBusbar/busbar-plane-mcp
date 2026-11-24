@@ -1327,8 +1327,10 @@ fn verify_ttl_is_read_with_the_registration_and_an_unreadable_one_is_refused() {
 
 #[test]
 fn verification_freshness_expires_and_rejects_bad_clock_readings() {
-    let def = busbar_contract::json::from_value::<crate::tools_config::McpServerDefCfg>(&json!({}))
-        .expect("default registration fields");
+    let def = busbar_contract::json::from_value::<crate::tools_config::McpServerDefCfg>(
+        &json!({"pin":{"mechanism":"unpinned"}}),
+    )
+    .expect("default registration fields");
     let fresh = crate::Freshness::of(&def);
     assert!(fresh.due(1));
     fresh.passed(10);
