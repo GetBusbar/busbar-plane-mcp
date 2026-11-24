@@ -77,6 +77,7 @@ export function compare(controlResults, subjectResults, opts = {}) {
     // an assertion failure or incomplete exchange that the subject actually observed.
     const subjectFailures = s ? failedAssertions(s) : [];
     for (const a of subjectFailures) {
+      const matchingControl = c?.assertions.filter(assertion => assertion.clause === a.clause);
       failures.push({
         testId: id,
         title: s.title,
@@ -86,13 +87,14 @@ export function compare(controlResults, subjectResults, opts = {}) {
         specUrl: a.url,
         specQuote: a.quote,
         detail: a.detail,
-        controlSatisfiedSameClause: c
-          ? !failedAssertions(c).some((x) => x.clause === a.clause) : null,
+        controlSatisfiedSameClause: matchingControl?.length
+          ? matchingControl.every(assertion => assertion.ok) : null,
       });
     }
 
     // A subject error or unevaluated failure remains unresolved even if the control also failed.
-    if (s && (s.verdict === 'ERROR' || s.verdict === 'FAIL') && subjectFailures.length === 0) {
+    const skippedMeasuredControl = s?.verdict === 'SKIP' && c?.verdict === 'PASS';
+    if (s && (skippedMeasuredControl || s.verdict === 'ERROR' || s.verdict === 'FAIL') && subjectFailures.length === 0) {
       incomplete.push({ testId: id, title: s.title, verdict: s.verdict, error: s.error });
     }
 
@@ -189,7 +191,7 @@ export function renderDifferential(report) {
       L.push(`    spec url     : ${f.specUrl}`);
       L.push(`    detail       : ${f.detail}`);
       L.push(`    control ok?  : ${f.controlSatisfiedSameClause === null
-        ? 'NOT MEASURED - this role has no control result'
+        ? 'NOT MEASURED - the control did not assert this clause'
         : f.controlSatisfiedSameClause ? 'YES - the control satisfies this clause, so the test is satisfiable' : 'NO - the control fails it too; suspect the TEST or the SPEC READING'}`);
     }
     L.push('');

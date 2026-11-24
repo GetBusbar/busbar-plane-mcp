@@ -10,7 +10,7 @@
 // and we RECORD the error code as a variance point.
 
 import { test } from '../core/runner.mjs';
-import { request, notification, ERR, classify } from '../core/jsonrpc.mjs';
+import { request, notification, ERR, classify, isMcpEnvelope, jsonEqual } from '../core/jsonrpc.mjs';
 
 async function withServer(ctx, fn) {
   const peer = ctx.target.spawnServer();
@@ -76,20 +76,26 @@ function adversarial(def) {
     peer: 'fake',
     ...def,
     run: (ctx) => withServer(ctx, async (peer) => {
-      await def.inject(peer, ctx);
-      const health = await stillHealthy(ctx, peer);
-      ctx.assert('BASE.STATELESS.NO-PRIOR-REQUESTS', health.ok,
-        `server stopped answering after the injection: ${health.detail}`);
-      // Whether the later request SUCCEEDED is a separate question: a server
-      // may legally have downgraded or restricted the connection. Recorded,
-      // not asserted. AMB.CONNECTION-ERA-LOCK probes it directly.
-      ctx.variance('adversarial.laterRequestSucceeded', health.succeeded);
-      ctx.assert('STDIO.STDOUT-ONLY-MCP', peer.badLines.length === 0,
-        `server emitted unparseable stdout: ${JSON.stringify(peer.badLines.slice(0, 3))}`);
-      ctx.assert('PAT.SERVER-NO-REQUESTS', peer.serverRequests().length === 0);
-      ctx.variance('adversarial.exited', peer.exited);
-      ctx.variance('adversarial.messageCount', peer.messages.length);
-      if (def.after) await def.after(peer, ctx);
+      try {
+        await def.inject(peer, ctx);
+        const health = await stillHealthy(ctx, peer);
+        ctx.assert('BASE.STATELESS.NO-PRIOR-REQUESTS', health.ok,
+          `server stopped answering after the injection: ${health.detail}`);
+        // Whether the later request SUCCEEDED is a separate question: a server
+        // may legally have downgraded or restricted the connection. Recorded,
+        // not asserted. AMB.CONNECTION-ERA-LOCK probes it directly.
+        ctx.variance('adversarial.laterRequestSucceeded', health.succeeded);
+
+        ctx.variance('adversarial.exited', peer.exited);
+        if (def.after) await def.after(peer, ctx);
+      } finally {
+        await peer.stop();
+        ctx.assert('STDIO.STDOUT-ONLY-MCP', peer.badLines.length === 0
+          && peer.messages.every(message => isMcpEnvelope(message)),
+        'stdout contained an invalid JSON line or an invalid MCP envelope');
+        ctx.assert('PAT.SERVER-NO-REQUESTS', peer.serverRequests().length === 0);
+        ctx.variance('adversarial.messageCount', peer.messages.length);
+      }
     }),
   });
 }
@@ -424,9 +430,10 @@ test({
     }
     peer.send(request(2, 'tools/list'));
     const after = await peer.waitForId(2);
-    const a = JSON.stringify(before.result.tools || []);
-    const b = JSON.stringify(after.result.tools || []);
-    ctx.assert('TOOLS.SET-NOT-CONNECTION-SCOPED', a === b,
+    const byName = (a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    const a = [...(before.result.tools || [])].sort(byName);
+    const b = [...(after.result.tools || [])].sort(byName);
+    ctx.assert('TOOLS.SET-NOT-CONNECTION-SCOPED', jsonEqual(a, b),
       'tool definitions changed as a side effect of unrelated requests');
   }),
 });
