@@ -381,3 +381,19 @@ fn a_listing_is_negotiated_and_its_next_page_keeps_the_session() {
     assert_eq!(field(&close.call, "mcp-session-id"), Some(SESSION));
     assert!(ladder.finish_listing().is_none());
 }
+
+#[test]
+fn negotiation_uses_the_initialize_response_even_if_a_notice_follows() {
+    let (mut ladder, _) = Ladder::start(template(), refused(), crate::raw::Raw::of(&"call"));
+    let mut answer = offer("2025-11-25");
+    let message = String::from_utf8(answer.raw).unwrap();
+    answer.sse = true;
+    answer.raw = format!(
+        "data: {message}\n\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}}\n\n"
+    ).into_bytes();
+    assert!(matches!(
+        ladder.initialized(&answer, Some(SESSION)),
+        Next::Send(_)
+    ));
+    assert_eq!(ladder.rung(), Rung::Initialized);
+}
