@@ -1525,6 +1525,12 @@ fn a_verification_handshake_reports_member_backoff_after_releasing_its_session()
             p::P_HEAD,
             handshake_head(status, "retry-after", "19").as_bytes(),
         );
+        if status == 503 {
+            let chunk = vec![b' '; 64 * 1024];
+            for _ in 0..=256 {
+                flight.step(&mut core, 2, p::P_BODY, &chunk);
+            }
+        }
         flight.step(&mut core, 2, p::P_END, &[]);
         assert_eq!(flight.told.exchanges, [1, 2, 4]);
         assert_eq!(flight.told.retry, None, "core must drive DELETE first");

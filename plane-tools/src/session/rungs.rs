@@ -173,11 +173,17 @@ impl Mcp {
         let Some(climb) = s.ladder.as_mut() else {
             return Ok(());
         };
+        // A body or carrier failure after an HTTP refusal retains the member's status.
+        let status = if (300..600).contains(&s.rung_status) {
+            s.rung_status
+        } else {
+            502
+        };
         let next = match climb.rung() {
             Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
             Rung::Initialized => {
                 climb.reject_notification();
-                climb.close(Answer::failure(502))
+                climb.close(Answer::failure(status))
             }
             Rung::Failed => return Ok(()),
             Rung::Initializing => {
@@ -186,7 +192,7 @@ impl Mcp {
                 Next::Settle(if ladder::listed(first.status, &first.raw, first.sse) {
                     first
                 } else {
-                    Answer::failure(502)
+                    Answer::failure(status)
                 })
             }
             Rung::Calling => return Ok(()),
