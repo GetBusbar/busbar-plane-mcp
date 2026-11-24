@@ -1469,13 +1469,13 @@ impl ProgressRelay {
     pub(crate) fn frame(&mut self, message: &[u8], caller: &Raw, to: ProgressTo) -> Option<&[u8]> {
         use crate::client::peer::{classify, NotificationEffect, ServerMessage};
         use crate::codec::wire_json::{canonical, is_number, same_id};
-        let message = message.trim_ascii();
         if self.relayed >= PROGRESS_MAX
             || message.len() > PROGRESS_FRAME_MAX
             || caller.as_bytes().len() > PROGRESS_FRAME_MAX
         {
             return None;
         }
+        let message = message.trim_ascii();
         let sent = self.token.as_ref()?;
         let Some(ServerMessage::Notification(notification)) = classify(message) else {
             return None;

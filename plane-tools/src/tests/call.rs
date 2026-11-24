@@ -727,6 +727,11 @@ fn malformed_tool_results_fail_the_call_and_the_task() {
         r#"{"content":[],"resultType":"other"}"#,
         r#"{"content":[],"isError":"false"}"#,
         r#"{"content":[{"type":"text","text":false}]}"#,
+        r#"{"content":null,"con\u0074ent":[]}"#,
+        r#"{"content":[{"type":1,"type":"text","text":"ok"}]}"#,
+        r#"{"content":[{"type":"text","text":false,"text":"ok"}]}"#,
+        r#"{"structuredContent":1,"structuredContent":{},"content":[]}"#,
+        r#"{"content":[{"type":"resource","resource":{"uri":2,"uri":"file:///r","text":"ok"}}]}"#,
         r#"{"content":[{"type":"resource","resource":{"uri":"file:///r"}}]}"#,
     ] {
         let far = far_result(result);

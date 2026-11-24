@@ -449,7 +449,17 @@ pub fn lower_answer(
     if !crate::codec::wire_json::valid(answer) {
         return None;
     }
-    let Some(result) = member(answer, 0, "result") else {
+    let mut result = None;
+    let mut repeated = false;
+    let _ = busbar_contract::spans::scan(answer, 0, |m| {
+        if m.is("result") {
+            repeated |= result.replace(m.value()).is_some();
+        }
+    });
+    if repeated && tool_revision.is_some() {
+        return Some(Lowered::Inexpressible);
+    }
+    let Some(result) = result else {
         return Some(Lowered::Unchanged);
     };
     if tool_revision.is_some_and(|revision| {

@@ -4,6 +4,8 @@
 //! Plane-owned result facts. Content and asks are typed; only open application data and
 //! unknown extension members remain JSON. Borrowed data lives exactly as long as its input.
 
+pub(crate) mod decimal;
+
 use busbar_contract::{json, spans};
 use serde::{Serialize, Serializer};
 use std::borrow::Cow;

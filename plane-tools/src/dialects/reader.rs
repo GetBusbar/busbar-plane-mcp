@@ -148,11 +148,161 @@ fn is_error(object: Json<'_>) -> Result<Option<bool>, Error> {
         .transpose()
 }
 
+// A byte-preserving relay must give all readers the same interpretation of protocol fields.
+// Only track the specified names. Application output and extension maps stay opaque.
+fn unique<const N: usize>(value: Json<'_>, keys: [&'static str; N]) -> Result<(), Error> {
+    let mut seen = [false; N];
+    let mut duplicate = None;
+    value.members(|name, _| {
+        if let Some(i) = keys.iter().position(|key| *key == name.as_ref()) {
+            if std::mem::replace(&mut seen[i], true) {
+                duplicate = Some(keys[i]);
+            }
+        }
+    });
+    duplicate.map_or(Ok(()), |name| Err(Error(name)))
+}
+
+fn array(
+    value: Json<'_>,
+    path: &'static str,
+    mut check: impl FnMut(Json<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut checked = Ok(());
+    if !value.elements(|element| {
+        if checked.is_ok() {
+            checked = check(element);
+        }
+    }) {
+        return Err(Error(path));
+    }
+    checked
+}
+
+fn optional_string(value: Json<'_>, key: &'static str) -> Result<(), Error> {
+    if value
+        .member(key)
+        .is_some_and(|field| !field.bytes().starts_with(b"\""))
+    {
+        return Err(Error(key));
+    }
+    Ok(())
+}
+
+fn number<'a>(
+    value: Json<'a>,
+    path: &'static str,
+) -> Result<crate::ir::decimal::Decimal<'a>, Error> {
+    match value.bytes().first() {
+        Some(b'-' | b'0'..=b'9') => Ok(crate::ir::decimal::Decimal::of(value.bytes())),
+        _ => Err(Error(path)),
+    }
+}
+
+fn validate_annotations(value: Json<'_>) -> Result<(), Error> {
+    unique(value, ["audience", "priority"])?;
+    if STRUCTURED {
+        unique(value, ["lastModified"])?;
+        optional_string(value, "lastModified")?;
+    }
+    if let Some(priority) = value.member("priority") {
+        if !number(priority, "annotations.priority")?.is_unit_interval() {
+            return Err(Error("annotations.priority"));
+        }
+    }
+    if let Some(audience) = value.member("audience") {
+        array(audience, "annotations.audience", |role| {
+            match role.text().as_deref() {
+                Some("assistant" | "user") => Ok(()),
+                _ => Err(Error("annotations.audience")),
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_icon(icon: Json<'_>) -> Result<(), Error> {
+    unique(icon, ["src", "mimeType", "sizes", "theme"])?;
+    string(icon, "src", "icons[].src")?;
+    optional_string(icon, "mimeType")?;
+    if let Some(theme) = icon.member("theme") {
+        if !matches!(theme.text().as_deref(), Some("light" | "dark")) {
+            return Err(Error("icons[].theme"));
+        }
+    }
+    if let Some(sizes) = icon.member("sizes") {
+        array(sizes, "icons[].sizes", |size| {
+            if size.bytes().starts_with(b"\"") {
+                Ok(())
+            } else {
+                Err(Error("icons[].sizes"))
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_block(value: Json<'_>) -> Result<(), Error> {
+    unique(value, ["type", "annotations", "_meta"])?;
+    let block = content(value, |_, _| Vec::new())?;
+    representable_block(&block)?;
+    if let Some(annotations) = block.annotations {
+        validate_annotations(annotations)?;
+    }
+    match block.kind {
+        ContentKind::Text(_) => unique(value, ["text"]),
+        ContentKind::Image { .. } | ContentKind::Audio { .. } => {
+            unique(value, ["data", "mimeType"])
+        }
+        ContentKind::Resource(_) => {
+            unique(value, ["resource"])?;
+            unique(
+                value
+                    .member("resource")
+                    .ok_or(Error("content[].resource"))?,
+                ["uri", "text", "blob", "mimeType", "_meta"],
+            )
+        }
+        ContentKind::ResourceLink { .. } => {
+            unique(
+                value,
+                ["uri", "name", "description", "title", "mimeType", "size"],
+            )?;
+            for key in ["description", "title", "mimeType"] {
+                optional_string(value, key)?;
+            }
+            if let Some(size) = value.member("size") {
+                if !number(size, "content[].size")?.is_integer() {
+                    return Err(Error("content[].size"));
+                }
+            }
+            if ICONS {
+                unique(value, ["icons"])?;
+                if let Some(icons) = value.member("icons") {
+                    array(icons, "content[].icons", validate_icon)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Check the result on its way to the caller. Inspect and discard each content block
 /// independently. Extension values and application output stay in their original wire buffer.
 pub(crate) fn validate_complete(bytes: &[u8]) -> Result<(), Error> {
     let result = Json::read(bytes).map_err(|_| Error("result"))?;
     object(result, "result")?;
+    unique(
+        result,
+        [
+            "resultType",
+            "type",
+            "content",
+            "structuredContent",
+            "isError",
+            "_meta",
+        ],
+    )?;
     if completion(result)? != Completion::Complete {
         return Err(Error("resultType"));
     }
@@ -162,16 +312,7 @@ pub(crate) fn validate_complete(bytes: &[u8]) -> Result<(), Error> {
     let _ = is_error(result)?;
     representable_structured(result.member("structuredContent"))?;
     let blocks = result.member("content").ok_or(Error("content"))?;
-    let mut checked = Ok(());
-    if !blocks.elements(|value| {
-        if checked.is_ok() {
-            checked =
-                content(value, |_, _| Vec::new()).and_then(|block| representable_block(&block));
-        }
-    }) {
-        return Err(Error("content"));
-    }
-    checked
+    array(blocks, "content", validate_block)
 }
 
 pub(crate) fn read_result(bytes: &[u8]) -> Result<ResultData<'_>, Error> {

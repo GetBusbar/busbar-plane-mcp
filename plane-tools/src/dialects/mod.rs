@@ -4,11 +4,12 @@
 //! Revision implementations. Each expands the same reader/writer source against its own
 //! representability rules; none imports core, the registry, or another revision.
 macro_rules! revision {
-    ($name:ident, $modern:literal, $structured:literal, $audio:literal $(, { $($item:item)* })?) => {
+    ($name:ident, $modern:literal, $structured:literal, $audio:literal, $icons:literal $(, { $($item:item)* })?) => {
         pub(crate) mod $name {
             const MODERN: bool = $modern;
             const STRUCTURED: bool = $structured;
             const AUDIO: bool = $audio;
+            const ICONS: bool = $icons;
             include!("reader.rs");
             include!("writer.rs");
             include!("request.rs");
@@ -16,10 +17,10 @@ macro_rules! revision {
         }
     };
 }
-revision!(r2024_11_05, false, false, false);
-revision!(r2025_06_18, false, true, true);
-revision!(r2025_11_25, false, true, true);
-revision!(r2026_07_28, true, true, true, {
+revision!(r2024_11_05, false, false, false, false);
+revision!(r2025_06_18, false, true, true, false);
+revision!(r2025_11_25, false, true, true, true);
+revision!(r2026_07_28, true, true, true, true, {
     /// Authority facts are independent of parameter validation: an elicitation remains an
     /// elicitation even when its parameters are malformed. Never substitute another grant.
     pub(crate) fn input_required_kind(bytes: &[u8]) -> Option<AskKind> {

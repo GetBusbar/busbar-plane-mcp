@@ -1828,6 +1828,39 @@ fn c_line_carrier_a_a_tools_call_line_is_one_answer_line() {
     );
 }
 
+#[test]
+fn negotiated_line_uses_the_carrier_revision_for_a_self_describing_calls_reply() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let carrier = 7;
+    let init = br#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
+    let opened = Flight::open(&mut core, &node, "alice", ROUTE_LINE, carrier, init).end(&mut core);
+    assert_eq!(opened.json()["result"]["protocolVersion"], "2024-11-05");
+
+    let call = tools_call(
+        "fs_read_file",
+        json!({"url":"https://example.com/a"}),
+        json!({}),
+        json!({}),
+    );
+    let mut invalid: Value = busbar_contract::json::parse(&call).unwrap();
+    invalid["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!(null);
+    let invalid = busbar_contract::json::to_vec(&invalid).unwrap();
+    let refused =
+        Flight::open(&mut core, &node, "alice", ROUTE_LINE, carrier, &invalid).end(&mut core);
+    assert_eq!(refused.json()["error"]["code"], -32602);
+    assert!(!refused.forward);
+
+    let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_LINE, carrier, &call);
+    flight.upstream(&mut core);
+    flight.feed(&mut core, 0, 200, &[br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"audio","mimeType":"audio/wav","data":"YQ=="}]}}"#], true);
+    let reply = flight.end(&mut core).json();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["error"]["code"], -32603);
+    assert!(reply.get("result").is_none());
+}
+
 /// A line subscription stays watched: its session DETACHes and on each timer re-asks the caller's grants and
 /// the trust book before the tick steps it; once the caller holds no grant the watcher ends.
 #[test]
@@ -3337,8 +3370,18 @@ fn progress_g_a_stdio_member_s_progress_reaches_the_caller() {
     let node = core.node("node-a");
     let body = progress_call("kid_work", json!("tok-1"));
     let mut flight = stdio_look(&mut core, &node, &body);
+    let mut padded = progress_json("\"busbar-3.1\"", 25).into_bytes();
+    padded.resize(65_537, b' ');
+    assert_nothing_written(
+        &flight.child_step(&mut core, &padded),
+        "oversized stdio notification",
+    );
+    padded.pop();
+    let at_limit = flight.child_step(&mut core, &padded);
+    assert_eq!(at_limit.status, Some(200));
+    assert_eq!(at_limit.body, event(&m("\"tok-1\"", 25)));
     let first = flight.child_step(&mut core, progress_json("\"busbar-3.1\"", 50).as_bytes());
-    assert_eq!(first.status, Some(200));
+    assert_eq!(first.status, None);
     assert_eq!(first.body, event(&m("\"tok-1\"", 50)));
     assert!(!first.ended);
     for other in ["\"busbar-3.2\"", "\"busbar-9.1\""] {

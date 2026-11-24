@@ -129,3 +129,81 @@ fn tool_content_is_lowered_for_the_negotiated_revision_on_both_transports() {
         }
     }
 }
+
+#[test]
+fn lowering_rejects_ambiguous_protocol_members_before_splicing() {
+    for answer in [
+        r#"{"jsonrpc":"2.0","id":3,"result":null,"result":{"content":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":null,"content":[],"resultType":"complete"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"audio","type":"text","text":"ok"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":null,"structuredContent":{}}}"#,
+    ] {
+        let mut out = Vec::new();
+        assert_eq!(
+            adapt::lower_answer(answer.as_bytes(), Some(Revision::R2025_11_25), &mut out),
+            Some(Lowered::Inexpressible)
+        );
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn resource_link_fields_follow_the_destination_schema() {
+    let link = |extra: &str| {
+        format!(
+            r#"{{"content":[{{"type":"resource_link","uri":"file:///a","name":"a",{extra}}}]}}"#
+        )
+    };
+    for (extra, june, november) in [
+        (
+            r#""title":"A","mimeType":"text/plain","description":"A","size":10e-1"#,
+            true,
+            true,
+        ),
+        (r#""title":5"#, false, false),
+        (r#""description":false"#, false, false),
+        (r#""mimeType":null"#, false, false),
+        (r#""size":1.5"#, false, false),
+        (r#""size":"1""#, false, false),
+        (
+            r#""annotations":{"priority":1.0000000000000000001}"#,
+            false,
+            false,
+        ),
+        (
+            r#""annotations":{"priority":1.0,"audience":["user"],"lastModified":"2025-11-25"}"#,
+            true,
+            true,
+        ),
+        (
+            r#""icons":[{"src":"file:///icon","sizes":["16x16"],"theme":"light"}]"#,
+            true,
+            true,
+        ),
+        (r#""icons":{}"#, true, false),
+        (r#""icons":[{}]"#, true, false),
+        (
+            r#""icons":[{"src":"file:///icon","sizes":[1]}]"#,
+            true,
+            false,
+        ),
+        (
+            r#""icons":[{"src":"file:///icon","theme":"other"}]"#,
+            true,
+            false,
+        ),
+    ] {
+        let result = link(extra);
+        for (revision, accepted) in [
+            (Revision::R2025_06_18, june),
+            (Revision::R2025_11_25, november),
+            (Revision::R2026_07_28, november),
+        ] {
+            assert_eq!(
+                crate::registry::validate_complete(revision, result.as_bytes()).is_ok(),
+                accepted,
+                "{revision:?}: {extra}"
+            );
+        }
+    }
+}

@@ -130,11 +130,12 @@ impl Mcp {
         let stateless = json::pointer(message, "/params/_meta")
             .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))
             .is_some();
-        if let Some(revision) = self.carriers.revision(carrier).filter(|_| !stateless) {
+        // The carrier fixes the reply revision, including for requests that already carry metadata.
+        call.revision = self.carriers.revision(carrier);
+        if call.revision.is_some() && !stateless {
             if let Some(raised) = adapt::raise(&crate::raw::Raw::of(message)) {
                 // seam (lane D): the raised line as the tree the session lane still reads.
                 *message = raised.to_value();
-                call.revision = Some(revision);
             }
         }
         call.original = Some(crate::raw::Raw::of(message));
