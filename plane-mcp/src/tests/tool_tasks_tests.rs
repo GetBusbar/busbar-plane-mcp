@@ -1020,6 +1020,13 @@ fn legacy_relay_answers_are_kept_when_the_last_answer_resumes_the_task() {
         &task.raw,
         task.state.moved(Status::InputRequired, T0 + 1)
     )));
+    assert_eq!(
+        store
+            .read(ID)
+            .expect("legacy park without its seal")
+            .relay_deadline_ms(),
+        Some(0)
+    );
     let issued_at = (T0 + ACTIVE_TASK_ABANDON_MS) / 1000;
     let seal = raw(json!({
         "p":"me","m":"tools/call","c":"fs_read","d":"digest","g":0,"r":1,"n":"nonce",

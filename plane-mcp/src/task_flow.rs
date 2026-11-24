@@ -114,6 +114,7 @@ pub(crate) struct TaskCall {
     read_state: Option<Vec<u8>>,
     result_loaded: bool,
     read_verifying: bool,
+    legacy_seal_requested: bool,
     then: Option<Then>,
     /// The task as this session last wrote it.
     pub local: Option<Task>,
@@ -147,6 +148,7 @@ impl TaskCall {
             read_state: None,
             result_loaded: false,
             read_verifying: false,
+            legacy_seal_requested: false,
             then: None,
             local: None,
             own: Vec::new(),
@@ -446,6 +448,7 @@ impl Mcp {
         t.reads.clear();
         t.result_loaded = false;
         t.read_verifying = false;
+        t.legacy_seal_requested = false;
         wire::lookup_caller(out, tasks::key_prefix(&mut call.scratch, &t.id))?;
         call.stage = Stage::TaskRead;
         call.waiting |= wait::LOOKUP;
@@ -522,13 +525,28 @@ impl Mcp {
             }
             return self.task_read(s, out);
         }
-        let hits = std::mem::take(&mut t.hits);
         let rows = Rows::read(
             &t.id,
-            hits.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
+            t.hits.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
         );
         let (id, rpc_id, verb) = (t.id.clone(), t.rpc_id.clone(), t.verb);
-        let Some(task) = rows.task(&id).filter(|task| {
+        let task = rows.task(&id);
+        if !t.legacy_seal_requested {
+            if let Some(relay) = task
+                .as_ref()
+                .and_then(|task| task.park.as_ref())
+                .and_then(|park| park.relay.as_ref())
+                .filter(|r| r.expires_ms.is_none())
+            {
+                t.legacy_seal_requested = true;
+                t.read_verifying = false;
+                wire::lookup_caller(out, &crate::session::ask_key(&relay.state))?;
+                s.waiting |= wait::LOOKUP;
+                return Ok(());
+            }
+        }
+        t.hits.clear();
+        let Some(task) = task.filter(|task| {
             task.relay_deadline_ms()
                 .is_none_or(|deadline| now < deadline)
         }) else {
@@ -756,7 +774,7 @@ impl Mcp {
         let resume = match &park.relay {
             Some(relay) => Resume::Relay {
                 digest: park.digest.clone(),
-                deadline_ms: relay.deadline_ms(&local.meta),
+                deadline_ms: relay.deadline_ms(),
             },
             None => Resume::Own,
         };

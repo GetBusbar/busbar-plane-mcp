@@ -601,6 +601,8 @@ pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> 
 pub struct Relay {
     /// Exclusive Unix millisecond deadline of the sealed continuation. Older park documents omit it.
     pub expires_ms: Option<u64>,
+    // Recovered from the caller's original ask record. Keep historical park bytes immutable.
+    legacy_deadline_ms: Option<u64>,
     /// Busbar's sealed state the retry presents.
     pub state: String,
     /// The upstream's `inputRequests` keys, in its order.
@@ -608,9 +610,8 @@ pub struct Relay {
 }
 
 impl Relay {
-    pub(crate) fn deadline_ms(&self, meta: &Meta) -> u64 {
-        self.expires_ms
-            .unwrap_or_else(|| relay_deadline(meta.created_ms))
+    pub(crate) fn deadline_ms(&self) -> u64 {
+        self.expires_ms.or(self.legacy_deadline_ms).unwrap_or(0)
     }
 }
 
@@ -680,6 +681,7 @@ impl Park {
         Park {
             relay: Some(Relay {
                 expires_ms: Some(relay_deadline(issued_ms)),
+                legacy_deadline_ms: None,
                 state,
                 keys: requests.iter().map(|(k, _)| k.clone()).collect(),
             }),
@@ -728,6 +730,7 @@ impl Park {
             .collect();
         let relay = match member(document, "relay").filter(|r| r.first() == Some(&b'{')) {
             Some(r) => Some(Relay {
+                legacy_deadline_ms: None,
                 expires_ms: match member(r, "expires_ms") {
                     Some(value) => Some(std::str::from_utf8(value).ok()?.parse().ok()?),
                     None => None,
@@ -877,6 +880,7 @@ pub(crate) fn result_reference(value: &[u8]) -> Option<&str> {
 /// What a read of task `id`'s records found, before it is judged.
 #[derive(Clone, Debug, Default)]
 pub struct Rows<'a> {
+    legacy_seal: Option<(&'a [u8], &'a [u8])>,
     state_raw: &'a [u8],
     state: Option<State>,
     meta: Option<Meta>,
@@ -897,6 +901,10 @@ impl<'a> Rows<'a> {
     pub fn read(id: &str, hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Self {
         let mut rows = Rows::default();
         for (key, value) in hits {
+            if let Some(id) = key.strip_prefix(b"ask/") {
+                rows.legacy_seal = Some((id, value));
+                continue;
+            }
             let Some(rest) = std::str::from_utf8(key)
                 .ok()
                 .and_then(|k| k.strip_prefix("task/"))
@@ -987,7 +995,7 @@ impl<'a> Rows<'a> {
         } else {
             None
         };
-        let park = if state.status == Status::InputRequired {
+        let mut park = if state.status == Status::InputRequired {
             let chunks = joined(
                 self.park
                     .iter()
@@ -1004,6 +1012,17 @@ impl<'a> Rows<'a> {
         } else {
             None
         };
+        if let Some((id, bytes)) = self.legacy_seal {
+            if let Some(relay) = park
+                .as_mut()
+                .and_then(|p| p.relay.as_mut())
+                .filter(|r| r.expires_ms.is_none() && r.state.as_bytes() == id)
+            {
+                if let Ok(seal) = json::parse::<crate::ask::AskState>(bytes) {
+                    relay.legacy_deadline_ms = Some(seal.expires_at().saturating_mul(1000));
+                }
+            }
+        }
         if self.relay_version {
             self.relayed.clear();
         }
@@ -1050,14 +1069,13 @@ pub struct Task {
 }
 
 impl Task {
-    /// A relay cannot survive its sealed continuation. For historical parks the creation
-    /// time is the earliest known issue time, even after multiple partial updates.
+    /// A relay with no surviving continuation has deadline zero.
     pub(crate) fn relay_deadline_ms(&self) -> Option<u64> {
         if self.status() != Status::InputRequired {
             return None;
         }
         let relay = self.park.as_ref()?.relay.as_ref()?;
-        Some(relay.deadline_ms(&self.meta))
+        Some(relay.deadline_ms())
     }
 
     /// A task as its creator holds it the moment it is created: no records read, nothing parked.

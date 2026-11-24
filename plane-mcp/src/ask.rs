@@ -501,7 +501,7 @@ impl<'a> AskStateRef<'a> {
 
 impl AskState {
     /// When its window closes.
-    fn expires_at(&self) -> u64 {
+    pub(crate) fn expires_at(&self) -> u64 {
         self.issued_at.saturating_add(self.ttl_secs)
     }
 

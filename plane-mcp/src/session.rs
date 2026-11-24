@@ -190,7 +190,7 @@ pub(crate) fn cleared<K: Ord, V>(map: &mut std::sync::Arc<BTreeMap<K, V>>) {
 }
 
 /// The record key of one ask state.
-fn ask_key(id: &str) -> String {
+pub(crate) fn ask_key(id: &str) -> String {
     crate::cold::owned!("ask/{id}")
 }
 
