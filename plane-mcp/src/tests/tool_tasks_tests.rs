@@ -1038,3 +1038,54 @@ fn legacy_relay_answers_are_kept_when_the_last_answer_resumes_the_task() {
     assert_eq!(task.relay_answers().get("first"), Some(json!("accepted")));
     assert_eq!(task.relay_answers().get("second"), Some(json!("accepted")));
 }
+
+#[test]
+fn partial_answers_at_the_park_timestamp_require_a_fresh_read_to_resume() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let task = park(
+        &mut store,
+        &task,
+        vec![elicitation("one"), elicitation("two")],
+    );
+    let first = busbar_contract::json::from_value(&json!({"one": "first"})).expect("map");
+    let second = busbar_contract::json::from_value(&json!({"two": "second"})).expect("map");
+    let at = task.state.at_ms;
+    let Planned::Commit {
+        ops: one,
+        next: Next::Parked,
+    } = plan_update(&task, &first, at)
+    else {
+        panic!("partial")
+    };
+    let Planned::Commit {
+        ops: two,
+        next: Next::Parked,
+    } = plan_update(&task, &second, at)
+    else {
+        panic!("partial")
+    };
+    assert!(store.commit(&one));
+    assert!(!store.commit(&two));
+    let partial = store.read(ID).expect("partial");
+    assert_eq!(partial.state.at_ms, at);
+    let Planned::Commit {
+        ops,
+        next: Next::Continue { state, .. },
+    } = plan_update(&partial, &second, at - 1)
+    else {
+        panic!("resume")
+    };
+    assert_eq!(state.at_ms, at);
+    assert!(store.commit(&ops));
+    let resumed = store.read(ID).expect("resumed");
+    assert_eq!(resumed.state, state);
+    assert_eq!(resumed.answers().get("one"), Some(json!("first")));
+    assert_eq!(resumed.answers().get("two"), Some(json!("second")));
+}
+
+#[test]
+fn clock_rollback_keeps_the_previous_transition_time() {
+    let state = State::working(1, T0);
+    assert_eq!(state.moved(Status::Cancelled, T0 - 1).at_ms, T0);
+}
