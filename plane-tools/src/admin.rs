@@ -316,7 +316,7 @@ impl Pages {
         self.pages
     }
 
-    /// The JSON-RPC id the next page is asked under (the first page is [`LISTING_ID`]).
+    /// The numeric ID for the next stateless HTTP page (the first is [`LISTING_ID`]).
     pub(crate) fn next_id(&self) -> u64 {
         LISTING_ID + u64::from(self.pages)
     }

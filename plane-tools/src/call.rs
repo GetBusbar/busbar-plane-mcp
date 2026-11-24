@@ -1103,6 +1103,35 @@ pub struct OutboundCall {
     pub body: Vec<u8>,
 }
 
+impl OutboundCall {
+    /// Rebind a locally generated HTTP operation before it enters an upstream session.
+    /// Edit only the two correlation fields so application-owned bytes keep their spelling.
+    pub(crate) fn bind_member_id(&mut self, id: &Raw) -> Option<()> {
+        use crate::codec::wire_json::member as field;
+        let at = field(&self.body, 0, "id")?;
+        let progress = field(&self.body, 0, "params")
+            .and_then(|p| field(&self.body, p.start, "_meta"))
+            .and_then(|m| field(&self.body, m.start, "progressToken"))
+            .filter(|s| s.of(&self.body) != b"null");
+        let replace = |body: &mut Vec<u8>, span: busbar_contract::spans::Span, bytes: &[u8]| {
+            body.splice(span.start..span.end, bytes.iter().copied());
+        };
+        if let Some(progress) = progress {
+            let token = Raw::of(&wire::ProgressToken(id));
+            let mut edits = [(at, id.as_bytes()), (progress, token.as_bytes())];
+            if at.start < progress.start {
+                edits.swap(0, 1);
+            }
+            for (span, bytes) in edits {
+                replace(&mut self.body, span, bytes);
+            }
+        } else {
+            replace(&mut self.body, at, id.as_bytes());
+        }
+        Some(())
+    }
+}
+
 /// The path and query of `url`: everything from the first `/` after the authority, or `/`; the
 /// URL's own buffer cut down in place, no copy made.
 pub(crate) fn into_path(mut url: String) -> String {

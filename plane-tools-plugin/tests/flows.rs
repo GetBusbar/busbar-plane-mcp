@@ -1454,6 +1454,10 @@ fn handshake_head(status: u16, name: &str, value: &str) -> Reply {
 
 fn offer_member_session(flight: &mut Flight, core: &mut Core) {
     flight.feed(core, 0, 405, &[], true);
+    acknowledge_member_initialize(flight, core);
+}
+
+fn acknowledge_member_initialize(flight: &mut Flight, core: &mut Core) {
     let init: Value = busbar_contract::json::parse(flight.told.up_bodies.last().unwrap()).unwrap();
     assert_eq!(init["method"], "initialize");
     let offer = json!({"jsonrpc":"2.0","id":init["id"].clone(),"result":{
@@ -1472,6 +1476,94 @@ fn offer_member_session(flight: &mut Flight, core: &mut Core) {
     );
     flight.step(core, 1, p::P_END, &[]);
     assert_eq!(flight.told.exchanges, [1, 2]);
+}
+
+fn latest_member_id(flight: &Flight, method: &str) -> Value {
+    let request: Value =
+        busbar_contract::json::parse(flight.told.up_bodies.last().unwrap()).unwrap();
+    assert_eq!(request["method"], method);
+    request["id"].clone()
+}
+
+fn feed_member_result(
+    flight: &mut Flight,
+    core: &mut Core,
+    exchange: u32,
+    id: &Value,
+    result: &Value,
+) {
+    let body =
+        busbar_contract::json::to_vec(&json!({"jsonrpc":"2.0","id":id,"result":result})).unwrap();
+    flight.feed(core, exchange, 200, &[&body], true);
+}
+
+#[test]
+fn ordinary_member_sessions_use_distinct_ids_for_pages_calls_and_recovery() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("node-a");
+    let mut first = served_call(&mut core, &node);
+    assert_eq!(latest_member_id(&first, "tools/list"), 1);
+    offer_member_session(&mut first, &mut core);
+    first.feed(&mut core, 2, 202, &[], true);
+    let list = latest_member_id(&first, "tools/list");
+    feed_member_result(
+        &mut first,
+        &mut core,
+        3,
+        &list,
+        &json!({"tools":[],"nextCursor":"next"}),
+    );
+    let page_exchange = *first.told.exchanges.last().unwrap();
+    let page = latest_member_id(&first, "tools/list");
+    let listing: Value = busbar_contract::json::parse(FS_TOOLS).unwrap();
+    feed_member_result(
+        &mut first,
+        &mut core,
+        page_exchange,
+        &page,
+        &listing["result"],
+    );
+    let business = latest_member_id(&first, "tools/call");
+    feed_member_result(
+        &mut first,
+        &mut core,
+        LOOK_CALL,
+        &business,
+        &json!({"content":[]}),
+    );
+    assert_eq!(first.end(&mut core).json()["result"]["content"], json!([]));
+
+    // Both admissions have loaded the same kept session before either one finishes.
+    let mut left = served_call(&mut core, &node);
+    let mut right = served_call(&mut core, &node);
+    let left_id = latest_member_id(&left, "tools/call");
+    let right_id = latest_member_id(&right, "tools/call");
+    let other = json!({"jsonrpc":"2.0","id":right_id,"result":{"content":[{"type":"text","text":"other"}]}});
+    let own = json!({"jsonrpc":"2.0","id":left_id,"result":{"content":[]}});
+    left.step(
+        &mut core,
+        0,
+        p::P_HEAD,
+        handshake_head(200, "content-type", "text/event-stream").as_bytes(),
+    );
+    let events = format!("data: {own}\n\ndata: {other}\n\n");
+    left.step(&mut core, 0, p::P_BODY, events.as_bytes());
+    left.step(&mut core, 0, p::P_END, &[]);
+    let reply = left.end(&mut core).json();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["result"]["content"], json!([]));
+
+    right.feed(&mut core, 0, 404, &[], true);
+    acknowledge_member_initialize(&mut right, &mut core);
+    right.feed(&mut core, 2, 202, &[], true);
+    let recovered = latest_member_id(&right, "tools/call");
+    let mut unique = std::collections::BTreeSet::new();
+    for id in [&list, &page, &business, &left_id, &right_id, &recovered] {
+        assert!(unique.insert(id.as_str().expect("a session operation ID")));
+    }
+    feed_member_result(&mut right, &mut core, 3, &recovered, &json!({"content":[]}));
+    assert_eq!(right.end(&mut core).json()["result"]["content"], json!([]));
 }
 
 #[test]
@@ -1505,7 +1597,9 @@ fn a_member_listing_requires_its_own_notification_head_and_ignores_an_obsolete_e
             // The real page is in flight. A duplicate notification end must not finish it.
             flight.step(&mut core, 2, p::P_END, &[]);
             assert_eq!(flight.told.exchanges, [1, 2, 3]);
-            flight.feed(&mut core, 3, 200, &[FS_TOOLS], true);
+            let id = latest_member_id(&flight, "tools/list");
+            let listing: Value = busbar_contract::json::parse(FS_TOOLS).unwrap();
+            feed_member_result(&mut flight, &mut core, 3, &id, &listing["result"]);
             assert_eq!(flight.told.exchanges, [1, 2, 3, 4]);
         } else {
             // Initialize itself answered 202. A bare END cannot borrow that response head.

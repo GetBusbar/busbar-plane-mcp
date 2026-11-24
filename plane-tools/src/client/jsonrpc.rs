@@ -487,7 +487,8 @@ impl ServerAsk {
     }
 }
 
-/// THE ID BUSBAR PUTS ON AN OUTBOUND DISPATCH: the round number, widened, and nothing else.
+/// The numeric round ID on the ordinary stateless HTTP dispatch. A negotiated upstream
+/// session uses a scoped string ID, and a child uses its channel operation ID.
 pub const fn dispatch_request_id(round: u32) -> u64 {
     round as u64
 }

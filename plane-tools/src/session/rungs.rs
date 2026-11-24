@@ -34,10 +34,21 @@ impl Mcp {
         let (status, sse) = (s.status, s.sse);
         // The call went out in the session kept from the caller's last call: its answer, or (the member no
         // longer knows the session) a fresh climb, the stale record dropped.
+        let kind = if Self::looking(s) || s.listing_member().is_some() {
+            "list"
+        } else {
+            "call"
+        };
         if exchange == 0 && s.ladder.as_ref().is_some_and(Ladder::resumed) {
             let Some(climb) = s.ladder.as_mut() else {
                 return Ok(());
             };
+            if status == 404 && s.apps.is_none() {
+                let next_id = s.http_ids.next(kind, || h.random::<16>().ok())?;
+                climb
+                    .bind_member_id(&next_id)
+                    .ok_or_else(Fail::unsupported)?;
+            }
             let next = climb.called(Answer { status, raw, sse });
             if climb.rung() == Rung::Initializing {
                 if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
@@ -49,24 +60,26 @@ impl Mcp {
             }
             return self.after(h, s, next, out);
         }
-        let needs_session = || match s.apps.as_ref().and_then(|job| job.sent.as_ref()) {
-            Some(id) => ladder::begins_on(status, &raw, sse, id),
-            None => {
-                let id = if Self::looking(s) {
-                    s.pages.next_id()
-                } else {
-                    crate::client::jsonrpc::dispatch_request_id(s.round)
-                };
-                ladder::begins_on(status, &raw, sse, &id)
-            }
-        };
-        if exchange == 0 && s.ladder.is_none() && needs_session() {
-            if let Some(template) = s.template.clone() {
-                let first = Answer { status, raw, sse };
-                let (climb, initialize) = Ladder::start(template, first);
-                // The session it opens is kept for the caller's next call to this member.
-                s.ladder = Some(climb.keeping());
-                return self.send_rung(h, s, &initialize, out);
+        if exchange == 0 && s.ladder.is_none() {
+            let sent = s
+                .apps
+                .as_ref()
+                .and_then(|job| job.sent.as_ref())
+                .or(s.http_sent.as_ref())
+                .ok_or_else(Fail::unsupported)?;
+            if ladder::begins_on(status, &raw, sse, sent) {
+                if let Some(mut template) = s.template.take() {
+                    if s.apps.is_none() {
+                        let next_id = s.http_ids.next(kind, || h.random::<16>().ok())?;
+                        template
+                            .bind_member_id(&next_id)
+                            .ok_or_else(Fail::unsupported)?;
+                    }
+                    let first = Answer { status, raw, sse };
+                    let (climb, initialize) = Ladder::start(template, first);
+                    s.ladder = Some(climb.keeping());
+                    return self.send_rung(h, s, &initialize, out);
+                }
             }
         }
         if exchange == ladder::exchange::CALL {
@@ -275,6 +288,7 @@ impl Mcp {
     /// A listing keeps the old transport through its final page. A verification also carries the call.
     pub(super) fn open_legacy_link(s: &mut Call) {
         let keep = Self::looking(s) || s.listing_member().is_some();
+        s.link_fallback_id.clone_from(&s.http_sent);
         s.link = s.ladder.as_ref().map(Ladder::link).map(
             |link| {
                 if keep {
@@ -336,6 +350,9 @@ impl Mcp {
         }
         for (name, value) in &exchange.call.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
+        }
+        if exchange.exchange == ladder::exchange::CALL && s.apps.is_none() {
+            s.http_sent = Some(super::emitted_id(&exchange.call.body)?);
         }
         out.put(tag::UP_BODY, &exchange.call.body)?;
         s.progress.sent(&exchange.call.body);
@@ -442,6 +459,7 @@ impl Mcp {
                 let Some(first) = s.link.as_ref().map(link::Link::first) else {
                     return Ok(());
                 };
+                s.http_sent = s.link_fallback_id.take();
                 s.status = first.status;
                 s.sse = first.sse;
                 self.settle_member(

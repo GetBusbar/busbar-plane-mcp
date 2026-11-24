@@ -317,6 +317,12 @@ impl Ladder {
         (ladder, lowered)
     }
 
+    /// Rebind the next operation after a cached session expires. Its original 404 still
+    /// belongs to the previous wire ID until the next application request actually goes out.
+    pub(crate) fn bind_member_id(&mut self, id: &crate::raw::Raw) -> Option<()> {
+        self.template.bind_member_id(id)
+    }
+
     /// Whether the call went out in a kept session and its answer is still to come.
     pub(crate) fn resumed(&self) -> bool {
         self.resumed
