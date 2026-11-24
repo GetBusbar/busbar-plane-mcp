@@ -495,3 +495,24 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
     with_session_caps(&mut reply, &crate::raw::Raw::of(&caps));
     assert!(reply.get("params").is_none());
 }
+
+#[test]
+fn raising_a_tree_matches_the_wire_adapter_without_reencoding_arguments() {
+    for params in [
+        json!({"name":"m.t", "arguments":{"items":[{"url":"https://a.test"}]}}),
+        json!({"_meta":{"keep":true}}),
+        json!(null),
+        json!([]),
+    ] {
+        let mut message = json!({"jsonrpc":"2.0", "id":42, "method":"tools/call", "params":params});
+        let expected = adapt::raise(&crate::raw::Raw::of(&message));
+        assert_eq!(raise_in_place(&mut message), expected.is_some());
+        if let Some(expected) = expected {
+            assert_eq!(crate::raw::Raw::of(&message), expected);
+        }
+    }
+    let mut message = json!({"jsonrpc":"2.0", "id":42, "method":"tools/list"});
+    let expected = adapt::raise(&crate::raw::Raw::of(&message)).unwrap();
+    assert!(raise_in_place(&mut message));
+    assert_eq!(crate::raw::Raw::of(&message), expected);
+}

@@ -4106,3 +4106,28 @@ mod stdio_greeting_tests;
 #[cfg(test)]
 #[path = "tests/core_refusal_tests.rs"]
 mod core_refusal_tests;
+
+#[cfg(test)]
+mod admission_collection_tests {
+    use super::*;
+
+    #[test]
+    fn destinations_keep_first_seen_order_and_skip_duplicates() {
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
+        for dest in ["z.test", "a.test", "z.test", "m.test", "a.test"] {
+            remember_destination(&mut found, &mut seen, dest);
+        }
+        assert_eq!(found, ["z.test", "a.test", "m.test"]);
+    }
+
+    #[test]
+    fn only_http_members_need_a_kept_session() {
+        let mut def: McpServerDefCfg =
+            json::parse_str(r#"{"transport":"stdio","command":"/opt/mcp/server"}"#).unwrap();
+        assert!(!needs_kept_session(Some(&def)));
+        def.transport = None;
+        assert!(needs_kept_session(Some(&def)));
+        assert!(!needs_kept_session(None));
+    }
+}
