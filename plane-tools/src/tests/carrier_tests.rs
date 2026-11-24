@@ -353,6 +353,7 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
 #[test]
 fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     let carriers = Carriers::default();
+    let mut held = Vec::new();
     let params = json!({ "notifications": { "toolsListChanged": true } });
     for n in 0..MAX_SUBSCRIPTIONS {
         let listen = Box::new(
@@ -364,9 +365,11 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
             )
             .expect("opens"),
         );
-        assert!(carriers
-            .subscribe_watched(1, listen, Default::default(), Default::default())
-            .is_some());
+        held.push(
+            carriers
+                .subscribe_watched(1, listen, Default::default(), Default::default())
+                .expect("within the subscription limit"),
+        );
     }
     let listen = Box::new(
         Listen::open(
@@ -380,6 +383,15 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     assert!(carriers
         .subscribe_watched(1, listen, Default::default(), Default::default())
         .is_none());
+    for sub in held {
+        assert!(carriers.regrant(
+            1,
+            sub,
+            Default::default(),
+            Default::default(),
+            Standing::Live
+        ));
+    }
 }
 
 /// (d) The end of a carrier drops everything it held, and only its own; the instance holds a bounded number
@@ -538,6 +550,26 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
         "notifications/tools/list_changed"
     );
 
+    let mut reduced = everything.clone();
+    assert_eq!(reduced.remove("mcp_server:fs"), Some(true));
+    let hidden = std::collections::BTreeSet::from([("fs".to_owned(), "stat".to_owned())]);
+    assert!(carriers.regrant(
+        1,
+        sub,
+        std::sync::Arc::new(by_kind(&reduced)),
+        hidden,
+        Standing::Live
+    ));
+    let owed = carriers.tick(3, &cat, &|_| false);
+    assert_eq!(
+        owed.len(),
+        1,
+        "changing only the grants changes the visible catalogue"
+    );
+    assert_eq!(
+        line_of(&owed[0].1)["method"],
+        "notifications/tools/list_changed"
+    );
     // Another carrier's number, or a subscription that is not held, is not re-granted.
     assert!(!carriers.regrant(
         2,

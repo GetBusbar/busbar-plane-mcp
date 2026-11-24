@@ -48,6 +48,9 @@ use busbar_ports::{FactRef, PortError};
 const ROUTE_MCP: u32 = 2;
 const ROUTE_LINE: u32 = 4;
 
+#[global_allocator]
+static ADMIN_WATCH: busbar_plugin_test::Watch = busbar_plugin_test::Watch::new();
+
 /// The members: `fs` over http (core's upstream) with a tool that asks its caller, a tool that may run as a
 /// task and a prompt that asks its caller; `gh`, bound to each caller's own connection.
 const CONFIG: &[u8] = br#"{"format": 2, "servers": {
@@ -890,6 +893,93 @@ impl Flight {
         );
         self.told
     }
+}
+
+#[test]
+fn rendering_admin_health_releases_the_retained_trust_answer_before_end() {
+    // Only the retained trust item contains this digest. The health view exposes the contact
+    // failure and an item count, so its response and the lookup callback do not copy the digest.
+    static DIGEST: [u8; 32] = *b"distinct admin digest 0123456789";
+    let core = Core::new();
+    let node = core.node("health");
+    let who = identity("operator");
+    let heads = headers();
+    let req = PlaneIn {
+        route: 7,
+        flags: 0,
+        auth: AUTH_PRINCIPAL,
+        method: "GET",
+        path: "/admin/tools/fs/health",
+        query: "",
+        headers: &heads,
+        identity: &who,
+        request_id: 1,
+        carrier: 0,
+        work: "",
+        ticket_record: &[],
+    };
+    let mut started = Told::default();
+    let mut session = node
+        .request(&req, &[], &mut |out| started.take(out))
+        .unwrap_or_else(|e| panic!("admin request: {}", why(&e)));
+    assert_eq!(started.lookups.len(), 1);
+    assert_eq!(started.lookups[0].1, b"contact/fs");
+    assert_eq!(started.trusts.len(), 1);
+    let items = [busbar_ports::plane::TrustItem {
+        name: "read_file",
+        verdict: p::DISTRUST_NONE,
+        approved: Some(DIGEST),
+        sighted: Some(DIGEST),
+    }];
+    let mut trust = Reply::new();
+    encode_trust_answers(
+        &mut trust,
+        &[TrustAnswer {
+            check: started.trusts[0].0,
+            verdict: p::DISTRUST_NONE,
+            catalog: None,
+            items: &items,
+            named: "",
+        }],
+    )
+    .unwrap();
+    let mut rendered = Told::default();
+    node.piece(
+        &mut session,
+        p::FROM_CORE,
+        0,
+        p::P_TRUST,
+        trust.as_bytes(),
+        &mut |out| rendered.take(out),
+    )
+    .unwrap_or_else(|e| panic!("trust answer: {}", why(&e)));
+    assert!(rendered.status.is_none());
+    let mut lookup = Reply::new();
+    let failure = "upstream returned HTTP 302";
+    encode_lookup_hits(
+        &mut lookup,
+        &[(0, b"contact/fs".as_slice(), failure.as_bytes())],
+    )
+    .unwrap();
+    let freed = ADMIN_WATCH.armed_here(&DIGEST, || {
+        node.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_LOOKUP,
+            lookup.as_bytes(),
+            &mut |out| rendered.take(out),
+        )
+        .unwrap_or_else(|e| panic!("health lookup: {}", why(&e)));
+    });
+    assert!(
+        freed.blocks_containing_canary > 0,
+        "the call retained its trust answer after rendering"
+    );
+    assert_eq!(rendered.status, Some(200));
+    assert_eq!(rendered.json()["failure"], failure);
+    node.end(session, &mut |_| {})
+        .unwrap_or_else(|e| panic!("health end: {}", why(&e)));
 }
 
 /// One whole stateless request: its member (if FORWARDed) answers exchange 0 with `answer`.

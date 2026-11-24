@@ -955,7 +955,8 @@ fn an_ask_mixing_an_ungranted_kind_is_refused() {
 
 #[test]
 fn the_round_cap_bites_before_the_grant_is_read() {
-    let section = section();
+    let mut section = section();
+    section.servers.get_mut("fs").unwrap().grants = Default::default();
     let far = br#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}}}}"#;
     let (status, body, _) = answer_of(settle_call(
         &admitted(),

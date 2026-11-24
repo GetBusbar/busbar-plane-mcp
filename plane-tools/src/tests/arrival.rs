@@ -122,6 +122,18 @@ fn a_notification_is_acknowledged() {
 }
 
 #[test]
+fn a_roots_change_is_acknowledged_as_a_roots_announcement() {
+    let notice =
+        body(json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}));
+    assert_eq!(
+        decide(parsed(&notice).as_ref(), no_fields),
+        Disposition::Notice {
+            announces_roots: true
+        }
+    );
+}
+
+#[test]
 fn a_refusal_body_echoes_its_id() {
     let r = Refusal {
         status: 404,

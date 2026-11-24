@@ -9,12 +9,22 @@ use crate::client::jsonrpc::{parse_response, RpcOutcome, ServerAsk, ServerReques
 /// An `InputRequiredResult` in the shape the SPECIFICATION defines, which is the only shape
 /// a conformant upstream ever puts on the wire.
 fn input_required(method: &str) -> Vec<u8> {
+    use busbar_contract::json::json;
+    let params = match method {
+        "sampling/createMessage" => {
+            json!({"messages":[{"role":"user","content":{"type":"text","text":"hello"}}],"maxTokens":8})
+        }
+        "elicitation/create" => {
+            json!({"mode":"form","message":"Continue?","requestedSchema":{"type":"object","properties":{}}})
+        }
+        _ => json!({}),
+    };
     busbar_contract::json::to_vec(&busbar_contract::json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "result": {
             "resultType": "input_required",
-            "inputRequests": { "ask_0": { "method": method, "params": {} } },
+            "inputRequests": { "ask_0": { "method": method, "params": params } },
             "requestState": "opaque-to-busbar",
         },
     }))
@@ -99,7 +109,7 @@ fn a_multi_method_ask_is_judged_against_the_most_privileged_method_it_names() {
             "resultType": "input_required",
             "inputRequests": {
                 "a": { "method": "roots/list", "params": {} },
-                "b": { "method": "sampling/createMessage", "params": {} },
+                "b": { "method": "sampling/createMessage", "params": {"messages":[{"role":"user","content":{"type":"text","text":"hello"}}],"maxTokens":8} },
             },
         },
     }))

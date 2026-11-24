@@ -187,9 +187,7 @@ fn stateless(body: &str) -> OutboundRequest {
         "https://mcp.example/fs",
         "tools/call",
         Some("read_file"),
-        crate::codec::wire_json::parse(body.as_bytes())
-            .map(|v| crate::codec::json(&v))
-            .unwrap_or_else(|_| body.as_bytes().to_vec()),
+        body.as_bytes().to_vec(),
         Some("tok"),
     );
     out
@@ -201,25 +199,29 @@ fn text(value: &impl serde::Serialize) -> String {
     String::from_utf8_lossy(&crate::codec::json(value)).into_owned()
 }
 
-/// The cases of one test, and the ones that differ from the golden file.
 #[derive(Default)]
 struct Pins(Vec<String>);
 
 impl Pins {
     fn check(&mut self, what: &str, actual: &str) {
-        let line = format!("{what} => {actual:?}");
-        if !GOLDEN.lines().any(|golden| golden == line) {
-            self.0.push(line);
-        }
+        self.0.push(format!("{what} => {actual:?}"));
     }
+}
 
-    fn done(self) {
-        assert!(
-            self.0.is_empty(),
-            "differs from the golden file:\n{}",
-            self.0.join("\n")
-        );
-    }
+#[test]
+fn every_wire_snapshot_matches_exactly_one_observation() {
+    let mut pins = Pins::default();
+    pin_tools_call_bytes(&mut pins);
+    pin_tools_list_bytes(&mut pins);
+    pin_initialize_and_lowering_bytes(&mut pins);
+    pin_what_the_answers_make_of_awkward_documents(&mut pins);
+    pin_what_a_child_sends(&mut pins);
+    pin_what_the_body_implies(&mut pins);
+    pin_the_ladder_readings(&mut pins);
+    let mut expected: Vec<_> = GOLDEN.lines().collect();
+    expected.sort_unstable();
+    pins.0.sort_unstable();
+    assert_eq!(pins.0, expected);
 }
 
 // ---- the pins --------------------------------------------------------------------------------
@@ -231,9 +233,7 @@ const ALL: AdvertisedCaps = AdvertisedCaps {
     progress: true,
 };
 
-#[test]
-fn pin_tools_call_bytes() {
-    let mut p = Pins::default();
+fn pin_tools_call_bytes(p: &mut Pins) {
     let args = r#"{ "z": 1, "a": [true, null, 2.5], "m": {"q": "\"\\\n\u0001\u00e9\/"}, "a": 9 }"#;
     p.check(
         "all capabilities, a progress token, both continuation members, a number id",
@@ -281,24 +281,18 @@ fn pin_tools_call_bytes() {
             None,
         )),
     );
-    p.done();
 }
 
-#[test]
-fn pin_tools_list_bytes() {
-    let mut p = Pins::default();
+fn pin_tools_list_bytes(p: &mut Pins) {
     p.check("a number id", &shown(&numbered_list(3)));
     p.check("a string id", &shown(&list(r#""a\"b""#)));
     p.check(
         "a page after the first",
         &shown(&page("4", "cur\"sor\n\u{e9}")),
     );
-    p.done();
 }
 
-#[test]
-fn pin_initialize_and_lowering_bytes() {
-    let mut p = Pins::default();
+fn pin_initialize_and_lowering_bytes(p: &mut Pins) {
     let template = stateless(
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_file","arguments":{"z":1,"a":{"y":2,"x":[1,2]}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"roots":{},"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app","x/y"]}}},"progressToken":3}}}"#,
     );
@@ -389,12 +383,9 @@ fn pin_initialize_and_lowering_bytes() {
             Revision::R2025_11_25,
         ),
     );
-    p.done();
 }
 
-#[test]
-fn pin_what_the_answers_make_of_awkward_documents() {
-    let mut p = Pins::default();
+fn pin_what_the_answers_make_of_awkward_documents(p: &mut Pins) {
     for (what, body, sent) in [
         (
             "a result with unsorted keys, a duplicate, escapes and exact numbers",
@@ -622,12 +613,9 @@ fn pin_what_the_answers_make_of_awkward_documents() {
     ] {
         p.check(what, &response(body, sent));
     }
-    p.done();
 }
 
-#[test]
-fn pin_what_a_child_sends() {
-    let mut p = Pins::default();
+fn pin_what_a_child_sends(p: &mut Pins) {
     for (what, line) in [
         ("a response", r#"{"jsonrpc":"2.0","id":1,"result":{}}"#),
         (
@@ -745,12 +733,9 @@ fn pin_what_a_child_sends() {
         p.check(&format!("a refusal under {id}"), &refusal(id));
         p.check(&format!("method not found under {id}"), &unknown(id));
     }
-    p.done();
 }
 
-#[test]
-fn pin_what_the_body_implies() {
-    let mut p = Pins::default();
+fn pin_what_the_body_implies(p: &mut Pins) {
     for (what, body) in [
         (
             "a call",
@@ -813,12 +798,9 @@ fn pin_what_the_body_implies() {
     ] {
         p.check(what, &mirror(body));
     }
-    p.done();
 }
 
-#[test]
-fn pin_the_ladder_readings() {
-    let mut p = Pins::default();
+fn pin_the_ladder_readings(p: &mut Pins) {
     for (what, status, body) in [
         ("empty 400", 400_u16, ""),
         (
@@ -942,5 +924,4 @@ fn pin_the_ladder_readings() {
     ] {
         p.check(what, &format!("{:?}", offered_revision(body.as_bytes())));
     }
-    p.done();
 }

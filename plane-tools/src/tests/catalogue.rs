@@ -198,7 +198,12 @@ fn the_server_grant_and_the_capability_grant_are_both_required() {
     let c = catalogue(1, SECTION);
     let halves: [&'static [&'static str]; 2] = [
         &["mcp_server:fs"],
-        &["mcp_tool:fs_read_file", "mcp_tool:fs_summarise"],
+        &[
+            "mcp_tool:fs_read_file",
+            "mcp_tool:fs_summarise",
+            "mcp_tool:fs_file:///readme",
+            "mcp_tool:fs_file:///logs/{date}",
+        ],
     ];
     for half in halves {
         let admit = holding(half);

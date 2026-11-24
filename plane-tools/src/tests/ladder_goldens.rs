@@ -215,10 +215,10 @@ fn declared_formats_and_check_records_match_open_for_all_goldens() {
             .map(|r| (r.tag, r.body.to_vec()))
             .collect()
     };
-    for bag in RUNGS
+    for (bag, expected_config) in RUNGS
         .iter()
-        .map(|r| r.bag)
-        .chain(std::iter::once(golden(CURRENT_BAG)))
+        .map(|r| (r.bag, golden(r.current)))
+        .chain(std::iter::once((golden(CURRENT_BAG), golden(CURRENT_BAG))))
     {
         let mut checked = OutLease::new(vec![0; 65536], 65536).unwrap();
         let OpenAnswer::Done(status, instance) =
@@ -236,8 +236,15 @@ fn declared_formats_and_check_records_match_open_for_all_goldens() {
         };
         assert_eq!(status, Status::OK, "open format {}", marker(bag));
         assert!(instance.is_some());
+        let checked_records = checked.with_answer(records);
+        let configs: Vec<_> = checked_records
+            .iter()
+            .filter(|(tag_id, _)| *tag_id == tag::CONFIG)
+            .map(|(_, body)| body.as_slice())
+            .collect();
+        assert_eq!(configs, [expected_config]);
         assert_eq!(
-            checked.with_answer(records),
+            checked_records,
             opened.with_answer(records),
             "format {}",
             marker(bag)
