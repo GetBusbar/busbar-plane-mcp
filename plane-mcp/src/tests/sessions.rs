@@ -516,3 +516,49 @@ fn raising_a_tree_matches_the_wire_adapter_without_reencoding_arguments() {
     assert!(raise_in_place(&mut message));
     assert_eq!(crate::raw::Raw::of(&message), expected);
 }
+
+#[test]
+fn raised_session_requests_inherit_caps_but_keep_explicit_declarations() {
+    let initialized = json!({"tasks": {"requests": {"tools": {"call": {}}}}});
+    for own in [None, Some(json!({"sampling": {}})), Some(json!({}))] {
+        let mut message = list();
+        if let Some(own) = &own {
+            message["params"]["_meta"] = json!({crate::codec::META_CLIENT_CAPABILITIES: own});
+        }
+        let Step::Dispatch(mut raised) = step(Some(crate::raw::Raw::of(&message)), false) else {
+            panic!("tools/list dispatches");
+        };
+        with_session_caps(&mut raised, &crate::raw::Raw::of(&initialized));
+        assert_eq!(
+            raised["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+            own.as_ref().unwrap_or(&initialized).clone()
+        );
+    }
+}
+
+#[test]
+fn legacy_initialize_carries_its_caps_to_the_record_flow() {
+    let mut message = init("2024-11-05");
+    let declared = json!({"elicitation": {}, "roots": {"listChanged": true}});
+    message["params"]["capabilities"] = declared.clone();
+    let Step::Initialize { caps, .. } = step(Some(crate::raw::Raw::of(&message)), true) else {
+        panic!("legacy initialize is a handshake");
+    };
+    assert_eq!(caps, Some(crate::raw::Raw::of(&declared)));
+}
+
+#[test]
+fn roots_change_is_preserved_on_both_session_carriages() {
+    let message = json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"});
+    for legacy in [false, true] {
+        assert_eq!(
+            step(Some(crate::raw::Raw::of(&message)), legacy),
+            Step::RootsChanged
+        );
+    }
+    let request = json!({"jsonrpc": "2.0", "id": 8, "method": "notifications/roots/list_changed"});
+    assert!(!matches!(
+        step(Some(crate::raw::Raw::of(&request)), false),
+        Step::RootsChanged
+    ));
+}
