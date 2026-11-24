@@ -265,6 +265,20 @@ fn is_number_start(b: u8) -> bool {
     b == b'-' || b.is_ascii_digit()
 }
 
+/// JSON Schema integer semantics for a value in a validated document, retaining arbitrary precision.
+pub(crate) fn is_integer(value: &[u8]) -> bool {
+    if !value.first().copied().is_some_and(is_number_start) {
+        return false;
+    }
+    let number = Decimal::of(value);
+    // The coefficient has no trailing zeros. An exponent too large for power() dominates
+    // any shift from the digits that could fit in this document.
+    number.is_zero()
+        || number
+            .power()
+            .map_or(!number.exponent.negative, |power| power >= 0)
+}
+
 /// A JSON number read as `sign * digits * 10^exponent`, its digits without leading or trailing
 /// zeros (zero has none).
 #[derive(Clone, Copy, Debug)]
