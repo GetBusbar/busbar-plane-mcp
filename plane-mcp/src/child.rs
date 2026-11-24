@@ -6,7 +6,7 @@
 //! A stdio child writes sampling, elicitation and roots requests of its own, under ids of its own, and `ping`.
 //! Core's `demux` routing (this plane's `demux` answers DX_OUTSTANDING) hands one to the call at the head of the
 //! channel's ask line, and writes this plane's [`unowned`] fallback when no call is outstanding. What the call
-//! does with it ([`react`]):
+//! does with it ([`react_classified`]):
 //!
 //! | the child sent | the plane |
 //! |---|---|
@@ -57,25 +57,38 @@ pub(crate) enum Reaction {
 }
 
 /// The reaction to `message`, a message member `member`'s child sent, under that registration's grants and bounds.
+#[cfg(test)]
 pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>) -> Reaction {
+    let bytes = crate::codec::json(message);
+    react_classified(&bytes, peer::classify(&bytes), member, def)
+}
+
+/// React using the classification already read from the channel bytes. Only a granted ask
+/// needs a tree; notices and local replies do not parse or serialize their payload again.
+pub(crate) fn react_classified(
+    bytes: &[u8],
+    class: Option<ServerMessage<'_>>,
+    member: &str,
+    def: Option<&McpServerDefCfg>,
+) -> Reaction {
     let grants = def.map(|d| d.grants).unwrap_or_default();
     let bounds = def.map(|d| d.sampling_bounds).unwrap_or_default();
-    let bytes = crate::codec::json(message);
-    match peer::classify(&bytes) {
+    match class {
         None | Some(ServerMessage::Notification(_) | ServerMessage::UnknownNotification(_)) => {
             Reaction::Pass
         }
         Some(ServerMessage::Request { id, verb }) => match verb.ask() {
             Some(ask) if grants.allows(ask) => {
-                if let Err(refusal) =
-                    crate::call::judge_sampling_bounds(member, &bounds, [bytes.as_slice()])
-                {
+                if let Err(refusal) = crate::call::judge_sampling_bounds(member, &bounds, [bytes]) {
                     return Reaction::Reply(peer::refused(
                         &id,
                         refusal.audit_reason(),
                         &refusal.to_string(),
                     ));
                 }
+                let Ok(message) = crate::codec::wire_json::parse(bytes) else {
+                    return Reaction::Pass;
+                };
                 let mut request = message.as_object().cloned().unwrap_or_default();
                 request.remove(&"jsonrpc");
                 request.remove(&"id");

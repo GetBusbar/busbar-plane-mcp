@@ -49,8 +49,8 @@ use crate::call::{
 };
 use crate::catalogue::ToolEntry;
 use crate::child::{
-    child_replies, judge_replies, out_key, out_pack, out_unpack, react, relayed_asks, unowned,
-    waiter_key, ChildAsk, Reaction,
+    child_replies, judge_replies, out_key, out_pack, out_unpack, relayed_asks, unowned, waiter_key,
+    ChildAsk, Reaction,
 };
 use crate::describe::id as route;
 use crate::projection;
@@ -3308,11 +3308,9 @@ impl Mcp {
             );
             return self.conclude(h, s, &admitted, settled, 0, out);
         };
-        let responses = admitted
-            .relay
-            .as_ref()
-            .and_then(|r| r.continuation.to_value().get("inputResponses").cloned());
-        let replies = child_replies(child, responses.as_ref());
+        let continuation = admitted.relay.as_ref().map(|r| r.continuation.to_value());
+        let responses = continuation.as_ref().and_then(|v| v.get("inputResponses"));
+        let replies = child_replies(child, responses);
         if let Err(refusal) = judge_replies(&member, def, &replies) {
             let settled = crate::call::ask_refused(&admitted, &refusal);
             return self.conclude(h, s, &admitted, settled, 0, out);
@@ -3378,9 +3376,24 @@ impl Mcp {
             let Some((status, body)) = out_unpack(value) else {
                 continue;
             };
+            let Some(admitted) = s.admitted.as_ref() else {
+                return Ok(());
+            };
+            let Some(body) = channel_handover_body(body, &admitted.id) else {
+                continue;
+            };
             s.awaiting = None;
             wire::delete_caller(out, &key)?;
-            s.answer(out, status, body)?;
+            if status == 200
+                && crate::raw::Raw::from_written(&body)
+                    .text_at("/result/resultType")
+                    .as_deref()
+                    == Some(crate::codec::RESULT_TYPE_INPUT_REQUIRED)
+            {
+                self.answer_input_required(s, out, &body)?;
+            } else {
+                s.answer(out, status, &body)?;
+            }
             return wire::finish(out);
         }
         Ok(())
@@ -3628,8 +3641,36 @@ impl Mcp {
         if flags & plane::P_TEXT == 0 {
             return Ok(());
         }
+        // A request or notice interleaved with a handshake/list/read is not its answer.
+        // With no admitted tool caller, authority asks have no owner and are refused.
+        if (s.channel == Channel::Greeting
+            || s.listing_member().is_some()
+            || s.apps.as_ref().is_some_and(|a| a.mapping.is_some()))
+            && crate::client::peer::classify(bytes).is_some()
+        {
+            let member = s.listing_member().unwrap_or_default();
+            let reply = unowned(
+                &Raw::from_written(bytes),
+                &member,
+                self.section.servers.get(&member),
+            );
+            return if reply.is_empty() {
+                Ok(())
+            } else {
+                self.channel_write(out, &reply, plane::MSG_TEXT)
+            };
+        }
         match s.channel {
             Channel::Greeting => {
+                if !channel_greeting_ok(bytes, s.slot) {
+                    return self.piece_from_channel(
+                        h,
+                        s,
+                        plane::P_ERROR,
+                        b"invalid initialize response",
+                        out,
+                    );
+                }
                 // The initialize answer: acknowledge it, open the channel to the others, then ask.
                 let ready = crate::cold::channel_initialized(crate::adapt::METHOD_INITIALIZED);
                 self.channel_send(out, &ready, plane::MSG_TEXT)?;
@@ -3677,18 +3718,15 @@ impl Mcp {
         ) {
             return relay_message(s, bytes, out);
         }
-        let message = match class {
-            Some(_) => crate::codec::wire_json::parse(bytes).ok(),
-            None => None,
-        };
-        let Some(message) = message else {
+        if class.is_none() {
             return self.settle(h, s, 200, bytes, false, out);
-        };
+        }
         let Some(admitted) = s.admitted.clone() else {
             return Ok(());
         };
         let member = &*admitted.entry.server;
-        match react(&message, member, self.section.servers.get(member)) {
+        match crate::child::react_classified(bytes, class, member, self.section.servers.get(member))
+        {
             Reaction::Pass => Ok(()),
             Reaction::Reply(reply) => self.channel_write(out, &reply, plane::MSG_TEXT),
             Reaction::Relay(ask) => self.child_asked(h, s, &admitted, ask, out),
@@ -3715,7 +3753,7 @@ impl Mcp {
         let used = s
             .round
             .saturating_add(s.parked.as_ref().map_or(0, |p| p.rounds));
-        let over_cap = used >= cap;
+        let over_cap = cap == 0 || used > cap;
         let waiting = s.parked.as_ref().map(|p| p.pending.len());
         if over_cap || waiting.is_some_and(|n| n >= PENDING_ASKS_MAX) {
             // Refused on the child's input, which goes on to its answer: the ask has nowhere to go.
@@ -3804,7 +3842,7 @@ impl Mcp {
             }
             return Ok(());
         }
-        s.answer(out, 200, &body)?;
+        self.answer_input_required(s, out, &body)?;
         wire::detach(out, ASK_TTL_S, &exchange)?;
         s.parked = Some(Parked {
             exchange,
@@ -3997,7 +4035,7 @@ impl Mcp {
             } else {
                 self.catalogue.generation()
             },
-            now: s.now,
+            now: s.wall_ns / 1_000_000_000,
             roots_epoch: s.roots_epoch,
         };
         let ttl = if task_mode {
@@ -4028,6 +4066,37 @@ impl Mcp {
         }
         Ok(())
     }
+}
+
+/// A channel has no negotiated lowering path: accept only the revision we asked it to speak,
+/// a successful response to this slot's initialize, and the required initialization fields.
+fn channel_greeting_ok(bytes: &[u8], slot: u64) -> bool {
+    let id = crate::cold::owned!("{slot}.0");
+    let crate::client::jsonrpc::RpcOutcome::Result(result) =
+        crate::client::jsonrpc::parse_response_id(bytes, &id)
+    else {
+        return false;
+    };
+    let value = result.to_value();
+    value.get("protocolVersion").and_then(|v| v.as_str()) == Some(crate::ladder::ASKED.wire())
+        && value
+            .get("capabilities")
+            .is_some_and(|v| v.as_object().is_some())
+        && value.get("serverInfo").is_some_and(|info| {
+            info.get("name").and_then(|v| v.as_str()).is_some()
+                && info.get("version").and_then(|v| v.as_str()).is_some()
+        })
+}
+
+/// A hand-over is stored under the previous request, but answers the continuing request.
+fn channel_handover_body(body: &[u8], id: &Raw) -> Option<Vec<u8>> {
+    busbar_contract::spans::apply_top(
+        body,
+        &[busbar_contract::spans::Edit::Set(
+            "id",
+            std::borrow::Cow::Borrowed(id.as_bytes()),
+        )],
+    )
 }
 
 /// An ask state that opens to nothing: what a LOOKUP miss leaves in place of the state.

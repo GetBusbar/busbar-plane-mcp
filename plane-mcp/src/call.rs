@@ -1913,7 +1913,7 @@ fn judge_ask(
     let cap = def
         .and_then(|d| d.max_input_required_rounds)
         .unwrap_or(DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);
-    if round >= cap {
+    if cap == 0 || round > cap {
         return Err(AskRefusal::RoundCapExceeded {
             server: server(),
             cap,
