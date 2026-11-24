@@ -382,6 +382,26 @@ fn the_long_lived_response_holds_no_principal_it_resolved_at_open() {
 /// what was kept, so many copies of a few uris are accepted.
 #[test]
 fn the_distinct_uris_are_counted_through_a_set_and_the_ceiling_refuses_at_once() {
+    let uris: Vec<String> = (0..MAX_SUBSCRIBED_URIS)
+        .map(|n| format!("file:///r{n}"))
+        .collect();
+    let params = json!({ "notifications": { "resourceSubscriptions": &uris } });
+    let mut at_limit = Listen::open(
+        Some(&crate::raw::Raw::of(&params)),
+        &crate::raw::Raw::of(&json!("sub")),
+        0,
+        |_| true,
+    )
+    .expect("all distinct URIs at the ceiling are accepted");
+    let Stepped::Frames(frames) =
+        at_limit.step(&catalogue(1, SECTION), &everything, &Standing::Live, &[], 1)
+    else {
+        panic!("expected the subscription acknowledgement");
+    };
+    assert_eq!(
+        frames[0].to_value()["params"]["notifications"]["resourceSubscriptions"],
+        json!(uris)
+    );
     let many: Vec<String> = (0..200).map(|n| format!("file:///r{n}")).collect();
     let params = json!({ "notifications": { "resourceSubscriptions": many } });
     let refused = Listen::open(

@@ -42,7 +42,6 @@ fn completion_distinguishes_absent_and_malformed_discriminators() {
 fn malformed_elicitation_is_refused_before_it_can_be_written() {
     for params in [
         r#"{"message":7,"requestedSchema":{"type":"object","properties":{}}}"#,
-        r#"{"message":"Consent","mode":"other"}"#,
         r#"{"message":"Consent","mode":"url","url":"https://example.test"}"#,
         r#"{"message":"Consent","requestedSchema":[]}"#,
     ] {
@@ -51,6 +50,24 @@ fn malformed_elicitation_is_refused_before_it_can_be_written() {
         );
         assert!(registry::read_result(Revision::R2026_07_28, body.as_bytes()).is_err());
     }
+}
+
+#[test]
+fn an_otherwise_valid_form_refuses_an_unknown_mode() {
+    use busbar_contract::json::{json, to_vec};
+
+    let mut input = json!({"resultType":"input_required","inputRequests":{"ask":{
+        "method":"elicitation/create",
+        "params":{"message":"Consent","mode":"form","requestedSchema":{"type":"object","properties":{}}}
+    }}});
+    let valid = to_vec(&input).unwrap();
+    registry::read_result(Revision::R2026_07_28, &valid).expect("a complete form");
+    input["inputRequests"]["ask"]["params"]["mode"] = json!("other");
+    let unknown = to_vec(&input).unwrap();
+    assert_eq!(
+        registry::read_result(Revision::R2026_07_28, &unknown).unwrap_err(),
+        Error("params.mode")
+    );
 }
 
 #[test]

@@ -233,6 +233,22 @@ impl Store {
         self.records.extend(records);
     }
 
+    fn versioned_park(&self, id: &str) -> Task {
+        let base = prefix(id);
+        let task = Task::from_header(
+            id,
+            self.records[&base].clone(),
+            self.records[&format!("{base}/meta")].clone(),
+        )
+        .expect("task header");
+        let mut read = ParkRead::new(task).expect("active park");
+        let keys: Vec<String> = read.keys().map(String::from).collect();
+        for (index, key) in keys.iter().enumerate() {
+            read.hit(index, key.as_bytes(), &self.records[key]);
+        }
+        read.finish().expect("complete parked task")
+    }
+
     /// One prefix `LOOKUP` of the task, read back.
     fn read(&self, id: &str) -> Option<Task> {
         let base = prefix(id);
@@ -615,11 +631,15 @@ fn versioned_progress_advances_at_equal_wall_time_and_stops_at_the_last_generati
     );
     let park = Park::asks(
         0,
-        vec![elicitation("first"), elicitation("second")],
+        vec![
+            elicitation("first"),
+            elicitation("second"),
+            elicitation("third"),
+        ],
         raw(json!({"name":"read"})),
         operator_binding(),
     );
-    let bundle = ParkBundle::encode(&park, None).expect("two questions");
+    let bundle = ParkBundle::encode(&park, None).expect("three questions");
     let mut parked = local.parked(T0, park, bundle).expect("park");
     let mut store = Store::default();
     let mut start = Recorder::default();
@@ -637,11 +657,42 @@ fn versioned_progress_advances_at_equal_wall_time_and_stops_at_the_last_generati
     assert_eq!(saved.gen, 1);
     assert_ne!(saved, parked.state);
 
+    // Two replicas read after the first partial save. Either answer to the second
+    // question would still leave the third question open at this same millisecond.
+    let snapshot = store.versioned_park(ID);
+    let partial = |answer| {
+        let mut write = Recorder::default();
+        assert!(matches!(
+            snapshot.progress(&mut write, &raw(json!({"second": answer})), T0),
+            Ok(Progress::Partial)
+        ));
+        write.0
+    };
+    let winner = partial(2);
+    let stale = partial(22);
+    assert!(store.commit(&winner));
+    assert!(!store.commit(&stale));
+    let held = store.versioned_park(ID);
+    assert_eq!(held.state.at_ms, T0);
+    assert_eq!(held.status(), Status::InputRequired);
+    assert_eq!(held.answers().tree(), json!({"first":1,"second":2}));
+    assert_eq!(
+        held.remaining()
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        ["third"]
+    );
+
     parked.state.gen = u64::MAX;
     parked.raw = parked.state.bytes();
     let mut final_round = Recorder::default();
     assert!(matches!(
-        parked.progress(&mut final_round, &raw(json!({"first":1,"second":2})), T0),
+        parked.progress(
+            &mut final_round,
+            &raw(json!({"first":1,"second":2,"third":3})),
+            T0
+        ),
         Ok(Progress::Unavailable)
     ));
     assert!(final_round.0.is_empty());
@@ -649,7 +700,11 @@ fn versioned_progress_advances_at_equal_wall_time_and_stops_at_the_last_generati
     parked.raw = parked.state.bytes();
     assert!(parked.prepare_legacy([9; 16], None));
     assert!(matches!(
-        parked.progress(&mut final_round, &raw(json!({"first":1,"second":2})), T0),
+        parked.progress(
+            &mut final_round,
+            &raw(json!({"first":1,"second":2,"third":3})),
+            T0
+        ),
         Ok(Progress::Unavailable)
     ));
     assert!(final_round.0.is_empty());
@@ -738,8 +793,9 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
         roots_epoch: Some(19),
         issued_epoch: None,
     };
+    let requests = relay_requests();
     let mut park = Park::relayed(
-        &raw(json!({"inputRequests":{"q":{"method":"elicitation/create","params":{}}}})),
+        &raw(json!({"inputRequests": &requests})),
         state.into(),
         raw(json!({"name":"read","arguments":{"places":[]}})),
         "args".into(),
@@ -747,7 +803,7 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
     );
     park.inputs = Some(inputs);
     let ask = raw(
-        json!({"p":"alice","m":"tools/call","c":"read","d":"args","g":0,"r":0,"n":"nonce","i":1,"t":TASK_RELAY_TTL_SECS,"e":19,"k":[],"u":{"m":"fs","r":1,"a":{"places":[]}}}),
+        json!({"p":"alice","m":"tools/call","c":"read","d":"args","g":0,"r":0,"n":"nonce","i": T0 / 1000,"t":TASK_RELAY_TTL_SECS,"e":19,"k":[],"u":{"m":"fs","r":1,"a":{"places":[]}}}),
     );
     let mut historical = ask.tree();
     historical["u"]["c"] = json!({"g":1,"w":"3.2","i":[["q",7]],"h":"old-work"});
@@ -762,7 +818,7 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
             digest: "test".into(),
         },
     );
-    let mut next = task.parked(T0, park, bundle).unwrap();
+    let next = task.parked(T0, park, bundle).unwrap();
     let mint = crate::session::Minted {
         expires_at: 1 + TASK_RELAY_TTL_SECS,
         id: state.into(),
@@ -778,15 +834,53 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
     assert!(parked
         .0
         .contains(&Op::Put(key.clone(), mint.value.clone(), mint.ttl)));
-    assert!(next.confirm_ask(mint.value.clone()));
-    let mut progress = Recorder::default();
+    let mut store = Store::default();
+    store.advance_to(T0);
+    let mut start = Recorder::default();
+    task.publish_start(&mut start, None).unwrap();
+    assert!(store.commit(&start.0));
+    store
+        .records
+        .insert(crate::roots::KEY.into(), epoch.epoch.to_le_bytes().to_vec());
+    assert!(store.commit(&parked.0));
+
+    let mut held = store.versioned_park(ID);
+    assert_eq!(held.detailed().tree()["inputRequests"], requests);
+    assert!(held.confirm_ask(store.records[&key].clone()));
+    let mut first = Recorder::default();
     assert!(matches!(
-        next.progress(&mut progress, &raw(json!({"q":true})), T0),
-        Ok(Progress::Resume { .. })
+        held.progress(&mut first, &raw(json!({"draft":{"x":1}})), T0),
+        Ok(Progress::Partial)
     ));
+    assert!(store.commit(&first.0));
+    let mut held = store.versioned_park(ID);
+    assert_eq!(
+        held.detailed().tree()["inputRequests"],
+        json!({"ok": &requests["ok"]})
+    );
+    assert!(held.confirm_ask(store.records[&key].clone()));
+    let mut progress = Recorder::default();
+    let Progress::Resume { local, park, relay } = held
+        .progress(&mut progress, &raw(json!({"ok":{"action":"accept"}})), T0)
+        .unwrap()
+    else {
+        panic!("the last outstanding answer resumes the bound relay");
+    };
     assert!(progress
         .0
         .contains(&Op::Pred(key, Pred::Equals(mint.value))));
+    assert!(store.commit(&progress.0));
+    assert_eq!(local.status(), Status::Working);
+    assert!(local.answers().is_empty());
+    assert_eq!(
+        relay.tree(),
+        json!({"draft":{"x":1}, "ok":{"action":"accept"}})
+    );
+    assert_eq!(park.relay.expect("relay").state, state);
+    assert_eq!(
+        park.params.tree(),
+        json!({"name":"read","arguments":{"places":[]}})
+    );
 }
 
 /// The CreateTaskResult is FLAT and carries none of the DetailedTask-only members.
@@ -1090,74 +1184,41 @@ fn the_run_digest_names_the_call() {
     );
 }
 
-/// A task parked on its UPSTREAM's ask: its requests verbatim, one answer per key, and the retry only once
-/// every key is answered; the answers are never arguments.
-#[test]
-fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
-    let mut store = Store::default();
-    let task = started(&mut store, true);
-    let requests: Map = busbar_contract::json::from_value(&json!({
+fn relay_requests() -> Value {
+    json!({
         "draft": {"method": "sampling/createMessage", "params": {"maxTokens": 9}},
         "ok": {"method": "elicitation/create", "params": {"message": "sure?"}},
-    }))
-    .expect("map");
+    })
+}
+
+#[test]
+fn a_historical_unbound_relay_is_readable_but_cannot_be_migrated_for_continuation() {
+    let mut store = Store::default();
+    let working = started(&mut store, true);
+    let requests = relay_requests();
     let doc = Park::relayed(
-        &raw(json!({ "inputRequests": requests })),
-        "sealed".into(),
-        raw(json!({ "name": "fs_x" })),
+        &raw(json!({"inputRequests": &requests})),
+        "v2.AAAAAAAAAAAAAAAAAAAAAA".into(),
+        raw(json!({"name":"fs_x"})),
         "sent".into(),
         None,
     );
-    store.put_all(doc.records(ID, 1).expect("kept"));
+    store.put_all(doc.records(ID, 1).expect("historical park"));
     assert!(store.commit(&transition_ops(
         ID,
-        &task.raw,
-        task.state.moved(Status::InputRequired, T0 + 5)
+        &working.raw,
+        working.state.moved(Status::InputRequired, T0 + 5)
     )));
-    let task = store.read(ID).expect("task");
-    assert_eq!(
-        task.detailed().tree()["inputRequests"],
-        task.detailed().tree()["inputRequests"]
+    let mut held = store.read(ID).expect("historical task");
+    assert_eq!(held.detailed().tree()["inputRequests"], requests);
+    let ask = raw(
+        json!({"p":"alice","m":"tools/call","c":"fs_x","d":"sent","g":0,"r":0,"n":"nonce","i": T0 / 1000,"t":TASK_RELAY_TTL_SECS,"k":[],"u":{"m":"fs","r":1,"a":{}}}),
     );
-    assert_eq!(
-        task.detailed().tree()["inputRequests"]
-            .as_object()
-            .map(Map::len),
-        Some(2)
-    );
-
-    let first: Map =
-        busbar_contract::json::from_value(&json!({ "draft": { "x": 1 } })).expect("map");
-    let Planned::Commit { ops, next } = plan_update(&task, &first, T0 + 6) else {
-        panic!("an answer to a held ask commits");
-    };
-    assert_eq!(next, Next::Parked, "one key is still unanswered");
-    assert!(store.commit(&ops));
-    let task = store.read(ID).expect("task");
-    assert_eq!(task.status(), Status::InputRequired);
-    let second: Map =
-        busbar_contract::json::from_value(&json!({ "ok": { "action": "accept" } })).expect("map");
-    let Planned::Commit {
-        ops,
-        next: Next::Continue { park, .. },
-    } = plan_update(&task, &second, T0 + 7)
-    else {
-        panic!("the last key resumes the task");
-    };
-    assert!(store.commit(&ops));
-    let task = store.read(ID).expect("task");
-    assert_eq!(task.status(), Status::Working);
-    assert!(
-        task.answers().is_empty(),
-        "an upstream's answers are never arguments"
-    );
-    assert_eq!(task.relay_answers().get("draft"), Some(json!({ "x": 1 })));
-    assert_eq!(
-        task.relay_answers().get("ok"),
-        Some(json!({ "action": "accept" }))
-    );
-    assert_eq!(park.relay.expect("relayed").state, "sealed");
-    assert_eq!(park.params.tree(), json!({ "name": "fs_x" }));
+    let permit = RelayPermit::from_ask(ask.as_bytes()).expect("valid live relay record");
+    let mut bound = doc;
+    bound.operator = Some(operator_binding());
+    assert!(ParkBundle::encode(&bound, Some(permit)).is_some());
+    assert!(!held.prepare_legacy([9; 16], Some(ask.into_bytes())));
 }
 
 /// A shorter document staged over a longer one leaves a mixed park until all slots agree.
