@@ -201,3 +201,14 @@ fn a_reconnection_is_replayed_what_followed_its_last_event_in_order() {
     let replay = replayed(hits, &prefix, 6);
     assert!(replay.eq([b"seven".as_slice(), b"nine".as_slice()]));
 }
+
+#[test]
+fn a_long_subscribed_uri_has_a_routable_member_scoped_key() {
+    let uri = format!("file:///{}", "a".repeat(240));
+    let watchable = BTreeMap::from([(uri.as_str(), Some("fs"))]);
+    let tick = held().step(1, &subs(&[&uri]), &watchable, &Standing::Live);
+    assert_eq!(tick.register, vec![signal_key("fs", &uri)]);
+    assert!(tick.register[0].len() <= 128);
+    assert_ne!(tick.register[0], signal_key("other", &uri));
+    assert_ne!(tick.register[0], signal_key("fs", &format!("{uri}b")));
+}

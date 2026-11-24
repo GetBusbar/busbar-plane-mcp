@@ -3983,6 +3983,14 @@ mod channel_record_tests {
     use busbar_plugin_abi::records::Reply;
 
     #[test]
+    fn oversized_decimal_retry_delay_saturates() {
+        let mut head = Reply::new();
+        head.put_pair(generic::PAIR, "Retry-After", b"18446744073709551616")
+            .unwrap();
+        assert_eq!(read_head(head.as_bytes()).2, u64::MAX);
+    }
+
+    #[test]
     fn selected_callback_matches_the_retained_request_before_emitting() {
         let mut section = crate::tools_config::ToolsCfg::default();
         let def: McpServerDefCfg = json::parse_str(

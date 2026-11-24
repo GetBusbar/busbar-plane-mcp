@@ -1442,6 +1442,7 @@ fn assert_core_refusal(told: &Told, status: u16) {
     assert_eq!(told.status, Some(status), "core's status is the client's");
     let answer: Value =
         busbar_contract::json::parse(&told.body).expect("the refusal is one JSON-RPC object");
+    assert_eq!(answer.get("id"), Some(&json!(1)), "{answer}");
     let error = answer.get("error").expect("the answer has an error member");
     assert!(answer.get("result").is_none(), "no result member: {answer}");
     assert_eq!(error.get("code"), Some(&json!(-32000)), "{answer}");
