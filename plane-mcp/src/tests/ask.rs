@@ -637,3 +637,46 @@ fn a_minted_state_is_the_stored_records_bytes() {
     assert_eq!(state.roots_epoch, Some(0));
     assert_eq!(busbar_contract::json::to_string(&state).unwrap(), written);
 }
+
+/// A prompt retry can advertise additional capabilities without changing the question it answers.
+#[test]
+fn prompt_retry_answers_the_questions_actually_issued() {
+    let rounds = vec![round(&[
+        ("ok", crate::tools_config::ASK_ELICITATION),
+        ("roots", crate::tools_config::ASK_ROOTS),
+    ])];
+    let mut seal = Plain::default();
+    let bind = Bind {
+        method: "prompts/get",
+        ..bind("k")
+    };
+    let AskDecision::Ask { request_state, .. } = decide(
+        &rounds,
+        3,
+        &caps(),
+        Retry::default(),
+        bind,
+        "d",
+        Some(&mut seal),
+    ) else {
+        panic!("issued the supported prompt question")
+    };
+    let responses = Raw::of(&json!({"ok": {"answer": "yes"}}));
+    let expanded = Raw::of(&json!({"elicitation": {}, "roots": {}}));
+    let decision = decide(
+        &rounds,
+        3,
+        &expanded,
+        Retry {
+            state: Some(&request_state),
+            responses: Some(&responses),
+        },
+        bind,
+        "d",
+        Some(&mut seal),
+    );
+    let AskDecision::Answered(answers) = decision else {
+        panic!("the issued prompt question was answered: {decision:?}")
+    };
+    assert_eq!(answers.to_value(), responses.to_value());
+}
