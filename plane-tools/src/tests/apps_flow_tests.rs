@@ -249,7 +249,7 @@ fn two_public_tools_sharing_a_resource_get_independent_current_mappings() {
     ] {
         let mappings = std::cell::RefCell::new(Vec::new());
         let project = |tool: &crate::catalogue::ToolEntry| {
-            list_projection(tool, cfg, caller, &mut mappings.borrow_mut())
+            crate::apps_flow::list_projection(tool, cfg, caller, &mut mappings.borrow_mut())
         };
         let actual = catalogue
             .list_reply(

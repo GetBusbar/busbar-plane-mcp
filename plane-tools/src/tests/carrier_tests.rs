@@ -181,14 +181,22 @@ fn an_answer_at_the_deadline_releases_the_fallback_once() {
     let deadline = issued + ASK_TIMEOUT_NS;
 
     assert_eq!(
-        carriers.replied(2, line::reply(&answer).expect("an answer"), deadline),
+        carriers.replied(
+            2,
+            line::reply(crate::registry::Revision::R2026_07_28, &answer).expect("an answer"),
+            deadline,
+        ),
         Live::Fallback(fallback()),
     );
     assert!(carriers
         .tick(deadline, &catalogue(1, SECTION), &|_| false)
         .is_empty());
     assert_eq!(
-        carriers.replied(2, line::reply(&answer).expect("an answer"), deadline),
+        carriers.replied(
+            2,
+            line::reply(crate::registry::Revision::R2026_07_28, &answer).expect("an answer"),
+            deadline,
+        ),
         Live::Nothing,
     );
 }

@@ -190,7 +190,7 @@ fn an_initialize_event_is_used_when_a_notification_follows_it() {
         raw,
         sse: true,
     };
-    let (mut ladder, _) = Ladder::start(template(), refused());
+    let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
     let Next::Send(note) = ladder.initialized(&answer, Some(SESSION)) else {
         panic!("the initialize response carries a supported revision");
     };
@@ -237,7 +237,7 @@ fn refused_or_missing_notification_acknowledgements_never_send_the_call_or_keep_
         (404, &[]),
         (500, &[]),
     ] {
-        let (ladder, _) = Ladder::start(template(), refused());
+        let (ladder, _) = Ladder::start(template(), refused()).unwrap();
         let mut ladder = ladder.keeping();
         assert!(matches!(
             ladder.initialized(&offer("2025-11-25"), Some(SESSION)),
@@ -301,7 +301,7 @@ fn a_member_that_cannot_be_spoken_to_leaves_the_stateless_answer_the_calls() {
 #[test]
 fn a_terminal_initialize_http_failure_keeps_its_status() {
     for status in [401, 429, 503] {
-        let (mut ladder, _) = Ladder::start(template(), refused());
+        let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
         let answer = Answer {
             status,
             ..offer("2025-11-25")
@@ -412,7 +412,7 @@ fn a_kept_record_reads_back_only_as_written() {
     let max = KEPT_RECORD_MAX - revision.wire().len() - 1;
     for len in [256, 257, max] {
         let session = "s".repeat(len);
-        let (ladder, _) = Ladder::start(template(), refused());
+        let (ladder, _) = Ladder::start(template(), refused()).unwrap();
         let mut ladder = ladder.keeping();
         assert!(matches!(
             ladder.initialized(&offer(revision.wire()), Some(&session)),
@@ -427,7 +427,7 @@ fn a_kept_record_reads_back_only_as_written() {
     }
     let large = "s".repeat(max + 1);
     assert!(kept_of(&kept_value(revision, &large)).is_none());
-    let (ladder, _) = Ladder::start(template(), refused());
+    let (ladder, _) = Ladder::start(template(), refused()).unwrap();
     let mut ladder = ladder.keeping();
     let Next::Send(close) = ladder.initialized(&offer(revision.wire()), Some(&large)) else {
         panic!("close the session whose record exceeds the host bound");

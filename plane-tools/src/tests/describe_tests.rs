@@ -12,6 +12,19 @@ use std::collections::BTreeSet;
 
 /// The repo's catalog, as written.
 const CATALOG: &str = include_str!("../../../docs/diagnostics.json");
+/// The WHO_* word core's load rules judge a stated caller class under (busbar-plugin-abi vocab.rs
+/// `route1::judged_who`, private since the engine stopped exporting `caller_mask`).
+fn judged_who(class: u32, flags: u32) -> u32 {
+    if class == plane::CALLER_ANYONE {
+        route1::WHO_OPTIONAL
+    } else if class == plane::CALLER_PUBLIC {
+        route1::WHO_PUBLIC
+    } else if flags & plane::ROUTE_ADMIN != 0 {
+        route1::WHO_OPERATOR
+    } else {
+        route1::WHO_PRINCIPAL
+    }
+}
 
 fn catalog() -> Vec<busbar_contract::json::Value> {
     busbar_contract::json::parse_str(CATALOG).expect("docs/diagnostics.json is a JSON array")
@@ -87,7 +100,7 @@ fn every_route_states_the_caller_class_its_old_word_meant() {
         };
         assert_eq!(route.caller, class, "{}", route.path);
         assert_eq!(
-            route1::caller_mask(route.caller, route.flags),
+            judged_who(route.caller, route.flags),
             word,
             "{}",
             route.path
@@ -122,7 +135,7 @@ fn the_admin_routes_are_the_trust_verbs_and_operator_only() {
         assert_eq!(r.flags, plane::ROUTE_ADMIN);
         assert_eq!(r.caller, plane::CALLER_HOLDER, "{}", r.path);
         assert_eq!(
-            route1::caller_mask(r.caller, r.flags),
+            judged_who(r.caller, r.flags),
             route1::WHO_OPERATOR,
             "a holder on an admin route is an operator: {}",
             r.path
