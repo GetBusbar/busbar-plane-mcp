@@ -2186,8 +2186,8 @@ fn initialize_with_caps(
     answered
 }
 
-/// An `initialize` naming a revision the plane implements is answered with that revision; one naming a
-/// revision it does not (`2025-03-26`) is answered with the latest it does, and each answer is an instance of
+/// An endpoint `initialize` naming a Streamable HTTP revision is answered with that revision;
+/// the 2024 transport is covered on its announced message address above. A request naming a revision it does not (`2025-03-26`) is answered with the latest it does, and each answer is an instance of
 /// the answered revision's `InitializeResult`.
 #[test]
 fn vendor_spec_m4_initialize_is_answered_with_a_revision_the_plane_supports() {
@@ -2205,7 +2205,7 @@ fn vendor_spec_m4_initialize_is_answered_with_a_revision_the_plane_supports() {
     );
     let mut core = Core::new();
     let node = core.node();
-    for requested in ["2024-11-05", "2025-06-18", "2025-11-25"] {
+    for requested in ["2025-06-18", "2025-11-25"] {
         let answer = initialize_with_caps(&mut core, &node, requested, json!({})).json();
         assert_eq!(answer["result"]["protocolVersion"], requested, "{answer}");
         conforms(requested, "InitializeResult", &answer, &["result"]);
