@@ -1291,7 +1291,7 @@ fn c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_j
     flight.attach(&mut core, 3);
     flight.child(
         &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"child","version":"1"}}}"#,
     );
     let (_, call) = flight.told.sent.last().expect("the call is written");
     let call: Value = busbar_contract::json::parse(call).expect("the call is JSON");

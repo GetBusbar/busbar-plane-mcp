@@ -1194,7 +1194,7 @@ fn stdio_call_with(core: &mut Core, node: &Arc<dyn PlanePort>, capabilities: Val
     );
     flight.child(
         core,
-        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"child","version":"1"}}}"#,
     );
     let call = String::from_utf8_lossy(&flight.told.sent.last().expect("the call").1).into_owned();
     assert!(
@@ -2038,7 +2038,7 @@ fn progress_g_a_stdio_member_s_progress_reaches_the_caller() {
     flight.attach(&mut core, 3);
     flight.child(
         &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"child","version":"1"}}}"#,
     );
     let first = flight.child_step(&mut core, progress_json("\"busbar-3.1\"", 50).as_bytes());
     assert_eq!(first.status, Some(200));
