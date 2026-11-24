@@ -229,7 +229,7 @@ fn session_lowering_preserves_call_data_and_refuses_unrepresentable_input() {
 }
 
 #[test]
-fn scoped_capabilities_cover_native_asks_and_the_apps_profile() {
+fn session_offers_only_the_apps_profile_and_stateless_requests_offer_admitted_inputs() {
     let mime = crate::apps::MIME;
     let declaration =
         Raw::of(&json!({"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":[mime]}}}));
@@ -250,18 +250,12 @@ fn scoped_capabilities_cover_native_asks_and_the_apps_profile() {
     ));
     assert_eq!(
         init["params"]["capabilities"],
-        json!({"roots":{}, "sampling":{"context":{},"tools":{}}, "extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":[mime]}}})
+        json!({"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":[mime]}}})
     );
-    let other = greeting::capabilities(
-        &Raw::of(&json!({"roots":{}, "sampling":{}})),
-        grants,
-        &apps,
-        crate::ladder::ASKED,
-    );
-    assert_ne!(
-        greeting::receipt(crate::ladder::ASKED, &caps, TOOLS),
-        greeting::receipt(crate::ladder::ASKED, &other, TOOLS)
-    );
+    let caps = greeting::capabilities(&source, grants, &apps, Revision::R2026_07_28);
+    assert_eq!(caps.at("/roots"), Some(Raw::empty_object()));
+    assert!(caps.has("/sampling/tools") && caps.has("/sampling/context"));
+    assert!(!caps.has("/roots/listChanged"));
 }
 
 #[test]
@@ -297,7 +291,7 @@ fn silent_greeting_observes_one_monotonic_deadline_and_caps_the_runner_wake() {
 }
 
 #[test]
-fn negotiated_submodes_apply_to_native_and_in_band_asks() {
+fn negotiated_submodes_apply_to_in_band_asks() {
     let grants = crate::client::jsonrpc::AdvertisedCaps {
         roots: true,
         sampling: true,
@@ -330,32 +324,4 @@ fn negotiated_submodes_apply_to_native_and_in_band_asks() {
             allowed
         );
     }
-}
-
-#[test]
-fn a_redeemed_handover_uses_the_continuation_rpc_id() {
-    for body in [
-        br#"{"jsonrpc":"2.0","id":17,"result":{"requestState":"next"}}"#.as_slice(),
-        br#"{"jsonrpc":"2.0","id":17,"error":{"code":-32000,"message":"closed"}}"#.as_slice(),
-    ] {
-        let old_id = Raw::of(&17);
-        assert!(greeting::handoff_response(body, &old_id).is_some());
-        let id = Raw::of(&"continuation");
-        let rebound = greeting::handoff_response(body, &id).unwrap();
-        assert!(greeting::strict_answer(&rebound, &id).is_some());
-        let old = crate::codec::wire_json::parse(body).unwrap();
-        let current = crate::codec::wire_json::parse(&rebound).unwrap();
-        assert_eq!(old["result"], current["result"]);
-        assert_eq!(old["error"], current["error"]);
-    }
-}
-
-#[test]
-fn native_issuance_uses_only_whole_seconds_remaining_on_its_original_owner() {
-    let mut call = super::Call::new(false, String::new());
-    call.owner_deadline_ns = 310_000_000_000;
-    assert_eq!(call.owner_ttl(10_000_000_000), 300);
-    assert_eq!(call.owner_ttl(307_500_000_000), 2);
-    assert_eq!(call.owner_ttl(309_500_000_000), 0);
-    assert_eq!(call.owner_ttl(311_000_000_000), 0);
 }

@@ -224,6 +224,14 @@ pub(super) fn capabilities(
 ) -> Raw {
     use std::collections::BTreeMap;
     let mut caps = BTreeMap::new();
+    if let Some(extensions) = apps.extensions() {
+        caps.insert("extensions", extensions);
+    }
+    // Only the stateless dialect returns interactive asks in-band. A session would
+    // use standalone requests that require a transfer of the original child owner.
+    if revision.has_sessions() {
+        return Raw::of(&caps);
+    }
     let object = |path: &str| {
         source
             .at(path)
@@ -239,44 +247,35 @@ pub(super) fn capabilities(
         Raw::of(&selected)
     };
     if grants.roots && object("/roots").is_some() {
-        // This plane accepts roots/list requests but does not notify the member of changes.
+        // The member can request roots in-band. Change notifications require a live session.
         caps.insert("roots", Raw::empty_object());
     }
     if grants.sampling && object("/sampling").is_some() {
         caps.insert(
             "sampling",
-            if revision >= Revision::R2025_11_25 {
-                subfields(&[
-                    ("context", "/sampling/context"),
-                    ("tools", "/sampling/tools"),
-                ])
-            } else {
-                Raw::empty_object()
-            },
+            subfields(&[
+                ("context", "/sampling/context"),
+                ("tools", "/sampling/tools"),
+            ]),
         );
     }
-    if grants.elicitation && revision >= Revision::R2025_06_18 {
+    if grants.elicitation {
         if let Some(elicitation) = object("/elicitation") {
-            let form = object("/elicitation/form").is_some();
-            let url = object("/elicitation/url").is_some();
-            let implicit_form = elicitation.as_bytes() == b"{}";
-            if revision >= Revision::R2025_11_25 && (form || url || implicit_form) {
+            if object("/elicitation/form").is_some()
+                || object("/elicitation/url").is_some()
+                || elicitation.as_bytes() == b"{}"
+            {
                 caps.insert(
                     "elicitation",
                     subfields(&[("form", "/elicitation/form"), ("url", "/elicitation/url")]),
                 );
-            } else if form || implicit_form {
-                caps.insert("elicitation", Raw::empty_object());
             }
         }
-    }
-    if let Some(extensions) = apps.extensions() {
-        caps.insert("extensions", extensions);
     }
     Raw::of(&caps)
 }
 
-/// Apply the same capability decision to native requests and each in-band input request.
+/// Check an in-band input request against the declaration on this admission.
 pub(super) fn allows(caps: &Raw, request: &[u8]) -> bool {
     use crate::codec::wire_json::{at, text};
     let Some(method) = at(request, "/method").and_then(|s| text(request, s)) else {
@@ -359,17 +358,6 @@ pub(super) fn allows_result(caps: &Raw, result: &Raw) -> bool {
                     .is_some_and(|request| allows(caps, request))
             })
     })
-}
-
-/// The caller-scoped handover was read using the exchange and single-use state that were redeemed.
-/// Preserve the complete result or error, including any newly issued state, under this caller's id.
-pub(super) fn handoff_response(body: &[u8], id: &Raw) -> Option<Vec<u8>> {
-    let span = crate::codec::wire_json::at(body, "/id")?;
-    let previous = crate::codec::wire_json::raw_at(body, span)?;
-    strict_answer(body, &previous)?;
-    let mut response = body.to_vec();
-    response.splice(span.start..span.end, id.as_bytes().iter().copied());
-    Some(response)
 }
 
 /// Replace just the declaration in a builder-written modern request, retaining opaque arguments.

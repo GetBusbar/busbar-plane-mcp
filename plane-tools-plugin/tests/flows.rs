@@ -1771,7 +1771,11 @@ fn modern_child_listing(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
         json!({}),
         json!({"sampling":{"tools":{}}}),
     );
-    let mut flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
+    let flight = Flight::open(core, node, "alice", ROUTE_MCP, 0, &body);
+    greet_modern_child(core, flight)
+}
+
+fn greet_modern_child(core: &mut Core, mut flight: Flight) -> Flight {
     flight.channel(core);
     flight.attach(core, 3);
     flight.child(
@@ -1822,39 +1826,68 @@ fn modern_child_listing(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
 }
 
 #[test]
-fn mixed_native_and_in_band_rounds_charge_the_same_cap_and_release_the_owner() {
-    for cap in [2, 3] {
-        let mut core = Core::new();
-        everyone(&mut core, "alice");
-        let mut config: Value = busbar_contract::json::parse(CONFIG).unwrap();
-        config["servers"]["kid"]["max_input_required_rounds"] = json!(cap);
-        let node = core.open("mixed", &busbar_contract::json::to_vec(&config).unwrap());
-        let listing = modern_child_listing(&mut core, &node);
-        let mut owner = answer_child_listing(&mut core, listing);
-        owner.child(&mut core, br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#);
-        assert!(owner.told.detached && !owner.told.finished);
-        let first = find_str(&owner.told.json(), "requestState").unwrap();
-        owner.child(&mut core, br#"{"jsonrpc":"2.0","id":"3.2","result":{"resultType":"input_required","inputRequests":{"next":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}},"requestState":"member-next"}}"#);
-        assert!(owner.told.finished);
-        let suffix = format!("/out/{first}");
-        let (_, packed) = core
-            .records
-            .iter()
-            .find(|((who, key), _)| who == "alice" && key.ends_with(suffix.as_bytes()))
-            .unwrap();
-        let delivered: Value = busbar_contract::json::parse(&packed[4..]).unwrap();
-        if cap == 2 {
-            assert_eq!(delivered["error"]["data"]["reason"], "ask_round_cap");
-        } else {
-            let next = find_str(&delivered, "requestState").unwrap();
-            let key = ("alice".to_owned(), format!("ask2/{next}").into_bytes());
-            let state: Value = busbar_contract::json::parse(&core.records[&key]).unwrap();
-            assert_eq!(state["u"]["r"], 3);
-            assert_eq!(state["u"]["s"], "member-next");
-            assert!(state["u"].get("c").is_none());
-        }
-        owner.end(&mut core);
+fn a_modern_member_can_request_in_band_input_after_a_refused_standalone_ask() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let node = core.node("modern");
+    let listing = modern_child_listing(&mut core, &node);
+    let mut owner = answer_child_listing(&mut core, listing);
+    owner.child(&mut core, br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#);
+    let reply: Value = busbar_contract::json::parse(&owner.told.sent.last().unwrap().1).unwrap();
+    assert_eq!(reply["id"], 7);
+    assert_eq!(
+        reply["error"]["data"]["reason"],
+        "child_continuation_unavailable"
+    );
+    assert!(owner.told.status.is_none() && !owner.told.detached && !owner.told.finished);
+    owner.child(&mut core, br#"{"jsonrpc":"2.0","id":"3.2","result":{"resultType":"input_required","inputRequests":{"next":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}},"requestState":"member-next"}}"#);
+    assert!(owner.told.finished);
+    let next = find_str(&owner.told.json(), "requestState").unwrap();
+    let key = ("alice".to_owned(), format!("ask2/{next}").into_bytes());
+    let state: Value = busbar_contract::json::parse(&core.records[&key]).unwrap();
+    assert_eq!(state["u"]["r"], 2);
+    assert_eq!(state["u"]["s"], "member-next");
+    assert!(state["u"].get("c").is_none());
+    let original = core.records[&key].clone();
+    let mut historical = state;
+    historical["u"]["c"] = json!({"g":1,"w":"3.2","i":[["next",7]],"h":"historical-owner"});
+    let legacy = busbar_contract::json::to_vec(&historical).unwrap();
+    core.records.insert(key.clone(), legacy.clone());
+    let retry = tools_call(
+        "kid_work",
+        json!({}),
+        json!({"requestState":next,"inputResponses":{"next":{"role":"assistant","content":{"type":"text","text":"answer"},"model":"sample"}}}),
+        json!({"sampling":{"tools":{}}}),
+    );
+    for (route, carrier) in [(ROUTE_MCP, 0), (ROUTE_LINE, 7)] {
+        let old = Flight::open(&mut core, &node, "alice", route, carrier, &retry);
+        assert!(!old.told.forward && old.told.channel.is_none() && old.told.sent.is_empty());
+        assert_eq!(
+            old.told.json()["error"]["data"]["reason"],
+            "child_continuation_unavailable"
+        );
+        assert_eq!(core.records[&key], legacy);
+        old.end(&mut core);
     }
+    core.records.insert(key.clone(), original);
+    let current = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &retry);
+    assert!(current.told.forward && !core.records.contains_key(&key));
+    let listed = greet_modern_child(&mut core, current);
+    let mut current = answer_child_listing(&mut core, listed);
+    let call: Value = busbar_contract::json::parse(&current.told.sent.last().unwrap().1).unwrap();
+    assert_eq!(call["method"], "tools/call");
+    assert_eq!(call["params"]["requestState"], "member-next");
+    assert_eq!(
+        call["params"]["inputResponses"]["next"]["content"]["text"],
+        "answer"
+    );
+    let done =
+        json!({"jsonrpc":"2.0","id":call["id"],"result":{"resultType":"complete","content":[]}});
+    current.child(&mut core, &busbar_contract::json::to_vec(&done).unwrap());
+    assert!(current.told.finished);
+    assert_eq!(current.told.json()["result"]["content"], json!([]));
+    current.end(&mut core);
+    owner.end(&mut core);
 }
 
 /// A served child receives the tool call after listing and trust verification.
@@ -1897,57 +1930,39 @@ fn native_child_write_failure_ends_an_ordinary_call_with_uncertain_completion() 
 }
 
 #[test]
-fn a_line_call_retains_its_original_child_when_a_native_ask_cannot_be_resumed() {
-    let mut core = Core::new();
-    everyone(&mut core, "alice");
-    let node = core.node("node-a");
-    let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling":{}}));
-    let line = Flight::open(&mut core, &node, "alice", ROUTE_LINE, 7, &body);
-    let listing = child_session_listing(&mut core, line);
-    let init: Value = busbar_contract::json::parse(&listing.told.sent[0].1).unwrap();
-    assert!(init["params"]["capabilities"].get("sampling").is_none());
-    let mut flight = answer_child_listing(&mut core, listing);
-    flight.child(&mut core, br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#);
-    let (flags, bytes) = flight.told.sent.last().unwrap();
-    let reply: Value = busbar_contract::json::parse(bytes).unwrap();
-    assert_eq!(*flags & p::MSG_ASK, 0);
-    assert_eq!(reply["id"], 7);
-    assert_eq!(
-        reply["error"]["data"]["reason"],
-        "child_continuation_unavailable"
-    );
-    assert!(!flight.told.detached && flight.told.emitted.is_empty());
-    flight.child(
-        &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.2","result":{"content":[]}}"#,
-    );
-    assert_eq!(flight.told.json()["result"]["content"], json!([]));
-    assert!(flight.told.finished);
-    flight.end(&mut core);
-}
-
-/// (b) a stdio member's `sampling/createMessage` while the call is outstanding reaches that call and does not
-/// complete it: the caller is answered `input_required` with the child's request and a requestState, and the
-/// session stays (DETACHed) for the caller's retry.
-#[test]
-fn c_mcp_channel_b_a_childs_sampling_ask_is_relayed_to_the_caller() {
-    let mut core = Core::new();
-    everyone(&mut core, "alice");
-    let node = core.node("node-a");
-    let mut flight = stdio_call(&mut core, &node);
-    flight.child(
-        &mut core,
-        br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":9}}"#,
-    );
-    assert_eq!(flight.told.status, Some(200));
-    let answer = flight.told.json();
-    assert_eq!(answer["result"]["resultType"], "input_required", "{answer}");
-    assert!(find_str(&answer, "requestState").is_some());
-    assert!(
-        flight.told.detached,
-        "the call waits for the caller's retry"
-    );
-    flight.end(&mut core);
+fn standalone_asks_receive_a_correlated_refusal_while_the_outer_tool_stays_open() {
+    for (route, carrier) in [(ROUTE_LINE, 7), (ROUTE_MCP, 0)] {
+        let mut core = Core::new();
+        everyone(&mut core, "alice");
+        let node = core.node("node-a");
+        let body = tools_call("kid_work", json!({}), json!({}), json!({"sampling":{}}));
+        let flight = Flight::open(&mut core, &node, "alice", route, carrier, &body);
+        let listing = child_session_listing(&mut core, flight);
+        let init: Value = busbar_contract::json::parse(&listing.told.sent[0].1).unwrap();
+        assert!(init["params"]["capabilities"].get("sampling").is_none());
+        let mut flight = answer_child_listing(&mut core, listing);
+        flight.child(&mut core, br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#);
+        let (flags, bytes) = flight.told.sent.last().unwrap();
+        let reply: Value = busbar_contract::json::parse(bytes).unwrap();
+        assert_eq!(*flags & p::MSG_ASK, 0);
+        assert_eq!(reply["id"], 7);
+        assert_eq!(
+            reply["error"]["data"]["reason"],
+            "child_continuation_unavailable"
+        );
+        assert!(!flight.told.detached && flight.told.emitted.is_empty());
+        flight.child(
+            &mut core,
+            br#"{"jsonrpc":"2.0","id":"3.2","result":{"content":[]}}"#,
+        );
+        assert_eq!(flight.told.json()["result"]["content"], json!([]));
+        assert!(flight.told.finished);
+        assert!(!core
+            .records
+            .keys()
+            .any(|(owner, key)| owner == "alice" && key.starts_with(b"ask2/")));
+        flight.end(&mut core);
+    }
 }
 
 #[test]
@@ -1965,6 +1980,14 @@ fn a_live_child_input_request_settles_its_task_once() {
     let mut flight = stdio_look(&mut core, &node, &body);
     let task = find_str(&flight.told.json(), "taskId").expect("task acknowledgement");
     flight.child(&mut core,br#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#);
+    let (flags, bytes) = flight.told.sent.last().unwrap();
+    let reply: Value = busbar_contract::json::parse(bytes).unwrap();
+    assert_eq!(*flags & p::MSG_ASK, 0);
+    assert_eq!(reply["id"], 7);
+    assert_eq!(
+        reply["error"]["data"]["reason"],
+        "child_continuation_unavailable"
+    );
     let told = flight.end(&mut core);
     assert!(told.finished);
     let get = message("tasks/get", json!({"taskId":task}), caps);
@@ -1977,6 +2000,58 @@ fn a_live_child_input_request_settles_its_task_once() {
         .keys()
         .any(|(owner, key)| owner == "alice"
             && (key.starts_with(b"ask/") || key.starts_with(b"ask2/"))));
+}
+
+#[test]
+fn a_modern_child_task_resumes_an_in_band_ask_on_a_new_tools_call() {
+    let mut core = Core::new();
+    everyone(&mut core, "alice");
+    let mut config: Value = busbar_contract::json::parse(CONFIG).unwrap();
+    config["servers"]["kid"]["tools_allow"]["work"]["task_support"] = json!("optional");
+    let node = core.open(
+        "task-modern",
+        &busbar_contract::json::to_vec(&config).unwrap(),
+    );
+    let caps = json!({"extensions":{TASKS:{}},"sampling":{"tools":{}}});
+    let body = tools_call("kid_work", json!({}), json!({}), caps.clone());
+    let flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
+    let listing = greet_modern_child(&mut core, flight);
+    let mut runner = answer_child_listing(&mut core, listing);
+    let task = find_str(&runner.told.json(), "taskId").expect("task acknowledgement");
+    runner.child(&mut core, br#"{"jsonrpc":"2.0","id":"3.2","result":{"resultType":"input_required","inputRequests":{"q":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}},"requestState":"task-member"}}"#);
+    assert!(runner.end(&mut core).finished);
+    let get = message("tasks/get", json!({"taskId":task}), caps.clone());
+    let parked = one(&mut core, &node, "alice", &get, None).json();
+    assert_eq!(parked["result"]["status"], "input_required");
+    assert_eq!(
+        parked["result"]["inputRequests"]["q"]["method"],
+        "sampling/createMessage"
+    );
+
+    let answer =
+        json!({"model":"sample","role":"assistant","content":{"type":"text","text":"answer"}});
+    let update = message(
+        "tasks/update",
+        json!({"taskId":task,"inputResponses":{"q":answer.clone()}}),
+        caps,
+    );
+    let flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &update);
+    let listing = greet_modern_child(&mut core, flight);
+    let mut runner = answer_child_listing(&mut core, listing);
+    let resumed: Value = busbar_contract::json::parse(&runner.told.sent.last().unwrap().1).unwrap();
+    assert_eq!(resumed["method"], "tools/call");
+    assert_eq!(resumed["params"]["requestState"], "task-member");
+    assert_eq!(resumed["params"]["inputResponses"]["q"], answer);
+    runner.child(
+        &mut core,
+        br#"{"jsonrpc":"2.0","id":"3.2","result":{"resultType":"complete","content":[]}}"#,
+    );
+    assert!(runner.end(&mut core).finished);
+    assert_eq!(
+        one(&mut core, &node, "alice", &get, None).json()["result"]["status"],
+        "completed"
+    );
+    assert_eq!(core.terminal_publications, 1);
 }
 
 /// (c) an ask the operator never granted (`roots/list`; `kid` is granted sampling only) is refused on the

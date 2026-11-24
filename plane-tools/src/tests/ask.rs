@@ -477,51 +477,36 @@ fn child_leg() -> UpstreamLeg {
     }
 }
 
-/// LAW 11, A STDIO CHILD'S OWN REQUESTS: busbar writes none of them, so a retry that
-/// leaves one unanswered is refused (`ask_unanswered`) BEFORE its state is spent, and the caller can
-/// still answer it; the complete retry is the relayed retry, carrying the child's leg, spent once.
-/// a forged state, and a spent one, are refused.
 #[test]
-fn a_childs_relayed_ask_is_answered_whole_by_the_caller_and_spent_once() {
-    let mut seal = Plain::default();
-    let leg = child_leg();
-    let state = relay_state(bind("k"), "d", leg.clone(), &mut seal).expect("sealed");
-    let partial = Raw::of(&json!({ "srv-1": { "action": "accept" } }));
-    let retry = Retry {
-        responses: Some(&partial),
-        state: Some(&state),
-    };
-    let AskDecision::Refuse(refused) =
-        decide(&[], 3, &caps(), retry, bind("k"), "d", Some(&mut seal))
-    else {
-        panic!("a partial answer is refused");
-    };
-    assert_eq!(refused.audit_reason(), "ask_unanswered");
-    assert!(matches!(&refused, AskRefusal::Unanswered { missing, .. } if missing == "9"));
-
-    let whole = Raw::of(&json!({ "srv-1": { "action": "accept" }, "9": { "roots": [] } }));
-    let retry = Retry {
-        responses: Some(&whole),
-        state: Some(&state),
-    };
-    assert_eq!(
-        decide(&[], 3, &caps(), retry, bind("k"), "d", Some(&mut seal)),
-        AskDecision::Relayed(leg, None)
-    );
-    assert_eq!(
-        decide(&[], 3, &caps(), retry, bind("k"), "d", Some(&mut seal)),
-        AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent)),
-        "a spent state is refused"
-    );
-    let forged = Retry {
-        responses: Some(&whole),
-        state: Some("forged"),
-    };
-    assert_eq!(
-        decide(&[], 3, &caps(), forged, bind("k"), "d", Some(&mut seal)),
-        AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent)),
-        "a forged state is explicitly rejected"
-    );
+fn historical_native_child_state_requires_its_original_owner_and_stays_unspent() {
+    for launch in [None, Some((11, 3))] {
+        let mut seal = Plain::default();
+        let mut leg = child_leg();
+        leg.child.as_mut().unwrap().launch = launch;
+        assert!(relay_state_for(bind("k"), "d", &leg, None, DEFAULT_TTL_SECS, &mut seal).is_none());
+        assert_eq!(seal.next, 0);
+        let state = seal
+            .mint(&AskStateRef {
+                upstream: Some(&leg),
+                ..AskStateRef::minted(bind("k"), "d", 0, "old", DEFAULT_TTL_SECS)
+            })
+            .unwrap();
+        let answers = Raw::of(&json!({"srv-1":{"action":"accept"}, "9":{"roots":[]}}));
+        let retry = Retry {
+            responses: Some(&answers),
+            state: Some(&state),
+        };
+        for (subject, why) in [
+            ("other", Rejected::WrongPrincipal),
+            ("k", Rejected::ChildContinuationUnavailable),
+        ] {
+            assert_eq!(
+                decide(&[], 3, &caps(), retry, bind(subject), "d", Some(&mut seal)),
+                AskDecision::Refuse(AskRefusal::StateRejected(why))
+            );
+        }
+        assert!(seal.spent.is_empty());
+    }
 }
 
 /// THE LAST ROUND'S ANSWER (BUSBAR-1.6.0 spec lines 379-390, the ask's gate; ask.rs's promise that a

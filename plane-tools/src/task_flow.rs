@@ -1288,11 +1288,9 @@ impl Mcp {
                 };
                 end_task(s, out, end)
             }
-            call::Settled::Relay {
-                result,
-                round,
-                child,
-            } => match self.relay_state(h, s, admitted, &result, round, child) {
+            call::Settled::Relay { result, round } => match self
+                .relay_state(h, s, admitted, &result, round)
+            {
                 Ok(state) => {
                     let operator = s.task.as_ref().and_then(|t| t.operator.clone());
                     let mut params = run_params(admitted, s.params.as_ref());

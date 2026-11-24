@@ -149,28 +149,17 @@ use it. Stdio refuses `cert_spki` and `mtls` because no TLS handshake authentica
 The host runs the command directly with the admitted arguments and a cleared environment,
 resolves only its admitted environment references, and applies the admitted working directory.
 
-The host supplies the first successful lease head only after it has observed a live program
-handle from a successful spawn under that same ticket and checked supplier grant. The plane
-requires one canonical `generation`, `program-instance`, and base64 `program-identity` field
-from that head before sending a greeting or observing tools. A governed call or child reply
-opens with the expected checked incarnation and generation; the host compares them against the
-current live program before flushing any request body. A replacement or respawn refuses that
-open instead of receiving bytes owed to the earlier child. The plane also validates the actual
-call lease head before accepting its response. The identity
-contains only the configured command path. The private grant binds arguments, environment,
-and working directory; no public recipe hash or secret fingerprint is emitted. Missing,
-duplicate, unsuccessful, noncanonical, mismatched, repeated, or retired receipts refuse the
-exchange. Program incarnations are nonzero and never reused within a live host process; changing the launch recipe creates
-a new incarnation, so greeting and request caches cannot reuse an earlier recipe's generation.
-A rooted child reply additionally requires the originating plane's locally owned live work handle;
-a durable work row or a sealed numeric pair cannot transfer child custody to a fresh plane or
-host process.
+The plane requests a serial, newline-delimited command channel for the selected member.
+Core binds that channel to the live request admission. Its attachment supplies a slot,
+a generation and greeting information. The plane negotiates MCP on the attachment and
+checks the tool's live listing and trust before dispatch. These checks establish which
+operation a response belongs to within that admission. The host retains authority over
+the command, and the operator controls the executable and its inputs.
 
-This authenticates the operator's configured launch under the host grant. It assumes the selected
-stdio carrier preserves the host's framing semantics. It does not attest executable bytes, an
-inode, signatures, script contents, or arbitrary malicious carrier payloads. Keep the executable
-and its inputs under the operator's control. Tool content still requires the usual observation
-and approval; a valid launch receipt grants no tool approval on its own.
+A standalone interactive request from the child receives a refusal under its own request
+ID. A later admission cannot resume the original command attachment. Busbar refuses old
+native continuation handles before redemption. A stateless child can return an in-band
+input request and receive the caller's answers in a subsequent `tools/call`.
 
 ## Input and resource limits
 

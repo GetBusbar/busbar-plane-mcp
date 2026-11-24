@@ -345,9 +345,7 @@ pub struct UpstreamLeg {
     /// The upstream rounds relayed so far: the next request is round `round`.
     #[serde(rename = "r")]
     pub round: u32,
-    /// A STDIO CHILD'S OWN REQUESTS, relayed: present only when the ask was the child's JSON-RPC
-    /// request read while its call was in flight (not an `input_required` result). The retry
-    /// answers each on the child's input under the child's own id, then reads on for the call.
+    /// Historical standalone child correlation. Its presence prevents redemption on a fresh admission.
     #[serde(rename = "c", default, skip_serializing_if = "Option::is_none")]
     pub child: Option<ChildLeg>,
     /// BUSBAR'S OWN ANSWERS the call went out with (its `ask_caller` rounds' keys, as merged into
@@ -357,16 +355,10 @@ pub struct UpstreamLeg {
     pub answers: Option<crate::raw::Raw>,
 }
 
-/// THE CHILD'S SIDE OF A RELAYED ASK (across separate HTTP arrivals the
-/// ask is correlated with `work.*`): the child generation that asked (an answer is never written to
-/// the next), the id of the call the child still owes an answer to, each `inputRequests` key the
-/// caller was handed with the child's own request id, and the reference of the work handle the
-/// exchange is correlated under.
+/// The original wire shape retained to recognize and refuse historical native continuations.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChildLeg {
     /// The checked host (member incarnation, child generation), sealed as correlation metadata.
-    /// Rooted reuse also requires the originating plane's local child-work custody; this pair
-    /// does not authorize transfer across plane or host restarts. Missing proof refuses reuse.
     #[serde(rename = "l", default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<(u64, u64)>,
     /// The generation of the child that asked.
@@ -398,6 +390,8 @@ pub enum Rejected {
     AlreadySpent,
     /// Sealed under a roots epoch the caller has since moved.
     StaleRoots,
+    /// The native child owner cannot be resumed by another admission.
+    ChildContinuationUnavailable,
     /// The store could not verify the records needed by the exchange.
     Unavailable,
 }
@@ -413,6 +407,7 @@ impl Rejected {
             Rejected::WrongGeneration => "state_wrong_generation",
             Rejected::AlreadySpent => "state_already_spent",
             Rejected::StaleRoots => "state_stale_roots",
+            Rejected::ChildContinuationUnavailable => crate::child::NO_OWNER,
             Rejected::Unavailable => "state_unavailable",
         }
     }
@@ -421,6 +416,7 @@ impl Rejected {
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Rejected::ChildContinuationUnavailable => f.write_str(crate::child::NO_OWNER_MESSAGE),
             Rejected::Unavailable => {
                 f.write_str("The server could not verify the records for this input exchange.")
             }
@@ -629,7 +625,8 @@ impl AskRefusal {
     }
 
     /// The refusal as the caller is answered: `400` `-32602` for refused state, `400` `-32021`
-    /// naming the capabilities for an undeclared one, `503` if the records are unavailable,
+    /// naming the capabilities for an undeclared one, `409` for an unsupported native continuation,
+    /// `503` if the records are unavailable,
     /// `403` `-32000` otherwise.
     #[must_use]
     pub fn refusal(
@@ -643,6 +640,9 @@ impl AskRefusal {
         let (status, code, data) = match self {
             AskRefusal::StateRejected(Rejected::Unavailable) => {
                 (503, crate::codec::CODE_INTERNAL, reason)
+            }
+            AskRefusal::StateRejected(Rejected::ChildContinuationUnavailable) => {
+                (409, crate::codec::CODE_REFUSED, reason)
             }
             AskRefusal::StateRejected(_) => (400, crate::codec::CODE_INVALID_PARAMS, reason),
             AskRefusal::NoDeclaredCapability { required, .. } => {
@@ -938,8 +938,12 @@ pub fn decide_digesting<'d>(
                 {
                     return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::StaleRoots));
                 }
-                if let Some(missing) = leg.child.as_ref().and_then(|c| unanswered(c, retry)) {
-                    return AskDecision::Refuse(AskRefusal::Unanswered { missing });
+                if leg.child.is_some() {
+                    // A sealed work key and generation do not confer the originating unit's
+                    // live command authority. Leave the state unspent for normal expiry.
+                    return AskDecision::Refuse(AskRefusal::StateRejected(
+                        Rejected::ChildContinuationUnavailable,
+                    ));
                 }
                 if !sealer.redeem(&opened.nonce, opened.expires_at(), bind.now) {
                     return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::AlreadySpent));
@@ -1185,47 +1189,6 @@ pub fn input_required_result(
     result_bytes(&json(id), &json(&result))
 }
 
-/// Whether the retry answers the child's request `key`.
-fn answered(retry: Retry<'_>, key: &str) -> bool {
-    retry
-        .responses
-        .is_some_and(|m| has_member(m.as_bytes(), key))
-}
-
-/// The keys of a child's requests the retry did not answer, joined; `None` when it answered all.
-fn unanswered(child: &ChildLeg, retry: Retry<'_>) -> Option<String> {
-    let missing = Missing {
-        child,
-        retry,
-        any: std::cell::Cell::new(false),
-    };
-    let joined = crate::cold::fmt(format_args!("{missing}"));
-    missing.any.get().then_some(joined)
-}
-
-/// A child's requests the retry did not answer, written `, `-separated in the order the child asked.
-struct Missing<'a> {
-    child: &'a ChildLeg,
-    retry: Retry<'a>,
-    /// Set when one was written.
-    any: std::cell::Cell<bool>,
-}
-
-impl std::fmt::Display for Missing<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (key, _) in &self.child.asks {
-            if answered(self.retry, key) {
-                continue;
-            }
-            if self.any.replace(true) {
-                f.write_str(", ")?;
-            }
-            f.write_str(key)?;
-        }
-        Ok(())
-    }
-}
-
 /// The items of an iterator, written `, `-separated.
 struct Joined<I>(I);
 
@@ -1257,6 +1220,9 @@ pub fn relay_state_for(
     ttl_secs: u64,
     seal: &mut dyn Seal,
 ) -> Option<String> {
+    if leg.child.is_some() {
+        return None;
+    }
     let nonce = seal.nonce()?;
     seal.mint(&AskStateRef {
         upstream: Some(leg),

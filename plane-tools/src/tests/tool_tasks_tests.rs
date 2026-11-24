@@ -749,6 +749,9 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
     let ask = raw(
         json!({"p":"alice","m":"tools/call","c":"read","d":"args","g":0,"r":0,"n":"nonce","i":1,"t":TASK_RELAY_TTL_SECS,"e":19,"k":[],"u":{"m":"fs","r":1,"a":{"places":[]}}}),
     );
+    let mut historical = ask.tree();
+    historical["u"]["c"] = json!({"g":1,"w":"3.2","i":[["q",7]],"h":"old-work"});
+    assert!(RelayPermit::from_ask(raw(historical).as_bytes()).is_none());
     let permit = RelayPermit::from_ask(ask.as_bytes()).unwrap();
     let bundle = ParkBundle::encode(&park, Some(permit)).unwrap();
     let task = Task::new(

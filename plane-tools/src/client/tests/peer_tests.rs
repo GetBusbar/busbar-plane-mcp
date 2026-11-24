@@ -160,12 +160,9 @@ fn the_three_authority_asks_are_denied_by_default_and_name_their_grant() {
     }
 }
 
-/// LAW 11: A GRANTED ASK IS THE CALLER'S, AND BUSBAR WRITES NOTHING IN ITS PLACE. The grant
-/// is a relay permission: held, the ask is relayed to busbar's caller and the child gets no
-/// reply from busbar at all (the caller's answer is written under the child's id); not
-/// held, the child is refused (`ask_ungranted`, the operator's policy).
+/// The grant check leaves an allowed request for its transport to judge.
 #[test]
-fn a_granted_ask_is_relayed_and_never_answered_by_busbar() {
+fn granted_asks_need_a_separate_transport_decision() {
     let all = ServerRequestGrants {
         sampling: true,
         elicitation: true,
@@ -184,7 +181,7 @@ fn a_granted_ask_is_relayed_and_never_answered_by_busbar() {
         assert_eq!(
             answer(&raw_id(busbar_contract::json::json!(1)), verb, &all, "fs"),
             None,
-            "busbar answers a granted `{}` ask with nothing: the caller does",
+            "the grant check defers `{}` to its transport",
             ask.key()
         );
         assert!(

@@ -39,8 +39,7 @@ use serde::Serialize;
 
 use crate::tool_arrival::Refusal;
 use crate::tools_config::{
-    McpServerDefCfg, SamplingBoundsCfg, ServerTransport, TaskSupport, ToolsCfg,
-    DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
+    McpServerDefCfg, SamplingBoundsCfg, TaskSupport, ToolsCfg, DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
 };
 use busbar_contract::vocab;
 use busbar_plugin_abi::fail::{fact, refused};
@@ -288,9 +287,6 @@ pub struct RelayedRetry {
     pub round: u32,
     /// `{inputResponses, requestState}`, the caller's answers and the upstream's state verbatim, as written.
     pub continuation: crate::raw::Raw,
-    /// A stdio child's own requests the caller answered: each answer goes back to the child under
-    /// its request id, and the call the child still owes is read on ([`crate::ask::ChildLeg`]).
-    pub child: Option<crate::ask::ChildLeg>,
 }
 
 /// What [`admit`] decided.
@@ -799,7 +795,6 @@ pub fn admit_trusted<'a>(
                 member: leg.member,
                 round: leg.round,
                 continuation: Raw::of(&continuation),
-                child: leg.child,
             }));
         }
         crate::ask::AskDecision::Refuse(refusal) => {
@@ -1805,9 +1800,6 @@ pub enum Settled {
         result: Raw,
         /// The upstream round it asked on.
         round: u32,
-        /// A stdio child's own requests, when that is what asked: `result` is then their
-        /// `inputRequests`, each verbatim ([`crate::tool_program::relayed_asks`]).
-        child: Option<crate::ask::ChildLeg>,
     },
 }
 
@@ -2032,13 +2024,11 @@ fn judge_ask(
     Ok(Settled::Relay {
         result: payload,
         round,
-        child: None,
     })
 }
 
-/// Bound a redeemed HTTP reply before dispatch, measuring its already serialised continuation.
-/// Stdio measures the child response frames when they are ready to write.
-pub(crate) fn judge_http_continuation(admission: Admission, section: &ToolsCfg) -> Admission {
+/// Bound the in-band answers and member state before dispatch on either transport.
+pub(crate) fn judge_continuation(admission: Admission, section: &ToolsCfg) -> Admission {
     let Admission::Go(admitted) = admission else {
         return admission;
     };
@@ -2047,12 +2037,6 @@ pub(crate) fn judge_http_continuation(admission: Admission, section: &ToolsCfg) 
     };
     let server = &*admitted.entry.server;
     let def = section.servers.get(server);
-    if def
-        .and_then(|def| def.transport)
-        .is_some_and(ServerTransport::spawns_child)
-    {
-        return Admission::Go(admitted);
-    }
     let bounds = def.map(|def| def.sampling_bounds).unwrap_or_default();
     match judge_input_response(server, &bounds, relay.continuation.as_bytes().len()) {
         Ok(()) => Admission::Go(admitted),
@@ -2082,10 +2066,8 @@ pub fn judge_input_response(
     Ok(())
 }
 
-/// The one judgement of a relayed ask's size, shared by the http path
-/// ([`judge_ask`]) and the stdio relay (the door's child-ask judgement): every request (its bytes,
-/// as the facade writes it) whose `method` is `sampling/createMessage` is measured against the
-/// server's `sampling_bounds`, and the first bound it exceeds is returned as a named refusal.
+/// Check each sampling request against the member's bounds. Both in-band input and unsolicited
+/// standalone requests receive the first applicable bound refusal.
 pub fn judge_sampling_bounds<'a>(
     server: &str,
     bounds: &SamplingBoundsCfg,
