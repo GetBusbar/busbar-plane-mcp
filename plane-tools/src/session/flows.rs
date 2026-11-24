@@ -259,7 +259,10 @@ impl Mcp {
                 .filter(|(name, _)| name == "accept")
                 .map(|(_, value)| value.as_str()),
             call.field(crate::adapt::H_SESSION_ID),
-            call.field(crate::codec::H_PROTOCOL_VERSION),
+            call.fields
+                .iter()
+                .filter(|(name, _)| name == crate::codec::H_PROTOCOL_VERSION)
+                .map(|(_, value)| value.as_str()),
             value.as_ref(),
         );
         match arrival {

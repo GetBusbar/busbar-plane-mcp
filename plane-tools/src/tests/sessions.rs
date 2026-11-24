@@ -64,6 +64,20 @@ fn endpoint_handshakes_require_lifecycle_fields_and_negotiate_an_endpoint_revisi
         arrive("POST", "", None, None, Some("unknown"), Some(&body)),
         Arrival::Rejected(Refusal { status: 400, .. })
     ));
+    let notice = json!({"jsonrpc":"2.0","method":"initialize","params":{}});
+    for message in [&body, &notice] {
+        assert!(matches!(
+            arrive(
+                "POST",
+                "",
+                None,
+                None,
+                ["2025-11-25", "unknown"],
+                Some(message)
+            ),
+            Arrival::Rejected(Refusal { status: 400, .. })
+        ));
+    }
     for (container, field) in [
         ("params", "protocolVersion"),
         ("params", "capabilities"),

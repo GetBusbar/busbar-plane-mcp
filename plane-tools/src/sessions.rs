@@ -339,9 +339,12 @@ pub(crate) fn arrive<'a>(
     query: &str,
     accept: impl IntoIterator<Item = &'a str>,
     session: Option<&str>,
-    version: Option<&str>,
+    versions: impl IntoIterator<Item = &'a str>,
     body: Option<&Value>,
 ) -> Arrival {
+    let mut versions = versions.into_iter();
+    let version = versions.next();
+    let repeated_version = versions.next().is_some();
     let session = session.filter(|s| !s.is_empty());
     let known = |id: &str, carriage: Carriage, then: Then| {
         if valid_id(id) {
@@ -381,17 +384,26 @@ pub(crate) fn arrive<'a>(
             };
             match (kind, body) {
                 (PostKind::Initialize, Some(value)) => {
-                    match crate::tool_arrival::request(&crate::raw::Raw::of(value)) {
+                    let request = crate::tool_arrival::request(&Raw::of(value));
+                    if repeated_version
+                        || version.is_some_and(|header| Revision::parse(header).is_none())
+                    {
+                        let id = match request {
+                            Ok(crate::tool_arrival::Envelope::Request { id, .. }) => Some(id),
+                            Err(refusal) => refusal.id,
+                            Ok(crate::tool_arrival::Envelope::Notification { .. }) => None,
+                        };
+                        return Arrival::Rejected(Refusal {
+                            status: STATUS_BAD_REQUEST,
+                            id,
+                            code: crate::codec::CODE_UNSUPPORTED_PROTOCOL_VERSION,
+                            message: "MCP-Protocol-Version must name one supported revision."
+                                .into(),
+                            data: None,
+                        });
+                    }
+                    match request {
                         Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
-                            if version.is_some_and(|header| Revision::parse(header).is_none()) {
-                                return Arrival::Rejected(Refusal {
-                                    status: STATUS_BAD_REQUEST,
-                                    id: Some(id),
-                                    code: crate::codec::CODE_UNSUPPORTED_PROTOCOL_VERSION,
-                                    message: "Unsupported MCP-Protocol-Version header.".into(),
-                                    data: None,
-                                });
-                            }
                             match initialize_version(value, &id) {
                                 Ok(asked)
                                     if Revision::parse(asked) == Some(Revision::R2024_11_05) =>
