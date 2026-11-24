@@ -274,7 +274,7 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
             &raised,
             "/params/_meta/io.modelcontextprotocol~1clientCapabilities"
         ),
-        Some(&json!({}))
+        None
     );
 }
 
@@ -293,7 +293,10 @@ fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize
     ));
     assert_eq!(
         step(Some(crate::raw::Raw::of(&init("2024-11-05"))), true),
-        Step::Initialize { id: json!(1) }
+        Step::Initialize {
+            id: json!(1),
+            caps: Some(crate::raw::Raw::of(&json!({})))
+        }
     );
     assert!(matches!(step(None, false), Step::Refuse(r) if r.status == STATUS_BAD_REQUEST));
 }
@@ -508,12 +511,14 @@ fn raising_a_tree_matches_the_wire_adapter_without_reencoding_arguments() {
         let expected = adapt::raise(&crate::raw::Raw::of(&message));
         assert_eq!(raise_in_place(&mut message), expected.is_some());
         if let Some(expected) = expected {
+            with_session_caps(&mut message, &crate::raw::Raw::of(&json!({})));
             assert_eq!(crate::raw::Raw::of(&message), expected);
         }
     }
     let mut message = json!({"jsonrpc":"2.0", "id":42, "method":"tools/list"});
     let expected = adapt::raise(&crate::raw::Raw::of(&message)).unwrap();
     assert!(raise_in_place(&mut message));
+    with_session_caps(&mut message, &crate::raw::Raw::of(&json!({})));
     assert_eq!(crate::raw::Raw::of(&message), expected);
 }
 

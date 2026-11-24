@@ -110,7 +110,8 @@ pub(crate) struct SessionRec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subs: Vec<String>,
     /// The capabilities the client declared in its `initialize`: what every message of the session is decided
-    /// under when it declares none of its own (an ask the client can answer, the tasks extension, MCP Apps).
+    /// under when it declares none of its own (an ask the client can answer, the tasks extension).
+    /// MCP Apps always uses this negotiated profile, regardless of request overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<crate::raw::Raw>,
 }
@@ -315,6 +316,8 @@ pub(crate) fn admits(
 pub(crate) enum Step {
     /// A notification or a client's response: accepted (`202`), never answered.
     Accepted,
+    /// A roots-change notification: move the caller-scoped epoch before acknowledging.
+    RootsChanged,
     /// `ping`: an empty result.
     Ping(Value),
     /// A request the one dispatch answers, already raised into the stateless shape.
@@ -323,6 +326,8 @@ pub(crate) enum Step {
     Initialize {
         /// The request id.
         id: Value,
+        /// The capabilities declared by the legacy handshake.
+        caps: Option<crate::raw::Raw>,
     },
     /// A verb of the session's own state.
     State {
@@ -338,6 +343,7 @@ pub(crate) enum Step {
 }
 
 /// Raise the tree already parsed for session state without serializing its argument payload again.
+/// Leave absent capabilities unset until dispatch inherits the session profile or an empty default.
 fn raise_in_place(value: &mut Value) -> bool {
     if value.get("method").and_then(Value::as_str).is_none() {
         return false;
@@ -363,7 +369,6 @@ fn raise_in_place(value: &mut Value) -> bool {
         crate::codec::META_PROTOCOL_VERSION,
         Value::from(crate::codec::PROTOCOL_VERSION),
     );
-    meta.insert(crate::codec::META_CLIENT_CAPABILITIES, Value::new_object());
     true
 }
 
@@ -390,12 +395,21 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
         .as_ref()
         .expect("a parsed message has its written bytes");
     let (id, method) = match crate::tool_arrival::request(written) {
-        Ok(crate::tool_arrival::Envelope::Notification { .. }) => return Step::Accepted,
+        Ok(crate::tool_arrival::Envelope::Notification { method }) => {
+            return if crate::roots::announces(&method) {
+                Step::RootsChanged
+            } else {
+                Step::Accepted
+            };
+        }
         Ok(crate::tool_arrival::Envelope::Request { id, method }) => (id.to_value(), method),
         Err(refusal) => return Step::Refuse(refusal),
     };
     if legacy && method == adapt::METHOD_INITIALIZE {
-        return Step::Initialize { id };
+        return Step::Initialize {
+            id,
+            caps: json::pointer(&value, "/params/capabilities").map(crate::raw::Raw::of),
+        };
     }
     match adapt::session_method(Some(&method), true) {
         SessionMethod::Accept => Step::Accepted,

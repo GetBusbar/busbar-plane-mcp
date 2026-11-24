@@ -504,7 +504,7 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        rec: SessionRec,
+        mut rec: SessionRec,
         revision: Revision,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
@@ -516,6 +516,11 @@ impl Mcp {
             return Ok(());
         };
         let legacy = rec.legacy;
+        let step = sessions::step(message, legacy);
+        // Legacy GET opened the record before the handshake; persist its declaration on renewal.
+        if let Step::Initialize { caps, .. } = &step {
+            rec.caps = caps.clone();
+        }
         wire::store_caller(
             out,
             &mut s.scratch,
@@ -523,20 +528,31 @@ impl Mcp {
             &rec.encode(),
             sessions::SESSION_TTL_S,
         )?;
-        match sessions::step(message, legacy) {
+        match step {
             Step::Accepted => s.direct(out, STATUS_ACCEPTED, &[]),
+            Step::RootsChanged => {
+                let epoch = crate::roots::moved(h.random::<8>().map_err(|_| Fail::unsupported())?);
+                wire::store_caller(
+                    out,
+                    &mut s.scratch,
+                    crate::roots::KEY,
+                    &epoch,
+                    crate::roots::TTL_S,
+                )?;
+                s.direct(out, STATUS_ACCEPTED, &[])
+            }
             Step::Ping(id) => {
                 s.serve(legacy);
                 s.answer(out, 200, &sessions::empty_result(&id))
             }
-            Step::Initialize { id } => {
+            Step::Initialize { id, caps } => {
                 s.serve(legacy);
                 if let Some(ses) = s.ses.as_mut() {
                     ses.opening = Some(Opening {
                         id: Raw::of(&id),
                         revision,
                         mint: false,
-                        caps: None,
+                        caps,
                     });
                 }
                 self.gather_open(h, s, out)
@@ -568,9 +584,8 @@ impl Mcp {
                 let mut value = *value;
                 s.apps_profile = crate::apps::Profile::parse(rec.caps.as_ref()).unwrap_or_default();
                 s.apps_session = ses_id(s);
-                if let Some(caps) = rec.caps.as_ref() {
-                    sessions::with_session_caps(&mut value, caps);
-                }
+                let caps = rec.caps.unwrap_or_else(|| Raw::of(&Value::new_object()));
+                sessions::with_session_caps(&mut value, &caps);
                 self.dispatch_in_session(h, s, &Raw::of(&value), out)
             }
         }
