@@ -991,3 +991,26 @@ pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Raw>) -> Raw {
         name: &admitted.entry.namespaced,
     })
 }
+
+#[cfg(test)]
+mod child_ask_tests {
+    use super::*;
+
+    #[test]
+    fn a_running_tasks_child_ask_is_a_protocol_failure() {
+        let mut task = TaskCall::new("owned-task".into(), None, Raw::of(&41), Ack::Created);
+        task.runner = true;
+        task.live = true;
+        let end = task
+            .child_ask_end()
+            .expect("a child ask must settle the task");
+        assert_eq!(end.status(), Status::Failed);
+        assert_eq!(end.terminal(), Raw::from_written(br#"{"error":{"code":-32603,"message":"stdio child input cannot be continued across task replicas"}}"#));
+    }
+
+    #[test]
+    fn a_task_reader_does_not_own_a_child_exchange() {
+        let task = TaskCall::new("owned-task".into(), None, Raw::of(&41), Ack::Created);
+        assert!(task.child_ask_end().is_none());
+    }
+}
