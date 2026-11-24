@@ -108,20 +108,6 @@ pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
 }
 
 impl Mcp {
-    /// The uris `entitled` lets a caller read, each with the one server that publishes it (`None` = two
-    /// servers publish it, so it is watched under neither).
-    pub(crate) fn watchable(&self, entitled: &super::Grants) -> BTreeMap<String, Option<String>> {
-        let admit = |kind: &str, name: &str| super::granted(entitled, kind, name);
-        let mut servers: BTreeMap<String, Option<String>> = BTreeMap::new();
-        for entry in self.catalogue.resources_for(&admit) {
-            servers
-                .entry(entry.uri.clone())
-                .and_modify(|server| *server = None)
-                .or_insert_with(|| Some(entry.server.clone()));
-        }
-        servers
-    }
-
     /// Begin a round: forget the last round's answers and ask core for the caller's grants again (the live
     /// resolution of its principal) and, with `trust`, the trust book's verdict on every tool.
     pub(crate) fn reask(&self, s: &mut Call, out: &mut Out<'_>, trust: bool) -> Result<(), Fail> {
@@ -260,7 +246,7 @@ impl Mcp {
                             .and_then(|n| tail.split_at_checked(n))
                     });
                 for event in held::replayed(hits, &prefix, after) {
-                    wire::body(out, &event)?;
+                    wire::body(out, event)?;
                 }
                 return Ok(());
             }
@@ -314,15 +300,18 @@ impl Mcp {
         if s.waiting & (wait::ENTITLE | wait::TRUST) != 0 {
             return Ok(());
         }
-        let watchable = self.watchable(&s.entitled);
-        let principal = s.principal.clone();
-        let entitled = std::mem::take(&mut s.entitled);
         let Some(hc) = s.hold.as_mut() else {
             return Ok(());
         };
         let stepped = (hc.rounds > 0).then(|| {
-            hc.held.note_grants(&entitled);
-            let standing = hc.held.standing(&principal, &entitled);
+            hc.held.note_grants(&s.entitled);
+            let standing = hc.held.standing(&s.principal, &s.entitled);
+            let watchable = if hc.subs.is_empty() || standing != crate::subscribe::Standing::Live {
+                BTreeMap::new()
+            } else {
+                self.catalogue
+                    .resource_servers(&|kind, name| super::granted(&s.entitled, kind, name))
+            };
             hc.held.step(now, &hc.subs, &watchable, &standing)
         });
         let id = hc.id.clone();

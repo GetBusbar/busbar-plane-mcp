@@ -60,17 +60,16 @@ pub(crate) enum Reaction {
 pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>) -> Reaction {
     let grants = def.map(|d| d.grants).unwrap_or_default();
     let bounds = def.map(|d| d.sampling_bounds).unwrap_or_default();
-    match peer::classify(&crate::codec::json(message)) {
+    let bytes = crate::codec::json(message);
+    match peer::classify(&bytes) {
         None | Some(ServerMessage::Notification(_) | ServerMessage::UnknownNotification(_)) => {
             Reaction::Pass
         }
         Some(ServerMessage::Request { id, verb }) => match verb.ask() {
             Some(ask) if grants.allows(ask) => {
-                if let Err(refusal) = crate::call::judge_sampling_bounds(
-                    member,
-                    &bounds,
-                    [crate::raw::Raw::of(message).as_bytes()],
-                ) {
+                if let Err(refusal) =
+                    crate::call::judge_sampling_bounds(member, &bounds, [bytes.as_slice()])
+                {
                     return Reaction::Reply(peer::refused(
                         &id,
                         refusal.audit_reason(),
@@ -165,7 +164,7 @@ pub(crate) fn child_replies(child: &ChildLeg, responses: Option<&Value>) -> Vec<
         .filter_map(|(key, id)| {
             let answer = responses?.get(key)?;
             Some(busbar_contract::jsonrpc::result_bytes(
-                &crate::codec::json(id),
+                id.as_bytes(),
                 &crate::codec::json(answer),
             ))
         })

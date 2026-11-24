@@ -71,8 +71,15 @@ pub(crate) struct LineWatch {
 
 /// One frame of the stream: a `message` event.
 pub(crate) fn sse(frame: &impl serde::Serialize) -> Vec<u8> {
-    let mut out = b"event: message\ndata: ".to_vec();
-    out.extend_from_slice(&crate::codec::json(frame));
+    let bytes = crate::codec::json(frame);
+    sse_bytes(&bytes)
+}
+
+fn sse_bytes(frame: &[u8]) -> Vec<u8> {
+    const PREFIX: &[u8] = b"event: message\ndata: ";
+    let mut out = Vec::with_capacity(PREFIX.len() + frame.len() + 2);
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(frame);
     out.extend_from_slice(b"\n\n");
     out
 }
@@ -109,7 +116,7 @@ impl Mcp {
         let trusted = s.trusted.clone();
         let hidden = |entry: &ToolEntry| hides(&trusted, entry);
         let now = h.mono_ns();
-        let servers = self.watchable(&grants);
+        let servers = self.catalogue.resource_servers(&admit);
         let entitled = |uri: &str| servers.get(uri).is_some_and(Option::is_some);
         let mut listen = match Listen::open(s.params.as_ref(), &id, now, entitled) {
             Ok(listen) => Box::new(listen),
@@ -120,7 +127,7 @@ impl Mcp {
         else {
             return Ok(());
         };
-        let acknowledgement = listen.frames().first().cloned().unwrap_or_default();
+        let acknowledgement = listen.drain_frames().next().unwrap_or_default();
         if s.line {
             let watches_tools = listen.watches_tools();
             let had_grants = crate::session::any_granted(&grants);
@@ -156,7 +163,7 @@ impl Mcp {
         };
         // On HTTP the session is the subscription: its response is the stream, its keys the uris it watches.
         wire::respond_stream(out)?;
-        wire::body(out, &sse(&acknowledgement))?;
+        wire::body(out, &sse_bytes(acknowledgement.as_bytes()))?;
         s.responded = true;
         let ttl_s = MAX_LIFETIME_NS / 1_000_000_000 + 5;
         let mut watched: BTreeMap<String, String> = BTreeMap::new();
@@ -164,8 +171,8 @@ impl Mcp {
             let Some(server) = server else {
                 continue;
             };
-            if listen.watches_resource(&uri) {
-                watched.insert(uri, server);
+            if listen.watches_resource(uri) {
+                watched.insert(crate::cold::text(uri), crate::cold::text(server));
             }
         }
         let mut keys = watched
@@ -232,32 +239,26 @@ impl Mcp {
         if s.waiting & (wait::ENTITLE | wait::TRUST) != 0 {
             return wire::wake_at(out, now.saturating_add(POLL_NS));
         }
-        let grants = s.entitled.clone();
-        let trusted = s.trusted.clone();
-        let admit = |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
-        let hidden = |entry: &ToolEntry| hides(&trusted, entry);
-        let principal = s.principal.clone();
-        let Some(l) = s.listen.as_mut() else {
-            return Ok(());
-        };
-        l.had_grants |= crate::session::any_granted(&grants);
-        let standing = crate::held::standing(l.had_grants, &principal, &grants);
-        let updates = std::mem::take(&mut l.updates);
+        let admit = |kind: &str, name: &str| crate::session::granted(&s.entitled, kind, name);
+        let hidden = |entry: &ToolEntry| hides(&s.trusted, entry);
+        l.had_grants |= crate::session::any_granted(&s.entitled);
+        let standing = crate::held::standing(l.had_grants, &s.principal, &s.entitled);
         let step =
             l.listen
-                .step_visible(&self.catalogue, &admit, &hidden, &standing, &updates, now);
+                .step_visible(&self.catalogue, &admit, &hidden, &standing, &l.updates, now);
+        l.updates.clear();
         let watches_tools = l.listen.watches_tools();
         match step {
             Step::Frames => {
                 for frame in l.listen.frames() {
-                    wire::body(out, &sse(frame))?;
+                    wire::body(out, &sse_bytes(frame.as_bytes()))?;
                 }
             }
             Step::Keepalive => wire::body(out, b": keepalive\n\n")?,
             Step::Quiet => {}
             Step::End => {
                 for frame in l.listen.frames() {
-                    wire::body(out, &sse(frame))?;
+                    wire::body(out, &sse_bytes(frame.as_bytes()))?;
                 }
                 return end_stream(out);
             }

@@ -202,16 +202,17 @@ pub enum Lookup<T> {
 
 impl<T> Lookup<T> {
     /// What `found` comes to: none, exactly one, or several named (by `name`) and sorted.
-    fn of(mut found: Vec<T>, name: impl Fn(&T) -> String) -> Self {
-        match found.len() {
-            0 => Lookup::NotFound,
-            1 => Lookup::One(found.remove(0)),
-            _ => {
-                let mut names: Vec<String> = found.iter().map(name).collect();
-                names.sort();
-                Lookup::Ambiguous(names)
-            }
-        }
+    fn of(mut found: impl Iterator<Item = T>, name: impl Fn(&T) -> String) -> Self {
+        let Some(first) = found.next() else {
+            return Lookup::NotFound;
+        };
+        let Some(second) = found.next() else {
+            return Lookup::One(first);
+        };
+        let mut names = Vec::from([name(&first), name(&second)]);
+        names.extend(found.map(|item| name(&item)));
+        names.sort_unstable();
+        Lookup::Ambiguous(names)
     }
 }
 
@@ -418,8 +419,7 @@ impl Catalogue {
 
     /// EVERY GRANT A REQUEST ON THIS CATALOGUE CAN ASK, `(scope kind, name)`: each server, then each
     /// capability's published name.
-    #[must_use]
-    pub fn grants(&self) -> Vec<(&'static str, &str)> {
+    pub fn grants(&self) -> impl Iterator<Item = (&'static str, &str)> {
         let servers = self.servers.iter().map(|s| (SCOPE, s.as_str()));
         let tools = self.tools.keys().map(|n| (SCOPE_TOOL, n.as_str()));
         let prompts = self.prompts.keys().map(|n| (SCOPE_TOOL, n.as_str()));
@@ -433,7 +433,6 @@ impl Catalogue {
             .chain(prompts)
             .chain(resources)
             .chain(templates)
-            .collect()
     }
 
     /// The entry a published tool name names, whoever asks.
@@ -470,6 +469,24 @@ impl Catalogue {
         visible(&self.resources, admit, |r| (&r.server, &r.namespaced))
     }
 
+    /// Map each readable URI to its publishing server. Two readable registrations for the same
+    /// URI leave it ambiguous.
+    pub(crate) fn resource_servers(
+        &self,
+        admit: &impl Fn(&str, &str) -> bool,
+    ) -> BTreeMap<&str, Option<&str>> {
+        let mut servers = BTreeMap::new();
+        for resource in self.resources.values() {
+            if granted(admit, &resource.server, &resource.namespaced) {
+                servers
+                    .entry(resource.uri.as_str())
+                    .and_modify(|server| *server = None)
+                    .or_insert(Some(resource.server.as_str()));
+            }
+        }
+        servers
+    }
+
     /// The resource templates this caller may see.
     pub fn resource_templates_for(
         &self,
@@ -504,7 +521,7 @@ impl Catalogue {
             .values()
             .filter(|r| r.uri == uri)
             .filter(|r| granted(admit, &r.server, &r.namespaced));
-        Lookup::of(found.collect(), |r| r.server.clone())
+        Lookup::of(found, |r| r.server.clone())
     }
 
     /// The template a caller's expanded uri matches, among those its grants reach, with its
@@ -519,7 +536,7 @@ impl Catalogue {
             .values()
             .filter_map(|t| match_uri_template(&t.uri_template, uri).map(|b| (t, b)))
             .filter(|(t, _)| granted(admit, &t.server, &t.namespaced));
-        Lookup::of(found.collect(), |(t, _)| t.namespaced.clone())
+        Lookup::of(found, |(t, _)| t.namespaced.clone())
     }
 
     /// `tools/list`: the caller's tools, minus any the kernel's trust verdict hides (`hidden`).

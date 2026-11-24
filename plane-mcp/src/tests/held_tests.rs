@@ -18,11 +18,11 @@ fn held() -> Held {
     Held::new(streams.hold("alice").expect("a place"), 0)
 }
 
-fn watchable() -> BTreeMap<String, Option<String>> {
+fn watchable() -> BTreeMap<&'static str, Option<&'static str>> {
     BTreeMap::from([
-        ("file:///a".to_owned(), Some("fs".to_owned())),
-        ("file:///b".to_owned(), Some("fs".to_owned())),
-        ("file:///both".to_owned(), None),
+        ("file:///a", Some("fs")),
+        ("file:///b", Some("fs")),
+        ("file:///both", None),
     ])
 }
 
@@ -199,5 +199,5 @@ fn a_reconnection_is_replayed_what_followed_its_last_event_in_order() {
         (&k6, b"six"),
     ];
     let replay = replayed(hits, &prefix, 6);
-    assert_eq!(replay, vec![b"seven".to_vec(), b"nine".to_vec()]);
+    assert!(replay.eq([b"seven".as_slice(), b"nine".as_slice()]));
 }

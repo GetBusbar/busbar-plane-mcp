@@ -82,7 +82,7 @@ pub(crate) fn replayed<'a>(
     hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
     prefix: &str,
     after: u64,
-) -> Vec<Vec<u8>> {
+) -> impl Iterator<Item = &'a [u8]> {
     let mut found: BTreeMap<u64, &[u8]> = BTreeMap::new();
     for (key, value) in hits {
         let Some(n) = key.strip_prefix(prefix.as_bytes()) else {
@@ -98,11 +98,7 @@ pub(crate) fn replayed<'a>(
             found.entry(n).or_insert(value);
         }
     }
-    let mut events = Vec::with_capacity(found.len());
-    for value in found.into_values() {
-        events.push(Vec::from(value));
-    }
-    events
+    found.into_values()
 }
 
 /// Whether a caller's permission still stands: a principal that held grants (`had_grants`) and now holds none
@@ -214,7 +210,7 @@ impl Held {
         &mut self,
         now_ns: u64,
         subs: &[String],
-        watchable: &BTreeMap<String, Option<String>>,
+        watchable: &BTreeMap<&str, Option<&str>>,
         standing: &Standing,
     ) -> Tick {
         if *standing != Standing::Live {
@@ -225,7 +221,7 @@ impl Held {
         }
         let mut tick = Tick::default();
         for uri in subs {
-            let Some(Some(server)) = watchable.get(uri) else {
+            let Some(Some(server)) = watchable.get(uri.as_str()) else {
                 continue;
             };
             let key = signal_key(server, uri);
@@ -233,9 +229,9 @@ impl Held {
                 tick.register.push(key);
             }
         }
-        for uri in std::mem::take(&mut self.updates) {
+        for uri in self.updates.drain(..) {
             let wanted = subs.contains(&uri);
-            if wanted && matches!(watchable.get(&uri), Some(Some(_))) {
+            if wanted && matches!(watchable.get(uri.as_str()), Some(Some(_))) {
                 tick.frames.push(crate::cold::resource_updated(&uri));
             }
         }

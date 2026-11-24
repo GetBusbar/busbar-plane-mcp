@@ -10,7 +10,7 @@
 //!   uri to what this caller is entitled to read. A request that opts in to nothing deliverable is
 //!   refused: a stream that can deliver nothing is a connection held open to say nothing.
 //! - WHAT COUNTS AS A CHANGE IS THIS CALLER'S CHANGE: compare the catalogue THIS CALLER CAN SEE
-//!   ([`change_keys`]) after re-asking its grants, including role changes within one generation.
+//!   ([`change_keys_visible`]) after re-asking its grants, including role changes within one generation.
 //! - THE PERMISSION IS RE-ASKED ON EVERY FRAME (the door passes [`Standing`]): a principal that has
 //!   stopped resolving live ends the stream on that frame, with the reason.
 //! - THE STREAM IS BOUNDED ([`MAX_LIFETIME_NS`]) and ends by saying so: the revision's own
@@ -190,8 +190,8 @@ pub enum Standing {
 enum Phase {
     /// The acknowledgement is owed, and owed first.
     Acknowledge,
-    /// Acknowledged; watching the generation.
-    Watch { generation: u64, seen: [u64; 3] },
+    /// Acknowledged; watching the accepted lists.
+    Watch { seen: [u64; 3] },
     /// The final frame went: the next step closes it.
     Ended,
 }
@@ -231,8 +231,6 @@ pub struct Listen {
     /// and released with it.
     frames: Vec<Raw>,
     accepted: Filter,
-    /// Whether any list-changed category was accepted (read once, at open).
-    watches_lists: bool,
     phase: Phase,
     opened_ns: u64,
     last_write_ns: u64,
@@ -304,7 +302,7 @@ struct Reason<'a> {
 impl Listen {
     /// Whether this subscription watches the tool list (so the trust book's verdicts bear on what it sees).
     pub(crate) fn watches_tools(&self) -> bool {
-        self.watches_lists && self.accepted.lists[0]
+        self.accepted.lists[0]
     }
 
     /// Whether this subscription accepted this resource URI.
@@ -365,7 +363,6 @@ impl Listen {
             id: id.clone(),
             frames: Vec::new(),
             accepted,
-            watches_lists,
             phase: Phase::Acknowledge,
             opened_ns: now_ns,
             last_write_ns: now_ns,
@@ -417,6 +414,11 @@ impl Listen {
     /// The frames the last step wrote.
     pub fn frames(&self) -> &[Raw] {
         &self.frames
+    }
+
+    /// Move the written frames to the carrier while retaining the list for the next step.
+    pub(crate) fn drain_frames(&mut self) -> impl Iterator<Item = Raw> + '_ {
+        self.frames.drain(..)
     }
 
     /// THE NEXT STEP at `now_ns`, over the live `catalogue` under the caller's grants `admit`,
@@ -486,50 +488,31 @@ impl Listen {
             self.frames.push(frame);
             return Step::End;
         }
-        let generation = catalogue.generation();
         match &mut self.phase {
             Phase::Acknowledge => {
-                let seen = change_keys_visible(catalogue, admit, hidden);
-                self.phase = Phase::Watch { generation, seen };
+                let seen = change_keys_visible(catalogue, admit, hidden, self.accepted.lists);
+                self.phase = Phase::Watch { seen };
                 self.last_write_ns = now_ns;
                 let ack = self.notification(ACKNOWLEDGED, Some(self.accepted.render()), None);
                 self.frames.push(ack);
                 Step::Frames
             }
-            Phase::Watch {
-                generation: at,
-                seen,
-            } => {
-                let mut changed = [false; 3];
-                let fresh = if self.watches_lists {
-                    change_keys_visible(catalogue, admit, hidden)
-                } else {
-                    *seen
-                };
-                if *at != generation || fresh != *seen {
-                    *at = generation;
-                    for (i, slot) in changed.iter_mut().enumerate() {
-                        *slot = fresh[i] != seen[i] && self.accepted.lists[i];
-                    }
-                    *seen = fresh;
-                }
-                for (on, (_, method)) in changed.into_iter().zip(KINDS) {
-                    if on {
+            Phase::Watch { seen } => {
+                let fresh = change_keys_visible(catalogue, admit, hidden, self.accepted.lists);
+                let previous = std::mem::replace(seen, fresh);
+                for ((old, new), (_, method)) in previous.into_iter().zip(fresh).zip(KINDS) {
+                    if old != new {
                         let frame = self.notification(method, None, None);
                         self.frames.push(frame);
                     }
                 }
 
                 if let Some(uris) = &self.accepted.resources {
-                    let mut visible = BTreeMap::new();
-                    if !updates.is_empty() {
-                        for entry in catalogue.resources_for(admit) {
-                            visible
-                                .entry(entry.uri.as_str())
-                                .and_modify(|server| *server = None)
-                                .or_insert(Some(entry.server.as_str()));
-                        }
-                    }
+                    let visible = if updates.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        catalogue.resource_servers(admit)
+                    };
                     for (server, uri) in updates {
                         if !uris.iter().any(|u| u == uri) {
                             continue;
@@ -578,16 +561,23 @@ fn change_keys_visible(
     catalogue: &Catalogue,
     admit: &impl Fn(&str, &str) -> bool,
     hidden: &impl Fn(&crate::catalogue::ToolEntry) -> bool,
+    watched: [bool; 3],
 ) -> [u64; 3] {
     let id = ();
-    [
-        change_key(&[catalogue.tools_list(&id, admit, hidden)]),
-        change_key(&[catalogue.prompts_list(&id, admit)]),
-        change_key(&[
+    let mut keys = [0; 3];
+    if watched[0] {
+        keys[0] = change_key(&[catalogue.tools_list(&id, admit, hidden)]);
+    }
+    if watched[1] {
+        keys[1] = change_key(&[catalogue.prompts_list(&id, admit)]);
+    }
+    if watched[2] {
+        keys[2] = change_key(&[
             catalogue.resources_list(&id, admit),
             catalogue.resource_templates_list(&id, admit),
-        ]),
-    ]
+        ]);
+    }
+    keys
 }
 
 #[cfg(test)]

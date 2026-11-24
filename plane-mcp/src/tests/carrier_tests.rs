@@ -246,7 +246,6 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
     let first = catalogue(1, SECTION);
     let everything: std::collections::BTreeMap<String, bool> = first
         .grants()
-        .into_iter()
         .map(|(kind, name)| (format!("{kind}:{name}"), true))
         .collect();
     let admit = |kind: &str, name: &str| {
@@ -286,7 +285,6 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
     let more = catalogue(2, SECTION_MORE);
     let more_grants: std::collections::BTreeMap<String, bool> = more
         .grants()
-        .into_iter()
         .map(|(kind, name)| (format!("{kind}:{name}"), true))
         .collect();
     // The grants a subscription watches under are the ones it opened with: the new tool is not among them.
@@ -386,7 +384,6 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
     let cat = catalogue(1, SECTION_MORE);
     let everything: std::collections::BTreeMap<String, bool> = cat
         .grants()
-        .into_iter()
         .map(|(kind, name)| (format!("{kind}:{name}"), true))
         .collect();
     let admit = |kind: &str, name: &str| {
@@ -450,7 +447,6 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     let cat = catalogue(1, SECTION_MORE);
     let everything: std::collections::BTreeMap<String, bool> = cat
         .grants()
-        .into_iter()
         .map(|(kind, name)| (format!("{kind}:{name}"), true))
         .collect();
     let admit = |kind: &str, name: &str| {
@@ -535,7 +531,6 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
     let cat = catalogue(1, SECTION);
     let everything: std::collections::BTreeMap<String, bool> = cat
         .grants()
-        .into_iter()
         .map(|(kind, name)| (format!("{kind}:{name}"), true))
         .collect();
     let admit = |kind: &str, name: &str| {

@@ -255,43 +255,29 @@ impl Carriers {
         let mut owed = Vec::new();
         for (id, carrier) in table.iter_mut() {
             let mut lines: Vec<Vec<u8>> = Vec::new();
-            let lapsed: Vec<u64> = carrier
-                .asks
-                .iter()
-                .filter(|(_, ask)| ask.lapsed(now_ns))
-                .map(|(n, _)| *n)
-                .collect();
-            for n in lapsed {
-                if let Some(ask) = carrier.asks.remove(&n) {
-                    lines.push(ask.fallback);
-                }
+            for (_, ask) in carrier.asks.extract_if(.., |_, ask| ask.lapsed(now_ns)) {
+                lines.push(ask.fallback);
             }
             let mut pings = 0;
             carrier.subs.retain_mut(|sub| {
-                let grants = sub.grants.clone();
                 let admit =
-                    move |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
+                    |kind: &str, name: &str| crate::session::granted(&sub.grants, kind, name);
                 let held_hidden = &sub.hidden;
                 let hides = |entry: &crate::catalogue::ToolEntry| {
                     hidden(entry)
                         || held_hidden.contains(&entry.key() as &dyn crate::catalogue::ToolPair)
                 };
-                let standing = sub.standing.clone();
-                match sub
-                    .listen
-                    .step_visible(catalogue, &admit, &hides, &standing, &[], now_ns)
-                {
-                    Step::Frames => {
-                        lines.extend(sub.listen.frames().iter().map(crate::codec::json));
-                        true
+                let step =
+                    sub.listen
+                        .step_visible(catalogue, &admit, &hides, &sub.standing, &[], now_ns);
+                match step {
+                    Step::Frames | Step::End => {
+                        lines.extend(sub.listen.drain_frames().map(crate::raw::Raw::into_bytes));
+                        step == Step::Frames
                     }
                     Step::Keepalive => {
                         pings += 1;
                         true
-                    }
-                    Step::End => {
-                        lines.extend(sub.listen.frames().iter().map(crate::codec::json));
-                        false
                     }
                     Step::Quiet => true,
                     Step::Closed => false,
