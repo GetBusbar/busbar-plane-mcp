@@ -1568,3 +1568,34 @@ fn vendor_spec_m9_a_ui_resource_of_another_mime_type_is_refused() {
         "the HTML never reaches the caller"
     );
 }
+
+#[test]
+fn stateless_http_requires_the_callers_routing_mirrors() {
+    let body = stateless("prompts/get", 41, json!({"name": "files_help"}), json!({}));
+    for routing in [
+        vec![],
+        vec![("mcp-method", "prompts/get")],
+        vec![("mcp-method", "tools/list"), ("mcp-name", "files_help")],
+        vec![("mcp-method", "prompts/get"), ("mcp-name", "other")],
+    ] {
+        let mut core = Core::new();
+        let node = core.node();
+        let mut headers = STATELESS_HEADERS.to_vec();
+        headers.extend(routing);
+        let flight = Flight::open(
+            &mut core,
+            &node,
+            &Req {
+                method: "POST",
+                path: "/mcp",
+                query: "",
+                headers: &headers,
+                body: &body,
+            },
+        );
+        let told = flight.end(&mut core);
+        assert_eq!(told.status, Some(400));
+        assert_eq!(told.json()["error"]["code"], json!(-32020));
+        assert_eq!(told.json()["id"], json!(41));
+    }
+}
