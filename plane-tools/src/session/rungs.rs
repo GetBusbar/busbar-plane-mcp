@@ -45,21 +45,24 @@ impl Mcp {
         // The call went out in the session kept from the caller's last call: its answer, or (the member no
         // longer knows the session) a fresh climb, the stale record dropped.
         if exchange == 0 && s.ladder.as_ref().is_some_and(Ladder::resumed) {
-            let member = s
-                .admitted
-                .as_ref()
-                .map(|a| a.entry.server.clone())
-                .unwrap_or_default();
             let Some(climb) = s.ladder.as_mut() else {
                 return Ok(());
             };
             let next = climb.called(Answer { status, raw, sse });
             if climb.rung() == Rung::Initializing {
-                crate::wire::delete_caller(out, &ladder::kept_key(&member))?;
+                if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
+                    cache.update(&mut s.scratch, out, None)?;
+                } else if let Some(admitted) = s.admitted.as_ref() {
+                    crate::wire::delete_caller(out, &ladder::kept_key(&admitted.entry.server))?;
+                }
             }
             return self.after(h, s, next, out);
         }
-        if exchange == 0 && s.ladder.is_none() && ladder::begins(status, &raw) {
+        let needs_session = || match s.apps.as_ref().and_then(|job| job.sent.as_ref()) {
+            Some(id) => ladder::begins(status, &crate::call::answer_body(&raw, sse, id)),
+            None => ladder::begins(status, &raw),
+        };
+        if exchange == 0 && s.ladder.is_none() && needs_session() {
             if let Some(template) = s.template.clone() {
                 let first = Answer { status, raw, sse };
                 let (climb, initialize) = Ladder::start(template, first);
@@ -182,6 +185,16 @@ impl Mcp {
     ) -> Result<(), Fail> {
         match next {
             Next::Send(exchange) => self.send_rung(h, s, &exchange, out),
+            // The native walk drains each response before it sends any queued exchange.
+            // Opening the legacy GET here would leave its companion POST waiting on that GET.
+            // The internal 503 becomes HTTP 200 / JSON-RPC -32030 on a negotiated downstream session.
+            Next::Link(_) if s.apps.is_some() => Self::apps_error(
+                s,
+                out,
+                503,
+                crate::codec::CODE_UPSTREAM_UNAVAILABLE,
+                "This UI resource requires an unavailable legacy upstream transport.",
+            ),
             Next::Link(exchange) => {
                 Self::open_legacy_link(s);
                 self.send_rung(h, s, &exchange, out)
@@ -220,10 +233,10 @@ impl Mcp {
     /// The call rode a session the ladder keeps: its record (in the caller's scope) is written, or its idle
     /// clock renewed, for the caller's next call to the member.
     fn keep_session(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let (Some(climb), Some(admitted)) = (s.ladder.as_ref(), s.admitted.as_ref()) else {
+        let Some((revision, session)) = s.ladder.as_ref().and_then(Ladder::kept) else {
             return Ok(());
         };
-        if let Some((revision, session)) = climb.kept() {
+        if let Some(admitted) = s.admitted.as_ref() {
             crate::wire::store_caller(
                 out,
                 &mut s.scratch,

@@ -24,8 +24,8 @@ use crate::Mcp;
 
 /// How often a held stream takes a step, in nanoseconds.
 const TICK_NS: u64 = 1_000_000_000;
-/// Ordinary commits, idle renewals and task heartbeats occupy the first three checks.
-const RESERVED_CHECKS: u32 = crate::tool_tasks::HEARTBEAT_CHECK;
+/// Retention checks begin above ordinary commits, idle renewals, heartbeats and Apps cache maintenance.
+const RESERVED_CHECKS: u32 = super::APPS_CACHE_CHECK;
 
 #[derive(Debug)]
 enum Retention {

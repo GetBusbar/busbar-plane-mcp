@@ -896,6 +896,36 @@ impl Flight {
 
     /// Core's walk reached the member the plane named: `upstream` (HTTP) or `channel` (stdio).
     fn reach(&mut self, core: &mut Core, channel: bool) {
+        let told = self.member_request(core, channel);
+        if !channel && is_look(&told) {
+            // VERIFY-ON-CALL (docs/mcp.md): the attempt lists the member's tools before the call. The member
+            // answers its live list (this core serves every tool), the look's own request is set aside, and what
+            // follows it (the call, on its own exchange) is the attempt, read as the attempt's exchange 0.
+            let member = self.told.member.as_deref().expect("FORWARD named a member");
+            let listed = live_catalogue::listed(&config(), member, &told.ups[0].body);
+            let mut head = Reply::new();
+            encode_upstream_head(&mut head, 200, &[], None, None).expect("a head fits");
+            let mut call = Told::default();
+            for (flags, bytes) in [
+                (p::P_HEAD, head.as_bytes()),
+                (p::P_BODY, listed.as_slice()),
+                (p::P_END, &[][..]),
+            ] {
+                let next = self.answered(core, p::FROM_UPSTREAM, 0, flags, bytes);
+                call.absorb(next);
+            }
+            for up in &mut call.ups {
+                if up.exchange == LOOK_CALL {
+                    up.exchange = 0;
+                }
+            }
+            self.told.absorb(call);
+            return;
+        }
+        self.told.absorb(told);
+    }
+
+    fn member_request(&mut self, core: &mut Core, channel: bool) -> Told {
         let member = self.told.member.clone().expect("FORWARD named a member");
         let target = TargetIn {
             attempt: 0,
@@ -917,31 +947,7 @@ impl Flight {
         };
         reached.unwrap_or_else(|error| panic!("vendor_spec: reach: {}", why(&error)));
         core.settle(&*port, self.session(), SUBJECT, &mut told);
-        if !channel && is_look(&told) {
-            // VERIFY-ON-CALL (docs/mcp.md): the attempt lists the member's tools before the call. The member
-            // answers its live list (this core serves every tool), the look's own request is set aside, and what
-            // follows it (the call, on its own exchange) is the attempt, read as the attempt's exchange 0.
-            let listed = live_catalogue::listed(&config(), &member, &told.ups[0].body);
-            let mut head = Reply::new();
-            encode_upstream_head(&mut head, 200, &[], None, None).expect("a head fits");
-            let mut call = Told::default();
-            for (flags, bytes) in [
-                (p::P_HEAD, head.as_bytes()),
-                (p::P_BODY, listed.as_slice()),
-                (p::P_END, &[][..]),
-            ] {
-                let next = self.answered(core, p::FROM_UPSTREAM, 0, flags, bytes);
-                call.absorb(next);
-            }
-            for up in &mut call.ups {
-                if up.exchange == LOOK_CALL {
-                    up.exchange = 0;
-                }
-            }
-            self.told.absorb(call);
-            return;
-        }
-        self.told.absorb(told);
+        told
     }
 
     /// One piece core hands the session (`from`, on `exchange`).
@@ -2478,13 +2484,8 @@ fn app_host() -> Value {
     json!({"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [APP_MIME]}}})
 }
 
-/// The `app_view` tool is listed to an Apps host with its UI resource under a published `ui://` URI; the read
-/// of that URI goes to the member as the member's own; returns the flight with the member's read out.
-fn app_read(core: &mut Core, node: &Arc<dyn PlanePort>) -> (Flight, String) {
-    app_read_with_flags(core, node, 0)
-}
-
-fn app_read_with_flags(core: &mut Core, node: &Arc<dyn PlanePort>, flags: u32) -> (Flight, String) {
+/// List the member's published URI in a negotiated Apps session.
+fn publish_app(core: &mut Core, node: &Arc<dyn PlanePort>, flags: u32) -> (String, String) {
     let initialized = initialize_with_caps(core, node, APPS_SESSION_REVISION, app_host());
     assert_eq!(
         initialized.json()["result"]["capabilities"]["extensions"],
@@ -2496,34 +2497,23 @@ fn app_read_with_flags(core: &mut Core, node: &Arc<dyn PlanePort>, flags: u32) -
         .find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
         .map(|(_, value)| std::str::from_utf8(value).expect("a session id"))
         .expect("initialize opens an HTTP session");
-    let post = |core: &mut Core, message: Value| {
-        let body = json::to_vec(&message).expect("a document");
-        let mut flight = Flight::begin_with_flags(
-            node,
-            &Req {
-                method: "POST",
-                path: "/mcp",
-                query: "",
-                headers: &[
-                    ("content-type", "application/json"),
-                    ("accept", "application/json, text/event-stream"),
-                    ("mcp-session-id", session),
-                    ("mcp-protocol-version", APPS_SESSION_REVISION),
-                ],
-                body: &body,
-            },
-            flags,
-        );
-        flight.settle_core(core);
-        flight
-    };
-    let notice = post(
+    let notice = app_post(
         core,
+        node,
+        session,
+        flags,
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
     )
     .end(core);
     assert_eq!(notice.status, Some(202));
-    let listed = post(core, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).end(core);
+    let listed = app_post(
+        core,
+        node,
+        session,
+        flags,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .end(core);
     assert_eq!(listed.status, Some(200));
     let listing = listed.json();
     conforms(
@@ -2542,13 +2532,61 @@ fn app_read_with_flags(core: &mut Core, node: &Arc<dyn PlanePort>, flags: u32) -
         .map(str::to_owned)
         .unwrap_or_else(|| panic!("app_view names its UI resource: {view}"));
     assert!(published.starts_with("ui://"), "{published}");
-    let mut flight = post(
+    (session.to_owned(), published)
+}
+
+fn app_post(
+    core: &mut Core,
+    node: &Arc<dyn PlanePort>,
+    session: &str,
+    flags: u32,
+    message: Value,
+) -> Flight {
+    let body = json::to_vec(&message).expect("a document");
+    let mut flight = Flight::begin_with_flags(
+        node,
+        &Req {
+            method: "POST",
+            path: "/mcp",
+            query: "",
+            headers: &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-session-id", session),
+                ("mcp-protocol-version", APPS_SESSION_REVISION),
+            ],
+            body: &body,
+        },
+        flags,
+    );
+    flight.settle_core(core);
+    flight
+}
+
+fn open_app_read(
+    core: &mut Core,
+    node: &Arc<dyn PlanePort>,
+    session: &str,
+    published: &str,
+    id: u64,
+    flags: u32,
+) -> Flight {
+    let flight = app_post(
         core,
+        node,
+        session,
+        flags,
         json!({
-            "jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":published.as_str()}
+            "jsonrpc":"2.0","id":id,"method":"resources/read","params":{"uri":published}
         }),
     );
     assert_eq!(flight.told.member.as_deref(), Some("app"));
+    flight
+}
+
+fn app_read(core: &mut Core, node: &Arc<dyn PlanePort>) -> (Flight, String) {
+    let (session, published) = publish_app(core, node, 0);
+    let mut flight = open_app_read(core, node, &session, &published, 2, 0);
     flight.reach(core, false);
     (flight, published)
 }
@@ -2632,35 +2670,284 @@ fn apps_release_answers(
     (grants, apps_verdict(pending.trusts[0].0, verdict))
 }
 
+fn upstream_ui_result(id: &Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":{"contents":[{
+        "uri": ORIGINAL, "mimeType": APP_MIME, "text": RELEASE_HTML,
+        "_meta": {"ui": {"csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": true}}
+    }]}})
+}
+
+fn initialized_app_member(core: &mut Core, flight: &mut Flight, request: &Value, upstream: &str) {
+    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
+        "protocolVersion": APPS_SESSION_REVISION, "capabilities": {"tools":{}, "resources":{}},
+        "serverInfo":{"name":"app","version":"1"}
+    }});
+    conforms(
+        APPS_SESSION_REVISION,
+        "InitializeResult",
+        &reply,
+        &["result"],
+    );
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &[Pair {
+            name: Str::new("mcp-session-id"),
+            value: Bytes::new(upstream.as_bytes()),
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    flight.piece(core, p::FROM_UPSTREAM, 1, p::P_HEAD, head.as_bytes());
+    flight.body(core, 1, &json::to_vec(&reply).unwrap());
+    flight.finished(core, 1);
+    assert_eq!(
+        parsed(&flight.told.ups[2].body)["method"],
+        "notifications/initialized"
+    );
+    flight.head(core, 2, 202, None);
+    flight.finished(core, 2);
+}
+
+fn ordinary_app_member_session(core: &mut Core, node: &Arc<dyn PlanePort>, session: &str) {
+    let mut call = app_post(
+        core,
+        node,
+        session,
+        0,
+        json!({
+            "jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"app_view","arguments":{}}
+        }),
+    );
+    let first = call.member_request(core, false);
+    assert!(is_look(&first));
+    call.told.absorb(first);
+    call.head(core, 0, 405, None);
+    call.finished(core, 0);
+    let init = parsed(&call.told.ups[1].body);
+    assert_eq!(init["params"]["capabilities"], json!({}));
+    initialized_app_member(core, &mut call, &init, "ordinary-app");
+    let req = &call.told.ups.last().expect("negotiated listing").body;
+    let listing = live_catalogue::listed(&config(), "app", req);
+    call.head(core, 3, 200, Some("application/json"));
+    call.body(core, 3, &listing);
+    call.finished(core, 3);
+    let up = call.told.ups.last().expect("verified tool call");
+    let request = parsed(&up.body);
+    assert_eq!(request["method"], "tools/call");
+    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[]}});
+    let exchange = up.exchange;
+    call.head(core, exchange, 200, Some("application/json"));
+    call.body(core, exchange, &json::to_vec(&reply).unwrap());
+    call.finished(core, exchange);
+    call.end(core);
+    assert_eq!(
+        core.records
+            .get(&(SUBJECT.to_owned(), b"ups/app".to_vec()))
+            .map(Vec::as_slice),
+        Some(&b"2025-11-25 ordinary-app"[..])
+    );
+}
+
+#[test]
+fn apps_reads_negotiate_then_reuse_the_session_and_recheck_access() {
+    let mut core = Core::new();
+    let node = core.node();
+    let (session, published) = publish_app(&mut core, &node, 0);
+    ordinary_app_member_session(&mut core, &node, &session);
+    let mut flight = open_app_read(&mut core, &node, &session, &published, 2, 0);
+    flight.reach(&mut core, false);
+    assert!(!flight
+        .told
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id")));
+    flight.head(&mut core, 0, 405, None);
+    flight.finished(&mut core, 0);
+    let init = &flight.told.ups[1];
+    assert_eq!(init.exchange, 1);
+    let request = parsed(&init.body);
+    assert_eq!(request["method"], "initialize");
+    assert_eq!(request["params"]["capabilities"], app_host());
+    initialized_app_member(&mut core, &mut flight, &request, "up-app");
+    let read = parsed(&flight.told.ups[3].body);
+    assert_eq!(read["method"], "resources/read");
+    assert_eq!(read["params"], json!({"uri": ORIGINAL}));
+    let first_id = read["id"].clone();
+    assert!(first_id.as_str().is_some());
+    let reply = upstream_ui_result(&read["id"]);
+    flight.head(&mut core, 3, 200, Some("application/json"));
+    flight.body(&mut core, 3, &json::to_vec(&reply).unwrap());
+    flight.finished(&mut core, 3);
+    let delivered = flight.end(&mut core).json();
+    assert_eq!(
+        delivered["result"]["contents"][0]["uri"],
+        published.as_str()
+    );
+    assert_eq!(delivered["result"]["contents"][0]["text"], RELEASE_HTML);
+
+    assert_eq!(delivered["id"], 2);
+    // These two readers saw the old row. Another request replaces it before either answers.
+    let mut slow = open_app_read(&mut core, &node, &session, &published, 3, 0);
+    slow.reach(&mut core, false);
+    let mut stale = open_app_read(&mut core, &node, &session, &published, 4, 0);
+    stale.reach(&mut core, false);
+    let cache_key = core
+        .records
+        .keys()
+        .find(|(owner, key)| owner == SUBJECT && key.starts_with(b"app-ups/v1/"))
+        .expect("the capability-bound row was published")
+        .clone();
+    let newer = b"2025-11-25 newer-up-app".to_vec();
+    core.records.insert(cache_key.clone(), newer.clone());
+    let read = parsed(&slow.told.ups[0].body);
+    assert_ne!(read["id"], first_id);
+    assert_ne!(read["id"], parsed(&stale.told.ups[0].body)["id"]);
+    slow.head(&mut core, 0, 200, Some("application/json"));
+    slow.body(
+        &mut core,
+        0,
+        &json::to_vec(&upstream_ui_result(&read["id"])).unwrap(),
+    );
+    slow.finished(&mut core, 0);
+    assert_eq!(slow.end(&mut core).json()["id"], 3);
+    assert_eq!(core.records.get(&cache_key), Some(&newer));
+    stale.head(&mut core, 0, 404, None);
+    stale.finished(&mut core, 0);
+    assert_eq!(parsed(&stale.told.ups[1].body)["method"], "initialize");
+    assert_eq!(core.records.get(&cache_key), Some(&newer));
+    stale.head(&mut core, 1, 405, None);
+    stale.finished(&mut core, 1);
+    assert!(stale.end(&mut core).json().get("error").is_some());
+
+    let mut recover = open_app_read(&mut core, &node, &session, &published, 5, 0);
+    recover.reach(&mut core, false);
+    recover.head(&mut core, 0, 404, None);
+    recover.finished(&mut core, 0);
+    assert!(!core.records.contains_key(&cache_key));
+    let init = parsed(&recover.told.ups[1].body);
+    assert_eq!(init["params"]["capabilities"], app_host());
+    initialized_app_member(&mut core, &mut recover, &init, "recovered-app");
+    let read = parsed(&recover.told.ups[3].body);
+    assert_eq!(read["params"], json!({"uri": ORIGINAL}));
+    recover.head(&mut core, 3, 200, Some("application/json"));
+    recover.body(
+        &mut core,
+        3,
+        &json::to_vec(&upstream_ui_result(&read["id"])).unwrap(),
+    );
+    recover.finished(&mut core, 3);
+    assert_eq!(recover.end(&mut core).json()["id"], 5);
+    assert_eq!(
+        core.records.get(&cache_key).map(Vec::as_slice),
+        Some(&b"2025-11-25 recovered-app"[..])
+    );
+
+    // Independent downstream sessions of the same principal may reuse their caller request ID.
+    let (session, published) = publish_app(&mut core, &node, 0);
+    let mut resumed = open_app_read(&mut core, &node, &session, &published, 2, 0);
+    resumed.reach(&mut core, false);
+    let read = parsed(&resumed.told.ups[0].body);
+    assert_ne!(read["id"], first_id);
+    assert_eq!(read["method"], "resources/read");
+    assert_eq!(read["params"], json!({"uri": ORIGINAL}));
+    assert!(resumed
+        .told
+        .headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("mcp-session-id")
+            && value == b"recovered-app"));
+    core.grants
+        .remove(&(SUBJECT.to_owned(), "mcp_tool:app_view".to_owned()));
+    resumed.head(&mut core, 0, 200, Some("application/json"));
+    resumed.body(
+        &mut core,
+        0,
+        &json::to_vec(&upstream_ui_result(&read["id"])).unwrap(),
+    );
+    resumed.finished(&mut core, 0);
+    let denied = resumed.end(&mut core);
+    assert_eq!(denied.ups.len(), 1);
+    assert!(denied.json().get("error").is_some());
+    assert!(denied.json().get("result").is_none());
+}
+
+#[test]
+fn legacy_only_apps_member_is_refused_before_the_persistent_get() {
+    let mut core = Core::new();
+    let node = core.node();
+    let (mut flight, _) = app_read(&mut core, &node);
+    for exchange in [0, 1] {
+        flight.head(&mut core, exchange, 405, None);
+        flight.finished(&mut core, exchange);
+    }
+    let done = flight.end(&mut core);
+    assert_eq!(done.ups.len(), 2);
+    assert!(done.ups.iter().all(|up| up.method == "POST"));
+    assert_eq!(done.status, Some(200));
+    assert_eq!(done.json()["error"]["code"], -32030);
+    assert!(done.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("legacy upstream transport"));
+    assert!(done.json().get("result").is_none());
+}
+
 #[test]
 fn apps_consent_and_member_errors_wait_for_current_access() {
     let refused_open = Some((p::FROM_UPSTREAM, p::P_ERROR));
     let exhausted = Some((p::FROM_CORE, p::P_EXHAUSTED));
-    for (core_refusal, url, denied) in [
-        (refused_open, Some(CONNECT_URL), false),
-        (refused_open, Some(CONNECT_URL), true),
-        (exhausted, Some(CONNECT_URL), false),
-        (refused_open, None, false),
-        (exhausted, None, false),
-        (exhausted, None, true),
-        (None, None, false),
-        (None, None, true),
+    // None means that the walk refused before the upstream encoder. Exchanges 0, 1 and 3 are
+    // the first read, initialize, and the read sent after the initialized notification was accepted.
+    for (core_refusal, url, denied, exchange) in [
+        (refused_open, Some(CONNECT_URL), false, None),
+        (refused_open, Some(CONNECT_URL), false, Some(0)),
+        (refused_open, Some(CONNECT_URL), true, Some(0)),
+        (exhausted, Some(CONNECT_URL), false, Some(0)),
+        (refused_open, None, false, Some(0)),
+        (exhausted, None, false, Some(0)),
+        (exhausted, None, true, Some(0)),
+        (None, None, false, Some(0)),
+        (None, None, true, Some(0)),
+        (refused_open, Some(CONNECT_URL), false, Some(1)),
+        (refused_open, None, false, Some(3)),
+        (refused_open, Some(CONNECT_URL), true, Some(3)),
+        (refused_open, Some(CONNECT_URL), false, Some(3)),
+        (None, None, false, Some(3)),
     ] {
         let mut core = Core::new();
         let node = core.node();
-        let (mut flight, _) = app_read_with_flags(&mut core, &node, p::RQ_PROJECT);
+        let (session, published) = publish_app(&mut core, &node, p::RQ_PROJECT);
+        let mut flight = open_app_read(&mut core, &node, &session, &published, 2, p::RQ_PROJECT);
+        if exchange.is_some() {
+            flight.reach(&mut core, false);
+        }
+        let exchange = exchange.unwrap_or(0);
+        if exchange != 0 {
+            flight.head(&mut core, 0, 405, None);
+            flight.finished(&mut core, 0);
+            let marker = connection_refusal(Some(CONNECT_URL));
+            let late = flight.unsettled(p::FROM_UPSTREAM, 0, p::P_ERROR, marker.as_bytes());
+            assert!(!late.wants_core() && late.status.is_none() && late.ups.is_empty());
+            if exchange == 3 {
+                let init = parsed(&flight.told.ups[1].body);
+                initialized_app_member(&mut core, &mut flight, &init, "app-with-error");
+            }
+        }
         let pending = if let Some((from, flags)) = core_refusal {
             let bytes = connection_refusal(url);
-            flight.unsettled(from, 0, flags, bytes.as_bytes())
+            flight.unsettled(from, exchange, flags, bytes.as_bytes())
         } else {
             let id = parsed(&flight.told.ups.last().unwrap().body)["id"].clone();
             let error = json!({"jsonrpc": "2.0", "id": id, "error": {
                 "code": -32042, "message": "member-only detail",
                 "data": {"elicitations":[{"mode":"url","url":CONNECT_URL}]}
             }});
-            flight.head(&mut core, 0, 200, Some("application/json"));
-            flight.body(&mut core, 0, &json::to_vec(&error).unwrap());
-            flight.unsettled(p::FROM_UPSTREAM, 0, p::P_END, &[])
+            flight.head(&mut core, exchange, 200, Some("application/json"));
+            flight.body(&mut core, exchange, &json::to_vec(&error).unwrap());
+            flight.unsettled(p::FROM_UPSTREAM, exchange, p::P_END, &[])
         };
         assert!(pending.status.is_none() && pending.body.is_empty() && pending.stores.is_empty());
         let (grants, trust) = apps_release_answers(
@@ -2676,6 +2963,7 @@ fn apps_consent_and_member_errors_wait_for_current_access() {
                 && half.conversations.is_empty()
                 && done.conversations.is_empty()
         );
+        assert!(!done.commits.iter().any(|(check, _)| *check == 5));
         let reply = done.json();
         assert_eq!(done.status, Some(200));
         assert_eq!(reply["id"], 2);

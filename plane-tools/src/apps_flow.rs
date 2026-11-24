@@ -119,6 +119,20 @@ impl Scope<'_> {
     }
 }
 
+/// Legacy member-only rows do not record the capabilities sent at initialization.
+pub(crate) fn session_cache_key(
+    generation: u64,
+    member: &str,
+    token_scope: Option<&str>,
+    effective: &Profile,
+) -> String {
+    let identity = crate::codec::json(&(generation, member, token_scope, effective.capabilities()));
+    crate::cold::owned!(
+        "app-ups/v1/{}",
+        crate::ask::Hex(busbar_contract::crypto::sha256(&identity).as_ref())
+    )
+}
+
 /// One published URI's meaning, the record a read is judged against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Mapping {
