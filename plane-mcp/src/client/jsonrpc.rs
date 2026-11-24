@@ -98,9 +98,7 @@ impl Headers {
     /// `text` as a mirror header carries it.
     pub fn push_param(&mut self, suffix: &str, text: &str) {
         self.row(|n, v| {
-            n.push_str("mcp-param-");
-            n.push_str(suffix);
-            n.make_ascii_lowercase();
+            crate::codec::write_param_header_name(n, suffix);
             write_sentinel(v, text);
         });
     }

@@ -166,7 +166,7 @@ fn recognized_modern_errors_never_select_a_session_revision() {
     assert_eq!(stateless_outcome(404, &missing), StepOutcome::Answered);
     assert_eq!(probe_outcome(404, &missing), StepOutcome::Answered);
     // The same generic JSON-RPC code is not enough to identify a stdio discovery refusal's era.
-    assert_eq!(modern_error(&missing), None);
+    assert_eq!(transport_outcome(200, &missing), None);
 }
 
 #[test]

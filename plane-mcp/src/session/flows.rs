@@ -593,8 +593,8 @@ impl Mcp {
                 schema,
                 message.at("/params/arguments").as_ref(),
                 |suffix, text| {
-                    let mut name = crate::cold::owned!("mcp-param-{suffix}");
-                    name.make_ascii_lowercase();
+                    let mut name = String::new();
+                    crate::codec::write_param_header_name(&mut name, suffix);
                     let mut value = String::new();
                     crate::client::jsonrpc::write_sentinel(&mut value, text);
                     s.fields.push((name, value));

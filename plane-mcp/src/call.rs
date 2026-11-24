@@ -461,10 +461,10 @@ pub fn custom_param_mismatch(
     }
     // The grammar and the repeats are judged above, so every annotation met here is a valid,
     // distinct token.
+    let mut header_name = String::new();
     let refused = crate::adapt::for_each_annotation(entry.input_raw.as_ref(), |path, suffix| {
         let property = || path;
-        let mut header_name = crate::cold::owned!("mcp-param-{suffix}");
-        header_name.make_ascii_lowercase();
+        crate::codec::write_param_header_name(&mut header_name, suffix);
         let value = header(&header_name);
         let header_value = value.as_deref().map(str::trim);
         let body = path.argument_text(arguments.as_bytes());

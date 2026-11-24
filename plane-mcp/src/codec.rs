@@ -82,6 +82,18 @@ pub const CODE_URL_ELICITATION_REQUIRED: i64 = -32042;
 /// because every reserved code is wrong for a specific reason.
 pub const CODE_REFUSED: i64 = -32000;
 
+/// Prefix of the mirror header named by an `x-mcp-header` annotation.
+pub(crate) const PARAM_HEADER_PREFIX: &str = "mcp-param-";
+
+/// Write the lower-case field name for a parameter annotation into `out`.
+pub(crate) fn write_param_header_name(out: &mut String, suffix: &str) {
+    out.clear();
+    out.reserve(PARAM_HEADER_PREFIX.len() + suffix.len());
+    out.push_str(PARAM_HEADER_PREFIX);
+    out.push_str(suffix);
+    out.make_ascii_lowercase();
+}
+
 /// THE METHODS THIS DIALECT DISPATCHES. A method absent from here takes the `-32601` / `404` arm.
 pub const IMPLEMENTED_METHODS: &[&str] = &[
     "server/discover",

@@ -47,7 +47,7 @@ impl Mcp {
             return self.after(h, s, next, out);
         }
         if exchange == 0 && s.ladder.is_none() && ladder::begins(status, &raw) {
-            if let Some(template) = s.template.clone() {
+            if let Some(template) = s.template.take() {
                 let first = Answer { status, raw, sse };
                 let (climb, initialize) = Ladder::start(template, first);
                 // The session it opens is kept for the caller's next call to this member.
@@ -153,7 +153,7 @@ impl Mcp {
         match next {
             Next::Send(exchange) => Self::send_rung(s, &exchange, out),
             Next::Link(exchange) => {
-                s.link = s.ladder.as_ref().map(Ladder::link);
+                s.link = s.ladder.take().map(Ladder::into_link);
                 Self::send_rung(s, &exchange, out)
             }
             Next::Settle(answer) => {

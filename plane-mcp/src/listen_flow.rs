@@ -40,6 +40,9 @@ use crate::Mcp;
 /// How often a held HTTP subscription is stepped.
 const POLL_NS: u64 = 1_000_000_000;
 
+/// Keep the carrier detached long enough to write the subscription's final frame.
+const DETACH_TTL_S: u64 = MAX_LIFETIME_NS / 1_000_000_000 + 5;
+
 /// The most announcements one subscription keeps between two of its steps (the oldest go).
 const MAX_HELD_UPDATES: usize = 64;
 
@@ -146,7 +149,7 @@ impl Mcp {
             };
             s.answer(out, 200, acknowledgement.as_bytes())?;
             // The line's session stays as the subscription's watcher, for as long as the subscription can live.
-            wire::detach(out, MAX_LIFETIME_NS / 1_000_000_000 + 5, "")?;
+            wire::detach(out, DETACH_TTL_S, "")?;
             wire::wake_at(out, now.saturating_add(POLL_NS))?;
             s.watch = Some(LineWatch {
                 carrier: s.carrier,
@@ -165,7 +168,6 @@ impl Mcp {
         wire::respond_stream(out)?;
         wire::body(out, &sse_bytes(acknowledgement.as_bytes()))?;
         s.responded = true;
-        let ttl_s = MAX_LIFETIME_NS / 1_000_000_000 + 5;
         let mut watched: BTreeMap<String, String> = BTreeMap::new();
         for (uri, server) in servers {
             let Some(server) = server else {
@@ -181,10 +183,10 @@ impl Mcp {
             .filter(|key| (1..=128).contains(&key.len()))
             .peekable();
         if keys.peek().is_none() {
-            wire::detach(out, ttl_s, "")?;
+            wire::detach(out, DETACH_TTL_S, "")?;
         }
         for key in keys {
-            wire::detach(out, ttl_s, &key)?;
+            wire::detach(out, DETACH_TTL_S, &key)?;
         }
         wire::wake_at(out, now.saturating_add(POLL_NS))?;
         s.listen = Some(ListenCall {

@@ -9,6 +9,7 @@
 use busbar_contract::json::{json, Value};
 
 use super::*;
+use crate::call::OutboundCall;
 use crate::client::compat::INITIALIZE_ID;
 
 fn template() -> OutboundCall {
@@ -44,7 +45,7 @@ fn refused() -> Answer {
 }
 
 fn link() -> Link {
-    Link::new(template(), refused())
+    Link::new(template().into(), refused())
 }
 
 fn event(name: &str, data: &str) -> Vec<u8> {
@@ -85,7 +86,7 @@ fn only_a_refusal_that_names_no_session_tries_the_older_transport() {
 
 #[test]
 fn the_stream_is_opened_with_a_get_that_keeps_the_credential_and_asks_for_events() {
-    let open = open_request(&template());
+    let open = open_request(&template().into());
     assert_eq!(open.exchange, LINK);
     assert_eq!(open.call.verb, "GET");
     assert_eq!(open.call.target, "/sse");

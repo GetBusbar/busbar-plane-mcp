@@ -1781,17 +1781,15 @@ impl Mcp {
     ) -> Result<(), Fail> {
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
         // A session this caller's last call to the member opened and kept: the call goes out in it at once.
-        // Otherwise the template itself is what is sent: it is read here, not copied.
-        let lowered;
-        let call = match s.kept.clone().filter(|_| continuation.is_none()) {
+        let kept = s.kept.as_ref().filter(|_| continuation.is_none());
+        let call = match kept {
             Some((revision, session)) => {
                 let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template.clone(), revision, session);
+                    crate::ladder::Ladder::resume(template, *revision, session.clone());
                 s.ladder = Some(climb);
-                lowered = resumed;
-                &lowered
+                resumed
             }
-            None => &template,
+            None => template,
         };
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
@@ -1816,7 +1814,7 @@ impl Mcp {
         s.progress.sent(&call.body);
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
         // A member that refuses the stateless revision is climbed to with this request as the template.
-        s.template = Some(template);
+        s.template = kept.is_none().then_some(call);
         Ok(())
     }
 

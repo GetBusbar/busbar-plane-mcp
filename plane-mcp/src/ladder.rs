@@ -112,7 +112,7 @@ pub(crate) enum Rung {
 pub(crate) struct Ladder {
     rung: Rung,
     /// The stateless request, as the dialect builds it.
-    template: OutboundCall,
+    template: OutboundRequest,
     revision: Option<Revision>,
     session: Option<String>,
     /// The stateless answer that moved the ladder: the call's answer when the ladder cannot be climbed.
@@ -131,37 +131,43 @@ pub(crate) fn begins(status: u32, raw: &[u8]) -> bool {
         .is_ok_and(|status| compat::stateless_outcome(status, raw) == StepOutcome::Refused4xx)
 }
 
-fn request_of(call: &OutboundCall) -> OutboundRequest {
-    OutboundRequest {
-        url: call.target.clone().into_owned(),
-        headers: crate::client::jsonrpc::Headers::from_rows(call.fields.clone()),
-        body: call.body.clone(),
+impl From<OutboundCall> for OutboundRequest {
+    fn from(call: OutboundCall) -> Self {
+        Self {
+            url: call.target.into_owned(),
+            headers: crate::client::jsonrpc::Headers::from_rows(call.fields),
+            body: call.body,
+        }
     }
 }
 
-fn call_of(verb: &'static str, request: OutboundRequest) -> OutboundCall {
-    OutboundCall {
-        verb,
-        target: std::borrow::Cow::Owned(request.url),
-        fields: request.headers.into_rows(),
-        body: request.body,
+impl OutboundRequest {
+    /// A session exchange addressed to the path in this request.
+    pub(crate) fn into_call(self, verb: &'static str) -> OutboundCall {
+        OutboundCall {
+            verb,
+            target: std::borrow::Cow::Owned(self.url),
+            fields: self.headers.into_rows(),
+            body: self.body,
+        }
     }
 }
 
 impl Ladder {
     /// Begin the climb from the stateless attempt `first` of `template`: the `initialize` to send.
     pub(crate) fn start(template: OutboundCall, first: Answer) -> (Self, Exchange) {
+        let template = OutboundRequest::from(template);
         let mut request = OutboundRequest::default();
         compat::initialize_request(
             &mut request,
-            &request_of(&template),
-            &template.target,
+            &template,
+            &template.url,
             ASKED,
             CLIENT_VERSION,
         );
         let send = Exchange {
             exchange: exchange::INITIALIZE,
-            call: call_of("POST", request),
+            call: request.into_call("POST"),
         };
         let ladder = Ladder {
             rung: Rung::Initializing,
@@ -189,11 +195,12 @@ impl Ladder {
         revision: Revision,
         session: String,
     ) -> (Self, OutboundCall) {
+        let template = OutboundRequest::from(template);
         let mut lowered = OutboundRequest::default();
         compat::lower_request(
             &mut lowered,
-            &request_of(&template),
-            &template.target,
+            &template,
+            &template.url,
             revision,
             Some(session.as_str()),
             None,
@@ -212,7 +219,7 @@ impl Ladder {
             keep: true,
             resumed: true,
         };
-        (ladder, call_of("POST", lowered))
+        (ladder, lowered.into_call("POST"))
     }
 
     /// Whether the call went out in a kept session and its answer is still to come.
@@ -257,14 +264,14 @@ impl Ladder {
         let mut request = OutboundRequest::default();
         compat::initialized_notification(
             &mut request,
-            &request_of(&self.template),
-            &self.template.target,
+            &self.template,
+            &self.template.url,
             revision,
             self.session.as_deref(),
         );
         Next::Send(Exchange {
             exchange: exchange::INITIALIZED,
-            call: call_of("POST", request),
+            call: request.into_call("POST"),
         })
     }
 
@@ -275,15 +282,15 @@ impl Ladder {
         let mut request = OutboundRequest::default();
         compat::lower_request(
             &mut request,
-            &request_of(&self.template),
-            &self.template.target,
+            &self.template,
+            &self.template.url,
             revision,
             self.session.as_deref(),
             None,
         );
         Some(Exchange {
             exchange: exchange::CALL,
-            call: call_of("POST", request),
+            call: request.into_call("POST"),
         })
     }
 
@@ -299,8 +306,8 @@ impl Ladder {
             let mut request = OutboundRequest::default();
             compat::initialize_request(
                 &mut request,
-                &request_of(&self.template),
-                &self.template.target,
+                &self.template,
+                &self.template.url,
                 ASKED,
                 CLIENT_VERSION,
             );
@@ -310,7 +317,7 @@ impl Ladder {
             self.rung = Rung::Initializing;
             return Next::Send(Exchange {
                 exchange: exchange::INITIALIZE,
-                call: call_of("POST", request),
+                call: request.into_call("POST"),
             });
         }
         let (Some(revision), Some(session)) = (self.revision, self.session.as_deref()) else {
@@ -321,21 +328,20 @@ impl Ladder {
             return Next::Settle(answer);
         }
         let mut request = OutboundRequest::default();
-        compat::lower_request(
+        compat::session_envelope(
             &mut request,
-            &request_of(&self.template),
-            &self.template.target,
-            revision,
+            &self.template,
+            &self.template.url,
+            Vec::new(),
+            Some(revision),
             Some(session),
-            None,
         );
-        request.body.clear();
         request.headers.remove("content-type");
         self.held = Some(answer);
         self.rung = Rung::Closing;
         Next::Send(Exchange {
             exchange: exchange::CLOSE,
-            call: call_of("DELETE", request),
+            call: request.into_call("DELETE"),
         })
     }
 
@@ -346,8 +352,8 @@ impl Ladder {
     }
 
     /// The link a refused `initialize` leads to, for this call.
-    pub(crate) fn link(&self) -> crate::link::Link {
-        crate::link::Link::new(self.template.clone(), self.first.clone())
+    pub(crate) fn into_link(self) -> crate::link::Link {
+        crate::link::Link::new(self.template, self.first)
     }
 
     /// The ladder's stateless answer, for a rung that failed before the call was sent.

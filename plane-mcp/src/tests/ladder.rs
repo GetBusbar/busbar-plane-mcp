@@ -221,7 +221,7 @@ fn an_initialize_the_member_refuses_as_not_found_tries_its_older_event_stream() 
         };
         assert_eq!(open.exchange, crate::link::LINK);
         assert_eq!(open.call.verb, "GET");
-        assert_eq!(ladder.link().first(), refused());
+        assert_eq!(ladder.into_link().first(), refused());
     }
 }
 

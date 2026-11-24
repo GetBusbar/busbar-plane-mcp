@@ -14,7 +14,6 @@
 
 use busbar_contract::json::{JsonValueTrait as _, Value};
 
-use crate::call::OutboundCall;
 use crate::client::compat::{self, EventReader};
 use crate::client::jsonrpc::OutboundRequest;
 use crate::ladder::{self, Answer, Exchange};
@@ -63,30 +62,10 @@ pub(crate) struct Link {
     reader: EventReader,
     /// The events the last chunk completed, kept for the next.
     events: Vec<crate::client::compat::StreamEvent>,
-    template: OutboundCall,
+    template: OutboundRequest,
     first: Answer,
     address: String,
     call_id: Value,
-}
-
-fn request_of(call: &OutboundCall) -> OutboundRequest {
-    OutboundRequest {
-        url: call.target.clone().into_owned(),
-        headers: crate::client::jsonrpc::Headers::from_rows(call.fields.clone()),
-        body: call.body.clone(),
-    }
-}
-
-fn post(exchange: u32, request: OutboundRequest) -> Exchange {
-    Exchange {
-        exchange,
-        call: OutboundCall {
-            verb: "POST",
-            target: std::borrow::Cow::Owned(request.url),
-            fields: request.headers.into_rows(),
-            body: request.body,
-        },
-    }
 }
 
 /// Whether the member's answer to `initialize` allows trying the older transport at all.
@@ -97,34 +76,28 @@ pub(crate) fn tries(status: u32, raw: &[u8]) -> bool {
 }
 
 /// The GET that opens the stream: the template's credential and fields, the stateless mirror and the body gone.
-pub(crate) fn open_request(template: &OutboundCall) -> Exchange {
-    let mut lowered = OutboundRequest::default();
-    compat::lower_request(
-        &mut lowered,
-        &request_of(template),
-        &template.target,
-        Revision::R2024_11_05,
-        None,
+pub(crate) fn open_request(template: &OutboundRequest) -> Exchange {
+    let mut request = OutboundRequest::default();
+    compat::session_envelope(
+        &mut request,
+        template,
+        &template.url,
+        Vec::new(),
+        Some(Revision::R2024_11_05),
         None,
     );
-    lowered.headers.remove("content-type");
-    lowered.headers.remove("accept");
-    lowered.headers.push("accept", "text/event-stream");
-    let fields = lowered.headers.into_rows();
+    request.headers.remove("content-type");
+    request.headers.remove("accept");
+    request.headers.push("accept", "text/event-stream");
     Exchange {
         exchange: LINK,
-        call: OutboundCall {
-            verb: "GET",
-            target: template.target.clone(),
-            fields,
-            body: Vec::new(),
-        },
+        call: request.into_call("GET"),
     }
 }
 
 impl Link {
     /// A link for `template` (the stateless request), whose stateless answer `first` stands when it fails.
-    pub(crate) fn new(template: OutboundCall, first: Answer) -> Self {
+    pub(crate) fn new(template: OutboundRequest, first: Answer) -> Self {
         let call_id = crate::codec::wire_json::parse(&template.body)
             .ok()
             .and_then(|body| body.get("id").cloned())
@@ -194,7 +167,7 @@ impl Link {
     fn event(&mut self, name: Option<&str>, data: &str) -> LinkStep {
         match self.stage {
             Stage::Opening if name == Some("endpoint") => {
-                let base = format!("{PLACEHOLDER_ORIGIN}{}", self.template.target);
+                let base = format!("{PLACEHOLDER_ORIGIN}{}", self.template.url);
                 let Some(path) = compat::message_address(&base, data)
                     .ok()
                     .and_then(|address| url::Url::parse(&address).ok())
@@ -210,12 +183,15 @@ impl Link {
                 let mut request = OutboundRequest::default();
                 compat::initialize_request(
                     &mut request,
-                    &request_of(&self.template),
+                    &self.template,
                     &self.address,
                     Revision::R2024_11_05,
                     ladder::CLIENT_VERSION,
                 );
-                LinkStep::Send(post(ladder::exchange::INITIALIZE, request))
+                LinkStep::Send(Exchange {
+                    exchange: ladder::exchange::INITIALIZE,
+                    call: request.into_call("POST"),
+                })
             }
             Stage::Initializing if name.is_none() || name == Some("message") => {
                 match compat::offered_revision(data.as_bytes()) {
@@ -224,12 +200,15 @@ impl Link {
                         let mut request = OutboundRequest::default();
                         compat::initialized_notification(
                             &mut request,
-                            &request_of(&self.template),
+                            &self.template,
                             &self.address,
                             Revision::R2024_11_05,
                             None,
                         );
-                        LinkStep::Send(post(ladder::exchange::INITIALIZED, request))
+                        LinkStep::Send(Exchange {
+                            exchange: ladder::exchange::INITIALIZED,
+                            call: request.into_call("POST"),
+                        })
                     }
                     // Another message (not initialize's answer), or an answer that is not an offer.
                     None if self.answers_initialize(data) => self.end(LinkStep::Abandon),
@@ -277,13 +256,16 @@ impl Link {
             let mut request = OutboundRequest::default();
             compat::lower_request(
                 &mut request,
-                &request_of(&self.template),
+                &self.template,
                 &self.address,
                 Revision::R2024_11_05,
                 None,
                 None,
             );
-            return LinkStep::Send(post(ladder::exchange::CALL, request));
+            return LinkStep::Send(Exchange {
+                exchange: ladder::exchange::CALL,
+                call: request.into_call("POST"),
+            });
         }
         LinkStep::Wait
     }

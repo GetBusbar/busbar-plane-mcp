@@ -14,7 +14,7 @@ use busbar_contract::spans::{self, Edit, Span};
 use super::jsonrpc::{OutboundRequest, ProgressToken};
 use crate::adapt::H_SESSION_ID;
 use crate::codec::json;
-use crate::codec::wire_json::{at, int, is_object, member, raw_of, text, valid};
+use crate::codec::wire_json::{at, int, is_null, is_object, member, raw_of, text, valid};
 use crate::codec::{
     CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST, CODE_METHOD_NOT_FOUND,
     CODE_MISSING_CLIENT_CAPABILITY, CODE_REFUSED, CODE_UNSUPPORTED_PROTOCOL_VERSION, H_MCP_METHOD,
@@ -32,19 +32,8 @@ pub const INITIALIZE_ID: u64 = (1 << 53) - 1;
 /// refusal move the ladder. Recognized modern errors and other HTTP refusals do not.
 #[must_use]
 pub fn probe_outcome(status: u16, body: &[u8]) -> StepOutcome {
-    if (500..600).contains(&status) {
-        return StepOutcome::Unreachable;
-    }
-    if modern_error(body).is_some()
-        || (status == 404 && response_error(body) == Some(CODE_METHOD_NOT_FOUND))
-    {
-        return StepOutcome::Answered;
-    }
-    if matches!(status, 400 | 404 | 405) {
-        return StepOutcome::Refused4xx;
-    }
-    if (400..500).contains(&status) {
-        return StepOutcome::Answered;
+    if let Some(outcome) = transport_outcome(status, body) {
+        return outcome;
     }
     let code = valid(body)
         .then(|| at(body, "/error/code").and_then(|code| int(body, code)))
@@ -61,15 +50,23 @@ pub fn probe_outcome(status: u16, body: &[u8]) -> StepOutcome {
     }
 }
 
-/// A recognized modern protocol error, independent of the transport status. These codes
-/// establish the peer's era; they must never trigger an initialization fallback.
-fn modern_error(body: &[u8]) -> Option<i64> {
-    let code = response_error(body)?;
-    matches!(
-        code,
-        CODE_HEADER_MISMATCH | CODE_MISSING_CLIENT_CAPABILITY | CODE_UNSUPPORTED_PROTOCOL_VERSION
-    )
-    .then_some(code)
+/// The HTTP statuses and recognized error envelopes that decide either revision probe.
+fn transport_outcome(status: u16, body: &[u8]) -> Option<StepOutcome> {
+    let fallback = match status {
+        500..=599 => return Some(StepOutcome::Unreachable),
+        400 | 404 | 405 => Some(StepOutcome::Refused4xx),
+        400..=499 => return Some(StepOutcome::Answered),
+        _ => None,
+    };
+    match response_error(body) {
+        Some(
+            CODE_HEADER_MISMATCH
+            | CODE_MISSING_CLIENT_CAPABILITY
+            | CODE_UNSUPPORTED_PROTOCOL_VERSION,
+        ) => Some(StepOutcome::Answered),
+        Some(CODE_METHOD_NOT_FOUND) if status == 404 => Some(StepOutcome::Answered),
+        _ => fallback,
+    }
 }
 
 /// The `code` of a JSON-RPC error response (`jsonrpc` `2.0`, no `result`, an `error` with a
@@ -103,19 +100,8 @@ fn response_error(body: &[u8]) -> Option<i64> {
 /// and other application refusals are terminal; 5xx or no answer is not a revision signal.
 #[must_use]
 pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
-    if (500..600).contains(&status) {
-        return StepOutcome::Unreachable;
-    }
-    if modern_error(body).is_some()
-        || (status == 404 && response_error(body) == Some(CODE_METHOD_NOT_FOUND))
-    {
-        return StepOutcome::Answered;
-    }
-    if matches!(status, 400 | 404 | 405) {
-        return StepOutcome::Refused4xx;
-    }
-    if (400..500).contains(&status) {
-        return StepOutcome::Answered;
+    if let Some(outcome) = transport_outcome(status, body) {
+        return outcome;
     }
     let error = valid(body)
         .then(|| at(body, "/error"))
@@ -226,7 +212,7 @@ pub fn lower_request(
     let mut body: Vec<u8> = raw_of(&req.body).unwrap_or_default().into_bytes();
     if let (Some(id), true) = (id, body.first() == Some(&b'{')) {
         let token =
-            at(&body, "/params/_meta/progressToken").filter(|token| !is_null_at(&body, *token));
+            at(&body, "/params/_meta/progressToken").filter(|token| !is_null(&body, *token));
         if let Some(meta) = token.and_then(|_| at(&body, "/params/_meta")) {
             let token = json(&ProgressToken(&Raw::of(&id)));
             body = edit(body, meta, &[Edit::Set("progressToken", Cow::Owned(token))]);
@@ -262,10 +248,6 @@ pub fn lower_request(
     session_envelope(out, req, url, body, Some(revision), session);
 }
 
-fn is_null_at(doc: &[u8], span: Span) -> bool {
-    crate::codec::wire_json::is_null(doc, span)
-}
-
 /// `doc` with `edits` made to the object at `object` (unchanged when there is nothing to change).
 fn edit(doc: Vec<u8>, object: Span, edits: &[Edit<'_>]) -> Vec<u8> {
     match spans::members(&doc, object.start).and_then(|object| spans::apply(&doc, &object, edits)) {
@@ -284,7 +266,7 @@ fn edit_top(doc: Vec<u8>, edits: &[Edit<'_>]) -> Vec<u8> {
 
 /// The shared session-revision envelope: `template`'s headers without the stateless mirror, plus
 /// the version and session headers `revision` and `session` call for.
-fn session_envelope(
+pub(crate) fn session_envelope(
     out: &mut OutboundRequest,
     template: &OutboundRequest,
     url: &str,
@@ -301,7 +283,7 @@ fn session_envelope(
             && name != H_MCP_METHOD
             && name != H_MCP_NAME
             && name != H_SESSION_ID
-            && !name.starts_with("mcp-param-")
+            && !name.starts_with(crate::codec::PARAM_HEADER_PREFIX)
         {
             out.headers.push(name, value);
         }
