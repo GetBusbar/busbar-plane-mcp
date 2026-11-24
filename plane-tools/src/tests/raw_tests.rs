@@ -48,6 +48,19 @@ fn a_raw_member_reads_back_as_the_facade_writes_it() {
     assert!(absent.wait.as_bytes() == b"null" && absent.state.is_none());
 }
 
+#[test]
+fn the_byte_writer_matches_the_facade_for_escaped_duplicates_and_numbers() {
+    let document =
+        br#"{"w":{"z":1e+02,"\u0061":0,"a":"last","n":[123456789012345678901234567890]}}"#;
+    let typed: Holder = busbar_contract::json::parse(document).unwrap();
+    let tree = busbar_contract::json::parse_value(document).unwrap();
+    assert_eq!(typed.wait, Raw::of(&tree["w"]));
+    assert_eq!(
+        typed.wait.as_bytes(),
+        br#"{"a":"last","n":[123456789012345678901234567890],"z":1e+02}"#
+    );
+}
+
 /// Equal values are equal `Raw`s, and the tree it came from is the tree it gives back.
 #[test]
 fn raw_compares_by_bytes_and_gives_back_its_tree() {

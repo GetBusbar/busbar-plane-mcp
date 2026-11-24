@@ -10,29 +10,16 @@
 
 use std::borrow::Cow;
 
-use zeroize::Zeroize as _;
-
 use super::secret_json::SecretJson;
 
-/// A CALL TO ONE NAMED TARGET. The request half of the `Invoke` operation.
-/// Its tool name and its arguments are wiped when dropped. The arguments are never a JSON tree:
+/// The arguments a hook can screen for a call to one tool. The arguments are never a JSON tree:
 /// they are canonical text in custody ([`SecretJson`], DES-SONIC-WIPE r3), and `Debug` prints
 /// their length only.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InvokeReq {
-    /// THE TOOL BEING CALLED, in the caller's vocabulary — the name as PUBLISHED, which is not
-    /// necessarily the name the upstream knows it by.
-    pub(crate) tool: String,
     /// THE ARGUMENTS, as the caller sent them, in canonical form. An arbitrary JSON document by the
     /// protocol's own definition, so it is carried whole and not modelled further.
     pub(crate) arguments: SecretJson,
-}
-
-/// The arguments wipe themselves; the tool name is wiped here.
-impl Drop for InvokeReq {
-    fn drop(&mut self) {
-        self.tool.zeroize();
-    }
 }
 
 /// One content item, borrowed: a structured payload (a tool call's arguments), carried as the
@@ -84,8 +71,8 @@ impl InvokeReq {
     }
 
     /// The content projection, in request order: the one data item, the arguments.
-    pub(crate) fn content(&self) -> Vec<ContentItem<'_>> {
-        vec![ContentItem {
+    pub(crate) fn content(&self) -> [ContentItem<'_>; 1] {
+        [ContentItem {
             // The invocation family's author label — its own word for "the caller", not a chat
             // role.
             author: "user",

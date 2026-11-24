@@ -167,7 +167,10 @@ fn raising_adds_the_stateless_meta_and_mirrors_the_name() {
     assert!(bare["params"]["_meta"].is_object());
 
     let bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":[1]});
-    assert_eq!(raise(&Raw::of(&bad)), None);
+    assert_eq!(
+        raise(&Raw::of(&bad)).unwrap_err(),
+        crate::ir::Error("params")
+    );
 }
 
 #[test]

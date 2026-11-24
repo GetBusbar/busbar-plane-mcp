@@ -2800,7 +2800,7 @@ impl Mcp {
             out.put(generic::CONVERSATION, conversation)?;
             Ok(())
         })
-        .unwrap_or(Ok(()))
+        .map(|_| ())
     }
 
     /// State what core must answer before the request can be: grants, trust, a presented ask state.
@@ -4226,8 +4226,9 @@ impl Mcp {
         let entitled = s.entitled.clone();
         let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
         let written = s.params.as_ref();
+        let revision = s.revision.unwrap_or(crate::revision::Revision::R2026_07_28);
         let rendered = crate::reads::prompt_named(&self.catalogue, &id, written, &admit)
-            .and_then(|prompt| crate::reads::prompts_get(prompt, &id, written));
+            .and_then(|prompt| crate::reads::prompts_get(prompt, &id, written, revision));
         match rendered {
             Ok(body) => s.answer(out, 200, &body),
             Err(refusal) => s.refuse(out, &refusal),
