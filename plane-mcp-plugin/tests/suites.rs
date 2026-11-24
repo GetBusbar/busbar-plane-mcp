@@ -27,8 +27,12 @@ const OLDER: &[u8] = br#"{"files": {"url": "https://mcp.example.com/mcp",
 const ROUTE_METADATA: u32 = 1;
 const ROUTE_MCP: u32 = 2;
 
-fn headers() -> [Pair<'static>; 2] {
+fn headers(method: &'static str) -> [Pair<'static>; 3] {
     [
+        Pair {
+            name: Str::new("mcp-method"),
+            value: Bytes::new(method.as_bytes()),
+        },
         Pair {
             name: Str::new("content-type"),
             value: Bytes::new(b"application/json"),
@@ -71,7 +75,8 @@ const NOTICE: &[u8] = br#"{"jsonrpc": "2.0", "method": "notifications/cancelled"
 
 #[test]
 fn the_plane_suite() {
-    let heads = headers();
+    let heads = headers("prompts/list");
+    let notice_heads = headers("notifications/cancelled");
     let cases = [
         PlaneCase {
             req: arrival(
@@ -94,7 +99,7 @@ fn the_plane_suite() {
             expect_status: 200,
         },
         PlaneCase {
-            req: arrival(ROUTE_MCP, "POST", "/mcp", AUTH_PRINCIPAL, &heads),
+            req: arrival(ROUTE_MCP, "POST", "/mcp", AUTH_PRINCIPAL, &notice_heads),
             body: NOTICE,
             upstream: &[],
             lookups: &[],

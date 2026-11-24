@@ -759,6 +759,25 @@ impl Flight {
 
     /// One stateless POST to the endpoint.
     fn post(core: &mut Core, port: &Arc<dyn PlanePort>, body: &[u8]) -> Flight {
+        let value = parsed(body);
+        let mut headers = STATELESS_HEADERS.to_vec();
+        if let Some(method) = value["method"].as_str() {
+            headers.push(("mcp-method", method));
+            let key = match method {
+                "tools/call" | "prompts/get" => Some("name"),
+                "resources/read" => Some("uri"),
+                "tasks/get" | "tasks/update" | "tasks/cancel" => Some("taskId"),
+                _ => None,
+            };
+            if let Some(name) = key.and_then(|key| value["params"][key].as_str()) {
+                assert!(
+                    name.bytes()
+                        .all(|b| b.is_ascii_graphic() && b != b'=' && b != b'?'),
+                    "fixture needs sentinel encoding"
+                );
+                headers.push(("mcp-name", name));
+            }
+        }
         Flight::open(
             core,
             port,
@@ -766,7 +785,7 @@ impl Flight {
                 method: "POST",
                 path: "/mcp",
                 query: "",
-                headers: STATELESS_HEADERS,
+                headers: &headers,
                 body,
             },
         )

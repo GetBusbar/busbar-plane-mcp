@@ -1409,9 +1409,10 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let line = call.line;
-        // The headers a message's own fields imply are decided under, ahead of the caller's.
+        // Only headerless lines and raised session messages synthesize routing mirrors.
+        // Native stateless HTTP must supply its own mirrors for intermediary-safe routing.
         let mut mirrored = crate::client::jsonrpc::Headers::default();
-        if let Some(message) = message {
+        if let Some(message) = message.filter(|_| line || call.ses.is_some()) {
             crate::codec::mirrored(message.as_bytes(), &mut mirrored);
         }
         let field = |name: &str| {

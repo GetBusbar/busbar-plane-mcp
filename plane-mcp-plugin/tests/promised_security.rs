@@ -619,17 +619,32 @@ fn identity(subject: &str) -> Vec<u8> {
     who.as_bytes().to_vec()
 }
 
-fn headers() -> [Pair<'static>; 2] {
-    [
-        Pair {
-            name: Str::new("content-type"),
-            value: Bytes::new(b"application/json"),
-        },
-        Pair {
-            name: Str::new("mcp-protocol-version"),
-            value: Bytes::new(b"2026-07-28"),
-        },
-    ]
+fn headers(body: &[u8]) -> Vec<(String, String)> {
+    let mut fields = vec![
+        ("content-type".into(), "application/json".into()),
+        ("mcp-protocol-version".into(), "2026-07-28".into()),
+    ];
+    let Ok(value) = busbar_contract::json::parse::<Value>(body) else {
+        return fields;
+    };
+    if let Some(method) = value["method"].as_str() {
+        fields.push(("mcp-method".into(), method.into()));
+        let key = match method {
+            "tools/call" | "prompts/get" => Some("name"),
+            "resources/read" => Some("uri"),
+            "tasks/get" | "tasks/update" | "tasks/cancel" => Some("taskId"),
+            _ => None,
+        };
+        if let Some(name) = key.and_then(|key| value["params"][key].as_str()) {
+            assert!(
+                name.bytes()
+                    .all(|b| b.is_ascii_graphic() && b != b'=' && b != b'?'),
+                "fixture needs sentinel encoding"
+            );
+            fields.push(("mcp-name".into(), name.into()));
+        }
+    }
+    fields
 }
 
 /// The caller declares every capability an ask needs, so only the registration's grant decides.
@@ -670,7 +685,14 @@ struct Flight {
 impl Flight {
     fn open(core: &mut Core, port: &Arc<dyn PlanePort>, subject: &str, body: &[u8]) -> Flight {
         let who = identity(subject);
-        let heads = headers();
+        let fields = headers(body);
+        let heads: Vec<Pair<'_>> = fields
+            .iter()
+            .map(|(name, value)| Pair {
+                name: Str::new(name),
+                value: Bytes::new(value.as_bytes()),
+            })
+            .collect();
         let req = PlaneIn {
             route: ROUTE_MCP,
             flags: 0,
