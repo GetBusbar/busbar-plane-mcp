@@ -537,3 +537,45 @@ impl Mcp {
         }
     }
 }
+
+#[cfg(test)]
+mod send_gate_tests {
+    use super::super::{Call, SendGate};
+    use crate::task_flow::TaskCall;
+    use crate::tool_tasks::RUN_LEASE_MS;
+
+    /// Every upstream send of a call passes the one gate, `Call::send_gate`: an exchange (`Mcp::send_rung`)
+    /// and the held `2024-11-05` link (`Mcp::hold_link`) alike, with no second check beside it. A task that may
+    /// no longer send (its lease run out, or settled) stops every send; otherwise the send carries the scope the
+    /// call's credential is asked for, the same one for an exchange and for the link.
+    #[test]
+    fn one_gate_stops_every_send_of_a_task_that_may_no_longer_send() {
+        let mut call = Call::new(false, String::new());
+        assert!(matches!(call.send_gate(1), SendGate::Open(None)));
+        call.up_scope = Some(String::from("fs_read_file"));
+        assert!(matches!(
+            call.send_gate(1),
+            SendGate::Open(Some("fs_read_file"))
+        ));
+        let sent = 900_000_000_000;
+        call.task = Some(TaskCall::live_for_test(sent));
+        assert!(matches!(
+            call.send_gate(sent + 1),
+            SendGate::Open(Some("fs_read_file"))
+        ));
+        assert!(
+            matches!(
+                call.send_gate(sent + RUN_LEASE_MS * 1_000_000),
+                SendGate::Stopped
+            ),
+            "a task whose lease ran out sends nothing more, the held link included"
+        );
+        if let Some(task) = call.task.as_mut() {
+            task.settling = true;
+        }
+        assert!(
+            matches!(call.send_gate(sent + 1), SendGate::Stopped),
+            "a settled task sends nothing more, the held link included"
+        );
+    }
+}

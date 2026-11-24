@@ -233,6 +233,16 @@ impl TaskCall {
         !self.settling && now_ns < self.lease_until_ns
     }
 
+    /// A runner whose call went out at `sent_ns`, its lease taken then (the session gate's tests).
+    #[cfg(test)]
+    pub(crate) fn live_for_test(sent_ns: u64) -> Self {
+        let mut t = TaskCall::new(String::from("test"), None, Raw::null(), Ack::Created);
+        t.lease_from(sent_ns);
+        t.runner = true;
+        t.live = true;
+        t
+    }
+
     pub(crate) fn publishing_park(&self) -> bool {
         matches!(self.then, Some(Then::Parked))
     }
