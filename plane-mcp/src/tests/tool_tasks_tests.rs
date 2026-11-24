@@ -1131,3 +1131,54 @@ fn partial_relay_answer_retains_the_task_for_the_remaining_window() {
     assert!(store.commit(&ops));
     assert_eq!(store.read(ID).expect("still parked").remaining().len(), 1);
 }
+
+#[test]
+fn retry_resumes_a_legacy_fully_answered_park_once_with_its_original_answers() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let parked = park(
+        &mut store,
+        &task,
+        vec![elicitation("one"), elicitation("two")],
+    );
+    assert!(!parked.leased());
+    store.put_all(vec![
+        (answer_key(ID, false, "one"), answer_record("one", &"yes")),
+        (answer_key(ID, false, "two"), answer_record("two", &"no")),
+    ]);
+    let task = store.read(ID).expect("persisted completed inputs");
+    let retry =
+        busbar_contract::json::from_value(&json!({"two": "different", "unknown": "ignored"}))
+            .expect("map");
+    let Planned::Commit {
+        ops,
+        next: Next::Continue { gen: 2, .. },
+    } = plan_update(&task, &retry, T0 + 5)
+    else {
+        panic!("recover the completed park")
+    };
+    assert!(store.commit(&ops));
+    assert!(!store.commit(&ops));
+    let running = store.read(ID).expect("working");
+    assert_eq!(running.status(), Status::Working);
+    assert!(running.leased());
+    assert!(store.0.contains_key(&run_key(ID, 2)));
+    assert_eq!(running.answers().get("one"), Some(json!("yes")));
+    assert_eq!(running.answers().get("two"), Some(json!("no")));
+    assert_eq!(running.answers().get("unknown"), None);
+    assert!(matches!(
+        plan_update(&running, &retry, T0 + 6),
+        Planned::Ack
+    ));
+}
+
+#[test]
+fn an_empty_park_does_not_claim_a_continuation() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let task = park(&mut store, &task, vec![]);
+    assert!(matches!(
+        plan_update(&task, &Map::default(), T0 + 5),
+        Planned::Ack
+    ));
+}
