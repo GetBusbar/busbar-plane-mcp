@@ -1769,3 +1769,133 @@ fn stateless_http_requires_the_callers_routing_mirrors() {
         assert_eq!(told.json()["id"], json!(41));
     }
 }
+
+/// A reconnect replays the old GET's retained bytes, then owns a separate live ID space.
+/// Two GETs resuming the same cursor must never overwrite each other's retained events.
+#[test]
+fn resumed_gets_replay_before_live_events_without_reusing_retained_ids() {
+    const SESSION: &str = "0123456789abcdef0123456789abcdef";
+    const URI: &str = "file:///resume";
+
+    fn ids(body: &[u8]) -> Vec<String> {
+        std::str::from_utf8(body)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("id: ").map(str::to_owned))
+            .collect()
+    }
+
+    fn open(
+        core: &mut Core,
+        node: &Arc<dyn PlanePort>,
+        version: &str,
+        last: Option<&str>,
+    ) -> Flight {
+        let mut headers = vec![
+            ("accept", "text/event-stream"),
+            ("mcp-session-id", SESSION),
+            ("mcp-protocol-version", version),
+        ];
+        if let Some(last) = last {
+            headers.push(("last-event-id", last));
+        }
+        let stream = Flight::open(
+            core,
+            node,
+            &Req {
+                method: "GET",
+                path: "/mcp",
+                query: "",
+                headers: &headers,
+                body: &[],
+            },
+        );
+        assert_eq!(stream.told.status, Some(200));
+        assert!(stream.told.detached);
+        stream
+    }
+
+    fn update(stream: &mut Flight, core: &mut Core) {
+        stream.piece(core, p::FROM_CORE, 0, p::P_SIGNAL | p::P_TEXT,
+            br#"{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"file:///resume"}}"#);
+        stream.timer(core);
+    }
+
+    for version in ["2025-06-18", "2025-11-25"] {
+        let mut core = Core::new();
+        core.grants
+            .insert((SUBJECT.to_owned(), format!("mcp_tool:fs_{URI}")));
+        let mut cfg = parsed(&core.config);
+        cfg["servers"]["fs"]["resources_allow"] = json!({"file:///resume": {"name": "resume"}});
+        core.config = json::to_vec(&cfg).unwrap();
+        core.records.insert(
+            (SUBJECT.to_owned(), format!("ses/{SESSION}").into_bytes()),
+            json::to_vec(&json!({"v": version, "subs": [URI]})).unwrap(),
+        );
+        let node = core.node();
+        let mut original = open(&mut core, &node, version, None);
+        original.timer(&mut core);
+        update(&mut original, &mut core);
+        update(&mut original, &mut core);
+        let old_ids = ids(&original.told.body);
+        assert_eq!(old_ids.len(), 2);
+        let retained: BTreeMap<_, _> = core
+            .records
+            .iter()
+            .filter(|((_, key), _)| key.starts_with(b"sev/"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        assert_eq!(retained.len(), 2);
+        // Select the second complete event by its ID, retaining its exact wire representation.
+        let second_start = original
+            .told
+            .body
+            .windows(old_ids[1].len())
+            .position(|window| window == old_ids[1].as_bytes())
+            .unwrap()
+            - 4;
+        let expected_replay = &original.told.body[second_start..];
+        let mut first = open(&mut core, &node, version, Some(&old_ids[0]));
+        let mut second = open(&mut core, &node, version, Some(&old_ids[0]));
+        assert_eq!(first.told.body, expected_replay);
+        assert_eq!(second.told.body, expected_replay);
+        first.timer(&mut core);
+        second.timer(&mut core);
+        update(&mut first, &mut core);
+        update(&mut second, &mut core);
+        update(&mut original, &mut core);
+        let first_ids = ids(&first.told.body);
+        let second_ids = ids(&second.told.body);
+        assert_eq!(first_ids.len(), 2);
+        assert_eq!(second_ids.len(), 2);
+        let live_ids = [&first_ids[1], &second_ids[1]];
+        for id in live_ids {
+            assert!(
+                !old_ids.contains(id),
+                "a live event must not repeat a replayed ID"
+            );
+        }
+        assert_ne!(
+            first_ids[1], second_ids[1],
+            "concurrent GETs own separate IDs"
+        );
+        assert_eq!(ids(&original.told.body).len(), 3);
+        for (key, value) in retained {
+            assert_eq!(
+                core.records.get(&key),
+                Some(&value),
+                "reconnecting preserves old records"
+            );
+        }
+        assert_eq!(
+            core.records
+                .keys()
+                .filter(|(_, key)| key.starts_with(b"sev/"))
+                .count(),
+            5
+        );
+        first.end(&mut core);
+        second.end(&mut core);
+        original.end(&mut core);
+    }
+}
