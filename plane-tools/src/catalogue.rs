@@ -437,7 +437,7 @@ impl Catalogue {
                         name: Some(normalise(allow.name.as_deref().unwrap_or(uri))),
                         description: allow.description.as_deref().map(normalise),
                         mime_type: allow.mime_type.clone(),
-                        text: allow.text.clone(),
+                        text: allow.text.as_deref().map(normalise),
                         blob: allow.blob.clone(),
                     },
                 );

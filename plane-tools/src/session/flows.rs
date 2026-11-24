@@ -253,7 +253,10 @@ impl Mcp {
         let arrival = sessions::arrive(
             req.method.get(),
             req.query.get().trim_start_matches('?'),
-            call.field("accept"),
+            call.fields
+                .iter()
+                .filter(|(name, _)| name == "accept")
+                .map(|(_, value)| value.as_str()),
             call.field(crate::adapt::H_SESSION_ID),
             call.field(crate::codec::H_PROTOCOL_VERSION),
             value.as_ref(),
@@ -309,20 +312,27 @@ impl Mcp {
                 // looked up under it (a foreign or guessed id finds nothing: 404).
                 wire::handle(out, &ses.id)?;
                 wire::lookup_caller(out, &sessions::session_key(&ses.id))?;
-                if call.project && then == Then::Message {
-                    // Core accepts the conversation only here, before it answers the session lookup.
-                    if value
+                if call.project
+                    && then == Then::Message
+                    && value
                         .as_ref()
                         .and_then(|v| v.get("method"))
                         .and_then(Value::as_str)
                         == Some(crate::codec::METHOD_TOOLS_CALL)
-                    {
-                        if let Step::Dispatch(raised) =
-                            sessions::step(ses.message.as_ref(), carriage == Carriage::Address)
-                        {
-                            Self::project(raised.get("params").map(Raw::of).as_ref(), out)?;
-                        }
-                    }
+                {
+                    // Core accepts the conversation only here, before it answers the session lookup.
+                    let params = ses
+                        .message
+                        .as_ref()
+                        .filter(|message| {
+                            matches!(
+                                crate::tool_arrival::request(message),
+                                Ok(crate::tool_arrival::Envelope::Request { .. })
+                            )
+                        })
+                        .and_then(crate::adapt::raise)
+                        .and_then(|raised| raised.at("/params"));
+                    Self::project(params.as_ref(), out)?;
                 }
                 call.ses = Some(ses);
                 call.stage = Stage::Session;
@@ -652,8 +662,14 @@ impl Mcp {
         let step = sessions::step(
             s.ses.as_ref().and_then(|ses| ses.message.as_ref()),
             rec.legacy,
+            revision,
         );
         match step {
+            Step::Refuse(refusal)
+                if !rec.legacy && revision == Revision::R2025_11_25 && refusal.id.is_none() =>
+            {
+                s.direct(out, refusal.status, &sessions::unidentified_error(&refusal))
+            }
             Step::Initialize { id, caps } if rec.legacy => {
                 s.serve(true);
                 if let Some(ses) = s.ses.as_mut() {

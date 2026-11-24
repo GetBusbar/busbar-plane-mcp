@@ -72,7 +72,7 @@ fn resources_read(
 }
 
 fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result<Cow<'t, str>, ()> {
-    super::substitute_arguments(template, params.map(Raw::of).as_ref())
+    Arguments::gather(params.map(Raw::of).as_ref()).substitute(template)
 }
 
 fn read(bytes: Vec<u8>) -> Value {
@@ -351,4 +351,59 @@ fn unknown_prompt_is_invalid_params_and_oversized_selectors_are_not_echoed() {
     assert!(refusal.body().len() < 1024);
     let refusal = resources_read(&c, &json!(1), Some(&json!({"uri":long})), &everyone).unwrap_err();
     assert!(refusal.body().len() < 1024);
+}
+
+#[test]
+fn escaped_argument_names_and_values_share_the_last_binding_across_messages() {
+    // Raw preserves both spellings for this reader-level check.
+    let raw =
+        Raw::from_written(br#"{"name":"fs_typed","arguments":{"who":"Ann","w\u0068o":"A\"B"}}"#);
+    let c = catalogue();
+    let prompt = super::prompt_named(&c, &7, Some(&raw), &everyone).unwrap();
+    let response = read(super::prompts_get(prompt, &7, Some(&raw)).unwrap());
+    let messages = &response["result"]["messages"];
+    assert_eq!(messages[0]["content"]["text"], "Hi A\"B");
+    assert_eq!(
+        messages[2]["content"]["resource"]["uri"],
+        "file:///note/A\"B"
+    );
+
+    let raw = Raw::from_written(br#"{"arguments":{"who":"Ann","who":null}}"#);
+    assert_eq!(
+        Arguments::gather(Some(&raw)).substitute("{who}").unwrap(),
+        "{who}"
+    );
+}
+
+#[test]
+fn static_text_is_normalised_and_template_text_is_normalised_after_substitution() {
+    let section = br#"{"docs":{"url":"https://docs.example/mcp","pin":{"mechanism":"unpinned"},
+        "prompts_allow":{"example":{"description":"An <b>example</b>","template":"<{tag}>example</{tag}>"}},
+        "resources_allow":{"docs://ref":{"name":"<b>title</b>","text":"<b>reference</b>"}},
+        "resource_templates_allow":{"docs://ref/{tag}":{"text":"<{tag}>reference</{tag}>"}}}}"#;
+    let c = Catalogue::build(
+        1,
+        &crate::statement::test_support::read_tools_section(section).unwrap(),
+    );
+    let params = json!({"name":"docs_example","arguments":{"tag":"b"}});
+    let prompt = prompt_named(&c, &json!(1), Some(&params), &everyone).unwrap();
+    let rendered = read(prompts_get(prompt, &json!(1), Some(&params)).unwrap());
+    assert_eq!(rendered["result"]["description"], "An example");
+    assert_eq!(
+        rendered["result"]["messages"][0]["content"]["text"],
+        "example"
+    );
+    let listed = read(c.prompts_list(&1, &everyone));
+    assert_eq!(listed["result"]["prompts"][0]["description"], "An example");
+    let concrete = match c.resource_by_uri(&everyone, "docs://ref") {
+        Lookup::One(res) => concrete_content(res),
+        _ => panic!("one resource"),
+    };
+    assert!(matches!(concrete.text, Some(Cow::Borrowed("reference"))));
+    for uri in ["docs://ref", "docs://ref/b"] {
+        let content =
+            read(resources_read(&c, &json!(1), Some(&json!({"uri":uri})), &everyone).unwrap());
+        assert_eq!(content["result"]["contents"][0]["text"], "reference");
+        assert_eq!(content["result"]["contents"][0]["uri"], uri);
+    }
 }
