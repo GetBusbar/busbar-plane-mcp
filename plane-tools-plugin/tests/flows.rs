@@ -3887,6 +3887,8 @@ fn progress_g_a_stdio_member_s_progress_reaches_the_caller() {
     let body = progress_call("kid_work", json!("tok-1"));
     let mut flight = stdio_look(&mut core, &node, &body);
     for meta in [
+        r#"{"io.modelcontextprotocol/subscriptionId":"sub-2"}"#,
+        r#"{"io.modelcontextprotocol/subscriptionId":2}"#,
         r#"{"io.modelcontextprotocol/subscriptionId":false}"#,
         r#"{"io.modelcontextprotocol/subscriptionId":0.5}"#,
         r#"{"io.modelcontextprotocol/subscriptionId":2,"io.modelcontextprotocol/subscriptionId":"two"}"#,

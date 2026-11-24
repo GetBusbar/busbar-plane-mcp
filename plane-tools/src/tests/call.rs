@@ -2114,6 +2114,41 @@ fn tok() -> Raw {
 }
 
 #[test]
+fn progress_metadata_follows_the_direct_calls_revision() {
+    use crate::revision::Revision;
+    let subscription = crate::subscribe::SUBSCRIPTION_ID;
+    for (revision, meta, forwarded) in [
+        (
+            Revision::R2026_07_28,
+            json!({"example.com/source":"queue"}),
+            true,
+        ),
+        (
+            Revision::R2026_07_28,
+            json!({(subscription):"sub-2"}),
+            false,
+        ),
+        (
+            Revision::R2025_11_25,
+            json!({(subscription):{"value":"open"}}),
+            true,
+        ),
+        (Revision::R2025_06_18, json!({(subscription):"sub-2"}), true),
+    ] {
+        let mut relay = relay_sent_busbar_1();
+        relay.schema_revision = Some(revision);
+        let message = json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":50,"_meta":&meta}});
+        let bytes = crate::codec::json(&message);
+        let frame = relay.frame(&bytes, &tok(), ProgressTo::Line(1));
+        assert_eq!(frame.is_some(), forwarded);
+        if let Some(frame) = frame {
+            let emitted: Value = busbar_contract::json::parse(frame).expect("a progress message");
+            assert_eq!(emitted["params"]["_meta"], meta);
+        }
+    }
+}
+
+#[test]
 fn a_progress_message_is_written_with_the_callers_token_in_key_order() {
     let same = [
         MEMBER_MESSAGE,

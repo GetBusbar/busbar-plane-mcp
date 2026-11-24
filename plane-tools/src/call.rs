@@ -1507,11 +1507,9 @@ impl ProgressRelay {
                 .ok()?
                 .single_member("_meta")
                 .ok()??;
-            if meta
-                .single_member(crate::subscribe::SUBSCRIPTION_ID)
-                .ok()?
-                .is_some_and(|id| !crate::codec::wire_json::is_string_or_integer(id.bytes()))
-            {
+            // This notification belongs to the in-flight call. Only subscriptions/listen
+            // delivers notifications under the modern subscription identifier.
+            if meta.member(crate::subscribe::SUBSCRIPTION_ID).is_some() {
                 return None;
             }
         }
