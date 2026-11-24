@@ -160,9 +160,9 @@ impl Mcp {
             return Ok(());
         }
         // A held stream like any other: past its owner's quota it is refused, and no other is ended for it.
-        let Some(slot) = self.streams.hold(&s.principal) else {
-            let refusal = self.streams.refusal_for(&s.principal, Some(id));
-            return s.refuse(out, &refusal);
+        let slot = match self.streams.hold(&s.principal) {
+            Ok(slot) => slot,
+            Err(limit) => return s.refuse(out, &limit.refusal(Some(id))),
         };
         // On HTTP the session is the subscription: its response is the stream, its keys the uris it watches.
         wire::respond_stream(out)?;

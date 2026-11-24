@@ -48,6 +48,22 @@ pub(crate) struct Slot {
     owner: Arc<str>,
 }
 
+/// The limit that refused a stream at admission.
+#[derive(Debug)]
+pub(crate) enum Limit {
+    Owner,
+    Instance,
+}
+
+impl Limit {
+    pub(crate) fn refusal(self, id: Option<Raw>) -> Refusal {
+        match self {
+            Self::Owner => refusal(id),
+            Self::Instance => instance_refusal(id),
+        }
+    }
+}
+
 impl Streams {
     /// A table whose instance-wide bound is `cap` (the instance's is [`MAX_STREAMS_PER_INSTANCE`]).
     pub(crate) fn with_cap(cap: usize) -> Self {
@@ -57,28 +73,27 @@ impl Streams {
         }
     }
 
-    /// Take a place for one more stream of `owner`, or `None` when it holds the most it may or the instance
-    /// holds the most it may.
-    pub(crate) fn hold(self: &Arc<Self>, owner: &str) -> Option<Slot> {
+    /// Take a place for one more stream of `owner`, or return the limit hit. The owner's quota takes
+    /// precedence when both limits are full.
+    pub(crate) fn hold(self: &Arc<Self>, owner: &str) -> Result<Slot, Limit> {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if held.total >= self.cap {
-            return None;
-        }
         // The owner's name is copied once, when its first stream is held; its slots share that copy.
         let owner = match held.by_owner.get_key_value(owner) {
-            Some((_, count)) if *count >= MAX_STREAMS_PER_OWNER => return None,
+            Some((_, count)) if *count >= MAX_STREAMS_PER_OWNER => return Err(Limit::Owner),
+            _ if held.total >= self.cap => return Err(Limit::Instance),
             Some((name, _)) => Arc::clone(name),
             None => Arc::from(owner),
         };
         *held.by_owner.entry(Arc::clone(&owner)).or_insert(0) += 1;
         held.total += 1;
-        Some(Slot {
+        Ok(Slot {
             streams: Arc::clone(self),
             owner,
         })
     }
 
     /// How many streams `owner` holds now.
+    #[cfg(test)]
     pub(crate) fn held_by(&self, owner: &str) -> usize {
         self.held
             .lock()
@@ -89,7 +104,6 @@ impl Streams {
             .unwrap_or(0)
     }
 
-    /// How many streams the instance holds now.
     /// How many owners the table keeps an entry for (each entry holds the owner's name).
     #[cfg(test)]
     pub(crate) fn owners(&self) -> usize {
@@ -100,19 +114,10 @@ impl Streams {
             .len()
     }
 
+    /// How many streams the instance holds now.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).total
-    }
-
-    /// The refusal of `owner`'s next stream, once [`Self::hold`] said no: its own quota when it is the one
-    /// full, otherwise the instance's.
-    pub(crate) fn refusal_for(&self, owner: &str, id: Option<Raw>) -> Refusal {
-        if self.held_by(owner) >= MAX_STREAMS_PER_OWNER {
-            refusal(id)
-        } else {
-            instance_refusal(id)
-        }
     }
 }
 
@@ -140,7 +145,7 @@ pub(crate) const QUOTA_MESSAGE: &str =
     "this caller holds 16 open streams, the most one caller may hold; close one and open again";
 
 /// The refusal of a stream past its owner's quota.
-pub(crate) fn refusal(id: Option<Raw>) -> Refusal {
+fn refusal(id: Option<Raw>) -> Refusal {
     Refusal {
         status: 429,
         id,
@@ -154,7 +159,7 @@ pub(crate) fn refusal(id: Option<Raw>) -> Refusal {
 
 /// The refusal of a stream while the instance holds the most it may: no caller's is ended for it, so this
 /// one is told to come back later.
-pub(crate) fn instance_refusal(id: Option<Raw>) -> Refusal {
+fn instance_refusal(id: Option<Raw>) -> Refusal {
     Refusal {
         status: 503,
         id,

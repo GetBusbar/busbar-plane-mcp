@@ -390,9 +390,12 @@ impl Mcp {
                 "an MCP 2024-11-05 event stream opened on the ungoverned chain: every caller is one owner, so a session id isolates nothing between callers",
             );
         }
-        let Some(slot) = self.streams.hold(&call.principal) else {
-            let refusal = self.streams.refusal_for(&call.principal, None);
-            return call.direct(out, refusal.status, &refusal.body());
+        let slot = match self.streams.hold(&call.principal) {
+            Ok(slot) => slot,
+            Err(limit) => {
+                let refusal = limit.refusal(None);
+                return call.direct(out, refusal.status, &refusal.body());
+            }
         };
         let id = sessions::hex(&raw);
         let rec = SessionRec::new(Revision::R2024_11_05, true);
@@ -545,9 +548,12 @@ impl Mcp {
             Then::Message | Then::Stream => {
                 let mut changed = None;
                 let renewal = if then == Then::Stream {
-                    let Some(slot) = self.streams.hold(&s.principal) else {
-                        let refusal = self.streams.refusal_for(&s.principal, None);
-                        return s.direct(out, refusal.status, &refusal.body());
+                    let slot = match self.streams.hold(&s.principal) {
+                        Ok(slot) => slot,
+                        Err(limit) => {
+                            let refusal = limit.refusal(None);
+                            return s.direct(out, refusal.status, &refusal.body());
+                        }
                     };
                     Renewal::Stream(rec, slot)
                 } else {

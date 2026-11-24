@@ -16,7 +16,7 @@ fn the_seventeenth_stream_of_an_owner_is_refused_and_evicts_no_other() {
         .map(|_| streams.hold("alice").expect("within the quota"))
         .collect();
     assert_eq!(MAX_STREAMS_PER_OWNER, 16);
-    assert!(streams.hold("alice").is_none(), "the next is refused");
+    assert!(streams.hold("alice").is_err(), "the next is refused");
     assert_eq!(streams.held_by("alice"), 16, "none was ended for it");
     drop(held);
 }
@@ -28,7 +28,7 @@ fn another_owner_is_unaffected_by_a_full_one() {
         .map(|_| streams.hold("alice").expect("within the quota"))
         .collect();
     let bob = streams.hold("bob");
-    assert!(bob.is_some());
+    assert!(bob.is_ok());
     assert_eq!(streams.held_by("bob"), 1);
 }
 
@@ -40,7 +40,7 @@ fn a_streams_place_is_released_when_it_ends() {
         .collect();
     drop(slots);
     assert_eq!(streams.held_by("alice"), 0);
-    assert!(streams.hold("alice").is_some(), "a place is free again");
+    assert!(streams.hold("alice").is_ok(), "a place is free again");
 }
 
 #[test]
@@ -63,15 +63,14 @@ fn the_instance_holds_at_most_its_cap_across_owners() {
     let _b = streams.hold("bob").expect("two");
     let _c = streams.hold("carol").expect("three");
     assert_eq!(streams.held(), 3);
-    assert!(streams.hold("dave").is_none(), "the instance is full");
     assert!(
-        streams.hold("alice").is_none(),
+        streams.hold("alice").is_err(),
         "for an owner under its own quota too"
     );
-    let refused = streams.refusal_for(
-        "dave",
-        Some(crate::raw::Raw::of(&busbar_contract::json::json!(1))),
-    );
+    let refused = streams
+        .hold("dave")
+        .expect_err("the instance is full")
+        .refusal(Some(crate::raw::Raw::of(&busbar_contract::json::json!(1))));
     assert_eq!(refused.status, 503);
     assert_eq!(
         refused.data.as_ref().unwrap().to_value()["reason"],
@@ -80,7 +79,7 @@ fn the_instance_holds_at_most_its_cap_across_owners() {
     assert_eq!(streams.held(), 3, "none was ended for it");
     drop(a);
     assert_eq!(streams.held(), 2);
-    assert!(streams.hold("dave").is_some(), "a place is free again");
+    assert!(streams.hold("dave").is_ok(), "a place is free again");
 }
 
 /// An owner at its own quota is refused in the quota's words even when the instance has room.
@@ -90,7 +89,10 @@ fn an_owner_at_its_quota_is_refused_in_the_quotas_words() {
     let _held: Vec<Slot> = (0..MAX_STREAMS_PER_OWNER)
         .map(|_| streams.hold("alice").expect("within the quota"))
         .collect();
-    let refused = streams.refusal_for("alice", None);
+    let refused = streams
+        .hold("alice")
+        .expect_err("the owner is at its quota")
+        .refusal(None);
     assert_eq!(refused.status, 429);
     assert_eq!(
         refused.data.as_ref().unwrap().to_value()["reason"],
