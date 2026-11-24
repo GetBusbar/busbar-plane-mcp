@@ -99,8 +99,8 @@ fn a_projection_releases_its_conversation_with_the_call() {
         let params = crate::raw::Raw::of(
             &json!({"name": "files_read", "arguments": {"path": "/secret/a", "token": "t-123"}}),
         );
-        let len = crate::projection::project(&params, |_, conversation| conversation.len());
-        assert!(len.is_some_and(|len| len > 0));
+        let len = crate::projection::project(&params, |_, conversation| Ok(conversation.len()));
+        assert!(len.unwrap().is_some_and(|len| len > 0));
     });
 }
 

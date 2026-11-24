@@ -138,9 +138,8 @@ impl<'de> Deserialize<'de> for Raw {
     /// by the facade so the bytes are the ones a `Value` member would have been written as.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let lazy = LazyValue::deserialize(deserializer)?;
-        let value = crate::codec::wire_json::parse(lazy.as_raw_str().as_bytes())
-            .map_err(serde::de::Error::custom)?;
-        Ok(Self::of(&value))
+        Self::built(|out| crate::codec::wire_json::canonical(lazy.as_raw_str().as_bytes(), out))
+            .map_err(serde::de::Error::custom)
     }
 }
 

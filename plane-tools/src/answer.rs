@@ -346,7 +346,7 @@ pub fn answer(
                 match reads::prompt_named(catalogue, id, params, admit) {
                     Err(refusal) => Answer::refused(&refusal),
                     Ok(prompt) if !prompt.ask_caller.is_empty() || retried => Answer::Far,
-                    Ok(prompt) => match reads::prompts_get(prompt, id, params) {
+                    Ok(prompt) => match reads::prompts_get(prompt, id, params, revision) {
                         Ok(body) => Answer::ok(body),
                         Err(refusal) => Answer::refused(&refusal),
                     },

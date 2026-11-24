@@ -7,7 +7,9 @@
 //! conversation is read back by `call::rewritten` as the call's arguments.
 
 use crate::sdk::invoke::InvokeReq;
-use crate::sdk::secret_json::SecretJson;
+use crate::sdk::secret_json::{SecretJson, SecretJsonError};
+use busbar_contract::secure::SecureVec;
+use busbar_plugin_abi::fail::{failed, Fail};
 use serde::ser::SerializeSeq as _;
 use serde::{Serialize, Serializer};
 
@@ -54,28 +56,35 @@ struct Conversation<'a> {
     messages: Turns<'a>,
 }
 
-/// `f` over the projection of a `tools/call`'s `params` and its conversation JSON; `None` when they
-/// name no tool. The conversation is the call's arguments as text: it is written into a wiping
-/// buffer made for this projection, wiped and released when `f` returns.
+/// Screen a tool invocation whose parameters already came from the canonical wire reader.
+/// An unrecognized call has no projection. Preparation failures reach the host.
 pub(crate) fn project<R>(
     params: &crate::raw::Raw,
-    f: impl FnOnce(&Projection, &[u8]) -> R,
-) -> Option<R> {
-    // The arguments enter custody as the bytes the request's params hold them as (`{}` when absent),
-    // the bytes `from_public` wrote from the tree: the guarantee starts at `InvokeReq`
-    // (DES-SONIC-WIPE r3 B-C1; plane-mcp#25 moves the copy in the params under custody too).
+    f: impl FnOnce(&Projection, &[u8]) -> Result<R, Fail>,
+) -> Result<Option<R>, Fail> {
     let written = params.as_bytes();
-    let call =
-        crate::registry::read_tool_call(crate::registry::Revision::R2026_07_28, written).ok()?;
+    let Ok(call) = crate::registry::read_tool_call(crate::registry::Revision::R2026_07_28, written)
+    else {
+        return Ok(None);
+    };
     let arguments = call
         .arguments
         .map_or(b"{}".as_slice(), crate::ir::Json::bytes);
 
-    let mut custody = busbar_contract::secure::SecureVec::default();
-    std::io::Write::write_all(&mut custody, arguments).ok()?;
+    let mut custody = SecureVec::with_capacity(arguments.len()).map_err(|_| {
+        Fail::failed_because(failed::F_LIMIT, "Could not hold hook projection arguments.")
+    })?;
+    std::io::Write::write_all(&mut custody, arguments).map_err(|_| {
+        Fail::failed_because(failed::F_LIMIT, "Could not hold hook projection arguments.")
+    })?;
     let invocation = InvokeReq {
-        tool: crate::cold::owned!("{}", call.name),
-        arguments: SecretJson::from_secure(custody).ok()?,
+        arguments: SecretJson::from_canonical(custody).map_err(|error| {
+            let code = match error {
+                SecretJsonError::Invalid => failed::F_INTERNAL,
+                SecretJsonError::TooDeep => failed::F_LIMIT,
+            };
+            Fail::failed_because(code, "Could not prepare hook projection arguments.")
+        })?,
     };
     let shape = invocation.shape();
     let projection = Projection {
@@ -84,13 +93,15 @@ pub(crate) fn project<R>(
         tools: u64::try_from(shape.tool_count).unwrap_or(u64::MAX),
         system_chars: u64::try_from(shape.system_chars).unwrap_or(u64::MAX),
     };
-    let mut conversation = busbar_contract::secure::SecureVec::default();
+    let mut conversation = SecureVec::default();
     busbar_contract::json::to_writer(
         &mut conversation,
         &Conversation {
             messages: Turns(&invocation),
         },
     )
-    .ok()?;
-    Some(f(&projection, &conversation))
+    .map_err(|_| {
+        Fail::failed_because(failed::F_LIMIT, "Could not serialize the hook projection.")
+    })?;
+    f(&projection, &conversation).map(Some)
 }

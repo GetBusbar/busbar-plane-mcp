@@ -14,6 +14,10 @@ const SECTION: &[u8] = br#"{
     "pin": {"mechanism": "unpinned"},
     "prompts_allow": {
       "greet": {"description": "Greets.", "template": "Hello {who}<script>x</script> {missing}"},
+      "audio": {"messages": [
+        {"content": {"type": "text", "text": "Listen"}},
+        {"content": {"type": "audio", "data": "aGk=", "mime_type": "audio/wav"}}
+      ]},
       "typed": {"messages": [
         {"role": "assistant", "content": {"type": "text", "text": "Hi {who}"}},
         {"content": {"type": "image", "data": "aGk=", "mime_type": "image/png"}},
@@ -59,7 +63,12 @@ fn prompts_get(
     id: &Value,
     params: Option<&Value>,
 ) -> Result<Vec<u8>, Refusal> {
-    super::prompts_get(prompt, id, params.map(Raw::of).as_ref())
+    super::prompts_get(
+        prompt,
+        id,
+        params.map(Raw::of).as_ref(),
+        crate::revision::Revision::R2026_07_28,
+    )
 }
 
 fn resources_read(
@@ -98,9 +107,19 @@ fn a_template_substitutes_once_then_normalises_and_keeps_unknown_placeholders() 
 #[test]
 fn a_typed_prompt_renders_each_message_and_leaves_media_untouched() {
     let c = catalogue();
+    let id = json!(1);
     let params = json!({"name": "fs_typed", "arguments": {"who": "Ann"}});
-    let prompt = prompt_named(&c, &json!(1), Some(&params), &everyone).expect("found");
-    let v = read(prompts_get(prompt, &json!(1), Some(&params)).unwrap());
+    let prompt = prompt_named(&c, &id, Some(&params), &everyone).expect("found");
+    let rendered = prompts_get(prompt, &id, Some(&params)).unwrap();
+    let legacy = super::prompts_get(
+        prompt,
+        &id,
+        Some(&Raw::of(&params)),
+        crate::revision::Revision::R2024_11_05,
+    )
+    .unwrap();
+    assert_eq!(legacy, rendered);
+    let v = read(rendered);
     assert_eq!(
         v["result"]["messages"],
         json!([
@@ -111,6 +130,31 @@ fn a_typed_prompt_renders_each_message_and_leaves_media_untouched() {
         ])
     );
     assert!(v["result"].get("description").is_none());
+}
+
+#[test]
+fn a_prompt_audio_message_requires_a_revision_that_can_express_it() {
+    use crate::revision::Revision;
+
+    let c = catalogue();
+    let id = json!(7);
+    let params = json!({"name": "fs_audio"});
+    let prompt = prompt_named(&c, &id, Some(&params), &everyone).expect("the visible audio prompt");
+    let refused = super::prompts_get(prompt, &id, None, Revision::R2024_11_05).unwrap_err();
+    assert_eq!(refused.id, Some(Raw::of(&id)));
+    assert_eq!(refused.code, crate::codec::CODE_INTERNAL);
+
+    for revision in [
+        Revision::R2025_06_18,
+        Revision::R2025_11_25,
+        Revision::R2026_07_28,
+    ] {
+        let reply = read(super::prompts_get(prompt, &id, None, revision).unwrap());
+        assert_eq!(
+            reply["result"]["messages"][1]["content"],
+            json!({"type": "audio", "data": "aGk=", "mimeType": "audio/wav"})
+        );
+    }
 }
 
 #[test]
@@ -360,7 +404,15 @@ fn escaped_argument_names_and_values_share_the_last_binding_across_messages() {
         Raw::from_written(br#"{"name":"fs_typed","arguments":{"who":"Ann","w\u0068o":"A\"B"}}"#);
     let c = catalogue();
     let prompt = super::prompt_named(&c, &7, Some(&raw), &everyone).unwrap();
-    let response = read(super::prompts_get(prompt, &7, Some(&raw)).unwrap());
+    let response = read(
+        super::prompts_get(
+            prompt,
+            &7,
+            Some(&raw),
+            crate::revision::Revision::R2026_07_28,
+        )
+        .unwrap(),
+    );
     let messages = &response["result"]["messages"];
     assert_eq!(messages[0]["content"]["text"], "Hi A\"B");
     assert_eq!(

@@ -331,7 +331,7 @@ impl Mcp {
                                 Ok(crate::tool_arrival::Envelope::Request { .. })
                             )
                         })
-                        .and_then(crate::adapt::raise)
+                        .and_then(|message| crate::adapt::raise(message).ok())
                         .and_then(|raised| raised.at("/params"));
                     Self::project(params.as_ref(), out)?;
                 }

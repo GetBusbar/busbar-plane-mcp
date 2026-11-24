@@ -475,14 +475,25 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
         SessionMethod::Accept => Step::Accepted,
         SessionMethod::Ping => Step::Ping(id),
         SessionMethod::Dispatch => {
-            let Some(raised) = adapt::raise(&written) else {
-                return Step::Refuse(Refusal {
-                    status: STATUS_BAD_REQUEST,
-                    id: Some(crate::raw::Raw::of(&id)),
-                    code: crate::codec::CODE_INVALID_PARAMS,
-                    message: "`params` must be an object when present.".into(),
-                    data: None,
-                });
+            let raised = match adapt::raise(&written) {
+                Ok(raised) => raised,
+                Err(error) => {
+                    return Step::Refuse(Refusal {
+                        status: STATUS_BAD_REQUEST,
+                        id: Some(crate::raw::Raw::of(&id)),
+                        code: crate::codec::CODE_INVALID_PARAMS,
+                        message: match error.0 {
+                            "params" => "`params` must be an object when present.",
+                            "params._meta" => "`params._meta` must be an object when present.",
+                            "params._meta.protocolVersion" => {
+                                "`params._meta.io.modelcontextprotocol/protocolVersion` must be a string."
+                            }
+                            _ => "The session request could not be translated.",
+                        }
+                        .into(),
+                        data: None,
+                    })
+                }
             };
             // seam (lane D): the raised message as the tree the session lane still dispatches.
             Step::Dispatch(Box::new(raised.to_value()))

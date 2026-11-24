@@ -282,11 +282,29 @@ struct PromptResult<'a> {
 }
 
 /// `prompts_get`'s answer for a prompt [`prompt_named`] found.
+///
+/// # Errors
+/// A prompt the negotiated revision cannot represent, or a result that exceeds the render budget.
 pub fn prompts_get(
     prompt: &PromptEntry,
     id: &impl Serialize,
     params: Option<&Raw>,
+    revision: crate::revision::Revision,
 ) -> Result<Vec<u8>, Refusal> {
+    if revision == crate::revision::Revision::R2024_11_05
+        && prompt
+            .messages
+            .iter()
+            .any(|message| matches!(&message.content, PromptContentCfg::Audio { .. }))
+    {
+        return Err(error(
+            200,
+            id,
+            crate::codec::CODE_INTERNAL,
+            "This prompt cannot be expressed in the negotiated revision.",
+            None,
+        ));
+    }
     let result = PromptResult {
         description: prompt.description.as_deref(),
         messages: Messages {

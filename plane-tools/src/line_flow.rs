@@ -133,7 +133,7 @@ impl Mcp {
         // The carrier fixes the reply revision, including for requests that already carry metadata.
         call.revision = self.carriers.revision(carrier);
         if call.revision.is_some() && !stateless {
-            if let Some(raised) = adapt::raise(&crate::raw::Raw::of(message)) {
+            if let Ok(raised) = adapt::raise(&crate::raw::Raw::of(message)) {
                 // seam (lane D): the raised line as the tree the session lane still reads.
                 *message = raised.to_value();
             }

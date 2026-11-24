@@ -469,6 +469,31 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
 }
 
 #[test]
+fn a_session_request_reports_the_actual_invalid_parameters_field() {
+    for (params, message) in [
+        (json!([]), "`params` must be an object when present."),
+        (
+            json!({"_meta": "not an object"}),
+            "`params._meta` must be an object when present.",
+        ),
+        (
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": 1}}),
+            "`params._meta.io.modelcontextprotocol/protocolVersion` must be a string.",
+        ),
+    ] {
+        let request = Raw::of(&json!({
+            "jsonrpc": "2.0", "id": "read", "method": "prompts/list", "params": params
+        }));
+        let Step::Refuse(refusal) = step(Some(&request), false, SESSION_REVISION) else {
+            panic!("the invalid field should be reported");
+        };
+        assert_eq!(refusal.id, Some(Raw::of(&json!("read"))));
+        assert_eq!(refusal.code, crate::codec::CODE_INVALID_PARAMS);
+        assert_eq!(refusal.message.as_ref(), message);
+    }
+}
+
+#[test]
 fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize_is_the_handshake()
 {
     let discover = json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover"});

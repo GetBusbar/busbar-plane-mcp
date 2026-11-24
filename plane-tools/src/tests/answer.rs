@@ -111,6 +111,41 @@ fn the_catalogue_reads_are_answered_here() {
 }
 
 #[test]
+fn an_immediate_prompt_answer_uses_the_caller_revision() {
+    use crate::revision::Revision;
+
+    let cfg = crate::statement::test_support::read_tools_section(
+        br#"{
+        "fs": {"url": "https://mcp.example/fs", "pin": {"mechanism": "unpinned"},
+            "prompts_allow": {"clip": {"messages": [
+                {"content": {"type": "audio", "data": "aGk=", "mime_type": "audio/wav"}}
+            ]}}}
+    }"#,
+    )
+    .expect("a prompt supported in later revisions");
+    let catalogue = Catalogue::build(1, &cfg);
+    let (d, params) = request("prompts/get", json!({"name": "fs_clip"}));
+    let answer = |revision| {
+        body(&super::answer(
+            &d,
+            revision,
+            Some(&Raw::of(&params)),
+            &catalogue,
+            &everyone,
+            |_| false,
+            |_| false,
+        ))
+    };
+    let refusal = answer(Revision::R2024_11_05);
+    assert_eq!(refusal["id"], 9);
+    assert_eq!(refusal["error"]["code"], crate::codec::CODE_INTERNAL);
+    assert_eq!(
+        answer(Revision::R2025_06_18)["result"]["messages"][0]["content"]["type"],
+        "audio"
+    );
+}
+
+#[test]
 fn discover_counts_what_the_caller_reaches_and_names_the_revisions() {
     let a = run("server/discover", json!({}));
     let v = body(&a);

@@ -16,13 +16,16 @@ struct Projected {
 }
 
 fn project(params: &crate::raw::Raw) -> Option<Projected> {
-    crate::projection::project(params, |p, conversation| Projected {
-        total_chars: p.total_chars,
-        messages: p.messages,
-        tools: p.tools,
-        system_chars: p.system_chars,
-        conversation: conversation.to_vec(),
+    crate::projection::project(params, |p, conversation| {
+        Ok(Projected {
+            total_chars: p.total_chars,
+            messages: p.messages,
+            tools: p.tools,
+            system_chars: p.system_chars,
+            conversation: conversation.to_vec(),
+        })
     })
+    .expect("projection preparation succeeds")
 }
 
 fn call(arguments: Value) -> Value {
@@ -53,6 +56,19 @@ fn a_call_with_no_arguments_projects_the_empty_object() {
         project(&crate::raw::Raw::of(&json!({ "name": "files_read" }))).expect("a tools/call");
     let conversation: Value = busbar_contract::json::parse(&projection.conversation).unwrap();
     assert_eq!(conversation["messages"][0]["content"], "{}");
+}
+
+#[test]
+fn projection_retains_the_exact_canonical_arguments() {
+    let params = crate::codec::wire_json::raw_of(
+        br#"{"name":"files_read","arguments":{"z":1e+02,"a":"quote \" [ ] { }"}}"#,
+    )
+    .unwrap();
+    let expected = r#"{"a":"quote \" [ ] { }","z":1e+02}"#;
+    let projected = project(&params).unwrap();
+    let conversation: Value = busbar_contract::json::parse(&projected.conversation).unwrap();
+    assert_eq!(conversation["messages"][0]["content"], expected);
+    assert_eq!(projected.total_chars, expected.chars().count() as u64);
 }
 
 #[test]

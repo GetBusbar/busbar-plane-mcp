@@ -147,10 +147,11 @@ pub fn session_method(method: Option<&str>, has_id: bool) -> SessionMethod {
 /// RAISES a session request (`message`, the bytes it is written as) into the stateless shape:
 /// `params._meta` gains the stateless revision and an EMPTY client-capability declaration (a session
 /// client's own capabilities would read as consent to an input-required answer it cannot receive).
-/// `None` for a message with no string `method` or a `params` (or `_meta`) that is no object.
-#[must_use]
-pub fn raise(message: &Raw) -> Option<Raw> {
-    Raw::built(|out| crate::registry::raise_session_request(message.as_bytes(), out)).ok()
+///
+/// # Errors
+/// Returns the invalid field when the session request cannot be raised.
+pub fn raise(message: &Raw) -> Result<Raw, crate::ir::Error> {
+    Raw::built(|out| crate::registry::raise_session_request(message.as_bytes(), out))
 }
 
 /// How deep a chain of `properties` the annotation walk follows. A pinned schema is the operator's,
