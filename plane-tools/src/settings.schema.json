@@ -89,10 +89,24 @@
   ],
   "$defs": {
     "caller_upstreams": {
-      "description": "Core supplies this instance's resolved caller-bound member names before open and check.",
+      "description": "Core supplies this instance's binding facts before check and open. Earlier hosts supply only the caller-bound member names.",
+      "readOnly": true,
+      "oneOf": [
+        { "$ref": "#/$defs/bound_names" },
+        {
+          "type": "object",
+          "required": ["caller_upstreams", "token_exchange_upstreams"],
+          "properties": {
+            "caller_upstreams": { "$ref": "#/$defs/bound_names" },
+            "token_exchange_upstreams": { "$ref": "#/$defs/bound_names" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "bound_names": {
       "type": "array",
-      "items": { "type": "string" },
-      "readOnly": true
+      "items": { "type": "string" }
     },
     "endpoint": {
       "description": "The adopted 1.5.5 mcp: block (D_ADOPTS_ROOT mcp -> endpoint). canonical_uri becomes core's routes.<id>.audience.",

@@ -174,6 +174,22 @@ fn declared_formats_and_check_records_match_open_for_all_goldens() {
     let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
     let mut out = OutLease::new(vec![0; 65536], 65536).expect("answer storage");
     assert_eq!(image.describe(&HOST, &mut out), Status::OK);
+    out.with_answer(|bytes| {
+        let records = || Records::new(bytes).map(|record| record.expect("describe record"));
+        let facts = records().find(|r| r.tag == tag::D_FACTS).unwrap();
+        assert_eq!(
+            facts
+                .pod::<busbar_plugin_abi::records::MaskRec>()
+                .unwrap()
+                .mask,
+            crate::describe::FACTS
+        );
+        assert_ne!(crate::describe::FACTS & (1 << 6), 0);
+        let mut paths =
+            records().filter(|r| r.tag == busbar_plugin_abi::plane::tag::D_CALLER_UPSTREAMS_PATH);
+        assert_eq!(paths.next().unwrap().text().unwrap(), "/caller_upstreams");
+        assert!(paths.next().is_none());
+    });
     let formats = out.with_answer(|bytes| {
         Records::new(bytes)
             .map(|r| r.expect("describe record"))
@@ -243,5 +259,40 @@ fn declared_formats_and_check_records_match_open_for_all_goldens() {
             marker(bag)
         );
         drop(instance);
+    }
+    // Direct plugin entry points consume an already-bound view. The loader collision cases
+    // are covered separately through the native-style Harness in vendor_spec.
+    let visible = json!({"format": 2, "servers": {"files":{"pin":{"mechanism":"unpinned"},
+        "tools_allow":{"read":{"publish_as":"List Files"}}}}});
+    for (facts, accepted) in [
+        (json!([]), true),
+        (
+            json!({"caller_upstreams":[], "token_exchange_upstreams":[]}),
+            true,
+        ),
+        (
+            json!({"caller_upstreams":[], "token_exchange_upstreams":["files"]}),
+            false,
+        ),
+    ] {
+        let mut bag = visible.clone();
+        bag["caller_upstreams"] = facts;
+        let bytes = json::to_vec(&bag).unwrap();
+        for flags in [OPEN_DRY_RUN, 0] {
+            let mut output = OutLease::new(vec![0; 65536], 65536).unwrap();
+            let OpenAnswer::Done(status, instance) =
+                image.open::<kind::Plane>(&HOST, bytes.clone(), flags, &mut output)
+            else {
+                panic!("bound settings require no I/O")
+            };
+            assert_eq!(status == Status::OK, accepted);
+            assert_eq!(instance.is_some(), accepted && flags == 0);
+            if accepted {
+                let config = output.with_answer(records);
+                assert_eq!(config.len(), 1);
+                assert_eq!(config[0].0, tag::CONFIG);
+                assert_eq!(json::parse::<Value>(&config[0].1).unwrap(), visible);
+            }
+        }
     }
 }

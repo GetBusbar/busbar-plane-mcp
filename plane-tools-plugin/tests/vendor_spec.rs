@@ -301,6 +301,49 @@ fn a_saved_caller_list_must_agree_with_the_current_host_binding() {
     }
 }
 
+#[test]
+fn the_loader_protects_both_binding_facts_at_the_existing_position() {
+    let harness = Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).expect("MCP image");
+    let visible = json!({"format":2, "servers":{"files":{"pin":{"mechanism":"unpinned"}}}});
+    // The pinned host writes an empty array. An opted-in newer host writes the empty pair.
+    let mut echoes = 0;
+    for facts in [
+        json!([]),
+        json!({"caller_upstreams":[], "token_exchange_upstreams":[]}),
+    ] {
+        let mut view = visible.clone();
+        view["caller_upstreams"] = facts;
+        let bytes = json::to_vec(&view).unwrap();
+        let spec = harness.spec("binding-echo", &bytes);
+        let accepted = harness.check_spec(&spec).is_ok();
+        assert_eq!(harness.open_spec(&spec).is_ok(), accepted);
+        if accepted {
+            echoes += 1;
+        }
+    }
+    assert_eq!(echoes, 1);
+    let mut forged = visible.clone();
+    forged["caller_upstreams"] =
+        json!({"caller_upstreams":[], "token_exchange_upstreams":["files"]});
+    let bytes = json::to_vec(&forged).unwrap();
+    let spec = harness.spec("conflicting-scope", &bytes);
+    for error in [
+        harness.check_spec(&spec).expect_err("collision"),
+        harness.open_spec(&spec).map(drop).expect_err("collision"),
+    ] {
+        assert!(
+            format!("{error:?}").contains("core cannot write /caller_upstreams"),
+            "{error:?}"
+        );
+    }
+    let mut naked = visible;
+    naked["token_exchange_upstreams"] = json!(["files"]);
+    let bytes = json::to_vec(&naked).unwrap();
+    let spec = harness.spec("unprotected-sibling", &bytes);
+    assert!(harness.check_spec(&spec).is_err());
+    assert!(harness.open_spec(&spec).is_err());
+}
+
 /// The UI resource the `app` member declares, as it spells it.
 const ORIGINAL: &str = "ui://dash/index.html";
 /// The one MIME type of an MCP Apps UI resource.

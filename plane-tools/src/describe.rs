@@ -38,8 +38,11 @@ pub(crate) const METHODS: u64 = plane::REQUIRED
     | plane::M_PROBE
     | plane::M_ADMIN;
 
-/// The fact bits: core may call `probe` per member.
-pub(crate) const FACTS: u64 = plane::FB_PROBES | plane::FB_CHANNEL_OPEN;
+/// Opt in to both resolved member lists at the existing protected caller-upstreams path.
+/// Keep the ABI bit explicit until the pinned SDK exports it.
+const FB_UPSTREAM_BINDING_FACTS: u64 = 1 << 6;
+/// The plane handles member probes and channel opens and consumes resolved member binding facts.
+pub(crate) const FACTS: u64 = plane::FB_PROBES | plane::FB_CHANNEL_OPEN | FB_UPSTREAM_BINDING_FACTS;
 
 /// How often core calls `admin(ADMIN_TICK)`, in seconds: what the line carriers' asks, subscriptions and
 /// keepalives are stepped on.
@@ -210,7 +213,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             _r: 0,
         });
     // Core consumes each registration's dial and credential policy before the plane opens.
-    // Apps needs to know which members resolved to a caller-bound connection on this instance.
+    // Apps needs caller bindings and scoped calls need the resolved scope-binding members.
     d.upstream_path("/servers/*")
         .public_url_path("/public_url")
         .caller_upstreams_path("/caller_upstreams");
