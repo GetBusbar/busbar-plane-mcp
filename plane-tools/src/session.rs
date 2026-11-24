@@ -2881,7 +2881,7 @@ impl Mcp {
                 call.waiting |= wait::LOOKUP;
             }
         } else {
-            for (kind, name) in self.catalogue.grants() {
+            for (kind, name) in self.catalogue.grant_names() {
                 call.ask_grant(out, kind, name)?;
             }
             // A prompt may ask its caller first, as a tool may: the roots epoch its ask is sealed under, and the
@@ -3631,36 +3631,50 @@ impl Mcp {
         Ok(())
     }
 
-    /// A `tools/list` answer, with each Apps tool's metadata stated for this caller.
-    fn apps_listing(
-        &self,
-        s: &mut Call,
-        out: &mut Out<'_>,
-        status: u32,
-        body: &[u8],
-    ) -> Result<(), Fail> {
-        if status != 200 || !self.apps_on() {
-            return s.answer(out, status, body);
+    /// Project each visible tool while encoding the bounded response. A failed listing
+    /// cannot publish mappings accumulated by earlier entries.
+    fn apps_listing(&self, s: &mut Call, out: &mut Out<'_>, id: &Raw) -> Result<(), Fail> {
+        use crate::catalogue::{ListKind, Projection};
+        use std::cell::RefCell;
+
+        let mappings = RefCell::new(Vec::new());
+        let failure = RefCell::new(None);
+        let body = {
+            let scope = s.apps_scope(self.catalogue.generation());
+            let project = |tool: &ToolEntry| {
+                let Some(def) = self.section.servers.get(&*tool.server) else {
+                    return Ok(Projection::Original);
+                };
+                crate::apps_flow::list_projection(
+                    tool,
+                    &def.apps,
+                    scope,
+                    &mut mappings.borrow_mut(),
+                )
+                .inspect_err(|why| *failure.borrow_mut() = Some(crate::cold::text(why)))
+            };
+            let hidden = |entry: &ToolEntry| {
+                s.trusted
+                    .get(&entry.key() as &dyn crate::catalogue::ToolPair)
+                    .is_some_and(|verdict| admin::hides(*verdict))
+            };
+            let app_sees = |entry: &ToolEntry| self.app_sees(s, entry);
+            let revision = s.revision.unwrap_or(crate::revision::Revision::R2026_07_28);
+            self.catalogue.list_reply(
+                id,
+                ListKind::Tools(revision, &hidden, &app_sees, &project),
+                &|kind, name| granted(&s.entitled, kind, name),
+            )
+        };
+        if let Some(why) = failure.into_inner() {
+            return Self::apps_refused(s, out, &why);
         }
-        let projected = crate::apps_flow::project_list(
-            body,
-            s.apps_scope(self.catalogue.generation()),
-            |name| {
-                let entry = self.catalogue.tool(name)?;
-                let def = self.section.servers.get(&*entry.server)?;
-                Some(crate::apps_flow::Listed {
-                    server: &entry.server,
-                    apps: &def.apps,
-                    meta: entry.meta.as_ref(),
-                })
-            },
-        );
-        match projected {
-            Ok(done) => {
-                Self::apps_records(out, &mut s.scratch, &done.mappings)?;
-                s.answer(out, 200, &done.body)
+        match body {
+            Ok(body) => {
+                Self::apps_records(out, &mut s.scratch, &mappings.into_inner())?;
+                s.answer(out, 200, &body)
             }
-            Err(why) => Self::apps_refused(s, out, &why),
+            Err(refusal) => s.answer(out, refusal.status, &refusal.body()),
         }
     }
 
@@ -3709,13 +3723,14 @@ impl Mcp {
         let Some(disposition) = s.disposition.clone() else {
             return Ok(());
         };
-        let entitled = s.entitled.clone();
-        let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
         let Disposition::Request { row, id } = &disposition else {
             return Ok(());
         };
         if row.op == OP_SUBSCRIPTIONS_LISTEN {
             return self.listen_open(h, s, out);
+        }
+        if row.op == OP_TOOLS_LIST && self.apps_on() {
+            return self.apps_listing(s, out, id);
         }
         if row.op != OP_TOOL_CALL {
             // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
@@ -3729,18 +3744,12 @@ impl Mcp {
                 s.revision.unwrap_or(crate::revision::Revision::R2026_07_28),
                 s.params.as_ref(),
                 &self.catalogue,
-                &admit,
+                &|kind, name| granted(&s.entitled, kind, name),
                 hidden,
                 |entry| self.app_sees(s, entry),
             );
             return match answered {
-                Answer::Here { status, body } => {
-                    if row.op == OP_TOOLS_LIST {
-                        self.apps_listing(s, out, status, &body)
-                    } else {
-                        s.answer(out, status, &body)
-                    }
-                }
+                Answer::Here { status, body } => s.answer(out, status, &body),
                 Answer::Far if row.op == OP_PROMPT_GET => self.prompt_ask(h, s, out),
                 Answer::Far => {
                     let refusal = Refusal {
@@ -3758,6 +3767,8 @@ impl Mcp {
                 }
             };
         }
+        let entitled = s.entitled.clone();
+        let admit = move |kind: &str, name: &str| granted(&entitled, kind, name);
         if let Some(t) = s.task.as_ref().filter(|t| t.resume.is_some()) {
             if let Some(epoch) = t.inputs.as_ref().and_then(|inputs| inputs.roots_epoch) {
                 if s.roots_epoch.predicate(Some(epoch)).is_err() {

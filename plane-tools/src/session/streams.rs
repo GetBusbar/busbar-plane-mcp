@@ -273,7 +273,7 @@ impl Mcp {
     /// resolution of its principal) and, with `trust`, the trust book's verdict on every tool.
     pub(crate) fn reask(&self, s: &mut Call, out: &mut Out<'_>, trust: bool) -> Result<(), Fail> {
         s.clear_access_checks();
-        for (kind, name) in self.catalogue.grants() {
+        for (kind, name) in self.catalogue.grant_names() {
             s.ask_grant(out, kind, name)?;
         }
         if trust {
@@ -284,7 +284,7 @@ impl Mcp {
 
     /// Ask the trust book about every tool: a listing hides the ones it holds quarantined or changed.
     pub(crate) fn ask_all_trust(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        for entry in self.catalogue.tools_for(&|_: &str, _: &str| true) {
+        for entry in self.catalogue.all_tools() {
             let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
             wire::trust_serves(out, check, &entry.server, &entry.tool, None)?;
             s.trusts

@@ -7,8 +7,11 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{json, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value};
+use busbar_contract::json::{JsonValueMutTrait as _, JsonValueTrait as _, Value};
 use serde::Serialize;
+
+mod listing;
+pub(crate) use listing::{ListKind, Projection};
 
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::statement::{SCOPE, SCOPE_TOOL};
@@ -16,6 +19,7 @@ use crate::statement::{SCOPE, SCOPE_TOOL};
 use crate::revision::Revision;
 use crate::sanitize::normalise;
 use crate::tools_config::{namespaced, AskRoundCfg, PromptMessageCfg, TaskSupport, ToolsCfg};
+use listing::ListedValue as _;
 
 /// The caching scope every cacheable result names: a result is scoped to its caller's grant.
 pub const CACHE_SCOPE: &str = "private";
@@ -26,6 +30,10 @@ pub const CACHE_TTL_MS: i64 = 0;
 /// One listed tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEntry {
+    list_hash: u64,
+    pub(crate) listed_ui: Result<Option<Value>, String>,
+    model_visible: bool,
+    app_visible: bool,
     pub(crate) meta: Option<Value>,
     /// The registered server id (shared: a call line copies the count, not the text).
     pub server: std::sync::Arc<str>,
@@ -58,8 +66,7 @@ pub struct ToolEntry {
 impl ToolEntry {
     /// Whether the caller's projection contains this tool. The authenticated host enforces app origin.
     pub(crate) fn visible_to(&self, app_sees: impl FnOnce(&Self) -> bool) -> bool {
-        crate::apps::model_visible(self.meta.as_ref(), true)
-            || (app_sees(self) && crate::apps::app_visible(self.meta.as_ref()))
+        self.model_visible || (app_sees(self) && self.app_visible)
     }
 
     /// The `(server, tool)` pair this entry is keyed by in the trust and hide sets, borrowed: look
@@ -141,6 +148,7 @@ const UNDECLARED_SCHEMA: &[u8] = br#"{"type":"object"}"#;
 /// One listed prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptEntry {
+    list_hash: u64,
     /// The registered server id.
     pub server: String,
     /// The prompt's name as the operator wrote it.
@@ -157,6 +165,7 @@ pub struct PromptEntry {
 /// One listed resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceEntry {
+    list_hash: u64,
     /// The registered server id.
     pub server: String,
     /// The resource's own uri, which is what a caller reads it by.
@@ -173,6 +182,7 @@ pub struct ResourceEntry {
 /// One listed resource template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceTemplateEntry {
+    list_hash: u64,
     /// The registered server id.
     pub server: String,
     /// The template as the operator wrote it.
@@ -279,6 +289,25 @@ pub fn match_uri_template(template: &str, uri: &str) -> Option<BTreeMap<String, 
     matching(template, uri, 0, &mut 100_000)
 }
 
+/// Materialize the facade's ordered maps once per generation. Otherwise its serializer
+/// sorts the keys of each borrowed DOM object into a temporary vector on every listing.
+fn ordered(value: &Value) -> Value {
+    fn prepare(value: &mut Value) {
+        if let Some(map) = value.as_object_mut() {
+            for (_, child) in map.iter_mut() {
+                prepare(child);
+            }
+        } else if let Some(array) = value.as_array_mut() {
+            for child in array.iter_mut() {
+                prepare(child);
+            }
+        }
+    }
+    let mut value = value.clone();
+    prepare(&mut value);
+    value
+}
+
 /// A blank hash is no hash.
 fn approved_hash(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
@@ -302,21 +331,6 @@ fn visible<'a, T>(
         granted(admit, server, published)
     };
     entries.values().filter(seen).collect()
-}
-
-/// A cacheable `*/list` answer: `{key: entries}` with its hints.
-fn listing(id: &impl Serialize, key: &str, entries: impl Iterator<Item = Value>) -> Vec<u8> {
-    let entries: Vec<Value> = entries.collect();
-    complete(id, cache_hints(json!({ key: entries })))
-}
-
-/// A cacheable result with its two hints.
-pub(crate) fn cache_hints(mut value: Value) -> Value {
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("cacheScope", CACHE_SCOPE);
-        obj.insert("ttlMs", CACHE_TTL_MS);
-    }
-    value
 }
 
 /// A successful answer: the result stamped `complete`, the id echoed.
@@ -348,7 +362,7 @@ impl Catalogue {
                     .unwrap_or_else(|| namespaced(id, tool));
                 // Approval hashes use the configured definition. Only the published and guarded
                 // schema gains the object type implicit in MCP tool arguments.
-                let mut input_schema = allow.input_schema.clone();
+                let mut input_schema = allow.input_schema.as_ref().map(ordered);
                 let normalized_input_raw = input_schema.as_mut().and_then(|schema| {
                     if schema.get("type").is_some() {
                         return None;
@@ -359,16 +373,35 @@ impl Catalogue {
                 catalogue.tools.insert(
                     published.clone(),
                     std::sync::Arc::new(ToolEntry {
-                        meta: allow.meta.clone(),
+                        list_hash: 0,
+                        listed_ui: if def.apps.enabled {
+                            crate::apps::tool_meta(
+                                allow.meta.as_ref(),
+                                def.apps.allow_legacy_resource_meta,
+                            )
+                            .and_then(|ui| {
+                                ui.map(|ui| {
+                                    busbar_contract::json::parse_value(ui.as_bytes()).map_err(
+                                        |_| crate::cold::text("Invalid Apps tool metadata"),
+                                    )
+                                })
+                                .transpose()
+                            })
+                        } else {
+                            Ok(None)
+                        },
+                        model_visible: crate::apps::model_visible(allow.meta.as_ref(), true),
+                        app_visible: crate::apps::app_visible(allow.meta.as_ref()),
+                        meta: allow.meta.as_ref().map(ordered),
                         server: std::sync::Arc::from(id.as_str()),
                         tool: tool.clone(),
                         namespaced: std::sync::Arc::from(published),
                         schema_hash: approved_hash(allow.schema_hash.as_deref()),
-                        description: allow.description.clone(),
+                        description: allow.description.as_deref().map(normalise),
                         input_raw: allow.input_schema.as_ref().map(crate::raw::Raw::of),
                         normalized_input_raw,
                         input_schema,
-                        output_schema: allow.output_schema.clone(),
+                        output_schema: allow.output_schema.as_ref().map(ordered),
                         ask_caller: allow.ask_caller.clone(),
                         task_support: allow.task_support,
                         task_ask_caller: allow.task_ask_caller.clone(),
@@ -381,6 +414,7 @@ impl Catalogue {
                 catalogue.prompts.insert(
                     key.clone(),
                     PromptEntry {
+                        list_hash: 0,
                         server: id.clone(),
                         name: name.clone(),
                         namespaced: key,
@@ -396,11 +430,12 @@ impl Catalogue {
                 catalogue.resources.insert(
                     key.clone(),
                     ResourceEntry {
+                        list_hash: 0,
                         server: id.clone(),
                         uri: uri.clone(),
                         namespaced: key,
-                        name: allow.name.clone(),
-                        description: allow.description.clone(),
+                        name: Some(normalise(allow.name.as_deref().unwrap_or(uri))),
+                        description: allow.description.as_deref().map(normalise),
                         mime_type: allow.mime_type.clone(),
                         text: allow.text.as_deref().map(normalise),
                         blob: allow.blob.clone(),
@@ -412,17 +447,19 @@ impl Catalogue {
                 catalogue.resource_templates.insert(
                     key.clone(),
                     ResourceTemplateEntry {
+                        list_hash: 0,
                         server: id.clone(),
                         uri_template: template.clone(),
                         namespaced: key,
-                        name: allow.name.clone(),
-                        description: allow.description.clone(),
+                        name: Some(normalise(allow.name.as_deref().unwrap_or(template))),
+                        description: allow.description.as_deref().map(normalise),
                         mime_type: allow.mime_type.clone(),
                         text: allow.text.clone(),
                     },
                 );
             }
         }
+        catalogue.hash_list_entries();
         catalogue
     }
 
@@ -442,6 +479,10 @@ impl Catalogue {
     /// capability's published name.
     #[must_use]
     pub fn grants(&self) -> Vec<(&'static str, &str)> {
+        self.grant_names().collect()
+    }
+
+    pub(crate) fn grant_names(&self) -> impl Iterator<Item = (&'static str, &str)> {
         let servers = self.servers.iter().map(|s| (SCOPE, s.as_str()));
         let tools = self.tools.keys().map(|n| (SCOPE_TOOL, n.as_str()));
         let prompts = self.prompts.keys().map(|n| (SCOPE_TOOL, n.as_str()));
@@ -455,7 +496,6 @@ impl Catalogue {
             .chain(prompts)
             .chain(resources)
             .chain(templates)
-            .collect()
     }
 
     /// The entry a published tool name names, whoever asks.
@@ -483,11 +523,13 @@ impl Catalogue {
             .filter(move |t| &*t.server == server)
     }
 
+    pub(crate) fn all_tools(&self) -> impl Iterator<Item = &ToolEntry> {
+        self.tools.values().map(AsRef::as_ref)
+    }
+
     /// The tools this caller may see, in published-name order.
     pub fn tools_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&ToolEntry> {
-        self.tools
-            .values()
-            .map(|t| &**t)
+        self.all_tools()
             .filter(|t| granted(admit, &t.server, &t.namespaced))
             .collect()
     }
@@ -576,11 +618,12 @@ impl Catalogue {
         hidden: impl Fn(&ToolEntry) -> bool,
         app_sees: impl Fn(&ToolEntry) -> bool,
     ) -> Vec<u8> {
-        let tools = self
-            .tools_for(admit)
-            .into_iter()
-            .filter(|tool| !hidden(tool) && tool.visible_to(&app_sees));
-        listing(id, "tools", tools.map(|tool| tool.render(revision)))
+        self.list_reply(
+            id,
+            ListKind::Tools(revision, &hidden, &app_sees, &|_| Ok(Projection::Original)),
+            admit,
+        )
+        .unwrap_or_else(|refusal| refusal.body())
     }
 
     /// `prompts/list`.
@@ -589,8 +632,8 @@ impl Catalogue {
         id: &impl Serialize,
         admit: &impl Fn(&str, &str) -> bool,
     ) -> Vec<u8> {
-        let prompts = self.prompts_for(admit).into_iter();
-        listing(id, "prompts", prompts.map(PromptEntry::render))
+        self.list_reply(id, ListKind::Prompts, admit)
+            .unwrap_or_else(|refusal| refusal.body())
     }
 
     /// `resources/list`.
@@ -599,8 +642,8 @@ impl Catalogue {
         id: &impl Serialize,
         admit: &impl Fn(&str, &str) -> bool,
     ) -> Vec<u8> {
-        let resources = self.resources_for(admit).into_iter();
-        listing(id, "resources", resources.map(ResourceEntry::render))
+        self.list_reply(id, ListKind::Resources, admit)
+            .unwrap_or_else(|refusal| refusal.body())
     }
 
     /// `resources/templates/list`: the empty list for a caller who reaches none.
@@ -609,31 +652,9 @@ impl Catalogue {
         id: &impl Serialize,
         admit: &impl Fn(&str, &str) -> bool,
     ) -> Vec<u8> {
-        let templates = self.resource_templates_for(admit).into_iter();
-        listing(
-            id,
-            "resourceTemplates",
-            templates.map(ResourceTemplateEntry::render),
-        )
+        self.list_reply(id, ListKind::Templates, admit)
+            .unwrap_or_else(|refusal| refusal.body())
     }
-}
-
-/// Session revisions require each member of the root `properties` map to be an object.
-fn listed_schema(mut schema: Value, revision: Revision) -> Value {
-    if revision.has_sessions() {
-        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-            for (_, property) in properties.iter_mut() {
-                if let Some(accepts) = property.as_bool() {
-                    *property = if accepts {
-                        json!({})
-                    } else {
-                        json!({"not": {}})
-                    };
-                }
-            }
-        }
-    }
-    schema
 }
 
 impl ToolEntry {
@@ -664,100 +685,31 @@ impl ToolEntry {
     /// The entry as `tools/list` writes it.
     #[must_use]
     pub fn render(&self, revision: Revision) -> Value {
-        let mut obj = Map::new();
-        obj.insert("name", &*self.namespaced);
-        if let Some(d) = self.description.as_deref().map(normalise) {
-            obj.insert("description", d.as_str());
-        }
-        obj.insert(
-            "inputSchema",
-            listed_schema(
-                self.input_schema
-                    .clone()
-                    .unwrap_or_else(|| json!({ "type": "object" })),
-                revision,
-            ),
-        );
-        if let Some(schema) = self.output_schema.as_ref().filter(|schema| match revision {
-            Revision::R2024_11_05 => false,
-            Revision::R2025_06_18 | Revision::R2025_11_25 => {
-                schema.get("type").and_then(Value::as_str) == Some("object")
-            }
-            Revision::R2026_07_28 => true,
-        }) {
-            obj.insert("outputSchema", listed_schema(schema.clone(), revision));
-        }
-        if let Some(meta) = &self.meta {
-            obj.insert("_meta", meta.clone());
-        }
-        if let Some(h) = &self.schema_hash {
-            obj.entry("_meta").or_insert_with(Value::new_object)["io.busbar/schemaHash"] =
-                Value::from(h.as_str());
-        }
-        Value::from(obj)
+        self.listed(revision).tree()
     }
-}
-
-/// A listed entry: its key member, then its name and description (normalised) and media type.
-fn listed(
-    key: (&str, &str),
-    name: Option<&str>,
-    description: Option<&str>,
-    mime_type: Option<&String>,
-) -> Value {
-    let mut obj = Map::new();
-    obj.insert(key.0, key.1);
-    if let Some(n) = name.map(normalise) {
-        obj.insert("name", n.as_str());
-    }
-    if let Some(d) = description.map(normalise) {
-        obj.insert("description", d.as_str());
-    }
-    if let Some(m) = mime_type {
-        obj.insert("mimeType", m.as_str());
-    }
-    Value::from(obj)
 }
 
 impl PromptEntry {
     /// The entry as `prompts/list` writes it.
     #[must_use]
     pub fn render(&self) -> Value {
-        let mut entry = json!({ "name": &self.namespaced });
-        if let Some(description) = &self.description {
-            entry["description"] = Value::from(description.as_str());
-        }
-        entry
+        self.listed().tree()
     }
 }
 
 impl ResourceEntry {
-    /// The entry as `resources/list` writes it: the resource's own uri.
+    /// The entry as `resources/list` writes it.
     #[must_use]
     pub fn render(&self) -> Value {
-        let (name, description) = (
-            Some(self.name.as_deref().unwrap_or(&self.uri)),
-            self.description.as_deref(),
-        );
-        listed(
-            ("uri", &self.uri),
-            name,
-            description,
-            self.mime_type.as_ref(),
-        )
+        self.listed().tree()
     }
 }
 
 impl ResourceTemplateEntry {
-    /// The entry as `resources/templates/list` writes it: the operator's own template.
+    /// The entry as `resources/templates/list` writes it.
     #[must_use]
     pub fn render(&self) -> Value {
-        let (name, description) = (
-            Some(self.name.as_deref().unwrap_or(&self.uri_template)),
-            self.description.as_deref(),
-        );
-        let key = ("uriTemplate", self.uri_template.as_str());
-        listed(key, name, description, self.mime_type.as_ref())
+        self.listed().tree()
     }
 }
 

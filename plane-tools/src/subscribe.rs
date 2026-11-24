@@ -10,7 +10,7 @@
 //!   uri to what this caller is entitled to read. A request that opts in to nothing deliverable is
 //!   refused: a stream that can deliver nothing is a connection held open to say nothing.
 //! - WHAT COUNTS AS A CHANGE IS THIS CALLER'S CHANGE: compare the catalogue THIS CALLER CAN SEE
-//!   ([`change_keys`]) after re-asking its grants, including role changes within one generation.
+//!   ([`Catalogue::list_change_keys`]) after re-asking its grants, including role changes within one generation.
 //! - THE PERMISSION IS RE-ASKED ON EVERY FRAME (the door passes [`Standing`]): a principal that has
 //!   stopped resolving live ends the stream on that frame, with the reason.
 //! - THE STREAM IS BOUNDED ([`MAX_LIFETIME_NS`]) and ends by saying so: the revision's own
@@ -489,7 +489,7 @@ impl Listen {
         let generation = catalogue.generation();
         match &mut self.phase {
             Phase::Acknowledge => {
-                let seen = change_keys_visible(catalogue, admit, hidden);
+                let seen = catalogue.list_change_keys(self.accepted.lists, admit, hidden);
                 self.phase = Phase::Watch { generation, seen };
                 self.last_write_ns = now_ns;
                 let ack = self.notification(ACKNOWLEDGED, Some(self.accepted.render()), None);
@@ -502,7 +502,7 @@ impl Listen {
             } => {
                 let mut changed = [false; 3];
                 let fresh = if self.watches_lists {
-                    change_keys_visible(catalogue, admit, hidden)
+                    catalogue.list_change_keys(self.accepted.lists, admit, hidden)
                 } else {
                     *seen
                 };
@@ -559,35 +559,6 @@ impl Listen {
             Phase::Ended => Step::Closed,
         }
     }
-}
-
-/// A change key over one grant-scoped catalogue slice: FNV-1a, trusted for nothing (a collision
-/// costs one missed re-read of a list the caller can re-read at any time).
-fn change_key(parts: &[Vec<u8>]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in parts {
-        for byte in (part.len() as u64).to_le_bytes().iter().chain(part.iter()) {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    hash
-}
-
-fn change_keys_visible(
-    catalogue: &Catalogue,
-    admit: &impl Fn(&str, &str) -> bool,
-    hidden: &impl Fn(&crate::catalogue::ToolEntry) -> bool,
-) -> [u64; 3] {
-    let id = ();
-    [
-        change_key(&[catalogue.tools_list(&id, admit, hidden)]),
-        change_key(&[catalogue.prompts_list(&id, admit)]),
-        change_key(&[
-            catalogue.resources_list(&id, admit),
-            catalogue.resource_templates_list(&id, admit),
-        ]),
-    ]
 }
 
 #[cfg(test)]

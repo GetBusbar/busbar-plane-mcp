@@ -493,7 +493,7 @@ fn malformed_notification_filter_reports_its_shape() {
 /// The three keys of the complete rendered lists one caller can see.
 #[must_use]
 pub fn change_keys(catalogue: &Catalogue, admit: &impl Fn(&str, &str) -> bool) -> [u64; 3] {
-    change_keys_visible(catalogue, admit, &|_| false)
+    catalogue.list_change_keys([true; 3], admit, &|_| false)
 }
 
 /// THE FRAMES' BYTES: every member in key order, compact, the subscription id as the request wrote it
