@@ -153,7 +153,7 @@ fn invalid_custom_header_suffixes_are_refused_before_any_header_is_emitted() {
         ));
         assert!(
             custom_param_mismatch(&entry, &Raw::of(&json!({"value":"text"})), &|_| Some(
-                "text".into()
+                "text"
             ))
             .is_some()
         );
@@ -165,7 +165,7 @@ fn invalid_custom_header_suffixes_are_refused_before_any_header_is_emitted() {
     assert!(custom_param_mismatch(
         &entry,
         &Raw::of(&json!({"a":"text","b":"text"})),
-        &|_| Some("text".into())
+        &|_| Some("text")
     )
     .is_some());
     entry.input_raw = Some(Raw::of(
@@ -173,7 +173,7 @@ fn invalid_custom_header_suffixes_are_refused_before_any_header_is_emitted() {
     ));
     assert!(
         custom_param_mismatch(&entry, &Raw::of(&json!({"value":"text"})), &|_| Some(
-            "text".into()
+            "text"
         ))
         .is_none()
     );

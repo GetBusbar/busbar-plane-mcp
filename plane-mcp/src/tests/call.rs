@@ -12,11 +12,11 @@ use crate::catalogue::{Catalogue, ToolEntry};
 use crate::tests::everyone;
 
 /// Admits one call with no trust verdict against it (every tool serves).
-fn admit_call(
+fn admit_call<'a>(
     catalogue: &Catalogue,
     id: &Value,
     params: Option<&Value>,
-    header: &impl Fn(&str) -> Option<String>,
+    header: &impl Fn(&str) -> Option<&'a str>,
     admit: &impl Fn(&str, &str) -> bool,
     ask: &mut dyn FnMut(&ToolEntry, &str) -> crate::ask::AskDecision,
 ) -> Admission {
@@ -92,7 +92,7 @@ fn answering(p: &Value) -> impl FnMut(&ToolEntry, &str) -> crate::ask::AskDecisi
     move |_: &ToolEntry, _: &str| crate::ask::AskDecision::Answered(answers.clone())
 }
 
-fn no_header(_: &str) -> Option<String> {
+fn no_header(_: &str) -> Option<&'static str> {
     None
 }
 
@@ -308,7 +308,7 @@ fn a_mirrored_parameter_must_agree_with_the_body() {
         (&*line.server, &*line.tool, line.tool_digest.as_str()),
         ("fs", "fs_read_file", "sha256:aa")
     );
-    let wrong = |name: &str| (name == "mcp-param-path").then(|| "/b".to_string());
+    let wrong = |name: &str| (name == "mcp-param-path").then_some("/b");
     let (r, _) = refused(admit_call(
         &cat,
         &json!(1),
@@ -320,7 +320,7 @@ fn a_mirrored_parameter_must_agree_with_the_body() {
     assert!(r
         .message
         .ends_with("does not match the body's `arguments.path`."));
-    let right = |name: &str| (name == "mcp-param-path").then(|| "/a".to_string());
+    let right = |name: &str| (name == "mcp-param-path").then_some("/a");
     let a = go(admit_call(
         &cat,
         &json!(1),
@@ -404,7 +404,7 @@ fn an_answer_binds_only_what_was_asked_and_never_a_sent_argument() {
 /// `fs_read_file` admitted with `arguments`, then judged by `judge` ([`judge_arguments`]).
 fn judged(arguments: Value, judge: &mut dyn FnMut(&ToolEntry, &str) -> Option<u64>) -> Admission {
     let p = params("fs_read_file", arguments);
-    let header = |name: &str| (name == "mcp-param-path").then(|| "/a".to_string());
+    let header = |name: &str| (name == "mcp-param-path").then_some("/a");
     let admission = admit_call(
         &catalogue(),
         &json!(7),
@@ -481,7 +481,7 @@ fn a_host_that_gives_no_verdict_refuses_the_argument() {
 }
 
 fn admitted() -> AdmittedCall {
-    let right = |name: &str| (name == "mcp-param-path").then(|| "/a".to_string());
+    let right = |name: &str| (name == "mcp-param-path").then_some("/a");
     go(admit_call(
         &catalogue(),
         &json!(7),
@@ -497,7 +497,7 @@ fn admitted() -> AdmittedCall {
 #[test]
 fn an_admitted_call_shares_the_catalogues_entry_and_copies_no_schema() {
     let catalogue = catalogue();
-    let right = |name: &str| (name == "mcp-param-path").then(|| "/a".to_string());
+    let right = |name: &str| (name == "mcp-param-path").then_some("/a");
     let call = go(admit_call(
         &catalogue,
         &json!(7),
@@ -1522,8 +1522,8 @@ fn an_integer_or_boolean_annotated_argument_is_compared_as_the_header_renders_it
     }}));
     let headers = |count: &'static str, dry: &'static str| {
         move |name: &str| match name {
-            "mcp-param-count" => Some(count.to_string()),
-            "mcp-param-dry" => Some(dry.to_string()),
+            "mcp-param-count" => Some(count),
+            "mcp-param-dry" => Some(dry),
             _ => None,
         }
     };
@@ -1557,12 +1557,12 @@ fn a_nested_annotated_argument_is_compared_with_its_header() {
         }}
     }}));
     let args = json!({"opts": {"region": "a"}});
-    let wrong = |name: &str| (name == "mcp-param-region").then(|| "b".to_string());
+    let wrong = |name: &str| (name == "mcp-param-region").then_some("b");
     assert!(
         custom_param_mismatch(&entry, &Raw::of(&args), &wrong).is_some(),
         "a nested annotated argument the header disagrees with is refused"
     );
-    let right = |name: &str| (name == "mcp-param-region").then(|| "a".to_string());
+    let right = |name: &str| (name == "mcp-param-region").then_some("a");
     assert_eq!(custom_param_mismatch(&entry, &Raw::of(&args), &right), None);
 }
 

@@ -25,7 +25,7 @@ use std::ops::ControlFlow;
 
 use crate::answer::{complete_typed, TASKS_EXTENSION_ID};
 use crate::catalogue::{granted, Catalogue, ToolEntry};
-use crate::checks::{decode_sentinel, elements, member, text_member, text_of};
+use crate::checks::{decode_sentinel, elements, member, named_members, text_member, text_of};
 use crate::client::jsonrpc::{self as wire, AdvertisedCaps, RpcOutcome};
 use crate::codec::wire_json::read_raw;
 use crate::codec::RESULT_TYPE_COMPLETE;
@@ -359,10 +359,9 @@ pub fn not_granted(id: &impl Serialize, name: &str) -> Refusal {
     )
 }
 
-/// The client capabilities `params` (the bytes of a request's `params`) declares in `_meta`, as written.
-fn capabilities_in(params: &[u8]) -> Raw {
-    member(params, "_meta")
-        .and_then(|m| member(m, META_CLIENT_CAPABILITIES))
+/// The client capabilities in the request's `_meta` object, as written.
+fn capabilities_from_meta(meta: Option<&[u8]>) -> Raw {
+    meta.and_then(|m| member(m, META_CLIENT_CAPABILITIES))
         .map(Raw::from_written)
         .unwrap_or_default()
 }
@@ -370,7 +369,7 @@ fn capabilities_in(params: &[u8]) -> Raw {
 /// The client capabilities the caller declared in `params._meta`, as written (`null` when none).
 #[must_use]
 pub fn client_capabilities(params: Option<&Raw>) -> Raw {
-    params.map_or_else(Raw::default, |p| capabilities_in(p.as_bytes()))
+    capabilities_from_meta(params.and_then(|p| member(p.as_bytes(), "_meta")))
 }
 
 /// Whether the caller's `_meta` client capabilities declare the tasks extension.
@@ -451,10 +450,10 @@ pub fn task_verb(id: &impl Serialize, params: Option<&Raw>) -> Refusal {
 /// SEP-2243: the first disagreement between a tool's `x-mcp-header` properties and the caller's
 /// `Mcp-Param-*` headers, in the engine's words.
 #[must_use]
-pub fn custom_param_mismatch(
+pub fn custom_param_mismatch<'a>(
     entry: &ToolEntry,
     arguments: &Raw,
-    header: &impl Fn(&str) -> Option<String>,
+    header: &impl Fn(&str) -> Option<&'a str>,
 ) -> Option<Cow<'static, str>> {
     if let Err(error) = crate::adapt::validate_param_annotations(entry.input_raw.as_ref()) {
         return Some(Cow::Borrowed(error));
@@ -465,8 +464,7 @@ pub fn custom_param_mismatch(
     let refused = crate::adapt::for_each_annotation(entry.input_raw.as_ref(), |path, suffix| {
         let property = || path;
         crate::codec::write_param_header_name(&mut header_name, suffix);
-        let value = header(&header_name);
-        let header_value = value.as_deref().map(str::trim);
+        let header_value = header(&header_name).map(str::trim);
         let body = path.argument_text(arguments.as_bytes());
         let refusal = match (header_value, body.as_deref()) {
             (None, None) => return ControlFlow::Continue(()),
@@ -589,17 +587,28 @@ fn trust_answer(
 /// kernel's Approve said of it ([`Trust`], `trust.serves` over the tool's registration and trust
 /// key after the door's re-fetch sighted it), rendered by [`trust_answer`]. `params` is the
 /// request's `params` as the facade writes it, read in place.
-pub fn admit_trusted(
+pub fn admit_trusted<'a>(
     catalogue: &Catalogue,
     id: &impl Serialize,
     params: Option<&Raw>,
-    header: &impl Fn(&str) -> Option<String>,
+    header: &impl Fn(&str) -> Option<&'a str>,
     admit: &impl Fn(&str, &str) -> bool,
     trust: &mut dyn FnMut(&ToolEntry) -> Trust,
     ask: &mut dyn FnMut(&ToolEntry, &str) -> crate::ask::AskDecision,
 ) -> Admission {
-    let params = params.map(Raw::as_bytes);
-    let Some(name) = params.and_then(|p| text_member(p, "name")) else {
+    let [name, arguments, meta, responses, state] = params.map_or([None; 5], |p| {
+        named_members(
+            p.as_bytes(),
+            [
+                "name",
+                "arguments",
+                "_meta",
+                "inputResponses",
+                "requestState",
+            ],
+        )
+    });
+    let Some(name) = name.and_then(text_of) else {
         return Admission::Refused(
             error(
                 STATUS_BAD_REQUEST,
@@ -627,11 +636,6 @@ pub fn admit_trusted(
             )),
         );
     }
-    let mut arguments = params
-        .and_then(|p| member(p, "arguments"))
-        .map_or_else(|| Raw::from_written(b"{}"), Raw::from_written);
-    let sent_digest = crate::ask::digest_written(&arguments);
-
     let Some(entry) = catalogue.tool(name) else {
         return Admission::Refused(
             not_granted(id, name),
@@ -651,7 +655,8 @@ pub fn admit_trusted(
 
     let line =
         |reason: &'static str| Some(CallLine::resolved(entry, vocab::OUTCOME_REFUSED, reason));
-    if arguments.as_bytes().first() != Some(&b'{') {
+    let argument_bytes = arguments.unwrap_or(b"{}");
+    if argument_bytes.first() != Some(&b'{') {
         return Admission::Refused(
             error(
                 STATUS_BAD_REQUEST,
@@ -663,6 +668,7 @@ pub fn admit_trusted(
             line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
         );
     }
+    let mut arguments = Raw::from_written(argument_bytes);
     let header_mismatch = |message: Cow<'static, str>| {
         error(STATUS_BAD_REQUEST, id, CODE_HEADER_MISMATCH, message, None)
     };
@@ -672,15 +678,15 @@ pub fn admit_trusted(
             line(REASON_CUSTOM_PARAM_MISMATCH).map(CallLine::unaudited),
         );
     }
-    let meta = params.and_then(|p| member(p, "_meta"));
-    let capabilities = params.map_or_else(Raw::default, capabilities_in);
+    let capabilities = capabilities_from_meta(meta);
     if entry.task_support == TaskSupport::Required && !client_declares_tasks(&capabilities) {
         return Admission::Refused(missing_tasks_capability(id), line(REASON_TASKS_UNDECLARED));
     }
 
     let mut relay = None;
     let mut answered = None;
-    // Busbar's own ask is bound to the digest of the arguments as sent: computed once, above.
+    // Busbar's own ask is bound to the arguments as sent, before any answers are merged.
+    let sent_digest = crate::ask::digest_written(&arguments);
     match ask(entry, &sent_digest) {
         crate::ask::AskDecision::Proceed => {}
 
@@ -693,9 +699,7 @@ pub fn admit_trusted(
                 }
             }
             let continuation = Continuation {
-                input_responses: params
-                    .and_then(|p| member(p, "inputResponses"))
-                    .map(Raw::from_written),
+                input_responses: responses.map(Raw::from_written),
                 request_state: leg.state.as_ref().and_then(|s| text_of(s.as_bytes())),
             };
             relay = Some(Box::new(RelayedRetry {
@@ -769,28 +773,26 @@ pub fn admit_trusted(
             );
         }
     }
-    let initial_input_responses = if relay.is_none()
-        && entry.ask_caller.is_empty()
-        && params.and_then(|p| member(p, "requestState")).is_none()
-    {
-        match params.and_then(|p| member(p, "inputResponses")) {
-            Some(value) if value.first() != Some(&b'{') => {
-                return Admission::Refused(
-                    error(
-                        STATUS_BAD_REQUEST,
-                        id,
-                        CODE_INVALID_PARAMS,
-                        "`params.inputResponses` must be an object.",
-                        None,
-                    ),
-                    line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
-                );
+    let initial_input_responses =
+        if relay.is_none() && entry.ask_caller.is_empty() && state.is_none() {
+            match responses {
+                Some(value) if value.first() != Some(&b'{') => {
+                    return Admission::Refused(
+                        error(
+                            STATUS_BAD_REQUEST,
+                            id,
+                            CODE_INVALID_PARAMS,
+                            "`params.inputResponses` must be an object.",
+                            None,
+                        ),
+                        line(vocab::REASON_MALFORMED).map(CallLine::unaudited),
+                    );
+                }
+                value => value.map(Raw::from_written),
             }
-            value => value.map(Raw::from_written),
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     Admission::Go(AdmittedCall {
         entry: entry.clone(),
         arguments,
@@ -866,6 +868,9 @@ impl Serialize for Merged<'_> {
 /// `ask_caller` rounds declare, as merged, written as an object.
 #[must_use]
 pub fn own_answers(admitted: &AdmittedCall) -> Option<Raw> {
+    if admitted.entry.ask_caller.is_empty() {
+        return None;
+    }
     let arguments = busbar_contract::spans::members(admitted.arguments.as_bytes(), 0)?;
     let own = OwnAnswers {
         rounds: &admitted.entry.ask_caller,
@@ -921,25 +926,39 @@ pub fn judge_arguments(
     let Admission::Go(admitted) = admission else {
         return admission;
     };
+    let checked = check_arguments(&admitted, judge);
+    argument_verdict(admitted, checked)
+}
+
+/// Walk the call's arguments and responses under the supplied destination verdicts.
+pub(crate) fn check_arguments(
+    admitted: &AdmittedCall,
+    judge: &mut dyn FnMut(&ToolEntry, &str) -> Option<u64>,
+) -> Result<(), crate::argguard::ArgRefusal> {
     let entry = &admitted.entry;
-    let checked = crate::argguard::guard_planned(
+    crate::argguard::guard_planned(
         entry.schema_plan(),
         entry.guarded_schema(),
         &admitted.arguments,
         |dest| judge(entry, dest),
-    )
-    .and_then(|scan| {
-        let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
-        let responses = continuation
-            .and_then(|c| member(c.as_bytes(), "inputResponses"))
-            .or_else(|| admitted.initial_input_responses.as_ref().map(Raw::as_bytes));
-        if let Some(responses) = responses {
-            crate::argguard::guard_responses(responses, |dest| judge(entry, dest))?;
-        }
-        Ok(scan)
-    });
+    )?;
+    let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
+    let responses = continuation
+        .and_then(|c| member(c.as_bytes(), "inputResponses"))
+        .or_else(|| admitted.initial_input_responses.as_ref().map(Raw::as_bytes));
+    if let Some(responses) = responses {
+        crate::argguard::guard_responses(responses, |dest| judge(entry, dest))?;
+    }
+    Ok(())
+}
+
+/// Apply the guard result to the call that was checked.
+pub(crate) fn argument_verdict(
+    admitted: AdmittedCall,
+    checked: Result<(), crate::argguard::ArgRefusal>,
+) -> Admission {
     match checked {
-        Ok(_) => Admission::Go(admitted),
+        Ok(()) => Admission::Go(admitted),
         Err(refused) => {
             let message: String = crate::cold::owned!("{}", refused);
             Admission::Refused(
@@ -950,7 +969,7 @@ pub fn judge_arguments(
                     REASON_TOOL_ARGUMENT_REFUSED,
                 ),
                 Some(CallLine::resolved(
-                    entry,
+                    &admitted.entry,
                     vocab::OUTCOME_REFUSED,
                     REASON_TOOL_ARGUMENT_REFUSED,
                 )),

@@ -44,8 +44,8 @@ use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
 use crate::ask::{AskDecision, AskState, AskStateRef, Bind, Rejected, Retry, Seal};
 use crate::call::{
-    admit_trusted, judge_arguments, outbound, outbound_program, settle_call_as, Admission,
-    AdmittedCall, CallLine, Settled, Trust,
+    admit_trusted, argument_verdict, check_arguments, judge_arguments, outbound, outbound_program,
+    settle_call_as, Admission, AdmittedCall, CallLine, Settled, Trust,
 };
 use crate::catalogue::ToolEntry;
 use crate::child::{
@@ -371,7 +371,7 @@ pub struct Call {
     pub(crate) minted: Vec<(String, Vec<u8>, u64)>,
     pub(crate) redeemed: Option<String>,
     /// The admission that waits on the redeem or the verdicts.
-    pub(crate) admission: Option<Admission>,
+    pub(crate) admission: Option<AdmittedCall>,
     pub(crate) dests: Vec<String>,
     pub(crate) judged: BTreeMap<String, u64>,
     /// The admitted call, shared: a step that needs it beside the call's own state takes a reference
@@ -1036,13 +1036,7 @@ impl Plane for Mcp {
         };
         let entitled = &s.entitled;
         let admit = |kind: &str, name: &str| granted(entitled, kind, name);
-        let fields = &s.fields;
-        let header = |name: &str| {
-            fields
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.clone())
-        };
+        let header = |name: &str| s.field(name);
         let trusted = &s.trusted;
         // A call admitted on a look is re-admitted on the same look: its attempt still sights the server and
         // asks the trust book before anything is sent (the rewrite cannot change the tool, checked below).
@@ -2712,13 +2706,7 @@ impl Mcp {
         }
         // The admission reads the call's own head fields, params, presented state and principal where they
         // are: nothing of the call is copied to decide it.
-        let fields = &s.fields;
-        let header = |name: &str| {
-            fields
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.clone())
-        };
+        let header = |name: &str| s.field(name);
         let trusted = &s.trusted;
         // VERIFY-ON-CALL: a tool the trust book approved but whose server it never sighted is admitted on a
         // look, and only on it: the call's attempt sights the server's live tool list and asks the book again
@@ -2800,10 +2788,10 @@ impl Mcp {
                 self.record_line(out, &mut s.scratch, &line)?;
                 self.answer_input_required(s, out, &body)
             }
-            go @ Admission::Go(_) => {
+            Admission::Go(go) => {
                 s.admission = Some(go);
-                if let Some(state) = s.redeemed.clone() {
-                    wire::commit_redeem(out, 1, &ask_key(&state))?;
+                if let Some(state) = &s.redeemed {
+                    wire::commit_redeem(out, 1, &ask_key(state))?;
                     s.waiting |= wait::COMMIT;
                     s.stage = Stage::Redeeming;
                     return Ok(());
@@ -2859,6 +2847,10 @@ impl Mcp {
         standing: &Standing<'_>,
         seal: &mut RecordSeal<'_>,
     ) -> AskDecision {
+        // With no local ask or presented state, inputResponses belongs to the upstream.
+        if asked.rounds.is_empty() && !params.is_some_and(|p| p.has("/requestState")) {
+            return AskDecision::Proceed;
+        }
         let Standing {
             principal,
             now,
@@ -2874,14 +2866,7 @@ impl Mcp {
         let capabilities = params
             .and_then(|p| p.at(CLIENT_CAPABILITIES_POINTER))
             .unwrap_or_else(Raw::null);
-        // With no local ask and no presented state, inputResponses is ordinary upstream data.
-        let initial_upstream =
-            asked.rounds.is_empty() && !params.is_some_and(|p| p.has("/requestState"));
-        let responses = if initial_upstream {
-            None
-        } else {
-            params.and_then(|p| p.at("/inputResponses"))
-        };
+        let responses = params.and_then(|p| p.at("/inputResponses"));
         let state = params.and_then(|p| p.text_at("/requestState"));
         let retry = Retry {
             responses: responses.as_ref(),
@@ -3030,19 +3015,21 @@ impl Mcp {
 
     /// The argument guard, first pass: collect every destination the arguments name.
     fn judge_phase(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(admission) = s.admission.clone() else {
+        let Some(admitted) = s.admission.take() else {
             return Ok(());
         };
         let mut found: Vec<String> = Vec::new();
-        let _ = judge_arguments(admission, &mut |_, dest| {
+        let checked = check_arguments(&admitted, &mut |_, dest| {
             if !found.iter().any(|d| d == dest) {
                 found.push(crate::cold::text(dest));
             }
             Some(u64::from(plane::DEST_ALLOWED))
         });
+        // No host verdict can change a walk that never consulted the destination judge.
         if found.is_empty() {
-            return self.after_judge(h, s, out);
+            return self.finish_judgment(h, s, argument_verdict(admitted, checked), out);
         }
+        s.admission = Some(admitted);
         // The default egress class; private reach is refused unless the member allows it (never, in the
         // argument guard: a tool argument is content a caller or an upstream wrote, not operator config).
         for (i, dest) in found.iter().enumerate() {
@@ -3066,11 +3053,20 @@ impl Mcp {
 
     /// The argument guard, second pass: the verdicts decide. A destination with no verdict is refused.
     fn after_judge(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        let Some(admission) = s.admission.take() else {
+        let Some(admitted) = s.admission.take() else {
             return Ok(());
         };
-        let judged = s.judged.clone();
-        let verdict = judge_arguments(admission, &mut |_, dest| judged.get(dest).copied());
+        let checked = check_arguments(&admitted, &mut |_, dest| s.judged.get(dest).copied());
+        self.finish_judgment(h, s, argument_verdict(admitted, checked), out)
+    }
+
+    fn finish_judgment(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        verdict: Admission,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
         match verdict {
             Admission::Refused(refusal, line) => {
                 if let Some(line) = line {
@@ -3107,11 +3103,7 @@ impl Mcp {
                 s.stage = Stage::Forwarded;
                 Ok(())
             }
-            other => {
-                // Asked never reaches here: the first pass answered them.
-                let _ = other;
-                Ok(())
-            }
+            Admission::Asked(..) => Ok(()),
         }
     }
 

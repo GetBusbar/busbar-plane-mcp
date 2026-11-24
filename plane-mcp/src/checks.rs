@@ -37,14 +37,29 @@ pub struct Refused {
 /// object or names no such member.
 #[must_use]
 pub(crate) fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
-    let mut found = None;
-    busbar_contract::spans::scan(object, 0, |m| {
-        if m.is(key) {
-            found = Some(m.value());
+    let [value] = named_members(object, [key]);
+    value
+}
+
+/// Read the last occurrence of each requested member in one scan of the object.
+pub(crate) fn named_members<'a, const N: usize>(
+    object: &'a [u8],
+    keys: [&str; N],
+) -> [Option<&'a [u8]>; N] {
+    let mut values = [None; N];
+    let scanned = busbar_contract::spans::scan(object, 0, |m| {
+        for (key, slot) in keys.iter().zip(&mut values) {
+            if m.is(key) {
+                let span = m.value();
+                *slot = object.get(span.start..span.end);
+            }
         }
-    })?;
-    let span = found?;
-    object.get(span.start..span.end)
+    });
+    if scanned.is_some() {
+        values
+    } else {
+        [None; N]
+    }
 }
 
 /// The text of a JSON string value `value` (its bytes as written): borrowed when it holds no escape.
