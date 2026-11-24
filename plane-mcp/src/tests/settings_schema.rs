@@ -25,6 +25,39 @@ fn server() -> Value {
 }
 
 #[test]
+fn registration_name_patterns_match_settle() {
+    let sections = ["section", "validate_section", "authored_section"]
+        .map(|name| (name, schema_at(&format!("#/$defs/{name}"))));
+    for (name, valid) in [
+        ("-a0.".to_owned(), true),
+        (".".to_owned(), true),
+        ("a".repeat(64), true),
+        ("".to_owned(), false),
+        ("A".to_owned(), false),
+        ("a".repeat(65), false),
+        ("a_b".to_owned(), false),
+        ("a/b".to_owned(), false),
+    ] {
+        let section = json!({(name.as_str()): server()});
+        for bag in [
+            section.clone(),
+            json!({"tools": section}),
+            json!({"format": crate::migrate::FORMAT, "servers": section}),
+        ] {
+            let settled = crate::migrate::settle(&json::to_vec(&bag).unwrap());
+            assert_eq!(settled.is_ok(), valid, "settle: {name:?} in {bag:?}");
+        }
+        for (definition, validator) in &sections {
+            assert_eq!(
+                accepts(validator, &section),
+                valid,
+                "{definition}: {name:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn raw_registration_resource_is_reachable_and_bounded() {
     let document: Value = json::parse_str(crate::describe::INSTANCE_SCHEMA).unwrap();
     let declaration = &document["x-busbar-user-configuration"];
