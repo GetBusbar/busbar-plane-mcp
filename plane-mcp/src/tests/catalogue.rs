@@ -284,3 +284,23 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
         "the plain listing is the one no host renders"
     );
 }
+
+#[test]
+fn watch_fingerprints_are_built_from_the_exact_listed_rows() {
+    let c = catalogue(1, SECTION);
+    let expected = [
+        c.tools.values().map(|t| row_fingerprint(&t.render())).collect::<Vec<_>>(),
+        c.prompts.values().map(|p| row_fingerprint(&p.render())).collect(),
+        c.resources.values().map(|r| row_fingerprint(&r.render())).collect(),
+        c.resource_templates.values().map(|t| row_fingerprint(&t.render())).collect(),
+    ];
+    assert_eq!(c.list_fingerprints, expected);
+    let all = c.change_keys_visible(&everyone, &|_| false, [true; 3]);
+    assert_eq!(all, c.change_keys_visible(&everyone, &|_| false, [true; 3]));
+    assert_eq!([0; 3], c.change_keys_visible(&everyone, &|_| false, [false; 3]));
+    let hidden = c.change_keys_visible(&everyone, &|_| true, [true; 3]);
+    let denied = c.change_keys_visible(&|_, _| false, &|_| false, [true; 3]);
+    assert_eq!(hidden[0], denied[0]);
+    assert_ne!(all[0], hidden[0]);
+    assert_eq!(&all[1..], &hidden[1..]);
+}
