@@ -895,7 +895,7 @@ pub fn admit_trusted<'a>(
         progress_token: meta
             .and_then(|m| member(m, "progressToken"))
             .filter(|v| {
-                v.len() <= PROGRESS_FRAME_MAX && crate::codec::wire_json::is_progress_token(v)
+                v.len() <= PROGRESS_FRAME_MAX && crate::codec::wire_json::is_string_or_integer(v)
             })
             .map(Raw::from_written),
         capabilities,
@@ -1399,8 +1399,9 @@ fn event_stream_lines(text: &str) -> impl Iterator<Item = &str> {
 /// The most `notifications/progress` messages relayed to the caller of one call.
 pub(crate) const PROGRESS_MAX: u32 = 256;
 
-/// The longest member message (stdio) or event (HTTP event stream), in bytes as the member wrote
-/// it, and the longest framed message written to the caller after token substitution.
+/// The limit for the deframed stdio JSON or the SSE input through its blank-line CR or LF,
+/// and for the outgoing EMIT JSON or full SSE event. Core adds a line terminator to EMIT;
+/// the LF after an SSE blank-line CR is consumed separately.
 pub(crate) const PROGRESS_FRAME_MAX: usize = 65_536;
 
 /// What busbar's own progress tokens begin with (`client::jsonrpc::ProgressToken` writes
@@ -1421,6 +1422,8 @@ pub(crate) enum ProgressTo {
 /// member's event stream stands, and the one buffer a relayed message is written in.
 #[derive(Debug, Default)]
 pub(crate) struct ProgressRelay {
+    /// Latest of the two endpoints' progress schemas. Each later revision adds optional fields.
+    pub(crate) schema_revision: Option<crate::revision::Revision>,
     /// `params._meta.progressToken` of the request now out to the member, as written.
     token: Option<Raw>,
     /// Messages relayed so far (never more than [`PROGRESS_MAX`]).
@@ -1484,13 +1487,30 @@ impl ProgressRelay {
             return None;
         }
         let params = member(message, "params")?;
+        use crate::revision::Revision;
+        let revision = self.schema_revision.unwrap_or(Revision::R2026_07_28);
         if !same_id(member(params, "progressToken")?, sent.as_bytes())
             || !is_number(member(params, "progress")?)
             || member(params, "total").is_some_and(|v| !is_number(v))
-            || member(params, "message").is_some_and(|v| !v.starts_with(b"\""))
-            || member(params, "_meta").is_some_and(|v| !v.starts_with(b"{"))
+            || revision >= Revision::R2025_06_18
+                && member(params, "message").is_some_and(|v| !v.starts_with(b"\""))
+            || revision >= Revision::R2025_11_25
+                && member(params, "_meta").is_some_and(|v| !v.starts_with(b"{"))
         {
             return None;
+        }
+        if revision == Revision::R2026_07_28 && member(params, "_meta").is_some() {
+            let meta = crate::ir::Json::read(params)
+                .ok()?
+                .single_member("_meta")
+                .ok()??;
+            if meta
+                .single_member(crate::subscribe::SUBSCRIPTION_ID)
+                .ok()?
+                .is_some_and(|id| !crate::codec::wire_json::is_string_or_integer(id.bytes()))
+            {
+                return None;
+            }
         }
         self.out.clear();
         if to == ProgressTo::Stream {
@@ -1824,20 +1844,34 @@ pub enum Settled {
     },
 }
 
+/// One member response, with the dialect of the operation that produced it.
+#[derive(Clone, Copy)]
+pub(crate) struct MemberReply<'a> {
+    pub(crate) revision: crate::revision::Revision,
+    pub(crate) status: u32,
+    pub(crate) raw: &'a [u8],
+    pub(crate) sse: bool,
+}
+
 /// SETTLE ONE ROUND's far-end answer. `status` is the far end's, `sse` = its answer is an event
 /// stream, `round` the round it answered, `def` the registration of the member that answered and
 /// `sent_id` the id the round's request carried (a `transport: stdio` member's carries the unit's
 /// own, `crate::tool_program::call_id`).
 #[must_use]
-pub fn settle_call_as(
+pub(crate) fn settle_call_as(
     admitted: &AdmittedCall,
     def: Option<&McpServerDefCfg>,
-    status: u32,
-    raw: &[u8],
-    sse: bool,
+    reply: MemberReply<'_>,
+    caller_revision: crate::revision::Revision,
     round: u32,
     sent_id: &impl Serialize,
 ) -> Settled {
+    let MemberReply {
+        revision,
+        status,
+        raw,
+        sse,
+    } = reply;
     if (300..400).contains(&status) {
         let reason: String = crate::cold::owned!(
             "MCP upstream answered HTTP {status}, a redirect; busbar never follows one, and \
@@ -1854,7 +1888,7 @@ pub fn settle_call_as(
         Ok(wire::Answer::Result(result)) => {
             let bytes = result.of(&body);
             if !crate::registry::is_input_required(bytes) {
-                return completed(admitted, &body, bytes);
+                return completed(admitted, &body, bytes, revision, caller_revision);
             }
             // Normalize only a retained ask. Duplicate request keys have the same last-wins
             // interpretation in its grant decision and its forwarded payload.
@@ -2309,7 +2343,13 @@ impl CallLine {
 
 /// A finished result: the terminal ask check, then the upstream's result relayed as it came
 /// (Law 11). `body` is the upstream's answer, read where it lies.
-fn completed(admitted: &AdmittedCall, body: &[u8], result: &[u8]) -> Settled {
+fn completed(
+    admitted: &AdmittedCall,
+    body: &[u8],
+    result: &[u8],
+    member: crate::revision::Revision,
+    caller: crate::revision::Revision,
+) -> Settled {
     if let Some(field) = upstream_ask_field(result) {
         let message: String = crate::cold::owned!(
             "MCP server `{}` answered with a complete result that still carries an ask's \
@@ -2333,9 +2373,16 @@ fn completed(admitted: &AdmittedCall, body: &[u8], result: &[u8]) -> Settled {
             line,
         };
     }
-    if let Err(field) =
-        crate::registry::validate_complete(crate::revision::Revision::R2026_07_28, result)
-    {
+    // Session callers have their own correlated lowering refusal at delivery. Modern callers
+    // and task records consume this result directly, so check their schema here too.
+    let checked = crate::registry::validate_member_complete(member, result).and_then(|()| {
+        if !caller.has_sessions() && member != caller {
+            crate::registry::validate_complete(caller, result)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(field) = checked {
         let reason: String =
             crate::cold::owned!("MCP upstream returned an invalid tools/call result at `{field}`");
         return upstream_failed(admitted, &reason);

@@ -44,11 +44,20 @@ pub(crate) fn input_required_kind(body: &[u8]) -> Option<AskKind> {
 
 /// Validate a completed tool result for delivery, allowing an absent legacy discriminator.
 pub(crate) fn validate_complete(revision: Revision, body: &[u8]) -> Result<(), Error> {
+    check_complete(revision, body, true)
+}
+
+/// An older member can attach open fields that acquire a schema in later revisions.
+pub(crate) fn validate_member_complete(revision: Revision, body: &[u8]) -> Result<(), Error> {
+    check_complete(revision, body, false)
+}
+
+fn check_complete(revision: Revision, body: &[u8], destination: bool) -> Result<(), Error> {
     match revision {
-        Revision::R2024_11_05 => r2024_11_05::validate_complete(body),
-        Revision::R2025_06_18 => r2025_06_18::validate_complete(body),
-        Revision::R2025_11_25 => r2025_11_25::validate_complete(body),
-        Revision::R2026_07_28 => r2026_07_28::validate_complete(body),
+        Revision::R2024_11_05 => r2024_11_05::validate_complete(body, destination),
+        Revision::R2025_06_18 => r2025_06_18::validate_complete(body, destination),
+        Revision::R2025_11_25 => r2025_11_25::validate_complete(body, destination),
+        Revision::R2026_07_28 => r2026_07_28::validate_complete(body, destination),
     }
 }
 

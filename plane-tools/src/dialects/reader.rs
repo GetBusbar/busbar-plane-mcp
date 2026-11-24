@@ -28,7 +28,7 @@ fn extensions<'a>(object: Json<'a>, known: &[&str]) -> Extensions<'a> {
 type ReadExtensions<'a> = fn(Json<'a>, &[&str]) -> Extensions<'a>;
 
 fn content<'a>(value: Json<'a>, extensions: ReadExtensions<'a>) -> Result<Content<'a>, Error> {
-    if let Some(meta) = value.member("_meta") {
+    if let Some(meta) = value.member("_meta").filter(|_| STRUCTURED) {
         object(meta, "content[]._meta")?;
     }
     if let Some(annotations) = value.member("annotations") {
@@ -77,7 +77,7 @@ fn content_other<'a>(
             let resource = value
                 .member("resource")
                 .ok_or(Error("content[].resource"))?;
-            if let Some(meta) = resource.member("_meta") {
+            if let Some(meta) = resource.member("_meta").filter(|_| STRUCTURED) {
                 object(meta, "resource._meta")?;
             }
             // The schema uses anyOf. When both representations occur, preserve the
@@ -243,7 +243,10 @@ fn validate_icon(icon: Json<'_>) -> Result<(), Error> {
 }
 
 fn validate_block(value: Json<'_>) -> Result<(), Error> {
-    unique(value, ["type", "annotations", "_meta"])?;
+    unique(value, ["type", "annotations"])?;
+    if STRUCTURED {
+        unique(value, ["_meta"])?;
+    }
     let block = content(value, |_, _| Vec::new())?;
     representable_block(&block)?;
     if let Some(annotations) = block.annotations {
@@ -256,12 +259,13 @@ fn validate_block(value: Json<'_>) -> Result<(), Error> {
         }
         ContentKind::Resource(_) => {
             unique(value, ["resource"])?;
-            unique(
-                value
-                    .member("resource")
-                    .ok_or(Error("content[].resource"))?,
-                ["uri", "text", "blob", "mimeType", "_meta"],
-            )
+            let resource = value
+                .member("resource")
+                .ok_or(Error("content[].resource"))?;
+            if STRUCTURED {
+                unique(resource, ["_meta"])?;
+            }
+            unique(resource, ["uri", "text", "blob", "mimeType"])
         }
         ContentKind::ResourceLink { .. } => {
             unique(
@@ -289,28 +293,48 @@ fn validate_block(value: Json<'_>) -> Result<(), Error> {
 
 /// Check the result on its way to the caller. Inspect and discard each content block
 /// independently. Extension values and application output stay in their original wire buffer.
-pub(crate) fn validate_complete(bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn validate_complete(bytes: &[u8], destination: bool) -> Result<(), Error> {
     let result = Json::read(bytes).map_err(|_| Error("result"))?;
     object(result, "result")?;
     unique(
         result,
-        [
-            "resultType",
-            "type",
-            "content",
-            "structuredContent",
-            "isError",
-            "_meta",
-        ],
+        ["resultType", "type", "content", "isError", "_meta"],
     )?;
     if completion(result)? != Completion::Complete {
         return Err(Error("resultType"));
     }
     if let Some(meta) = result.member("_meta") {
         object(meta, "_meta")?;
+        if MODERN {
+            const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+            if let Some(info) = meta.single_member(SERVER_INFO)? {
+                unique(
+                    info,
+                    [
+                        "name",
+                        "version",
+                        "title",
+                        "description",
+                        "websiteUrl",
+                        "icons",
+                    ],
+                )?;
+                string(info, "name", "serverInfo.name")?;
+                string(info, "version", "serverInfo.version")?;
+                for key in ["title", "description", "websiteUrl"] {
+                    optional_string(info, key)?;
+                }
+                if let Some(icons) = info.member("icons") {
+                    array(icons, "serverInfo.icons", validate_icon)?;
+                }
+            }
+        }
     }
     let _ = is_error(result)?;
-    representable_structured(result.member("structuredContent"))?;
+    if STRUCTURED || destination {
+        unique(result, ["structuredContent"])?;
+        representable_structured(result.member("structuredContent"))?;
+    }
     let blocks = result.member("content").ok_or(Error("content"))?;
     array(blocks, "content", validate_block)
 }

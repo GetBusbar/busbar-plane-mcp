@@ -39,6 +39,23 @@ impl<'a> Json<'a> {
         found
     }
 
+    /// Read an optional protocol field that must have a single interpretation on the wire.
+    pub(crate) fn single_member(self, name: &'static str) -> Result<Option<Self>, Error> {
+        let mut field = None;
+        let mut repeated = false;
+        spans::scan(self.0, 0, |member| {
+            if member.is(name) {
+                repeated |= field.replace(Self(member.value().of(self.0))).is_some();
+            }
+        })
+        .ok_or(Error(name))?;
+        if repeated {
+            Err(Error(name))
+        } else {
+            Ok(field)
+        }
+    }
+
     /// Decode a JSON string, borrowing unescaped text.
     #[must_use]
     pub fn text(self) -> Option<Cow<'a, str>> {

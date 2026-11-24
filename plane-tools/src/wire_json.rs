@@ -271,8 +271,8 @@ pub(crate) fn is_number(value: &[u8]) -> bool {
     value.first().copied().is_some_and(is_number_start)
 }
 
-/// The protocol allows progress tokens that are strings or integral JSON numbers.
-pub(crate) fn is_progress_token(value: &[u8]) -> bool {
+/// The protocol uses strings or integral JSON numbers for progress tokens and request IDs.
+pub(crate) fn is_string_or_integer(value: &[u8]) -> bool {
     if value.starts_with(b"\"") {
         return true;
     }

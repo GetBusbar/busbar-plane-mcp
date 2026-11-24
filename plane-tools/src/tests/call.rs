@@ -41,7 +41,20 @@ fn settle_call(
     round: u32,
 ) -> Settled {
     let sent = crate::client::jsonrpc::dispatch_request_id(round);
-    settle_call_as(admitted, def, status, raw, sse, round, &sent)
+    let revision = crate::revision::Revision::R2026_07_28;
+    settle_call_as(
+        admitted,
+        def,
+        MemberReply {
+            revision,
+            status,
+            raw,
+            sse,
+        },
+        revision,
+        round,
+        &sent,
+    )
 }
 
 /// One server: an approved tool whose `path` argument is mirrored in `Mcp-Param-Path`, a tool
@@ -727,6 +740,11 @@ fn malformed_tool_results_fail_the_call_and_the_task() {
         r#"{"content":[],"resultType":"other"}"#,
         r#"{"content":[],"isError":"false"}"#,
         r#"{"content":[{"type":"text","text":false}]}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":false}}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"tool"}}}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":{},"io.modelcontextprotocol/serverInfo":{"name":"tool","version":"1"}}}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"tool","version":"1","version":"2"}}}"#,
+        r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"tool","version":"1","icons":[{"src":"file:///icon","theme":"other"}]}}}"#,
         r#"{"content":null,"con\u0074ent":[]}"#,
         r#"{"content":[{"type":1,"type":"text","text":"ok"}]}"#,
         r#"{"content":[{"type":"text","text":false,"text":"ok"}]}"#,
@@ -744,6 +762,41 @@ fn malformed_tool_results_fail_the_call_and_the_task() {
         assert_eq!(reply["result"]["isError"], true, "{result}");
         assert_eq!(line.reason, "upstream_failed", "{result}");
         assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
+    }
+}
+
+#[test]
+fn modern_reserved_fields_are_checked_on_either_side_of_a_session_translation() {
+    use crate::revision::Revision::{R2025_06_18, R2026_07_28};
+    let result =
+        far_result(r#"{"content":[],"_meta":{"io.modelcontextprotocol/serverInfo":"extension"}}"#);
+    for (member, caller, valid) in [
+        (R2025_06_18, R2025_06_18, true),
+        (R2025_06_18, R2026_07_28, false),
+        (R2026_07_28, R2025_06_18, false),
+    ] {
+        let settled = settle_call_as(
+            &admitted(),
+            None,
+            MemberReply {
+                revision: member,
+                status: 200,
+                raw: result.as_bytes(),
+                sse: false,
+            },
+            caller,
+            0,
+            &0,
+        );
+        let (_, reply, line) = answer_of(settled);
+        if valid {
+            assert_eq!(
+                reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"],
+                "extension"
+            );
+        } else {
+            assert_eq!(line.reason, "upstream_failed");
+        }
     }
 }
 

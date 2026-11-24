@@ -272,6 +272,14 @@ impl Ladder {
         self.rung
     }
 
+    /// The revision that carried the operation once the handshake finished, including
+    /// idless sessions and replies held through DELETE.
+    pub(crate) fn operation_revision(&self) -> Option<Revision> {
+        matches!(self.rung, Rung::Calling | Rung::Closing)
+            .then_some(self.revision)
+            .flatten()
+    }
+
     /// The operation following a verification also uses the confirmed revision when no ID was issued.
     pub(crate) fn lower_idless(&self, call: &OutboundCall) -> Option<OutboundCall> {
         (self.rung == Rung::Calling && self.revision.is_some() && self.session.is_none())
