@@ -922,3 +922,72 @@ fn a_losing_terminal_writer_cannot_replace_the_winning_body() {
         winner
     );
 }
+
+#[test]
+fn partial_update_keeps_large_park_and_previous_answers_past_original_expiry() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let doc = Park::asks(
+        0,
+        vec![elicitation("one"), elicitation("two"), elicitation("three")],
+        raw(json!({"name": "fs_read", "padding": "x".repeat(RESULT_CHUNK_BYTES * 100)})),
+    );
+    let records = doc
+        .records(ID, task.state.gen)
+        .expect("large supported park");
+    assert!(records.len() > busbar_plugin_abi::records::commit::MAX_OPS as usize);
+    store.put_all(records);
+    assert!(store.commit(&transition_ops(
+        ID,
+        &task.raw,
+        task.state.moved(Status::InputRequired, T0 + 1)
+    )));
+    let task = store.read(ID).expect("park");
+    let first = busbar_contract::json::from_value(&json!({"one": "accepted"})).expect("map");
+    let Planned::Commit { ops, .. } = plan_update(&task, &first, T0 + 10) else {
+        panic!("first answer")
+    };
+    assert!(store.commit(&ops));
+    let task = store.read(ID).expect("partial park");
+    let second = busbar_contract::json::from_value(&json!({"two": "accepted"})).expect("map");
+    let Planned::Commit { ops, next } =
+        plan_update(&task, &second, T0 + ACTIVE_TASK_ABANDON_MS - 1)
+    else {
+        panic!("second answer")
+    };
+    assert_eq!(next, Next::Parked);
+    assert!(ops.len() <= busbar_plugin_abi::records::commit::MAX_OPS as usize);
+    let mut kept = Vec::new();
+    super::refresh_dependencies(&task, |key, value, ttl| {
+        kept.push(Op::Put(key.to_string(), value.to_vec(), ttl));
+        Ok(())
+    })
+    .expect("refresh dependencies");
+    // Expire everything written before the late update, then apply its refresh and transaction.
+    let state = store.0.get(&prefix(ID)).expect("state").clone();
+    store.0.clear();
+    store.0.insert(prefix(ID), state);
+    assert!(store.commit(&kept));
+    assert!(store.commit(&ops));
+    let retained = store.read(ID).expect("renewed task");
+    assert_eq!(retained.park.as_ref(), Some(&doc));
+    assert_eq!(retained.answers().get("one"), Some(json!("accepted")));
+    assert_eq!(retained.answers().get("two"), Some(json!("accepted")));
+    assert_eq!(retained.remaining().len(), 1);
+}
+
+#[test]
+fn unavailable_park_is_refused_instead_of_acknowledging_an_unapplied_answer() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    let task = park(&mut store, &task, vec![elicitation("answer")]);
+    store
+        .0
+        .retain(|key, _| !key.starts_with(&format!("task/{ID}/q/")));
+    let task = store.read(ID).expect("state survives missing park");
+    let answers = busbar_contract::json::from_value(&json!({"answer": "accepted"})).expect("map");
+    assert!(matches!(
+        plan_update(&task, &answers, T0 + ACTIVE_TASK_ABANDON_MS),
+        Planned::Refused(_)
+    ));
+}
