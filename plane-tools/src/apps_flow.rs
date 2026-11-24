@@ -561,7 +561,7 @@ pub(crate) fn finish_read(
     finish_read_as(raw, sse, id, id, mapping, published, cfg)
 }
 
-/// Finish a read sent under its own id (`sent`, a stdio member's `<slot>.<n>`), answered to the
+/// Finish a read sent under its own upstream id (`sent`), answered to the
 /// caller under the caller's (`id`).
 pub(crate) fn finish_read_as(
     raw: &[u8],

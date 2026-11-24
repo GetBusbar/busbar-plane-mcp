@@ -1690,3 +1690,16 @@ fn a_uri_template_is_published_only_within_the_matchers_recursion_limit() {
         );
     }
 }
+
+#[test]
+fn an_apps_registration_requires_http_even_with_an_explicit_connection() {
+    let error = grammar(json!({"upstream_credentials":"connection", "s":{
+        "transport":"stdio", "command": ABS_PROGRAM, "pin":{"mechanism":"unpinned"},
+        "apps":{"enabled":true}
+    }}))
+    .expect_err("Apps requires an HTTP per-user connection");
+    assert!(
+        error.contains("Apps currently requires an HTTP per-user connection"),
+        "{error}"
+    );
+}

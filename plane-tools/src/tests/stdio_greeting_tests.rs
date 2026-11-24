@@ -229,11 +229,7 @@ fn session_lowering_preserves_call_data_and_refuses_unrepresentable_input() {
 }
 
 #[test]
-fn session_offers_only_the_apps_profile_and_stateless_requests_offer_admitted_inputs() {
-    let mime = crate::apps::MIME;
-    let declaration =
-        Raw::of(&json!({"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":[mime]}}}));
-    let apps = crate::apps::Profile::parse(Some(declaration.as_bytes())).unwrap();
+fn session_offers_no_standalone_asks_and_stateless_requests_offer_admitted_inputs() {
     let grants = crate::client::jsonrpc::AdvertisedCaps {
         roots: true,
         sampling: true,
@@ -241,18 +237,15 @@ fn session_offers_only_the_apps_profile_and_stateless_requests_offer_admitted_in
     };
     let source =
         Raw::of(&json!({"roots":{"listChanged":true}, "sampling":{"context":{}, "tools":{}}}));
-    let caps = greeting::capabilities(&source, grants, &apps, crate::ladder::ASKED);
+    let caps = greeting::capabilities(&source, grants, crate::ladder::ASKED);
     let init = written(&channel_initialize(
         "7.0".into(),
         crate::ladder::ASKED.wire(),
         "1",
         &caps,
     ));
-    assert_eq!(
-        init["params"]["capabilities"],
-        json!({"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":[mime]}}})
-    );
-    let caps = greeting::capabilities(&source, grants, &apps, Revision::R2026_07_28);
+    assert_eq!(init["params"]["capabilities"], json!({}));
+    let caps = greeting::capabilities(&source, grants, Revision::R2026_07_28);
     assert_eq!(caps.at("/roots"), Some(Raw::empty_object()));
     assert!(caps.has("/sampling/tools") && caps.has("/sampling/context"));
     assert!(!caps.has("/roots/listChanged"));
@@ -301,9 +294,9 @@ fn negotiated_submodes_apply_to_in_band_asks() {
     let source = Raw::of(
         &json!({"elicitation":{"url":{}}, "sampling":{"context":{}}, "roots":{"listChanged":true}}),
     );
-    let caps = greeting::capabilities(&source, grants, &Default::default(), Revision::R2026_07_28);
+    let caps = greeting::capabilities(&source, grants, Revision::R2026_07_28);
     assert_eq!(caps.at("/roots"), Some(Raw::empty_object()));
-    let june = greeting::capabilities(&source, grants, &Default::default(), Revision::R2025_06_18);
+    let june = greeting::capabilities(&source, grants, Revision::R2025_06_18);
     assert!(!june.has("/elicitation"));
     for (method, params, allowed) in [
         ("elicitation/create", json!({"mode":"url"}), true),
@@ -324,4 +317,22 @@ fn negotiated_submodes_apply_to_in_band_asks() {
             allowed
         );
     }
+}
+
+#[test]
+fn live_greeting_ids_are_disjoint_from_operation_ids_on_the_same_slot() {
+    let mut call = super::Call::new(false, String::new());
+    call.slot = 7;
+    let phases = [
+        Greeting::Initialize,
+        Greeting::Discover,
+        Greeting::Confirm(crate::ladder::ASKED, [5; 16]),
+    ];
+    let greeting_ids = phases.map(|phase| Raw::of(&phase.id(call.slot)));
+    for ordinal in [0, 1, u64::MAX - 1] {
+        call.child_ordinal = ordinal;
+        let operation_id = call.next_child_id().unwrap();
+        assert!(!greeting_ids.contains(&operation_id));
+    }
+    assert!(call.next_child_id().is_err());
 }
