@@ -158,6 +158,28 @@ pub(crate) fn handle(out: &mut Out<'_>, id: &str) -> Result<(), Fail> {
     Ok(())
 }
 
+/// The value of the exact key in a lookup reply.
+pub(crate) fn lookup_value<'a>(bytes: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    for rec in busbar_plugin_abi::records::Records::new(bytes).flatten() {
+        if rec.tag != tag::LOOKUP_HIT {
+            continue;
+        }
+        let Ok((head, tail)) = rec.pod_tail::<plane::LookupHit>() else {
+            continue;
+        };
+        let Some((name, value)) = usize::try_from(head.key_len)
+            .ok()
+            .and_then(|n| tail.split_at_checked(n))
+        else {
+            continue;
+        };
+        if name == key.as_bytes() {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// LOOKUP of one record key in the caller's scope.
 pub(crate) fn lookup_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
     out.put_pod_tail(

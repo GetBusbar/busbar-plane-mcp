@@ -213,24 +213,7 @@ pub(crate) fn contact_failure(value: &[u8]) -> Option<&str> {
 
 /// The failed contact among the records core answered a LOOKUP with: the hit at `key`.
 pub(crate) fn read_contact<'a>(bytes: &'a [u8], key: &str) -> Option<&'a str> {
-    for rec in Records::new(bytes).flatten() {
-        if rec.tag != tag::LOOKUP_HIT {
-            continue;
-        }
-        let Ok((head, tail)) = rec.pod_tail::<plane::LookupHit>() else {
-            continue;
-        };
-        let Some((name, value)) = usize::try_from(head.key_len)
-            .ok()
-            .and_then(|n| tail.split_at_checked(n))
-        else {
-            continue;
-        };
-        if name == key.as_bytes() {
-            return contact_failure(value);
-        }
-    }
-    None
+    crate::wire::lookup_value(bytes, key).and_then(contact_failure)
 }
 
 /// The `TRUST_ANS` for `check` among the records core answered with: its verdict on the server and its

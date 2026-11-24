@@ -191,6 +191,8 @@ fn ask_key(id: &str) -> String {
 
 /// The awaited commit's check. Optional session maintenance uses a separate check.
 const COMMIT_CHECK: u32 = 1;
+/// Optional publication, renewal or eviction of a negotiated Apps session.
+const APPS_CACHE_CHECK: u32 = 5;
 
 fn read_committed(bytes: &[u8]) -> (Option<CommittedRec>, bool) {
     let mut committed = None;
@@ -214,7 +216,7 @@ fn read_committed(bytes: &[u8]) -> (Option<CommittedRec>, bool) {
                     invalid = true;
                 }
             }
-            flows::LEGACY_TOUCH_CHECK => touched = true,
+            flows::LEGACY_TOUCH_CHECK | APPS_CACHE_CHECK => touched = true,
             _ => {}
         }
     }
@@ -340,7 +342,44 @@ struct AppsJob {
     key: String,
     published: String,
     mapping: Option<crate::apps_flow::Mapping>,
-    pending: Option<Vec<u8>>,
+    pending: Option<(u32, Vec<u8>)>,
+    /// The independent request ID used on the member's HTTP session.
+    sent: Option<Raw>,
+    cache: Option<AppsSessionCache>,
+}
+
+/// Only a read initialized with this effective declaration may publish or renew this row.
+#[derive(Debug)]
+struct AppsSessionCache {
+    key: String,
+    observed: Option<Vec<u8>>,
+}
+
+impl AppsSessionCache {
+    /// Best-effort post-dispatch cache maintenance. A competing reader keeps its winning row.
+    fn update(
+        &mut self,
+        buf: &mut Vec<u8>,
+        out: &mut Out<'_>,
+        value: Option<&[u8]>,
+    ) -> Result<(), Fail> {
+        use crate::tool_tasks::Ops;
+        let key = &self.key;
+        let expected = self.observed.take();
+        crate::commit_writer::with_writer(buf, |writer| {
+            match expected.as_deref() {
+                Some(old) => writer.pred_equals(format_args!("{key}"), old)?,
+                None if value.is_some() => writer.pred_absent(format_args!("{key}"))?,
+                None => return Ok(()),
+            }
+            if let Some(value) = value {
+                writer.put(format_args!("{key}"), value, crate::ladder::KEPT_TTL_S)?;
+            } else {
+                writer.del(format_args!("{key}"))?;
+            }
+            writer.finish(out, APPS_CACHE_CHECK)
+        })
+    }
 }
 
 /// Separate the release grant and trust check numbers from the initial checks.
@@ -540,6 +579,9 @@ impl Call {
     }
 
     fn close_apps(&mut self) {
+        self.ladder = None;
+        self.template = None;
+        self.link = None;
         self.stage = Stage::AppsDone;
         self.apps = None;
         self.raw = Vec::new();
@@ -2563,7 +2605,7 @@ impl Mcp {
                 }
             }
         }
-        if s.apps.is_some() && s.stage != Stage::AppsMap {
+        if s.apps.is_some() {
             return self.apps_core(h, s, flags, bytes, out);
         }
         if flags & plane::P_CHANNEL != 0 {
@@ -2630,8 +2672,6 @@ impl Mcp {
                         s.roots_epoch = RootsEpoch::read(value);
                     } else if key.starts_with(b"ups/") {
                         s.kept = crate::ladder::kept_of(value);
-                    } else if let Some(job) = s.apps.as_mut().filter(|j| key == j.key.as_bytes()) {
-                        job.mapping = json::parse(value).ok();
                     } else if let Some((id, _)) = s
                         .loaded
                         .as_ref()
@@ -2707,7 +2747,6 @@ impl Mcp {
             },
             Stage::Judging => self.after_judge(h, s, out),
             Stage::Viewing => self.render_view(s, out),
-            Stage::AppsMap => self.apps_check_access(s, out, Stage::AppsGrant),
             _ => Ok(()),
         }
     }
@@ -2750,23 +2789,29 @@ impl Mcp {
             published,
             mapping: None,
             pending: None,
+            sent: None,
+            cache: None,
         });
         Ok(())
     }
 
     /// The `ui://` read refused (`403`).
     fn apps_refused(s: &mut Call, out: &mut Out<'_>, why: &str) -> Result<(), Fail> {
+        Self::apps_error(s, out, 403, crate::codec::CODE_REFUSED, why)
+    }
+
+    fn apps_error(
+        s: &mut Call,
+        out: &mut Out<'_>,
+        status: u32,
+        code: i64,
+        why: &str,
+    ) -> Result<(), Fail> {
         let id = match &s.disposition {
             Some(Disposition::Request { id, .. }) => id.clone(),
             _ => Raw::null(),
         };
-        let refusal = crate::call::error(
-            403,
-            &id,
-            crate::codec::CODE_REFUSED,
-            crate::cold::owned!("{why}"),
-            None,
-        );
+        let refusal = crate::call::error(status, &id, code, crate::cold::owned!("{why}"), None);
         s.refuse(out, &refusal)
     }
 
@@ -2805,6 +2850,31 @@ impl Mcp {
             0
         };
         let requested = (|| {
+            if stage == Stage::AppsGrant {
+                if let Some(def) = self
+                    .section
+                    .servers
+                    .get(&*entry.server)
+                    .filter(|def| !def.transport.is_some_and(ServerTransport::spawns_child))
+                {
+                    let generation = self.catalogue.generation();
+                    let effective = s.apps_scope(generation).effective(&def.apps);
+                    let key = crate::apps_flow::session_cache_key(
+                        generation,
+                        &entry.server,
+                        def.exchanges_token.then_some(entry.namespaced.as_ref()),
+                        &effective,
+                    );
+                    wire::lookup_caller(out, &key)?;
+                    if let Some(job) = s.apps.as_mut() {
+                        job.cache = Some(AppsSessionCache {
+                            key,
+                            observed: None,
+                        });
+                    }
+                    s.waiting |= wait::LOOKUP;
+                }
+            }
             s.ask_grant_at(out, SCOPE, &entry.server, start)?;
             s.ask_grant_at(out, SCOPE_TOOL, &entry.namespaced, start)?;
             wire::trust_serves(out, start, &entry.server, &entry.tool, None)
@@ -2829,6 +2899,17 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.stage == Stage::AppsMap {
+            if flags & plane::P_LOOKUP == 0 {
+                return Ok(());
+            }
+            if let Some(job) = s.apps.as_mut() {
+                job.mapping =
+                    wire::lookup_value(bytes, &job.key).and_then(|value| json::parse(value).ok());
+            }
+            s.waiting &= !wait::LOOKUP;
+            return self.apps_check_access(s, out, Stage::AppsGrant);
+        }
         if s.stage == Stage::Forwarded && s.channel == Channel::Attaching {
             if flags & plane::P_ERROR != 0 {
                 return Self::apps_refused(s, out, "UI resource read failed.");
@@ -2843,6 +2924,17 @@ impl Mcp {
             _ => return Ok(()),
         };
         let mut completed = 0;
+        if flags & plane::P_LOOKUP != 0 && s.waiting & wait::LOOKUP != 0 {
+            if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
+                if let Some(value) = wire::lookup_value(bytes, &cache.key) {
+                    s.kept = crate::ladder::kept_of(value);
+                    if s.kept.is_some() {
+                        cache.observed = Some(Vec::from(value));
+                    }
+                }
+            }
+            completed |= wait::LOOKUP;
+        }
         if flags & plane::P_ENTITLE != 0 {
             completed |= wait::ENTITLE;
         }
@@ -2856,13 +2948,13 @@ impl Mcp {
         streams::absorb_access(s, bytes, start, completed);
         s.waiting &= !completed;
         if s.waiting == 0 {
-            return self.apps_granted(s, out);
+            return self.apps_granted(h, s, out);
         }
         Ok(())
     }
 
     /// Forward once at admission, or release a validated body once both fresh verdict classes arrive.
-    fn apps_granted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn apps_granted(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let entry = self.apps_entry(s).filter(|entry| {
             granted(&s.entitled, SCOPE, &entry.server)
                 && granted(&s.entitled, SCOPE_TOOL, &entry.namespaced)
@@ -2878,10 +2970,28 @@ impl Mcp {
             );
         };
         if s.stage == Stage::AppsRelease {
-            let Some(body) = s.apps.as_mut().and_then(|job| job.pending.take()) else {
+            let Some((status, body)) = s.apps.as_mut().and_then(|job| job.pending.take()) else {
                 return Self::apps_refused(s, out, "UI resource read failed.");
             };
-            return s.answer(out, 200, &body);
+            if let (Some(cache), Some((revision, session))) = (
+                s.apps.as_mut().and_then(|job| job.cache.as_mut()),
+                s.ladder.as_ref().and_then(crate::ladder::Ladder::kept),
+            ) {
+                // Authorization covers sanitized errors and connection requests too. Only the
+                // locally validated resource result establishes this session as usable for reads.
+                if status != 200 || crate::codec::wire_json::member(&body, 0, "result").is_none() {
+                    return s.answer(out, status, &body);
+                }
+                let value = crate::ladder::kept_value(revision, session);
+                if crate::ladder::kept_of(&value).is_some() {
+                    cache.update(&mut s.scratch, out, Some(&value))?;
+                }
+            }
+            return s.answer(out, status, &body);
+        }
+        if let Some(job) = s.apps.as_mut().filter(|job| job.cache.is_some()) {
+            let nonce = h.random::<16>().map_err(|_| Fail::unsupported())?;
+            job.sent = Some(Raw::of(&URL_SAFE_NO_PAD.encode(nonce)));
         }
         if let Err(error) = wire::forward(out, &entry.server, false) {
             s.close_apps();
@@ -2928,20 +3038,34 @@ impl Mcp {
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
-        let id = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Raw::null(),
+        let Some(id) = s.apps.as_ref().and_then(|job| job.sent.as_ref()) else {
+            return Err(Fail::unsupported());
         };
         let effective = s
             .apps_scope(self.catalogue.generation())
             .effective(&def.apps);
-        let request = crate::apps_flow::read_request(&url, &id, mapping, &effective);
-        out.put_text(generic::H_METHOD, "POST")?;
-        out.put_text(generic::H_PATH, &crate::call::into_path(request.url))?;
-        for (name, value) in &request.headers {
+        let request = crate::apps_flow::read_request(&url, id, mapping, &effective);
+        let template = crate::ladder::posted(request);
+        let resumed;
+        let call = if let Some((revision, session)) = s.kept.take() {
+            let (ladder, call) = crate::ladder::Ladder::resume(template.clone(), revision, session);
+            s.ladder = Some(ladder);
+            resumed = call;
+            &resumed
+        } else {
+            &template
+        };
+        out.put_text(generic::H_METHOD, call.verb)?;
+        out.put_text(generic::H_PATH, &call.target)?;
+        if def.exchanges_token {
+            out.put_text(tag::UP_SCOPE, &mapping.tool)?;
+            s.up_scope = Some(mapping.tool.clone());
+        }
+        for (name, value) in &call.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
-        out.put(tag::UP_BODY, &request.body)?;
+        out.put(tag::UP_BODY, &call.body)?;
+        s.template = Some(template);
         s.stage = Stage::Forwarded;
         Ok(())
     }
@@ -2949,12 +3073,34 @@ impl Mcp {
     /// The member's HTTP answer to the relayed read, piece by piece; its end validates it for release.
     fn apps_piece(
         &self,
+        h: &Host,
         s: &mut Call,
+        exchange: u32,
         flags: u32,
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         const FAILED: &str = "UI resource read failed.";
+        use crate::ladder::{exchange as rung, Rung};
+
+        let expected = match s
+            .ladder
+            .as_ref()
+            .map(|ladder| (ladder.rung(), ladder.resumed()))
+        {
+            None | Some((Rung::Calling, true)) => 0,
+            Some((Rung::Calling, false)) => rung::CALL,
+            Some((Rung::Initializing, _)) => rung::INITIALIZE,
+            Some((Rung::Initialized, _)) => rung::INITIALIZED,
+            Some((Rung::Closing, _)) => rung::CLOSE,
+            Some((Rung::Failed, _)) => return Ok(()),
+        };
+        if exchange != expected {
+            return Ok(());
+        }
+        if matches!(exchange, rung::INITIALIZE | rung::INITIALIZED | rung::CLOSE) {
+            return self.piece_from_rung(h, s, flags, bytes, out);
+        }
         if flags & plane::P_HEAD != 0 {
             let (status, content_type, _) = read_head(bytes, s.wall_ns);
             s.status = status.unwrap_or(0);
@@ -2983,11 +3129,7 @@ impl Mcp {
             return Ok(());
         }
         let raw = std::mem::take(&mut s.raw);
-        let sent = match &s.disposition {
-            Some(Disposition::Request { id, .. }) => id.clone(),
-            _ => Raw::null(),
-        };
-        self.apps_finish(s, &raw, &sent, out)
+        self.answered(h, s, exchange, raw, out)
     }
 
     /// The member's channel is attached: the read of the UI resource, under `<slot>.1` (the id `demux` reads).
@@ -3034,7 +3176,7 @@ impl Mcp {
             Ok(body) => {
                 self.apps_check_access(s, out, Stage::AppsRelease)?;
                 if let Some(job) = s.apps.as_mut() {
-                    job.pending = Some(body);
+                    job.pending = Some((200, body));
                 }
                 Ok(())
             }
@@ -3906,7 +4048,9 @@ impl Mcp {
     ) -> Result<(), Fail> {
         if s.apps_read() {
             return match (s.stage, s.channel, exchange) {
-                (Stage::Forwarded, Channel::None, 0) => self.apps_piece(s, flags, bytes, out),
+                (Stage::Forwarded, Channel::None, _) => {
+                    self.apps_piece(h, s, exchange, flags, bytes, out)
+                }
                 (Stage::Forwarded, _, 1) if s.channel != Channel::None => {
                     self.piece_from_channel(h, s, flags, bytes, out)
                 }
@@ -4371,6 +4515,14 @@ impl Mcp {
         sse: bool,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if let Some(job) = s.apps.as_ref() {
+            let Some(sent) = job.sent.clone() else {
+                return Self::apps_refused(s, out, "UI resource read failed.");
+            };
+            s.status = status;
+            s.sse = sse;
+            return self.apps_finish(s, raw, &sent, out);
+        }
         if let Some(sighting) = s.listing_sighting.take() {
             s.ladder = None;
             return self.listing_done(s, sighting, out);
