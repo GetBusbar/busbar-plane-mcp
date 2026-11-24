@@ -305,23 +305,33 @@ fn a_saved_caller_list_must_agree_with_the_current_host_binding() {
 fn the_loader_protects_both_binding_facts_at_the_existing_position() {
     let harness = Harness::admit(&busbar_plane_tools::PLUGIN, FakeNeeds::new()).expect("MCP image");
     let visible = json!({"format":2, "servers":{"files":{"pin":{"mechanism":"unpinned"}}}});
-    // The pinned host writes an empty array. An opted-in newer host writes the empty pair.
-    let mut echoes = 0;
-    for facts in [
-        json!([]),
-        json!({"caller_upstreams":[], "token_exchange_upstreams":[]}),
-    ] {
-        let mut view = visible.clone();
-        view["caller_upstreams"] = facts;
-        let bytes = json::to_vec(&view).unwrap();
-        let spec = harness.spec("binding-echo", &bytes);
-        let accepted = harness.check_spec(&spec).is_ok();
-        assert_eq!(harness.open_spec(&spec).is_ok(), accepted);
-        if accepted {
-            echoes += 1;
+    // Both generations accept an exact old caller echo. Rich hosts replace it
+    // with the current binding pair before either callback.
+    let mut legacy = visible.clone();
+    legacy["caller_upstreams"] = json!([]);
+    let bytes = json::to_vec(&legacy).unwrap();
+    let spec = harness.spec("legacy-echo", &bytes);
+    assert!(harness.check_spec(&spec).is_ok());
+    assert!(harness.open_spec(&spec).is_ok());
+
+    let mut rich = visible.clone();
+    rich["caller_upstreams"] = json!({"caller_upstreams":[], "token_exchange_upstreams":[]});
+    let bytes = json::to_vec(&rich).unwrap();
+    let spec = harness.spec("rich-echo", &bytes);
+    // The old loader refuses the object as a collision. On a rich loader an
+    // exact object echo passes both operations. A refusal must name this slot.
+    match (
+        harness.check_spec(&spec),
+        harness.open_spec(&spec).map(drop),
+    ) {
+        (Ok(_), Ok(())) => {}
+        (Err(check), Err(open)) => {
+            for error in [check, open] {
+                assert!(format!("{error:?}").contains("core cannot write /caller_upstreams"));
+            }
         }
+        _ => panic!("check and open must agree on a binding echo"),
     }
-    assert_eq!(echoes, 1);
     let mut forged = visible.clone();
     forged["caller_upstreams"] =
         json!({"caller_upstreams":[], "token_exchange_upstreams":["files"]});
