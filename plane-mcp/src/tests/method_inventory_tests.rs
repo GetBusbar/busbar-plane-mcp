@@ -84,6 +84,25 @@ fn the_issued_method_set_accounts_for_the_inventory() {
     ] {
         issued.insert(method.to_string());
     }
+    let read = crate::apps_flow::read_request(
+        "https://member.example/mcp",
+        &1,
+        &crate::apps_flow::Mapping {
+            server: "member".into(),
+            tool: "member_view".into(),
+            original: "ui://view/index.html".into(),
+            generation: 1,
+        },
+        &crate::apps::Profile::default(),
+    );
+    let read: busbar_contract::json::Value = busbar_contract::json::parse(&read.body)
+        .expect("the resource read builder produces a JSON-RPC request");
+    issued.insert(
+        read["method"]
+            .as_str()
+            .expect("resource read method")
+            .to_owned(),
+    );
     let invented: Vec<&String> = issued.difference(&owed).collect();
     assert!(
         invented.is_empty(),
