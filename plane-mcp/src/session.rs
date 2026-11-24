@@ -286,6 +286,7 @@ struct AppsJob {
     key: String,
     published: String,
     mapping: Option<crate::apps_flow::Mapping>,
+    completed: Option<Vec<u8>>,
 }
 
 /// A health probe in flight: the member it asks and what its listing answered.
@@ -358,6 +359,9 @@ pub struct Call {
     look: Option<Look>,
     /// The `ui://` read in flight.
     apps: Option<AppsJob>,
+    /// Apps are negotiated by HTTP initialize, independently of per-request metadata.
+    apps_profile: crate::apps::Profile,
+    apps_session: String,
     /// The caller's roots epoch, read with the first round of answers (0 = never moved).
     roots_epoch: u64,
     /// Head fields, lower-case names: every `mcp-` field after the others, from [`Self::mirrored_at`] on.
@@ -459,6 +463,8 @@ impl Call {
         Call {
             admin: None,
             apps: None,
+            apps_profile: crate::apps::Profile::default(),
+            apps_session: String::new(),
             probe: None,
             look: None,
             roots_epoch: 0,
@@ -2345,6 +2351,7 @@ impl Mcp {
             key,
             published,
             mapping: None,
+            completed: None,
         });
         Ok(())
     }
@@ -2383,7 +2390,16 @@ impl Mcp {
                 "UI resource is not currently authorized in this session.",
             );
         };
-        if mapping.generation != self.catalogue.generation() {
+        let consumer = crate::apps_flow::consumer(&s.principal, &s.apps_session, &s.apps_profile);
+        let expected = crate::apps_flow::published(
+            &consumer,
+            mapping.generation,
+            &mapping.server,
+            &mapping.original,
+        );
+        if mapping.generation != self.catalogue.generation()
+            || s.apps.as_ref().is_none_or(|job| job.published != expected)
+        {
             return Self::apps_refused(
                 s,
                 out,
@@ -2414,9 +2430,7 @@ impl Mcp {
             .and_then(|e| s.trusted.get(&e.key() as &dyn crate::catalogue::ToolPair))
             == Some(&u64::from(plane::DISTRUST_NONE));
         let enabled = self.section.servers.get(&mapping.server).is_some_and(|d| {
-            crate::apps_flow::profile_of(s.params.as_ref())
-                .effective(&d.apps)
-                .enabled()
+            s.apps_profile.effective(&d.apps).enabled()
                 && d.apps.resources.contains_key(&mapping.original)
         });
         if !granted(SCOPE, &mapping.server)
@@ -2429,6 +2443,10 @@ impl Mcp {
                 out,
                 "UI resource is not currently authorized in this session.",
             );
+        }
+        if let Some(body) = s.apps.as_mut().and_then(|job| job.completed.take()) {
+            s.apps = None;
+            return s.answer(out, 200, &body);
         }
         wire::forward(out, &mapping.server, false)?;
         s.stage = Stage::Forwarded;
@@ -2464,7 +2482,7 @@ impl Mcp {
             Some(Disposition::Request { id, .. }) => id.clone(),
             _ => Raw::null(),
         };
-        let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(&def.apps);
+        let effective = s.apps_profile.effective(&def.apps);
         let request = crate::apps_flow::read_request(&url, &id, &mapping, &effective);
         out.put_text(generic::H_METHOD, "POST")?;
         out.put_text(generic::H_PATH, &crate::call::into_path(request.url))?;
@@ -2527,7 +2545,7 @@ impl Mcp {
         let Some(cfg) = self.section.servers.get(&mapping.server).map(|d| &d.apps) else {
             return Self::apps_refused(s, out, "UI resource read failed.");
         };
-        let effective = crate::apps_flow::profile_of(s.params.as_ref()).effective(cfg);
+        let effective = s.apps_profile.effective(cfg);
         let request =
             crate::apps_flow::read_request("", &listing_channel_id(s.slot), &mapping, &effective);
         s.channel = Channel::Calling;
@@ -2544,10 +2562,10 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         const FAILED: &str = "UI resource read failed.";
-        let Some(job) = s.apps.take() else {
+        let Some(job) = s.apps.as_ref() else {
             return Ok(());
         };
-        let (Some(mapping), true) = (job.mapping, (200..300).contains(&s.status)) else {
+        let (Some(mapping), true) = (job.mapping.clone(), (200..300).contains(&s.status)) else {
             return Self::apps_refused(s, out, FAILED);
         };
         let id = match &s.disposition {
@@ -2560,7 +2578,17 @@ impl Mcp {
         let read =
             crate::apps_flow::finish_read_as(raw, s.sse, &sent, &id, &mapping, &job.published, cfg);
         match read {
-            Ok(body) => s.answer(out, 200, &body),
+            Ok(body) => {
+                if let Some(job) = s.apps.as_mut() {
+                    job.completed = Some(body);
+                }
+                // Previous answers cannot satisfy the completion authorization round.
+                s.grants.clear();
+                cleared(&mut s.entitled);
+                s.trusts.clear();
+                cleared(&mut s.trusted);
+                self.apps_mapped(s, out)
+            }
             Err(why) => Self::apps_refused(s, out, &why),
         }
     }
@@ -2589,11 +2617,11 @@ impl Mcp {
         if status != 200 || !self.apps_on() {
             return s.answer(out, status, body);
         }
-        let profile = crate::apps_flow::profile_of(s.params.as_ref());
+        let profile = s.apps_profile.clone();
         let projected = crate::apps_flow::project_list(
             body,
             &profile,
-            &s.principal,
+            &crate::apps_flow::consumer(&s.principal, &s.apps_session, &s.apps_profile),
             self.catalogue.generation(),
             |name| {
                 let entry = self.catalogue.tool(name)?;
@@ -2632,16 +2660,14 @@ impl Mcp {
         else {
             return Ok((status, body));
         };
-        let enabled = crate::apps_flow::profile_of(s.params.as_ref())
-            .effective(cfg)
-            .enabled();
+        let enabled = s.apps_profile.effective(cfg).enabled();
         match crate::apps_flow::rewrite_reply(
             &body,
             &admitted.entry.server,
             &admitted.entry.namespaced,
             cfg,
             enabled,
-            &s.principal,
+            &crate::apps_flow::consumer(&s.principal, &s.apps_session, &s.apps_profile),
             self.catalogue.generation(),
         ) {
             Ok(done) => {
@@ -2681,7 +2707,7 @@ impl Mcp {
             };
             // A host that renders MCP Apps is listed the tools only its apps call (it keeps them from the model).
             if row.op == OP_TOOLS_LIST && self.apps_on() {
-                let profile = crate::apps_flow::profile_of(s.params.as_ref());
+                let profile = s.apps_profile.clone();
                 let app_sees = |entry: &ToolEntry| {
                     self.section
                         .servers
@@ -2722,6 +2748,22 @@ impl Mcp {
                     s.refuse(out, &refusal)
                 }
             };
+        }
+        if let Some(entry) = s
+            .params
+            .as_ref()
+            .and_then(|p| p.text_at("/name"))
+            .and_then(|name| self.catalogue.tool(&name))
+        {
+            if self.section.servers.get(&*entry.server).is_some_and(|def| {
+                !crate::apps_flow::call_visible(entry.meta.as_ref(), &def.apps, &s.apps_profile)
+            }) {
+                return Self::apps_refused(
+                    s,
+                    out,
+                    "Tool is not available in this client's projection.",
+                );
+            }
         }
         // The admission reads the call's own head fields, params, presented state and principal where they
         // are: nothing of the call is copied to decide it.

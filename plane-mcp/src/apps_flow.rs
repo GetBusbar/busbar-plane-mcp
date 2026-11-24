@@ -5,7 +5,7 @@
 //! published URI back to the member's own, the read relayed to the member, and the references a tool reply
 //! carries. The gateway is off unless a member's `apps.enabled` is set and the caller declared the extension.
 //!
-//! A published URI is `ui://busbar/<sha256 of (caller, catalogue generation, member, original)>`: derived,
+//! A published URI is `ui://busbar/<sha256 of (consumer, catalogue generation, member, original)>`: derived,
 //! never random, so a reply can name one without a lookup, and it reveals no principal, member or path. The
 //! mapping record (`app/<hash>`, the caller's scope) is what a `resources/read` of it is judged against: it is
 //! written when the URI is published, read back by the read, and a record of another generation is stale.
@@ -62,7 +62,7 @@ pub(crate) struct Mapping {
     pub generation: u64,
 }
 
-/// The URI published for `original` of `server`, to `principal`, under `generation`.
+/// The URI published for `original` of `server`, to the session/profile consumer, under `generation`.
 pub(crate) fn published(principal: &str, generation: u64, server: &str, original: &str) -> String {
     // The tuple as a compact array: what a canonical tree of it was written as.
     let tuple = crate::codec::json(&("mcp-apps-uri-v2", principal, generation, server, original));
@@ -83,7 +83,22 @@ pub(crate) fn record_key(uri: &str) -> Option<String> {
         .then(|| format!("{RECORD_PREFIX}{hash}"))
 }
 
+/// Stable consumer identity binds mappings to the authenticated session and its negotiated profile.
+pub(crate) fn consumer(principal: &str, session: &str, profile: &Profile) -> String {
+    let bytes = crate::codec::json(&(principal, session, profile.capabilities()));
+    format!(
+        "{}",
+        crate::ask::Hex(busbar_contract::crypto::sha256(&bytes).as_ref())
+    )
+}
+
+/// The callable projection matches the listing projection for this negotiated host.
+pub(crate) fn call_visible(meta: Option<&Value>, cfg: &AppsCfg, profile: &Profile) -> bool {
+    apps::model_visible(meta, true) || (profile.effective(cfg).enabled() && apps::app_visible(meta))
+}
+
 /// What the caller declared in this request's `_meta`; absent or malformed is the empty profile (off).
+#[cfg(test)]
 pub(crate) fn profile_of(params: Option<&Raw>) -> Profile {
     let capabilities = params
         .and_then(|p| member(p.as_bytes(), "_meta"))

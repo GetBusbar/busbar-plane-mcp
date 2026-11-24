@@ -566,6 +566,8 @@ impl Mcp {
             Step::Dispatch(value) => {
                 s.serve(legacy);
                 let mut value = *value;
+                s.apps_profile = crate::apps::Profile::parse(rec.caps.as_ref()).unwrap_or_default();
+                s.apps_session = ses_id(s);
                 if let Some(caps) = rec.caps.as_ref() {
                     sessions::with_session_caps(&mut value, caps);
                 }
