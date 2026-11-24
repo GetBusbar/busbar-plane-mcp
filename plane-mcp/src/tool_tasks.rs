@@ -18,7 +18,7 @@
 //!
 //! | key | value |
 //! |-----|-------|
-//! | `task/<id>` | [`State`]: status, generation, last update, result chunk count: exact, so a `PRED_EQUALS` on it is |
+//! | `task/<id>` | [`State`]: status, generation, last update, and parked revision or terminal chunk count: exact, so a `PRED_EQUALS` on it is |
 //! | `task/<id>/meta` | [`Meta`]: created-at and the digest of the call it runs |
 //! | `task/<id>/lease` | present while a runner holds the task (ttl [`RUN_LEASE_MS`]) |
 //! | `task/<id>/run/<gen>` | the one-time run claim of generation `gen` (`PRED_ABSENT`) |
@@ -152,8 +152,9 @@ pub struct State {
     pub gen: u64,
     /// When it last moved (Unix ms).
     pub at_ms: u64,
-    /// How many result chunks a terminal state is read back from.
-    pub chunks: u32,
+    /// Partial update revision while parked, result chunk count when terminal, otherwise zero.
+    /// Older records used zero for every parked state.
+    pub count: u32,
 }
 
 impl fmt::Display for State {
@@ -164,7 +165,7 @@ impl fmt::Display for State {
             self.status.token(),
             self.gen,
             self.at_ms,
-            self.chunks
+            self.count
         )
     }
 }
@@ -177,7 +178,7 @@ impl State {
             status: Status::Working,
             gen,
             at_ms,
-            chunks: 0,
+            count: 0,
         }
     }
 
@@ -186,12 +187,22 @@ impl State {
     pub fn moved(self, status: Status, at_ms: u64) -> Self {
         State {
             status,
-            at_ms,
+            at_ms: self.at_ms.max(at_ms),
+            count: 0,
             ..self
         }
     }
 
-    /// The record's bytes ([`State`]'s `Display`): `<status>.<gen>.<at>.<chunks>`; what a session keeps of the
+    /// Each accepted partial update changes the state predicate, even within one clock tick.
+    #[must_use]
+    pub fn partial(self, at_ms: u64) -> Self {
+        State {
+            count: self.count.wrapping_add(1),
+            ..self.moved(Status::InputRequired, at_ms)
+        }
+    }
+
+    /// The record's bytes ([`State`]'s `Display`): `<status>.<gen>.<at>.<count>`; what a session keeps of the
     /// state it last wrote.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
@@ -206,7 +217,7 @@ impl State {
             status: Status::of_token(parts.next()?)?,
             gen: parts.next()?.parse().ok()?,
             at_ms: parts.next()?.parse().ok()?,
-            chunks: parts.next()?.parse().ok()?,
+            count: parts.next()?.parse().ok()?,
         };
         parts.next().is_none().then_some(state)
     }
@@ -928,7 +939,7 @@ impl<'a> Rows<'a> {
     pub fn task(mut self, id: &str) -> Option<Task> {
         let state = self.state?;
         let meta = self.meta?;
-        let terminal = if state.status.is_terminal() && state.chunks > 0 {
+        let terminal = if state.status.is_terminal() && state.count > 0 {
             if let Some(reference) = self.result_ref {
                 read_document(
                     self.versioned_result
@@ -937,11 +948,11 @@ impl<'a> Rows<'a> {
                             key.split_once('/')
                                 .is_some_and(|(digest, _)| digest == reference)
                         })
-                        .take(state.chunks as usize)
+                        .take(state.count as usize)
                         .map(|(_, value)| *value),
                 )
             } else {
-                read_document(self.result.values().take(state.chunks as usize).copied())
+                read_document(self.result.values().take(state.count as usize).copied())
             }
         } else {
             None
@@ -1360,7 +1371,8 @@ pub(crate) fn cancel_ops(o: &mut impl Ops, id: &str, seen: &Task, now_ms: u64) -
         o,
         id,
         &seen.raw,
-        seen.state.moved(Status::Cancelled, now_ms),
+        seen.state
+            .moved(Status::Cancelled, now_ms.max(seen.meta.created_ms)),
         &seen.meta,
     )
 }
@@ -1562,6 +1574,7 @@ pub(crate) fn plan_update(
         .filter(|(k, _)| !held.contains_key(k.as_str()))
         .all(|(k, _)| given.iter().any(|m| m.key == *k));
     o.pred_equals(format_args!("task/{id}"), &task.raw)?;
+    let now_ms = now_ms.max(task.meta.created_ms).max(task.state.at_ms);
     if complete {
         let gen = task.state.gen + 1;
         let state = State::working(gen, now_ms);
@@ -1585,7 +1598,7 @@ pub(crate) fn plan_update(
         })
     } else {
         put_answers(o, id, relay, task.state.gen, accepted())?;
-        let state = task.state.moved(Status::InputRequired, now_ms);
+        let state = task.state.partial(now_ms);
         put_state(o, id, &state)?;
         put_meta(o, id, &task.meta, state)?;
         if task.relay_version {

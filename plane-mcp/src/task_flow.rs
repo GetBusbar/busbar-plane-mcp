@@ -254,7 +254,7 @@ fn runner_transition(local: &Task, status: Status, callback_ms: u64) -> State {
 
 /// Only get exposes the terminal document; other verbs need its state and metadata.
 fn needs_result(verb: Option<Verb>, state: State) -> bool {
-    verb == Some(Verb::Get) && state.status.is_terminal() && state.chunks > 0
+    verb == Some(Verb::Get) && state.status.is_terminal() && state.count > 0
 }
 
 /// Each bounded lookup covers only the records needed by this generation and verb.
@@ -337,7 +337,7 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
         return Ok(());
     };
     let next = State {
-        chunks,
+        count: chunks,
         ..runner_transition(local, end.status(), at)
     };
     commit(out, &mut s.scratch, |w| {
@@ -542,8 +542,10 @@ impl Mcp {
                 let bytes = tasks::document(&end.terminal()).unwrap_or_default();
                 let (chunks, reference) = tasks::store_result(out, &mut s.scratch, &id, &bytes)?;
                 let next = State {
-                    chunks,
-                    ..task.state.moved(Status::Failed, now)
+                    count: chunks,
+                    ..task
+                        .state
+                        .moved(Status::Failed, now.max(task.meta.created_ms))
                 };
                 let after = task.moved(next, Some(end.terminal()));
                 let body = crate::answer::complete_typed(&rpc_id, &after.detailed().complete());
@@ -591,7 +593,10 @@ impl Mcp {
                         } else {
                             (task.answered(false, &responses), task.relay_answers())
                         };
-                        let state = task.state.moved(Status::InputRequired, now);
+                        let state = match &next {
+                            Next::Parked => task.state.partial(now.max(task.meta.created_ms)),
+                            Next::Continue { state, .. } => *state,
+                        };
                         let local = Box::new(task.moved(state, None));
                         let then = Then::Update {
                             next,
@@ -753,12 +758,11 @@ impl Mcp {
             return Ok(());
         };
         let rpc_id = t.rpc_id.clone();
-        let working = state.moved(Status::Working, state.at_ms);
         t.runner = true;
         t.resume = Some(resume);
         t.answers = answers;
-        t.own = working.bytes();
-        t.local = Some(local.moved(working, None));
+        t.own = state.bytes();
+        t.local = Some(local);
         let Some(row) = method_row_for(crate::codec::METHOD_TOOLS_CALL) else {
             return Ok(());
         };
@@ -1171,7 +1175,7 @@ mod lifecycle_regressions {
     fn terminal_result_reads_are_reserved_for_get() {
         for status in [Status::Completed, Status::Failed, Status::Cancelled] {
             let state = State {
-                chunks: 480,
+                count: 480,
                 ..State::working(3, 1).moved(status, 2)
             };
             for verb in [Verb::Get, Verb::Cancel, Verb::Update] {

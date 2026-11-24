@@ -261,7 +261,7 @@ fn finish(store: &mut Store, task: &Task, end: End) -> bool {
     let count = u32::try_from(chunks.len()).expect("a count");
     store.put_all(chunks);
     let next = State {
-        chunks: count,
+        count,
         ..task.state.moved(end.status(), T0 + 9)
     };
     let mut rec = Recorder::default();
@@ -580,7 +580,7 @@ fn the_state_and_meta_records_round_trip_and_anything_else_reads_as_none() {
         status: Status::InputRequired,
         gen: 3,
         at_ms: T0,
-        chunks: 7,
+        count: 7,
     };
     assert_eq!(State::read(&state.bytes()), Some(state));
     assert!(State::read(b"working.1.2").is_none());
@@ -812,7 +812,7 @@ fn a_working_task_with_no_lease_is_one_whose_runner_is_gone() {
     assert!(!gone.leased() && gone.status() == Status::Working);
     let failed = End::Failed("the process running this task is gone".into());
     let next = State {
-        chunks: 1,
+        count: 1,
         ..gone.state.moved(Status::Failed, T0 + 2)
     };
     store.put_all(result_chunks(ID, &failed.terminal()).expect("kept"));

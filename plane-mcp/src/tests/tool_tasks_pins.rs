@@ -32,7 +32,7 @@ fn parked(status_gen: u64, doc: &str, extra: Vec<(String, Vec<u8>)>) -> Vec<(Str
         status: Status::InputRequired,
         gen: status_gen,
         at_ms: T0,
-        chunks: 0,
+        count: 0,
     };
     let mut hits = vec![
         ("task/t1".to_owned(), state.bytes()),
@@ -57,7 +57,7 @@ fn the_state_and_meta_records_are_these_bytes() {
         status: Status::InputRequired,
         gen: 2,
         at_ms: T0,
-        chunks: 0,
+        count: 0,
     };
     assert_eq!(state.bytes(), b"input_required.2.1700000000000.0");
     assert_eq!(State::read(&state.bytes()), Some(state));
@@ -137,7 +137,7 @@ fn a_terminal_value_is_chunked_in_these_bytes_and_read_back() {
         status: Status::Completed,
         gen: 1,
         at_ms: T0,
-        chunks: 1,
+        count: 1,
     };
     let mut hits = vec![
         ("task/t1".to_owned(), state.bytes()),
