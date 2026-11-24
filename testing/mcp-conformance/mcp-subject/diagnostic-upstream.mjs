@@ -33,7 +33,7 @@
 import { createServer } from "./fixture-server.mjs";
 
 const PORT = Number(process.argv[2]);
-if (!/^\d+$/.test(process.argv[2]) || PORT > 65535) {
+if (process.argv[2] === undefined || !/^\d+$/.test(process.argv[2]) || !Number.isInteger(PORT) || PORT > 65535) {
   console.error("usage: diagnostic-upstream.mjs <port>");
   process.exit(2);
 }
@@ -435,7 +435,10 @@ const SUBSETS = {
 };
 
 function toolListFor(url) {
-  const m = /^\/mcp\/([a-z_]+)(?:\?|$)/.exec(url || "");
+  // Core joins the plane's root path onto the registered endpoint. Both the
+  // operator's direct listing and that /mcp/<server>/ request address the same
+  // fixture registration, never the aggregate catalogue at /mcp.
+  const m = /^\/mcp\/([a-z_]+)\/?(?:\?|$)/.exec(url || "");
   const subset = m && SUBSETS[m[1]];
   if (!subset) return TOOL_LIST;
   return TOOL_LIST.filter((t) => subset.includes(t.name));
@@ -495,7 +498,6 @@ const server = createServer((req, res) => {
     return;
   }
   let raw = "";
-  req.setEncoding("utf8");
   req.on("data", (c) => (raw += c));
   req.on("end", () => {
     let msg;

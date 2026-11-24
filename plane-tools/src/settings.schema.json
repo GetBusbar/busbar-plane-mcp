@@ -1,0 +1,1854 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "mcp plane lifecycle settings",
+  "anyOf": [
+    {
+      "type": "object",
+      "required": ["format"],
+      "properties": {
+        "format": { "type": "integer" },
+        "canonical_uri": { "type": "string" },
+        "public_url": { "type": ["string", "null"] },
+        "caller_upstreams": { "$ref": "#/$defs/caller_upstreams" },
+        "hooks": { "type": "array", "items": { "type": "string" } },
+        "upstream_credentials": { "type": "string" },
+        "resource": { "type": "object" },
+        "endpoint": { "$ref": "#/$defs/endpoint" },
+        "routes": { "type": "object" },
+        "servers": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    {
+      "$ref": "#/$defs/section"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "caller_upstreams": { "$ref": "#/$defs/caller_upstreams" },
+        "tools": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/validate_section"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mcp": {
+          "type": "object",
+          "properties": {
+            "canonical_uri": {
+              "type": "string",
+              "pattern": "^\\s*https?://[^/?#]+/mcp\\s*$"
+            },
+            "authorization_servers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^\\s*https?://[^?#]+\\s*$"
+              },
+              "default": []
+            },
+            "scopes_supported": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "allowed_origins": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "canonical_uri"
+          ]
+        }
+      },
+      "additionalProperties": true,
+      "anyOf": [
+        {
+          "required": [
+            "tools"
+          ]
+        },
+        {
+          "required": [
+            "mcp"
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "caller_upstreams": {
+      "description": "Core supplies this instance's binding facts before check and open. Earlier hosts supply only the caller-bound member names.",
+      "readOnly": true,
+      "oneOf": [
+        { "$ref": "#/$defs/bound_names" },
+        {
+          "type": "object",
+          "required": ["caller_upstreams", "token_exchange_upstreams"],
+          "properties": {
+            "caller_upstreams": { "$ref": "#/$defs/bound_names" },
+            "token_exchange_upstreams": { "$ref": "#/$defs/bound_names" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "bound_names": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "endpoint": {
+      "description": "The adopted 1.5.5 mcp: block (D_ADOPTS_ROOT mcp -> endpoint). canonical_uri becomes core's routes.<id>.audience.",
+      "type": "object",
+      "properties": {
+        "canonical_uri": { "type": "string", "pattern": "^\\s*https?://[^/?#]+/mcp\\s*$" },
+        "authorization_servers": { "type": "array", "items": { "type": "string", "pattern": "^\\s*https?://[^?#]+\\s*$" }, "default": [] },
+        "scopes_supported": { "type": "array", "items": { "type": "string" }, "default": [] },
+        "allowed_origins": { "type": "array", "items": { "type": "string" }, "default": [] }
+      },
+      "additionalProperties": false
+    },
+    "section": {
+      "type": "object",
+      "properties": {
+        "caller_upstreams": { "$ref": "#/$defs/caller_upstreams" },
+        "public_url": { "type": ["string", "null"] },
+        "endpoint": {
+          "$ref": "#/$defs/endpoint"
+        },
+        "routes": {
+          "type": "object"
+        },
+        "hooks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "upstream_credentials": {
+          "enum": [
+            "own",
+            "connection"
+          ]
+        },
+        "pools": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "members": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "repeatable": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "additionalProperties": true
+              },
+              {
+                "not": {
+                  "type": "object"
+                }
+              }
+            ]
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/server"
+      },
+      "propertyNames": {
+        "anyOf": [
+          {
+            "enum": [
+              "hooks",
+              "upstream_credentials",
+              "pools",
+              "caller_upstreams",
+              "public_url"
+            ]
+          },
+          {
+            "pattern": "^[A-Za-z0-9.-]+$"
+          }
+        ]
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "upstream_credentials"
+            ],
+            "properties": {
+              "upstream_credentials": {
+                "const": "connection"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "hooks": {},
+              "upstream_credentials": {},
+              "pools": {},
+              "caller_upstreams": {},
+              "public_url": {},
+              "endpoint": {},
+              "routes": {}
+            },
+            "additionalProperties": {
+              "if": {
+                "required": [
+                  "upstream_credentials"
+                ],
+                "properties": {
+                  "upstream_credentials": {
+                    "const": "own"
+                  }
+                }
+              },
+              "then": {
+                "properties": {}
+              },
+              "else": {
+                "$ref": "#/$defs/connection_server"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "hooks": {},
+              "upstream_credentials": {},
+              "pools": {},
+              "caller_upstreams": {},
+              "public_url": {},
+              "endpoint": {},
+              "routes": {}
+            },
+            "additionalProperties": {
+              "if": {
+                "required": [
+                  "upstream_credentials"
+                ],
+                "properties": {
+                  "upstream_credentials": {
+                    "const": "connection"
+                  }
+                }
+              },
+              "then": {
+                "$ref": "#/$defs/connection_server"
+              },
+              "else": {
+                "properties": {}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "validate_section": {
+      "type": "object",
+      "properties": {
+        "hooks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "upstream_credentials": {
+          "enum": [
+            "own",
+            "connection"
+          ]
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/server"
+      },
+      "propertyNames": {
+        "anyOf": [
+          {
+            "enum": [
+              "hooks",
+              "upstream_credentials",
+              "pools"
+            ]
+          },
+          {
+            "pattern": "^[A-Za-z0-9.-]+$"
+          }
+        ]
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "upstream_credentials"
+            ],
+            "properties": {
+              "upstream_credentials": {
+                "const": "connection"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "hooks": {},
+              "upstream_credentials": {},
+              "pools": {}
+            },
+            "additionalProperties": {
+              "if": {
+                "required": [
+                  "upstream_credentials"
+                ],
+                "properties": {
+                  "upstream_credentials": {
+                    "const": "own"
+                  }
+                }
+              },
+              "then": {
+                "properties": {}
+              },
+              "else": {
+                "$ref": "#/$defs/connection_server"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "hooks": {},
+              "upstream_credentials": {},
+              "pools": {}
+            },
+            "additionalProperties": {
+              "if": {
+                "required": [
+                  "upstream_credentials"
+                ],
+                "properties": {
+                  "upstream_credentials": {
+                    "const": "connection"
+                  }
+                }
+              },
+              "then": {
+                "$ref": "#/$defs/connection_server"
+              },
+              "else": {
+                "properties": {}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "server": {
+      "$ref": "#/$defs/server_fields",
+      "unevaluatedProperties": false
+    },
+    "server_fields": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "default": ""
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/secret"
+              }
+            ],
+            "x-busbar-secret": true,
+            "writeOnly": true
+          },
+          "default": {},
+          "propertyNames": {
+            "pattern": "^[^=\\u0000]+$"
+          }
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pin": {
+          "type": "object",
+          "properties": {
+            "mechanism": {
+              "enum": [
+                "cert_spki",
+                "mtls",
+                "local_program",
+                "unpinned"
+              ]
+            },
+            "key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mechanism"
+          ]
+        },
+        "client_identity": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "cert": {
+                  "$ref": "#/$defs/secret",
+                  "x-busbar-secret": true,
+                  "writeOnly": true
+                },
+                "key": {
+                  "$ref": "#/$defs/secret",
+                  "x-busbar-secret": true,
+                  "writeOnly": true
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "cert",
+                "key"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "type": "object",
+              "description": "This member's TLS identity in core's upstream grammar (upstreams.<name>.tls): key pins, an operator CA for this upstream only, busbar's client certificate. ca_cert_pem is the 1.5.x spelling of trust.",
+              "properties": {
+                "pin_spki": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(sha256:)?[0-9A-Fa-f]{64}$|^(sha256/)?[A-Za-z0-9+/]{43}=$"
+                  }
+                },
+                "trust": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "ca_cert_pem": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "client_identity": {
+                  "$ref": "#/$defs/secret",
+                  "writeOnly": true
+                }
+              },
+              "additionalProperties": false,
+              "minProperties": 1,
+              "not": {
+                "required": [
+                  "trust",
+                  "ca_cert_pem"
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verify_ttl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "5s"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^\\s*0*[1-9][0-9]*[smhd]\\s*$"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "30s",
+          "description": "Positive duration parsed by the host duration grammar."
+        },
+        "tools_allow": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/tool"
+          },
+          "default": {},
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_.-]+$"
+          }
+        },
+        "prompts_allow": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/prompt"
+          },
+          "default": {},
+          "propertyNames": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "resources_allow": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/resource"
+          },
+          "default": {},
+          "propertyNames": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "resource_templates_allow": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/resource_template"
+          },
+          "default": {},
+          "propertyNames": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "transport": {
+          "enum": [
+            "streamable_http",
+            "stdio",
+            null
+          ],
+          "default": "streamable_http"
+        },
+        "aud": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^https?://",
+              "description": "Absolute HTTP(S) resource indicator, without fragment, userinfo, whitespace or controls."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grants": {
+          "type": "object",
+          "properties": {
+            "sampling": {
+              "type": "boolean",
+              "default": false
+            },
+            "elicitation": {
+              "type": "boolean",
+              "default": false
+            },
+            "roots": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "additionalProperties": false,
+          "default": {
+            "sampling": false,
+            "elicitation": false,
+            "roots": false
+          }
+        },
+        "max_input_required_rounds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "x-busbar-integer-token": "unsigned"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 3
+        },
+        "max_caller_ask_rounds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "x-busbar-integer-token": "unsigned"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 3
+        },
+        "sampling_bounds": {
+          "type": "object",
+          "properties": {
+            "max_messages": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "default": 64,
+              "x-busbar-integer-token": "unsigned"
+            },
+            "max_prompt_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "default": 65536,
+              "x-busbar-integer-token": "unsigned"
+            },
+            "max_stop_sequences": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "default": 8,
+              "x-busbar-integer-token": "unsigned"
+            },
+            "max_stop_sequence_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "default": 64,
+              "x-busbar-integer-token": "unsigned"
+            },
+            "temperature_min_milli": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "default": 0,
+              "x-busbar-integer-token": "unsigned"
+            },
+            "temperature_max_milli": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "default": 2000,
+              "x-busbar-integer-token": "unsigned"
+            },
+            "max_input_response_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "default": 1048576,
+              "x-busbar-integer-token": "unsigned"
+            }
+          },
+          "additionalProperties": false,
+          "description": "Lifecycle additionally requires temperature_min_milli <= temperature_max_milli."
+        },
+        "upstream_credentials": {
+          "enum": [
+            "own",
+            "connection",
+            null
+          ]
+        },
+        "hooks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "apps": {
+          "$ref": "#/$defs/apps"
+        }
+      },
+      "required": [
+        "pin"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "transport"
+            ],
+            "properties": {
+              "transport": {
+                "const": "stdio"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "type": "string",
+                "pattern": "^/(?:[\\s\\S]*\\S)?$"
+              },
+              "cwd": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^/(?:[\\s\\S]*\\S)?$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "url": {
+                "type": "string",
+                "pattern": "^\\s*$"
+              },
+              "pin": {
+                "properties": {
+                  "mechanism": {
+                    "enum": [
+                      "local_program",
+                      "unpinned"
+                    ]
+                  }
+                }
+              },
+              "aud": {
+                "type": "null"
+              },
+              "upstream_credentials": {
+                "type": "null"
+              },
+              "client_identity": {
+                "type": "null"
+              },
+              "tls": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "required": [
+              "url"
+            ],
+            "properties": {
+              "url": {
+                "type": "string",
+                "pattern": "^https?://"
+              },
+              "command": {
+                "type": "null"
+              },
+              "cwd": {
+                "type": "null"
+              },
+              "args": {
+                "maxItems": 0
+              },
+              "env": {
+                "maxProperties": 0
+              },
+              "pin": {
+                "properties": {
+                  "mechanism": {
+                    "enum": [
+                      "cert_spki",
+                      "mtls",
+                      "unpinned"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "pin": {
+                "properties": {
+                  "mechanism": {
+                    "const": "mtls"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "client_identity"
+                ]
+              },
+              {
+                "required": [
+                  "tls"
+                ],
+                "properties": {
+                  "tls": {
+                    "type": "object",
+                    "required": [
+                      "client_identity"
+                    ]
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "client_identity": {
+                "type": "object",
+                "properties": {
+                  "cert": {
+                    "$ref": "#/$defs/secret",
+                    "x-busbar-secret": true,
+                    "writeOnly": true
+                  },
+                  "key": {
+                    "$ref": "#/$defs/secret",
+                    "x-busbar-secret": true,
+                    "writeOnly": true
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "cert",
+                  "key"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "client_identity"
+            ],
+            "properties": {
+              "client_identity": {
+                "type": "object"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "url": {
+                "type": "string",
+                "pattern": "^https://"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "tls"
+            ],
+            "properties": {
+              "tls": {
+                "type": "object"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "url": {
+                "type": "string",
+                "pattern": "^https://"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "pin": {
+                "properties": {
+                  "mechanism": {
+                    "const": "local_program"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "cwd"
+            ],
+            "properties": {
+              "cwd": {
+                "type": "string",
+                "pattern": "^/"
+              },
+              "pin": {
+                "required": [
+                  "key"
+                ],
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "pattern": "^/"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "upstream_credentials"
+            ],
+            "properties": {
+              "upstream_credentials": {
+                "const": "connection"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/connection_server"
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "upstream_credentials"
+            ],
+            "properties": {
+              "upstream_credentials": {
+                "const": "own"
+              }
+            }
+          },
+          "then": {
+            "properties": {}
+          }
+        }
+      ]
+    },
+    "tool_schema_type": {
+      "enum": ["null", "boolean", "object", "array", "number", "string", "integer"]
+    },
+    "tool_schema": {
+      "type": ["object", "null"],
+      "properties": {
+        "$schema": { "type": "string" },
+        "type": {
+          "anyOf": [
+            { "$ref": "#/$defs/tool_schema_type" },
+            { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/tool_schema_type" } }
+          ]
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": { "type": ["object", "boolean"] }
+        },
+        "required": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "tool": {
+      "type": "object",
+      "properties": {
+        "schema_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_schema": {
+          "$ref": "#/$defs/tool_schema",
+          "properties": { "type": { "const": "object" } },
+          "description": "Approved input JSON Schema. A missing root type is published as object. The lifecycle also validates parameter-header annotations."
+        },
+        "output_schema": {
+          "$ref": "#/$defs/tool_schema",
+          "description": "Operator-supplied output JSON Schema. Both 2025 revisions publish only object-typed output schemas. The 2024 revision omits outputSchema."
+        },
+        "publish_as": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ask_caller": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "method": {
+                  "enum": [
+                    "elicitation/create",
+                    "sampling/createMessage",
+                    "roots/list"
+                  ]
+                },
+                "params": {
+                  "description": "Caller request params are opaque JSON, sent verbatim."
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "method"
+              ]
+            }
+          },
+          "default": []
+        },
+        "task_support": {
+          "enum": [
+            "none",
+            "optional",
+            "required"
+          ],
+          "default": "none"
+        },
+        "task_ask_caller": {
+          "type": "array",
+          "description": "Question keys must be distinct across all rounds. A task can retain at most 48 operator answer keys.",
+          "items": {
+            "type": "object",
+            "maxProperties": 48,
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "method": {
+                  "enum": [
+                    "elicitation/create",
+                    "sampling/createMessage",
+                    "roots/list"
+                  ]
+                },
+                "params": {
+                  "description": "Caller request params are opaque JSON, sent verbatim."
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "method"
+              ]
+            }
+          },
+          "default": []
+        },
+        "meta": {
+          "type": "object",
+          "description": "Approved MCP tool metadata, including versioned Apps visibility and resource identity."
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "task_support": {
+                "const": "none"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "task_ask_caller": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "prompt": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ask_caller": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "method": {
+                  "enum": [
+                    "elicitation/create",
+                    "sampling/createMessage",
+                    "roots/list"
+                  ]
+                },
+                "params": {
+                  "description": "Caller request params are opaque JSON, sent verbatim."
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "method"
+              ]
+            }
+          },
+          "default": []
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "role": {
+                "enum": [
+                  "user",
+                  "assistant"
+                ],
+                "default": "user"
+              },
+              "content": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "const": "text"
+                      },
+                      "text": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "type",
+                      "text"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "const": "image"
+                      },
+                      "data": {
+                        "type": "string",
+                        "contentEncoding": "base64",
+                        "description": "Lifecycle requires valid standard base64."
+                      },
+                      "mime_type": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "type",
+                      "data",
+                      "mime_type"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "const": "audio"
+                      },
+                      "data": {
+                        "type": "string",
+                        "contentEncoding": "base64",
+                        "description": "Lifecycle requires valid standard base64."
+                      },
+                      "mime_type": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "type",
+                      "data",
+                      "mime_type"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "const": "resource"
+                      },
+                      "resource": {
+                        "type": "object",
+                        "properties": {
+                          "uri": {
+                            "type": "string",
+                            "pattern": "\\S"
+                          },
+                          "mime_type": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "text": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "blob": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "contentEncoding": "base64",
+                                "description": "Lifecycle requires valid standard base64."
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "additionalProperties": false,
+                        "required": [
+                          "uri"
+                        ],
+                        "not": {
+                          "required": [
+                            "text",
+                            "blob"
+                          ],
+                          "properties": {
+                            "text": {
+                              "type": "string"
+                            },
+                            "blob": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "type",
+                      "resource"
+                    ]
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "content"
+            ]
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "template",
+          "messages"
+        ],
+        "properties": {
+          "template": {
+            "type": "string"
+          },
+          "messages": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    "resource": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mime_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blob": {
+          "anyOf": [
+            {
+              "type": "string",
+              "contentEncoding": "base64",
+              "description": "Lifecycle requires valid standard base64."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "text",
+          "blob"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "blob": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "resource_template": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mime_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "secret": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["$secret"],
+          "properties": {
+            "$secret": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "const": "none"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "module": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "settings": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "module"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "template": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "object",
+                  "properties": {
+                    "module": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "setting": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  },
+                  "required": [
+                    "module",
+                    "setting"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "text",
+                "source"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "template"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "authored_section": {
+      "type": "object",
+      "properties": {
+        "hooks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "upstream_credentials": {
+          "enum": [
+            "own",
+            "connection"
+          ]
+        },
+        "pools": false
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/authored_server"
+      },
+      "propertyNames": {
+        "anyOf": [
+          {
+            "enum": [
+              "hooks",
+              "upstream_credentials",
+              "pools"
+            ]
+          },
+          {
+            "pattern": "^[A-Za-z0-9.-]+$"
+          }
+        ]
+      },
+      "description": "Plane-owned raw tools section grammar; host-injected pools are not writable registration input. Core security/source policy, reserved-name checks, SecretRef resolution and module validation still apply.",
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "upstream_credentials"
+            ],
+            "properties": {
+              "upstream_credentials": {
+                "const": "connection"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "hooks": {},
+              "upstream_credentials": {},
+              "pools": {}
+            },
+            "additionalProperties": {
+              "if": {
+                "required": [
+                  "upstream_credentials"
+                ],
+                "properties": {
+                  "upstream_credentials": {
+                    "const": "own"
+                  }
+                }
+              },
+              "then": {
+                "properties": {}
+              },
+              "else": {
+                "$ref": "#/$defs/connection_server"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "hooks": {},
+              "upstream_credentials": {},
+              "pools": {}
+            },
+            "additionalProperties": {
+              "if": {
+                "required": [
+                  "upstream_credentials"
+                ],
+                "properties": {
+                  "upstream_credentials": {
+                    "const": "connection"
+                  }
+                }
+              },
+              "then": {
+                "$ref": "#/$defs/connection_server"
+              },
+              "else": {
+                "properties": {}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "user_configuration": {
+      "type": "object",
+      "properties": {
+        "tools": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/authored_section"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null/absent is an unconfigured host section; the host does not pass null as a lifecycle settings object."
+        },
+        "mcp": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "canonical_uri": {
+                  "type": "string",
+                  "pattern": "^\\s*https?://[^/?#]+/mcp\\s*$"
+                },
+                "authorization_servers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^\\s*https?://[^?#]+\\s*$"
+                  },
+                  "default": []
+                },
+                "scopes_supported": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                },
+                "allowed_origins": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "canonical_uri"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Raw host endpoint block; null/absent leaves the endpoint unconfigured."
+        }
+      },
+      "additionalProperties": true,
+      "x-busbar-partial": true,
+      "description": "The supported plane-owned blocks within a complete deploy document. This is not a complete host boot schema."
+    },
+    "connection_server": {
+      "type": "object",
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https://[^/?#@\\s]+(?:[/?][^#\\s]*)?$"
+        },
+        "transport": {
+          "enum": [
+            "streamable_http",
+            null
+          ]
+        }
+      }
+    },
+    "apps": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "spec_version": {
+          "const": "2026-01-26",
+          "default": "2026-01-26"
+        },
+        "mime_types": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "const": "text/html;profile=mcp-app"
+          }
+        },
+        "max_resource_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8388608
+        },
+        "allow_legacy_resource_meta": {
+          "type": "boolean",
+          "default": false
+        },
+        "resources": {
+          "type": "object",
+          "maxProperties": 1024,
+          "propertyNames": {
+            "pattern": "^ui://"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "digest": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^sha256:[a-fA-F0-9]{64}$"
+              },
+              "ui": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "registration_resource": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "description": "Optional core-owned selected-rate resource label. The canonical host enforces at most 128 UTF-8 bytes; maxLength here counts Unicode characters. Absence and null mean unbound. Core strips this field before plane lifecycle validation."
+    },
+    "authored_server": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/server_fields"
+        }
+      ],
+      "properties": {
+        "resource": {
+          "$ref": "#/$defs/registration_resource"
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  },
+  "description": "Lifecycle tools settings and the dealt validate envelope. Cross-entry published-name uniqueness, URI/base64 validity, schema annotations, matching local-program keys, duration values and cross-field numerical comparisons remain lifecycle judgments.",
+  "x-busbar-settings-profile": "integer-token-v1",
+  "x-busbar-user-configuration": {
+    "version": 1,
+    "context": "raw_user_configuration",
+    "schema_ref": "#/$defs/user_configuration",
+    "reference_base": "returned_schema_document",
+    "roots": [
+      "tools",
+      "mcp"
+    ],
+    "member_schema_refs": {
+      "tools": "#/$defs/authored_server"
+    },
+    "settings_representation": "raw SecretRef user input; distinct from material resolved for a lifecycle call",
+    "host_context": {
+      "validation": "Run the canonical host validate/apply path, including semantic security policy, source/config fences, module resolution, reserved names, declared secret paths and runtime acknowledgement/activation receipts.",
+      "host_schema": "x-busbar-config-schemas",
+      "injected_fields": {
+        "tools.pools": "runtime projection only; author the top-level pools block using the host-owned Pools grammar instead"
+      },
+      "registration_hooks": "host resolves hook names and preserves all unedited private values; module fields do not confer mutation authority"
+    },
+    "edit": {
+      "section_route": "PUT /api/v1/admin/config/settings document_patch",
+      "definition_route": "PUT /api/v1/admin/tools/{name}",
+      "partial_edit": "Use canonical source-fenced document edits or the named settings edit operation; never reconstruct a replacement from sanitized readback.",
+      "generation_binding": "Use the returned canonical module/kind/version, declaration source and archive digest if supplied; installed schema is not proof of activation."
+    },
+    "runtime_validation": [
+      "actual parser, URL/duration and cross-field requirements",
+      "module capability and current host admission policy",
+      "native source-bound validation/apply is authoritative"
+    ],
+    "read_only_or_unsupported": {
+      "tools.*.pin.mechanism=pinned_pubkey": "refused; use an implemented pin mechanism",
+      "legacy roots/sampling fields": "not accepted; grants and sampling_bounds are distinct current controls"
+    }
+  }
+}

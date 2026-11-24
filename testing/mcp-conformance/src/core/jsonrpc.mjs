@@ -105,3 +105,38 @@ export function classify(msg) {
   if (isNotification(msg)) return 'notification';
   return 'unknown';
 }
+
+/** The wire-level envelope carried by a single MCP stdout message. */
+export function isMcpEnvelope(msg, modern = false) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0') return false;
+  const hasId = Object.hasOwn(msg, 'id');
+  const validId = typeof msg.id === 'string' || Number.isInteger(msg.id);
+  const hasResult = Object.hasOwn(msg, 'result');
+  const hasError = Object.hasOwn(msg, 'error');
+  if (Object.hasOwn(msg, 'method')) {
+    return typeof msg.method === 'string' && (!hasId || validId) && !hasResult && !hasError
+      && (!Object.hasOwn(msg, 'params') || (msg.params !== null && typeof msg.params === 'object' && !Array.isArray(msg.params)));
+  }
+  if (hasResult === hasError) return false;
+  if (hasResult) return validId && msg.result !== null && typeof msg.result === 'object'
+    && !Array.isArray(msg.result) && (!modern || typeof msg.result.resultType === 'string');
+  return (!hasId || msg.id === null || validId) && Number.isInteger(msg.error?.code) && typeof msg.error?.message === 'string';
+}
+
+// JSON numbers have mathematical equality, including 0 === -0. Object key order
+// is immaterial, and that rule also applies inside nested const/enum/array values.
+export function jsonEqual(left, right) {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length
+      && left.every((item, i) => jsonEqual(item, right[i]));
+  }
+  return left !== null && right !== null && typeof left === 'object' && typeof right === 'object' && Object.keys(left).length === Object.keys(right).length
+    && Object.keys(left).every((key) => Object.hasOwn(right, key) && jsonEqual(left[key], right[key]));
+}
+
+export function firstResourceUri(result) {
+  return Array.isArray(result?.resources)
+    ? result.resources.find(resource => typeof resource?.uri === 'string' && resource.uri.length > 0)?.uri
+    : undefined;
+}

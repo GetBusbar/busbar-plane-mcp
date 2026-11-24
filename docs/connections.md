@@ -1,19 +1,26 @@
 # Per-user upstream connections
 
-A registration with `upstream_credentials: connection` reaches its upstream with each
-caller's own connection: the caller consents once, at Busbar, and Busbar keeps the
-grant (PKCE, the code exchange, refresh and revocation) for that verified caller only.
-The `oauth` block names the upstream authorization server: `issuer`, `resource`,
-`client_id`, `redirect_uri`, `authorization_endpoint`, `token_endpoint` and `scopes`.
+Qualification checkpoint: the interface below describes the current implementation;
+the complete browser callback followed by a successful caller-bound tool call is
+not yet qualified on the selected 1.6 candidate. See
+[connection qualification](connection-qualification.md) for source pins, CI evidence,
+the verification-refusal correction and remaining owner dependencies.
+
+Configure `auth.connection` on the core-owned upstream registration under `servers.<id>`.
+This binding selects per-caller mode. You can omit `upstream_credentials` or set it to
+`connection`. The caller consents at Busbar, which keeps the grant for that verified
+caller only and handles PKCE, the code exchange, refresh and revocation. The block carries
+`issuer`, `resource`, `client_id`, `redirect_uri`, `authorization_endpoint`, `token_endpoint`
+and `scopes`.
 The MCP and authorization endpoints must use HTTPS (a registered loopback HTTP redirect
 is allowed). A connection registration excludes stdio and cannot be combined with token
 exchange on the same registration.
 
 ## How a caller connects
 
-Core owns the connection, not the MCP plane. A `tools/call` to a connection
-registration whose caller holds no connection is answered with the MCP 2025-11-25
-`URLElicitationRequiredError`:
+Core owns the connection, not the tools plane. When a caller has yet to connect, Busbar
+answers a `tools/call` to a connection registration with HTTP `200` and the MCP 2025-11-25
+`URLElicitationRequiredError` (`-32042`), including on the first verification attempt:
 
 ```json
 {
@@ -55,3 +62,9 @@ caller. Client-supplied `user`, `client_id` or `clientInfo` does not establish
 identity. Two applications sharing one Busbar credential share one connection; use
 separate credentials for separate consent. A connection never falls back to a shared
 credential and never forwards the inbound token.
+
+Core seals grants in the configured store. Keeping a connection across restart or
+replicas requires the same durable store, at-rest key and binding names. A memory
+store loses grants on process restart. The older, process-local MCP implementation's
+blanket requirement to enroll again after restart does not describe durable core
+custody. A store-reader fixture is not proof of a real binary restart.

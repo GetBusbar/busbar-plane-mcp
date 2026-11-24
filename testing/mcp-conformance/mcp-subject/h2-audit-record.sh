@@ -25,9 +25,8 @@ h2_boot "$WORK" "$H2_GROUPS_YAML" || { echo "FAIL	boot failed, see $WORK/busbar.
 failures=0
 detail=""
 
-read -r kid tok <<<"$(h2_mint h2-oracle)"
-[ -n "$tok" ] || { h2_verdict FAIL "mint failed"; exit 1; }
-bound="$(h2_bind "$tok")"
+read -r kid bound <<<"$(h2_mint h2-oracle)"
+[ -n "$bound" ] || { h2_verdict FAIL "mint failed"; exit 1; }
 
 seq_before="$(h2_audit_max_seq)"
 

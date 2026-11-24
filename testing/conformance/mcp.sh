@@ -8,7 +8,7 @@
 #   battery subject    the in-house battery against the same busbar
 #
 # Run by testing/conformance/run.sh with CONFORMANCE_OUT, BUSBAR_CHECKOUT, CARGO_TARGET_DIR set.
-# The subject is busbar built from $BUSBAR_CHECKOUT with THIS checkout's plane-mcp patched in by a
+# The subject is busbar built from $BUSBAR_CHECKOUT with THIS checkout's plane-tools patched in by a
 # patch in the staged distribution manifest, booted on loopback by
 # testing/mcp-conformance/mcp-subject/boot.sh. MCP_NO_SKIPS=1 holds on every subject leg: a skip is red.
 # `pass` only when every leg passed; a subject that cannot be built is `fail`, armed, with the reason.
@@ -52,17 +52,39 @@ leg() { # <name> <command...>: run, tee to $out/<name>.log, record failure
     say "$name: FAIL (tail of $name.log follows)"; tail -40 "$out/$name.log" >&2; failed="$failed $name"; fi
 }
 
+leg wire-baseline-format node --test "$here/testing/mcp-conformance/wire-baseline/baseline.test.mjs"
+
+# Inputs are offline artifacts supplied by the controller. The original pin is
+# reviewed source, never an environment-selected replacement or a freshly blessed
+# candidate. Missing capture inputs remain a failed leg; all public legs still run.
+wire_baseline() {
+  local name
+  for name in MCP_WIRE_ORIGINAL MCP_WIRE_ORIGINAL_EVIDENCE MCP_WIRE_CANDIDATE MCP_WIRE_CANDIDATE_EVIDENCE; do
+    if [ -z "${!name:-}" ] || [[ "${!name}" != /* ]] || [ ! -f "${!name}" ]; then
+      say "original CI artifact needed, or complete candidate missing: $name must name an absolute artifact file"
+      return 1
+    fi
+  done
+  node "$here/testing/mcp-conformance/wire-baseline/provenance.mjs" check \
+    "$here/plane-tools-plugin/tests/vendor_spec/xdialect/cells.tsv" \
+    "$here/testing/mcp-conformance/wire-baseline/original.pin.json" \
+    "$MCP_WIRE_ORIGINAL" "$MCP_WIRE_ORIGINAL_EVIDENCE" \
+    "$MCP_WIRE_CANDIDATE" "$MCP_WIRE_CANDIDATE_EVIDENCE" \
+    "${CONF_HEAD:-}" "${BUSBAR_PIN:-}"
+}
+leg wire-baseline wire_baseline
+
 leg official-control bash testing/mcp-conformance/mcp-conformance.sh --official-control
 leg battery-control  bash testing/mcp-conformance/mcp-conformance.sh --battery-control
 leg negative-control bash testing/mcp-conformance/scripts/negative-control.sh
 
-# The subject: busbar at the pin, this checkout's plane patched in, default features (plane-mcp is one).
+# The subject: busbar at the pin, this checkout's plane patched in, default features (plane-tools is one).
 # compose.sh assembles the subject; the compiler and served protocol legs judge it.
 bin=""
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then export CARGO_TARGET_DIR; fi
 stage="$out/subject-src"
 say "== compose subject (busbar at ${BUSBAR_PIN:-?} with this plane)"
-manifest="$(bash testing/mcp-conformance/mcp-subject/compose.sh "$BUSBAR_CHECKOUT" "$here/plane-mcp" "$stage")"
+manifest="$(bash testing/mcp-conformance/mcp-subject/compose.sh "$BUSBAR_CHECKOUT" "$here/plane-tools" "$stage")"
 say "== build subject ($manifest)"
 bin="$(bash testing/mcp-conformance/mcp-subject/build.sh "$manifest" "$out/subject-build.log")" || bin=""
 if [ -z "$bin" ]; then

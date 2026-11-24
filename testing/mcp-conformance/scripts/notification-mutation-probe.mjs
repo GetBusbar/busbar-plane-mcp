@@ -2,8 +2,8 @@
 // Additive raw observation of real product subscriptions and trusted mutations.
 // Missing notifications remain failures; no frames or verdicts are synthesized.
 import { readFileSync, writeFileSync } from 'node:fs';
-import { createSseReader } from '../src/core/sse-reader.mjs';
 import assert from 'node:assert/strict';
+import { SUBSCRIPTION_ID_KEY } from '../src/core/jsonrpc.mjs';
 const [url, bearerFile, output] = process.argv.slice(2);
 if (!url || !bearerFile || !output) throw new Error('usage: notification-mutation-probe.mjs <actual-url> <bearer-file> <receipt>');
 const token = readFileSync(bearerFile, 'utf8').trim();
@@ -37,6 +37,7 @@ for (const [kind, filter, tool, target] of [
   const controller = new AbortController();
   const started = Date.now();
   let reader, pump;
+  let mutationStarted = false;
   let ackResolve, changedResolve;
   const ack = new Promise((resolve) => { ackResolve = resolve; });
   const changed = new Promise((resolve) => { changedResolve = resolve; });
@@ -56,26 +57,34 @@ for (const [kind, filter, tool, target] of [
     assert.equal(opened.response.status, 200);
     reader = opened.response.body.getReader();
     pump = (async () => {
+      let pending = '';
       const decoder = new TextDecoder();
-      const read = createSseReader(data => {
-        const frame = JSON.parse(data);
-        trial.frames.push({ elapsed_ms: Date.now() - started, message: frame });
-        if (frame.method === 'notifications/subscriptions/acknowledged') ackResolve(true);
-        if (frame.method === `notifications/${kind}/list_changed`) changedResolve(true);
-        return true;
-      });
       try {
         for (;;) {
           const { done, value } = await reader.read();
-          if (done) { read(decoder.decode(), true); trial.stream_ended_before_abort = !controller.signal.aborted; trial.stream_end_ms = Date.now() - started; break; }
+          if (done) { trial.stream_ended_before_abort = !controller.signal.aborted; trial.stream_end_ms = Date.now() - started; break; }
           const text = decoder.decode(value, { stream: true });
           trial.raw_chunks.push({ elapsed_ms: Date.now() - started, text });
-          read(text);
+          pending += text;
+          const lines = pending.split(/\r?\n/); pending = lines.pop();
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const frame = JSON.parse(line.slice(5).trim());
+            trial.frames.push({ elapsed_ms: Date.now() - started, message: frame });
+            if (frame?.jsonrpc !== '2.0' || Object.hasOwn(frame, 'id')
+                || frame.params?._meta?.[SUBSCRIPTION_ID_KEY] !== opened.id) continue;
+            if (frame.method === 'notifications/subscriptions/acknowledged') ackResolve(true);
+            if (mutationStarted && frame.method === `notifications/${kind}/list_changed`) {
+              trial.matching_change_frame ??= trial.frames.length - 1;
+              changedResolve(true);
+            }
+          }
         }
       } catch (error) { if (!controller.signal.aborted) trial.stream_error = String(error); }
     })();
     assert.equal(await wait(ack, 2000), true, 'real subscription must acknowledge before mutation');
     trial.mutation_started_ms = Date.now() - started;
+    mutationStarted = true;
     trial.mutation = await rpc('tools/call', { name: tool, arguments: {} });
     assert.equal(trial.mutation.status, 200, 'operator/routed mutation must succeed');
     assert.ok(trial.mutation.body.result && !trial.mutation.body.result.isError);

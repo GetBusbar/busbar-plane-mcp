@@ -1,10 +1,10 @@
-# MCP
+# Tools over MCP
 
 Busbar is an MCP server, and a governed gateway in front of the MCP tool servers you already run. An agent connects to Busbar exactly as it connects to any OAuth 2.1 protected resource: with no credential first, which earns a `401` carrying the discovery document's URL; it follows that to your identity provider, comes back with a token, and from there every tool call rides the machinery a model request already rides — the caller's key, its grants, its budget, hooks, the audit chain, and the circuit breaker.
 
 This page is the operator's reference for the plane: what a deployment gets by turning it on, the complete configuration grammar and every boot refusal, how identity is established, how a caller's grants decide what it can see and call, the two transports, what a tripped upstream returns, and what the plane emits.
 
-The plane is built in its own repository, GetBusbar/busbar-plane-mcp, and pinned into this build as a git dependency. Source paths on this page written as a bare file name (`tools_config.rs`, `call.rs`, ...) are in that repository's `plane-mcp/src/` unless another repository is named; paths starting `crates/` are in this repository.
+The plane is built in its own repository, GetBusbar/busbar-plane-mcp, and pinned into this build as a git dependency. Source paths on this page written as a bare file name (`tools_config.rs`, `call.rs`, ...) are in that repository's `plane-tools/src/` unless another repository is named; paths starting `crates/` are in this repository.
 
 Cross-references: [Circuit breaker](/docs/circuit-breaker/) (the one FSM, on all three planes) · [Configuration](/docs/configuration/) (field reference) · [Observability](/docs/observability/) (the metric families) · [Hooks](/docs/hooks/) (attaching your own logic) · [Operations](/docs/operations/) (running it).
 
@@ -24,7 +24,7 @@ The two are independent. `mcp:` with no `tools:` is a correctly configured MCP s
 
 This is a property of the boot path rather than a claim about defaults: a plane whose section is not configured is not mounted (the `law7-unconfigured-*` black-box cases hold this for each plane). With no `mcp:`:
 
-- no ingress route and no metadata route exist in the route table, so a `POST /mcp` is an ordinary unclaimed path that falls through to the residual LLM plane;
+- no ingress route and no metadata route exist in the route table, so a `POST /mcp` is an ordinary unclaimed path that falls through to the residual models plane;
 - no MCP claim is mounted, so the RFC 8707 audience check bound to the MCP mount never runs;
 - nothing inbound can reach a `tools:` registration, because nothing inbound is mounted.
 
@@ -33,6 +33,23 @@ There is **no background job to switch off**: an upstream is re-verified lazily,
 A plane exists because it is configured, not because its name appears in a path.
 
 ---
+
+## Connecting a documentation server
+
+To give a support team access to Microsoft Learn, enable the `microsoft-learn-mcp` catalog entry and register it by name. This format-2 fragment selects the connection. Configure the MCP endpoint, tool approval and caller grants for the deployment separately.
+
+```yaml
+providers:
+  microsoft-learn-mcp: { api_key: none }
+tools:
+  format: 2
+  servers:
+    learn:
+      provider: microsoft-learn-mcp
+      pin: { mechanism: unpinned }
+```
+
+This service accepts unauthenticated requests upstream. For a service that needs a shared bearer, bind its `providers.<name>.auth` to a named outbound auth instance. Reading a tool result uses the tools plane's revision-neutral representation of content blocks. Unsupported content on a path that requires output screening must be refused.
 
 ## Configuration
 
@@ -45,7 +62,7 @@ A plane exists because it is configured, not because its name appears in a path.
 | `canonical_uri` | string | **yes** | — | The RFC 8707 resource indicator: the absolute URI naming this deployment's MCP endpoint. It is the exact `aud` every inbound token must carry. Its path **must be `/mcp`**; any other path refuses boot. |
 | `authorization_servers` | list of strings | no | `[]` | RFC 9728 `authorization_servers` (OPTIONAL in RFC 9728): the issuer identifiers permitted to mint tokens for this resource, the answer a credential-less client came for when the chain requires a credential. A deployment whose chain admits callers presenting none (`auth: { chain: [anonymous] }`) lists none. The plane carries no auth policy: an empty list is no refusal; a malformed entry is. |
 | `scopes_supported` | list of strings | no | `[]` | RFC 9728 `scopes_supported`. **Advisory metadata only** — authorization is decided by the caller's grant, never by this list. |
-| `allowed_origins` | list of strings | no | `[]` | Browser origins accepted on the ingress, for the `2026-07-28` `Origin` MUST. Empty means no browser origin is accepted; a request carrying no `Origin` (every non-browser client) is unaffected. |
+| `allowed_origins` | list of strings | no | `[]` | Browser origins accepted on the ingress, for the `2026-07-28` `Origin` MUST. Empty means no browser origin is accepted, **loopback included**: `http://localhost:PORT` is admitted only when listed here, on every listener (a tunnel or a rebound name reaches a public listener from a loopback peer, so no origin is trusted for its address). For cross-origin browser access, the CORS responder or front proxy must also allow that origin. A request carrying no `Origin` (every non-browser client) is unaffected. |
 
 The **mount path is fixed at `/mcp`**; it is not configurable. The plane's inbound paths are compile-time claims, and `/mcp` (with its discovery document) is the one it claims. `canonical_uri` chooses the scheme, host and port the audience names, and its path must be `/mcp` (a trailing slash is accepted and mounts at the same place). A `canonical_uri` naming any other path, including a nested one such as `https://gateway.example.com/api/mcp` or a differently cased one such as `/MCP`, is a boot refusal, so the path a client posts to and the identifier its token is bound to cannot drift apart.
 
@@ -71,7 +88,7 @@ The metadata path is the well-known prefix with the resource's path appended **a
 
 ### Boot refusals: the `mcp:` block
 
-Every one of these stops the process. An MCP plane that is half-configured is worse than one that is absent, because it answers.
+Every one of these stops the process. An tools plane that is half-configured is worse than one that is absent, because it answers.
 
 | Refusal | Condition | Source |
 |---|---|---|
@@ -80,18 +97,20 @@ Every one of these stops the process. An MCP plane that is half-configured is wo
 | `… carries a query or fragment` | a `?` or `#` in the **path**, or a `#` in the **origin**. A `?` inside the authority is not tested by this arm — `split_absolute` cuts at the first `/`, so it lands in the origin, and `https://gateway.example.com?x/mcp` boots with that whole string as the audience and `/mcp` as the mount | `endpoint.rs` |
 | `… has no path` | path is empty or `/` — mounting at `/` would claim every path in the deployment | `endpoint.rs` |
 | `… but the MCP endpoint is served only at` `` `/mcp` `` | the path is anything but `/mcp`, trailing slashes aside | `endpoint.rs` |
-| `… entry is not an absolute http(s) URI` | any entry | `endpoint.rs` |
+| `mcp.authorization_servers[{index}] must be an absolute http(s) URI with a host` | the issuer at the zero-based list index has an invalid HTTP(S) URL | `migrate.rs` |
 
-**There is no MCP-only auth refusal.** Auth is core's and plane-agnostic: the `mcp:` block is judged by the same chain, the same role bindings and the same budgets as every other plane. An empty `auth.chain` is refused for every plane alike ("auth.chain is empty: no verifier, so nobody could be admitted"; BUSBAR-3116, the MCP-only refusal this section used to describe, is retired). To serve callers that present no credential, name it: `auth: { chain: [anonymous] }`. The anonymous caller is then narrowed by `role_bindings.anonymous` exactly as on the LLM plane: each of its roles must name a scope (`allowed_mcp_servers`, `allowed_pools`, ...), admin scopes and verbs are refused, it sees and calls only the servers its binding grants, and its usage is billed to that binding's budget. See [Anonymous callers](#anonymous-callers-auth-chain-anonymous).
+**There is no MCP-only auth refusal.** Auth is core's and plane-agnostic: the `mcp:` block is judged by the same chain, the same role bindings and the same budgets as every other plane. An empty `auth.chain` is refused for every plane alike ("auth.chain is empty: no verifier, so nobody could be admitted"; BUSBAR-3116, the MCP-only refusal this section used to describe, is retired). To serve callers that present no credential, name it: `auth: { chain: [anonymous] }`. The anonymous caller is then narrowed by `role_bindings.anonymous` exactly as on the models plane: each of its roles must name a scope (`allowed_mcp_servers`, `allowed_pools`, ...), admin scopes and verbs are refused, it sees and calls only the servers its binding grants, and its usage is billed to that binding's budget. See [Anonymous callers](#anonymous-callers-auth-chain-anonymous).
 
 ### The `tools:` section
 
-`tools:` is a sibling of `pools:` and `agents:`: a map whose keys are registrations, with two words reserved at the section level on every plane (`RESERVED_SECTION_KEYS`, `crates/busbar-contract/src/section.rs`). The section's `pools` sub-key is lifted out the same way and holds the plane's failover pools (see [Failover pools](#failover-pools-toolspools)).
+In the legacy configuration, `tools:` holds named registrations and the section defaults below.
+Canonical format 2 places the registrations under `servers`. Core owns pool policy and
+the MCP plane binds HTTP calls to the named registration (see [Pool routing](#pool-routing)).
 
 | Reserved section key | Type | Combine rule |
 |---|---|---|
 | `tools.hooks` | list of bare hook names | **ADDITIVE** — union with each server's own `hooks:`, deduped in declaration order (`tools_config.rs`) |
-| `tools.upstream_credentials` | `own` \| `passthrough` | **OVERRIDE** — an entry's own value replaces it (`tools_config.rs`) |
+| `tools.upstream_credentials` | `own` \| `connection` | Legacy section default when supplied. An explicit registration value overrides it (`tools_config.rs`). |
 
 Naming a server `hooks` or `upstream_credentials` is refused at parse with a message naming the reservation, and the refusal for a reserved key holding a *mapping* fires **before** the typed lifts so you read "that name is reserved" rather than "expected a sequence" (`split_section`, `crates/busbar-contract/src/section.rs`).
 
@@ -102,16 +121,20 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `pin` | object | **yes** | — | The out-of-band trust root. Required even when it is `unpinned`. |
-| `pin.mechanism` | `cert_spki` \| `mtls` \| `local_program` \| `unpinned` | **yes** | — | A pin whose mechanism is inferred is a pin whose meaning changes when the inference changes. `cert_spki` and `mtls` are checked **on top of** certificate chain validation, never instead of it: the server's certificate must still chain to a root Busbar trusts for it (the bundled public roots plus this registration's `tls.ca_cert_pem`), and the pin then narrows that chain to one key. `local_program` authenticates a host-launched `transport: stdio` program only. `pinned_pubkey` is refused until MCP manifest signatures are verified (`tools_config.rs`, BUSBAR-9007). |
-| `pin.key` | string | required for the rooted mechanisms (`cert_spki`, `mtls`, `local_program`); **refused** for `unpinned` | — | Certificate SPKI hash, or for `local_program` the exact absolute `command:` path. For `cert_spki` and `mtls` the key is the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, written `sha256/<base64>` (canonical, standard base64 with padding); the plain `<base64>` is accepted as an alias. Anything that is not one 32-byte digest in either spelling is refused when the registration is sealed (the configuration is not loaded). |
-| `tls.ca_cert_pem` | string (PEM certificate bundle) | no; HTTPS members only | absent | Extra public trust roots for this server alone, added to the bundled public roots. The chain, name and validity are still verified, and any `cert_spki`/`mtls` pin is still checked on top. Public certificates only, never a private key or a secret reference. See [A self-signed upstream](#a-self-signed-upstream). |
+| `pin.mechanism` | `cert_spki` \| `mtls` \| `local_program` \| `unpinned` | **yes** | — | A pin whose mechanism is inferred is a pin whose meaning changes when the inference changes. `cert_spki` and `mtls` are checked **on top of** certificate chain validation, never instead of it: the server's certificate must still chain to a root Busbar trusts for it (the bundled public roots plus this registration's `tls.trust`), and the pin then narrows that chain to one key. The key itself is core's `tls.pin_spki`. `local_program` authenticates a host-launched `transport: stdio` program only. `pinned_pubkey` is refused until MCP manifest signatures are verified (`tools_config.rs`, BUSBAR-9007). |
+| `pin.key` | string | required for `local_program`; for `cert_spki` and `mtls` the key may be written here (the 1.5.x spelling, moved to `tls.pin_spki`) or in `tls.pin_spki`, never both; **refused** for `unpinned` | — | Certificate SPKI hash, or for `local_program` the exact absolute `command:` path. For `cert_spki` and `mtls` the key is the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, written `sha256/<base64>` (canonical, standard base64 with padding); the plain `<base64>` is accepted as an alias. Anything that is not one 32-byte digest in either spelling is refused when the registration is sealed (the configuration is not loaded). |
+| `tls` | object | no; HTTPS members only | absent | This server's TLS identity in core's upstream grammar (`upstreams.<name>.tls`, [configuration](/docs/configuration/)), the same keys on every plane. The migration hands each value to core exactly as written and core judges it; a key outside the four below is refused. |
+| `tls.pin_spki` | list of strings | no | absent | The far end's key pins: the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, as `sha256/<base64>` (or its plain base64 alias) or `sha256:<64 hex>` (or the 64 hex digits alone). Any match passes, on top of chain, name and validity verification, never instead of it. Writing a key here **and** in `pin.key` is refused: write it once, here. |
+| `tls.trust` | string (PEM certificate bundle) | no | absent | Extra public trust roots for this server alone, added to the bundled public roots. The chain, name and validity are still verified, and any pin is still checked on top. Public certificates only, never a private key or a secret reference. See [A self-signed upstream](#a-self-signed-upstream). |
+| `tls.ca_cert_pem` | string (PEM certificate bundle) | no | absent | The 1.5.x spelling of `tls.trust`, moved there by the migration. Writing both is refused. |
+| `tls.client_identity` | secret reference | required under `pin.mechanism: mtls` (or the 1.5.x sibling `client_identity:`, which the migration refuses with the current form named) | absent | One reference to the PEM certificate chain and private key busbar presents to this server. |
 | `transport` | `streamable_http` \| `stdio` | no | `streamable_http` | See [Transports](#transports). |
 | `url` | string | **yes** for `streamable_http`; **refused** for `stdio` | `""` | `http://` or `https://`. |
 | `command` | string | **yes** for `stdio`; **refused** otherwise | — | ABSOLUTE path of the binary Busbar spawns. |
 | `args` | list of strings | no; **refused** on non-stdio | `[]` | The child's argv, verbatim. Never split on spaces. |
 | `env` | map of name → string \| secret ref | no; **refused** on non-stdio | `{}` | The child's WHOLE environment. |
 | `cwd` | string | no; **refused** on non-stdio | Busbar's own | Absolute. |
-| `verify_ttl` | `<n><s\|m\|h\|d>` | no | `5s` (`tools_config.rs`) | The longest an observation of this upstream's tool list may be reused on the `tools/call` path before it is re-fetched and re-verified. `0` = strict-live (re-verify every call); a larger value is an explicit security downgrade. See [Tool and agent trust](/docs/tool-and-agent-trust/). |
+| `verify_ttl` | `<n><s\|m\|h\|d>` | no | `5s` (`tools_config.rs`) | The longest a successful HTTP verification may be reused by the same plane instance. `0s` requires live verification on every eligible HTTP call. Stdio calls verify on their attached child channel. See [Tool and agent trust](/docs/tool-and-agent-trust/). |
 | `timeout` | `<n><s\|m\|h\|d>` | no | `30s` (the core's default for a tool-server registration, `DEFAULT_ENTRY_TIMEOUT_MS` in `crates/busbar-contract/src/section.rs`) | Wall-clock budget for one outbound leg (the tool call; separately, the tool-list fetch and the RFC 8693 exchange). `0` is refused. |
 | `tools_allow` | map of tool name → object | no | `{}` | The allowed tools and how each is published. Allowing a tool approves nothing: its approved digest is core's, at `trust.tools.<server>.items.<tool>` (see below). |
 | `prompts_allow` | map of prompt name → object | no | `{}` | |
@@ -123,7 +146,7 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 | `max_input_required_rounds` | u32 | no | `3` (`tools_config.rs`) | Cap on the rounds of an UPSTREAM's asks Busbar relays to its caller, per dispatch. `0` means never. |
 | `max_caller_ask_rounds` | u32 | no | `3` (`tools_config.rs`) | Cap on rounds Busbar asks ITS OWN CALLER for. `0` is an operator kill switch for every `ask_caller` on this server. |
 | `sampling_bounds` | object | no | see below | Input-side bounds on a relayed `sampling/createMessage` ask. An ask past any bound is refused by name (`sampling_bound_exceeded`), never relayed. |
-| `upstream_credentials` | `own` \| `passthrough` \| `connection` | no; **refused** on `stdio` | section value, else engine default | `own` spends Busbar's own credential, `passthrough` is refused (see above), and `connection` spends the calling user's separately consented upstream OAuth connection: it requires HTTPS and the host's connection services, excludes `stdio`. |
+| `upstream_credentials` | `own` \| `connection` | no. Refused on `stdio` | Legacy section value when supplied. Core otherwise follows the auth binding's style. | `own` uses the core-configured upstream credential or token exchange, when configured. `connection` uses the caller's separately consented OAuth grant through `auth.connection` and requires HTTPS and host connection services. MCP refuses `passthrough` at both levels. |
 | `hooks` | list of bare names | no | `[]` | Adds to `tools.hooks:`. |
 
 **`tools_allow.<tool>`** (`tools_config.rs`):
@@ -132,16 +155,14 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 |---|---|---|---|
 | `schema_hash` | string | absent | **Approves nothing.** The 1.5.5 approval slot: the upgrade moves its digest to `trust.tools.<server>.items.<tool>`, the only place a tool is approved. An allowed tool with no approval there is `pending` and does not serve. |
 | `description` | string | absent | The OPERATOR's description, published in the catalogue. Markup-normalised on the way out. Never an input to a routing decision. |
-| `input_schema` | JSON | absent | Echoed verbatim as `inputSchema`. Absent publishes `{"type":"object"}`. |
-| `output_schema` | JSON | absent | Published as `outputSchema`. Busbar does not validate an upstream's `structuredContent` against it: the upstream's result reaches the caller as the upstream sent it, and the caller judges it against the published schema. Absent publishes none — Busbar never invents one. |
+| `input_schema` | JSON object | absent | Published as `inputSchema`. Busbar supplies the root `"type":"object"` when omitted and uses the same schema for the argument guard. The full default is `{"type":"object"}`. The Apps approval digest uses the configured input before this normalization. |
+| `output_schema` | JSON object | absent | Published as `outputSchema` on 2026-07-28. The 2025 revisions publish it when its root declares `"type":"object"`. The 2024 revision omits it. The caller receives the upstream’s `structuredContent` and judges it against the published schema. |
 | `publish_as` | string | absent | Overrides the default published wire name `<server>_<tool>`. This is the value `tools/list` emits, the value `tools/call` dispatches on, **and the value an `mcp_tool:` grant must name** — so setting it changes who can call the tool. |
 | `ask_caller` | list of rounds | `[]` | What Busbar asks its own caller for, synchronously (SEP-2322), before dispatching. |
 | `task_support` | `none` \| `optional` \| `required` | `none` | SEP-2663. `required` refuses a client that did not declare the tasks extension with `-32021` before the handler runs. |
-| `task_ask_caller` | list of rounds | `[]` | The same ask, from INSIDE a task. Requires `task_support` other than `none`. |
+| `task_ask_caller` | list of rounds | `[]` | The same ask, from INSIDE a task. Requires `task_support` other than `none`. Use a distinct answer key for every question across all rounds, up to 48 keys per task. |
 
 One round of `ask_caller` is a map from a server-assigned key to `{method, params?}`. `method` is one of `elicitation/create`, `sampling/createMessage`, `roots/list`. **`params` is cloned verbatim onto the wire — there is no templating and no substitution**, structurally, so an upstream's value can never flow into a demand Busbar makes in its own name (`tools_config.rs`).
-
-On native stateless HTTP, for a tool input annotated with `x-mcp-header`, the caller supplies the value in the original `params.arguments` and its matching HTTP header. Use a separate input name for an `ask_caller` answer. Busbar verifies the routing mirror on arrival and after merging answers, and a retry preserves the original arguments.
 
 **`sampling_bounds`** (`tools_config.rs`): `max_messages` (default `64`; `0` refused), `max_prompt_bytes` (system prompt plus every message's content, default `65536`; `0` refused), `max_stop_sequences` (default `8`), `max_stop_sequence_bytes` (default `64`), `temperature_min_milli` / `temperature_max_milli` (thousandths, default `0` / `2000`; min above max is refused), and `max_input_response_bytes` (the caller's reply to an ask, with the `requestState` it carries, default `1048576`; `0` refused).
 
@@ -175,7 +196,11 @@ tools:
 
 The inline form writes the same connection keys in the registration (`url`, `auth`, `tls`, `allow_private`), as the example below does. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
 
-`pin` and `tools_allow` (with `prompts_allow`, `resources_allow`, `grants`, `hooks` and the other keys of the table above) stay on the registration: they say what this deployment trusts and publishes, not how to reach the server. `token_exchange`, `aud` and `oauth` are not registration keys: the exchange, its resource indicator and any OAuth binding are the entry's `auth` (the outbound credential is core's).
+When a canonical HTTP registration omits `upstream_credentials`, core follows the auth binding.
+`auth.connection` selects per-caller credentials. Shared credentials and token exchange use
+`own`. An explicit mode must agree with the binding.
+
+`pin` and `tools_allow` (with `prompts_allow`, `resources_allow`, `grants`, `hooks` and the other keys of the table above) stay on the registration: they say what this deployment trusts and publishes, not how to reach the server. Configure token exchange and its resource indicator in core's `auth.token_exchange`. Configure per-user OAuth in `auth.connection`. See [Per-user upstream connections](connections.md).
 
 ```yaml
 tools:
@@ -214,13 +239,13 @@ configuration `schema_hash` approves nothing.
 
 #### A self-signed upstream
 
-A `cert_spki` pin does not stand in for a chain: a server whose certificate chains to no root Busbar trusts is refused at the handshake, before the pin is looked at, with `invalid peer certificate: UnknownIssuer: the server's certificate does not chain to a root busbar trusts for this destination ...`. To pin a self-signed server, make its certificate a leaf (`CA:FALSE`; a `CA:TRUE` certificate served as the leaf is refused with `CaUsedAsEndEntity`), configure that certificate as the server's own root in `tls.ca_cert_pem`, and pin its key:
+A `cert_spki` pin does not stand in for a chain: a server whose certificate chains to no root Busbar trusts is refused at the handshake, before the pin is looked at, with `invalid peer certificate: UnknownIssuer: the server's certificate does not chain to a root busbar trusts for this destination ...`. To pin a self-signed server, make its certificate a leaf (`CA:FALSE`; a `CA:TRUE` certificate served as the leaf is refused with `CaUsedAsEndEntity`), configure that certificate as the server's own root in `tls.trust`, and pin its key in `tls.pin_spki`:
 
 ```sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
   -keyout server.key -out server.crt -subj "/CN=tools.internal" \
   -addext basicConstraints=critical,CA:FALSE -addext subjectAltName=DNS:tools.internal
-# pin.key: the SHA-256 of the certificate's SubjectPublicKeyInfo
+# tls.pin_spki: the SHA-256 of the certificate's SubjectPublicKeyInfo
 echo "sha256/$(openssl x509 -in server.crt -pubkey -noout | openssl pkey -pubin -outform der \
   | openssl dgst -sha256 -binary | base64)"
 ```
@@ -230,12 +255,76 @@ tools:
   internal:
     url: https://tools.internal/mcp
     tls:
-      ca_cert_pem: |
+      trust: |
         -----BEGIN CERTIFICATE-----
         ...                                  # server.crt
         -----END CERTIFICATE-----
-    pin: { mechanism: cert_spki, key: "sha256/…" }   # the line printed above
+      pin_spki: ["sha256/…"]                 # the line printed above
+    pin: { mechanism: cert_spki }
 ```
+
+### MCP Apps
+
+Each HTTP member may enable the [2026-01-26 Apps extension](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx)
+with `apps.enabled: true`. Set `upstream_credentials: connection` for Apps alongside the member's
+OAuth registration. Downstream clients negotiate `io.modelcontextprotocol/ui` in an HTTP
+session's `initialize` capabilities, including on the 2024-11-05 message address.
+Stateless and line clients keep the model projection. The HTTP `initialize` response
+advertises the MIME types shared by the client and enabled members. The gateway records
+that decision for the session and applies current member policy on each request. Older
+session records use the model projection. To negotiate Apps, open a new HTTP session or
+initialize again on an existing 2024-11-05 message address. Defaults are:
+
+```yaml
+apps:
+  enabled: false
+  spec_version: 2026-01-26
+  mime_types: [text/html;profile=mcp-app]
+  max_resource_bytes: 1048576
+  allow_legacy_resource_meta: false
+  resources:
+    ui://example/view:
+      ui: {} # Exact approved resource _meta.ui; absent CSP has restrictive host defaults.
+      # digest: sha256:<digest of decoded HTML bytes> # Optional immutable content pin.
+```
+
+Put approved tool metadata in `tools_allow.<tool>.meta`, matching the upstream `_meta`.
+`meta.ui.resourceUri` must name an exact entry in `apps.resources`; local `resources_allow`
+and URI templates do not serve Apps HTML. `meta.ui.visibility` defaults to `[model, app]`.
+An Apps session receives all authorized tools and their metadata. Ordinary clients never see
+or call app-only tools. The authenticated downstream host must distinguish app-origin calls
+from model-origin calls and enforce same-server app visibility; the gateway cannot establish
+that distinction from a standard `tools/call` or a caller-supplied origin flag.
+
+Apps approvals use a domain-separated version-one SHA-256 digest over the definition,
+effective visibility, resource identity and full metadata. Legacy definition-only approvals
+cannot approve Apps tools. Tool metadata drift fails the existing trust check. Existing
+non-Apps tool hashes remain unchanged. The deprecated flat resource key is accepted only
+with the explicit compatibility setting; conflicting old/new resource identities fail.
+
+UI resource addresses are opaque, session-specific `ui://busbar/...` mappings. The same
+upstream URI stays separate across members, users, sessions, effective MIME profiles,
+public tool names and approval generations. After a mapping format update, fetch its
+tool listing or tool reply again to obtain the current address. Dynamic reads use MCP
+`resources/read` through the member's governed per-user connection. The gateway checks
+the caller's grants for the mapped server and public tool, and the underlying tool's trust
+verdict, before forwarding. It asks for all three decisions again after validating the reply
+and releases the HTML only when all three allow it. The release uses the session admitted at
+the start of the read. Core governs upstream OAuth credentials when making the fetch. The
+gateway preserves HTML bytes and approved CSP and permissions. Resource policies admit exact
+HTTPS/WSS origins and supported permission names. The gateway refuses drift, unsupported MIME,
+invalid base64, non-UTF-8 or oversized content.
+Resources without a content pin carry `_meta["io.busbar/mutable"]: true`. UI-only resources
+are discovered through tool metadata and may be omitted from `resources/list`.
+
+The gateway does not execute HTML. Browser rendering, HTML interpretation and sandbox/CSP
+enforcement remain the host's responsibility. Protocol fixture coverage is not a claim of
+interoperability with an external rendering host.
+
+Stateless task results from an Apps-enabled member use the model projection when the task
+completes. Results from other members retain their ordinary tool content. Completed records
+written before this change carry no producer policy and are returned as stored until their
+five-minute terminal retention expires.
 
 ### Boot refusals: the `tools:` section
 
@@ -272,48 +361,13 @@ Two more refusals run over the **whole** effective registry (file base + admin o
 - **Published-name uniqueness.** Two tools that would both be published as one wire name refuse boot, naming both claimants. The check compares every published name against every other, *including* an override against another server's default — the collision a naive overrides-only check misses (`validate_published_names`, `tools_config.rs`). A collision is refused rather than resolved, because the published name is what an `mcp_tool:` grant names, so resolving it would silently move an authorization decision.
 - **Dangling hook references.** A hook a `tools:` entry names must exist in the one top-level `hooks:` map (`crates/busbar-kernel/src/config/mod.rs`). A dropped reference is an operator believing a control is attached that is not.
 
-### Failover pools: `tools.pools`
+### Pool routing
 
-An MCP registration is one destination. A pool under the `tools:` section's reserved `pools` sub-key is how you tell Busbar that two registrations are **the same server deployed twice**: one image in two regions, a hosted instance beside a self-hosted twin. The top-level `pools:` map belongs to the model plane; a plane's failover pools are written under that plane's own section, and which plane a pool is on is where you wrote it (`crates/busbar-kernel/src/config/mod.rs`). That declaration is what the kernel's selection walk needs in order to send a request the breaker would otherwise refuse to the other member instead; a `tools/call` whose server is a pool member routes over the pool (`tool_door.rs`).
-
-It is **opt-in and declaring no MCP pool is exactly the unpooled behaviour**: one registration, one destination, nothing to reason about (`crates/busbar-kernel/src/config/pools.rs`).
-
-| Key | Type | Required | Default | Notes |
-|---|---|---|---|---|
-| `members` | list of bare `tools:` names | yes, **2 to 8** | `[]` | ORDERED: the first is the primary, and its approved fingerprint is the one every other member must match. |
-| `repeatable` | list of operation names | no | `[]` | Operations safe to perform TWICE. |
-| `breaker` | object | no | the breaker defaults | The pool's breaker block, with the same keys and validation as a top-level `pools:` entry's `breaker:`. |
-
-`deny_unknown_fields` — a typo'd key must fail boot, not silently un-declare a safety rule (`crates/busbar-kernel/src/config/pools.rs`). There is no `repeatable: all`.
-
-```yaml
-# `key:` is `sha256/<base64>` (canonical) or the plain `<base64>` alias of the same digest.
-tools:
-  search-eu: { url: https://eu.search.example/mcp, pin: { mechanism: cert_spki, key: "sha256/…" } }
-  search-us: { url: https://us.search.example/mcp, pin: { mechanism: cert_spki, key: "sha256/…" } }
-  pools:
-    search:
-      members: [search-eu, search-us]
-      repeatable: [search_code]    # reads may be performed twice. Default: none.
-```
-
-Boot refusals, all in `crates/busbar-kernel/src/config/mod.rs` (`check_failover_pool`):
-
-| Refusal | Condition |
-|---|---|
-| a failover pool needs at least TWO members | `members.len() < 2` — a one-member pool has nowhere to fail over to |
-| members exceeds the supported maximum of 8 per failover pool | the breaker's per-member lane table is fixed at process start |
-| `<pool>` is also the id of a `tools:` registration | a pool's name shares the breaker keyspace with registration ids on its plane |
-| `<member>` is named twice | a repeated member would be tried twice against the same upstream, which is a retry wearing a failover's clothes |
-| `<member>` is an entry in another top-level section | **no pool may straddle two planes**; the message names the section the entry really lives in rather than sending you hunting for a typo you did not make |
-| `<member>` is not defined in the top-level `tools:` map | |
-| `repeatable:` holds an empty entry | an empty entry names nothing |
-
-**Naming two servers in a pool is not what makes them interchangeable.** When the walk picks another member, that member's own tool is admitted as its own (its grants, its trust state, its argument guard) and is interchangeable only when its approved digest is the primary's; a member with no such twin is declined and the walk moves on (`tool_door.rs`). Same image in two regions ⇒ same schemas ⇒ same digest ⇒ provably interchangeable. Two different vendors' `search` tools ⇒ different digests ⇒ declined. You are asserting only *"these names are the same deployment"*, and that claim is checked before a single request moves.
-
-**A reroute is not a retry**, and the seam draws the line there. When the primary's breaker is Open the request never left Busbar, so sending it to an equivalent deployment duplicates nothing: that movement is the one the rule allows by default. Once a call has gone out, moving it is a genuine repeat of work the upstream may already have done, and the rule refuses it unless the operation is named in `repeatable:` (`crates/busbar-kernel/src/config/pools.rs`). `send_email` is not repeated. `charge_card` is not repeated. There is no switch that turns the rule off wholesale. The two rules compose: **repeat a call only when the digests match AND the operation is declared safe to repeat.**
-
-Reroute never means Busbar found somewhere else to send a call on its own. It means the selection walk chose a different member of a pool you declared, whose fingerprint Busbar verified matches. There is no discovery, and no member you did not write down.
+Core owns pool policy in the top-level `pools:` map. The MCP plane admits a call against the
+registration identified by the published tool name. For an HTTP attempt, it declines any
+different member offered by the host before contacting it (`session.rs`). A matching approved
+digest attests the tool definition. The call remains bound to its admitted registration, including
+its grants, trust state and connection.
 
 ---
 
@@ -321,7 +375,7 @@ Reroute never means Busbar found somewhere else to send a call on its own. It me
 
 ### Anonymous callers: `auth.chain: [anonymous]`
 
-Auth is core's and plane-agnostic: whatever `auth: { chain: [anonymous] }` does for the LLM plane, it does for this one. A caller presenting no credential is admitted as the principal `anonymous`, narrowed by `role_bindings.anonymous` (each role must name a scope; admin scopes and verbs are refused), and billed to its binding's budget and pool. `initialize`, `tools/list` and `tools/call` serve within the grant: `tools/list` lists only the servers the binding grants (`allowed_mcp_servers`), and a call outside it is refused by the plane's grant check, exactly as for a key. Per-caller state is isolated by the server-issued handle, never by the shared subject: a session's records live under its `Mcp-Session-Id` (see [Inbound: streamable HTTP](#inbound-streamable-http)), so two anonymous sessions never read or resume each other's. A credential-less caller on a stateless request has no session handle, so nothing caller-scoped is kept for it. With `anonymous` in the chain there is no `401` to answer, so `authorization_servers` may be empty; the RFC 9728 document is still served.
+Auth is core's and plane-agnostic: whatever `auth: { chain: [anonymous] }` does for the models plane, it does for this one. A caller presenting no credential is admitted as the principal `anonymous`, narrowed by `role_bindings.anonymous` (each role must name a scope; admin scopes and verbs are refused), and billed to its binding's budget and pool. `initialize`, `tools/list` and `tools/call` serve within the grant: `tools/list` lists only the servers the binding grants (`allowed_mcp_servers`), and a call outside it is refused by the plane's grant check, exactly as for a key. Per-caller state is isolated by the server-issued handle, never by the shared subject: a session's records live under its `Mcp-Session-Id` (see [Inbound: streamable HTTP](#inbound-streamable-http)), so two anonymous sessions never read or resume each other's. A credential-less caller on a stateless request has no session handle, so nothing caller-scoped is kept for it. With `anonymous` in the chain there is no `401` to answer, so `authorization_servers` may be empty; the RFC 9728 document is still served.
 
 ### The discovery loop
 
@@ -331,7 +385,7 @@ The challenge distinguishes two cases and clients branch on the difference. No c
 
 ### What Busbar issues, and what it does not
 
-**With `mcp:` alone, Busbar issues nothing.** It is an OAuth 2.1 *resource server*. The tokens are minted by your existing IdP (Okta, Entra, Auth0) and nothing in the MCP plane mints one.
+**With `mcp:` alone, Busbar issues nothing.** It is an OAuth 2.1 *resource server*. The tokens are minted by your existing IdP (Okta, Entra, Auth0) and nothing in the tools plane mints one.
 
 Two consequences that bite operators:
 
@@ -352,13 +406,13 @@ The check lives beside the **mount**, not in a handler, so every path behind tha
 
 ### `Origin` and DNS rebinding
 
-`2026-07-28` makes `Origin` validation a MUST. Busbar refuses a request carrying an `Origin` that is not in `mcp.allowed_origins` with `403`; a request carrying no `Origin` — which is every non-browser client — is unaffected, and loopback is admitted unconditionally by the shared rule (`endpoint.rs`, `door.rs`). The threat is a page on an attacker's origin resolving a name to Busbar's loopback address and driving the tool plane with the user's ambient credentials.
+`2026-07-28` makes `Origin` validation a MUST. Busbar refuses a request carrying an `Origin` that is not in `mcp.allowed_origins` with `403`; a request carrying no `Origin` — which is every non-browser client — is unaffected, and no origin is admitted implicitly: a loopback origin (`http://localhost:6274`, `http://127.0.0.1:6274`) is refused `403` unless listed in `mcp.allowed_origins`, on a loopback listener as on a public one. Migration: an operator who relied on implicit localhost lists it. The threat is a page on an attacker's origin resolving a name to Busbar's loopback address and driving the tool plane with the user's ambient credentials.
 
 ---
 
 ## What a caller can see and call
 
-**Which tools a caller can see is decided by the caller's key scopes and by nothing else.** There is no hook on the catalogue path, no filter verb, no tag convention (`catalogue.rs`). Two scope kinds gate this plane (`door.rs`):
+The caller's grants determine which tools are eligible for listing. Two scope kinds gate this plane (`door.rs`):
 
 | Scope kind | Grants | Named as |
 |---|---|---|
@@ -376,7 +430,9 @@ allowed_scopes:
 
 ### Listed and served are two different answers
 
-The **listing** (`tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`) asks the two grants, and deliberately not the approval: a tool with no approved hash is *listed*, so the approval queue is visible. Only a tool whose server's live sighting is quarantined is hidden, and that verdict is asked after the grants, never in place of them (`catalogue.rs`). What a listed but unapproved tool does not get is a dispatch.
+The **listing** (`tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`) checks
+both grants. `tools/list` can show a pending tool with no approved hash. Trust verdicts for drift
+or quarantine hide tools from the listing (`session.rs`, `admin.rs`). Dispatch requires approval.
 
 The **dispatch** (`tools/call`) is admitted in order — the name and its length (at most 256 bytes), the tool, the grants, the kernel's trust verdict, the mirrored headers, the tasks gate and the answers to Busbar's own asks — and then the call's arguments are judged by the argument guard (`call.rs`). It refuses a call with:
 
@@ -390,13 +446,17 @@ The **dispatch** (`tools/call`) is admitted in order — the name and its length
 | any other distrust | `403` | `not_serving` |
 | an argument names a URL or host the argument guard refuses (`argguard.rs`) | `403`, `-32000` | `tool_argument_refused` |
 
-A server the live re-fetch could not reach is not a refusal: the call fails as an upstream failure, a tool error naming why Busbar could not verify it (`upstream_failed`). A quarantine is `403` and not `404` on purpose: the tool exists and this caller may see it — what changed is the upstream.
+An unreachable server or malformed live listing prevents dispatch and returns HTTP `502`
+with reason `upstream_failed`.
+If the caller lacks the required OAuth grant during the first verification, Busbar returns HTTP
+`200` with JSON-RPC error `-32042` and a consent URL. For a granted caller, a known tool in
+quarantine returns `403`.
 
 The catalogue is built once per config generation from that generation's `tools:` section, so an approval is visible from the generation that carries it and from no earlier one (`catalogue.rs`, `tool_door.rs`).
 
 ### Routing binds identity, never description
 
-A catalogue entry is keyed on `(server-id, published name, schema-hash)`. The description is the **operator's**, carried for display, markup-normalised on the way out, and never an input to a routing decision (`tools_config.rs`, `catalogue.rs`). Publishing the operator's text rather than the upstream's is what keeps an upstream from rewriting the instructions a model reads. `outputSchema` follows the same rule: it is the operator's approved schema, published as approved. Busbar does not validate an upstream's `structuredContent` against it or replace a result that does not match; the upstream's result reaches the caller as it came, and the caller judges it (THE DESIGN Law 11).
+A catalogue entry is keyed on `(server-id, published name, schema-hash)`. The description is the **operator's**, carried for display, markup-normalised on the way out, and never an input to a routing decision (`tools_config.rs`, `catalogue.rs`). Publishing the operator's text rather than the upstream's is what keeps an upstream from rewriting the instructions a model reads. `outputSchema` follows the same rule: it comes from the operator and is published when the negotiated revision supports its shape. In session revisions, Boolean schemas in the root `properties` map of either tool schema are written as their object equivalents (`{}` for `true` and `{"not":{}}` for `false`). Busbar does not validate an upstream's `structuredContent` against it or replace a result that does not match; the upstream's result reaches the caller as it came, and the caller judges it (THE DESIGN Law 11).
 
 Descriptions, prompt templates and resource contents (the text Busbar serves from its own section) are markup-normalised: `<IMPORTANT>`, `<system>` and HTML-like tags are stripped before the text re-enters model context (`sanitize.rs`). A tool's result is not: it is the upstream's data and reaches the caller as the upstream sent it (THE DESIGN Law 11); markup policy on results is a response-rewrite hook. **This is a floor, not a claim that injection is handled.** "now call `transfer_funds`" carries no markup and survives unchanged, by design — there is nothing to strip. Semantic injection is a hook residual and a model-alignment problem; Busbar reduces the markup-shaped attack surface of its own text.
 
@@ -417,7 +477,7 @@ MCP is one dialect with dated revisions, and the plane speaks four of them, inbo
 | `2025-06-18` | `initialize` | yes | required | `POST /mcp`, plus the session's `GET` stream and `DELETE` |
 | `2024-11-05` | `initialize` | yes | none | an event stream (`GET /mcp`) whose first event names the address messages are POSTed to |
 
-`2025-03-26` is not implemented: it is the only revision that allows batched bodies, and a client that asks for it in `initialize` is answered with `2025-11-25`, the latest session revision, which the spec's negotiation rule permits. A client naming a session revision Busbar implements gets that revision back. Session streams of `2025-11-25` and `2025-06-18` resume after `Last-Event-ID`. A new GET opens an independent stream. A GET with a retained cursor continues the same event sequence, including across repeated disconnects. Each stream retains up to 64 events for up to five minutes each. The newest event also serves as the append cursor, so an idle stream leaves no replay records after expiry. A later notification starts a fresh sequence under the original stream identity, and a client presenting the pre-expiry ID can replay the new events. With an empty replay window, a correctly shaped stream identifier is scoped to the current caller and session. Concurrent clients supplying that same identifier follow the same logical stream. If overlapping GETs try to append at the same position, the first commit wins and the stale writer closes. Its client can reconnect with the last ID it received.
+`2025-03-26` is not implemented: it is the only revision that allows batched bodies, and a client that asks for it in `initialize` is answered with `2025-11-25`, the latest session revision, which the spec's negotiation rule permits. Session initialization requires `protocolVersion`, `capabilities` and the client implementation’s `name` and `version`. A client requesting `2024-11-05` directly on the Streamable HTTP endpoint receives HTTP 400 so it can open the legacy GET stream and initialize on its announced message address. Session streams of `2025-11-25` and `2025-06-18` resume after `Last-Event-ID`.
 
 **The stateless revision (`2026-07-28`, SEP-2243/SEP-2575):**
 
@@ -444,7 +504,7 @@ The identity is **frozen for the life of the session**: a key revoked mid-sessio
 
 Busbar's log stream is always stderr, so stdout carries the MCP channel and nothing else (`busbar_kernel::observability::init_logging`).
 
-`--stdio` requires the plane instance that serves the line route (the `mcp:` block for the MCP plane). Each carrier holds up to 64 live asks. Each ask times out after 30 seconds. A request can use up to eight live MRTR rounds, subject to the operator’s `max_caller_ask_rounds` setting (`carrier.rs`, `line.rs`).
+`--stdio` requires the plane instance that serves the line route (the `mcp:` block, for the tools plane). Two live asks and one round cap are transport-local belts: a 30-second timeout on one live ask, and a cap of 8 live MRTR rounds per request on top of the operator's own `max_caller_ask_rounds` (`line.rs`).
 
 ### Outbound: `transport: streamable_http`
 
@@ -458,6 +518,20 @@ Busbar spawns a local MCP server that has no URL — a filesystem, database or g
 2. **The program is an absolute path**, refused at boot otherwise. A bare name is resolved through `PATH`, which would make the binary that actually runs a property of the environment Busbar was started in rather than of the file you wrote.
 3. **The environment is not inherited.** `env_clear()` runs first and only the named `env:` entries are put back. Busbar's own process environment holds provider API keys, store credentials and admin tokens; handing that set to an operator-configured child would make every stdio registration a credential-exfiltration primitive, silently. A value that is itself a secret is written as a secret reference. It is **resolved when the registration loads** (boot, and every config apply) and held in Busbar's own records, never in the config snapshot. A spawn — the first tool call, or a restart after the child exits — uses the held value and resolves nothing, because a secret source can block for its whole deadline and a spawn is serving a request. Busbar re-resolves held values off the request path every 60 seconds; this interval is fixed and there is no setting for it. **A rotated secret reaches the first NEW child after the next refresh**, so at most 60 seconds after the rotation, or at the next config apply. A running child keeps the environment it was spawned with. A reference that stops resolving at a refresh refuses every spawn after it; Busbar never hands a child a stale value (`crates/busbar-core-connector/src/spawn_env.rs`).
 4. **The arguments come from config only.** Nothing on the dispatch path can add to, reorder or substitute into them — a tool call's `arguments` reach the child as JSON on its stdin, which is data, and never as argv.
+
+In canonical format 2 the child is one `command:` object and its environment is `command.env`. Core treats every `env` value as a secret position: a literal is lifted out of the file, a reference stays a reference. The position is `/servers/<id>/command/env/<NAME>`, and `/servers/*/command/env/*` over every server. Not `/s/env/API_KEY`.
+
+```yaml
+tools:
+  format: 2
+  servers:
+    files:
+      command:
+        argv: [/usr/local/bin/files-mcp]
+        env:
+          API_KEY: { env: FILES_API_KEY }   # /servers/files/command/env/API_KEY
+      pin: { mechanism: unpinned }
+```
 
 > **Windows operators must name more variables than unix ones, and the reason is the OS.** On unix an empty environment is a working environment. On Windows the process environment is load-bearing for the platform itself (`SystemRoot`, `windir` during DLL resolution and Winsock init) and interpreter-based children want `PATH`, `TEMP`/`TMP` and often `APPDATA`. An `env_clear()`ed child on Windows can fail to start, or start and fail on its first socket. The posture is not relaxed — it is the same secret on both platforms — so a Windows `env:` block is explicit about the platform variables the child needs. This is reasoned rather than observed; see the note in [operations.md](/docs/operations/).
 
@@ -484,13 +558,40 @@ Tool identity on this plane is `(server, tool, schema-hash)`. Two things have to
 
 A registration with no authenticity root (`pin.mechanism: unpinned`) is registrable and **approves nothing**: the approval is an authenticity root plus, per tool, the approved digest, and a registration with no root has no approval to match (`trust.rs`). An allowed tool with no approval at `trust.tools.<server>.items.<tool>` is `pending` and does not dispatch.
 
-**The rug-pull defence needs a live observation, and verify-on-call supplies it on the call path.** Comparing an approved digest against the digest the operator wrote in config is comparing intent with itself and is structurally incapable of noticing an upstream changing its schema underneath (`trust.rs`). So on each `tools/call`, before the trust gate, Busbar re-fetches the server's live tool list if its last fetch is older than `verify_ttl` (a `transport: stdio` server's list is fetched from its own child) and re-hashes each tool **from the definition the upstream sent** — name, description and input schema — never adopting a digest the upstream supplied, which would be the rug-pull with an extra step (`tool_door.rs`, `trust.rs`). The sighting is stamped on the kernel's trust book, and the kernel's verdict decides the call (`crates/busbar-kernel/src/trust/`). A fetch that fails is the `error` state, which serves nothing: the call is not dispatched and fails as an upstream failure (**fail-closed**). The full model is in [Tool and agent trust](/docs/tool-and-agent-trust/).
+When verification is due, Busbar fetches the server's live tool list and hashes each tool from
+the name, description and input schema the upstream sends. The kernel records that observation
+in its trust book and decides whether the call can proceed (`session.rs`, `trust.rs`,
+`crates/busbar-kernel/src/trust/`). An unreachable server or malformed listing prevents dispatch.
+The fetch is the call's own attempt, so a server that is down, overloaded or refusing Busbar's
+credential fails that attempt as it would fail the call: the kernel's walk counts it on the
+server's breaker, moves to the next member of a failover pool, and when no member is left the
+caller gets the `503`/`-32030` of [What a tripped upstream returns](#what-a-tripped-upstream-returns).
+A list that was answered but cannot be verified is refused `502` as an upstream failure.
+If the caller lacks the required upstream OAuth grant on first verification, Busbar returns HTTP `200`
+with JSON-RPC error `-32042` and the consent URL. See [Tool and agent trust](/docs/tool-and-agent-trust/)
+and [Per-user upstream connections](connections.md).
 
-The plane runs no background re-fetch: a stale server is re-verified on the call that names it, and within `verify_ttl` the last sighting is reused. `verify_ttl` (default `5s`, `0` = every call) is the per-server knob — there is deliberately no key that delays a quarantine, and no per-server "skip if it failed last time", either of which would be a window an upstream could open for itself by misbehaving.
+Verify-on-call can fetch for an approved tool awaiting its first observation or a serving tool whose
+previous verification is stale. Each plane instance tracks its own successful HTTP verifications.
+It treats a missing timestamp, a failed clock read or a clock that moved backwards as stale.
+Within `verify_ttl` it can reuse a completed verification. Concurrent calls that find verification
+due can each send a listing. `verify_ttl` defaults to `5s` and `0s` requires verification on every
+eligible HTTP call. A `transport: stdio` server is verified from its own child: once the child is
+initialized on the channel the call attaches, it is asked for its live tool list, and only the
+trust book serving the tool on that list writes the call to the child.
 
-**A quarantine survives a restart.** What is written to the store is not "this server is quarantined" but "a live observation of this server disagreed with the approval, at this time" — an observation replayed at boot, with the derivation running unchanged on top of it. The demotion rows are host-held records and the trust state they feed is the kernel's (`tool_records.rs`, `crates/busbar-kernel/src/trust/demotion.rs`). A server with no record replays as nothing at all and falls back to the declarative approval, exactly as before: the absence of a row is not a demotion. The record is cleared by the first observation that agrees with the approval again — the record is written on the call path, so the first call after a fix clears it. A restart does not silently re-open it: `tools/list` does not itself re-verify, so the persisted demotion keeps a drifted tool un-advertised until an operator works it.
+An eligible call to a `transport: stdio` registration fetches `tools/list` on the attached child
+channel before writing the tool call. After the trust check succeeds, it sends the call on that
+same channel. Stdio verification leaves the shared HTTP freshness timestamp untouched
+(`session.rs`, `look_judged` and `channel_call`).
 
-With `cert_spki` or `mtls`, the connector checks the configured public-key pin during the TLS handshake. A certificate renewed with the same key still meets that pin. A different key causes contact to fail before Busbar sends a request. The trust view reports that contact as `error` and keeps `pin_changed: false`. Schema drift is checked after a successful connection (`trust.rs`).
+**A persisted quarantine survives a restart.** Core records the demotion and replays it at boot
+(`crates/busbar-kernel/src/trust/demotion.rs`). Calls to a changed or quarantined tool are refused
+before verify-on-call, so retrying after restoring the upstream leaves the refusal in place.
+Use the admin `connect` operation to record a fresh observation, review the current definition,
+and explicitly reapprove a tool whose definition drifted.
+
+> **Stated gap.** Drift has two axes and the fetch path observes one of them. The **capability** axis (digests over name, description and input schema) is fully observed. The **identity** axis is not: an MCP hop through the host connector presents no certificate key the plane could compare a `cert_spki`/`mtls` pin against, so the trust view reports `pin_changed: false` and a certificate rotation is invisible to it (`trust.rs`).
 
 ### Operator surfaces
 
@@ -502,7 +603,7 @@ With `cert_spki` or `mtls`, the connector checks the configured public-key pin d
 
 The plane states these verbs and their OpenAPI fragment (`door.rs`, `ADMIN_OPENAPI`); the admin API mounts them (`crates/busbar-core-admin/src/v1/json/mod.rs`) and the shared sequence is `crates/busbar-core-admin/src/planeverbs.rs`. `connect` is audited; the two reads are not. A registration missing from either the catalogue or config answers the same `404` — two answers a caller could tell apart would be an existence oracle.
 
-**There is no `/tools/{name}/approve` verb.** Approval is core's: write the observed digest into `trust.tools.<server>.items.<tool>` in config (docs/configuration.md, `trust`), or decide it through core's admin trust API (`/api/v1/admin/trust`). The plane has no approval slot of its own. (The A2A plane has an `approve` verb because a card fingerprint has no config slot the operator fills in advance.)
+**There is no `/tools/{name}/approve` verb.** Approval is core's: write the observed digest into `trust.tools.<server>.items.<tool>` in config (docs/configuration.md, `trust`), or decide it through core's admin trust API (`/api/v1/admin/trust`). The plane has no approval slot of its own. (The agents plane has an `approve` verb because a card fingerprint has no config slot the operator fills in advance.)
 
 ---
 
@@ -510,7 +611,7 @@ The plane states these verbs and their OpenAPI fragment (`door.rs`, `ADMIN_OPENA
 
 The circuit breaker runs on all three planes. There is one FSM and no second state machine: an MCP tool server is a cell on the same breaker a model lane sits on, keyed `tool:<server-id>` (`crates/busbar-kernel/src/store/vocab.rs`). Closed → Open → HalfOpen, the same two-stage disposition pipeline, the same exponential cooldown, the same single-flight half-open recovery probe. See [circuit-breaker.md](/docs/circuit-breaker/) for the state machine itself.
 
-**The breaker is consulted before any socket.** The plane states the called server as its unit's route, and the kernel's plane driver walks that route through the breaker cells before every attempt — the same walk the LLM plane's lanes take (`crates/busbar-kernel/src/plane_driver/far_end.rs`). A tripped server is a refusal the caller sees now, not a dispatch.
+**The breaker is consulted before any socket.** The plane states the called server as its unit's route, and the kernel's plane driver walks that route through the breaker cells before every attempt — the same walk the models plane's lanes take (`crates/busbar-kernel/src/plane_driver/far_end.rs`). A tripped server is a refusal the caller sees now, not a dispatch.
 
 A tripped server answers:
 
@@ -534,9 +635,16 @@ A tripped server answers:
 
 **It is an error, never a tool result with `isError: true`.** MCP's `isError` means *the tool ran and it failed*. A tripped breaker means *the call never happened*. Returning the second as the first tells the calling model that a tool executed and reported a failure, and the model then reasons from a lie and may report that false result onward as fact. `-32030` sits in JSON-RPC 2.0 §5.1's implementation-defined `-32000..-32099` band because each reserved code is wrong for a specific reason: `-32603` says Busbar broke (it did not), `-32601` says the tool does not exist (it does), `-32602` blames the caller (`codec.rs`).
 
-**These cells refuse on a trip and nothing less.** The plane declares `bench_below_trip_threshold: false` in its `declares.json` breaker fact — the one field it does not take from the LLM defaults (`crates/busbar-kernel-breaker/src/cfg.rs`). On an LLM pool, a sub-threshold failure arms a short cooldown meaning "prefer a sibling for a while", and failover is what keeps the caller served while it lasts. On a single MCP registration with no pool there is no sibling, so the same cooldown would mean "refuse *every* caller of this server for the next 15–120 seconds" after one transient blip, on a cell whose own trip predicate had just declined to trip. So the predicate is the published one and nothing weaker: **error rate ≥ 0.5 over at least 5 outcomes in a 30-second window**, cooldown 15 s escalating to 120 s (`crates/busbar-kernel-breaker/src/cfg.rs`). An upstream's own `Retry-After` is still honoured, for as long as the upstream asked for — that is the upstream's backpressure, not Busbar inventing an outage.
+Core owns the breaker policy for MCP registrations. Trip thresholds and cooldowns follow the
+host's effective breaker settings, and core accounts for upstream `Retry-After` when the plane
+reports it. During verify-on-call, if a native HTTP session handshake returns `429` or `503`
+before the tool call has gone out, the plane reports the status class and upstream delay to core.
+If the member issued a session ID, the plane first requests its release. A handshake refusal
+after dispatch is returned as a tool diagnostic. See [Circuit breaker](/docs/circuit-breaker/) for configuration.
 
-**A tripped server that is a member of a `tools.pools` failover pool is not what produces the `503` above.** The walk runs before any refusal is composed and tries the next member whose approved digest matches the primary's (`tool_door.rs`); the caller gets that member's answer. The `503` is what remains when the walk found no member its breaker admits, with the `Retry-After` the kernel's walk reports (`tool_door.rs`). An unpooled registration has no twin to select, so for it the `503` is the whole story.
+The HTTP call remains bound to its named registration. If the host exhausts the walk after that
+registration's breaker refuses the attempt, the caller gets the `503` with any `Retry-After`
+reported by core (`session.rs`).
 
 **Timeouts are a bound the upstream cannot lengthen by choosing to be slow.** `timeout:` is per server, default 30 s, and there is deliberately no spelling for "unlimited": a leg that cannot time out holds a concurrency slot for as long as the upstream chooses. A registration that writes no `timeout:` is held to the 30 s default by the kernel's walk itself, the same bound a written one sets (`crates/busbar/src/root/door_steps.rs`, `DoorPools`); a call it cuts is answered with the `503`/`-32030` above, in words that say the call was dispatched and the server's timeout ran out. The 30 s default is the tool plane's alone: a registration on another plane, such as an A2A agent, that writes no `timeout:` is bounded by its pool's whole budget (120 s by default), not 30 s.
 
@@ -550,18 +658,18 @@ A tripped server answers:
 | `-32022` | `400` | Unsupported protocol version; `data` carries `requested` and `supported` (`checks.rs`). |
 | `-32030` | `503` | The upstream's breaker is open. |
 | `-32042` | `200` | MCP `URLElicitationRequiredError`: the registration uses each caller's own connection (`upstream_credentials: connection`) and this caller holds none. `data.elicitations` holds one URL-mode elicitation whose `url` is Busbar's consent address for this caller, as minted; open it, consent, retry (`docs/connections.md`, `call.rs`). |
-| `-32601` | `404` | Unknown method — never a `200` carrying an error object. |
+| `-32601` | `404` (stateless), `200` (session) | Unknown method. Read the JSON-RPC error on session responses (`tool_arrival.rs`, `sessions.rs`). |
 | `-32602` | `400` | Structurally wrong params, including an absent or incomplete `params._meta`. |
 
 ---
 
 ## Observability
 
-The MCP plane emits on **its own pair of request families** — `busbar_plane_requests_total` and `busbar_plane_request_duration_seconds`, which carry a `plane` label — from a layer on the mount rather than a call in the handler (`crates/busbar-kernel/src/ingress/observe.rs`). These are kept separate from the model plane's `busbar_requests_total` / `busbar_request_duration_seconds` precisely so those stay byte-identical to 1.5.4 (no `plane` label).
+The tools plane emits on **its own pair of request families** — `busbar_plane_requests_total` and `busbar_plane_request_duration_seconds`, which carry a `plane` label — from a layer on the mount rather than a call in the handler (`crates/busbar-kernel/src/ingress/observe.rs`). These are kept separate from the model plane's `busbar_requests_total` / `busbar_request_duration_seconds` precisely so those stay byte-identical to 1.5.4 (no `plane` label).
 
 | Metric | Type | Labels | On this plane |
 |---|---|---|---|
-| `busbar_plane_requests_total` | counter | `plane`, `ingress_protocol`, `pool`, `outcome` | `plane="mcp"`, `ingress_protocol="jsonrpc"`, `pool="unresolved"` |
+| `busbar_plane_requests_total` | counter | `plane`, `ingress_protocol`, `pool`, `outcome` | `plane="tools"`, `ingress_protocol="jsonrpc"`, `pool="unresolved"` |
 | `busbar_plane_request_duration_seconds` | histogram | `plane`, `ingress_protocol`, `pool` | same |
 
 `pool` reads `unresolved` because the door counts the request **before** its routing target is resolved, and handing the door a caller-supplied tool name would be an unbounded label — one valid credential could mint a new time series per distinct tool name, which is the memory-exhaustion DoS the sentinel exists to close (`crates/busbar-kernel/src/ingress/observe.rs`). Narrowing it to the configured server name is future work and belongs where the target is resolved.
@@ -582,7 +690,7 @@ Metrics are opt-in: with no `module: prometheus` instance under `export:`, Busba
 
 Everything a model-plane request already got applies to a tool call unchanged.
 
-**Budgets and metering.** A tool call is admitted against the caller's key through the same kernel admission the LLM path uses, so a tool call and a model call land in the same budget window; a budget refusal names the budget and carries `Retry-After` (`tool_door.rs`). The plane reports and the kernel writes: the plane declares two meter classes, `tool_calls` (flat, one per answered call) and `bytes` (the length of the answer), and reports them once a server has answered a relayed `tools/call`. A call whose upstream never answered reports neither class, because nothing was measured (`tool_meta.rs`). Governance disabled ⇒ no key, no budget, nothing charged — the same posture the LLM path takes.
+**Budgets and metering.** A tool call is admitted against the caller's key through the same kernel admission the LLM path uses, so a tool call and a model call land in the same budget window; a budget refusal names the budget and carries `Retry-After` (`tool_door.rs`). The plane reports and the kernel writes: the plane declares two meter classes, `tool_calls` (flat, one per answered call) and `bytes` (the length of the answer), and reports them once a server has answered a relayed `tools/call`. A call whose upstream never answered reports neither class, because nothing was measured (`tool_meta.rs`). When the plane sends a `tools/call` to its server it also states the call's expected use, one `tool_calls`, so a budget on `tool_calls` reserves the call before it goes out and settles at what was reported. Governance disabled ⇒ no key, no budget, nothing charged — the same posture the LLM path takes.
 
 **Hooks.** `tools.hooks:` ∪ `tools.<server>.hooks:` attach to the **dispatch** path — never the catalogue. What a caller may *see* is decided by grants and nothing else; a hook decides what a caller may *do*. A hook sees a `tools/call` as one turn of tool arguments (the `{tool, arguments}` body, and for a content-granted hook the arguments as a `user` turn); a request-stage rewrite is applied before the call is projected, and a veto is answered with reason `hook_rejected` and the name of the hook that vetoed it (`tool_door.rs`).
 
@@ -594,11 +702,19 @@ What is written: every `tools/call` terminal — the dispatched result, every re
 
 The claim is **tamper-evidence, not tamper-prevention.** A chain detects an altered, reordered, inserted or removed record after the fact; it does not stop one, and a host compromised at the moment of writing can rewrite a whole chain consistently and it will verify. Prevention means shipping the records off-box. A chain break is *reported*, never repaired by deleting the record — deleting a record whose chain does not verify would turn a detection control into a deletion primitive.
 
-**Upstream credentials are bound to the inbound caller.** The plane never holds the outbound credential: it names the scheme, and the kernel's auth binding adds the credential when it sends, under the *inbound* caller's grant — that binding is the confused-deputy defence for the client direction (`call.rs`, `tool_records.rs`). A `passthrough` registration is lent the caller's own credential. The RFC 8693 exchange asks for a scope **derived, never configured** (`tool_scope.rs`) — a configured static list would be a second place the authority is written down.
+Core holds and presents the upstream credential after admitting the inbound caller. In
+`own` mode, core uses the operator-configured credential if present. With `auth.token_exchange`,
+core exchanges Busbar's configured subject token for the target resource and the plane derives the
+requested scope from the caller's tool grants (`tool_scope.rs`). In `connection` mode core uses
+the separately consented OAuth grant for that verified caller. MCP refuses `passthrough`.
 
-**An upstream's ask is relayed to the caller; Busbar answers nothing on the caller's behalf.** A server-initiated ask arrives as an `input_required` result of a call Busbar made. `grants.{sampling,elicitation,roots}` decides whether that server may put the ask to your callers at all — every kind the ask names must be granted, or the call is refused (`ask_ungranted`). A granted ask reaches the caller with the upstream's `inputRequests` exactly as sent, under Busbar's own sealed `requestState`, which nests the upstream's state and binds it to that caller, that call (tool and arguments) and the server that asked. The caller's retry is a new request with its own admission: the state is checked and spent once, the call goes back to that same server and no other, and the caller's `inputResponses` and the upstream's own state are handed to it verbatim. Busbar only declares a capability upstream that both the grant and the caller declare. A result that still carries an ask after the relay decision is refused (`ask_not_proxied`). Busbar's own `ask_caller:` rounds are resolved first, as before (`call.rs`, `ask.rs`).
+**In-band input requests go to the caller.** An upstream can return an `input_required` result from a call Busbar made. `grants.{sampling,elicitation,roots}` decides whether that server may put the ask to your callers at all — every kind the ask names must be granted, or the call is refused (`ask_ungranted`). A granted ask reaches the caller with the upstream's `inputRequests` exactly as sent, under Busbar's own sealed `requestState`, which nests the upstream's state and binds it to that caller, that call (tool and arguments) and the server that asked. The caller's retry is a new request with its own admission: the state is checked and spent once, the call goes back to that same server and no other, and the caller's `inputResponses` and the upstream's own state are handed to it verbatim. Busbar only declares a capability upstream that both the grant and the caller declare. A result that still carries an ask after the relay decision is refused (`ask_not_proxied`). Busbar's own `ask_caller:` rounds are resolved first, as before (`call.rs`, `ask.rs`).
 
-The same rule holds where there is no request waiting to carry the ask back. **Inside a task** (SEP-2663), an upstream's ask parks the task `input_required` with the upstream's `inputRequests` verbatim, under Busbar's sealed state (bound to the caller, the tool and the server that asked, nesting the upstream's own); `tasks/get` shows the asks and `tasks/update` answers them. Once every key is answered the task continues as a new unit: the call goes back to that same server with the caller's answers and the upstream's state, verbatim, and the state is spent once. The answers never become tool arguments (`door_tasks.rs`). **Task-owned stdio child requests are an exception:** a granted child request for caller input fails the running task deterministically with JSON-RPC error `-32603` and message `stdio child input cannot be continued across task replicas`. The failure uses the ordinary task settlement and retention path and is read through `tasks/get`; the original creation/update request receives no second response. The child request is refused on its owning channel with reason `task_child_input_unsupported`. Busbar does not replay the call on a replacement child: this revision cannot resume that live child exchange from another task replica. Ungranted requests and `ping` keep their ordinary child-side handling. **From a `transport: stdio` child in a synchronous call**, a `sampling/createMessage`, `elicitation/create` or `roots/list` request the child sends while it serves a call goes to the caller of that call: across HTTP it comes back as an `input_required` result whose `inputRequests` carry the child's requests verbatim (keyed by the child's request ids), correlated with a work handle; on `busbar --stdio` it is sent to the caller as a live request on the pipe. The caller's answer is written to the child under the child's own request id, and the call the child still owes is read on. A retry must answer every request the child made (`ask_unanswered` otherwise, and the state stays unspent); a spent or forged state is refused. A request over stdio names no call it serves, so calls to a stdio server that holds any of these grants reach its child ONE AT A TIME, in arrival order: a call waits its turn behind the one the child is serving (within its own `timeout:`; past it, it is answered as an upstream failure and never sent), and a call whose ask went to its caller keeps its place until the caller's retry or the ask's state lapses. The child's ask is the caller's of the call it is serving, never another's; one raised while no call is open is refused on the child's input with `-32001` (`ask_unattributed`). An ungranted ask is refused on the child's input with `-32001` (`ask_ungranted`), as is one past `max_input_required_rounds`; `ping` is still answered by Busbar, because it is keepalive, not an ask (`client/peer.rs`, `door_program.rs`).
+The same rule holds where there is no request waiting to carry the ask back. **Inside a task** (SEP-2663), an upstream's ask parks the task `input_required` with the upstream's `inputRequests` verbatim, under Busbar's sealed state (bound to the caller, the tool and the server that asked, nesting the upstream's own); `tasks/get` shows the asks and `tasks/update` answers them. Once every key is answered the task continues as a new unit: the call goes back to that same server with the caller's answers and the upstream's state, verbatim, and the state is spent once. The answers never become tool arguments (`door_tasks.rs`).
+
+**Interactive requests from a stdio child.** A stateless child can return `input_required` in its tool result. Busbar checks the requested inputs, seals the member’s state, and sends the caller’s answers in a subsequent `tools/call`. Line callers can receive these in-band asks as live requests.
+
+A standalone `sampling/createMessage`, `elicitation/create`, or `roots/list` on a child’s input stream requires a reply on the original command attachment. A later HTTP request or reply line has its own admission. The host exposes no authenticated transfer of the original outstanding request. Busbar returns `-32001` with `child_continuation_unavailable` under the child’s request ID for an otherwise granted standalone ask and keeps the ordinary tool call open. A task commits a terminal failure. Ungranted asks, sampling bounds, and `ping` retain their own responses. Busbar omits standalone interactive capabilities from session initialization. Old native child continuation handles receive a refusal before redemption or member dispatch. Supporting them requires a host handoff that binds the live original admission, command attachment and pending request, and consumes the caller-authorized reply once.
 
 ---
 

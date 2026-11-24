@@ -12,13 +12,18 @@ test('ordinary upstream MRTR accepts known and extra answers equivalently and re
   const closed = once(child, 'close');
   try {
     const lines = createInterface({ input: child.stdout });
-    const [ready] = await Promise.race([
-      once(lines, 'line', { signal: AbortSignal.timeout(3000) }),
-      closed.then(([code]) => { throw new Error(`upstream exited during startup (${code})`); }),
-    ]);
-    const match = /^diagnostic upstream listening on 127\.0\.0\.1:([1-9]\d*)$/.exec(ready);
-    assert.ok(match, `unexpected upstream readiness line: ${ready}`);
-    const port = Number(match[1]);
+    const signal = AbortSignal.timeout(3000);
+    let welcome;
+    try {
+      [welcome] = await Promise.race([
+        once(lines, 'line', { signal }),
+        closed.then(() => { throw new Error('upstream exited before binding'); }),
+      ]);
+    } finally {
+      lines.close();
+    }
+    const port = /^diagnostic upstream listening on 127\.0\.0\.1:(\d+)$/.exec(welcome)?.[1];
+    assert.ok(port && Number(port) > 0, 'child reported its bound listener');
     let id = 0;
     async function call(responses, name = 'input_required_result_elicitation') {
       const body = { jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: {},

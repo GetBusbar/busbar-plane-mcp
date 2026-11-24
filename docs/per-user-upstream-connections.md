@@ -1,6 +1,6 @@
-# Historical design for per-user upstream connections
+# Per-user upstream connections: owner boundary and missing dispatch contract
 
-This note describes the plugin and SDK contract at revisions `141a42610a` and `f0f8155028`. Busbar now supports per-user upstream OAuth connections on HTTPS registrations through `upstream_credentials: connection`. MCP Apps support and its resource permissions are documented separately. For current configuration and behavior, see [upstream connections](connections.md) and [MCP Apps](../README.md#mcp-apps-gateway).
+Status: **not implemented**. This records the result of the plugin-only seam qualification against MCP owner `141a42610abec3ea0c5f82cc4bf3f805f6ca4737` and its SDK pin `f0f8155028d63b5cd72125cf679aff1912fcca61`. No core, SDK, authentication plugin or transport changes accompany it. The small regression additions protect current refusals and conversation isolation; they do not implement delegated authorization.
 
 ## The user-visible distinction
 
@@ -16,11 +16,11 @@ Owner-local source references:
 
 | Existing behavior | Source | Consequence |
 | --- | --- | --- |
-| Operator subject token and explicit resource audience | `plane-mcp/src/tools_config.rs`, `TokenExchangeCfg`, `McpServerDefCfg::aud` | Scope reduction is implemented; caller identity selection is not. |
-| Server + caller session key | `plane-mcp/src/tool_sessions.rs`, `upstream_key`, `UpstreamTable` | A session is not shared across Bob and Joe. Session identity is not proof of credential identity. |
-| Discovery cache key `(generation, server)` | `plane-mcp/src/plane_door_impl.rs`, `ListKey`, `list_key` | Correct for the current shared upstream account. Changing it alone would create user-labelled copies of the same account's catalogue. |
-| Governed request handoff | `plane-mcp/src/plane_door_impl.rs`, `send_to_member`, `Pending::far` | Main calls go through the selected kernel attempt; the kernel applies its credential binding. |
-| Explicit passthrough refusal | `plane-mcp/src/tools_config.rs`, `refuse_passthrough`, `refuse_section_passthrough` | Keep this refusal. It must not become the implementation of delegated authorization. |
+| Operator subject token and explicit resource audience | `plane-tools/src/tools_config.rs`, `TokenExchangeCfg`, `McpServerDefCfg::aud` | Scope reduction is implemented; caller identity selection is not. |
+| Server + caller session key | `plane-tools/src/tool_sessions.rs`, `upstream_key`, `UpstreamTable` | A session is not shared across Bob and Joe. Session identity is not proof of credential identity. |
+| Discovery cache key `(generation, server)` | `plane-tools/src/plane_door_impl.rs`, `ListKey`, `list_key` | Correct for the current shared upstream account. Changing it alone would create user-labelled copies of the same account's catalogue. |
+| Governed request handoff | `plane-tools/src/plane_door_impl.rs`, `send_to_member`, `Pending::far` | Main calls go through the selected kernel attempt; the kernel applies its credential binding. |
+| Explicit passthrough refusal | `plane-tools/src/tools_config.rs`, `refuse_passthrough`, `refuse_section_passthrough` | Keep this refusal. It must not become the implementation of delegated authorization. |
 
 SDK/host evidence below is read-only, confirmed at the pinned SDK revision; it is not permission to edit those files:
 

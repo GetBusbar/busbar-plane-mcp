@@ -1,14 +1,13 @@
 # Tool and agent trust: verify-on-call
 
-Busbar's core promise is to control what an AI can do **before** it acts. For the two planes that
-front remote capabilities — MCP tool servers (`tools:`) and A2A agents (`agents:`) — that promise is
-kept by **verify-on-call**: every `tools/call` and every agent delegation re-verifies the upstream's
-advertised definition against the fingerprint you approved, live, within seconds, *before* the call
-is dispatched. A tool or agent whose definition changed is refused, not called.
+MCP tool calls and A2A agent delegations must pass **verify-on-call** before dispatch. Busbar
+compares the upstream's advertised definition with the fingerprint you approved, using a fresh
+observation or fetching the definition when verification is due. Busbar refuses dispatch when
+tool or agent drift is detected.
 
 This page is the operator's reference for that model: what a fingerprint is, how verify-on-call
-bounds staleness with `verify_ttl` and coalesces load with single-flight, why it fails closed, the
-one honest limit of any proxy, and the single knob you have over it.
+bounds staleness, how concurrent verification affects upstream load, and which trust states
+require operator action.
 
 Cross-references: [MCP](/docs/mcp/) (the tool plane) · [A2A](/docs/a2a/) (the agent plane) ·
 [Configuration](/docs/configuration/) (field reference) · [Diagnostics](/docs/diagnostics/).
@@ -49,7 +48,7 @@ in one fingerprint:
 
 - **MCP** hashes name + description + input schema into one per-tool `sha256:` digest over a
   canonical rendering, so re-ordering a schema's keys is not drift but changing one character of a
-  description is (the MCP plane plugin, `busbar-plane-mcp`: `trust.rs`, `tool_digest`).
+  description is (the tools plane plugin, `busbar-plane-tools`: `trust.rs`, `tool_digest`).
 - **A2A** pins the card: a signed card is verified against the operator's out-of-band issuer key,
   or a transport-pinned mechanism (`cert_spki`, `mtls`) checks the key the serving hop presented, as
   the connector observed it; either way the card document's fingerprint is what is approved
@@ -70,13 +69,12 @@ Verify-on-call re-compares it on every call.
 
 ## Verify-on-call, bounded by `verify_ttl`
 
-On the request path — a `tools/call`, or an agent delegation — before the fingerprint comparison that
-decides whether the call goes out, Busbar checks the age of the upstream's last observation:
+Before dispatching an eligible `tools/call` to an HTTP upstream or an A2A delegation,
+Busbar checks the age of the upstream's last observation:
 
 - **Fresh** (`now - fetched_at < verify_ttl`): reuse the snapshot, compare, dispatch.
-- **Stale** (`now - fetched_at >= verify_ttl`): re-fetch the upstream's advertised surface — an MCP
-  `tools/list`, an A2A signed card — re-hash it, publish it under an atomic generation bump, then
-  compare against what you approved.
+- **Stale** (`now - fetched_at >= verify_ttl`): re-fetch the upstream's advertised surface, re-hash
+  it, and compare against what you approved. MCP sends `tools/list` and A2A fetches the agent card.
 
 `verify_ttl` is the **longest an observation may be reused** on the request path. It defaults to
 **5 seconds** on both planes. The intrinsic verify→dispatch race is already milliseconds to seconds,
@@ -96,15 +94,21 @@ The config keys:
 (The two keys keep their plane-native spellings; the admin API projects both under one view field, so
 the concept is one across the planes.)
 
-### Single-flight coalescing
+### Concurrent verification
 
-On the A2A plane, when many delegations hit a stale card at the same instant, exactly **one** look
+On the agents plane, when many delegations hit a stale card at the same instant, exactly **one** look
 runs per agent and every other caller waits for its verdict rather than fetching again; a look
 abandoned before it lands releases its waiters to look again (`busbar-plane-a2a`: `agent_door.rs`,
 `verify_agent_on_call`). Upstream load is then held to about one card fetch per `reverify_ttl` per
 agent regardless of caller count.
 
-The MCP plane also shares an in-flight `tools/list` fetch among concurrent calls to the same server and catalogue generation. The fetch lease is bounded by the server's `timeout:`; callers join the result instead of issuing a fetch each. `verify_ttl: 0s` still shares concurrent in-flight work. This is process-local coordination, not one fetch across the fleet. A failed verification does not authorize dispatch.
+Concurrent MCP calls that find an HTTP registration due for verification can each issue their
+own `tools/list`. A successful verification can satisfy later calls within `verify_ttl` in the
+same plane instance.
+
+An eligible call to a `transport: stdio` registration lists tools on the attached child channel
+before dispatch. The successful call continues on that channel. The listing leaves the shared
+HTTP freshness timestamp untouched.
 
 A clock that moved backwards, or a clock read that fails, is treated as stale, never as fresh, so a
 corrected or tampered clock cannot make an observation permanently fresh
@@ -116,17 +120,22 @@ An upstream's own `notifications/tools/list_changed` is attacker-controlled in b
 content. Busbar reads its *timing* only: an accepted, rate-limited notification marks the server's
 snapshot stale so the **next** call re-verifies against the authoritative `tools/list`. The
 notification's body is never read, and the notification can never itself install, approve or
-promote anything (`busbar-plane-mcp`: `client/peer.rs`, `NotificationEffect`).
+promote anything (`busbar-plane-tools`: `client/peer.rs`, `NotificationEffect`).
 
 ---
 
 ## Fail-closed
 
-If the re-verification fetch fails — the upstream is unreachable or unverifiable — the call is
-**refused**, not served against a snapshot older than `verify_ttl`. An unreachable upstream at verify
-derives the trust state `Error`, which serves nothing. A fingerprint that
-moved derives a quarantine, and the call is refused before dispatch. In
-both cases the refusal is the signal, and the upstream's tool call never reaches the wire.
+An unreachable upstream or malformed verification response prevents dispatch. Detected
+fingerprint drift quarantines the tool and blocks dispatch. If the caller lacks the upstream OAuth
+grant on MCP's first verification, the response carries the consent URL in JSON-RPC
+error `-32042` with HTTP `200`. See [Per-user upstream connections](connections.md).
+
+The fetch is the call's own attempt. An upstream that is down, overloaded or refusing Busbar's
+credential fails that attempt exactly as it would fail the call: the breaker counts it, a failover
+pool moves to its next member, and a walk with no member left answers `503` with `-32030` (see
+[What a tripped upstream returns](/docs/mcp/#what-a-tripped-upstream-returns)). A tool list that was
+answered but cannot be verified is refused `502`.
 
 This is the same fail-closed floor a first-ever call takes: a server nobody has verified is verified
 before it can serve, not served on trust.
@@ -143,10 +152,12 @@ front of it, Busbar included.
 That residual risk is bounded by per-backend credential scoping, egress/SSRF policy (where a call
 may go), and the audit chain (what happened). The credential choices differ by plane:
 
-- **MCP:** `token_exchange:` obtains a target-scoped token narrowed to the caller's tool grants;
-  `upstream_credentials: connection` uses that caller's separately consented upstream OAuth
-  connection. With neither configured, no upstream credential is sent. Connection mode requires
-  HTTPS and host connection services, excludes stdio, and cannot be combined with token exchange.
+- **MCP:** In `own` mode, core uses the operator-configured upstream credential, when present.
+  With `auth.token_exchange`, core exchanges Busbar's configured subject token for a target-scoped
+  token narrowed to the caller's tool grants. `auth.connection` selects per-caller mode when
+  `upstream_credentials` is omitted and uses the caller's separately consented upstream OAuth
+  grant. This mode requires HTTPS and host connection services. Core accepts one auth form per
+  upstream binding.
 - **A2A:** `upstream_credentials: own` uses the operator-configured `upstream_credential:` for the
   target agent, leased for the hop. Without that configuration, the hop carries no credential.
 
@@ -168,11 +179,11 @@ A2A has one more key, `recovery_backoff:`, which works in the other direction: a
 observed, a clean answer is disbelieved for that long before the agent is trusted again. It can only
 keep an agent refused longer, never serve one sooner.
 
-- **`0`** is strict-live: re-verify on every call (bursts still coalesce into one fetch).
-- **The `5s` default** bounds drift-serving to a few seconds while single-flight keeps upstream load
-  flat.
+- **`0s`** makes every eligible request verify live. A2A still coalesces concurrent card fetches.
+- **The `5s` default** gives each plane instance up to five seconds to reuse a successful
+  HTTP verification. Concurrent MCP calls can each fetch when that observation expires.
 - **A larger value is an explicit security downgrade.** It widens the window in which a rug-pulled
-  tool can be dispatched before the next call re-verifies. the first-boot migration carries an old
+  tool can be dispatched before the next call re-verifies. The first-boot migration carries an old
   MCP `refresh_ttl:` value over to `verify_ttl:` unchanged and warns loudly that its meaning changed
   from a background cadence (old default `6h`) to a request-path staleness bound — a `6h` value that
   was a fine sweep cadence is a six-hour drift-serving window as a `verify_ttl`.
@@ -181,6 +192,5 @@ keep an agent refused longer, never serve one sooner.
 
 ## In one sentence
 
-> Every tool call and agent delegation is verified against the definition you approved — live, within
-> seconds — before it runs. A tool or agent that changed is refused, not called. Your model only ever
-> sees the definitions you approved.
+> MCP grants can expose pending tools in `tools/list`, and every tool call and agent delegation
+> requires approval to dispatch.

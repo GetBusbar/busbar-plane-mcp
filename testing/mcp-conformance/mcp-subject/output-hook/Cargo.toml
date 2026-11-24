@@ -1,0 +1,10 @@
+# Only linked in the staged conformance distribution.
+[package]
+name = "mcp-output-witness"
+version = "1.6.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+busbar-plugin-abi = { path = "../../../crates/busbar-plugin-abi" }
+busbar-contract = { path = "../../../crates/busbar-contract" }

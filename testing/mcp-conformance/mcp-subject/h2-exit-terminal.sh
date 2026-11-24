@@ -3,10 +3,7 @@
 # Copyright (C) 2026 Busbar Inc and contributors
 #
 # Gating scenario `mcp.rig|h2-exit-terminal` -- H2 (BUSBAR-1.6.0.md THE DESIGN, §1 step "exit") for the MCP
-# plane. Proves the exit path settles EXACTLY ONCE per unit and never double-posts: two served
-# `tools/call` requests give exactly two usage-request deltas and exactly two new admin audit rows
-# -- never zero (a step skipped), never more than two (a double post), never one (a settle merged
-# across units).
+# plane. Read this call's usage and audit settlement before sending the next call.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=h2-lib.sh
@@ -22,31 +19,19 @@ H2_GROUPS_YAML="groups:
 
 h2_boot "$WORK" "$H2_GROUPS_YAML" || { echo "FAIL	boot failed, see $WORK/busbar.log" ; exit 1; }
 
-failures=0
-detail=""
+previous_id=""
+for label in exit-1 exit-2; do
+  read -r kid bound <<<"$(h2_mint h2-oracle)"
+  [ -n "$kid" ] && [ -n "$bound" ] && [ "$kid" != "$previous_id" ] || h2_verdict FAIL "$label mint failed"
+  previous_id="$kid"
+  seq="$(h2_audit_max_seq)" || h2_verdict FAIL "$label audit baseline unavailable"
+  requests="$(h2_usage_field "$kid" requests)" || h2_verdict FAIL "$label usage baseline unavailable"
 
-read -r kid tok <<<"$(h2_mint h2-oracle)"
-[ -n "$tok" ] || { h2_verdict FAIL "mint failed"; exit 1; }
-bound="$(h2_bind "$tok")"
-
-seq_before="$(h2_audit_max_seq)"
-req_before="$(h2_usage_field "$kid" requests)" && [[ "$req_before" =~ ^[0-9]+$ ]] ||
-  h2_verdict FAIL "could not read the initial usage request count"
-
-read -r s1 _ <<<"$(h2_call "$bound" "exit-1")"
-read -r s2 _ <<<"$(h2_call "$bound" "exit-2")"
-[ "$s1" = "200" ] && [ "$s2" = "200" ] || { failures=$((failures+1)); detail="${detail}call statuses: ${s1} ${s2} (want 200 200); "; }
-
-req_after="$(h2_usage_field "$kid" requests)" && [[ "$req_after" =~ ^[0-9]+$ ]] ||
-  h2_verdict FAIL "could not read the final usage request count"
-req_delta="$((req_after - req_before))"
-[ "$req_delta" -eq 2 ] || { failures=$((failures+1)); detail="${detail}usage_requests_delta=${req_delta}(want exactly 2 for two calls -- no double-post, no drop); "; }
-
-audit_rows="$(h2_audit_rows_since "$seq_before" "mcp_tool.call" "mcp_tool:probe_ping")"
-[ "$audit_rows" -eq 2 ] || { failures=$((failures+1)); detail="${detail}new mcp_tool.call audit rows=${audit_rows}(want exactly 2, one settle per unit); "; }
-
-if [ "$failures" -eq 0 ]; then
-  h2_verdict PASS "two served tools/call units settle to exactly two usage deltas and exactly two audit rows -- one terminal per unit, never doubled"
-else
-  h2_verdict FAIL "$detail"
-fi
+  h2_served "$bound" "$label" || h2_verdict FAIL "$label did not return its ping"
+  after="$(h2_usage_field "$kid" requests)" || h2_verdict FAIL "$label usage unavailable"
+  [ "$after" -eq "$((requests + 1))" ] || h2_verdict FAIL "$label expected one request on its key"
+  rows="$(h2_audit_rows_since "$seq" "mcp_tool.call" "mcp_tool:probe_ping" "$kid")" \
+    || h2_verdict FAIL "$label audit read failed or settlement belonged to another principal"
+  [ "$rows" = 1 ] || h2_verdict FAIL "$label observed $rows applied audit rows, expected one"
+done
+h2_verdict PASS "each served call added one request and one applied audit row for its own key"

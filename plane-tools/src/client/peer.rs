@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! WHAT AN UPSTREAM SENDS BUSBAR UNASKED: every line a child writes (or an event stream carries)
+//! classified, so a response is never confused with a notification or the server's own request.
+//!
+//! | class | what busbar does |
+//! |---|---|
+//! | the correlated response | returned to the caller; the exchange ends |
+//! | a notification busbar knows | the effect in [`NotificationEffect`], then keep reading |
+//! | a notification busbar does not know | dropped, then keep reading, never adopted |
+//! | `ping` | answered, then keep reading |
+//! | a granted standalone ask | the transport checks its bounds and ability to deliver a reply |
+//! | an ungranted authority ask | refused (`ask_ungranted`), then keep reading |
+//! | a request busbar does not know | answered `-32601`, then keep reading |
+//!
+//! Notification payloads are never read for a routing or trust decision.
+
+use std::borrow::Cow;
+
+use crate::codec::wire_json::{text, valid};
+use crate::codec::CODE_METHOD_NOT_FOUND;
+use crate::ir::AskKind as ServerAsk;
+use crate::raw::Raw;
+use crate::tools_config::ServerRequestGrants;
+use busbar_contract::jsonrpc::{error_bytes, result_bytes};
+use busbar_contract::spans;
+
+/// The code an authority ask busbar will not relay is refused with: a policy answer, not `-32601`.
+const ASK_REFUSED: i64 = -32001;
+
+/// ONE MESSAGE A CHILD SENT, classified. A response is not an arm: [`classify`] answers `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerMessage<'a> {
+    /// A notification busbar recognises. No reply, ever.
+    Notification(ServerNotification),
+    /// A notification busbar does not recognise. Still no reply.
+    UnknownNotification(Cow<'a, str>),
+    /// A request busbar recognises. MUST be answered.
+    Request {
+        /// The request's JSON-RPC id, echoed on the reply.
+        id: Raw,
+        /// Which of the four requests it is.
+        verb: ServerRequestVerb,
+    },
+    /// A request busbar does not recognise. MUST STILL BE ANSWERED, with `-32601`. Dropping it
+    /// leaves the child blocked on a reply that never comes.
+    UnknownRequest {
+        /// The request's JSON-RPC id, echoed on the `-32601` reply.
+        id: Raw,
+        /// The method name as the peer sent it.
+        method: Cow<'a, str>,
+    },
+}
+
+/// THE NINE NOTIFICATIONS A SERVER MAY SEND, closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerNotification {
+    /// The peer withdrew a request it had sent busbar.
+    Cancelled,
+    /// A log record. RFC 5424 severity in `params.level`.
+    Message,
+    /// Progress on a call busbar has in flight.
+    Progress,
+    /// The peer's prompt list changed.
+    PromptsListChanged,
+    /// The peer's resource list changed.
+    ResourcesListChanged,
+    /// One resource's contents changed. Distinct from `ResourcesListChanged`: the LIST is the same
+    /// and one member of it moved.
+    ResourcesUpdated,
+    /// The peer accepted a `subscriptions/listen` busbar sent.
+    SubscriptionsAcknowledged,
+    /// A task busbar created moved.
+    Tasks,
+    /// The peer's tool list changed.
+    ToolsListChanged,
+}
+
+/// THE FOUR REQUESTS A SERVER MAY SEND, closed. Three of them are authority asks; one is a ping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerRequestVerb {
+    /// Liveness. The only one that is not gated — see the module header.
+    Ping,
+    /// `roots/list`: disclose the caller's filesystem roots, if it answers.
+    RootsList,
+    /// `sampling/createMessage`: an LLM completion, which the caller runs if it answers.
+    SamplingCreateMessage,
+    /// `elicitation/create`: solicit user input.
+    ElicitationCreate,
+}
+
+impl ServerRequestVerb {
+    /// The grant this request asks to spend, or `None` for the one that spends nothing.
+    pub fn ask(self) -> Option<ServerAsk> {
+        match self {
+            ServerRequestVerb::Ping => None,
+            ServerRequestVerb::RootsList => Some(ServerAsk::Roots),
+            ServerRequestVerb::SamplingCreateMessage => Some(ServerAsk::Sampling),
+            ServerRequestVerb::ElicitationCreate => Some(ServerAsk::Elicitation),
+        }
+    }
+}
+
+/// WHAT BUSBAR DOES about a notification it recognises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationEffect {
+    /// Bring a `tools/list` re-pull forward. The notification's contents are not read.
+    BringRefreshForward,
+    /// `notifications/resources/updated`: relay `params.uri` to the subscriptions watching it.
+    RelayResourceUpdate,
+    /// Relay to the caller's progress channel, if this dispatch has one.
+    RelayProgress,
+    /// Record it at the mapped log level and nothing else.
+    Log,
+}
+
+impl ServerNotification {
+    /// The effect, exhaustive and with no wildcard.
+    pub fn effect(self) -> NotificationEffect {
+        match self {
+            ServerNotification::ToolsListChanged
+            | ServerNotification::PromptsListChanged
+            | ServerNotification::ResourcesListChanged => NotificationEffect::BringRefreshForward,
+            ServerNotification::ResourcesUpdated => NotificationEffect::RelayResourceUpdate,
+            ServerNotification::Progress => NotificationEffect::RelayProgress,
+
+            ServerNotification::Cancelled
+            | ServerNotification::Message
+            | ServerNotification::SubscriptionsAcknowledged
+            | ServerNotification::Tasks => NotificationEffect::Log,
+        }
+    }
+}
+
+/// CLASSIFY one line a child wrote. `None`: a response, or not a JSON-RPC message at all.
+///
+/// A known notification method is a notification whatever `id` holds; anything else is a request
+/// exactly when the `id` MEMBER is present (a `null` id is still a request, and is answered). The
+/// line is read where it lies (the last of a duplicate member counts); the id it carries is kept as
+/// the bytes it is written as.
+pub fn classify(line: &[u8]) -> Option<ServerMessage<'_>> {
+    if !valid(line) {
+        return None;
+    }
+    let (mut method, mut id, mut answered) = (None, None, false);
+    spans::scan(line, 0, |m| {
+        if m.is("method") {
+            method = Some(m.value());
+        } else if m.is("id") {
+            id = Some(m.value());
+        } else if m.is("result") || m.is("error") {
+            answered = true;
+        }
+    })?;
+    if answered {
+        return None;
+    }
+    let method = text(line, method?)?;
+    if let Some(n) = notification_of(&method) {
+        return Some(ServerMessage::Notification(n));
+    }
+    let Some(id) = id else {
+        return Some(ServerMessage::UnknownNotification(method));
+    };
+    let id = crate::codec::wire_json::raw_at(line, id)?;
+    Some(match request_of(&method) {
+        Some(verb) => ServerMessage::Request { id, verb },
+        None => ServerMessage::UnknownRequest { id, method },
+    })
+}
+
+fn notification_of(method: &str) -> Option<ServerNotification> {
+    Some(match method {
+        "notifications/cancelled" => ServerNotification::Cancelled,
+        "notifications/message" => ServerNotification::Message,
+        "notifications/progress" => ServerNotification::Progress,
+        "notifications/prompts/list_changed" => ServerNotification::PromptsListChanged,
+        "notifications/resources/list_changed" => ServerNotification::ResourcesListChanged,
+        "notifications/resources/updated" => ServerNotification::ResourcesUpdated,
+        "notifications/subscriptions/acknowledged" => ServerNotification::SubscriptionsAcknowledged,
+        "notifications/tasks" => ServerNotification::Tasks,
+        "notifications/tools/list_changed" => ServerNotification::ToolsListChanged,
+        _ => return None,
+    })
+}
+
+fn request_of(method: &str) -> Option<ServerRequestVerb> {
+    Some(match method {
+        "ping" => ServerRequestVerb::Ping,
+        crate::tools_config::ASK_ROOTS => ServerRequestVerb::RootsList,
+        crate::tools_config::ASK_SAMPLING => ServerRequestVerb::SamplingCreateMessage,
+        crate::tools_config::ASK_ELICITATION => ServerRequestVerb::ElicitationCreate,
+        _ => return None,
+    })
+}
+
+/// THE REPLY BUSBAR WRITES BACK to a child's request: `ping`'s empty result, or an ungranted ask's
+/// refusal, as the bytes written to the child. A granted ask is left to the transport for its
+/// bounds and delivery decision. The next request observes the current grants.
+pub fn answer(
+    id: &Raw,
+    verb: ServerRequestVerb,
+    grants: &ServerRequestGrants,
+    server: &str,
+) -> Option<Vec<u8>> {
+    let Some(ask) = verb.ask() else {
+        return Some(result_bytes(id.as_bytes(), b"{}"));
+    };
+    if grants.allows(ask) {
+        return None;
+    }
+    let kind = ask.key();
+    let message: String = crate::cold::fmt(format_args!(
+        "server `{server}` asked for `{kind}` and its registry entry carries no `{kind}` \
+         grant, so the ask is not relayed to busbar's caller. Set \
+         `tools.{server}.grants.{kind}: true` if the operator intends this server to put \
+         that ask to its callers."
+    ));
+    Some(refused(id, "ask_ungranted", &message))
+}
+
+/// The refusal's `data`: the audit reason word.
+#[derive(serde::Serialize)]
+struct Reason<'a> {
+    reason: &'a str,
+}
+
+/// A REFUSAL of an ask of the child's own, as the bytes written to the child: `-32001`, `message`,
+/// and the audit reason word in `data`.
+pub fn refused(id: &Raw, reason: &str, message: &str) -> Vec<u8> {
+    let data = crate::codec::json(&Reason { reason });
+    error_bytes(id.as_bytes(), ASK_REFUSED, message, Some(&data))
+}
+
+/// The `-32601` a child gets for a request busbar does not implement, as the bytes written to the
+/// child: answered, never dropped (a dropped request is a child blocked on a reply forever).
+pub fn method_not_found(id: &Raw, method: &str) -> Vec<u8> {
+    let message: String = crate::cold::fmt(format_args!(
+        "busbar's MCP client leg does not implement `{method}`; it answers `ping` and gates \
+         `roots/list`, `sampling/createMessage` and `elicitation/create` on the operator's \
+         per-server grants."
+    ));
+    error_bytes(id.as_bytes(), CODE_METHOD_NOT_FOUND, &message, None)
+}
+
+#[cfg(test)]
+#[path = "tests/peer_tests.rs"]
+mod peer_tests;

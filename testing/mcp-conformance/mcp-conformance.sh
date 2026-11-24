@@ -25,9 +25,8 @@
 #   renders as the same green tick as a leg that judged busbar and passed. So `NOT ARMED, SO NOT
 #   RUN` is now a RED STATE — see `require_armed`.
 #
-#   The ARMED GUARD survives underneath: once armed, a run that produces fewer than the revision's
-#   FULL required scenario set is a hard failure. Set equality, never a floor — a floor of 30 is
-#   satisfied by any 30 of 37, which is precisely the defect the rule exists to prevent.
+#   The ARMED GUARD requires results for every scenario the revision scores.
+#   Additional results are allowed when the pin lists them as unscored.
 #
 # MODES
 #   --official-control   the official suite against a PINNED third-party SDK, in server mode
@@ -173,50 +172,24 @@ BANNER
   exit 1
 }
 
-# Every scenario the pinned suite says REVISION requires of a server. This is the SET the runs below
-# are compared against: "the suite exited 0" is satisfied by a suite that ran nothing.
-required_server_scenarios() {
-  node "$MCP_OFFICIAL_CLI" list --server --requirements "$REVISION" 2>/dev/null \
-    | awk '/^Server scenarios/{f=1;next} /^[A-Za-z]/{f=0} f && /^  - /{sub(/^  - /,""); sub(/ .*$/,""); print}'
+# The requirements listing distinguishes the scored server scenarios from
+# supplemental scenarios the pinned judge may run without scoring.
+official_server_roster() {
+  local dir="$1" label="$2"
+  node "$MCP_OFFICIAL_CLI" list --server --requirements "$REVISION" \
+    > "$dir/required.stdout" 2> "$dir/required.stderr" \
+    || die "$label: could not list server scenarios for $REVISION"
+  python3 "$DEFAULT_BATTERY_DIR/scripts/official-suite-evidence.py" list-server \
+    "$dir/required.stdout" "$REVISION" --requirements "$dir/required.scenarios" "$dir/unscored.scenarios" \
+    || die "$label: could not read server scenarios for $REVISION"
+  [ -s "$dir/required.scenarios" ] || die "$label: the pinned suite listed no required server scenarios for $REVISION"
 }
 
-# The scenarios a run actually EXECUTED, read off the results directory the suite writes. A run that
-# reports success having produced no scenario directory executed nothing, and this is the only place
-# that distinction is visible.
-executed_scenarios() {
-  local dir="$1"
-  [ -d "$dir" ] || return 0
-  # The suite names each directory `server-<scenario>-<ISO-8601 stamp>`. The stamp is stripped by
-  # its EXACT shape rather than by a loose character class: a class of `[0-9T:.Z-]` is greedy and
-  # would eat the numeric tail of a scenario named `sep-2164`, silently reporting a scenario that
-  # ran as one that did not — which turns this anti-vacuity check into a source of false reds.
-  find "$dir" -maxdepth 1 -type d -name 'server-*' -print 2>/dev/null \
-    | sed -E -e 's|.*/server-||' \
-             -e 's/-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z$//' \
-    | sort -u
-}
-
-# THE ANTI-VACUITY ASSERTION. Two halves, and both are needed:
-#   (1) a FLOOR, so a run that produced nothing cannot pass;
-#   (2) SET EQUALITY against what the revision requires, so a run that quietly stopped covering half
-#       the surface cannot pass either. A floor alone is satisfied by any 30 of 37.
+# Require every scored identity and reject any unexplained result identity.
 assert_covered() {
   local dir="$1" label="$2"
-  local req exe
-  local missing count
-  req=$(required_server_scenarios)
-  [ -n "$req" ] || die "$label: the pinned suite listed NO required server scenarios for $REVISION. \
-The pin, the revision name, or the suite's own list command is wrong — believing a verdict computed \
-against an empty requirement set is how a gate passes without executing."
-  count=$(printf '%s\n' "$req" | grep -c . || true)
-  exe=$(executed_scenarios "$dir")
-  [ -n "$exe" ] || die "$label: the run reported a verdict but produced NO scenario results in \
-$dir. Exit code 0 from a suite that executed nothing is a false green."
-  missing=$(comm -23 <(printf '%s\n' "$req" | sort -u) <(printf '%s\n' "$exe") || true)
-  [ -z "$missing" ] || die "$label: $REVISION requires scenarios that this run never executed:
-$missing
-A verdict that skipped part of the required set is not a verdict about that set."
-  say "  ok: $count required scenarios, all executed"
+  python3 "$DEFAULT_BATTERY_DIR/scripts/official-suite-evidence.py" cover-server \
+    "$dir" "$dir/required.scenarios" "$dir/unscored.scenarios" "$label" || exit 1
 }
 
 # THE BASELINE IS EVIDENCE, NOT A SWITCH (item 534). `--expected-failures` turns named failures
@@ -228,10 +201,12 @@ A verdict that skipped part of the required set is not a verdict about that set.
 #     server:
 #       - tools-call-error:some-check   # reason: <why this is accepted, and where it is tracked>
 assert_baseline() {
-  local file="$1"
-  python3 - "$file" "$(required_server_scenarios)" <<'PY' || exit 1
+  local file="$1" roster="$2"
+  python3 - "$file" "$roster" <<'PY' || exit 1
 import re, sys
-path, required = sys.argv[1], set(filter(None, sys.argv[2].split("\n")))
+path, roster = sys.argv[1:]
+with open(roster, encoding="utf-8") as source:
+    required = set(source.read().splitlines())
 if not required:
     raise SystemExit(f"FAIL: baseline {path}: the required scenario set is empty; nothing to check it against.")
 entries, errs, section = [], [], None
@@ -268,12 +243,12 @@ PY
 # exit code: every required scenario the baseline does not name must have a checks.json with no
 # FAILURE check in it.
 assert_passed() {
-  local dir="$1" label="$2" bl="${3:-}" required
-  required=$(required_server_scenarios) || die "$label: could not read the pinned scenario set"
-  [ -n "$required" ] || die "$label: the pinned required scenario set is empty"
-  python3 - "$dir" "$label" "$required" "$bl" <<'PY' || exit 1
+  local dir="$1" label="$2" bl="${3:-}"
+  python3 - "$dir" "$label" "$dir/required.scenarios" "$bl" <<'PY' || exit 1
 import json, os, re, sys
-d, label, required, bl = sys.argv[1], sys.argv[2], sorted(set(filter(None, sys.argv[3].split("\n")))), sys.argv[4]
+d, label, roster, bl = sys.argv[1:]
+with open(roster, encoding="utf-8") as source:
+    required = source.read().splitlines()
 excused, section = set(), None
 if bl:
     for line in open(bl, encoding="utf-8"):
@@ -286,37 +261,38 @@ if bl:
             excused.add(m.group(1))
 stamp = re.compile(r"-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z$")
 by_scen = {}
-for name in os.listdir(d):
-    if name.startswith("server-") and os.path.isdir(os.path.join(d, name)):
-        by_scen.setdefault(stamp.sub("", name[len("server-"):]), []).append(os.path.join(d, name))
+for name in sorted(os.listdir(d)):
+    if name.startswith("server-") and stamp.search(name) and os.path.isdir(os.path.join(d, name)):
+        by_scen[stamp.sub("", name[len("server-"):])] = os.path.join(d, name)
 bad = []
 for scen in required:
-    dirs = by_scen.get(scen, [])
-    if not dirs:
+    sd = by_scen.get(scen)
+    if not sd:
         bad.append(f"{scen}: no result directory")
-    for sd in dirs:
-        try:
-            checks = json.load(open(os.path.join(sd, "checks.json")))
-        except (OSError, ValueError):
-            checks = None
-        if not isinstance(checks, list) or not checks:
-            bad.append(f"{scen}: no nonempty readable check list in {sd}")
+        continue
+    try:
+        with open(os.path.join(sd, "checks.json"), encoding="utf-8") as source:
+            checks = json.load(source)
+    except (OSError, ValueError):
+        checks = None
+    if not isinstance(checks, list) or not checks:
+        bad.append(f"{scen}: no nonempty readable check list in {sd}")
+        continue
+    executed = False
+    for check in checks:
+        if not isinstance(check, dict) or not isinstance(check.get("id"), str) or not check["id"]:
+            bad.append(f"{scen}: malformed check evidence in {sd}")
             continue
-        executed = False
-        for check in checks:
-            if not isinstance(check, dict) or not isinstance(check.get("id"), str) or not check["id"]:
-                bad.append(f"{scen}: malformed check evidence in {sd}")
-                continue
-            status = check.get("status")
-            if status not in ("SUCCESS", "FAILURE", "WARNING", "INFO", "SKIPPED"):
-                bad.append(f"{scen}:{check['id']}: unknown check status {status!r}")
-                continue
-            if status in ("SUCCESS", "FAILURE", "WARNING"):
-                executed = True
-            if status in ("FAILURE", "WARNING") and scen not in excused and f"{scen}:{check['id']}" not in excused:
-                bad.append(f"{scen}:{check['id']}: {status} and is not in the baseline")
-        if not executed:
-            bad.append(f"{scen}: no evaluated checks (only informational, skipped or unrecognised entries) in {sd}")
+        status = check.get("status")
+        if status not in ("SUCCESS", "FAILURE", "WARNING", "INFO", "SKIPPED"):
+            bad.append(f"{scen}:{check['id']}: unknown check status {status!r}")
+            continue
+        if status in ("SUCCESS", "FAILURE", "WARNING"):
+            executed = True
+        if status in ("FAILURE", "WARNING") and scen not in excused and f"{scen}:{check['id']}" not in excused:
+            bad.append(f"{scen}:{check['id']}: {status} and is not in the baseline")
+    if not executed:
+        bad.append(f"{scen}: no evaluated checks (only informational, skipped or unrecognised entries) in {sd}")
 
 if bad:
     raise SystemExit(f"FAIL: {label}: required scenarios did not pass, whatever the exit code said:\n  " + "\n  ".join(bad))
@@ -399,6 +375,7 @@ official_control() {
 
   rm -rf "$dir/control"
   mkdir -p "$dir/control"
+  official_server_roster "$dir/control" "official control"
   node "$MCP_OFFICIAL_CLI" server --url "$SDK_URL" --requirements "$REVISION" \
       -o "$dir/control" \
     || die "the official suite could not judge the pinned reference SDK. This is a finding about \
@@ -438,9 +415,10 @@ official_subject() {
   local out="${MCP_SUBJECT_OUT:-.mcp-conformance/subject}"
   rm -rf "$out"
   mkdir -p "$out"
+  official_server_roster "$out" "official subject"
   local baseline=() bl="${MCP_CONFORMANCE_BASELINE:-qa/mcp-conformance-baseline.yml}"
   if [ -e "$bl" ]; then
-    assert_baseline "$bl"
+    assert_baseline "$bl" "$out/required.scenarios"
     baseline=(--expected-failures "$bl")
   else
     bl=""

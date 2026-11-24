@@ -58,20 +58,20 @@ h2_arm() {
   h2-oracle:
     limits:
       - { budget: 1000000, per: day }" >/dev/null 2>&1 || { echo "boot-failed"; exit 0; }
-    read -r kid tok <<<"$(h2_mint h2-oracle)"
-    [ -n "$tok" ] || { echo "mint-failed"; exit 0; }
-    bound="$(h2_bind "$tok")"
+    read -r kid bound <<<"$(h2_mint h2-oracle)"
+    [ -n "$bound" ] || { echo "mint-failed"; exit 0; }
     read -r st _ <<<"$(h2_call "$bound" "ledger")"
     # The metering write is write-behind (`usage_flush_interval_ms`, 100ms), so the read waits a
     # flush cadence with margin rather than racing it.
     sleep 2
-    printf "%s %s\n" "$st" "$(h2_meter_row_field "mcp_server:probe" "mcp" requests)"
+    printf "%s %s\n" "$st" "$(h2_meter_row_field "mcp_server:probe" "tools" requests)"
   ' _ "$here" "$1"
 }
 
 # The row's lane is the PUBLISHED tool name (`catalogue.rs:1050`, `{server}_{tool}` with
-# `NAMESPACE_SEP = "_"`, `config.rs:83`) -- `mcp_server:probe` -- and its provider is the literal `"mcp"`
-# (`method.rs:2517`).
+# `NAMESPACE_SEP = "_"`, `config.rs:83`) -- `mcp_server:probe` -- and its provider is the plane key
+# `"tools"` (core records a plane lane's row under its plane: `record_lane_metering_attributed`,
+# governance/state.rs).
 #
 # `H2_RATE_CARD_YAML=" "` is a card-ABSENT config: a blank line where the key would go. It is the
 # shape `h2-lib.sh` wrote for every rig before the billing switch landed, so this arm's subject is

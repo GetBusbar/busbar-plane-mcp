@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE UPSTREAM SESSION LADDER's exchanges: what each answered, and the next one asked of core (`UP_NEW`).
+//! The rules (which answer moves the ladder, what is sent on each rung) are `ladder`.
+
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::host::Host;
+use busbar_plugin_abi::plane::{self, tag, UpNew};
+use busbar_plugin_abi::records::{tag as generic, Out, Records, U32Rec, Writer};
+
+use super::{read_head, Call, ANSWER_MAX};
+use crate::ladder::{self, Answer, Exchange, Ladder, Next, Rung};
+use crate::link::{self, LinkStep};
+use crate::Mcp;
+
+/// A content type that starts an event stream, compared without regard to case.
+const EVENT_STREAM: &[u8] = b"text/event-stream";
+
+/// Optional cache maintenance has its own check, independent of calls and tasks.
+pub(super) const KEPT_CHECK: u32 = 0x4000_0000;
+
+impl Mcp {
+    /// A whole answer on exchange `exchange` of the call's own conversation: the stateless attempt's, which
+    /// may start the ladder, the lowered call's, which closes the session first, or any other, which settles.
+    pub(super) fn answered(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        exchange: u32,
+        raw: Vec<u8>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let (status, sse) = (s.status, s.sse);
+        // The call went out in the session kept from the caller's last call: its answer, or (the member no
+        // longer knows the session) a fresh climb, the stale record dropped.
+        let kind = if Self::looking(s) || s.listing_member().is_some() {
+            "list"
+        } else {
+            "call"
+        };
+        if exchange == 0 && s.ladder.as_ref().is_some_and(Ladder::resumed) {
+            let Some(climb) = s.ladder.as_mut() else {
+                return Ok(());
+            };
+            if status == 404 && s.apps.is_none() {
+                let next_id = s.http_ids.next(kind, || h.random::<16>().ok())?;
+                climb
+                    .bind_member_id(&next_id)
+                    .ok_or_else(Fail::unsupported)?;
+            }
+            let next = climb.called(Answer { status, raw, sse });
+            if climb.rung() == Rung::Initializing {
+                if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
+                    cache.update(&mut s.scratch, out, None)?;
+                } else {
+                    Self::update_kept(s, None, out)?;
+                }
+                s.kept = None;
+            }
+            return self.after(h, s, next, out);
+        }
+        if exchange == 0 && s.ladder.is_none() {
+            let sent = s
+                .apps
+                .as_ref()
+                .and_then(|job| job.sent.as_ref())
+                .or(s.http_sent.as_ref())
+                .ok_or_else(Fail::unsupported)?;
+            if ladder::begins_on(status, &raw, sse, sent) {
+                if let Some(mut template) = s.template.take() {
+                    if s.apps.is_none() {
+                        let next_id = s.http_ids.next(kind, || h.random::<16>().ok())?;
+                        template
+                            .bind_member_id(&next_id)
+                            .ok_or_else(Fail::unsupported)?;
+                    }
+                    let first = Answer { status, raw, sse };
+                    let (climb, initialize) =
+                        Ladder::start(template, first).map_err(super::unrepresentable)?;
+                    s.ladder = Some(climb.keeping());
+                    return self.send_rung(h, s, &initialize, out);
+                }
+            }
+        }
+        if exchange == ladder::exchange::CALL {
+            if let Some(climb) = s.ladder.as_mut() {
+                let next = climb.called(Answer { status, raw, sse });
+                return self.after(h, s, next, out);
+            }
+        }
+        self.settle(h, s, status, &raw, sse, out)
+    }
+
+    /// Core's pieces on one of the ladder's own exchanges (`initialize`, the notification, the DELETE).
+    pub(super) fn piece_from_rung(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        exchange: u32,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if !s.ladder.as_ref().is_some_and(|climb| {
+            matches!(
+                (climb.rung(), exchange),
+                (Rung::Initializing, ladder::exchange::INITIALIZE)
+                    | (Rung::Initialized, ladder::exchange::INITIALIZED)
+                    | (Rung::Closing, ladder::exchange::CLOSE)
+            )
+        }) {
+            return Ok(());
+        }
+        if flags & plane::P_HEAD != 0 {
+            s.rung_status = 0;
+            s.rung_session = None;
+            s.rung_sse = false;
+            s.raw.clear();
+            let mut retry_after = 0;
+            for rec in Records::new(bytes).flatten() {
+                match rec.tag {
+                    generic::H_STATUS => {
+                        s.rung_status = rec.pod::<U32Rec>().map_or(0, |r| r.value);
+                    }
+                    generic::PAIR => {
+                        if let Ok((name, value)) = rec.pair() {
+                            let value = String::from_utf8_lossy(value);
+                            if name.eq_ignore_ascii_case(crate::registry::H_SESSION_ID) {
+                                s.rung_session = Some(crate::cold::text(&value));
+                            } else if name.eq_ignore_ascii_case("retry-after") {
+                                retry_after = super::retry_delay(value.trim(), s.wall_ns);
+                            } else if name.eq_ignore_ascii_case("content-type") {
+                                s.rung_sse = value
+                                    .as_bytes()
+                                    .get(..EVENT_STREAM.len())
+                                    .is_some_and(|head| head.eq_ignore_ascii_case(EVENT_STREAM));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if exchange != ladder::exchange::CLOSE {
+                s.rung_backoff =
+                    matches!(s.rung_status, 429 | 503).then_some((s.rung_status, retry_after));
+            }
+            return Ok(());
+        }
+        if flags & plane::P_ERROR != 0 {
+            // The conversation broke: before the call went out the stateless answer stands, after it the
+            // call's own answer does.
+            return self.rung_failed(h, s, out);
+        }
+        if flags & plane::P_BODY != 0 {
+            if s.raw.len().saturating_add(bytes.len()) > ANSWER_MAX {
+                return self.rung_failed(h, s, out);
+            }
+            s.raw.extend_from_slice(bytes);
+        }
+        if flags & plane::P_END != 0 {
+            let answer = Answer {
+                status: s.rung_status,
+                raw: std::mem::take(&mut s.raw),
+                sse: s.rung_sse,
+            };
+            let session = s.rung_session.take();
+            let Some(climb) = s.ladder.as_mut() else {
+                return Ok(());
+            };
+            let next = match climb.rung() {
+                Rung::Initializing => climb.initialized(&answer, session.as_deref()),
+                Rung::Initialized => match climb.notified(answer.status, &answer.raw) {
+                    Some(Ok(exchange)) => Next::Send(exchange),
+                    Some(Err(error)) => climb.refused_operation(error),
+                    None => climb.close(Answer::failure(answer.status)),
+                },
+                Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
+                Rung::Calling | Rung::Failed => return Ok(()),
+            };
+            return self.after(h, s, next, out);
+        }
+        Ok(())
+    }
+
+    /// An exchange of the ladder failed: the answer it held back is the call's.
+    fn rung_failed(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(climb) = s.ladder.as_mut() else {
+            return Ok(());
+        };
+        // A body or carrier failure after an HTTP refusal retains the member's status.
+        let status = if (300..600).contains(&s.rung_status) {
+            s.rung_status
+        } else {
+            502
+        };
+        let next = match climb.rung() {
+            Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
+            Rung::Initialized => {
+                climb.reject_notification();
+                climb.close(Answer::failure(status))
+            }
+            Rung::Failed => return Ok(()),
+            Rung::Initializing => {
+                let first = climb.first();
+                climb.reject_notification();
+                Next::Settle(if ladder::listed(first.status, &first.raw, first.sse) {
+                    first
+                } else {
+                    Answer::failure(status)
+                })
+            }
+            Rung::Calling => return Ok(()),
+        };
+        self.after(h, s, next, out)
+    }
+
+    /// What the ladder came to: the next exchange to carry, or the answer that is the call's.
+    pub(super) fn after(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        next: Next,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        match next {
+            Next::Send(exchange) => self.send_rung(h, s, &exchange, out),
+            // The native walk drains each response before it sends any queued exchange.
+            // Opening the legacy GET here would leave its companion POST waiting on that GET.
+            // The internal 503 becomes HTTP 200 / JSON-RPC -32030 on a negotiated downstream session.
+            Next::Link(_) if s.apps.is_some() => Self::apps_error(
+                s,
+                out,
+                503,
+                crate::codec::CODE_UPSTREAM_UNAVAILABLE,
+                "This UI resource requires an unavailable legacy upstream transport.",
+            ),
+            Next::Link(exchange) => {
+                Self::open_legacy_link(s);
+                self.send_rung(h, s, &exchange, out)
+            }
+            Next::Settle(answer) => {
+                // Core's retry verdict restarts the whole member attempt. A verification
+                // handshake precedes dispatch; a refused business request already went out.
+                if let Some((status, delay)) = s.rung_backoff.take().filter(|(status, _)| {
+                    *status == answer.status
+                        && !s.operation_sent
+                        && !s.responded
+                        && Self::looking(s)
+                }) {
+                    s.failed = true;
+                    if let Some(climb) = s.ladder.as_mut() {
+                        climb.reject_notification();
+                    }
+                    let class = if status == 429 {
+                        plane::FC_RATE_LIMIT
+                    } else {
+                        plane::FC_OVERLOADED
+                    };
+                    return crate::wire::attempt(
+                        out,
+                        plane::ATT_RETRY,
+                        class,
+                        delay,
+                        &crate::cold::owned!("the member handshake answered {status}"),
+                    );
+                }
+                if let (Some(_), Some((revision, session))) = (
+                    s.kept_cache.as_ref(),
+                    s.ladder.as_ref().and_then(Ladder::kept),
+                ) {
+                    let value = ladder::kept_value(revision, session);
+                    Self::update_kept(s, Some(value), out)?;
+                }
+                if Self::looking(s) {
+                    // The look opened (or rode) the member's session: its further pages and the call go in it.
+                    s.kept = s
+                        .ladder
+                        .as_ref()
+                        .and_then(Ladder::kept)
+                        .map(|(revision, session)| (revision, crate::cold::text(session)));
+                }
+                s.status = answer.status;
+                s.sse = answer.sse;
+                self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
+            }
+        }
+    }
+
+    /// A listing keeps the old transport through its final page. A verification also carries the call.
+    pub(super) fn open_legacy_link(s: &mut Call) {
+        let keep = Self::looking(s) || s.listing_member().is_some();
+        s.link_fallback_id.clone_from(&s.http_sent);
+        s.link = s.ladder.as_ref().map(Ladder::link).map(
+            |link| {
+                if keep {
+                    link.keeping()
+                } else {
+                    link
+                }
+            },
+        );
+    }
+
+    /// The call rode a session the ladder keeps: its record (in the caller's scope) is written, or its idle
+    /// clock renewed, for the caller's next call to the member.
+    fn update_kept(s: &mut Call, next: Option<Vec<u8>>, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(cache) = &mut s.kept_cache else {
+            return Ok(());
+        };
+        crate::commit_writer::with_writer(&mut s.scratch, |w| {
+            cache.change(w, next.as_deref())?;
+            w.finish(out, KEPT_CHECK)
+        })?;
+        cache.previous = next;
+        Ok(())
+    }
+
+    /// Ask core to carry one exchange on the call's member: its head, the scope its token is asked for
+    /// and its body. The credential, the pin and the dial are core's on every exchange.
+    pub(super) fn send_rung(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        exchange: &Exchange,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if s.task
+            .as_ref()
+            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+        {
+            return self.task_send_stopped(s, out);
+        }
+        out.put_pod(
+            tag::UP_NEW,
+            &UpNew {
+                exchange: exchange.exchange,
+                carrier: plane::CARRIER_DEFAULT,
+                outbound: plane::OUTBOUND_DEFAULT,
+                _r: 0,
+            },
+        )?;
+        out.put_text(generic::H_METHOD, exchange.call.verb)?;
+        out.put_text(generic::H_PATH, &exchange.call.target)?;
+        let scope = if Self::looking(s) || s.listing_member().is_some() {
+            &s.listing_scope
+        } else {
+            &s.up_scope
+        };
+        if let Some(scope) = scope {
+            out.put_text(tag::UP_SCOPE, scope)?;
+        }
+        for (name, value) in &exchange.call.fields {
+            out.put_pair(generic::PAIR, name, value.as_bytes())?;
+        }
+        if exchange.exchange == ladder::exchange::CALL && s.apps.is_none() {
+            s.http_sent = Some(super::emitted_id(&exchange.call.body)?);
+        }
+        out.put(tag::UP_BODY, &exchange.call.body)?;
+        s.progress.sent_http(&exchange.call, s.revision);
+        s.sent_bytes = s.sent_bytes.saturating_add(exchange.call.body.len() as u64);
+        s.raw.clear();
+        s.rung_status = 0;
+        s.rung_sse = false;
+        s.rung_session = None;
+        if exchange.exchange != ladder::exchange::CLOSE {
+            s.rung_backoff = None;
+        }
+        Ok(())
+    }
+}
+
+impl Mcp {
+    /// Core's pieces on the `2024-11-05` link: the stream's head and events (the address, then each answer),
+    /// and the POSTs' own endings, whose answers say nothing but whether they were taken.
+    pub(super) fn piece_from_link(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        exchange: u32,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(link) = s.link.as_mut().filter(|link| !link.over()) else {
+            return Ok(());
+        };
+        let step = if flags & plane::P_HEAD != 0 {
+            let (status, content_type, _) = read_head(bytes, s.wall_ns);
+            let status = status.unwrap_or(0);
+            if exchange == link::LINK {
+                link.opened(status, content_type.starts_with("text/event-stream"))
+            } else {
+                link.post_head(exchange, status);
+                LinkStep::Wait
+            }
+        } else if flags & plane::P_ERROR != 0 {
+            if exchange == link::LINK {
+                link.broken()
+            } else {
+                link.posted(exchange, 502)
+            }
+        } else if flags & plane::P_BODY != 0 {
+            if exchange == link::LINK {
+                link.feed(bytes)
+            } else {
+                LinkStep::Wait
+            }
+        } else if flags & plane::P_END != 0 {
+            if exchange == link::LINK {
+                link.broken()
+            } else {
+                link.post_end(exchange)
+            }
+        } else {
+            LinkStep::Wait
+        };
+        // The member's own messages ahead of the call's answer (its progress): relayed to the caller as a
+        // stdio member's are. A look's listing carries no token of the caller's, so nothing of it is.
+        let notices = s
+            .link
+            .as_mut()
+            .map(link::Link::take_notices)
+            .unwrap_or_default();
+        if !notices.is_empty() && !Self::looking(s) {
+            let answered = s.responded;
+            for notice in &notices {
+                super::relay_message(s, notice.as_bytes(), out)?;
+            }
+            // The output gate refused a relayed message: that refusal is the call's answer, and nothing
+            // more the link reads is (its stream was cut with the refusal).
+            if !answered && s.responded {
+                if let Some(link) = s.link.as_mut() {
+                    let _abandoned = link.broken();
+                }
+                return Ok(());
+            }
+        }
+        self.link_step(h, s, step, out)
+    }
+
+    /// What a piece of the link came to: the next POST, the call's answer, or the stateless answer that stands.
+    fn link_step(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        step: LinkStep,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        match step {
+            LinkStep::Wait => Ok(()),
+            LinkStep::Send(exchange) => self.send_rung(h, s, &exchange, out),
+            LinkStep::Settle(answer) => {
+                // A held stream stays open for the message that follows (a look's call); any other is cut.
+                if !s.link.as_ref().is_some_and(link::Link::held) {
+                    crate::wire::up_cut(out)?;
+                }
+                s.status = answer.status;
+                s.sse = answer.sse;
+                self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
+            }
+            LinkStep::Abandon => {
+                crate::wire::up_cut(out)?;
+                // A partial listing cannot be replaced with the first page or the previous stateless result.
+                if s.pages.read() > 0 && (Self::looking(s) || s.listing_member().is_some()) {
+                    return self.listing_done(
+                        s,
+                        crate::trust::Sighting::Failed(crate::cold::owned!(
+                            "the member stream ended before the listing was complete"
+                        )),
+                        out,
+                    );
+                }
+                if !Self::looking(s) && s.link.as_ref().is_some_and(link::Link::carried) {
+                    return self.fail_streaming(
+                        h,
+                        s,
+                        "the member's 2024-11-05 stream failed before it answered the call",
+                        out,
+                    );
+                }
+                let Some(first) = s.link.as_ref().map(link::Link::first) else {
+                    return Ok(());
+                };
+                s.http_sent = s.link_fallback_id.take();
+                s.status = first.status;
+                s.sse = first.sse;
+                self.settle_member(
+                    h,
+                    s,
+                    crate::call::MemberReply {
+                        revision: crate::revision::Revision::R2026_07_28,
+                        status: first.status,
+                        raw: &first.raw,
+                        sse: first.sse,
+                    },
+                    out,
+                )
+            }
+        }
+    }
+}

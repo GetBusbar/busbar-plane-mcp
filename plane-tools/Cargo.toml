@@ -1,0 +1,60 @@
+# busbar-plane-tools: the MCP plane on the MIN-3 plugin interface. The plane (`busbar_plane_tools::Mcp`, `Open` +
+# `Plane`, registered by `plugin!`) maps MCP's JSON-RPC dialect to facts, wants and intents; the cdylib twin
+# `busbar-plane-tools-plugin` exports it.
+[package]
+name = "busbar-plane-tools"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The MCP plane for busbar: the plugin contract's plane kind over the Model Context Protocol's JSON-RPC dialect, revisions 2024-11-05 through 2026-07-28."
+# THE BLACK-BOX CASES' ADDRESS: `build.rs` states `blackbox=<this crate>/tests/blackbox` under this `links`
+# name, and the composition root's `build.rs` reads it as `DEP_BUSBAR_DOOR_CELLS_<CRATE>_BLACKBOX`.
+# Links no native library.
+links = "busbar-door-cells-busbar-plane-tools"
+
+[package.metadata.busbar]
+build-script = "publishes the plane's black-box case directory to the composition root through links metadata"
+
+[lints]
+workspace = true
+
+[lib]
+name = "busbar_plane_tools"
+path = "src/lib.rs"
+
+# NO FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way
+# to tell which one it registered.
+
+[dependencies]
+# THE MIN-3 SDK (IF §15 rule 1): the one busbar crate a plugin names for its interface.
+busbar-plugin-abi = { workspace = true }
+# The pure helpers the protocol modules still read (the JSON-RPC envelope reader, the URL and host parsers,
+# the redaction digest, the section grammar, the duration reader) and the JSON facade every wire tree is
+# read and written through (`busbar_contract::json`, sonic-rs). Not the old plugin ABI: nothing under
+# `busbar_contract::abi` is named here.
+busbar-contract = { workspace = true }
+# The `Mcp-Name` header's `=?base64?…?=` sentinel for a name a header value cannot carry, and the base64url
+# of a random ask-state id.
+base64 = { workspace = true }
+indexmap = { workspace = true }
+# The shared fast hasher behind every hash map on the request path.
+foldhash = { workspace = true }
+httpdate = { workspace = true }
+# The fleet's ECMA-262 property-pattern matcher; no schema/format validation of tool arguments.
+jsonschema = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+# The WHATWG host parser (`url::Host::parse`) the argument guard reads a host with.
+url = { workspace = true }
+# The argument guard's fragment escapes (RFC 3986 percent codec); the strict-escape check stays ours.
+percent-encoding = { workspace = true }
+# The wipe of a tool name and of an owned string refused on the secret-JSON path (`sdk`).
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# Exercise the same legacy registration conversion that core runs before opening a plane.
+busbar-migrate = { git = "https://github.com/GetBusbar/busbar", rev = "739efb95d5bee1d02ddf76175075c43c2ce99741" }
+# The safe test host and the conformance suites (IF §14, rule 1b): no unsafe, no loader.
+busbar-plugin-test = { workspace = true }

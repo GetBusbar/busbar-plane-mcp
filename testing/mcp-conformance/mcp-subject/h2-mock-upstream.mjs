@@ -24,6 +24,9 @@ import { createServer } from './fixture-server.mjs';
 import { mkdirSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 
+const outputFixture = process.env.MCP_OUTPUT_FIXTURE === '1'
+  ? await import('./output-fixture.mjs') : undefined;
+
 const PORT = Number(process.argv[2]);
 if (!PORT) {
   console.error('usage: h2-mock-upstream.mjs <port>');
@@ -66,6 +69,9 @@ function send(res, status, obj) {
 }
 
 const server = createServer((req, res) => {
+  if (outputFixture && (req.url === '/release' || req.url.startsWith('/closed/'))) {
+    return outputFixture.control(req.url, res);
+  }
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
@@ -80,11 +86,15 @@ const server = createServer((req, res) => {
     if (!Object.hasOwn(body, 'id')) { res.writeHead(202).end(); return; }
     const id = body.id ?? null;
     const method = body.method;
-    if (req.method !== 'POST') return send(res, 404, { error: 'GET not served' });
+    if (req.method !== 'POST' || req.url !== '/mcp') return send(res, 404, { error: 'unknown endpoint' });
     if (method === 'tools/list') {
       return send(res, 200, { jsonrpc: '2.0', id, result: { resultType: 'complete', tools: TOOLS } });
     }
     if (method === 'tools/call') {
+      if (outputFixture) return outputFixture.answer(body, res);
+      if (body.params?.name !== 'ping') {
+        return send(res, 400, { jsonrpc: '2.0', id, error: { code: -32602, message: 'unknown tool' } });
+      }
       const args = body.params?.arguments ?? {};
       return send(res, 200, {
         jsonrpc: '2.0', id,

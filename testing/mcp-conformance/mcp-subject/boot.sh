@@ -46,18 +46,14 @@
 set -euo pipefail
 # shellcheck source=fixture-tls.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fixture-tls.sh"
+# shellcheck source=subject-config.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/subject-config.sh"
 
 # ---------------------------------------------------------------------------------------------
 # Configuration knobs. All optional; the defaults are what CI uses.
 #   MCP_SUBJECT_BUSBAR_BIN   the busbar binary to boot. THIS IS WHAT ARMS THE LEG.
 #   MCP_SUBJECT_WORKDIR      scratch directory for the config, the key and the logs.
 # ---------------------------------------------------------------------------------------------
-
-# The one place the subject's canonical resource identifier is written. It names the address the
-# SUITE posts to (the shim), not busbar's own listener, because an RFC 8707 resource indicator names
-# the resource as its clients reach it -- and because busbar derives its mount path from this value,
-# so the path the suite posts to and the identifier its token is bound to cannot drift apart.
-subject_canonical_uri() { printf 'http://127.0.0.1:%s/mcp' "$1"; }
 
 # The `seam` registration's `verify_ttl`, in seconds: the default (`5s`, docs/mcp.md), written once
 # here so the config and the driver that waits it out (`client-arm.sh`) cannot disagree about it.
@@ -69,8 +65,7 @@ SEAM_VERIFY_TTL_S=5
 # `MCP_SUBJECT_PORT_BASE` is the exception: a shared conformance machine gives each suite its own
 # range, and a port the OS chose could land in a neighbour's. With it set, the ports are the base
 # and the three after it (the suite-facing listener, busbar, its admin listener, the upstream); the
-# reference upstream takes base + 4 behind the TLS front on the upstream port. The independent
-# right seam peer takes base + 5.
+# reference upstream and its TLS front take base + 4 and base + 5.
 subject_free_ports() {
   if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then
     local b="$MCP_SUBJECT_PORT_BASE"
@@ -119,7 +114,11 @@ subject_free_ports() {
 # `subject_collect_digests` wrote by asking each fixture upstream what it ACTUALLY serves and
 # hashing it exactly as busbar's rug-pull defence does (`tool-digest.mjs`, cross-language-pinned).
 #
-# WHY THE APPROVALS ARE REAL DIGESTS AND NOT LABELS. `schema_hash:` is the operator's approved
+# Approvals live in core's trust (1.6, docs/mcp.md): `trust.tools.<server>.items.<tool>`, the tool
+# named as its server spells it, written by `subject_write_trust` for every `tools_allow` entry. A
+# current config's `schema_hash` approves nothing, so no registration below carries one.
+#
+# WHY THE APPROVALS ARE REAL DIGESTS AND NOT LABELS. The approval is the operator's approved
 # digest, and `mcp::connect::refresh` compares it against the live observation — on the operator's
 # `connect` verb and, unattended, on the trust sweep. The placeholder strings this replaced
 # ("sha256:diagnostic-simple-text") could never match anything an upstream serves, so the FIRST
@@ -129,16 +128,6 @@ subject_free_ports() {
 # 30-second sweep tick: fast machines usually won it, the CI runner lost it on every push, and the
 # five SEAM.* clauses reported "the seam was never crossed" about a subject that crosses it
 # correctly. An approval that is TRUE is the fix; everything else is rearranging the race.
-dg() {
-  awk -v s="$1" -v t="$2" '$1==s && $2==t {print $3}' "$SUBJECT_DIGESTS"
-}
-
-# The fixture leaf's SPKI digest in the spelling the 1.6 binary's `pin.key` reads: 64 hex digits
-# (written `sha256:<hex>`). The same 32 bytes fixture-tls.sh records in base64.
-subject_pin_hex() {
-  printf '%s' "${MCP_FIXTURE_KEY_PIN#sha256/}" | openssl base64 -d -A | od -An -v -tx1 | tr -d ' \n'
-}
-
 # Ask every fixture upstream for its served tool list and record each tool's busbar-digest, AFTER
 # proving the node re-implementation still agrees with busbar's (`--selftest`, see tool-digest.mjs).
 subject_collect_digests() {
@@ -171,46 +160,6 @@ can be trusted. Re-align it with mcp::client::catalogue::tool_digest and the pin
   say "   fixture digests recorded: $(wc -l < "$SUBJECT_DIGESTS" | tr -d ' ') approvals in $SUBJECT_DIGESTS"
 }
 
-# THE 1.6 HEAD OF THE SUBJECT CONFIG, shared by both upstream arrangements: the version stamp, both
-# loopback listeners accepting plaintext with the reason said out loud (the suite speaks plain HTTP
-# to loopback), the operator credential as the digest of this boot's token (never the token), the
-# closed `keys` chain, and the plane's section (`tools:`, flat: the 1.6 binary refuses `mcp:`, the instance name, as a key). No providers, no models, no pools: the MCP plane needs
-# none, and a subject that also carried an LLM fleet would invite a failure that is about the fleet.
-subject_write_header() {
-  local dir="$1" mcp_port="$2" data_port="$3" admin_port="$4"
-  cat > "$dir/providers.yaml" <<'YAML'
-# No providers. The MCP plane needs none, and an empty catalog cannot fail for a reason that is
-# about a provider.
-{}
-YAML
-  cat > "$dir/config.yaml" <<YAML
-config_version: 1
-# The address clients reach this deployment at (the suite-facing listener), which core binds the
-# plane's audience to; the same origin as mcp.canonical_uri.
-public_url: "http://127.0.0.1:$mcp_port"
-listen: "127.0.0.1:$data_port"
-listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance subject; the official MCP suite speaks plain HTTP" }
-admin_listen: "127.0.0.1:$admin_port"
-admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance subject; the harness is the operator" }
-# A config names its store (Q-STORE = (B), THE DESIGN §4): the compiled-in RAM store.
-store: { module: memory }
-identity-providers:
-  admin-tokens: { module: admin-tokens, settings: { sha256: "$SUBJECT_ADMIN_SHA256" } }
-auth:
-  chain: [keys]
-  admin_auth: [admin-tokens]
-  signing_key: { file: $dir/signing.key }
-tools:
-  canonical_uri: "$(subject_canonical_uri "$mcp_port")"
-  authorization_servers:
-    - "http://127.0.0.1:$admin_port"
-  scopes_supported: ["mcp:tools:list", "mcp:tools:call"]
-YAML
-  # The registrations follow inside the plane's own section: the 1.6 binary's plane sections are
-  # keyed by its section word (`tools:`), its block keys are the section's scalars and lists, and each
-  # registration is a mapping beside them (plane-mcp migrate.rs: the bare section, read flat).
-}
-
 # A THIRD-PARTY REFERENCE SERVER AS THE ONE UPSTREAM (`MCP_SUBJECT_REFERENCE_UPSTREAM`): the
 # everything-server the official suite judges a server against (the pinned SDK conformance
 # fixture the official-control leg passes, or the suite's own examples/servers/typescript),
@@ -231,16 +180,17 @@ subject_write_kit_config() {
     url: "$upstream_url"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     grants: { sampling: true, elicitation: true, roots: true }
 YAML
     if [ -s "$dir/reference-registration.yaml" ]; then echo "    tools_allow:"; cat "$dir/reference-registration.yaml"; else echo "    tools_allow: {}"; fi
     subject_operator_content
-  } >> "$dir/config.yaml"
+  } >> "$dir/servers.yaml"
+  subject_finish_config "$dir" "$mcp_port" "$admin_port" || die "could not write the subject configuration and its approvals"
 }
 
 
@@ -365,7 +315,7 @@ subject_grant_names() {
 subject_write_config() {
   local dir="$1" mcp_port="$2" data_port="$3" admin_port="$4" upstream_port="$5"
   subject_write_header "$dir" "$mcp_port" "$data_port" "$admin_port"
-  cat >> "$dir/config.yaml" <<YAML
+  cat >> "$dir/servers.yaml" <<YAML
   # A SECOND REGISTERED SERVER, and its id is load-bearing rather than decorative.
   #
   # The suite asks for a tool named \`json_schema_2020_12_tool\` -- BARE, unlike every other diagnostic
@@ -382,18 +332,17 @@ subject_write_config() {
     url: "https://127.0.0.1:$upstream_port/mcp/json"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
         # \`json-schema-2020-12\`. THE SCHEMA IS THE POINT: the scenario reads \`inputSchema\` off
         # \`tools/list\` and asserts the 2020-12 keywords survived. Declared here in full because busbar
         # publishes the OPERATOR's schema, never the upstream's -- so this is a test of the \`tools:\`
         # grammar carrying \$defs / \$anchor / \$ref / allOf / if-then-else without flattening them.
         schema_2020_12_tool:
-          schema_hash: "$(dg json schema_2020_12_tool)"
           description: "Tool with JSON Schema 2020-12 features for conformance testing (SEP-1613, SEP-2106)"
           input_schema:
             \$schema: "https://json-schema.org/draft/2020-12/schema"
@@ -436,11 +385,11 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     # refuses a private address by default and this registration genuinely is an internal one.
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     # A DESCRIPTION PER TOOL, because busbar publishes the OPERATOR's description rather than the
     # upstream's: what an approval means is that this operator vouched for this tool, and echoing
     # text the upstream can rewrite at will would let it edit its own approval. The suite requires
@@ -449,22 +398,16 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       elicitation: true
     tools_allow:
       simple_text:
-        schema_hash: "$(dg test simple_text)"
         description: "Returns a single text content block."
       image_content:
-        schema_hash: "$(dg test image_content)"
         description: "Returns a single image content block."
       audio_content:
-        schema_hash: "$(dg test audio_content)"
         description: "Returns a single audio content block."
       embedded_resource:
-        schema_hash: "$(dg test embedded_resource)"
         description: "Returns an embedded resource content block."
       multiple_content_types:
-        schema_hash: "$(dg test multiple_content_types)"
         description: "Returns text, image and resource content blocks together."
       error_handling:
-        schema_hash: "$(dg test error_handling)"
         description: "Always reports a tool-level error."
       # ── SEP-2322 / MRTR: THE ASKS BUSBAR MAKES OF ITS OWN CALLER ──────────────────────────────
       #
@@ -478,16 +421,12 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # The ordinary elicitation fixture instead asks upstream; Busbar wraps any
       # upstream state in its own caller-bound, single-use relay state.
       trigger_tool_change:
-        schema_hash: "$(dg test trigger_tool_change)"
         description: "Acknowledges a trusted operator tool catalogue mutation."
       trigger_prompt_change:
-        schema_hash: "$(dg test trigger_prompt_change)"
         description: "Acknowledges a trusted operator prompt catalogue mutation."
       input_required_result_elicitation:
-        schema_hash: "$(dg test input_required_result_elicitation)"
         description: "The upstream requests the caller's name."
       signed_input_required_result_elicitation:
-        schema_hash: "$(dg test signed_input_required_result_elicitation)"
         description: "An operator-owned signed confirmation before dispatch."
         ask_caller:
           # The KEY IS ASSERTED BY NAME by sep-2322-elicitation-incomplete. It is not decorative.
@@ -507,7 +446,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # No \`ask_caller:\` -- what is judged is whether busbar carries the upstream's progress
       # through to its own caller, and an ask would put a different exchange in the way.
       tool_with_progress:
-        schema_hash: "$(dg test tool_with_progress)"
         description: "Reports progress while it runs."
       # SEP-2575, the \`server-stateless\` scenario. Four of its checks reported "Not testable"
       # because these three tools were not exposed, and the suite counts an untestable check as a
@@ -519,7 +457,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # failure collapses to. The ask lives here rather than in the fixture for the same reason every
       # other one does — busbar composes the demand in its OWN name and never relays the upstream's.
       missing_capability:
-        schema_hash: "$(dg test missing_capability)"
         description: "Requires the caller's sampling capability before it runs."
         ask_caller:
           - llm_answer:
@@ -533,7 +470,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # INDEPENDENT top-level JSON-RPC request, so an \`ask_caller:\` here would be the very thing
       # being tested for.
       streaming_elicitation:
-        schema_hash: "$(dg test streaming_elicitation)"
         description: "Returns a result whose stream carries no independent requests."
       # ── SEP-2663 COMPOSITION: \`test\` + \`tool_with_task\` = \`test_tool_with_task\` ─────────────
       #
@@ -550,7 +486,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # an ask keyed \`user_name\` to the tool argument of that name, and the upstream echoes it —
       # see \`tool_with_task\` in diagnostic-upstream.mjs.
       tool_with_task:
-        schema_hash: "$(dg test tool_with_task)"
         description: "Gathers a name, then escalates to a task that greets it."
         task_support: required
         ask_caller:
@@ -583,7 +518,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # the reason the mismatch rule is a MUST rather than a nicety: if the header and the body can
       # disagree, the proxy rate-limits one tenant while the server runs the call for another.
       header_param:
-        schema_hash: "$(dg test header_param)"
         description: "Echoes a parameter that is mirrored into an Mcp-Param request header."
         input_schema:
           type: object
@@ -605,7 +539,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # SRV.TOOLS.OUTPUTSCHEMA-CONFORMS vacuous for busbar and blinded every validating client: with
       # no schema on the wire there is nothing to check a structured result against.
       structured_report:
-        schema_hash: "$(dg test structured_report)"
         description: "Returns a structured report alongside its text."
         input_schema:
           type: object
@@ -622,10 +555,8 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
           required: ["subject", "status", "findings"]
           additionalProperties: false
       logging_tool:
-        schema_hash: "$(dg test logging_tool)"
         description: "Exercises the request-scoped, logLevel-gated log channel."
       input_required_result_sampling:
-        schema_hash: "$(dg test input_required_result_sampling)"
         description: "Asks the caller's model for a completion before it runs."
         ask_caller:
           - capital_question:
@@ -636,13 +567,11 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
                   - role: user
                     content: { type: text, text: "What is the capital of France?" }
       input_required_result_list_roots:
-        schema_hash: "$(dg test input_required_result_list_roots)"
         description: "Asks the caller for its roots before it runs."
         ask_caller:
           - client_roots:
               method: roots/list
       input_required_result_request_state:
-        schema_hash: "$(dg test input_required_result_request_state)"
         description: "Asks for input and seals the exchange with request state."
         ask_caller:
           - confirmation:
@@ -655,7 +584,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
                   properties:
                     confirm: { type: boolean }
       input_required_result_multiple_inputs:
-        schema_hash: "$(dg test input_required_result_multiple_inputs)"
         description: "Asks for three kinds of input in one round."
         ask_caller:
           # THREE KEYS AND THREE DISTINCT METHODS. sep-2322-multiple-inputs-incomplete asserts both
@@ -680,7 +608,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
             client_roots:
               method: roots/list
       input_required_result_multi_round:
-        schema_hash: "$(dg test input_required_result_multi_round)"
         description: "Asks in two ordered rounds before it runs."
         # TWO ROUNDS. sep-2322-multi-round-r2 additionally requires the second requestState to
         # DIFFER from the first; that is a property of the seal (a fresh nonce and an incremented
@@ -705,7 +632,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
                   properties:
                     confirm: { type: boolean }
       input_required_result_tampered_state:
-        schema_hash: "$(dg test input_required_result_tampered_state)"
         description: "Asks for input under integrity-protected request state."
         ask_caller:
           - confirmation:
@@ -718,7 +644,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
                   properties:
                     ok: { type: boolean }
       input_required_result_capabilities:
-        schema_hash: "$(dg test input_required_result_capabilities)"
         description: "Asks only for what the caller declared it can do."
         # DECLARES ONE OF EACH, deliberately. sep-2322-respect-client-capabilities calls this tool
         # declaring sampling and omitting elicitation, and fails on EITHER an elicitation ask
@@ -742,8 +667,8 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
                   - role: user
                     content: { type: text, text: "Draft a one-line summary." }
 YAML
-  subject_operator_content >> "$dir/config.yaml"
-  cat >> "$dir/config.yaml" <<YAML
+  subject_operator_content >> "$dir/servers.yaml"
+  cat >> "$dir/servers.yaml" <<YAML
   # ── THE SEP-2663 TASK SERVERS ─────────────────────────────────────────────────────────────────
   #
   # FIVE REGISTRATIONS FOR FIVE TOOLS, and the fan-out is the routing key doing its job rather than
@@ -771,11 +696,11 @@ YAML
     url: "https://127.0.0.1:$upstream_port/mcp/slow"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # \`optional\`, NOT \`required\`, and the difference is asserted directly:
       # sep-2663-server-rejects-undeclared-client calls this tool from a session that declared
@@ -783,7 +708,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # -32021 there, which is the correct answer for a different declaration and the wrong one for
       # this tool.
       compute:
-        schema_hash: "$(dg slow compute)"
         description: "Sleeps for the requested number of seconds and then returns a result."
         task_support: optional
         input_schema:
@@ -804,11 +728,11 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     url: "https://127.0.0.1:$upstream_port/mcp/failing"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # \`required\` HERE, and it is what tasks-required-task-error reads. That scenario calls this
       # tool from a client that declared no extension and requires -32021 with
@@ -820,7 +744,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # extension declared it creates a task, the task runs, and the run reports failure — so the
       # terminal status is \`completed\` with \`result.isError\`, never \`failed\`.
       job:
-        schema_hash: "$(dg failing job)"
         description: "Always reports a tool-execution error."
         task_support: required
 
@@ -832,17 +755,16 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     url: "https://127.0.0.1:$upstream_port/mcp/protocol"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # The OTHER half of the error-semantics pair: this upstream answers a JSON-RPC error, so
       # nothing ran and there is no tool output to report. The task settles \`failed\` with an
       # inlined error{code,message} and no \`result\` at all.
       error_job:
-        schema_hash: "$(dg protocol error_job)"
         description: "Fails at the protocol level rather than reporting a tool error."
         task_support: optional
 
@@ -854,11 +776,11 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     url: "https://127.0.0.1:$upstream_port/mcp/confirm"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # \`task_ask_caller:\` RATHER THAN \`ask_caller:\`, and the two are not interchangeable.
       # \`ask_caller:\` is the SEP-2322 synchronous exchange — busbar answers tools/call with an
@@ -869,7 +791,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
       # \`ask_caller:\` would produce the wrong shape on the wire for the same operator intent, which
       # is exactly why they are two lists and not one list with a mode.
       delete:
-        schema_hash: "$(dg confirm delete)"
         description: "Deletes the named file once the caller has confirmed."
         task_support: optional
         task_ask_caller:
@@ -898,18 +819,17 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     url: "https://127.0.0.1:$upstream_port/mcp/multi"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       # TWO KEYS IN ONE ROUND, which is what makes partial fulfilment testable at all: the scenario
       # answers one key, requires the task to STAY \`input_required\` with only the other still
       # listed, then answers the second and requires it to complete. Two SEPARATE rounds would park
       # on one key at a time and the partial case would never arise.
       input:
-        schema_hash: "$(dg multi input)"
         description: "Runs once the caller has answered both parallel input requests."
         task_support: optional
         task_ask_caller:
@@ -965,15 +885,14 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     url: "https://127.0.0.1:$upstream_port/mcp/greeter"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       greet:
         publish_as: greet
-        schema_hash: "$(dg greeter greet)"
         description: "Returns a greeting for the supplied name."
         input_schema:
           type: object
@@ -1010,13 +929,14 @@ YAML
   # do: the actual certificate SPKI pin, a per-tool approved digest, and `allow_private`
   # because the authenticated fixture is on loopback.
   if [ -n "${MCP_SEAM_UPSTREAM_URL:-}" ]; then
-    cat >> "$dir/config.yaml" <<YAML
+    cat >> "$dir/servers.yaml" <<YAML
 
   seam:
     url: "$MCP_SEAM_UPSTREAM_URL"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     timeout: 10s
     # verify_ttl SAID OUT LOUD, at its default (docs/tool-and-agent-trust.md): \`client-arm.sh\`
@@ -1025,11 +945,9 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     verify_ttl: ${SEAM_VERIFY_TTL_S}s
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       echo:
         publish_as: echo
-        schema_hash: "$(dg seam echo)"
         description: "Returns the string it was given."
         input_schema:
           type: object
@@ -1038,7 +956,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
               type: string
               description: "The text to echo."
       fail:
-        schema_hash: "$(dg seam fail)"
         description: "Always returns a tool execution error."
         input_schema:
           type: object
@@ -1051,16 +968,15 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     url: "$MCP_SEAM_RIGHT_UPSTREAM_URL"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     timeout: 10s
     verify_ttl: ${SEAM_VERIFY_TTL_S}s
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       echo:
-        schema_hash: "$(dg seamright echo)"
         description: "Returns the string it was given."
         input_schema:
           type: object
@@ -1069,7 +985,6 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
               type: string
               description: "The text to echo."
       fail:
-        schema_hash: "$(dg seamright fail)"
         description: "Always returns a tool execution error."
         input_schema:
           type: object
@@ -1102,18 +1017,16 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     url: "$MCP_SEAM_UPSTREAM_URL"
     allow_private: true
     tls:
-      ca_cert_pem: |
+      pin_spki: ["sha256:$(subject_pin_hex)"]
+      trust: |
 $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     timeout: 10s
     pin:
       mechanism: cert_spki
-      key: "sha256:$(subject_pin_hex)"
     tools_allow:
       echo:
-        schema_hash: "$(dg probe echo)"
         description: "Returns the string it was given."
       fail:
-        schema_hash: "$(dg probe fail)"
         description: "Always returns a tool execution error."
         input_schema:
           type: object
@@ -1122,6 +1035,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
 YAML
     say "   seam upstream registered: $MCP_SEAM_UPSTREAM_URL (published as echo, 10s deadline; refresh probe: probe)"
   fi
+  subject_finish_config "$dir" "$mcp_port" "$admin_port" || die "could not write the subject configuration and its approvals"
 }
 
 # One MCP JSON-RPC request, answered with its HTTP status only. Carries the mirrored headers AND
@@ -1246,6 +1160,12 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   # The reference arrangement has no fixture operator: the shim only holds and attaches the credential.
   local kit="${MCP_SUBJECT_REFERENCE_UPSTREAM:-}" shim_listen=0 live="${MCP_SUBJECT_UPSTREAM_URL:-}"
   [ -z "$live" ] || kit="$live"
+  local client_initialize=0
+  if [ "${MCP_SUBJECT_CLIENT_OPERATION:-}" = initialize ]; then
+    [ -n "$live" ] && [ "${MCP_CONFORMANCE_SCENARIO:-}" = initialize ] \
+      || die "initialization-only boot requires the official initialize scenario's live upstream"
+    client_initialize=1
+  fi
   [ -n "${MCP_SUBJECT_PORT_BASE:-}" ] && shim_listen="$mcp_port"
   local -a operator=(MCP_OPERATOR_CONFIG="$dir/config.yaml" MCP_OPERATOR_ADMIN_PORT="$admin_port"
     MCP_OPERATOR_RECEIPT="$dir/operator-mutations.jsonl")
@@ -1314,11 +1234,7 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
 
   if [ -n "${MCP_SEAM_UPSTREAM_URL:-}" ]; then
     local right_port unused_data unused_admin unused_upstream
-    if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then
-      right_port=$((MCP_SUBJECT_PORT_BASE+5))
-    else
-      read -r right_port unused_data unused_admin unused_upstream <<<"$(subject_free_ports)"
-    fi
+    read -r right_port unused_data unused_admin unused_upstream <<<"$(subject_free_ports)"
     export MCP_SEAM_RIGHT_CONTROL="$dir/seam-right-control.json"
     printf '%s\n' '{"mode":"honest","transcript":null}' > "$MCP_SEAM_RIGHT_CONTROL"
     export MCP_SEAM_RIGHT_UPSTREAM_URL="https://127.0.0.1:$right_port/mcp"
@@ -1336,35 +1252,58 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
 
   # Answering, before anything asks it for a tool list. `000` is curl's "no connection"; a
   # reference server answers a bare POST with a 4xx, which is proof enough that it listens.
+  #
+  # Not so for a LIVE server (CM-6): the kit started it before it ran this command, and it records every
+  # message it receives as the client's and judges it (`wire-schema-valid`: "every JSON-RPC message the
+  # implementation sent"). A bare `{}` posted to it is no JSON-RPC message at all, so the probe itself
+  # failed that check on Busbar's behalf. The only listener this boot starts in front of it is the TLS
+  # front, and its readiness is observed on the front's own line, so nothing reaches the judged server
+  # before Busbar does except the operator's one look at what it serves (tool-digest.mjs below).
   local upstream_started=$SECONDS upstream_waited=0
-  until [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "https://127.0.0.1:$upstream_port/mcp")" != "000" ] \
-        && { [ -z "$kit" ] || [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "$kit_url")" != "502" ]; }; do
-    upstream_waited=$((SECONDS-upstream_started))
-    [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir"/upstream.log "$dir"/reference-upstream.log "$dir"/tls-front.log >&2 2>/dev/null; die "the upstream did not come up."; }
-    sleep 1
-  done
+  if [ -n "$live" ]; then
+    until grep -q "^tls front 127.0.0.1:$upstream_port " "$dir/tls-front.log" 2>/dev/null; do
+      upstream_waited=$((SECONDS-upstream_started))
+      [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir/tls-front.log" >&2 2>/dev/null; die "the TLS front before the kit's server did not come up."; }
+      sleep 1
+    done
+  else
+    until [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "https://127.0.0.1:$upstream_port/mcp")" != "000" ] \
+          && { [ -z "$kit" ] || [ "$(curl --cacert "$MCP_FIXTURE_CA_FILE" -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'content-type: application/json' -d '{}' "$kit_url")" != "502" ]; }; do
+      upstream_waited=$((SECONDS-upstream_started))
+      [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir"/upstream.log "$dir"/reference-upstream.log "$dir"/tls-front.log >&2 2>/dev/null; die "the upstream did not come up."; }
+      sleep 1
+    done
+  fi
 
   if [ -n "$kit" ]; then
     node testing/mcp-conformance/mcp-subject/tool-digest.mjs --selftest \
       || die "tool-digest.mjs no longer agrees with busbar's digest layout; no approval it writes can be trusted."
     # A scenario server that serves no tools (or refuses the listing, as an OAuth scenario's does)
     # is registered with nothing approved: what Busbar then does with it is the result.
-    node testing/mcp-conformance/mcp-subject/tool-digest.mjs --registration "$kit_url" > "$dir/reference-registration.yaml" \
-      || { [ -n "$live" ] || die "could not read the reference server's served tool list."; : > "$dir/reference-registration.yaml"; }
-    say "   reference tools approved as served: $(grep -c 'schema_hash' "$dir/reference-registration.yaml") in $dir/reference-registration.yaml"
+    if [ "$client_initialize" = 1 ]; then
+      # @modelcontextprotocol/conformance@0.2.0-alpha.11's initialize scenario serves
+      # tools:[] by contract. Approve nothing, and leave ALL upstream traffic to Busbar:
+      # the operator helper's initialize must not satisfy the kit's client handshake check.
+      : > "$dir/reference-registration.yaml"
+    else
+      node testing/mcp-conformance/mcp-subject/tool-digest.mjs --registration "$kit_url" > "$dir/reference-registration.yaml" \
+        || { [ -n "$live" ] || die "could not read the reference server's served tool list."; : > "$dir/reference-registration.yaml"; }
+    fi
+    # The approvals of what it serves, as `test <tool> <digest>` (core's trust, `subject_write_trust`).
+    SUBJECT_DIGESTS="$dir/digests.txt"
+    : > "$SUBJECT_DIGESTS"
+    if [ -s "$dir/reference-registration.yaml" ]; then
+      node testing/mcp-conformance/mcp-subject/tool-digest.mjs "$kit_url" | sed 's/^/test /' > "$SUBJECT_DIGESTS" \
+        || die "could not digest the reference server's served tool list."
+    fi
+    say "   reference tools approved as served: $(wc -l < "$SUBJECT_DIGESTS" | tr -d ' ') in $SUBJECT_DIGESTS"
     subject_write_kit_config "$dir" "$mcp_port" "$data_port" "$admin_port" "$kit_url"
-    subject_grant_names "$dir/config.yaml" > "$dir/grant-names.txt"
+    subject_grant_names "$dir/servers.yaml" > "$dir/grant-names.txt"
     SUBJECT_GRANT_NAMES="$dir/grant-names.txt"
   else
     SUBJECT_GRANT_NAMES=""
     subject_collect_digests "$dir" "$upstream_port"
     subject_write_config "$dir" "$mcp_port" "$data_port" "$admin_port" "$upstream_port"
-  fi
-  # A lookup that missed writes `schema_hash: ""`, which busbar may refuse for its own reasons;
-  # this names the actual defect — the digest table and the config disagree about a tool.
-  if grep -n 'schema_hash: ""' "$dir/config.yaml" >&2; then
-    die "a fixture tool has no digest in $SUBJECT_DIGESTS; the registration above would be armed \
-with an empty approval."
   fi
 
   # The config as written, kept beside the run: the first boot may migrate the file in place.
@@ -1434,6 +1373,8 @@ token to, and a made-up one would be refused."
   # ── THE FIRST LOOK, TAKEN BY THE OPERATOR, NOW ─────────────────────────────────────────────────
   #
   # `connect` every registration once, before any scenario runs, and REQUIRE it to land `approved`.
+  # The initialization-only client's empty registration must instead remain `pending`, with
+  # no approvals, observations, drift or failure; that scenario tests a handshake, not serving tools.
   # Two things this buys, and both are the honest version of something the rig used to get by
   # racing:
   #
@@ -1462,21 +1403,36 @@ token to, and a made-up one would be refused."
   for s in $connect_subjects; do
     view=$(subject_bootstrap_connect "$s" "$admin_port" "$admin_token" "$dir") \
       || die "the boot-time connect of '$s' did not complete within its actual admin mutation budget"
-    case "$view" in
-      *'"state":"approved"'*) ;;
-      *)
-        if [ -n "$kit" ] && ! grep -q '"state"' <<<"$view"; then
-          printf 'connect %s: HTTP %s %s\n' "$s" \
-            "$(awk 'NR==1 {print $2}' "$dir/bootstrap-connect-$s.headers")" "${view:0:400}" >> "$dir/connect-findings.txt"
-          say "   PRODUCT: the boot-time connect of '$s' failed ($(cat "$dir/connect-findings.txt" | tail -1)); the suite runs and judges what this product serves"
-          connect_failed=1
-          continue
-        fi
-        die "the boot-time connect of '$s' did not land approved — the rig's approvals disagree \
+    if [ "$client_initialize" = 1 ]; then
+      [ "$(awk 'NR==1 {print $2}' "$dir/bootstrap-connect-$s.headers")" = 200 ] \
+        || die "initialize connect must complete successfully at the admin boundary"
+      [ ! -s "$SUBJECT_DIGESTS" ] && [ ! -s "$dir/reference-registration.yaml" ] \
+        || die "initialization-only registration must have no approved tools"
+      node -e '
+        const v=JSON.parse(process.argv[1]);
+        const empty=k=>Array.isArray(v[k]) && v[k].length===0;
+        if(v.name!=="test" || v.state!=="pending" || v.observed_tools!==0 ||
+           v.failure!==null || v.pin_changed!==false || v.pin_mechanism!=="cert_spki" ||
+           !["added","changed","removed","capabilities"].every(empty)) process.exit(1);
+      ' "$view" || die "initialize must connect with an empty, pending, unchanged catalogue: $view"
+      say "   initialization-only upstream connected; its empty catalogue remains pending and unapproved"
+    else
+      case "$view" in
+        *'"state":"approved"'*) ;;
+        *)
+          if [ -n "$kit" ] && ! grep -q '"state"' <<<"$view"; then
+            printf 'connect %s: HTTP %s %s\n' "$s" \
+              "$(awk 'NR==1 {print $2}' "$dir/bootstrap-connect-$s.headers")" "${view:0:400}" >> "$dir/connect-findings.txt"
+            say "   PRODUCT: the boot-time connect of '$s' failed ($(cat "$dir/connect-findings.txt" | tail -1)); the suite runs and judges what this product serves"
+            connect_failed=1
+            continue
+          fi
+          die "the boot-time connect of '$s' did not land approved — the rig's approvals disagree \
 with what the fixture actually serves: $view" ;;
-    esac
+      esac
+    fi
   done
-  [ -n "$connect_failed" ] \
+  [ -n "$connect_failed" ] || [ "$client_initialize" = 1 ] \
     || say "   all $(echo "$connect_subjects" | wc -w | tr -d ' ') registrations connected and approved; next unattended re-check is refresh_ttl away"
 
   # The seam credential probe uses this boot's admitted token. Only the protected

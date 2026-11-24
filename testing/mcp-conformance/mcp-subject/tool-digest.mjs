@@ -26,8 +26,8 @@
 //   tool-digest.mjs --selftest          exit 0 iff the pinned fixture digests to the pinned value
 //   tool-digest.mjs <tools-list-url>    POST tools/list, print "<name> <digest>" per served tool
 
-import { createSseReader } from '../src/core/sse-reader.mjs';
 import { createHash } from 'node:crypto';
+import { listingReply } from './rpc-listing-reply.mjs';
 
 // `serde_json`'s rendering of a string (used for both keys and string scalars) and of scalars
 // agrees with JSON.stringify for everything these fixtures can contain; the selftest is what makes
@@ -81,8 +81,9 @@ if (process.argv[2] === '--selftest') {
 
 // `--registration <url>`: the operator's approval of everything the upstream serves, as the
 // `tools_allow:` entries of one registration (YAML flow mappings, indented under `tools_allow:`):
-// each tool published under its own name, approved at its served digest, with the upstream's own
-// description, input schema and output schema, verbatim.
+// each tool published under its own name, with the upstream's own description, input schema and
+// output schema, verbatim. Its approval is core's (`trust.tools.<server>.items.<tool>`), written from
+// the plain mode's `<tool> <digest>` lines: a current registration's `schema_hash` approves nothing.
 const registration = process.argv[2] === '--registration';
 const url = registration ? process.argv[3] : process.argv[2];
 if (!url) {
@@ -90,9 +91,8 @@ if (!url) {
   process.exit(2);
 }
 
-// The same defaulting `mcp::connect::parse_tool_list` applies: a missing description is the empty
-// string and a missing inputSchema is `{}`, BOTH digested at their defaulted value — an upstream
-// that later supplies one has drifted, and this helper must agree about that baseline.
+// The plane hashes a missing description as an empty string and a missing inputSchema as {}.
+// Publishing either default explicitly yields the same digest.
 const revision = '2026-07-28';
 const body = JSON.stringify({
   jsonrpc: '2.0',
@@ -105,48 +105,66 @@ const body = JSON.stringify({
     },
   },
 });
-const res = await fetch(url, {
-  method: 'POST',
-  headers: {
-    'content-type': 'application/json',
-    'mcp-method': 'tools/list',
-    'mcp-protocol-version': revision,
-  },
-  body,
-});
-// An upstream that serves a session revision (CM-6: the official suite's client-mode scenario servers) does not
-// answer the stateless request: MCP_DIGEST_SESSION_REVISION names the revision to open a session with instead.
-const readBody = async (r, id) => {
-  const text = await r.text();
-  try {
-    if (!/text\/event-stream/i.test(r.headers.get('content-type') || '')) {
-      const message = JSON.parse(text);
-      return message?.id === id ? message : {};
-    }
-    let answer = {};
-    const read = createSseReader(data => {
-      const message = JSON.parse(data);
-      if (message?.id === id && ('result' in message || 'error' in message)) answer = message;
-      return true;
-    });
-    read(text, true);
-    return answer;
-  } catch { return {}; }
+// The caller knows whether this is a session peer. Open that conversation BEFORE listing:
+// a successful (even empty) tools/list is not evidence that initialize is optional.
+const readBody = async (response, id) => {
+  try { return listingReply(await response.text(), id); }
+  catch (error) { throw new Error(`invalid JSON-RPC response (HTTP ${response.status}): ${error.message}`); }
 };
-let answer = await readBody(res, 'tool-digest');
 const sessionRevision = process.env.MCP_DIGEST_SESSION_REVISION;
-if (sessionRevision && !answer?.result) {
-  const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': sessionRevision };
-  const post = (b) => fetch(url, { method: 'POST', headers, body: JSON.stringify(b) });
-  const init = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: sessionRevision, capabilities: {}, clientInfo: { name: 'tool-digest', version: '1' } } });
-  const session = init.headers.get('mcp-session-id');
-  if (session) headers['mcp-session-id'] = session;
-  await readBody(init, 1);
-  await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
-  answer = await readBody(await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }), 2);
+const headers = {
+  'content-type': 'application/json',
+  accept: 'application/json, text/event-stream',
+};
+const post = (b) => fetch(url, { method: 'POST', headers, body: JSON.stringify(b) });
+let res;
+let answer;
+const tools = [];
+try {
+  if (sessionRevision) {
+    const init = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: sessionRevision, capabilities: {}, clientInfo: { name: 'tool-digest', version: '1' } } });
+    const initialized = await readBody(init, 1);
+    const negotiated = initialized?.result?.protocolVersion;
+    if (!init.ok || typeof negotiated !== 'string' || !negotiated) {
+      throw new Error(`initialize failed (HTTP ${init.status}): ${JSON.stringify(initialized)}`);
+    }
+    const session = init.headers.get('mcp-session-id');
+    if (session) headers['mcp-session-id'] = session;
+    headers['mcp-protocol-version'] = negotiated;
+    const notified = await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await notified.arrayBuffer();
+    if (!notified.ok) throw new Error(`initialized notification failed (HTTP ${notified.status})`);
+  } else {
+    headers['mcp-method'] = 'tools/list';
+    headers['mcp-protocol-version'] = revision;
+  }
+  let cursor;
+  let id = 2;
+  const cursors = new Set();
+  do {
+    const request = sessionRevision
+      ? { jsonrpc: '2.0', id: id++, method: 'tools/list', params: {} }
+      : JSON.parse(body);
+    if (cursor !== undefined) request.params.cursor = cursor;
+    res = await post(request);
+    answer = await readBody(res, request.id);
+    if (!res.ok || !Array.isArray(answer?.result?.tools)) {
+      throw new Error(`tools/list failed (HTTP ${res.status}): ${JSON.stringify(answer)}`);
+    }
+    tools.push(...answer.result.tools);
+    cursor = answer.result.nextCursor;
+    if (cursor !== undefined) {
+      if (typeof cursor !== 'string' || cursors.has(cursor)) throw new Error('invalid or repeated tools/list cursor');
+      cursors.add(cursor);
+    }
+  } while (cursor !== undefined);
+} finally {
+  if (headers['mcp-session-id']) {
+    const closed = await fetch(url, { method: 'DELETE', headers });
+    await closed.arrayBuffer();
+  }
 }
-const tools = answer?.result?.tools;
-if (!Array.isArray(tools) || tools.length === 0) {
+if (tools.length === 0) {
   process.stderr.write(
     `tool-digest.mjs: ${url} answered no tools array (HTTP ${res.status}): `
     + `${JSON.stringify(answer).slice(0, 300)}\n`,
@@ -157,7 +175,6 @@ for (const t of tools) {
   if (registration) {
     const entry = {
       publish_as: t.name,
-      schema_hash: toolDigest(t.name, t.description ?? '', t.inputSchema ?? {}),
     };
     if (t.description !== undefined) entry.description = t.description;
     if (t.inputSchema !== undefined) entry.input_schema = t.inputSchema;

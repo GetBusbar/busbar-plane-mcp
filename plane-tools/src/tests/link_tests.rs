@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The upstream `2024-11-05` link, as the old `an_http_sse_upstream_is_reached_through_its_event_stream`
+//! wanted it: GET the stream, read the address it names, `initialize`, `initialized`, the lowered call, and the
+//! call's answer read off the stream; an address on another origin, a head that is no event stream and a
+//! stream that ends early leave the stateless answer standing.
+
+use busbar_contract::json::{json, Value};
+
+use super::*;
+use crate::client::compat::INITIALIZE_ID;
+
+fn template() -> OutboundCall {
+    let body = json!({
+        "jsonrpc": "2.0", "id": 4_000_000_001u64, "method": "tools/call",
+        "params": {"name": "read_file", "arguments": {}, "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}}}
+    });
+    OutboundCall {
+        verb: "POST",
+        target: "/sse".into(),
+        fields: vec![
+            ("authorization".to_owned(), "Bearer t".to_owned()),
+            ("content-type".to_owned(), "application/json".to_owned()),
+            (
+                "accept".to_owned(),
+                "application/json, text/event-stream".to_owned(),
+            ),
+            ("mcp-protocol-version".to_owned(), "2026-07-28".to_owned()),
+            ("mcp-method".to_owned(), "tools/call".to_owned()),
+        ],
+        body: busbar_contract::json::to_vec(&body).expect("a request"),
+    }
+}
+
+fn refused() -> Answer {
+    Answer {
+        status: 405,
+        raw: b"nope".to_vec(),
+        sse: false,
+    }
+}
+
+fn link() -> Link {
+    Link::new(template(), refused())
+}
+
+fn event(name: &str, data: &str) -> Vec<u8> {
+    format!("event: {name}\ndata: {data}\n\n").into_bytes()
+}
+
+fn message(value: &Value) -> Vec<u8> {
+    event("message", &value.to_string())
+}
+
+fn sent(step: LinkStep) -> Exchange {
+    match step {
+        LinkStep::Send(exchange) => exchange,
+        other => panic!("an exchange was due: {other:?}"),
+    }
+}
+
+fn field<'a>(call: &'a OutboundCall, name: &str) -> Option<&'a str> {
+    call.fields
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+fn offer() -> Value {
+    json!({"jsonrpc": "2.0", "id": INITIALIZE_ID,
+        "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "up", "version": "1"}}})
+}
+
+#[test]
+fn only_a_refusal_that_names_no_session_tries_the_older_transport() {
+    assert!(tries(405, b"nope"));
+    assert!(tries(404, b"not found"));
+    assert!(!tries(401, b"unauthorized"));
+    assert!(!tries(503, b"down"));
+    assert!(!tries(200, br#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
+}
+
+#[test]
+fn the_stream_is_opened_with_a_get_that_keeps_the_credential_and_asks_for_events() {
+    let open = open_request(&template());
+    assert_eq!(open.exchange, LINK);
+    assert_eq!(open.call.verb, "GET");
+    assert_eq!(open.call.target, "/sse");
+    assert!(open.call.body.is_empty());
+    assert_eq!(field(&open.call, "authorization"), Some("Bearer t"));
+    assert_eq!(field(&open.call, "accept"), Some("text/event-stream"));
+    assert_eq!(field(&open.call, "content-type"), None);
+    assert_eq!(field(&open.call, "mcp-method"), None);
+    assert_eq!(field(&open.call, "mcp-protocol-version"), None);
+}
+
+#[test]
+fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stream() {
+    let mut link = link();
+    assert_eq!(link.opened(200, true), LinkStep::Wait);
+
+    let init = sent(link.feed(&event("endpoint", "/messages?sessionId=abc")));
+    assert_eq!(init.exchange, ladder::exchange::INITIALIZE);
+    assert_eq!(init.call.verb, "POST");
+    assert_eq!(init.call.target, "/messages?sessionId=abc");
+    assert_eq!(field(&init.call, "authorization"), Some("Bearer t"));
+    let body: Value = busbar_contract::json::parse(&init.call.body).unwrap();
+    assert_eq!(body["method"], "initialize");
+    assert_eq!(body["params"]["protocolVersion"], "2024-11-05");
+    // The POST's own answer is not the member's: it says nothing until the stream does.
+    assert_eq!(link.posted(init.exchange, 202), LinkStep::Wait);
+
+    let initialized = sent(link.feed(&message(&offer())));
+    assert_eq!(initialized.exchange, ladder::exchange::INITIALIZED);
+    assert_eq!(initialized.call.target, "/messages?sessionId=abc");
+    let body: Value = busbar_contract::json::parse(&initialized.call.body).unwrap();
+    assert_eq!(body["method"], "notifications/initialized");
+
+    let call = sent(link.posted(initialized.exchange, 202));
+    assert_eq!(call.exchange, ladder::exchange::CALL);
+    assert_eq!(call.call.target, "/messages?sessionId=abc");
+    let body: Value = busbar_contract::json::parse(&call.call.body).unwrap();
+    assert_eq!(body["method"], "tools/call");
+    assert_eq!(body["id"], 4_000_000_001u64);
+    assert!(
+        body["params"].get("_meta").is_none(),
+        "the stateless mirror is lowered away"
+    );
+    assert_eq!(field(&call.call, "mcp-method"), None);
+    assert_eq!(link.posted(call.exchange, 202), LinkStep::Wait);
+
+    let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
+    let LinkStep::Settle(answer) = link.feed(&message(&result)) else {
+        panic!("the call's answer settles the link");
+    };
+    assert_eq!(answer.status, 200);
+    assert!(!answer.sse);
+    assert_eq!(
+        busbar_contract::json::parse_value(&answer.raw).unwrap(),
+        result
+    );
+    assert!(link.over());
+    assert_eq!(
+        link.feed(&message(&result)),
+        LinkStep::Wait,
+        "nothing more is read"
+    );
+}
+
+#[test]
+fn events_split_across_pieces_and_unrelated_messages_are_read_in_order() {
+    let mut link = link();
+    let bytes = event("endpoint", "/m?s=1");
+    let (first, rest) = bytes.split_at(9);
+    assert_eq!(link.feed(first), LinkStep::Wait);
+    sent(link.feed(rest));
+    // A notification the member sends first is not initialize's answer.
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {}});
+    assert_eq!(link.feed(&message(&note)), LinkStep::Wait);
+    sent(link.feed(&message(&offer())));
+}
+
+#[test]
+fn an_address_on_another_origin_is_never_followed() {
+    let mut link = link();
+    assert_eq!(
+        link.feed(&event("endpoint", "https://elsewhere.example/messages")),
+        LinkStep::Abandon
+    );
+    assert!(link.over());
+    assert_eq!(link.first(), refused());
+}
+
+#[test]
+fn a_bad_stream_abandons_the_link_and_a_failed_post_keeps_its_status() {
+    assert_eq!(link().opened(200, false), LinkStep::Abandon);
+    assert_eq!(link().opened(404, true), LinkStep::Abandon);
+    assert_eq!(link().broken(), LinkStep::Abandon);
+    let mut link = link();
+    sent(link.feed(&event("endpoint", "/m?s=1")));
+    assert_eq!(
+        link.posted(ladder::exchange::INITIALIZE, 500),
+        LinkStep::Settle(Answer::failure(500))
+    );
+}
+
+#[test]
+fn each_post_uses_its_own_acknowledgement() {
+    let mut link = link();
+    sent(link.feed(&event("endpoint", "/messages")));
+    sent(link.feed(&message(&offer())));
+    link.post_head(ladder::exchange::INITIALIZED, 202);
+    link.post_head(ladder::exchange::INITIALIZE, 503);
+    assert_eq!(link.post_end(ladder::exchange::INITIALIZE), LinkStep::Wait);
+    let call = sent(link.post_end(ladder::exchange::INITIALIZED));
+    link.post_head(call.exchange, 429);
+    assert_eq!(
+        link.post_end(call.exchange),
+        LinkStep::Settle(Answer::failure(429))
+    );
+    assert!(link.over());
+}
+
+#[test]
+fn an_initialize_the_member_refuses_abandons_the_link() {
+    let mut link = link();
+    sent(link.feed(&event("endpoint", "/m?s=1")));
+    let refusal = json!({"jsonrpc": "2.0", "id": INITIALIZE_ID,
+        "error": {"code": -32602, "message": "unsupported"}});
+    assert_eq!(link.feed(&message(&refusal)), LinkStep::Abandon);
+}
+
+#[test]
+fn a_members_message_ahead_of_the_calls_answer_is_kept_for_the_call_to_relay() {
+    let mut link = link();
+    assert_eq!(link.opened(200, true), LinkStep::Wait);
+    let init = sent(link.feed(&event("endpoint", "/messages?sessionId=abc")));
+    assert_eq!(link.posted(init.exchange, 202), LinkStep::Wait);
+    let initialized = sent(link.feed(&message(&offer())));
+    // Nothing the member says before the call is out is the call's.
+    assert!(link.take_notices().is_empty());
+    let call = sent(link.posted(initialized.exchange, 202));
+    assert_eq!(link.posted(call.exchange, 202), LinkStep::Wait);
+
+    let progress = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+        "params": {"progressToken": "busbar-1", "progress": 1, "total": 2}});
+    let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
+    let mut chunk = message(&progress);
+    chunk.extend_from_slice(&message(&result));
+    let LinkStep::Settle(_) = link.feed(&chunk) else {
+        panic!("the call's answer settles the link");
+    };
+    let notices = link.take_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let kept: Value = busbar_contract::json::parse(notices[0].as_bytes()).unwrap();
+    assert_eq!(kept, progress);
+    assert!(link.take_notices().is_empty(), "taken once");
+}

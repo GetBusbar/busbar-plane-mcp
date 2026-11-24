@@ -73,9 +73,8 @@ h2_boot "$WORK" "$H2_GROUPS_YAML" || { echo "FAIL	boot failed, see $WORK/busbar.
 failures=0
 detail=""
 
-read -r kid tok <<<"$(h2_mint h2-oracle)"
-[ -n "$tok" ] || { h2_verdict FAIL "mint failed"; exit 1; }
-bound="$(h2_bind "$tok")"
+read -r kid bound <<<"$(h2_mint h2-oracle)"
+[ -n "$bound" ] || { h2_verdict FAIL "mint failed"; exit 1; }
 
 # ── CALL A, under card 0 (fee 1) ──────────────────────────────────────────────────────────────────
 read -r a_status _ <<<"$(h2_call "$bound" "under-card-0")"
@@ -84,7 +83,7 @@ spend_a="$(h2_usage_field "$kid" spend_cents)"
 [ "$spend_a" -eq 1 ] || { failures=$((failures+1)); detail="${detail}spend after call A = ${spend_a}(want 1, card 0's fee -- the rest of this leg is meaningless if the opening card does not price its own window); "; }
 
 # ── CARD 1 ────────────────────────────────────────────────────────────────────────────────────────
-apply="$(h2_apply_plane_fee 7)" || h2_verdict FAIL "could not apply the second card"
+apply="$(h2_apply_plane_fee 7)"
 case "$apply" in
   *'"applied":true'*) ;;
   *) failures=$((failures+1)); detail="${detail}the second card (tools.fees.per_request 7, through POST /config/apply) did not apply: ${apply}; " ;;

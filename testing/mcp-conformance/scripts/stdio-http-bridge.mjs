@@ -41,7 +41,6 @@
 //         MCP_BRIDGE_BEARER=<token>                 optional; the official leg's shim usually
 //                                                   supplies the credential instead.
 
-import { createSseReader } from '../src/core/sse-reader.mjs';
 import { createWriteStream } from 'node:fs';
 
 // A harness-owned pipe, separate from both MCP stdout and diagnostic stderr. Standalone
@@ -127,7 +126,7 @@ function deliver(status, contentType, text) {
     return;
   }
   if (/text\/event-stream/i.test(contentType || '')) {
-    const events = createSseReader(frame => deliverFrame(status, frame));
+    const events = sseReader(status);
     if (events(text, true) === 0 && status >= 400) throw new Error(`HTTP ${status} returned no JSON-RPC body`);
   } else if (!deliverFrame(status, text) && status >= 400) {
     throw new Error(`HTTP ${status} returned no JSON-RPC body`);
@@ -146,9 +145,37 @@ function deliverFrame(status, frame) {
   return true;
 }
 
+// One SSE event joins all of its data fields. CR, LF and CRLF are line separators, including
+// a CRLF split between two transport chunks. UTF-8 is decoded before this incremental parser.
+function sseReader(status) {
+  let pending = '', data = [], delivered = 0;
+  const line = (value) => {
+    if (value === '') {
+      if (data.length && deliverFrame(status, data.join('\n'))) delivered += 1;
+      data = [];
+    } else if (value === 'data') data.push('');
+    else if (value.startsWith('data:')) data.push(value.slice(value[5] === ' ' ? 6 : 5));
+  };
+  return (chunk, final = false) => {
+    pending += chunk;
+    for (;;) {
+      const at = pending.search(/[\r\n]/);
+      if (at < 0 || (!final && pending[at] === '\r' && at + 1 === pending.length)) break;
+      const width = pending[at] === '\r' && pending[at + 1] === '\n' ? 2 : 1;
+      line(pending.slice(0, at));
+      pending = pending.slice(at + width);
+    }
+    if (final) {
+      if (pending !== '') line(pending);
+      if (data.length) throw new Error('SSE stream ended before its event separator');
+    }
+    return delivered;
+  };
+}
+
 async function deliverStreaming(status, body) {
   const decoder = new TextDecoder();
-  const events = createSseReader(frame => deliverFrame(status, frame));
+  const events = sseReader(status);
   for await (const chunk of body) events(decoder.decode(chunk, { stream: true }));
   if (events(decoder.decode(), true) === 0 && status >= 400) {
     throw new Error(`HTTP ${status} returned no JSON-RPC body`);
@@ -167,12 +194,12 @@ function fail(error) {
  * several requests in flight before reading any answer, and a bridge that serialised them would
  * make every one of those tests a statement about this file.
  */
-async function forward(raw, sequence, signal) {
+async function forward(raw, sequence) {
   let parsed = null;
   try { parsed = JSON.parse(raw.toString('utf8')); } catch { /* forwarded verbatim; see header */ }
   let res;
   try {
-    res = await fetch(url, { method: 'POST', headers: headersFor(parsed), body: raw, signal });
+    res = await fetch(url, { method: 'POST', headers: headersFor(parsed), body: raw });
   } catch (e) {
     // A dead endpoint must look like a dead endpoint, never like a conformance verdict.
     throw new Error(`POST ${url} failed: ${e}`);
@@ -200,13 +227,14 @@ async function forward(raw, sequence, signal) {
 // would sanitise exactly the input under test.
 let buf = Buffer.alloc(0);
 const inFlight = new Set();
+let inputEnded = false;
 let sequence = 0;
 function forwarded(raw) {
-  const controller = new AbortController();
-  inFlight.add(controller);
-  forward(raw, ++sequence, controller.signal)
-    .catch(error => { if (!controller.signal.aborted) fail(error); })
-    .finally(() => inFlight.delete(controller));
+  const work = forward(raw, ++sequence).catch(fail).finally(() => {
+    inFlight.delete(work);
+    if (inputEnded && inFlight.size === 0 && !failed) process.exitCode = 0;
+  });
+  inFlight.add(work);
 }
 process.stdin.on('data', (chunk) => {
   buf = Buffer.concat([buf, chunk]);
@@ -221,11 +249,9 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
-// Allow already-submitted finite replies to drain when stdin closes. A held SSE response
-// can stay open until the client disconnects, so cancel outstanding requests after that grace.
+// EOF on stdin is the shutdown signal for a stdio server, and this adapter is what stands in for
+// one. Exiting keeps `SHUTDOWN`-shaped tests honest instead of hanging them to a failsafe.
 process.stdin.on('end', () => {
-  if (inFlight.size === 0) return;
-  setTimeout(() => {
-    for (const controller of inFlight) controller.abort();
-  }, 1000).unref();
+  inputEnded = true;
+  if (inFlight.size === 0 && !failed) process.exitCode = 0;
 });

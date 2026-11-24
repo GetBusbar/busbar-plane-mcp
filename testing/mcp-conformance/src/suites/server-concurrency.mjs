@@ -6,7 +6,7 @@
 // once and no id is invented.
 
 import { test } from '../core/runner.mjs';
-import { request, notification, ERR, SUBSCRIPTION_ID_KEY } from '../core/jsonrpc.mjs';
+import { request, notification, ERR, SUBSCRIPTION_ID_KEY, firstResourceUri } from '../core/jsonrpc.mjs';
 
 async function withServer(ctx, fn) {
   const peer = ctx.target.spawnServer();
@@ -106,6 +106,7 @@ test({
     // Deterministic barrier: wait for every id, not for a duration.
     for (const id of ids) await peer.waitForId(id, 20000);
 
+    await peer.stop();
     const counts = new Map();
     for (const m of peer.messages) {
       if (m && m.id !== undefined && ('result' in m || 'error' in m)) {
@@ -153,6 +154,7 @@ test({
           `waiting for ${typeof id} id ${JSON.stringify(id)} failed: ${error.message}`);
       }
     }
+    await peer.stop();
     for (const id of wanted) {
       const replies = peer.messages.filter((m) => m
         && typeof m.id === typeof id && m.id === id
@@ -270,31 +272,7 @@ test({
   }),
 });
 
-// SUBSCRIPTIONS ARE OPTIONAL, SO THIS CLAUSE IS CONDITIONAL — AND A CONDITIONAL CLAUSE STILL HAS A
-// CONTRAPOSITIVE TO ASSERT.
-//
-// The clause used to answer "this server offers no subscriptions" with a SKIP, and under
-// MCP_NO_SKIPS=1 that is a FAILURE naming a surface nobody touched. That report was wrong about the
-// subject and wrong about itself. `2026-07-28` makes subscriptions optional and the pinned suite's
-// required scenario set contains no subscription scenario, so a server that declares no
-// `listChanged` on any capability is VACUOUSLY SATISFYING SUB.ACK-FIRST — there is no subscription
-// for an acknowledgement to be late for.
-//
-// But "vacuously satisfied" is a CLAIM, and it is falsifiable. A server that declares no
-// subscriptions must actually not have any:
-//
-//   1. `subscriptions/listen` MUST be answered, and answered as a method this server does not
-//      implement: a well-formed `-32601` naming the request's own id. A server that hangs, or that
-//      answers a RESULT, has a subscription surface it did not declare — which is worse than
-//      declaring one, because no client will ever look for it.
-//   2. NOTHING may arrive on the notification channel afterwards. A `notifications/…` frame from a
-//      server that just said it has no subscriptions is the exact defect SUB.ACK-FIRST exists to
-//      catch, arriving with no acknowledgement at all rather than merely before one.
-//
-// So the test now has TWO branches and no skip, and both are real assertions. The control takes the
-// declaring branch (it declares `tools.listChanged`) and busbar takes the contrapositive branch, so
-// one run of the two legs exercises both halves. Nothing was weakened: every assertion below the
-// declaring branch is byte-identical to what it was.
+// Probe a filter the server declares, or verify the method is absent when it declares none.
 test({
   id: 'CONC.SUBSCRIPTION-ACK-FIRST',
   title: 'subscriptions/listen acknowledges before any notification, or the server has no subscriptions at all',
@@ -304,9 +282,19 @@ test({
     peer.send(request(1, 'server/discover'));
     const disc = await peer.waitForId(1);
     const caps = (disc.result && disc.result.capabilities) || {};
-    const supportsListChanged = Object.values(caps).some((c) => c && c.listChanged);
-    ctx.variance('subscriptions.declaresListChanged', supportsListChanged);
-    if (!supportsListChanged) {
+    const notifications = {};
+    for (const kind of ['tools', 'prompts', 'resources']) {
+      if (caps[kind]?.listChanged === true) notifications[`${kind}ListChanged`] = true;
+    }
+    ctx.variance('subscriptions.declaresListChanged', Object.keys(notifications).length > 0);
+    if (Object.keys(notifications).length === 0 && caps.resources?.subscribe === true) {
+      peer.send(request(2, 'resources/list'));
+      const listed = await peer.waitForId(2);
+      const uri = firstResourceUri(listed.result);
+      if (!uri) ctx.skip('resource updates are supported, but no concrete resource was listed for the filter');
+      notifications.resourceSubscriptions = [uri];
+    }
+    if (Object.keys(notifications).length === 0) {
       // THE CONTRAPOSITIVE. Not a skip: an assertion that the declaration was true.
       peer.send(request(50, 'subscriptions/listen', {
         notifications: { toolsListChanged: true },
@@ -343,9 +331,7 @@ test({
       return;
     }
 
-    peer.send(request(50, 'subscriptions/listen', {
-      notifications: { toolsListChanged: true },
-    }));
+    peer.send(request(50, 'subscriptions/listen', { notifications }));
 
     let ack = null;
     try {
@@ -380,13 +366,12 @@ test({
     }
 
     const SUB_KEY = 'io.modelcontextprotocol/subscriptionId';
-    const subscriptionId = ack.params?._meta?.[SUB_KEY];
-    ctx.assert('SUB.ACK-FIRST', subscriptionId !== undefined,
+    ctx.assert('SUB.ACK-FIRST',
+      Boolean(ack.params && ack.params._meta && ack.params._meta[SUB_KEY] !== undefined),
       `acknowledgement lacks ${SUB_KEY}: ${JSON.stringify(ack.params)}`);
-    if (subscriptionId !== undefined) {
-      ctx.assert('SUB.ACK-FIRST', subscriptionId === 50,
-        `subscriptionId=${subscriptionId} expected the listen request id 50`);
-    }
+    ctx.assert('SUB.ACK-FIRST',
+      ack.params._meta[SUB_KEY] === 50,
+      `subscriptionId=${ack.params._meta[SUB_KEY]} expected the listen request id 50`);
 
     // Every notification arriving before the ack on this subscription is a
     // violation. Notifications for OTHER subscriptions may interleave.

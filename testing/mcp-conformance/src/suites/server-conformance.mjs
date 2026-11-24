@@ -5,7 +5,7 @@ import { test } from '../core/runner.mjs';
 import { REVISION } from '../core/spec.mjs';
 import {
   request, notification, ERR, RETIRED_ERROR_CODES, SPEC_DEFINED_CODES,
-  classify, SERVER_INFO_KEY, PROTOCOL_VERSION_KEY, CLIENT_CAPS_KEY,
+  classify, isMcpEnvelope, jsonEqual, firstResourceUri, SERVER_INFO_KEY, PROTOCOL_VERSION_KEY, CLIENT_CAPS_KEY,
 } from '../core/jsonrpc.mjs';
 
 // Helper: start a fresh server peer for one test.
@@ -85,9 +85,11 @@ test({
       ctx.assert('BASE.ERR.CODE-INTEGER', Number.isInteger(res.error.code));
       ctx.assert('BASE.ERR.SHAPE', typeof res.error.message === 'string');
       ctx.assert('VER.UNSUPPORTED-ERROR',
-        Array.isArray(res.error.data && res.error.data.supported),
+        Array.isArray(res.error.data?.supported) && res.error.data.supported.length > 0
+          && res.error.data.supported.every(version => typeof version === 'string' && version.length > 0),
         `data=${JSON.stringify(res.error.data)}`);
-      // The spec shows `requested` in the example but does not require it.
+      ctx.assert('VER.UNSUPPORTED-ERROR', res.error.data?.requested === '1900-01-01',
+        'the returned requested version must identify the rejected offer');
       ctx.variance('unsupportedVersion.hasRequestedField',
         Boolean(res.error.data && 'requested' in res.error.data));
       ctx.variance('unsupportedVersion.supported', res.error.data && res.error.data.supported);
@@ -221,8 +223,8 @@ test({
       const r1 = await p1.waitForId(1);
       const r2 = await p2.waitForId(1);
       if (r1.error || r2.error) ctx.skip('tools/list not supported');
-      const n1 = JSON.stringify((r1.result.tools || []).map((t) => t.name));
-      const n2 = JSON.stringify((r2.result.tools || []).map((t) => t.name));
+      const n1 = JSON.stringify((r1.result.tools || []).map((t) => t.name).sort());
+      const n2 = JSON.stringify((r2.result.tools || []).map((t) => t.name).sort());
       ctx.assert('TOOLS.SET-NOT-CONNECTION-SCOPED', n1 === n2, `conn1=${n1} conn2=${n2}`);
     } finally {
       await p1.stop();
@@ -426,8 +428,7 @@ function sampleValue(s, depth = 0) {
   const type = Array.isArray(s.type) ? s.type.find((t) => t !== 'null') : s.type;
   switch (type) {
     case 'string': return typeof s.minLength === 'number' && s.minLength > 0
-      ? 'x'.repeat(s.minLength)
-      : 'conformance-probe'.slice(0, Number.isInteger(s.maxLength) ? s.maxLength : undefined);
+      ? 'x'.repeat(s.minLength) : 'conformance-probe';
     case 'integer': return Number.isFinite(s.minimum) ? Math.ceil(s.minimum) : 1;
     case 'number': return Number.isFinite(s.minimum) ? s.minimum : 1;
     case 'boolean': return true;
@@ -459,17 +460,6 @@ export function validateAgainstSchema(value, schema, path = '$') {
     'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minProperties', 'maxProperties']);
   const types = new Set(['null', 'boolean', 'object', 'array', 'number', 'integer', 'string']);
   const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-  // JSON numbers have mathematical equality, including 0 === -0. Object key order
-  // is immaterial, and that rule also applies inside nested const/enum/array values.
-  const jsonEqual = (left, right) => {
-    if (left === right) return true;
-    if (Array.isArray(left) || Array.isArray(right)) {
-      return Array.isArray(left) && Array.isArray(right) && left.length === right.length
-        && left.every((item, i) => jsonEqual(item, right[i]));
-    }
-    return isObject(left) && isObject(right) && Object.keys(left).length === Object.keys(right).length
-      && Object.keys(left).every((key) => Object.hasOwn(right, key) && jsonEqual(left[key], right[key]));
-  };
   const owns = (v, key) => Object.hasOwn(v, key);
   const nonnegative = new Set(['minItems', 'maxItems', 'minLength', 'maxLength', 'minProperties', 'maxProperties']);
   const numeric = new Set(['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf']);
@@ -612,8 +602,10 @@ test({
     await peer.waitForId(1);
     peer.send(request(2, 'tools/list'));
     try { await peer.waitForId(2); } catch { /* optional */ }
-    ctx.assert('STDIO.STDOUT-ONLY-MCP', peer.badLines.length === 0,
-      `non-JSON stdout lines: ${JSON.stringify(peer.badLines.slice(0, 3))}`);
+    await peer.stop();
+    const invalid = peer.messages.filter(message => !isMcpEnvelope(message, true));
+    ctx.assert('STDIO.STDOUT-ONLY-MCP', peer.badLines.length === 0 && invalid.length === 0,
+      `invalid stdout lines=${peer.badLines.length}, invalid JSON-RPC envelopes=${invalid.length}`);
     // Every parsed message must have been carried on exactly one line, which
     // our line splitter already guarantees; the observable violation would be
     // a line that fails to parse because the JSON was split across lines.
@@ -707,12 +699,16 @@ test({
   role: 'server', area: 'conformance', tier: 'push', peer: 'fake',
   catches: 'A server omitting required caching hints, so every client re-fetches the tool list on every turn.',
   run: (ctx) => withServer(ctx, async (peer) => {
-    const CACHEABLE = ['server/discover', 'tools/list', 'prompts/list', 'resources/list'];
+    const queries = ['server/discover', 'tools/list', 'prompts/list', 'resources/list', 'resources/templates/list']
+      .map(method => [method, {}]);
     let checked = 0;
-    for (const [i, method] of CACHEABLE.entries()) {
-      peer.send(request(i + 1, method));
-      let res;
-      try { res = await peer.waitForId(i + 1, 8000); } catch { continue; }
+    for (const [i, [method, params]] of queries.entries()) {
+      peer.send(request(i + 1, method, params));
+      const res = await peer.waitForId(i + 1, 8000);
+      if (method === 'resources/list') {
+        const uri = firstResourceUri(res.result);
+        if (uri) queries.push(['resources/read', { uri }]);
+      }
       if (res.error || !res.result) continue;            // unsupported: not our business
       if (res.result.resultType !== 'complete') continue; // hints only apply to complete
       checked += 1;
