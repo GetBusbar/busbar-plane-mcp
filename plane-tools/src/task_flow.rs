@@ -757,7 +757,7 @@ impl Mcp {
             }
             Some(Verb::Cancel) => {
                 if task.status().is_terminal() {
-                    return self.task_ack(s, out, true);
+                    return self.task_ack(s, out, false);
                 }
                 commit(out, &mut s.scratch, |w| {
                     tasks::cancel_ops(w, id, &task, now)

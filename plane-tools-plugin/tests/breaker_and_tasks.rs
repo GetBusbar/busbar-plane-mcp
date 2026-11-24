@@ -1071,6 +1071,19 @@ fn tasks_a_a_declared_caller_gets_a_task_reads_it_receives_its_result_and_can_ca
     );
     assert_eq!(done["result"]["result"]["content"], json!([]), "{done}");
 
+    let repeated = one(
+        &mut core,
+        &node,
+        "alice",
+        &message("tasks/cancel", json!({"taskId": task}), tasks.clone()),
+        None,
+    );
+    assert_eq!(repeated.status, Some(200));
+    assert!(!repeated
+        .audits
+        .iter()
+        .any(|(_, action)| action == "mcp_task.cancel"));
+
     let mut second = Flight::open(
         &mut core,
         &node,

@@ -18,6 +18,25 @@ use busbar_contract::net::{
 };
 
 #[test]
+fn an_already_visited_schema_at_the_depth_limit_is_complete() {
+    let mut other = json!({"$ref": "#"});
+    for _ in 1..super::MAX_COMBINATOR_DEPTH {
+        other = json!({"allOf": [other]});
+    }
+    assert!(guard(&other, &json!({"ordinary": 1}), public()).is_ok());
+}
+
+#[test]
+fn argument_preflight_charges_decoded_keys_before_their_values() {
+    let mut nodes = super::MAX_INSPECTION_WORK - 3;
+    assert_eq!(
+        super::weigh_written(br#"{"\u0061":0,"b":1}"#, 0, &mut nodes),
+        Err(ArgWhy::WorkExceeded)
+    );
+    assert_eq!(nodes, super::MAX_INSPECTION_WORK + 1);
+}
+
+#[test]
 fn schema_combinator_exhaustion_refuses_instead_of_dropping_host_declarations() {
     for keyword in ["allOf", "anyOf", "oneOf"] {
         let mut declaration = json!({"format":"hostname"});
@@ -645,6 +664,15 @@ fn arguments_nested_past_the_bound_are_refused_rather_than_truncated() {
     let err = guard(&json!({"type": "object"}), &deep, public())
         .expect_err("a document too deep to walk must refuse, not pass");
     assert_eq!(err.why, ArgWhy::DepthExceeded);
+    assert!(!err.to_string().contains("carries a URL"));
+    let mut deep_schema = json!({});
+    for _ in 0..100 {
+        deep_schema = json!({"nested": deep_schema});
+    }
+    let err = guard(&deep_schema, &json!({}), public()).expect_err("schema depth");
+    assert_eq!(err.why, ArgWhy::DepthExceeded);
+    assert!(err.to_string().contains("input schema"));
+    assert!(!err.to_string().contains("carries a URL"));
 
     assert!(guard(&json!({"type": "object"}), &json!({"n": "hi"}), public()).is_ok());
 }

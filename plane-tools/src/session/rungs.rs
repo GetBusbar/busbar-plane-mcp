@@ -296,7 +296,7 @@ impl Mcp {
             return Ok(());
         };
         let step = if flags & plane::P_HEAD != 0 {
-            let (status, content_type, _) = read_head(bytes);
+            let (status, content_type, _) = read_head(bytes, s.wall_ns);
             let status = status.unwrap_or(0);
             if exchange == link::LINK {
                 link.opened(status, content_type.starts_with("text/event-stream"))
