@@ -547,49 +547,53 @@ pub fn custom_param_mismatch(
     }
     // The grammar and the repeats are judged above, so every annotation met here is a valid,
     // distinct token.
-    let refused = crate::adapt::for_each_annotation(entry.input_raw.as_ref(), |path, suffix| {
-        let property = || path;
-        let mut header_name = crate::cold::owned!("mcp-param-{suffix}");
-        header_name.make_ascii_lowercase();
-        let value = header(&header_name);
-        let header_value = value.as_deref().map(str::trim);
-        let body = path.argument_text(arguments.as_bytes());
-        let refusal = match (header_value, body.as_deref()) {
-            (None, None) => return ControlFlow::Continue(()),
-            (None, Some(_)) => crate::cold::owned!(
-                "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
+    let refused = crate::adapt::for_each_annotation(
+        entry.input_raw.as_ref(),
+        arguments,
+        true,
+        |path, suffix, body| {
+            let property = || path;
+            let mut header_name = crate::cold::owned!("mcp-param-{suffix}");
+            header_name.make_ascii_lowercase();
+            let value = header(&header_name);
+            let header_value = value.as_deref().map(str::trim);
+            let refusal = match (header_value, body.as_deref()) {
+                (None, None) => return ControlFlow::Continue(()),
+                (None, Some(_)) => crate::cold::owned!(
+                    "`{property}` carries an `x-mcp-header` annotation, so a request whose body \
                  sets it must also carry the `Mcp-Param-{suffix}` header. Without it an \
                  intermediary routes on a parameter it cannot see.",
-                property = property()
-            ),
-            (Some(_), None) => crate::cold::owned!(
-                "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
+                    property = property()
+                ),
+                (Some(_), None) => crate::cold::owned!(
+                    "The `Mcp-Param-{suffix}` header is set but the body's `arguments.{property}` \
                  is absent or is not a string, an integer or a boolean, so there is nothing \
                  for it to mirror.",
-                property = property()
-            ),
-            (Some(header_value), Some(body)) => {
-                let Some(decoded) = decode_sentinel(header_value) else {
-                    return ControlFlow::Break(crate::cold::owned!(
+                    property = property()
+                ),
+                (Some(header_value), Some(body)) => {
+                    let Some(decoded) = decode_sentinel(header_value) else {
+                        return ControlFlow::Break(crate::cold::owned!(
                         "The `Mcp-Param-{suffix}` header carries a `=?base64?…?=` sentinel whose \
                          contents are not valid Base64. It is refused rather than decoded \
                          leniently: two intermediaries that disagree about the same bytes are two \
                          different requests."
                     ));
-                };
-                if decoded != body {
-                    crate::cold::owned!(
-                        "The `Mcp-Param-{suffix}` header does not match the body's \
+                    };
+                    if decoded != body {
+                        crate::cold::owned!(
+                            "The `Mcp-Param-{suffix}` header does not match the body's \
                          `arguments.{property}`.",
-                        property = property()
-                    )
-                } else {
-                    return ControlFlow::Continue(());
+                            property = property()
+                        )
+                    } else {
+                        return ControlFlow::Continue(());
+                    }
                 }
-            }
-        };
-        ControlFlow::Break(refusal)
-    });
+            };
+            ControlFlow::Break(refusal)
+        },
+    );
     match refused {
         ControlFlow::Break(refusal) => Some(Cow::Owned(refusal)),
         ControlFlow::Continue(()) => None,

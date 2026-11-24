@@ -493,7 +493,7 @@ pub struct Call {
     pub(crate) redeemed: Option<String>,
     /// The admission that waits on the redeem or the verdicts.
     pub(crate) admission: Option<Admission>,
-    pub(crate) dests: Vec<String>,
+    pub(crate) dests: indexmap::IndexSet<String>,
     pub(crate) judged: BTreeMap<String, u64>,
     /// The admitted call, shared: a step that needs it beside the call's own state takes a reference
     /// count, never a copy of its arguments.
@@ -745,7 +745,7 @@ impl Call {
             publication: None,
             redeemed: None,
             admission: None,
-            dests: Vec::new(),
+            dests: indexmap::IndexSet::new(),
             judged: BTreeMap::new(),
             admitted: None,
             round: 1,
@@ -3113,8 +3113,9 @@ impl Mcp {
                 }
                 tag::JUDGE_ANS => {
                     if let Ok(ans) = rec.pod::<JudgeAns>() {
-                        if let Some(dest) =
-                            usize::try_from(ans.check).ok().and_then(|i| s.dests.get(i))
+                        if let Some(dest) = usize::try_from(ans.check)
+                            .ok()
+                            .and_then(|i| s.dests.get_index(i))
                         {
                             s.judged.insert(dest.clone(), u64::from(ans.verdict));
                         }
@@ -4238,10 +4239,10 @@ impl Mcp {
         let Some(admission) = s.admission.clone() else {
             return Ok(());
         };
-        let mut found: Vec<String> = Vec::new();
+        let mut found = indexmap::IndexSet::new();
         let _ = judge_arguments(admission, &mut |_, dest| {
-            if !found.iter().any(|d| d == dest) {
-                found.push(crate::cold::text(dest));
+            if !found.contains(dest) {
+                found.insert(crate::cold::text(dest));
             }
             Some(u64::from(plane::DEST_ALLOWED))
         });

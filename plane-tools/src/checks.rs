@@ -79,10 +79,9 @@ pub(crate) fn elements(array: &[u8]) -> Option<Elements<'_>> {
     (array.first() == Some(&b'[')).then_some(Elements { array, at: 1 })
 }
 
-impl<'a> Iterator for Elements<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<&'a [u8]> {
+impl Elements<'_> {
+    /// The next element's range relative to the array.
+    pub(crate) fn next_span(&mut self) -> Option<busbar_contract::spans::Span> {
         let blank = |at: usize| {
             self.array[at.min(self.array.len())..]
                 .iter()
@@ -95,14 +94,22 @@ impl<'a> Iterator for Elements<'a> {
             return None;
         }
         let end = busbar_contract::spans::value_end(self.array, start)?;
-        let item = self.array.get(start..end)?;
+        self.array.get(start..end)?;
         let after = end + blank(end);
         match self.array.get(after) {
             Some(b',') => self.at = after + 1,
             Some(b']') => self.at = after,
             _ => self.at = self.array.len(),
         }
-        Some(item)
+        Some(busbar_contract::spans::Span::new(start, end))
+    }
+}
+
+impl<'a> Iterator for Elements<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_span().map(|span| span.of(self.array))
     }
 }
 
