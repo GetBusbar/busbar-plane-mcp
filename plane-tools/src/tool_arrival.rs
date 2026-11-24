@@ -16,8 +16,9 @@
 use std::borrow::Cow;
 
 use crate::checks::{check_request, member, text_member, STATUS};
-use crate::codec::CODE_METHOD_NOT_FOUND;
+use crate::codec::{wire_json::is_integer, CODE_METHOD_NOT_FOUND};
 use crate::raw::Raw;
+use crate::revision::Revision;
 use crate::tool_ops::{self as ops, RpcMethodRow, Sender};
 
 /// The message a body that is not JSON is refused with.
@@ -120,6 +121,56 @@ pub fn echoed_id(body: &[u8]) -> Option<Raw> {
     member(body, "id")
         .filter(|id| legible_id(id))
         .map(Raw::from_written)
+}
+
+/// Validate the wire shape of a methodless HTTP session message. The shared correlated response
+/// readers accept looser payloads for interoperability and require an outstanding request ID.
+pub(crate) fn response(body: &Raw, revision: Revision) -> Result<(), Refusal> {
+    let body = body.as_bytes();
+    let id = member(body, "id");
+    let valid_id = id.filter(|id| id.starts_with(b"\"") || is_integer(id));
+    let reject = |message| invalid(message, valid_id.map(Raw::from_written));
+    if body.first() != Some(&b'{') {
+        return Err(reject(
+            "The request body must be a single JSON-RPC message object; batches are not \
+             supported.",
+        ));
+    }
+    if text_member(body, "jsonrpc").as_deref() != Some("2.0") {
+        return Err(reject("`jsonrpc` is required and must be exactly \"2.0\"."));
+    }
+    let result = member(body, "result");
+    let error = member(body, "error");
+    if result.is_some() == error.is_some() {
+        return Err(reject(
+            "A message without `method` must carry exactly one of `result` or `error`.",
+        ));
+    }
+    let may_omit_id = error.is_some() && revision == Revision::R2025_11_25;
+    if valid_id.is_none() && !(may_omit_id && id.is_none()) {
+        return Err(reject(
+            "The response's `id` must be a string or an integer.",
+        ));
+    }
+    if let Some(result) = result {
+        if !result.starts_with(b"{")
+            || member(result, "_meta").is_some_and(|meta| !meta.starts_with(b"{"))
+        {
+            return Err(reject(
+                "A response's `result` must be an object with object `_meta` when present.",
+            ));
+        }
+    }
+    if let Some(error) = error {
+        if !member(error, "code").is_some_and(is_integer)
+            || !member(error, "message").is_some_and(|message| message.starts_with(b"\""))
+        {
+            return Err(reject(
+                "A response's `error` must contain an integer `code` and a string `message`.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The shared MCP request envelope, including the shape of present parameters. Session and

@@ -459,6 +459,34 @@ fn the_member_readers_read_what_a_tree_reads() {
     }
 }
 
+#[test]
+fn integer_values_keep_exact_decimal_and_exponent_semantics() {
+    use super::wire_json::is_integer;
+
+    for integer in [
+        "1844674407370955161700",
+        "-32601.0",
+        "9e0",
+        "1200e-2",
+        "0.012e3",
+        "-0.000e-9999999999999999999999999999999999999",
+        "0.1e9999999999999999999999999999999999999",
+    ] {
+        assert!(is_integer(integer.as_bytes()), "{integer}");
+    }
+    for other in [
+        "1200e-3",
+        "18446744073709551617.0000000000000000001",
+        "1e-9999999999999999999999999999999999999",
+        "null",
+        "true",
+        "[]",
+        r#""1""#,
+    ] {
+        assert!(!is_integer(other.as_bytes()), "{other}");
+    }
+}
+
 /// TWO IDS ARE ONE ID WHEN THE CONTRACT'S `read_response` SAYS SO, over every pair of the
 /// spellings below: a string only answers the same string, a number answers any spelling of its
 /// value (`1`, `1.0`, `10e-1`), zero answers zero under any sign and exponent.

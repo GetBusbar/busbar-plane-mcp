@@ -251,12 +251,69 @@ pub(crate) enum Arrival {
     NotAllowed,
 }
 
-/// READ ONE ARRIVAL on the endpoint. `session` is the `Mcp-Session-Id` header, `version` the
-/// `MCP-Protocol-Version` header, `accept` the `Accept` header, `query` the request's query string.
-pub(crate) fn arrive(
+/// Split HTTP list members or parameters without treating quoted delimiters as separators.
+fn http_split(value: &str, delimiter: char) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    value.split(move |ch| {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted && ch == delimiter {
+            return true;
+        }
+        false
+    })
+}
+
+/// Whether an HTTP qvalue (up to three decimal digits) gives a representation positive weight.
+fn positive_quality(value: &str) -> bool {
+    match value.as_bytes() {
+        b"1" => true,
+        [b'1', b'.', digits @ ..] => digits.len() <= 3 && digits.iter().all(|digit| *digit == b'0'),
+        [b'0', b'.', digits @ ..] => {
+            digits.len() <= 3
+                && digits.iter().all(u8::is_ascii_digit)
+                && digits.iter().any(|digit| *digit != b'0')
+        }
+        _ => false,
+    }
+}
+
+/// A GET client explicitly lists the event-stream representation with nonzero quality. The
+/// response's Content-Type is bare text/event-stream, so ranges with media parameters do not match.
+fn accepts_event_stream(accept: &str) -> bool {
+    http_split(accept, ',').any(|range| {
+        let mut parts = http_split(range, ';').map(str::trim_ascii);
+        if !parts
+            .next()
+            .is_some_and(|media| media.eq_ignore_ascii_case("text/event-stream"))
+        {
+            return false;
+        }
+        let mut quality = None;
+        for parameter in parts.filter(|part| !part.is_empty()) {
+            let Some((name, value)) = parameter.split_once('=') else {
+                return false;
+            };
+            if !name.trim_ascii().eq_ignore_ascii_case("q") || quality.is_some() {
+                return false;
+            }
+            quality = Some(value.trim_ascii());
+        }
+        quality.is_none_or(positive_quality)
+    })
+}
+
+/// READ ONE ARRIVAL on the endpoint. The session and version are their corresponding MCP headers,
+/// `accept` holds the Accept field values, and `query` is the request's query string.
+pub(crate) fn arrive<'a>(
     verb: &str,
     query: &str,
-    accept: Option<&str>,
+    accept: impl IntoIterator<Item = &'a str>,
     session: Option<&str>,
     version: Option<&str>,
     body: Option<&Value>,
@@ -276,7 +333,7 @@ pub(crate) fn arrive(
     };
     match verb {
         "GET" => {
-            let streams = accept.is_some_and(|a| a.contains("text/event-stream"));
+            let streams = accept.into_iter().any(accepts_event_stream);
             match session {
                 None if streams && revision::sessionless_get_streams(version) => {
                     Arrival::OpenStream
@@ -377,8 +434,8 @@ pub(crate) enum Step {
     Refuse(Refusal),
 }
 
-/// Reads one message of a session. `legacy` = it arrived at the message address.
-pub(crate) fn step(message: Option<&Raw>, legacy: bool) -> Step {
+/// Reads one message in its negotiated revision. `legacy` = it arrived at the message address.
+pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> Step {
     // The message was read and written by the facade when it arrived: it reads back.
     let Some(mut value) = message.and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok())
     else {
@@ -390,11 +447,13 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool) -> Step {
             data: None,
         });
     };
+    let written = Raw::of(&value);
     if value.get("method").is_none() {
-        // A client's response to a request of the server's.
-        return Step::Accepted;
+        return match crate::tool_arrival::response(&written, revision) {
+            Ok(()) => Step::Accepted,
+            Err(refusal) => Step::Refuse(refusal),
+        };
     }
-    let written = crate::raw::Raw::of(&value);
     let (id, method) = match crate::tool_arrival::request(&written) {
         Ok(crate::tool_arrival::Envelope::Notification { method }) => {
             return if crate::roots::announces(&method, &written) {
@@ -416,7 +475,7 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool) -> Step {
         SessionMethod::Accept => Step::Accepted,
         SessionMethod::Ping => Step::Ping(id),
         SessionMethod::Dispatch => {
-            let Some(raised) = adapt::raise(&crate::raw::Raw::of(&value)) else {
+            let Some(raised) = adapt::raise(&written) else {
                 return Step::Refuse(Refusal {
                     status: STATUS_BAD_REQUEST,
                     id: Some(crate::raw::Raw::of(&id)),
@@ -534,6 +593,30 @@ pub(crate) fn initialize_answer(
         id.as_bytes(),
         result.as_bytes(),
     ))
+}
+
+/// A November 2025 endpoint refusal without a usable request ID omits the ID member.
+pub(crate) fn unidentified_error(refusal: &Refusal) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Error<'a> {
+        code: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<&'a Raw>,
+        message: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        error: Error<'a>,
+        jsonrpc: &'static str,
+    }
+    crate::codec::json(&Envelope {
+        error: Error {
+            code: refusal.code,
+            data: refusal.data.as_ref(),
+            message: &refusal.message,
+        },
+        jsonrpc: "2.0",
+    })
 }
 
 /// The status and body a session's client receives for one dispatch answer: the result in the session
