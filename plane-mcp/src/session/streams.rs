@@ -112,6 +112,7 @@ impl Mcp {
     /// resolution of its principal) and, with `trust`, the trust book's verdict on every tool.
     pub(crate) fn reask(&self, s: &mut Call, out: &mut Out<'_>, trust: bool) -> Result<(), Fail> {
         s.grants.clear();
+        s.pending_grants.clear();
         super::cleared(&mut s.entitled);
         s.trusts.clear();
         super::cleared(&mut s.trusted);

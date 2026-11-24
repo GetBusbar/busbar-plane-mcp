@@ -240,7 +240,24 @@ pub(crate) fn arrive(
         "POST" => {
             let at = adapt::message_session_of(Some(query));
             let kind = match body {
-                Some(value) => adapt::classify_post(&crate::codec::json(value), session, at),
+                Some(value) => {
+                    if at.is_some() {
+                        PostKind::EventStreamMessage
+                    } else if json::pointer(value, "/params/_meta")
+                        .and_then(|meta| meta.get(crate::codec::META_PROTOCOL_VERSION))
+                        .is_some()
+                    {
+                        PostKind::Stateless
+                    } else if session.is_some() {
+                        PostKind::InSession
+                    } else if value.get("method").and_then(Value::as_str)
+                        == Some(adapt::METHOD_INITIALIZE)
+                    {
+                        PostKind::Initialize
+                    } else {
+                        PostKind::Stateless
+                    }
+                }
                 None if at.is_some() => PostKind::EventStreamMessage,
                 None if session.is_some() => PostKind::InSession,
                 None => PostKind::Stateless,
@@ -320,11 +337,43 @@ pub(crate) enum Step {
     Refuse(Refusal),
 }
 
+/// Raise the tree already parsed for session state without serializing its argument payload again.
+fn raise_in_place(value: &mut Value) -> bool {
+    if value.get("method").and_then(Value::as_str).is_none() {
+        return false;
+    }
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    let Some(params) = object
+        .entry("params")
+        .or_insert_with(Value::new_object)
+        .as_object_mut()
+    else {
+        return false;
+    };
+    let Some(meta) = params
+        .entry("_meta")
+        .or_insert_with(Value::new_object)
+        .as_object_mut()
+    else {
+        return false;
+    };
+    meta.insert(
+        crate::codec::META_PROTOCOL_VERSION,
+        Value::from(crate::codec::PROTOCOL_VERSION),
+    );
+    meta.insert(crate::codec::META_CLIENT_CAPABILITIES, Value::new_object());
+    true
+}
+
 /// Reads one message of a session. `legacy` = it arrived at the message address.
 pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
     // The message was read and written by the facade when it arrived: it reads back.
-    let Some(mut value) = message.and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok())
-    else {
+    let parsed = message
+        .as_ref()
+        .and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok());
+    let Some(mut value) = parsed else {
         return Step::Refuse(Refusal {
             status: STATUS_BAD_REQUEST,
             id: None,
@@ -337,8 +386,10 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
         // A client's response to a request of the server's.
         return Step::Accepted;
     }
-    let written = crate::raw::Raw::of(&value);
-    let (id, method) = match crate::tool_arrival::request(&written) {
+    let written = message
+        .as_ref()
+        .expect("a parsed message has its written bytes");
+    let (id, method) = match crate::tool_arrival::request(written) {
         Ok(crate::tool_arrival::Envelope::Notification { .. }) => return Step::Accepted,
         Ok(crate::tool_arrival::Envelope::Request { id, method }) => (id.to_value(), method),
         Err(refusal) => return Step::Refuse(refusal),
@@ -350,7 +401,7 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
         SessionMethod::Accept => Step::Accepted,
         SessionMethod::Ping => Step::Ping(id),
         SessionMethod::Dispatch => {
-            let Some(raised) = adapt::raise(&crate::raw::Raw::of(&value)) else {
+            if !raise_in_place(&mut value) {
                 return Step::Refuse(Refusal {
                     status: STATUS_BAD_REQUEST,
                     id: Some(crate::raw::Raw::of(&id)),
@@ -359,8 +410,7 @@ pub(crate) fn step(message: Option<crate::raw::Raw>, legacy: bool) -> Step {
                     data: None,
                 });
             };
-            // seam (lane D): the raised message as the tree the session lane still dispatches.
-            Step::Dispatch(Box::new(raised.to_value()))
+            Step::Dispatch(Box::new(value))
         }
         SessionMethod::Session => {
             let params = value.get_mut("params").map(Value::take);

@@ -26,7 +26,7 @@
 //! busbar's own ask is never signed: its `requestState` is an opaque random id and the state is a record in
 //! the asking caller's scope (`ask/<id>`, 300 s), redeemed once by a predicated `COMMIT`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_contract::json::{self, JsonValueTrait as _, Value};
@@ -374,6 +374,7 @@ pub struct Call {
     pub(crate) waiting: u8,
     /// `ENTITLE` check number -> grant text.
     pub(crate) grants: Vec<String>,
+    pending_grants: BTreeSet<String>,
     /// The grant answers, shared (a copy handed to a reader is a reference count, not the map).
     pub(crate) entitled: std::sync::Arc<Grants>,
     /// `TRUST` check number -> (server, tool).
@@ -478,6 +479,7 @@ impl Call {
             params: None,
             waiting: 0,
             grants: Vec::new(),
+            pending_grants: BTreeSet::new(),
             entitled: std::sync::Arc::default(),
             trusts: Vec::new(),
             trusted: std::sync::Arc::default(),
@@ -610,6 +612,7 @@ impl Call {
     pub(crate) fn reset_for_admission(&mut self) {
         self.waiting = 0;
         self.grants.clear();
+        self.pending_grants.clear();
         cleared(&mut self.entitled);
         self.trusts.clear();
         cleared(&mut self.trusted);
@@ -626,7 +629,7 @@ impl Call {
     /// Ask core about grant `kind:name`, once a call: not when it is answered already or still asked.
     pub(crate) fn ask_grant(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         kind: &str,
         name: &str,
     ) -> Result<(), Fail> {
@@ -638,15 +641,29 @@ impl Call {
             return Ok(());
         }
         let grant = crate::cold::owned!("{kind}:{name}");
-        if self.grants.contains(&grant) {
+        if self.pending_grants.contains(&grant) {
             return Ok(());
         }
         let check = u32::try_from(self.grants.len()).map_err(|_| Fail::unsupported())?;
         wire::entitle(out, check, &grant)?;
+        self.pending_grants.insert(grant.clone());
         self.grants.push(grant);
         self.waiting |= wait::ENTITLE;
         Ok(())
     }
+}
+
+/// Keep callback indexes in first-seen order while bounding duplicate checks logarithmically.
+fn remember_destination(found: &mut Vec<String>, seen: &mut BTreeSet<String>, dest: &str) {
+    if !seen.contains(dest) {
+        let dest = crate::cold::text(dest);
+        seen.insert(dest.clone());
+        found.push(dest);
+    }
+}
+
+fn needs_kept_session(def: Option<&McpServerDefCfg>) -> bool {
+    def.is_some_and(|def| def.transport != Some(ServerTransport::Stdio))
 }
 
 /// Attach the session's exchange 1 to `member`'s stdio channel (one child per member).
@@ -2082,8 +2099,10 @@ impl Mcp {
                     .push((entry.server.to_string(), entry.tool.clone()));
                 call.waiting |= wait::TRUST;
                 // The session this caller's last call to the member opened and kept, if it kept one.
-                wire::lookup_caller(out, &crate::ladder::kept_key(&entry.server))?;
-                call.waiting |= wait::LOOKUP;
+                if needs_kept_session(def) {
+                    wire::lookup_caller(out, &crate::ladder::kept_key(&entry.server))?;
+                    call.waiting |= wait::LOOKUP;
+                }
             }
             // The epoch an ask state is sealed under, and a presented one is judged against.
             wire::lookup_caller(out, crate::roots::KEY)?;
@@ -3080,10 +3099,9 @@ impl Mcp {
             return Ok(());
         };
         let mut found: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
         let checked = check_arguments(&admitted, &mut |_, dest| {
-            if !found.iter().any(|d| d == dest) {
-                found.push(crate::cold::text(dest));
-            }
+            remember_destination(&mut found, &mut seen, dest);
             Some(u64::from(plane::DEST_ALLOWED))
         });
         // No host verdict can change a walk that never consulted the destination judge.
@@ -4182,6 +4200,22 @@ mod core_refusal_tests;
 #[cfg(test)]
 mod admission_collection_tests {
     use super::*;
+
+    #[test]
+    fn grants_deduplicate_and_are_asked_again_after_reset() {
+        let mut call = Call::new(false, String::new());
+        let mut out = busbar_plugin_abi::records::Reply::new();
+        for _ in 0..2 {
+            call.ask_grant(&mut out, "server", "z").unwrap();
+            call.ask_grant(&mut out, "tool", "a").unwrap();
+        }
+        assert_eq!(call.grants, ["server:z", "tool:a"]);
+        assert_eq!(Records::new(out.as_bytes()).count(), 2);
+        call.reset_for_admission();
+        call.ask_grant(&mut out, "server", "z").unwrap();
+        assert_eq!(call.grants, ["server:z"]);
+        assert_eq!(Records::new(out.as_bytes()).count(), 3);
+    }
 
     #[test]
     fn destinations_keep_first_seen_order_and_skip_duplicates() {

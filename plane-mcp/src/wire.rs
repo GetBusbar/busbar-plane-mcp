@@ -102,7 +102,7 @@ pub(crate) fn attempt(
 }
 
 /// ENTITLE: does the caller hold `grant`? `check` is echoed in the answer.
-pub(crate) fn entitle(out: &mut Out<'_>, check: u32, grant: &str) -> Result<(), Fail> {
+pub(crate) fn entitle(out: &mut impl Writer, check: u32, grant: &str) -> Result<(), Fail> {
     out.put_pod_tail(tag::ENTITLE, &EntitleRec { check, _r: 0 }, grant.as_bytes())?;
     Ok(())
 }
