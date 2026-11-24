@@ -196,3 +196,39 @@ fn an_initialize_the_member_refuses_abandons_the_link() {
         "error": {"code": -32602, "message": "unsupported"}});
     assert_eq!(link.feed(&message(&refusal)), LinkStep::Abandon);
 }
+
+#[test]
+fn a_listing_stream_carries_the_call_with_a_distinct_identity() {
+    let mut link = link().keeping();
+    assert_eq!(link.opened(200, true), LinkStep::Wait);
+    sent(link.feed(&event("endpoint", "/messages?sessionId=abc")));
+    sent(link.feed(&message(&offer())));
+    sent(link.posted(ladder::exchange::INITIALIZED, 202));
+    assert!(matches!(
+        link.feed(&message(
+            &json!({"jsonrpc":"2.0", "id":4_000_000_001u64, "result": {}})
+        )),
+        LinkStep::Settle(_)
+    ));
+    assert!(link.held());
+    let id = crate::raw::Raw::of(&"next-call-opaque-id");
+    let call = link
+        .carry(&template(), false, Some(&id))
+        .expect("held stream carries next call");
+    let body: Value = busbar_contract::json::parse(&call.body).expect("lowered call");
+    assert_eq!(body["id"], "next-call-opaque-id");
+    assert_eq!(call.target, "/messages?sessionId=abc");
+    assert_eq!(
+        link.feed(&message(
+            &json!({"jsonrpc":"2.0", "id":4_000_000_001u64, "result": {}})
+        )),
+        LinkStep::Wait
+    );
+    assert!(matches!(
+        link.feed(&message(
+            &json!({"jsonrpc":"2.0", "id":"next-call-opaque-id", "result": {}})
+        )),
+        LinkStep::Settle(_)
+    ));
+    assert!(link.over());
+}
