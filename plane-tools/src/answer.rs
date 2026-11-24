@@ -122,6 +122,70 @@ pub(crate) fn complete_typed(id: &impl Serialize, result: &impl Serialize) -> Ve
     busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(result))
 }
 
+/// Maximum wire bytes of a locally rendered successful reply, including its JSON-RPC envelope.
+pub(crate) const MAX_LOCAL_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+struct ResponseBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for ResponseBuffer {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if chunk.len() > self.limit - self.bytes.len() {
+            return Err(std::io::Error::other("local response byte limit"));
+        }
+        let needed = self.bytes.len() + chunk.len();
+        if needed > self.bytes.capacity() {
+            let capacity = needed
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.limit);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stream one result directly into the response, counting escaped values, keys and punctuation.
+pub(crate) fn complete_bounded(
+    id: &impl Serialize,
+    result: &impl Serialize,
+) -> Result<Vec<u8>, Refusal> {
+    bounded_result(id, result, MAX_LOCAL_RESPONSE_BYTES).map_err(|()| reads::render_refusal(id))
+}
+
+fn bounded_result(
+    id: &impl Serialize,
+    result: &impl Serialize,
+    limit: usize,
+) -> Result<Vec<u8>, ()> {
+    #[derive(Serialize)]
+    struct Envelope<'a, I, R> {
+        id: &'a I,
+        jsonrpc: &'static str,
+        result: &'a R,
+    }
+    let mut output = ResponseBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    busbar_contract::json::to_writer(
+        &mut output,
+        &Envelope {
+            id,
+            jsonrpc: "2.0",
+            result,
+        },
+    )
+    .map_err(|_| ())?;
+    Ok(output.bytes)
+}
+
 /// `server/discover`'s result. Members in byte order (the order the DOM form wrote them in).
 #[derive(Serialize)]
 struct Discover<S> {

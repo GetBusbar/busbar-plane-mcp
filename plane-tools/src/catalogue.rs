@@ -384,7 +384,7 @@ impl Catalogue {
                         server: id.clone(),
                         name: name.clone(),
                         namespaced: key,
-                        description: allow.description.clone(),
+                        description: allow.description.as_deref().map(normalise),
                         template: allow.template.clone(),
                         messages: allow.messages.clone(),
                         ask_caller: allow.ask_caller.clone(),
@@ -402,7 +402,7 @@ impl Catalogue {
                         name: allow.name.clone(),
                         description: allow.description.clone(),
                         mime_type: allow.mime_type.clone(),
-                        text: allow.text.clone(),
+                        text: allow.text.as_deref().map(normalise),
                         blob: allow.blob.clone(),
                     },
                 );
@@ -723,8 +723,11 @@ impl PromptEntry {
     /// The entry as `prompts/list` writes it.
     #[must_use]
     pub fn render(&self) -> Value {
-        let description = self.description.as_deref();
-        listed(("name", &self.namespaced), None, description, None)
+        let mut entry = json!({ "name": &self.namespaced });
+        if let Some(description) = &self.description {
+            entry["description"] = Value::from(description.as_str());
+        }
+        entry
     }
 }
 
