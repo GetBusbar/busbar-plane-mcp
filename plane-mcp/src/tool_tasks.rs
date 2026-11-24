@@ -22,9 +22,9 @@
 //! | `task/<id>/meta` | [`Meta`]: created-at and the digest of the call it runs |
 //! | `task/<id>/lease` | present while a runner holds the task (ttl [`RUN_LEASE_MS`]) |
 //! | `task/<id>/run/<gen>` | the one-time run claim of generation `gen` (`PRED_ABSENT`) |
-//! | `task/<id>/r/<n>` | the terminal value, in chunks |
+//! | `task/<id>/result`, `task/<id>/rg/<digest>/<n>` | committed terminal reference and immutable chunks (legacy `r/<n>` is still read) |
 //! | `task/<id>/q/<gen>/<n>` | the [`Park`] document of the park at `gen`, in chunks |
-//! | `task/<id>/a/<h>`, `task/<id>/x/<h>` | one answer to the task's own ask, or to its upstream's ask |
+//! | `task/<id>/a/<h>`, `task/<id>/xg/<gen>/<h>` | own answers, or upstream answers scoped to one generation (legacy `x/<h>` remains readable) |
 //!
 //! Every verb and the runner move the state by a `COMMIT` predicated on the state bytes it read, so a
 //! cancel committed first always wins and a late result never overwrites it.
@@ -291,11 +291,22 @@ pub fn run_key(id: &str, gen: u64) -> String {
 }
 
 /// The key of chunk `n` of task `id`'s terminal value: ordered, so a listing reads them back in order.
+#[cfg(test)]
 struct ChunkKey<'a>(&'a str, u32);
 
+#[cfg(test)]
 impl fmt::Display for ChunkKey<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "task/{}/r/{:04}", self.0, self.1)
+    }
+}
+
+/// Immutable chunks shared only by terminal documents with identical bytes.
+struct ResultChunkKey<'a>(&'a str, &'a str, u32);
+
+impl fmt::Display for ResultChunkKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "task/{}/rg/{}/{:04}", self.0, self.1, self.2)
     }
 }
 
@@ -313,12 +324,16 @@ impl fmt::Display for ParkKey<'_> {
 struct AnswerKey<'a> {
     id: &'a str,
     relay: bool,
+    generation: Option<u64>,
     key: &'a str,
 }
 
 impl fmt::Display for AnswerKey<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let digest = busbar_contract::redacted::sha256_hex(self.key.as_bytes());
+        if let Some(generation) = self.generation.filter(|_| self.relay) {
+            return write!(f, "task/{}/xg/{generation}/{}", self.id, &digest[..16]);
+        }
         write!(
             f,
             "task/{}/{}/{}",
@@ -347,7 +362,15 @@ fn park_key(id: &str, gen: u64, n: u32) -> String {
 #[cfg(test)]
 #[must_use]
 fn answer_key(id: &str, relay: bool, key: &str) -> String {
-    format!("{}", AnswerKey { id, relay, key })
+    format!(
+        "{}",
+        AnswerKey {
+            id,
+            relay,
+            generation: None,
+            key
+        }
+    )
 }
 
 /// The record one answer is kept in: `[key, value]`, written by the facade.
@@ -414,8 +437,16 @@ pub(crate) fn store_result(
     buf: &mut Vec<u8>,
     id: &str,
     bytes: &[u8],
-) -> Result<u32, Fail> {
-    store_chunks(out, buf, bytes, |n| ChunkKey(id, n), TASK_TTL_MS / 1000)
+) -> Result<(u32, String), Fail> {
+    let digest = busbar_contract::redacted::sha256_hex(bytes);
+    let count = store_chunks(
+        out,
+        buf,
+        bytes,
+        |n| ResultChunkKey(id, &digest, n),
+        TASK_TTL_MS / 1000,
+    )?;
+    Ok((count, digest))
 }
 
 /// STORE the park document `bytes` of generation `gen` of task `id` in chunks, in the caller's scope.
@@ -746,6 +777,22 @@ impl Serialize for Pairs<'_> {
     }
 }
 
+/// The relay answers belong to the current park, or to the park just resumed.
+pub(crate) fn relay_generation(state: State) -> u64 {
+    if state.status == Status::Working {
+        state.gen.saturating_sub(1)
+    } else {
+        state.gen
+    }
+}
+
+/// A terminal document reference is a full SHA-256 digest.
+pub(crate) fn result_reference(value: &[u8]) -> Option<&str> {
+    std::str::from_utf8(value)
+        .ok()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// What a read of task `id`'s records found, before it is judged.
 #[derive(Clone, Debug, Default)]
 pub struct Rows<'a> {
@@ -757,6 +804,10 @@ pub struct Rows<'a> {
     park: BTreeMap<&'a str, &'a [u8]>,
     own: BTreeMap<String, Raw>,
     relayed: BTreeMap<String, Raw>,
+    relay_version: bool,
+    generations: BTreeMap<u64, BTreeMap<String, Raw>>,
+    result_ref: Option<&'a str>,
+    versioned_result: BTreeMap<&'a str, &'a [u8]>,
 }
 
 impl<'a> Rows<'a> {
@@ -779,6 +830,8 @@ impl<'a> Rows<'a> {
                 }
                 "/meta" => rows.meta = Meta::read(value),
                 "/lease" => rows.leased = true,
+                "/relay_version" => rows.relay_version = true,
+                "/result" => rows.result_ref = result_reference(value),
                 _ => {
                     let Some(rest) = rest.strip_prefix('/') else {
                         continue;
@@ -787,6 +840,24 @@ impl<'a> Rows<'a> {
                     match kind {
                         "r" => {
                             rows.result.insert(tail, value);
+                        }
+                        "rg" => {
+                            rows.versioned_result.insert(tail, value);
+                        }
+                        "xg" => {
+                            if let Some((generation, _)) = tail.split_once('/') {
+                                if let (Ok(generation), Some((k, v))) = (
+                                    generation.parse::<u64>(),
+                                    elements(value).and_then(|mut pair| {
+                                        Some((
+                                            text_of(pair.next()?)?.into_owned(),
+                                            json::parse::<Raw>(pair.next()?).ok()?,
+                                        ))
+                                    }),
+                                ) {
+                                    rows.generations.entry(generation).or_default().insert(k, v);
+                                }
+                            }
                         }
                         "q" => {
                             rows.park.insert(tail, value);
@@ -814,16 +885,24 @@ impl<'a> Rows<'a> {
 
     /// The task, if the records hold one.
     #[must_use]
-    pub fn task(self, id: &str) -> Option<Task> {
+    pub fn task(mut self, id: &str) -> Option<Task> {
         let state = self.state?;
         let meta = self.meta?;
         let terminal = if state.status.is_terminal() && state.chunks > 0 {
-            let chunks = self
-                .result
-                .values()
-                .take(usize::try_from(state.chunks).unwrap_or(usize::MAX))
-                .copied();
-            read_document(chunks)
+            if let Some(reference) = self.result_ref {
+                read_document(
+                    self.versioned_result
+                        .iter()
+                        .filter(|(key, _)| {
+                            key.split_once('/')
+                                .is_some_and(|(digest, _)| digest == reference)
+                        })
+                        .take(state.chunks as usize)
+                        .map(|(_, value)| *value),
+                )
+            } else {
+                read_document(self.result.values().take(state.chunks as usize).copied())
+            }
         } else {
             None
         };
@@ -844,6 +923,13 @@ impl<'a> Rows<'a> {
         } else {
             None
         };
+        if self.relay_version {
+            self.relayed.clear();
+        }
+        let generation = relay_generation(state);
+        if let Some(answers) = self.generations.remove(&generation) {
+            self.relayed.extend(answers);
+        }
         Some(Task {
             id: id.to_owned(),
             state,
@@ -854,6 +940,7 @@ impl<'a> Rows<'a> {
             park,
             own: self.own,
             relayed: self.relayed,
+            relay_version: self.relay_version,
         })
     }
 }
@@ -878,6 +965,7 @@ pub struct Task {
     own: BTreeMap<String, Raw>,
     /// The answers to its upstream's ask, by key.
     relayed: BTreeMap<String, Raw>,
+    relay_version: bool,
 }
 
 impl Task {
@@ -894,6 +982,7 @@ impl Task {
             park: None,
             own: BTreeMap::new(),
             relayed: BTreeMap::new(),
+            relay_version: true,
         }
     }
 
@@ -1213,6 +1302,7 @@ pub(crate) fn start_ops(
         format_args!("{meta}"),
         ACTIVE_TASK_ABANDON_MS / 1000,
     )?;
+    o.put(format_args!("task/{id}/relay_version"), b"1", state.ttl_s())?;
     if runs {
         o.put(
             format_args!("task/{id}/run/{}", state.gen),
@@ -1226,11 +1316,12 @@ pub(crate) fn start_ops(
 
 /// CANCEL a task read as `seen`: only if it still is, to `cancelled`, its lease dropped.
 pub(crate) fn cancel_ops(o: &mut impl Ops, id: &str, seen: &Task, now_ms: u64) -> Result<(), Fail> {
-    transition_ops(
+    transition_with_meta(
         o,
         id,
         &seen.raw,
         seen.state.moved(Status::Cancelled, now_ms),
+        &seen.meta,
     )
 }
 
@@ -1246,6 +1337,45 @@ pub(crate) fn transition_ops(
     o.pred_equals(format_args!("task/{id}"), seen)?;
     put_state(o, id, &next)?;
     o.del(format_args!("task/{id}/lease"))
+}
+
+/// Refresh immutable metadata whenever the state receives a new expiry.
+fn put_meta(o: &mut impl Ops, id: &str, meta: &Meta, state: State) -> Result<(), Fail> {
+    o.put_args(
+        format_args!("task/{id}/meta"),
+        format_args!("{meta}"),
+        state.ttl_s(),
+    )
+}
+
+/// Move state and renew its metadata together under the observed-state predicate.
+pub(crate) fn transition_with_meta(
+    o: &mut impl Ops,
+    id: &str,
+    seen: &[u8],
+    next: State,
+    meta: &Meta,
+) -> Result<(), Fail> {
+    transition_ops(o, id, seen, next)?;
+    put_meta(o, id, meta, next)?;
+    o.put(format_args!("task/{id}/relay_version"), b"1", next.ttl_s())
+}
+
+/// Only the winning state transaction publishes its immutable document reference.
+pub(crate) fn terminal_ops(
+    o: &mut impl Ops,
+    id: &str,
+    seen: &[u8],
+    next: State,
+    meta: &Meta,
+    reference: &str,
+) -> Result<(), Fail> {
+    transition_with_meta(o, id, seen, next, meta)?;
+    o.put(
+        format_args!("task/{id}/result"),
+        reference.as_bytes(),
+        next.ttl_s(),
+    )
 }
 
 /// `value` (written bytes) as a borrowed value that serializes as itself.
@@ -1278,11 +1408,20 @@ fn put_answers<'a>(
     o: &mut impl Ops,
     id: &str,
     relay: bool,
+    generation: u64,
     accepted: impl Iterator<Item = (&'a str, &'a [u8])>,
 ) -> Result<(), Fail> {
     for (key, value) in accepted {
         o.put_json(
-            format_args!("{}", AnswerKey { id, relay, key }),
+            format_args!(
+                "{}",
+                AnswerKey {
+                    id,
+                    relay,
+                    generation: Some(generation),
+                    key
+                }
+            ),
             &(key, lazy(value)),
             ACTIVE_TASK_ABANDON_MS / 1000,
         )?;
@@ -1385,8 +1524,10 @@ pub(crate) fn plan_update(
         let gen = task.state.gen + 1;
         let state = State::working(gen, now_ms);
         o.pred_absent(format_args!("task/{id}/run/{gen}"))?;
-        put_answers(o, id, relay, accepted())?;
+        put_answers(o, id, relay, task.state.gen, accepted())?;
         put_state(o, id, &state)?;
+        put_meta(o, id, &task.meta, state)?;
+        o.put(format_args!("task/{id}/relay_version"), b"1", state.ttl_s())?;
         o.put(
             format_args!("task/{id}/run/{gen}"),
             &[],
@@ -1401,8 +1542,13 @@ pub(crate) fn plan_update(
             },
         })
     } else {
-        put_answers(o, id, relay, accepted())?;
-        put_state(o, id, &task.state.moved(Status::InputRequired, now_ms))?;
+        put_answers(o, id, relay, task.state.gen, accepted())?;
+        let state = task.state.moved(Status::InputRequired, now_ms);
+        put_state(o, id, &state)?;
+        put_meta(o, id, &task.meta, state)?;
+        if task.relay_version {
+            o.put(format_args!("task/{id}/relay_version"), b"1", state.ttl_s())?;
+        }
         Ok(Update::Commit { next: Next::Parked })
     }
 }

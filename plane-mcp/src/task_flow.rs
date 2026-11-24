@@ -110,6 +110,10 @@ pub(crate) struct TaskCall {
     /// The records of the read in flight, `(key, value)`.
     hits: Vec<(Vec<u8>, Vec<u8>)>,
     retried: bool,
+    reads: std::collections::VecDeque<(String, bool)>,
+    read_state: Option<Vec<u8>>,
+    result_loaded: bool,
+    read_verifying: bool,
     then: Option<Then>,
     /// The task as this session last wrote it.
     pub local: Option<Task>,
@@ -139,6 +143,10 @@ impl TaskCall {
             rpc_id,
             hits: Vec::new(),
             retried: false,
+            reads: std::collections::VecDeque::new(),
+            read_state: None,
+            result_loaded: false,
+            read_verifying: false,
             then: None,
             local: None,
             own: Vec::new(),
@@ -234,6 +242,39 @@ fn wall_ms(s: &Call) -> u64 {
     s.wall_ns / 1_000_000
 }
 
+/// Use callback wall time with the persisted timestamp as a floor.
+fn runner_transition(local: &Task, status: Status, callback_ms: u64) -> State {
+    local.state.moved(
+        status,
+        callback_ms
+            .max(local.state.at_ms)
+            .max(local.meta.created_ms),
+    )
+}
+
+/// Each bounded lookup covers only the records needed by this generation.
+fn task_read_keys(id: &str, state: State) -> std::collections::VecDeque<(String, bool)> {
+    let base = crate::cold::owned!("task/{id}");
+    let mut keys = std::collections::VecDeque::from([
+        (crate::cold::owned!("{base}/meta"), false),
+        (crate::cold::owned!("{base}/lease"), false),
+        (crate::cold::owned!("{base}/relay_version"), false),
+        (crate::cold::owned!("{base}/a/"), true),
+        (crate::cold::owned!("{base}/x/"), true),
+        (
+            crate::cold::owned!("{base}/xg/{}/", tasks::relay_generation(state)),
+            true,
+        ),
+    ]);
+    if state.status == Status::InputRequired {
+        keys.push_back((crate::cold::owned!("{base}/q/{}/", state.gen), true));
+    }
+    if state.status.is_terminal() && state.chunks > 0 {
+        keys.push_back((crate::cold::owned!("{base}/result"), false));
+    }
+    keys
+}
+
 /// A `-32602` refusal.
 fn invalid(id: &impl serde::Serialize, message: String) -> Refusal {
     Refusal {
@@ -272,7 +313,7 @@ fn commit(
 /// last wrote. The caller is answered now if it has not been. The commit's answer ends the session
 /// ([`Mcp::task_settled`]).
 pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), Fail> {
-    let at = s.now.saturating_mul(1000);
+    let at = wall_ms(s);
     let Some(t) = s.task.as_mut() else {
         return Ok(());
     };
@@ -282,16 +323,16 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
     t.settling = true;
     let end = end.kept();
     let bytes = tasks::document(&end.terminal()).unwrap_or_default();
-    let chunks = tasks::store_result(out, &mut s.scratch, &t.id, &bytes)?;
+    let (chunks, reference) = tasks::store_result(out, &mut s.scratch, &t.id, &bytes)?;
     let Some(local) = t.local.as_ref() else {
         return Ok(());
     };
     let next = State {
         chunks,
-        ..local.state.moved(end.status(), at)
+        ..runner_transition(local, end.status(), at)
     };
     commit(out, &mut s.scratch, |w| {
-        tasks::transition_ops(w, &t.id, &t.own, next)
+        tasks::terminal_ops(w, &t.id, &t.own, next, &local.meta, &reference)
     })?;
     t.local = Some(local.moved(next, Some(end.terminal())));
     answered_by_stage(s);
@@ -301,7 +342,7 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
 /// PARK the task this session runs: the document's chunks, then the commit to `input_required` predicated on
 /// the state it last wrote. The session ends when the commit is answered.
 pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<(), Fail> {
-    let at = s.now.saturating_mul(1000);
+    let at = wall_ms(s);
     let Some(t) = s.task.as_mut() else {
         return Ok(());
     };
@@ -317,9 +358,9 @@ pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<
     };
     t.settling = true;
     tasks::store_park(out, &mut s.scratch, &t.id, local.state.gen, &bytes)?;
-    let next = local.state.moved(Status::InputRequired, at);
+    let next = runner_transition(local, Status::InputRequired, at);
     commit(out, &mut s.scratch, |w| {
-        tasks::transition_ops(w, &t.id, &t.own, next)
+        tasks::transition_with_meta(w, &t.id, &t.own, next, &local.meta)
     })?;
     t.local = Some(local.moved(next, None));
     answered_by_stage(s);
@@ -389,11 +430,11 @@ impl Mcp {
             return Ok(());
         };
         t.hits.clear();
-        wire::lookup_prefix_caller(
-            out,
-            tasks::key_prefix(&mut call.scratch, &t.id),
-            tasks::READ_LIMIT,
-        )?;
+        t.read_state = None;
+        t.reads.clear();
+        t.result_loaded = false;
+        t.read_verifying = false;
+        wire::lookup_caller(out, tasks::key_prefix(&mut call.scratch, &t.id))?;
         call.stage = Stage::TaskRead;
         call.waiting |= wait::LOOKUP;
         Ok(())
@@ -405,6 +446,70 @@ impl Mcp {
         let Some(t) = s.task.as_mut() else {
             return Ok(());
         };
+        if t.read_state.is_none() {
+            let Some(bytes) = t
+                .hits
+                .iter()
+                .find(|(key, _)| tasks::is_prefix(key, &t.id))
+                .map(|(_, value)| value.clone())
+            else {
+                let rpc_id = t.rpc_id.clone();
+                return s.refuse(out, &call::task_verb(&rpc_id, s.params.as_ref()));
+            };
+            let Some(state) = State::read(&bytes) else {
+                let rpc_id = t.rpc_id.clone();
+                return s.refuse(out, &call::task_verb(&rpc_id, s.params.as_ref()));
+            };
+            t.reads = task_read_keys(&t.id, state);
+            t.read_state = Some(bytes);
+        }
+        if let Some((key, prefix)) = t.reads.pop_front() {
+            if prefix {
+                wire::lookup_prefix_caller(out, &key, tasks::READ_LIMIT)?;
+            } else {
+                wire::lookup_caller(out, &key)?;
+            }
+            s.waiting |= wait::LOOKUP;
+            return Ok(());
+        }
+        if !t.result_loaded {
+            t.result_loaded = true;
+            let state = t.read_state.as_deref().and_then(State::read);
+            if state.is_some_and(|state| state.status.is_terminal() && state.chunks > 0) {
+                let pointer_key = crate::cold::owned!("task/{}/result", t.id);
+                let pointer = t
+                    .hits
+                    .iter()
+                    .find(|(key, _)| key.as_slice() == pointer_key.as_bytes())
+                    .and_then(|(_, value)| tasks::result_reference(value));
+                let key = pointer.map_or_else(
+                    || crate::cold::owned!("task/{}/r/", t.id),
+                    |reference| crate::cold::owned!("task/{}/rg/{reference}/", t.id),
+                );
+                wire::lookup_prefix_caller(out, &key, tasks::READ_LIMIT)?;
+                s.waiting |= wait::LOOKUP;
+                return Ok(());
+            }
+        }
+        if !t.read_verifying {
+            t.read_verifying = true;
+            t.hits.retain(|(key, _)| !tasks::is_prefix(key, &t.id));
+            wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, &t.id))?;
+            s.waiting |= wait::LOOKUP;
+            return Ok(());
+        }
+        let current = t
+            .hits
+            .iter()
+            .find(|(key, _)| tasks::is_prefix(key, &t.id))
+            .map(|(_, value)| value.as_slice());
+        if current != t.read_state.as_deref() {
+            let rpc_id = t.rpc_id.clone();
+            if std::mem::replace(&mut t.retried, true) {
+                return s.refuse(out, &busy(&rpc_id));
+            }
+            return self.task_read(s, out);
+        }
         let hits = std::mem::take(&mut t.hits);
         let rows = Rows::read(
             &t.id,
@@ -423,7 +528,7 @@ impl Mcp {
                 // A working task whose lease is gone: its runner's process is gone.
                 let end = End::Failed("the process running this task is gone".into()).kept();
                 let bytes = tasks::document(&end.terminal()).unwrap_or_default();
-                let chunks = tasks::store_result(out, &mut s.scratch, &id, &bytes)?;
+                let (chunks, reference) = tasks::store_result(out, &mut s.scratch, &id, &bytes)?;
                 let next = State {
                     chunks,
                     ..task.state.moved(Status::Failed, now)
@@ -431,7 +536,7 @@ impl Mcp {
                 let after = task.moved(next, Some(end.terminal()));
                 let body = crate::answer::complete_typed(&rpc_id, &after.detailed().complete());
                 commit(out, &mut s.scratch, |w| {
-                    tasks::transition_ops(w, &id, &task.raw, next)
+                    tasks::terminal_ops(w, &id, &task.raw, next, &task.meta, &reference)
                 })?;
                 self.task_commit(s, Then::Answer(body), Some(task));
                 Ok(())
@@ -1054,9 +1159,32 @@ mod lifecycle_regressions {
         let state = State::working(3, 1).moved(Status::InputRequired, 2);
         let reads = task_read_keys("large", state);
         let current = "task/large/q/3/";
+        let records: Vec<_> = (1..=3)
+            .flat_map(|generation| {
+                (0..tasks::MAX_RESULT_CHUNKS)
+                    .map(move |chunk| format!("task/large/q/{generation}/{chunk:04}"))
+            })
+            .collect();
+        let observed: Vec<_> = reads
+            .iter()
+            .flat_map(|(key, prefix)| {
+                records
+                    .iter()
+                    .filter(move |record| {
+                        if *prefix {
+                            record.starts_with(key)
+                        } else {
+                            *record == key
+                        }
+                    })
+                    .take(tasks::READ_LIMIT as usize)
+            })
+            .collect();
+        assert_eq!(observed.len(), tasks::MAX_RESULT_CHUNKS);
+        assert!(observed.iter().all(|key| key.starts_with(current)));
         assert!(reads.iter().any(|(key, prefix)| *prefix && key == current));
         for generation in [1, 2] {
-            let stale = format!("task/large/q/{generation}/0000");
+            let stale = crate::cold::owned!("task/large/q/{generation}/0000");
             assert!(!reads.iter().any(|(key, prefix)| if *prefix {
                 stale.starts_with(key)
             } else {

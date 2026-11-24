@@ -251,14 +251,22 @@ fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
 
 fn finish(store: &mut Store, task: &Task, end: End) -> bool {
     let end = end.kept();
-    let chunks = result_chunks(ID, &end.terminal()).expect("kept");
+    let bytes = document(&end.terminal()).expect("kept");
+    let reference = busbar_contract::redacted::sha256_hex(&bytes);
+    let chunks = chunked(
+        |n| format!("task/{ID}/rg/{reference}/{n:04}"),
+        &end.terminal(),
+    )
+    .expect("kept");
     let count = u32::try_from(chunks.len()).expect("a count");
     store.put_all(chunks);
     let next = State {
         chunks: count,
         ..task.state.moved(end.status(), T0 + 9)
     };
-    store.commit(&transition_ops(ID, &task.raw, next))
+    let mut rec = Recorder::default();
+    super::terminal_ops(&mut rec, ID, &task.raw, next, &task.meta, &reference).expect("recorded");
+    store.commit(&rec.0)
 }
 
 /// A TOOL that ran and reported an error is `completed` with `result.isError`, NOT `failed`; a protocol
