@@ -26,6 +26,7 @@
 //   tool-digest.mjs --selftest          exit 0 iff the pinned fixture digests to the pinned value
 //   tool-digest.mjs <tools-list-url>    POST tools/list, print "<name> <digest>" per served tool
 
+import { createSseReader } from '../src/core/sse-reader.mjs';
 import { createHash } from 'node:crypto';
 
 // `serde_json`'s rendering of a string (used for both keys and string scalars) and of scalars
@@ -115,12 +116,24 @@ const res = await fetch(url, {
 });
 // An upstream that serves a session revision (CM-6: the official suite's client-mode scenario servers) does not
 // answer the stateless request: MCP_DIGEST_SESSION_REVISION names the revision to open a session with instead.
-const readBody = async (r) => {
+const readBody = async (r, id) => {
   const text = await r.text();
-  const data = text.split('\n').find((l) => l.startsWith('data:'));
-  try { return JSON.parse(data ? data.slice(5) : text); } catch { return {}; }
+  try {
+    if (!/text\/event-stream/i.test(r.headers.get('content-type') || '')) {
+      const message = JSON.parse(text);
+      return message?.id === id ? message : {};
+    }
+    let answer = {};
+    const read = createSseReader(data => {
+      const message = JSON.parse(data);
+      if (message?.id === id && ('result' in message || 'error' in message)) answer = message;
+      return true;
+    });
+    read(text, true);
+    return answer;
+  } catch { return {}; }
 };
-let answer = await readBody(res);
+let answer = await readBody(res, 'tool-digest');
 const sessionRevision = process.env.MCP_DIGEST_SESSION_REVISION;
 if (sessionRevision && !answer?.result) {
   const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': sessionRevision };
@@ -128,9 +141,9 @@ if (sessionRevision && !answer?.result) {
   const init = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: sessionRevision, capabilities: {}, clientInfo: { name: 'tool-digest', version: '1' } } });
   const session = init.headers.get('mcp-session-id');
   if (session) headers['mcp-session-id'] = session;
-  await readBody(init);
+  await readBody(init, 1);
   await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
-  answer = await readBody(await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }));
+  answer = await readBody(await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }), 2);
 }
 const tools = answer?.result?.tools;
 if (!Array.isArray(tools) || tools.length === 0) {

@@ -108,7 +108,8 @@ export class StdioPeer {
       this.stdoutError = error;
       for (const w of this._waiters.splice(0)) w.reject(error);
     });
-    this.proc.stderr.on('data', (c) => { this.stderr += c.toString('utf8'); });
+    this.proc.stderr.setEncoding('utf8');
+    this.proc.stderr.on('data', (chunk) => { this.stderr += chunk; });
     this.proc.stdio[3].on('data', (chunk) => {
       this._httpBuf += this._httpDecoder.write(chunk);
       let idx;

@@ -2,6 +2,7 @@
 // Additive raw observation of real product subscriptions and trusted mutations.
 // Missing notifications remain failures; no frames or verdicts are synthesized.
 import { readFileSync, writeFileSync } from 'node:fs';
+import { createSseReader } from '../src/core/sse-reader.mjs';
 import assert from 'node:assert/strict';
 const [url, bearerFile, output] = process.argv.slice(2);
 if (!url || !bearerFile || !output) throw new Error('usage: notification-mutation-probe.mjs <actual-url> <bearer-file> <receipt>');
@@ -55,23 +56,21 @@ for (const [kind, filter, tool, target] of [
     assert.equal(opened.response.status, 200);
     reader = opened.response.body.getReader();
     pump = (async () => {
-      let pending = '';
       const decoder = new TextDecoder();
+      const read = createSseReader(data => {
+        const frame = JSON.parse(data);
+        trial.frames.push({ elapsed_ms: Date.now() - started, message: frame });
+        if (frame.method === 'notifications/subscriptions/acknowledged') ackResolve(true);
+        if (frame.method === `notifications/${kind}/list_changed`) changedResolve(true);
+        return true;
+      });
       try {
         for (;;) {
           const { done, value } = await reader.read();
-          if (done) { trial.stream_ended_before_abort = !controller.signal.aborted; trial.stream_end_ms = Date.now() - started; break; }
+          if (done) { read(decoder.decode(), true); trial.stream_ended_before_abort = !controller.signal.aborted; trial.stream_end_ms = Date.now() - started; break; }
           const text = decoder.decode(value, { stream: true });
           trial.raw_chunks.push({ elapsed_ms: Date.now() - started, text });
-          pending += text;
-          const lines = pending.split(/\r?\n/); pending = lines.pop();
-          for (const line of lines) {
-            if (!line.startsWith('data:')) continue;
-            const frame = JSON.parse(line.slice(5).trim());
-            trial.frames.push({ elapsed_ms: Date.now() - started, message: frame });
-            if (frame.method === 'notifications/subscriptions/acknowledged') ackResolve(true);
-            if (frame.method === `notifications/${kind}/list_changed`) changedResolve(true);
-          }
+          read(text);
         }
       } catch (error) { if (!controller.signal.aborted) trial.stream_error = String(error); }
     })();

@@ -41,6 +41,7 @@
 //         MCP_BRIDGE_BEARER=<token>                 optional; the official leg's shim usually
 //                                                   supplies the credential instead.
 
+import { createSseReader } from '../src/core/sse-reader.mjs';
 import { createWriteStream } from 'node:fs';
 
 // A harness-owned pipe, separate from both MCP stdout and diagnostic stderr. Standalone
@@ -126,7 +127,7 @@ function deliver(status, contentType, text) {
     return;
   }
   if (/text\/event-stream/i.test(contentType || '')) {
-    const events = sseReader(status);
+    const events = createSseReader(frame => deliverFrame(status, frame));
     if (events(text, true) === 0 && status >= 400) throw new Error(`HTTP ${status} returned no JSON-RPC body`);
   } else if (!deliverFrame(status, text) && status >= 400) {
     throw new Error(`HTTP ${status} returned no JSON-RPC body`);
@@ -145,37 +146,9 @@ function deliverFrame(status, frame) {
   return true;
 }
 
-// One SSE event joins all of its data fields. CR, LF and CRLF are line separators, including
-// a CRLF split between two transport chunks. UTF-8 is decoded before this incremental parser.
-function sseReader(status) {
-  let pending = '', data = [], delivered = 0;
-  const line = (value) => {
-    if (value === '') {
-      if (data.length && deliverFrame(status, data.join('\n'))) delivered += 1;
-      data = [];
-    } else if (value === 'data') data.push('');
-    else if (value.startsWith('data:')) data.push(value.slice(value[5] === ' ' ? 6 : 5));
-  };
-  return (chunk, final = false) => {
-    pending += chunk;
-    for (;;) {
-      const at = pending.search(/[\r\n]/);
-      if (at < 0 || (!final && pending[at] === '\r' && at + 1 === pending.length)) break;
-      const width = pending[at] === '\r' && pending[at + 1] === '\n' ? 2 : 1;
-      line(pending.slice(0, at));
-      pending = pending.slice(at + width);
-    }
-    if (final) {
-      if (pending !== '') line(pending);
-      if (data.length) throw new Error('SSE stream ended before its event separator');
-    }
-    return delivered;
-  };
-}
-
 async function deliverStreaming(status, body) {
   const decoder = new TextDecoder();
-  const events = sseReader(status);
+  const events = createSseReader(frame => deliverFrame(status, frame));
   for await (const chunk of body) events(decoder.decode(chunk, { stream: true }));
   if (events(decoder.decode(), true) === 0 && status >= 400) {
     throw new Error(`HTTP ${status} returned no JSON-RPC body`);
