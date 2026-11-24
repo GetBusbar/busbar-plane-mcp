@@ -25,3 +25,15 @@ test('event reader assembles multiline payloads across CRLF chunk boundaries', a
   assert.equal(read('', true), 1);
   assert.deepEqual(messages, [{ name: '冬' }]);
 });
+
+test('blank SSE priming events leave the following JSON message readable', async () => {
+  const { createSseReader } = await import('../src/core/sse-reader.mjs');
+  const messages = [];
+  const read = createSseReader(payload => {
+    messages.push(JSON.parse(payload));
+    return true;
+  });
+  assert.equal(read('data:\n\ndata:  \t\ndata:\n\n'), 0);
+  assert.equal(read('data: {"id":1,"result":{}}\n\n', true), 1);
+  assert.deepEqual(messages, [{ id: 1, result: {} }]);
+});
