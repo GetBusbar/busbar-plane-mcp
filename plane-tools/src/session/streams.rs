@@ -213,13 +213,6 @@ fn lookup_rows(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-/// The scope kind `kind` names, as the constant a grant map is keyed by.
-fn scope_kind(kind: &str) -> Option<&'static str> {
-    [crate::statement::SCOPE, crate::statement::SCOPE_TOOL]
-        .into_iter()
-        .find(|scope| *scope == kind)
-}
-
 /// Take the grant answers and trust verdicts a piece carries.
 pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
     absorb_access(s, bytes, 0, wait::ENTITLE | wait::TRUST);
@@ -235,18 +228,17 @@ pub(super) fn absorb_access(s: &mut Call, bytes: &[u8], start: u32, classes: u8)
                     let Some(grant) = index(ans.check).and_then(|i| s.grants.get_mut(i)) else {
                         continue;
                     };
-                    // The grant was asked as `kind:name`: its name moves into the answers (no copy); the list
-                    // keeps its place, so the check numbers after it stand.
-                    let Some(kind) = grant.split_once(':').and_then(|(kind, _)| scope_kind(kind))
-                    else {
+                    let Some((kind, name)) = grant.split_once(':') else {
                         continue;
                     };
-                    let mut name = std::mem::take(grant);
-                    name.drain(..=kind.len());
-                    std::sync::Arc::make_mut(&mut s.entitled)
-                        .entry(kind)
-                        .or_default()
-                        .insert(name, ans.granted == 1);
+                    if let Some(value) = std::sync::Arc::make_mut(&mut s.entitled)
+                        .get_mut(kind)
+                        .and_then(|names| names.get_mut(name))
+                    {
+                        *value = ans.granted == 1;
+                        // Keep its check position while releasing the completed wire key.
+                        *grant = String::new();
+                    }
                 }
             }
             tag::TRUST_ANS if classes & wait::TRUST != 0 => {
@@ -566,6 +558,29 @@ fn end(out: &mut Out<'_>) -> Result<(), Fail> {
 #[cfg(test)]
 mod retention_tests {
     use super::*;
+
+    #[test]
+    fn a_grant_reply_changes_only_its_pending_check() {
+        use busbar_plugin_abi::records::Reply;
+        let mut call = Call::new(false, String::new());
+        let scope = crate::statement::SCOPE_TOOL;
+        let mut pending = Reply::new();
+        for name in ["one", "two:sub", "one", "two:sub"] {
+            call.ask_grant_at(&mut pending, scope, name, 20).unwrap();
+        }
+        assert_eq!(Records::new(pending.as_bytes()).count(), 2);
+        let mut answers = Reply::new();
+        for (check, granted) in [(21, 1), (21, 0), (22, 1)] {
+            answers
+                .put_pod(tag::ENTITLE_ANS, &plane::EntitleAns { check, granted })
+                .unwrap();
+        }
+        absorb_access(&mut call, answers.as_bytes(), 20, wait::ENTITLE);
+        assert!(!super::super::granted(&call.entitled, scope, "one"));
+        assert!(super::super::granted(&call.entitled, scope, "two:sub"));
+        assert!(!call.grants[0].is_empty());
+        assert!(call.grants[1].is_empty());
+    }
 
     fn awaiting() -> Retention {
         let subs = ["file:///a".to_owned()];

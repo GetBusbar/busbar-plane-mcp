@@ -310,9 +310,28 @@ fn discovery_includes_a_server_that_only_publishes_resource_templates() {
         1,
         &crate::statement::test_support::read_tools_section(section).unwrap(),
     );
-    let bytes = discover_visible(&catalogue, &json!(1), &everyone, |_| false);
+    let bytes = discover(&catalogue, &json!(1), &everyone);
     let value: Value = busbar_contract::json::parse(&bytes).unwrap();
     assert_eq!(value["result"]["servers"], json!(["docs"]));
     assert_eq!(value["result"]["counts"]["resourceTemplates"], 1);
     assert_eq!(value["result"]["registryEmpty"], false);
+}
+
+#[test]
+fn discovery_checks_each_tools_visibility_once() {
+    let checks = std::cell::Cell::new(0);
+    let bytes = discover_visible(
+        &catalogue(),
+        &json!(1),
+        &everyone,
+        |_| {
+            checks.set(checks.get() + 1);
+            false
+        },
+        |_| false,
+    );
+    let value: Value = busbar_contract::json::parse(&bytes).unwrap();
+    assert_eq!(checks.get(), 1);
+    assert_eq!(value["result"]["counts"]["tools"], 1);
+    assert_eq!(value["result"]["servers"], json!(["fs"]));
 }
