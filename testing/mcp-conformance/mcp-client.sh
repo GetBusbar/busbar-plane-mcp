@@ -26,6 +26,8 @@ for suite in core backcompat; do
 done
 printf 'auth\t-\t-\t-\t-\tNOT RUN: Busbar outbound OAuth connection to a tool server (OAUTH-CORE) is not on the engine pin; the 11 auth scenarios run inside suite core\n' >> "$R/summary.tsv"
 cat "$R/summary.tsv" "$R/failures.tsv"
+suite_errors="$(awk -F'\t' 'NR>1 && NR<4 && $6!=0' "$R/summary.tsv")"
+[ -z "$suite_errors" ] || { echo "FAIL: a client suite exited nonzero (kit log in $R): $suite_errors" >&2; exit 1; }
 ran0="$(awk -F'\t' 'NR>1 && NR<4 && $2==0' "$R/summary.tsv")"
 [ -z "$ran0" ] || { echo "FAIL: a client suite ran no scenario (kit log in $R): $ran0" >&2; exit 1; }
 [ "$(wc -l < "$R/failures.tsv")" -le 1 ] || { echo "FAIL: client scenarios red (summary.tsv, failures.tsv in $R; a red third-party row stays red)" >&2; exit 1; }
