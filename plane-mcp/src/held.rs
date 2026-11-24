@@ -4,7 +4,7 @@
 //! A SESSION'S HELD STREAM, PURE: what a `2025-06-18` / `2025-11-25` session's `GET` stream (and the
 //! `2024-11-05` event stream, for the part that is not its mailbox) says on its own. Its one job is the
 //! resource updates of the resources the session subscribed to (`resources/subscribe`, kept on the session
-//! record): an upstream's `notifications/resources/updated` is broadcast under the key `<server>\n<uri>`, the
+//! record): an upstream's `notifications/resources/updated` is broadcast under its member/URI key, the
 //! stream is registered under the key of each uri its session subscribes to, hears the announcement, and
 //! says it when the uri is still subscribed and still one this caller is entitled to read from the announcing
 //! server. What its grants stand for is re-asked on every
@@ -26,7 +26,13 @@ pub(crate) const MAX_PENDING_UPDATES: usize = 64;
 
 /// The key an announcement of `uri` from `server` is broadcast under, and a stream registers under.
 pub(crate) fn signal_key(server: &str, uri: &str) -> String {
-    crate::cold::fmt(format_args!("{server}\n{uri}"))
+    let key = crate::cold::fmt(format_args!("{server}\n{uri}"));
+    if key.len() <= 128 {
+        key
+    } else {
+        // A digest has no newline and cannot collide with the readable short-key form.
+        busbar_contract::redacted::sha256_hex(key.as_bytes())
+    }
 }
 
 /// How many of a held stream's events are kept to be replayed to a client that reconnects with

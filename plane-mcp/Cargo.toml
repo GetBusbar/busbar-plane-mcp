@@ -38,6 +38,7 @@ base64 = { workspace = true }
 indexmap = { workspace = true }
 # The shared fast hasher behind every hash map on the request path.
 foldhash = { workspace = true }
+httpdate = { workspace = true }
 # The fleet's ECMA-262 property-pattern matcher; no schema/format validation of tool arguments.
 jsonschema = { workspace = true }
 serde = { workspace = true }

@@ -88,7 +88,7 @@ fn listing_channel_id(slot: u64) -> Raw {
 }
 
 /// A member's HTTP head: its status, its content type (lower-case) and its `Retry-After` seconds.
-fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
+fn read_head(bytes: &[u8], wall_ns: u64) -> (Option<u32>, String, u64) {
     let mut status = None;
     let mut content_type = String::new();
     let mut retry_after = 0u64;
@@ -103,7 +103,7 @@ fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
                     if name.eq_ignore_ascii_case("content-type") {
                         content_type = crate::cold::lower(&value);
                     } else if name.eq_ignore_ascii_case("retry-after") {
-                        retry_after = value.trim().parse().unwrap_or(0);
+                        retry_after = retry_delay(value.trim(), wall_ns);
                     }
                 }
             }
@@ -111,6 +111,22 @@ fn read_head(bytes: &[u8]) -> (Option<u32>, String, u64) {
         }
     }
     (status, content_type, retry_after)
+}
+
+/// Convert either HTTP Retry-After representation to the host's whole-second delay.
+fn retry_delay(value: &str, wall_ns: u64) -> u64 {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse::<u64>().unwrap_or(u64::MAX);
+    }
+    if wall_ns == 0 {
+        return 0;
+    }
+    httpdate::parse_http_date(value)
+        .ok()
+        .and_then(|date| date.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |date| {
+            date.as_secs().saturating_sub(wall_ns / 1_000_000_000)
+        })
 }
 
 /// The method a prompt's ask is bound to.
@@ -1657,7 +1673,7 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, _) = read_head(bytes);
+            let (status, content_type, _) = read_head(bytes, s.wall_ns);
             let Some(status) = status else {
                 s.failed = true;
                 return self.listing_done(
@@ -2150,7 +2166,10 @@ impl Mcp {
             let (status, text) = refusal_of(bytes);
             let refusal = Refusal {
                 status,
-                id: None,
+                id: match &s.disposition {
+                    Some(Disposition::Request { id, .. }) => Some(id.clone()),
+                    _ => None,
+                },
                 code: crate::codec::CODE_REFUSED,
                 message: text.into(),
                 data: None,
@@ -2466,7 +2485,7 @@ impl Mcp {
     ) -> Result<(), Fail> {
         const FAILED: &str = "UI resource read failed.";
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, _) = read_head(bytes);
+            let (status, content_type, _) = read_head(bytes, s.wall_ns);
             s.status = status.unwrap_or(0);
             s.sse = content_type.starts_with("text/event-stream");
             return Ok(());
@@ -3396,7 +3415,7 @@ impl Mcp {
             return self.piece_from_rung(h, s, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, retry_after) = read_head(bytes);
+            let (status, content_type, retry_after) = read_head(bytes, s.wall_ns);
             let Some(status) = status else {
                 s.failed = true;
                 return wire::attempt(
@@ -3983,11 +4002,21 @@ mod channel_record_tests {
     use busbar_plugin_abi::records::Reply;
 
     #[test]
+    fn retry_dates_use_the_current_host_clock() {
+        let now = 784_111_770_000_000_000;
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        assert_eq!(retry_delay(date, now), 7);
+        assert_eq!(retry_delay(date, now + 10_000_000_000), 0);
+        assert_eq!(retry_delay(date, 0), 0);
+        assert_eq!(retry_delay("-1", now), 0);
+    }
+
+    #[test]
     fn oversized_decimal_retry_delay_saturates() {
         let mut head = Reply::new();
         head.put_pair(generic::PAIR, "Retry-After", b"18446744073709551616")
             .unwrap();
-        assert_eq!(read_head(head.as_bytes()).2, u64::MAX);
+        assert_eq!(read_head(head.as_bytes(), 0).2, u64::MAX);
     }
 
     #[test]

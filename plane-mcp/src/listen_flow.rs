@@ -6,7 +6,7 @@
 //!
 //! - **On HTTP** the request's session is the subscription: its response is an event stream whose first event
 //!   is the acknowledgement, the session is DETACHed (so it outlives nothing but its bound), registered under
-//!   one signal key per resource uri it watches (`<server>\n<uri>`, the key `demux` broadcasts an upstream's
+//!   one signal key per resource uri it watches (the same key `demux` broadcasts an upstream's
 //!   `notifications/resources/updated` under), and stepped on its own timer. A broadcast is delivered to it as a
 //!   `P_SIGNAL | P_TEXT` piece; the client going away ends it. It counts toward its owner's stream quota.
 //! - **On a line carrier** the acknowledgement is the request's answer line, and the subscription is kept in the
