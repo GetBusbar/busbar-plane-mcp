@@ -83,6 +83,21 @@ fn the_instance_holds_at_most_its_cap_across_owners() {
     assert!(streams.hold("dave").is_some(), "a place is free again");
 }
 
+#[test]
+fn the_default_instance_admits_its_exact_aggregate_quota() {
+    let streams = Arc::new(Streams::default());
+    let slots: Vec<_> = (0..MAX_STREAMS_PER_INSTANCE)
+        .map(|i| {
+            streams
+                .hold(&format!("owner-{}", i / MAX_STREAMS_PER_OWNER))
+                .expect("within both limits")
+        })
+        .collect();
+    assert!(streams.hold("new owner").is_none());
+    drop(slots);
+    assert!(streams.hold("new owner").is_some());
+}
+
 /// An owner at its own quota is refused in the quota's words even when the instance has room.
 #[test]
 fn an_owner_at_its_quota_is_refused_in_the_quotas_words() {

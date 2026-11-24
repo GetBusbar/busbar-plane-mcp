@@ -34,7 +34,7 @@ fn call(arguments: Value) -> Value {
 
 #[test]
 fn a_tool_call_is_one_user_turn_of_its_arguments() {
-    let arguments = json!({ "path": "/tmp/a" });
+    let arguments = json!({ "path": "/tmp/café" });
     let projection = project(&crate::raw::Raw::of(&call(arguments.clone()))).expect("a tools/call");
     let conversation: Value = busbar_contract::json::parse(&projection.conversation).unwrap();
     assert_eq!(

@@ -683,6 +683,14 @@ fn the_subscriptions_of_one_session_are_bounded() {
         Some(&json!({"uri": "file:///over"})),
     )
     .is_err());
+    state_verb(
+        &mut rec,
+        &json!(1),
+        "resources/subscribe",
+        Some(&json!({"uri":"file:///0"})),
+    )
+    .expect("retrying a held URI needs no new slot");
+    assert_eq!(rec.subs.len(), MAX_SUBSCRIPTIONS);
     let long = "u".repeat(MAX_URI_BYTES + 1);
     assert!(state_verb(
         &mut rec,

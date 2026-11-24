@@ -1226,10 +1226,6 @@ fn the_plane_reads_its_own_six_special_schemes_whatever_the_contract_keeps() {
         "the WHATWG special schemes, all six"
     );
     let value = "file:\\\\127.0.0.1\\x";
-    assert!(
-        busbar_contract::net::parse_url(value).is_err(),
-        "the contract's reader does not read `{value}`; the plane's own set must"
-    );
     assert_refused(value, &[Field::Undeclared, Field::Reference]);
 }
 
@@ -1832,11 +1828,17 @@ fn schema_identifiers_ignore_data_and_reject_ambiguous_resources() {
             .why,
         ArgWhy::CloudMetadata(_)
     ));
-    for defs in [
-        json!({"a": {"$id": "same"}, "b": {"$id": "same", "format": "hostname"}}),
-        json!({"a": {"$anchor": "same"}, "b": {"$anchor": "same", "format": "hostname"}}),
+    for (key, reference) in [
+        ("$id", "https://schemas.example/item"),
+        ("$anchor", "#same"),
     ] {
-        let schema = json!({"$defs": defs, "properties": {"target": {"$ref": "#same"}}});
+        let identifier = if key == "$id" { reference } else { "same" };
+        let mut one = json!({"type":"string"});
+        one[key] = json!(identifier);
+        let mut schema =
+            json!({"$defs":{"a":one.clone()}, "properties":{"target":{"$ref":reference}}});
+        assert!(guard(&schema, &json!({"target":"example.com"}), public()).is_ok());
+        schema["$defs"]["b"] = one;
         assert!(matches!(
             guard(&schema, &json!({"target": "example.com"}), public())
                 .unwrap_err()

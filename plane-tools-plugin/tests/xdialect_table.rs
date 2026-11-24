@@ -80,7 +80,19 @@ fn a_row_is_pass_only_with_evidence_and_every_status_is_known() {
     for r in rows(CELLS) {
         assert_eq!(r.len(), 5, "five columns: {r:?}");
         match r[3] {
-            "pass" => assert!(!r[4].trim().is_empty(), "pass without evidence: {r:?}"),
+            "pass" => {
+                let proof = r[4].trim();
+                let (project, job) = proof
+                    .split_once("/-/jobs/")
+                    .expect("pass evidence names a GitLab job");
+                assert!(
+                    project
+                        .strip_prefix("https://")
+                        .is_some_and(|path| path.contains('/'))
+                        && job.parse::<u64>().is_ok_and(|id| id > 0),
+                    "invalid job evidence: {r:?}"
+                );
+            }
             "unrun" | "red" => {}
             s if s.starts_with("needs:") => {}
             other => panic!("unknown status {other:?} in {r:?}"),

@@ -1118,6 +1118,11 @@ mod documented_block_tests {
             let settled = settle(bag).expect(std::str::from_utf8(bag).unwrap());
             assert!(settled.resource.authorization_servers.is_empty());
         }
+        let flat = settle(br#"{"scopes_supported":["mcp.tools.read"],"allowed_origins":["https://client.example"]}"#)
+            .expect("an issuer-free flat endpoint");
+        assert!(flat.resource.authorization_servers.is_empty());
+        assert_eq!(flat.resource.scopes_supported, ["mcp.tools.read"]);
+        assert_eq!(flat.resource.allowed_origins, ["https://client.example"]);
         for closed in [
             &b"{}"[..],
             br#"{"public_url":"https://gateway.example.com"}"#,
@@ -1164,6 +1169,59 @@ mod reboot_tests {
         "allow_private",
         "resource",
     ];
+    #[test]
+    fn reopening_a_projected_registration_uses_its_resolved_credential_override() {
+        use busbar_contract::config::UpstreamCreds;
+        let auth = json!({"connection":{
+            "issuer":"https://issuer.example", "resource":"https://files.example/mcp",
+            "client_id":"files", "redirect_uri":"https://client.example/callback",
+            "authorization_endpoint":"https://issuer.example/authorize", "token_endpoint":"https://issuer.example/token"
+        }});
+        for (default, mode, expected) in [
+            ("own", "connection", UpstreamCreds::Connection),
+            ("connection", "own", UpstreamCreds::Own),
+        ] {
+            let mut source = json!({"upstream_credentials":default,"files":{
+                "url":"https://files.example/mcp","pin":{"mechanism":"unpinned"},"upstream_credentials":mode
+            }});
+            if mode == "connection" {
+                source["files"]["auth"] = auth.clone();
+                source["files"]["apps"] = json!({"enabled":true});
+            }
+            let first = settle(&json::to_vec(&source).unwrap()).expect("authored override");
+            assert_eq!(
+                first.section.effective_upstream_credentials("files"),
+                Some(expected)
+            );
+            let mut visible: Value =
+                json::parse(&first.config.expect("normalized registration")).unwrap();
+            assert_eq!(visible["servers"]["files"]["upstream_credentials"], mode);
+            visible
+                .as_object_mut()
+                .unwrap()
+                .remove(&"upstream_credentials");
+            let fields = visible["servers"]["files"].as_object_mut().unwrap();
+            for key in CORE_REGISTRATION_KEYS {
+                fields.remove(&key);
+            }
+            // Native binding names are a separate input accompanying the plane-visible bag.
+            visible["caller_upstreams"] = if mode == "connection" {
+                json!(["files"])
+            } else {
+                json!([])
+            };
+            let second = settle(&json::to_vec(&visible).unwrap()).expect("reopened member");
+            assert_eq!(
+                second.section.effective_upstream_credentials("files"),
+                Some(expected)
+            );
+            assert_eq!(
+                second.section.servers["files"].apps.enabled,
+                mode == "connection"
+            );
+        }
+    }
+
     const AUDIENCE: &str = "http://127.0.0.1:20100/mcp";
     /// The documented `cert_spki` key spelling (docs/mcp.md `pin.key`), carried to core's `tls.pin_spki` as written
     /// (core reads it, and keeps a moved value only when the operator's block holds it).

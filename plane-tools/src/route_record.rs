@@ -132,18 +132,19 @@ mod tests {
 
     #[test]
     fn the_admission_item_is_four_words_and_the_walk_kind() {
+        use busbar_plugin_abi::vocab::route1;
         let body = Admission::walk("pool").item(7);
         assert_eq!(&body[..4], &7u32.to_le_bytes());
-        assert_eq!(&body[4..8], &SCOPE_WALK.to_le_bytes());
-        assert_eq!(&body[8..12], &MONEY_UNIT.to_le_bytes());
-        assert_eq!(&body[12..16], &CALLERS_SHARED.to_le_bytes());
+        assert_eq!(&body[4..8], &route1::SCOPE_WALK.to_le_bytes());
+        assert_eq!(&body[8..12], &route1::MONEY_UNIT.to_le_bytes());
+        assert_eq!(&body[12..16], &route1::CALLERS_SHARED.to_le_bytes());
         assert_eq!(&body[16..], b"pool");
         let free = Admission::free().item(1);
         assert_eq!(free.len(), 16);
-        assert_eq!(&free[4..8], &SCOPE_NONE.to_le_bytes());
-        assert_eq!(&free[8..12], &MONEY_NONE.to_le_bytes());
+        assert_eq!(&free[4..8], &route1::SCOPE_NONE.to_le_bytes());
+        assert_eq!(&free[8..12], &route1::MONEY_NONE.to_le_bytes());
         let stateful = Admission::walk("mcp_server").distinct().item(2);
-        assert_eq!(&stateful[12..16], &CALLERS_DISTINCT.to_le_bytes());
+        assert_eq!(&stateful[12..16], &route1::CALLERS_DISTINCT.to_le_bytes());
     }
 
     #[test]

@@ -1123,7 +1123,12 @@ impl Flight {
 /// The events of an event-stream body, in order: each one's `event:` name and its joined `data:` lines.
 fn events(body: &[u8]) -> Vec<(Option<String>, String)> {
     let text = core::str::from_utf8(body).expect("an event stream is UTF-8");
-    text.split("\n\n")
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let complete = text
+        .rsplit_once("\n\n")
+        .map_or("", |(complete, _)| complete);
+    complete
+        .split("\n\n")
         .filter(|block| !block.trim().is_empty())
         .map(|block| {
             let mut name = None;
@@ -1138,6 +1143,15 @@ fn events(body: &[u8]) -> Vec<(Option<String>, String)> {
             (name, data.join("\n"))
         })
         .collect()
+}
+
+#[test]
+fn events_require_a_blank_line_and_accept_the_stream_line_endings() {
+    let body = b"data: one\r\n\r\ndata: two\r\rdata: pending\n";
+    assert_eq!(
+        events(body),
+        [(None, "one".to_owned()), (None, "two".to_owned())]
+    );
 }
 
 fn parsed(bytes: &[u8]) -> Value {
@@ -2307,6 +2321,9 @@ fn vendor_spec_m4_initialize_is_answered_with_a_revision_the_plane_supports() {
         let answer = initialize_with_caps(&mut core, &node, requested, json!({})).json();
         assert_eq!(answer["result"]["protocolVersion"], requested, "{answer}");
         conforms(requested, "InitializeResult", &answer, &["result"]);
+        if requested == "2025-06-18" {
+            assert!(answer["result"]["capabilities"]["completions"].is_object());
+        }
     }
     let latest = latest_defining("InitializeResult");
     let answer = initialize_with_caps(&mut core, &node, "2025-03-26", json!({})).json();
@@ -2477,7 +2494,7 @@ fn vendor_spec_m8_the_stdio_child_link_initializes_first_one_message_per_line() 
 
 /// The call to `fs` refused by the member on the stateless revision and on `initialize` (405 both), so the
 /// plane opens the member's `2024-11-05` event stream: the flight with the GET out on the link's exchange.
-fn linked_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
+fn linked_call(core: &mut Core, node: &Arc<dyn PlanePort>, verify_over_link: bool) -> Flight {
     let body = stateless(
         "tools/call",
         7,
@@ -2486,9 +2503,18 @@ fn linked_call(core: &mut Core, node: &Arc<dyn PlanePort>) -> Flight {
     );
     let mut flight = Flight::post(core, node, &body);
     assert_eq!(flight.told.member.as_deref(), Some("fs"));
-    flight.reach(core, false);
-    flight.head(core, 0, 405, None);
-    flight.finished(core, 0);
+    let exchange = if verify_over_link {
+        let first = flight.member_request(core, false);
+        assert!(is_look(&first), "first use verifies the member catalogue");
+        let exchange = first.ups[0].exchange;
+        flight.told.absorb(first);
+        exchange
+    } else {
+        flight.reach(core, false);
+        0
+    };
+    flight.head(core, exchange, 405, None);
+    flight.finished(core, exchange);
     let initialize = flight.told.ups.last().expect("the ladder's initialize");
     assert_eq!(initialize.method, "POST");
     let exchange = initialize.exchange;
@@ -2522,7 +2548,7 @@ fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_st
     );
     let mut core = Core::new();
     let node = core.node();
-    let mut flight = linked_call(&mut core, &node);
+    let mut flight = linked_call(&mut core, &node, true);
     let link = flight
         .told
         .ups
@@ -2539,6 +2565,7 @@ fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_st
     assert_eq!(flight.told.ups.len(), before + 1, "initialize, alone");
     let (exchange, path, initialize) = {
         let up = &flight.told.ups[before];
+        assert_eq!(up.method, "POST");
         (up.exchange, up.path.clone(), parsed(&up.body))
     };
     assert_eq!(
@@ -2567,15 +2594,40 @@ fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_st
     assert_eq!(flight.told.ups.len(), before + 2, "the notification");
     let (exchange, path, initialized) = {
         let up = &flight.told.ups[before + 1];
+        assert_eq!(up.method, "POST");
         (up.exchange, up.path.clone(), parsed(&up.body))
     };
     assert_eq!(path, "/messages?sessionId=up-1");
     conforms("2024-11-05", "InitializedNotification", &initialized, &[]);
     flight.head(&mut core, exchange, 202, None);
     flight.finished(&mut core, exchange);
-    assert_eq!(flight.told.ups.len(), before + 3, "then the call");
+    assert_eq!(
+        flight.told.ups.len(),
+        before + 3,
+        "then the verification listing"
+    );
+    let up = &flight.told.ups[before + 2];
+    assert_eq!(up.method, "POST");
+    assert_eq!(up.path, "/messages?sessionId=up-1");
+    let listing = parsed(&up.body);
+    conforms("2024-11-05", "ListToolsRequest", &listing, &[]);
+    assert_eq!(listing["method"], "tools/list");
+    let result = live_catalogue::listed(&config(), "fs", &up.body);
+    let reply = parsed(&result);
+    assert_eq!(reply["id"], listing["id"]);
+    let tools = reply["result"]["tools"].as_array().expect("listed tools");
+    assert!(tools.iter().any(|tool| tool["name"] == "read_file"));
+    let exchange = up.exchange;
+    flight.head(&mut core, exchange, 202, None);
+    flight.finished(&mut core, exchange);
+    let event = format!(
+        "event: message\ndata: {}\n\n",
+        String::from_utf8(result).expect("UTF-8")
+    );
+    flight.body(&mut core, link, event.as_bytes());
     let (exchange, path, call) = {
-        let up = &flight.told.ups[before + 2];
+        let up = flight.told.ups.last().expect("the verified call");
+        assert_eq!(up.method, "POST");
         (up.exchange, up.path.clone(), parsed(&up.body))
     };
     assert_eq!(path, "/messages?sessionId=up-1");
@@ -2605,7 +2657,7 @@ fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_st
 fn vendor_spec_m7_an_endpoint_on_another_origin_is_never_posted_to() {
     let mut core = Core::new();
     let node = core.node();
-    let mut flight = linked_call(&mut core, &node);
+    let mut flight = linked_call(&mut core, &node, false);
     let link = flight
         .told
         .ups

@@ -42,18 +42,15 @@ fn inventory_methods() -> std::collections::BTreeSet<String> {
 /// The client-originated methods of the inventory busbar does NOT send an upstream: no
 /// production site constructs them.
 const NOT_ISSUED: &[&str] = &[
-    "server/discover",
     "completion/complete",
     "logging/setLevel",
     "notifications/cancelled",
     "notifications/elicitation/response",
     "notifications/progress",
     "notifications/roots/list_changed",
-    "ping",
     "prompts/get",
     "prompts/list",
     "resources/list",
-    "resources/read",
     "resources/subscribe",
     "resources/templates/list",
     "resources/unsubscribe",
@@ -83,6 +80,21 @@ fn the_issued_method_set_accounts_for_the_inventory() {
         "tools/list",
     ] {
         issued.insert(method.to_string());
+    }
+    issued.insert(crate::adapt::METHOD_PING.to_owned());
+    let mapping = crate::apps_flow::Mapping {
+        server: "fs".into(),
+        tool: "fs_view".into(),
+        original: "ui://view/index".into(),
+        generation: 1,
+    };
+    let resource =
+        crate::apps_flow::read_request("https://fs.example/mcp", &1, &mapping, &Default::default());
+    let discover = crate::client::jsonrpc::channel_discover(&crate::raw::Raw::of(&1));
+    for bytes in [resource.body, discover] {
+        let message: busbar_contract::json::Value =
+            busbar_contract::json::parse(&bytes).expect("upstream request");
+        issued.insert(message["method"].as_str().expect("method").to_owned());
     }
     let invented: Vec<&String> = issued.difference(&owed).collect();
     assert!(
@@ -125,7 +137,16 @@ fn every_server_originated_method_in_the_inventory_is_classified() {
          complete handling of nothing",
         owed.len()
     );
+    let methods = doc["methods"].as_array().expect("method definitions");
     for method in &owed {
+        let expected = methods
+            .iter()
+            .find(|row| {
+                row["protocol"] == "mcp"
+                    && row["originator"] == "server"
+                    && row["method"].as_str() == Some(method.as_str())
+            })
+            .expect("server method definition");
         let notification_line = line(&format!(
             r#"{{"jsonrpc":"2.0","method":"{method}","params":{{}}}}"#
         ));
@@ -136,10 +157,13 @@ fn every_server_originated_method_in_the_inventory_is_classified() {
         let as_request = classify(&request_line);
         let known_notification = matches!(as_notification, Some(ServerMessage::Notification(_)));
         let known_request = matches!(as_request, Some(ServerMessage::Request { .. }));
-        assert!(
-            known_notification || known_request,
-            "`{method}` is in the matrix as a message a server sends busbar and the classifier \
-             recognises neither shape of it: {as_notification:?} / {as_request:?}"
-        );
+        match expected["kind"].as_str().expect("method kind") {
+            "notification" => assert!(
+                known_notification,
+                "{method} must classify as a notification"
+            ),
+            "request" => assert!(known_request, "{method} must classify as a request"),
+            other => panic!("unknown kind {other} for {method}"),
+        }
     }
 }
