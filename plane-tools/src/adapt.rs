@@ -17,7 +17,7 @@
 //! verbs (`resources/subscribe`, `resources/unsubscribe`, `logging/setLevel`) stay for the old
 //! revisions and are answered from the session's state.
 //!
-//! The `2024-11-05` event-stream framing lives here as values ([`frame`], [`endpoint_event`]);
+//! The `2024-11-05` event-stream framing is written here ([`with_frame`], [`with_endpoint_event`]);
 //! writing them to a connection is the caller's.
 
 use std::borrow::Cow;

@@ -152,7 +152,7 @@ impl std::fmt::Display for ArgWhy {
 /// problem rather than being handed the document back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArgRefusal {
-    /// RFC 6901 pointer, e.g. `/delivery/callbacks/1`.
+    /// Full RFC 6901 pointer, e.g. `/delivery/callbacks/1`. The displayed diagnostic abbreviates long paths.
     pub pointer: String,
     /// The schema-declared format that put this field in scope, or `None` when the field was
     /// caught by the undeclared `http(s)://` detector.
