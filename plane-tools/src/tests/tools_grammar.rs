@@ -1012,7 +1012,7 @@ fn a_child_env_literal_is_sealed_at_parse_and_never_written_back() {
 fn registration(exchanged: bool) -> Value {
     let mut fs = json!({
         "url": "https://tools.internal/fs",
-        "pin": { "mechanism": "cert_spki", "key": "sha256/PIN==" },
+        "pin": { "mechanism": "cert_spki", "key": "sha256/47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" },
         "tools_allow": { "read_file": {} }
     });
     if exchanged {
@@ -1239,7 +1239,7 @@ fn a_uri_template_rejects_unmatched_closing_braces_in_every_literal_segment() {
 }
 
 #[test]
-fn audit_invalid_uri_templates_and_resource_indicators_are_refused() {
+fn invalid_uri_template_segments_are_refused() {
     for template in [
         "file:///{.ext}",
         "file:///{a.}",
@@ -1252,23 +1252,45 @@ fn audit_invalid_uri_templates_and_resource_indicators_are_refused() {
         );
     }
     assert!(super::validate_uri_template("test", "file:///{a.b}/{c}").is_ok());
-    for aud in ["https://", "http://", "https://example.com/mcp#frag"] {
-        assert!(door_validate(&json!({"s":{"url":"https://example.com/mcp", "aud":aud}})).is_err());
+}
+
+#[test]
+fn legacy_exchange_requires_an_absolute_resource_indicator_without_a_fragment() {
+    let mut section = json!({"fs": registration(true)});
+    legacy_grammar(section.clone()).expect("a valid exchange registration migrates");
+    for audience in ["https://", "http://", "https://example.com/mcp#frag"] {
+        section["fs"]["aud"] = json!(audience);
+        let error = legacy_grammar(section.clone()).expect_err("invalid resource indicator");
+        assert!(
+            error.contains("`aud:` is an RFC 8707 resource indicator"),
+            "{error}"
+        );
     }
-    assert!(
-        door_validate(&json!({"s":{"url":"https://example.com/mcp", "timeout":"nonsense"}}))
-            .is_err()
+}
+
+#[test]
+fn unreadable_timeout_is_refused_on_an_otherwise_valid_registration() {
+    let mut section = json!({"fs": registration(false)});
+    section["fs"]["timeout"] = json!("10s");
+    assert_eq!(
+        door_validate(&section).expect("valid timeout").servers["fs"].timeout_ms(),
+        10_000
     );
+    section["fs"]["timeout"] = json!("nonsense");
+    let error = door_validate(&section).expect_err("invalid timeout duration");
+    assert!(error.contains("invalid `timeout:` duration"), "{error}");
 }
 
 #[test]
 fn audit_prompt_content_refuses_unknown_keys() {
-    assert!(grammar(
-        json!({"s":{"url":"https://example.com/mcp", "prompts_allow":{"p":{
-            "messages":[{"content":{"type":"text", "text":"hello", "typo":true}}]
-        }}}})
-    )
-    .is_err());
+    let mut section = json!({"fs": registration(false)});
+    section["fs"]["prompts_allow"] = json!({"p":{
+        "messages":[{"content":{"type":"text", "text":"hello"}}]
+    }});
+    grammar(section.clone()).expect("valid text message");
+    section["fs"]["prompts_allow"]["p"]["messages"][0]["content"]["typo"] = json!(true);
+    let error = grammar(section).expect_err("unknown content member");
+    assert!(error.contains("unknown field `typo`"), "{error}");
 }
 
 #[test]
