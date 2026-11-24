@@ -72,3 +72,34 @@ fn a_reused_buffer_leaves_nothing_of_the_last_commit() {
     second.put(format_args!("k{}", 1), b"v", 1).unwrap();
     assert_eq!(second.tail(), once.as_slice());
 }
+
+#[test]
+fn session_renewal_compares_the_lookup_bytes_and_refreshes_the_caller_record() {
+    let mut buffer = Vec::new();
+    let mut writer = CommitWriter::new(&mut buffer);
+    crate::sessions::renew_ops(&mut writer, "id", b"old bytes", b"new bytes").unwrap();
+
+    let mut expected = Reply::new();
+    expected
+        .put_pod_tail(
+            generic::REC_PRED,
+            &RecPredRec {
+                flags: commit::PRED_EQUALS | commit::REC_CALLER,
+                key_len: 6,
+            },
+            b"ses/idold bytes",
+        )
+        .unwrap();
+    expected
+        .put_pod_tail(
+            generic::REC_PUT,
+            &RecPutRec {
+                flags: commit::REC_CALLER,
+                key_len: 6,
+                ttl_s: crate::sessions::SESSION_TTL_S,
+            },
+            b"ses/idnew bytes",
+        )
+        .unwrap();
+    assert_eq!(writer.tail(), expected.as_bytes());
+}
