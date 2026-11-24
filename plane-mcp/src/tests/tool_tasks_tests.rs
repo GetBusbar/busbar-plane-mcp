@@ -713,6 +713,7 @@ fn a_task_parked_on_its_upstreams_ask_hands_the_answers_back_once_all_are_in() {
         "sealed".into(),
         raw(json!({ "name": "fs_x" })),
         "sent".into(),
+        T0,
     );
     store.put_all(doc.records(ID, 1).expect("kept"));
     assert!(store.commit(&transition_ops(
@@ -859,6 +860,7 @@ fn relayed_question_key_can_be_answered_again_in_the_next_generation() {
             format!("sealed-{generation}"),
             raw(json!({"name": "fs_x"})),
             "sent".into(),
+            T0,
         );
         store.put_all(doc.records(ID, generation).expect("kept"));
         assert!(store.commit(&transition_ops(
@@ -997,7 +999,7 @@ fn legacy_relay_answers_are_kept_when_the_last_answer_resumes_the_task() {
     let mut store = Store::default();
     let task = started(&mut store, true);
     store.0.remove(&format!("task/{ID}/relay_version"));
-    let doc = Park::relayed(
+    let mut doc = Park::relayed(
         &raw(json!({"inputRequests": {
             "first": {"method": "elicitation/create", "params": {}},
             "second": {"method": "elicitation/create", "params": {}}
@@ -1005,7 +1007,9 @@ fn legacy_relay_answers_are_kept_when_the_last_answer_resumes_the_task() {
         "sealed".into(),
         raw(json!({"name": "fs_read"})),
         "digest".into(),
+        T0,
     );
+    doc.relay.as_mut().expect("relay").expires_ms = None;
     store.put_all(doc.records(ID, 1).expect("park"));
     store.put_all(vec![(
         answer_key(ID, true, "first"),
@@ -1017,6 +1021,7 @@ fn legacy_relay_answers_are_kept_when_the_last_answer_resumes_the_task() {
         task.state.moved(Status::InputRequired, T0 + 1)
     )));
     let task = store.read(ID).expect("legacy partial park");
+    assert_eq!(task.relay_deadline_ms(), Some(T0 + ACTIVE_TASK_ABANDON_MS));
     let answers = busbar_contract::json::from_value(&json!({"second": "accepted"})).expect("map");
     let Planned::Commit {
         ops,
@@ -1102,6 +1107,7 @@ fn partial_relay_answer_retains_the_task_for_the_remaining_window() {
         "sealed".into(),
         raw(json!({"name": "fs_read"})),
         "digest".into(),
+        T0,
     );
     store.put_all(doc.records(ID, 1).expect("park"));
     assert!(store.commit(&transition_ops(

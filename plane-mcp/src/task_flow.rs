@@ -65,7 +65,7 @@ pub(crate) enum Resume {
     /// The task's own rounds were answered: busbar's own ask is not asked again.
     Own,
     /// The upstream's ask was answered: the retry presents busbar's state, bound to this digest.
-    Relay(String),
+    Relay { digest: String, deadline_ms: u64 },
 }
 
 /// What the verb does when its commit lands.
@@ -528,7 +528,10 @@ impl Mcp {
             hits.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
         );
         let (id, rpc_id, verb) = (t.id.clone(), t.rpc_id.clone(), t.verb);
-        let Some(task) = rows.task(&id) else {
+        let Some(task) = rows.task(&id).filter(|task| {
+            task.relay_deadline_ms()
+                .is_none_or(|deadline| now < deadline)
+        }) else {
             return s.refuse(out, &call::task_verb(&rpc_id, s.params.as_ref()));
         };
         match verb {
@@ -751,7 +754,10 @@ impl Mcp {
             )
         };
         let resume = match &park.relay {
-            Some(_) => Resume::Relay(park.digest.clone()),
+            Some(relay) => Resume::Relay {
+                digest: park.digest.clone(),
+                deadline_ms: relay.deadline_ms(&local.meta),
+            },
             None => Resume::Own,
         };
         let Some(t) = s.task.as_mut() else {
@@ -984,6 +990,7 @@ impl Mcp {
                         state,
                         run_params(admitted, s.params.as_ref()),
                         admitted.sent_digest.clone(),
+                        wall_ms(s),
                     );
                     park_task(s, out, &park)
                 }

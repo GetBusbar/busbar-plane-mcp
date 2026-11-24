@@ -2980,7 +2980,17 @@ impl Mcp {
                 // continued after its upstream's ask presents the state bound to the call as first sent.
                 let digest = match resume {
                     Some(crate::task_flow::Resume::Own) => return AskDecision::Proceed,
-                    Some(crate::task_flow::Resume::Relay(sent)) => sent.as_str(),
+                    Some(crate::task_flow::Resume::Relay {
+                        digest,
+                        deadline_ms,
+                    }) => {
+                        if h.now_ns() / 1_000_000 >= *deadline_ms {
+                            return AskDecision::Refuse(crate::ask::AskRefusal::StateRejected(
+                                Rejected::Expired,
+                            ));
+                        }
+                        digest.as_str()
+                    }
                     None => digest,
                 };
                 let mut seal = RecordSeal {

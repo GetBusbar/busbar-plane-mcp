@@ -70,6 +70,13 @@ const RUN_CLAIM_TTL_MS: u64 = ACTIVE_TASK_ABANDON_MS + TASK_TTL_MS;
 /// stay parked on its caller, a human's answer included.
 pub const TASK_RELAY_TTL_SECS: u64 = ACTIVE_TASK_ABANDON_MS / 1000;
 
+// The seal uses whole Unix seconds at issue. Keep the same clock origin for the task.
+fn relay_deadline(issued_ms: u64) -> u64 {
+    (issued_ms / 1000)
+        .saturating_add(TASK_RELAY_TTL_SECS)
+        .saturating_mul(1000)
+}
+
 /// The bytes of one record of a chunked value (a result, a park document).
 pub const RESULT_CHUNK_BYTES: usize = 480;
 
@@ -592,10 +599,19 @@ pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> 
 /// the upstream asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relay {
+    /// Exclusive Unix millisecond deadline of the sealed continuation. Older park documents omit it.
+    pub expires_ms: Option<u64>,
     /// Busbar's sealed state the retry presents.
     pub state: String,
     /// The upstream's `inputRequests` keys, in its order.
     pub keys: Vec<String>,
+}
+
+impl Relay {
+    pub(crate) fn deadline_ms(&self, meta: &Meta) -> u64 {
+        self.expires_ms
+            .unwrap_or_else(|| relay_deadline(meta.created_ms))
+    }
 }
 
 /// THE PARK DOCUMENT: why a task is `input_required`, and the call its resume runs.
@@ -645,7 +661,13 @@ impl Park {
     /// A park on the upstream's ask, relayed: its `inputRequests` verbatim and in its order, under busbar's
     /// sealed `state`; the retry runs `params`.
     #[must_use]
-    pub fn relayed(result: &Raw, state: String, params: Raw, digest: String) -> Self {
+    pub fn relayed(
+        result: &Raw,
+        state: String,
+        params: Raw,
+        digest: String,
+        issued_ms: u64,
+    ) -> Self {
         let bytes = member(result.as_bytes(), "inputRequests").unwrap_or_default();
         let requests: Vec<(String, Raw)> = busbar_contract::spans::members(bytes, 0)
             .into_iter()
@@ -657,6 +679,7 @@ impl Park {
             .collect();
         Park {
             relay: Some(Relay {
+                expires_ms: Some(relay_deadline(issued_ms)),
                 state,
                 keys: requests.iter().map(|(k, _)| k.clone()).collect(),
             }),
@@ -673,6 +696,7 @@ impl Park {
             digest: &self.digest,
             params: &self.params,
             relay: self.relay.as_ref().map(|r| RelayDoc {
+                expires_ms: r.expires_ms,
                 keys: &r.keys,
                 state: &r.state,
             }),
@@ -704,6 +728,10 @@ impl Park {
             .collect();
         let relay = match member(document, "relay").filter(|r| r.first() == Some(&b'{')) {
             Some(r) => Some(Relay {
+                expires_ms: match member(r, "expires_ms") {
+                    Some(value) => Some(std::str::from_utf8(value).ok()?.parse().ok()?),
+                    None => None,
+                },
                 state: text_member(r, "state")?.into_owned(),
                 keys: elements(member(r, "keys")?)?
                     .filter_map(|k| text_of(k).map(std::borrow::Cow::into_owned))
@@ -754,6 +782,8 @@ struct ParkDoc<'a> {
 /// The relay member of a park document. Members in byte order.
 #[derive(Serialize)]
 struct RelayDoc<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_ms: Option<u64>,
     keys: &'a [String],
     state: &'a str,
 }
@@ -1020,6 +1050,16 @@ pub struct Task {
 }
 
 impl Task {
+    /// A relay cannot survive its sealed continuation. For historical parks the creation
+    /// time is the earliest known issue time, even after multiple partial updates.
+    pub(crate) fn relay_deadline_ms(&self) -> Option<u64> {
+        if self.status() != Status::InputRequired {
+            return None;
+        }
+        let relay = self.park.as_ref()?.relay.as_ref()?;
+        Some(relay.deadline_ms(&self.meta))
+    }
+
     /// A task as its creator holds it the moment it is created: no records read, nothing parked.
     #[must_use]
     pub fn new(id: &str, state: State, meta: Meta) -> Self {
@@ -1392,11 +1432,11 @@ pub(crate) fn transition_ops(
 }
 
 /// Refresh immutable metadata whenever the state receives a new expiry.
-fn put_meta(o: &mut impl Ops, id: &str, meta: &Meta, state: State) -> Result<(), Fail> {
+fn put_meta(o: &mut impl Ops, id: &str, meta: &Meta, ttl_s: u64) -> Result<(), Fail> {
     o.put_args(
         format_args!("task/{id}/meta"),
         format_args!("{meta}"),
-        state.ttl_s(),
+        ttl_s,
     )
 }
 
@@ -1409,7 +1449,7 @@ pub(crate) fn transition_with_meta(
     meta: &Meta,
 ) -> Result<(), Fail> {
     transition_ops(o, id, seen, next)?;
-    put_meta(o, id, meta, next)?;
+    put_meta(o, id, meta, next.ttl_s())?;
     o.put(format_args!("task/{id}/relay_version"), b"1", next.ttl_s())
 }
 
@@ -1581,7 +1621,7 @@ pub(crate) fn plan_update(
         o.pred_absent(format_args!("task/{id}/run/{gen}"))?;
         put_answers(o, id, relay, task.state.gen, accepted())?;
         put_state(o, id, &state)?;
-        put_meta(o, id, &task.meta, state)?;
+        put_meta(o, id, &task.meta, state.ttl_s())?;
         o.put(format_args!("task/{id}/relay_version"), b"1", state.ttl_s())?;
         o.put(
             format_args!("task/{id}/run/{gen}"),
@@ -1599,10 +1639,16 @@ pub(crate) fn plan_update(
     } else {
         put_answers(o, id, relay, task.state.gen, accepted())?;
         let state = task.state.partial(now_ms);
-        put_state(o, id, &state)?;
-        put_meta(o, id, &task.meta, state)?;
+        // Storage takes whole seconds. The read path enforces the exact deadline in the final second.
+        let ttl = task.relay_deadline_ms().map_or(state.ttl_s(), |end| {
+            end.saturating_sub(now_ms)
+                .div_ceil(1000)
+                .clamp(1, state.ttl_s())
+        });
+        o.put_args(format_args!("task/{id}"), format_args!("{state}"), ttl)?;
+        put_meta(o, id, &task.meta, ttl)?;
         if task.relay_version {
-            o.put(format_args!("task/{id}/relay_version"), b"1", state.ttl_s())?;
+            o.put(format_args!("task/{id}/relay_version"), b"1", ttl)?;
         }
         Ok(Update::Commit { next: Next::Parked })
     }
