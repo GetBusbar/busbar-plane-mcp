@@ -5,7 +5,7 @@
 //! `a_session_presented_by_another_owner_is_unknown`, `a_sessionless_get_is_the_legacy_stream_or_405`),
 //! restated over the pure arrival rules, the record and the lowering.
 
-use busbar_contract::json::{json, Value};
+use busbar_contract::json::{json, JsonValueMutTrait as _, Value};
 
 use super::*;
 
@@ -40,9 +40,73 @@ fn an_initialize_post_opens_a_session() {
         arrival,
         Arrival::Open {
             id: json!(1),
-            requested: Some("2025-06-18".to_owned())
+            revision: SESSION_REVISION
         }
     );
+}
+
+#[test]
+fn endpoint_handshakes_require_lifecycle_fields_and_negotiate_an_endpoint_revision() {
+    let body = init("2024-11-05");
+    assert!(matches!(
+        arrive("POST", "", None, None, None, Some(&body)),
+        Arrival::Rejected(Refusal { status: 400, .. })
+    ));
+    let body = init("unknown");
+    assert!(matches!(
+        arrive("POST", "", None, None, None, Some(&body)),
+        Arrival::Open {
+            revision: Revision::R2025_11_25,
+            ..
+        }
+    ));
+    assert!(matches!(
+        arrive("POST", "", None, None, Some("unknown"), Some(&body)),
+        Arrival::Rejected(Refusal { status: 400, .. })
+    ));
+    let notice = json!({"jsonrpc":"2.0","method":"initialize","params":{}});
+    for message in [&body, &notice] {
+        assert!(matches!(
+            arrive(
+                "POST",
+                "",
+                None,
+                None,
+                ["2025-11-25", "unknown"],
+                Some(message)
+            ),
+            Arrival::Rejected(Refusal { status: 400, .. })
+        ));
+    }
+    for (container, field) in [
+        ("params", "protocolVersion"),
+        ("params", "capabilities"),
+        ("params", "clientInfo"),
+        ("clientInfo", "name"),
+        ("clientInfo", "version"),
+    ] {
+        let mut missing = init("2025-11-25");
+        let target = if container == "params" {
+            &mut missing["params"]
+        } else {
+            &mut missing["params"]["clientInfo"]
+        };
+        target.as_object_mut().expect("object").remove(&field);
+        assert!(matches!(
+            arrive("POST", "", None, None, None, Some(&missing)),
+            Arrival::Rejected(Refusal {
+                code: crate::codec::CODE_INVALID_PARAMS,
+                ..
+            })
+        ));
+        assert!(matches!(
+            step(Some(&Raw::of(&missing)), true, Revision::R2024_11_05),
+            Step::Refuse(Refusal {
+                code: crate::codec::CODE_INVALID_PARAMS,
+                ..
+            })
+        ));
+    }
 }
 
 #[test]

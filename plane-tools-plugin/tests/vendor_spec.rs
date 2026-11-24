@@ -2203,8 +2203,36 @@ fn initialize_with_caps(
     answered
 }
 
-/// An `initialize` naming a revision the plane implements is answered with that revision; one naming a
-/// revision it does not (`2025-03-26`) is answered with the latest it does, and each answer is an instance of
+#[test]
+fn an_invalid_opening_version_refuses_an_idless_notice_without_a_response_envelope() {
+    let mut core = Core::new();
+    let node = core.node();
+    let reply = Flight::open(
+        &mut core,
+        &node,
+        &Req {
+            method: "POST",
+            path: "/mcp",
+            query: "",
+            headers: &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "unknown"),
+            ],
+            body: br#"{"jsonrpc":"2.0","method":"initialize","params":{}}"#,
+        },
+    )
+    .end(&mut core);
+    assert_eq!(reply.status, Some(400));
+    assert!(reply.body.is_empty());
+    assert!(!reply
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id")));
+}
+
+/// An endpoint `initialize` naming a Streamable HTTP revision is answered with that revision;
+/// the 2024 transport is covered on its announced message address above. A request naming a revision it does not (`2025-03-26`) is answered with the latest it does, and each answer is an instance of
 /// the answered revision's `InitializeResult`.
 #[test]
 fn vendor_spec_m4_initialize_is_answered_with_a_revision_the_plane_supports() {
@@ -2222,7 +2250,7 @@ fn vendor_spec_m4_initialize_is_answered_with_a_revision_the_plane_supports() {
     );
     let mut core = Core::new();
     let node = core.node();
-    for requested in ["2024-11-05", "2025-06-18", "2025-11-25"] {
+    for requested in ["2025-06-18", "2025-11-25"] {
         let answer = initialize_with_caps(&mut core, &node, requested, json!({})).json();
         assert_eq!(answer["result"]["protocolVersion"], requested, "{answer}");
         conforms(requested, "InitializeResult", &answer, &["result"]);

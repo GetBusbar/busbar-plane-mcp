@@ -460,7 +460,7 @@ MCP is one dialect with dated revisions, and the plane speaks four of them, inbo
 | `2025-06-18` | `initialize` | yes | required | `POST /mcp`, plus the session's `GET` stream and `DELETE` |
 | `2024-11-05` | `initialize` | yes | none | an event stream (`GET /mcp`) whose first event names the address messages are POSTed to |
 
-`2025-03-26` is not implemented: it is the only revision that allows batched bodies, and a client that asks for it in `initialize` is answered with `2025-11-25`, the latest session revision, which the spec's negotiation rule permits. A client naming a session revision Busbar implements gets that revision back. Session streams of `2025-11-25` and `2025-06-18` resume after `Last-Event-ID`.
+`2025-03-26` is not implemented: it is the only revision that allows batched bodies, and a client that asks for it in `initialize` is answered with `2025-11-25`, the latest session revision, which the spec's negotiation rule permits. Session initialization requires `protocolVersion`, `capabilities` and the client implementation’s `name` and `version`. A client requesting `2024-11-05` directly on the Streamable HTTP endpoint receives HTTP 400 so it can open the legacy GET stream and initialize on its announced message address. Session streams of `2025-11-25` and `2025-06-18` resume after `Last-Event-ID`.
 
 **The stateless revision (`2026-07-28`, SEP-2243/SEP-2575):**
 
