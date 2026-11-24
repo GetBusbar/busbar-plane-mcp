@@ -1164,7 +1164,7 @@ impl Plane for Mcp {
 
     fn channel(
         &self,
-        h: &Host,
+        _h: &Host,
         s: &mut Call,
         target: &Target<'_>,
         out: &mut Out<'_>,
@@ -3842,15 +3842,27 @@ impl Mcp {
         // A request or notice interleaved with a handshake/list/read is not its answer.
         // With no admitted tool caller, authority asks have no owner and are refused.
         if (s.channel == Channel::Greeting
-            || s.listing_member().is_some()
+            || Self::listing(s)
             || s.apps.as_ref().is_some_and(|a| a.mapping.is_some()))
             && crate::client::peer::classify(bytes).is_some()
         {
-            let member = s.listing_member().unwrap_or_default();
+            let listed = s.listing_member();
+            let member = listed
+                .as_deref()
+                .or_else(|| s.look.as_ref().map(|look| look.server.as_str()))
+                .or_else(|| s.admitted.as_ref().map(|call| call.entry.server.as_ref()))
+                .or_else(|| {
+                    s.apps
+                        .as_ref()?
+                        .mapping
+                        .as_ref()
+                        .map(|mapping| mapping.server.as_str())
+                })
+                .unwrap_or_default();
             let reply = unowned(
                 &Raw::from_written(bytes),
-                &member,
-                self.section.servers.get(&member),
+                member,
+                self.section.servers.get(member),
             );
             return if reply.is_empty() {
                 Ok(())
