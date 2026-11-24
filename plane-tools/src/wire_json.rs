@@ -309,19 +309,6 @@ pub(crate) fn each_element(doc: &[u8], array: Span, mut each: impl FnMut(Span)) 
     Some(())
 }
 
-/// Element `index` of the array at `array` of `doc`; `None` where it is no array or is shorter.
-pub(crate) fn nth_element(doc: &[u8], array: Span, index: usize) -> Option<Span> {
-    let mut seen = 0;
-    let mut found = None;
-    each_element(doc, array, |element| {
-        if seen == index {
-            found = Some(element);
-        }
-        seen += 1;
-    })?;
-    found
-}
-
 /// Each member of the object at `object` of `doc`, its key decoded and its value where it lies (a
 /// duplicate key is met as often as it is written); `None` where that is no readable object.
 pub(crate) fn each_member<'d>(

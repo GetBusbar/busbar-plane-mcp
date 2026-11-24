@@ -265,6 +265,37 @@ fn the_param_mirror_names_every_annotated_string_integer_and_boolean_argument() 
     assert!(param_mirror(Some(&schema), None).is_empty());
 }
 
+#[test]
+fn the_annotation_walk_keeps_header_order_case_and_last_decoded_argument_names() {
+    let schema = br#"{"properties":{"opts":{"properties":{"zone":{"x-mcp-header":"Lower"},"Zone":{"x-mcp-header":"Upper"},"missing":{"x-mcp-header":"Missing"}}}}}"#;
+    let args = br#"{"opts":{"zone":"old group"},"op\u0074s":{"zone":"old","zo\u006ee":"last","Zone":"distinct","other":true}}"#;
+    let mut found = Vec::new();
+    let _: ControlFlow<()> = annotations(
+        schema,
+        Span::new(0, schema.len()),
+        Some(args),
+        None,
+        0,
+        true,
+        &mut |path, suffix, text| {
+            found.push((
+                path.to_string(),
+                suffix.to_string(),
+                text.map(|s| s.into_owned()),
+            ));
+            ControlFlow::Continue(())
+        },
+    );
+    assert_eq!(
+        found,
+        [
+            ("opts.zone".into(), "Lower".into(), Some("last".into())),
+            ("opts.Zone".into(), "Upper".into(), Some("distinct".into())),
+            ("opts.missing".into(), "Missing".into(), None),
+        ]
+    );
+}
+
 /// LOWERING CUTS ONLY THE STATELESS-ONLY MEMBERS' SPANS: an answer with nothing to lower is its own
 /// bytes; one with them keeps every other member's order, spacing and number spelling, wherever
 /// the cut members sit (first, between, last, all); an incomplete result is not expressible.

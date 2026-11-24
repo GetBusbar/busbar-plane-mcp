@@ -164,27 +164,6 @@ pub struct ParamPath<'p> {
     key: &'p str,
 }
 
-impl<'p> ParamPath<'p> {
-    fn child(parent: Option<&'p ParamPath<'p>>, key: &'p str) -> Self {
-        Self { parent, key }
-    }
-
-    /// The text of the argument this path names in `arguments` (the bytes they are written as),
-    /// read in place ([`param_text`]).
-    #[must_use]
-    pub fn argument_text<'v>(&self, arguments: &'v [u8]) -> Option<Cow<'v, str>> {
-        param_text(self.argument(arguments)?)
-    }
-
-    fn argument<'v>(&self, arguments: &'v [u8]) -> Option<&'v [u8]> {
-        let within = match self.parent {
-            Some(parent) => parent.argument(arguments)?,
-            None => arguments,
-        };
-        crate::checks::member(within, self.key)
-    }
-}
-
 impl std::fmt::Display for ParamPath<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(parent) = self.parent {
@@ -195,20 +174,27 @@ impl std::fmt::Display for ParamPath<'_> {
 }
 
 /// THE `x-mcp-header` ANNOTATIONS of a tool's `inputSchema` (the bytes it is written as): each
-/// annotated property's path and its header suffix, in schema order, until `each` breaks.
-pub fn for_each_annotation<B>(
+/// annotated property's path, header suffix and mirrorable argument, in schema order.
+/// Inbound comparison includes absent arguments so an unmatched header is diagnosed.
+pub(crate) fn for_each_annotation<B>(
     input_schema: Option<&Raw>,
-    mut each: impl FnMut(&ParamPath<'_>, &str) -> ControlFlow<B>,
+    arguments: &Raw,
+    include_absent: bool,
+    mut each: impl FnMut(&ParamPath<'_>, &str, Option<Cow<'_, str>>) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
-    match input_schema {
-        Some(schema) => annotations(
-            schema.as_bytes(),
-            Span::new(0, schema.as_bytes().len()),
-            None,
-            &mut each,
-        ),
-        None => ControlFlow::Continue(()),
-    }
+    let Some(schema) = input_schema else {
+        return ControlFlow::Continue(());
+    };
+    let doc = schema.as_bytes();
+    annotations(
+        doc,
+        Span::new(0, doc.len()),
+        Some(arguments.as_bytes()),
+        None,
+        0,
+        include_absent,
+        &mut each,
+    )
 }
 
 /// A header suffix is a nonempty HTTP token, since it becomes part of a field name.
@@ -327,35 +313,65 @@ impl Ord for Folded<'_> {
 fn annotations<B>(
     doc: &[u8],
     schema: Span,
+    arguments: Option<&[u8]>,
     path: Option<&ParamPath<'_>>,
-    each: &mut dyn FnMut(&ParamPath<'_>, &str) -> ControlFlow<B>,
+    depth: usize,
+    include_absent: bool,
+    each: &mut impl FnMut(&ParamPath<'_>, &str, Option<Cow<'_, str>>) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
-    if path.map_or(0, depth_of) >= MAX_PARAM_DEPTH {
+    if depth >= MAX_PARAM_DEPTH {
         return ControlFlow::Continue(());
     }
     let Some(props) = member(doc, schema.start, "properties").filter(|p| is_object_at(doc, *p))
     else {
         return ControlFlow::Continue(());
     };
-    let mut flow = ControlFlow::Continue(());
-    each_member(doc, props, |property, definition| {
-        if flow.is_break() {
-            return;
-        }
-        let here = ParamPath::child(path, &property);
+    // Index only names requested by the schema, even for very wide caller input. Keep
+    // declaration order for diagnostics and the last decoded occurrence for argument values.
+    let mut fields = Vec::new();
+    each_member(doc, props, |key, definition| {
         let suffix = member(doc, definition.start, "x-mcp-header")
             .and_then(|s| crate::codec::wire_json::text(doc, s));
-        flow = match suffix {
-            Some(suffix) => each(&here, &suffix),
-            None => annotations(doc, definition, Some(&here), each),
-        };
+        if suffix.is_some() || member(doc, definition.start, "properties").is_some() {
+            fields.push((key, definition, suffix));
+        }
     });
-    flow
-}
-
-/// How many keys the path holds.
-fn depth_of(path: &ParamPath<'_>) -> usize {
-    1 + path.parent.map_or(0, depth_of)
+    if fields.is_empty() {
+        return ControlFlow::Continue(());
+    }
+    let mut values = std::collections::BTreeMap::<&str, _>::new();
+    if let Some(args) = arguments {
+        values.extend(fields.iter().map(|(key, _, _)| (key.as_ref(), None)));
+        if each_member(args, Span::new(0, args.len()), |key, span| {
+            if let Some(slot) = values.get_mut(key.as_ref()) {
+                *slot = Some(span.of(args));
+            }
+        })
+        .is_none()
+        {
+            values.clear();
+        }
+    }
+    for (key, definition, suffix) in &fields {
+        let here = ParamPath { parent: path, key };
+        let argument = values.get(key.as_ref()).copied().flatten();
+        if argument.is_none() && !include_absent {
+            continue;
+        }
+        match suffix {
+            Some(suffix) => each(&here, suffix, argument.and_then(param_text))?,
+            None => annotations(
+                doc,
+                *definition,
+                argument,
+                Some(&here),
+                depth + 1,
+                include_absent,
+                each,
+            )?,
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 /// THE TEXT AN `Mcp-Param-*` HEADER CARRIES for one argument value (its bytes as written): a string
@@ -388,52 +404,15 @@ pub fn param_mirror(
     arguments: Option<&Raw>,
     mut each: impl FnMut(&str, &str),
 ) {
-    if let (Some(schema), Some(arguments)) = (input_schema, arguments) {
-        let doc = schema.as_bytes();
-        mirror_into(
-            doc,
-            Span::new(0, doc.len()),
-            arguments.as_bytes(),
-            0,
-            &mut each,
-        );
-    }
-}
-
-/// The mirror's walk: the schema's `properties` and the arguments side by side, so an annotation
-/// is read where its argument is and no path to it is built ([`annotations`]'s order and depth).
-fn mirror_into(
-    doc: &[u8],
-    schema: Span,
-    arguments: &[u8],
-    depth: usize,
-    each: &mut dyn FnMut(&str, &str),
-) {
-    if depth >= MAX_PARAM_DEPTH {
-        return;
-    }
-    let Some(props) = member(doc, schema.start, "properties").filter(|p| is_object_at(doc, *p))
-    else {
-        return;
-    };
-    each_member(doc, props, |property, definition| {
-        let Some(argument) = crate::checks::member(arguments, &property) else {
-            return;
-        };
-        let suffix = member(doc, definition.start, "x-mcp-header")
-            .and_then(|s| crate::codec::wire_json::text(doc, s));
-        match suffix {
-            Some(suffix) => {
-                if !param_suffix_valid(&suffix) {
-                    return;
+    if let Some(arguments) = arguments {
+        let _: ControlFlow<()> =
+            for_each_annotation(input_schema, arguments, false, |_, suffix, value| {
+                if let Some(text) = value.filter(|_| param_suffix_valid(suffix)) {
+                    each(suffix, &text);
                 }
-                if let Some(text) = param_text(argument) {
-                    each(&suffix, &text);
-                }
-            }
-            None => mirror_into(doc, definition, argument, depth + 1, each),
-        }
-    });
+                ControlFlow::Continue(())
+            });
+    }
 }
 
 /// The stateless revision's result members no session revision defines.

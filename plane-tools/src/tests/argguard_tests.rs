@@ -18,6 +18,66 @@ use busbar_contract::net::{
 };
 
 #[test]
+fn overlapping_patterns_convert_each_member_name_once() {
+    let schema = json!({"patternProperties": {"^name": true, "name$": true}});
+    let before = super::counts::get(&super::counts::PATTERN_KEYS);
+    let scan = guard(&schema, &json!({"name": "one", "surname": "two"}), public()).unwrap();
+    assert_eq!(scan.strings_seen, 2);
+    assert_eq!(super::counts::get(&super::counts::PATTERN_KEYS) - before, 2);
+}
+
+#[test]
+fn property_names_apply_declared_formats_to_the_name_only() {
+    let args = json!({"labels": {"api.example.org": "ordinary label"}});
+    let schema = json!({
+        "$defs": {"name": {"format":"hostname"}},
+        "properties": {"labels": {"allOf": [{"propertyNames": {"$ref": "#/$defs/name"}}]}}
+    });
+    let mut judged = Vec::new();
+    let scan = guard(&schema, &args, |dest| {
+        judged.push(dest.to_string());
+        Some(DEST_ALLOWED)
+    })
+    .unwrap();
+    assert_eq!(judged, ["api.example.org"]);
+    assert_eq!(scan.declared_judged, 1);
+    assert_eq!(scan.strings_seen, 2);
+    let refused = guard(&schema, &args, |_| None).unwrap_err();
+    assert_eq!(refused.pointer, "/labels/api.example.org");
+    assert_eq!(refused.declared_format.as_deref(), Some("hostname"));
+
+    let ordinary = json!({"propertyNames": {"type":"string"}});
+    let scan = guard(&ordinary, &json!({"api.example.org": 1}), |_| {
+        panic!("ordinary label")
+    })
+    .unwrap();
+    assert_eq!(scan.declared_judged, 0);
+}
+
+#[test]
+fn tuple_readers_keep_boolean_prefix_precedence_and_the_legacy_position() {
+    let schema = json!({
+        "prefixItems": [false],
+        "items": [{"format":"uri"}, {"format":"hostname"}],
+        "additionalItems": {"format":"hostname"},
+        "unevaluatedItems": {"format":"uri"}
+    });
+    let mut judged = Vec::new();
+    let scan = guard(
+        &schema,
+        &json!(["label", "second.example.org", "third.example.org"]),
+        |dest| {
+            judged.push(dest.to_string());
+            Some(DEST_ALLOWED)
+        },
+    )
+    .unwrap();
+    assert_eq!(judged, ["second.example.org", "third.example.org"]);
+    assert_eq!(scan.declared_judged, 2);
+    assert_eq!(scan.strings_seen, 3);
+}
+
+#[test]
 fn an_already_visited_schema_at_the_depth_limit_is_complete() {
     let mut other = json!({"$ref": "#"});
     for _ in 1..super::MAX_COMBINATOR_DEPTH {
