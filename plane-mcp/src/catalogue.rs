@@ -222,53 +222,70 @@ impl<T> Lookup<T> {
 /// so one template approves one shape and never a subtree.
 #[must_use]
 pub fn match_uri_template(template: &str, uri: &str) -> Option<BTreeMap<String, String>> {
-    fn matching(
-        template: &str,
-        uri: &str,
-        depth: usize,
-        budget: &mut usize,
-    ) -> Option<BTreeMap<String, String>> {
-        *budget = budget.checked_sub(1)?;
-        if depth > 64 {
-            return None;
-        }
-        let Some(open) = template.find('{') else {
-            return (template == uri).then(BTreeMap::new);
-        };
-        let uri = uri.strip_prefix(&template[..open])?;
-        let after = &template[open + 1..];
-        let close = after.find('}')?;
-        let name = &after[..close];
-        let tail = &after[close + 1..];
-        let stop = &tail[..tail.find('{').unwrap_or(tail.len())];
-        if stop.is_empty() {
-            if uri.is_empty() || uri.contains('/') || !tail.is_empty() {
-                return None;
-            }
-            return Some(BTreeMap::from([(name.to_string(), uri.to_string())]));
-        }
-        for (at, _) in uri.char_indices() {
-            *budget = budget.checked_sub(1)?;
-            if !uri[at..].starts_with(stop) {
-                continue;
-            }
-            let value = &uri[..at];
-            if value.contains('/') {
-                break;
-            }
-            if value.is_empty() {
-                continue;
-            }
-            if let Some(mut bindings) = matching(tail, &uri[at..], depth + 1, budget) {
-                bindings
-                    .entry(name.to_string())
-                    .or_insert_with(|| value.to_string());
-                return Some(bindings);
-            }
-        }
-        None
+    struct Candidate<'a> {
+        name: &'a str,
+        tail: &'a str,
+        stop: &'a str,
+        uri: &'a str,
+        offsets: std::str::CharIndices<'a>,
+        end: usize,
     }
-    matching(template, uri, 0, &mut 100_000)
+
+    let mut stack = Vec::<Candidate<'_>>::new();
+    let mut remaining = (template, uri);
+    let mut budget = 100_000_usize;
+    let last = loop {
+        budget = budget.checked_sub(1)?;
+        let (pattern, input) = remaining;
+        if let Some((prefix, after)) = pattern.split_once('{') {
+            if let Some((name, tail)) = after.split_once('}') {
+                if let Some(value) = input.strip_prefix(prefix) {
+                    let stop = &tail[..tail.find('{').unwrap_or(tail.len())];
+                    if !stop.is_empty() {
+                        stack.push(Candidate {
+                            name,
+                            tail,
+                            stop,
+                            uri: value,
+                            offsets: value.char_indices(),
+                            end: 0,
+                        });
+                    } else if tail.is_empty() && !value.is_empty() && !value.contains('/') {
+                        break Some((name, value));
+                    }
+                }
+            }
+        } else if pattern == input {
+            break None;
+        }
+
+        // Resume the deepest capture at its next possible delimiter. The first slash
+        // can start a delimiter, but no later position can end a valid capture.
+        loop {
+            let candidate = stack.last_mut()?;
+            if let Some((at, ch)) = candidate.offsets.next() {
+                budget = budget.checked_sub(1)?;
+                if ch == '/' {
+                    candidate.offsets = "".char_indices();
+                }
+                if at > 0 && candidate.uri[at..].starts_with(candidate.stop) {
+                    candidate.end = at;
+                    remaining = (candidate.tail, &candidate.uri[at..]);
+                    break;
+                }
+            } else {
+                stack.pop();
+            }
+        }
+    };
+    Some(
+        stack
+            .iter()
+            .map(|capture| (capture.name, &capture.uri[..capture.end]))
+            .chain(last)
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+    )
 }
 
 /// A blank hash is no hash.
