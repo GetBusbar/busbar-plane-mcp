@@ -67,23 +67,20 @@ fn discover_visible(
     admit: &impl Fn(&str, &str) -> bool,
     hidden: impl Fn(&crate::catalogue::ToolEntry) -> bool,
 ) -> Vec<u8> {
-    let listed = catalogue.tools_for(admit);
-    let tools = || {
-        listed
-            .iter()
-            .copied()
-            .filter(|tool| !hidden(tool) && crate::apps::model_visible(tool.meta.as_ref(), true))
-    };
+    let mut servers = std::collections::BTreeSet::new();
+    let mut tool_count = 0;
+    for tool in catalogue.tools_for(admit) {
+        if !hidden(tool) && crate::apps::model_visible(tool.meta.as_ref(), true) {
+            servers.insert(tool.server.as_ref());
+            tool_count += 1;
+        }
+    }
     let prompts = catalogue.prompts_for(admit);
     let resources = catalogue.resources_for(admit);
     let templates = catalogue.resource_templates_for(admit);
-    let servers = SortedDistinct(|| {
-        tools()
-            .map(|t| &*t.server)
-            .chain(prompts.iter().map(|p| p.server.as_str()))
-            .chain(resources.iter().map(|r| r.server.as_str()))
-            .chain(templates.iter().map(|r| r.server.as_str()))
-    });
+    servers.extend(prompts.iter().map(|p| p.server.as_str()));
+    servers.extend(resources.iter().map(|r| r.server.as_str()));
+    servers.extend(templates.iter().map(|r| r.server.as_str()));
     let result = Discover {
         meta: DiscoverMeta {
             server_info: SERVER_INFO,
@@ -104,7 +101,7 @@ fn discover_visible(
             prompts: prompts.len(),
             resource_templates: templates.len(),
             resources: resources.len(),
-            tools: tools().count(),
+            tools: tool_count,
         },
         methods: IMPLEMENTED_METHODS,
         protocol_version: PROTOCOL_VERSION,
@@ -215,27 +212,6 @@ struct Counts {
     resource_templates: usize,
     resources: usize,
     tools: usize,
-}
-
-/// The distinct strings an iterator yields, written in ascending order without collecting them:
-/// each element is the least one above the one before (the server names a caller reaches are few).
-struct SortedDistinct<F>(F);
-
-impl<'a, F, I> Serialize for SortedDistinct<F>
-where
-    F: Fn() -> I,
-    I: Iterator<Item = &'a str>,
-{
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(None)?;
-        let mut last: Option<&'a str> = None;
-        while let Some(next) = (self.0)().filter(|s| last.is_none_or(|l| *s > l)).min() {
-            seq.serialize_element(next)?;
-            last = Some(next);
-        }
-        seq.end()
-    }
 }
 
 /// `completion/complete`'s answer here: no values. Members in byte order.

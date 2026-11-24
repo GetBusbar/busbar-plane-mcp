@@ -601,7 +601,7 @@ pub(crate) fn resource_result(
     Ok(Raw::of(&rewritten))
 }
 
-/// Whether `expected` is `sha256:` then the lower-case hex SHA-256 of `bytes`, compared in place.
+/// Whether `expected` is `sha256:` then the hexadecimal SHA-256 of `bytes`, compared in place.
 fn digest_is(expected: &str, bytes: &[u8]) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = busbar_contract::crypto::sha256(bytes);
@@ -615,7 +615,8 @@ fn digest_is(expected: &str, bytes: &[u8]) -> bool {
                 .iter()
                 .zip(digest)
                 .all(|([hi, lo], b)| {
-                    *hi == HEX[usize::from(b >> 4)] && *lo == HEX[usize::from(b & 0x0f)]
+                    hi.eq_ignore_ascii_case(&HEX[usize::from(b >> 4)])
+                        && lo.eq_ignore_ascii_case(&HEX[usize::from(b & 0x0f)])
                 })
     })
 }
