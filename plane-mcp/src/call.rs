@@ -1241,24 +1241,6 @@ fn failure_answer(
     }
 }
 
-/// The payload of the LAST `data:` field in an event-stream body: a POST answered as a stream may
-/// carry progress ahead of the response, and the response is what the stream was opened to
-/// deliver.
-#[must_use]
-pub fn last_sse_data(raw: &[u8]) -> Cow<'_, [u8]> {
-    match String::from_utf8_lossy(raw) {
-        Cow::Borrowed(text) => match event_stream_events(text).last() {
-            Some(Cow::Owned(joined)) => Cow::Owned(joined.into_bytes()),
-            Some(Cow::Borrowed(data)) => Cow::Borrowed(data.as_bytes()),
-            None => Cow::Borrowed(&[]),
-        },
-        Cow::Owned(text) => {
-            let found = Found::of(&text, event_stream_events(&text).last());
-            Cow::Owned(found.into_bytes(text))
-        }
-    }
-}
-
 /// Where the chosen event of a stream's text is: a slice of the text itself, or the joined data of a
 /// multi-line event (which is its own string already).
 enum Found {

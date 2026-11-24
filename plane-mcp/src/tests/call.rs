@@ -568,8 +568,8 @@ fn the_target_is_the_urls_path_and_query() {
 #[test]
 fn the_last_event_is_the_answer() {
     let raw = b"event: message\ndata: {\"a\":1}\n\ndata: {\"b\":\ndata: 2}\n\n";
-    assert_eq!(last_sse_data(raw), b"{\"b\":\n2}".to_vec());
-    assert_eq!(last_sse_data(b"nothing"), Vec::<u8>::new());
+    assert_eq!(answer_body(raw, true, &1), b"{\"b\":\n2}".to_vec());
+    assert_eq!(answer_body(b"nothing", true, &1), Vec::<u8>::new());
 }
 
 fn answer_of(s: Settled) -> (u32, Value, CallLine) {
@@ -1586,7 +1586,7 @@ fn the_relayed_request_mirrors_its_annotated_arguments() {
 #[test]
 fn an_answer_framed_with_bare_crs_reads_as_its_events() {
     let raw = b"event: message\rdata: {\"a\":1}\r\rdata: {\"b\":\rdata: 2}\r\r";
-    assert_eq!(last_sse_data(raw), b"{\"b\":\n2}".to_vec());
+    assert_eq!(answer_body(raw, true, &1), b"{\"b\":\n2}".to_vec());
     let progress = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-0","progress":1}}"#;
     let mut raw = b"data: ".to_vec();
     raw.extend_from_slice(progress);
@@ -1595,7 +1595,7 @@ fn an_answer_framed_with_bare_crs_reads_as_its_events() {
 }
 
 /// M1-13: a progress notification whose JSON is split over several `data:` lines is one event,
-/// read as `last_sse_data` reads one.
+/// read by the same event-stream decoder.
 #[test]
 fn a_progress_frame_split_over_data_lines_is_one_frame() {
     let raw = b"data: {\"jsonrpc\":\"2.0\",\ndata: \"method\":\"notifications/progress\",\ndata: \"params\":{\"progressToken\":\"busbar-0\",\"progress\":1}}\n\n";

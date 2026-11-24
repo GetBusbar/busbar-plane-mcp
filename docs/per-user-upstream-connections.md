@@ -1,6 +1,6 @@
-# Per-user upstream connections: owner boundary and missing dispatch contract
+# Historical design for per-user upstream connections
 
-Status: **not implemented**. This records the result of the plugin-only seam qualification against MCP owner `141a42610abec3ea0c5f82cc4bf3f805f6ca4737` and its SDK pin `f0f8155028d63b5cd72125cf679aff1912fcca61`. No core, SDK, authentication plugin or transport changes accompany it. The small regression additions protect current refusals and conversation isolation; they do not implement delegated authorization.
+This note describes the plugin and SDK contract at revisions `141a42610a` and `f0f8155028`. Busbar now supports per-user upstream OAuth connections on HTTPS registrations through `upstream_credentials: connection`. MCP Apps support and its resource permissions are documented separately. For current configuration and behavior, see [upstream connections](connections.md) and [MCP Apps](../README.md#mcp-apps).
 
 ## The user-visible distinction
 
