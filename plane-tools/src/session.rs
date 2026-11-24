@@ -40,7 +40,7 @@ use crate::answer::{answer, Answer, STATUS_ACCEPTED};
 use crate::ask::{AskDecision, AskState, AskStateRef, Bind, Rejected, Retry, Seal};
 use crate::call::{
     admit_trusted, judge_arguments, judge_continuation, outbound, outbound_program, settle_call_as,
-    Admission, AdmittedCall, CallLine, Settled, Trust,
+    Admission, AdmittedCall, CallLine, MemberReply, Settled, Trust,
 };
 use crate::catalogue::ToolEntry;
 use crate::child::{react, unowned, Reaction};
@@ -509,6 +509,8 @@ pub struct Call {
     up_scope: Option<String>,
     /// The climb to a member that needs a session.
     ladder: Option<crate::ladder::Ladder>,
+    // A verified tool can reuse an idless negotiation after its listing ladder is released.
+    idless_revision: Option<crate::revision::Revision>,
     /// The session the caller's last call to this member opened and kept, read back with the first answers.
     kept: Option<(crate::revision::Revision, String)>,
     kept_cache: Option<crate::ladder::KeptCache>,
@@ -570,6 +572,29 @@ pub struct Call {
 }
 
 impl Call {
+    fn member_revision(&self) -> crate::revision::Revision {
+        use crate::revision::Revision;
+        if self.channel != Channel::None {
+            return self.child_revision.unwrap_or(Revision::R2026_07_28);
+        }
+        if self.link.is_some() {
+            return Revision::R2024_11_05;
+        }
+        self.ladder
+            .as_ref()
+            .and_then(crate::ladder::Ladder::operation_revision)
+            .or(self.idless_revision)
+            .unwrap_or(Revision::R2026_07_28)
+    }
+
+    fn caller_revision(&self) -> crate::revision::Revision {
+        if self.task.as_ref().is_some_and(|task| task.runner) {
+            return crate::revision::Revision::R2026_07_28;
+        }
+        self.revision
+            .unwrap_or(crate::revision::Revision::R2026_07_28)
+    }
+
     /// Native hook screening requests a projection. Journaling can set this flag as well.
     pub(crate) fn may_screen_task_writes(&self) -> bool {
         self.project
@@ -756,6 +781,7 @@ impl Call {
             template: None,
             up_scope: None,
             ladder: None,
+            idless_revision: None,
             kept: None,
             kept_cache: None,
             link: None,
@@ -799,6 +825,7 @@ impl Call {
             self.stage = Stage::Answered;
         }
         self.responded = true;
+        let tool_call = matches!(&self.disposition, Some(Disposition::Request { row, .. }) if row.op == OP_TOOL_CALL);
         if self.line {
             let body = crate::line_flow::one_line(body);
             match self.revision {
@@ -807,13 +834,19 @@ impl Call {
                         Some(Disposition::Request { id, .. }) => id.clone(),
                         _ => Raw::null(),
                     };
-                    let lowered = crate::line_flow::lowered(&body, revision, &id);
+                    let lowered = crate::line_flow::lowered(&body, revision, &id, tool_call);
                     wire::respond_line(out, &lowered)
                 }
                 _ => wire::respond_line(out, &body),
             }
         } else if let Some(ses) = self.ses.as_mut().filter(|s| s.serving()) {
-            ses.deliver(out, &mut self.scratch, status, body)
+            ses.deliver(
+                out,
+                &mut self.scratch,
+                status,
+                body,
+                self.revision.filter(|_| tool_call),
+            )
         } else if self.progress.streaming() {
             // The response began as an event stream with the first relayed progress message: the
             // answer is its last event.
@@ -1035,6 +1068,7 @@ fn selected_channel(
     s.ladder = None;
     s.link = None;
     s.template = None;
+    s.idless_revision = None;
     s.up_scope = None;
     attach_channel(s, member, out)?;
     if s.stage == Stage::AppsForwarded {
@@ -1358,6 +1392,7 @@ impl Plane for Mcp {
         s.ladder = None;
         s.link = None;
         s.template = None;
+        s.idless_revision = None;
         s.up_scope = None;
         if let Some(member) = s.listing_member().map(crate::cold::text) {
             return self.listing_upstream(s, &member, target, out);
@@ -1886,6 +1921,7 @@ fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
         return Ok(());
     };
+    s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
     let mut begun = s.progress.streaming();
     crate::call::progress_frames_bounded(&s.raw, &mut s.progress, caller, to, &mut |frame| {
         write_progress(out, to, &mut begun, frame)
@@ -1904,6 +1940,7 @@ fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), 
     let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
         return Ok(());
     };
+    s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
     let mut begun = s.progress.streaming();
     if let Some(frame) = s.progress.frame(message, caller, to) {
         write_progress(out, to, &mut begun, frame)?;
@@ -2711,14 +2748,13 @@ impl Mcp {
                 fresh.passed(observation, &look.tool, digest, look.at);
             }
         }
-        let template = if admitted.relay.is_none() {
-            s.ladder
-                .as_ref()
-                .and_then(|climb| climb.lower_idless(&template))
-                .unwrap_or(template)
-        } else {
-            template
-        };
+        let idless = s
+            .ladder
+            .as_ref()
+            .filter(|_| admitted.relay.is_none())
+            .and_then(|climb| Some((climb.operation_revision()?, climb.lower_idless(&template)?)));
+        s.idless_revision = idless.as_ref().map(|(revision, _)| *revision);
+        let template = idless.map_or(template, |(_, call)| call);
         // The listing's exchanges are over: the call's own answer is read afresh. The look's ladder has done
         // its work (the session it came to is `kept`); only a `2024-11-05` stream it still holds goes on, for
         // the call to ride.
@@ -5105,6 +5141,30 @@ impl Mcp {
         sse: bool,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let revision = s.member_revision();
+        self.settle_member(
+            h,
+            s,
+            MemberReply {
+                revision,
+                status,
+                raw,
+                sse,
+            },
+            out,
+        )
+    }
+
+    fn settle_member(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        reply: MemberReply<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let MemberReply {
+            raw, status, sse, ..
+        } = reply;
         if let Some(job) = s.apps.as_ref() {
             let Some(sent) = job.sent.clone() else {
                 return Self::apps_refused(s, out, "UI resource read failed.");
@@ -5134,7 +5194,8 @@ impl Mcp {
             .as_ref()
             .is_some_and(|t| t.runner)
             .then(|| sent_id.clone());
-        let settled = settle_call_as(&admitted, def, status, raw, sse, s.round, &sent_id);
+        let caller = s.caller_revision();
+        let settled = settle_call_as(&admitted, def, reply, caller, s.round, &sent_id);
         let settled = match (&s.child_capabilities, &settled) {
             (Some(caps), Settled::Relay { result, .. })
                 if !greeting::allows_result(caps, result) =>

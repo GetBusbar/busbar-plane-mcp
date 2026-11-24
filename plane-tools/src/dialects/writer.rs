@@ -18,18 +18,29 @@ fn representable(result: &ResultData<'_>) -> Result<(), Error> {
             return Err(Error("resultType"));
         }
     }
-    if !STRUCTURED && result.structured.is_some() {
-        return Err(Error("structuredContent"));
-    }
+    representable_structured(result.structured)?;
     if let Some(content) = &result.content {
         for block in content {
-            if !AUDIO && matches!(block.kind, ContentKind::Audio { .. }) {
-                return Err(Error("content[].audio"));
-            }
-            if !STRUCTURED && matches!(block.kind, ContentKind::ResourceLink { .. }) {
-                return Err(Error("content[].resource_link"));
-            }
+            representable_block(block)?;
         }
+    }
+    Ok(())
+}
+
+fn representable_structured(value: Option<Json<'_>>) -> Result<(), Error> {
+    if value.is_some_and(|value| !STRUCTURED || (!MODERN && !value.bytes().starts_with(b"{"))) {
+        Err(Error("structuredContent"))
+    } else {
+        Ok(())
+    }
+}
+
+fn representable_block(block: &Content<'_>) -> Result<(), Error> {
+    if !AUDIO && matches!(block.kind, ContentKind::Audio { .. }) {
+        return Err(Error("content[].audio"));
+    }
+    if !STRUCTURED && matches!(block.kind, ContentKind::ResourceLink { .. }) {
+        return Err(Error("content[].resource_link"));
     }
     Ok(())
 }

@@ -36,7 +36,7 @@ fn param_mirror(schema: Option<&Value>, arguments: Option<&Raw>) -> Vec<(String,
 fn lower_result(result: &mut Value) -> bool {
     let answer = crate::codec::json(&json!({"id": 1, "result": result.clone()}));
     let mut out = Vec::new();
-    match super::lower_answer(&answer, &mut out) {
+    match super::lower_answer(&answer, None, &mut out) {
         Some(Lowered::Inexpressible) => false,
         Some(Lowered::Spliced) => {
             *result = crate::codec::wire_json::parse(&out).unwrap()["result"].clone();
@@ -272,7 +272,10 @@ fn the_param_mirror_names_every_annotated_string_integer_and_boolean_argument() 
 fn lowering_an_answer_splices_its_own_bytes() {
     let plain = br#"{"id":1,"result":{"z":1.0,"a":1e3}}"#;
     let mut out = Vec::new();
-    assert_eq!(lower_answer(plain, &mut out), Some(Lowered::Unchanged));
+    assert_eq!(
+        lower_answer(plain, None, &mut out),
+        Some(Lowered::Unchanged)
+    );
     let cases: &[(&str, &str)] = &[
         (
             r#"{"id":1,"result":{"resultType":"complete","z":1.0,"a":1e3}}"#,
@@ -297,7 +300,7 @@ fn lowering_an_answer_splices_its_own_bytes() {
     ];
     for (given, lowered) in cases {
         assert_eq!(
-            lower_answer(given.as_bytes(), &mut out),
+            lower_answer(given.as_bytes(), None, &mut out),
             Some(Lowered::Spliced),
             "{given}"
         );
@@ -306,11 +309,12 @@ fn lowering_an_answer_splices_its_own_bytes() {
     assert_eq!(
         lower_answer(
             br#"{"id":1,"result":{"resultType":"input_required"}}"#,
+            None,
             &mut out,
         ),
         Some(Lowered::Inexpressible)
     );
-    assert_eq!(lower_answer(b"not json", &mut out), None);
+    assert_eq!(lower_answer(b"not json", None, &mut out), None);
 }
 /// M3-1: a bare CR is JSON whitespace, and every event-stream reader ends a line at one; a frame
 /// splits on CR, LF and CRLF alike, so no `data:` line carries a CR.

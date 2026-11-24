@@ -16,7 +16,10 @@
 use std::borrow::Cow;
 
 use crate::checks::{check_request, member, text_member, STATUS};
-use crate::codec::{wire_json::is_integer, CODE_METHOD_NOT_FOUND};
+use crate::codec::{
+    wire_json::{is_integer, is_string_or_integer},
+    CODE_METHOD_NOT_FOUND,
+};
 use crate::raw::Raw;
 use crate::revision::Revision;
 use crate::tool_ops::{self as ops, RpcMethodRow, Sender};
@@ -128,7 +131,7 @@ pub fn echoed_id(body: &[u8]) -> Option<Raw> {
 pub(crate) fn response(body: &Raw, revision: Revision) -> Result<(), Refusal> {
     let body = body.as_bytes();
     let id = member(body, "id");
-    let valid_id = id.filter(|id| id.starts_with(b"\"") || is_integer(id));
+    let valid_id = id.filter(|id| is_string_or_integer(id));
     let reject = |message| invalid(message, valid_id.map(Raw::from_written));
     if body.first() != Some(&b'{') {
         return Err(reject(

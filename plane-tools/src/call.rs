@@ -889,7 +889,9 @@ pub fn admit_trusted<'a>(
         id: Raw::of(id),
         progress_token: meta
             .and_then(|m| member(m, "progressToken"))
-            .filter(|v| *v != b"null")
+            .filter(|v| {
+                v.len() <= PROGRESS_FRAME_MAX && crate::codec::wire_json::is_string_or_integer(v)
+            })
             .map(Raw::from_written),
         capabilities,
         sent_digest,
@@ -1400,8 +1402,9 @@ fn event_stream_lines(text: &str) -> impl Iterator<Item = &str> {
 /// The most `notifications/progress` messages relayed to the caller of one call.
 pub(crate) const PROGRESS_MAX: u32 = 256;
 
-/// The longest member message (stdio) or event (HTTP event stream), in bytes as the member wrote
-/// it, that is read as a progress message.
+/// The limit for the deframed stdio JSON or the SSE input through its blank-line CR or LF,
+/// and for the outgoing EMIT JSON or full SSE event. Core adds a line terminator to EMIT;
+/// the LF after an SSE blank-line CR is consumed separately.
 pub(crate) const PROGRESS_FRAME_MAX: usize = 65_536;
 
 /// What busbar's own progress tokens begin with (`client::jsonrpc::ProgressToken` writes
@@ -1422,6 +1425,8 @@ pub(crate) enum ProgressTo {
 /// member's event stream stands, and the one buffer a relayed message is written in.
 #[derive(Debug, Default)]
 pub(crate) struct ProgressRelay {
+    /// Latest of the two endpoints' progress schemas. Each later revision adds optional fields.
+    pub(crate) schema_revision: Option<crate::revision::Revision>,
     /// `params._meta.progressToken` of the request now out to the member, as written.
     token: Option<Raw>,
     /// Messages relayed so far (never more than [`PROGRESS_MAX`]).
@@ -1469,11 +1474,14 @@ impl ProgressRelay {
     /// document; for a stream they are one `message` event.
     pub(crate) fn frame(&mut self, message: &[u8], caller: &Raw, to: ProgressTo) -> Option<&[u8]> {
         use crate::client::peer::{classify, NotificationEffect, ServerMessage};
-        use crate::codec::wire_json::{canonical, same_id};
-        let message = message.trim_ascii();
-        if self.relayed >= PROGRESS_MAX || message.len() > PROGRESS_FRAME_MAX {
+        use crate::codec::wire_json::{canonical, is_number, same_id};
+        if self.relayed >= PROGRESS_MAX
+            || message.len() > PROGRESS_FRAME_MAX
+            || caller.as_bytes().len() > PROGRESS_FRAME_MAX
+        {
             return None;
         }
+        let message = message.trim_ascii();
         let sent = self.token.as_ref()?;
         let Some(ServerMessage::Notification(notification)) = classify(message) else {
             return None;
@@ -1482,8 +1490,28 @@ impl ProgressRelay {
             return None;
         }
         let params = member(message, "params")?;
-        if !same_id(member(params, "progressToken")?, sent.as_bytes()) {
+        use crate::revision::Revision;
+        let revision = self.schema_revision.unwrap_or(Revision::R2026_07_28);
+        if !same_id(member(params, "progressToken")?, sent.as_bytes())
+            || !is_number(member(params, "progress")?)
+            || member(params, "total").is_some_and(|v| !is_number(v))
+            || revision >= Revision::R2025_06_18
+                && member(params, "message").is_some_and(|v| !v.starts_with(b"\""))
+            || revision >= Revision::R2025_11_25
+                && member(params, "_meta").is_some_and(|v| !v.starts_with(b"{"))
+        {
             return None;
+        }
+        if revision == Revision::R2026_07_28 && member(params, "_meta").is_some() {
+            let meta = crate::ir::Json::read(params)
+                .ok()?
+                .single_member("_meta")
+                .ok()??;
+            // This notification belongs to the in-flight call. Only subscriptions/listen
+            // delivers notifications under the modern subscription identifier.
+            if meta.member(crate::subscribe::SUBSCRIPTION_ID).is_some() {
+                return None;
+            }
         }
         self.out.clear();
         if to == ProgressTo::Stream {
@@ -1501,15 +1529,26 @@ impl ProgressRelay {
             }
         }
         self.out.extend_from_slice(b"\"progressToken\":");
+        let total = member(params, "total");
+        let total_key = b",\"total\":";
+        let ending: &[u8] = if to == ProgressTo::Stream {
+            b"}}\n\n"
+        } else {
+            b"}}"
+        };
+        let length = self.out.len()
+            + caller.as_bytes().len()
+            + total.map_or(0, |value| total_key.len() + value.len())
+            + ending.len();
+        if length > PROGRESS_FRAME_MAX {
+            return None;
+        }
         self.out.extend_from_slice(caller.as_bytes());
-        if let Some(total) = member(params, "total").filter(|value| *value != b"null") {
-            self.out.extend_from_slice(b",\"total\":");
-            canonical(total, &mut self.out).ok()?;
+        if let Some(total) = total {
+            self.out.extend_from_slice(total_key);
+            self.out.extend_from_slice(total);
         }
-        self.out.extend_from_slice(b"}}");
-        if to == ProgressTo::Stream {
-            self.out.extend_from_slice(b"\n\n");
-        }
+        self.out.extend_from_slice(ending);
         self.relayed += 1;
         Some(&self.out)
     }
@@ -1803,20 +1842,34 @@ pub enum Settled {
     },
 }
 
+/// One member response, with the dialect of the operation that produced it.
+#[derive(Clone, Copy)]
+pub(crate) struct MemberReply<'a> {
+    pub(crate) revision: crate::revision::Revision,
+    pub(crate) status: u32,
+    pub(crate) raw: &'a [u8],
+    pub(crate) sse: bool,
+}
+
 /// SETTLE ONE ROUND's far-end answer. `status` is the far end's, `sse` = its answer is an event
 /// stream, `round` the round it answered, `def` the registration of the member that answered and
 /// `sent_id` the id the round's request carried (a `transport: stdio` member's carries the unit's
 /// own, `crate::tool_program::call_id`).
 #[must_use]
-pub fn settle_call_as(
+pub(crate) fn settle_call_as(
     admitted: &AdmittedCall,
     def: Option<&McpServerDefCfg>,
-    status: u32,
-    raw: &[u8],
-    sse: bool,
+    reply: MemberReply<'_>,
+    caller_revision: crate::revision::Revision,
     round: u32,
     sent_id: &impl Serialize,
 ) -> Settled {
+    let MemberReply {
+        revision,
+        status,
+        raw,
+        sse,
+    } = reply;
     if (300..400).contains(&status) {
         let reason: String = crate::cold::owned!(
             "MCP upstream answered HTTP {status}, a redirect; busbar never follows one, and \
@@ -1825,28 +1878,38 @@ pub fn settle_call_as(
         return upstream_failed(admitted, &reason);
     }
     let body = answer_body(raw, sse, sent_id);
-    match wire::parse_response_id(&body, sent_id) {
-        RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. }
-            if !(200..300).contains(&status) =>
-        {
+    let failure = match wire::read_answer(&body, &Raw::of(sent_id)) {
+        Ok(wire::Answer::Result(_)) if !(200..300).contains(&status) => {
             let reason: String = crate::cold::owned!("MCP upstream returned HTTP {status}");
-            upstream_failed(admitted, &reason)
+            return upstream_failed(admitted, &reason);
         }
-        RpcOutcome::Result(_) => completed(admitted, &body),
-        failure @ (RpcOutcome::Error { .. }
-        | RpcOutcome::Malformed(_)
-        | RpcOutcome::Uncorrelated(_)) => upstream_failed(
-            admitted,
-            &failure_reason(status, &failure).unwrap_or_default(),
-        ),
-        RpcOutcome::InputRequired { kind } => {
-            let payload = result_of(&body).unwrap_or_else(|| Raw::from_written(b"{}"));
-            match judge_ask(admitted, def, round, kind, payload) {
+        Ok(wire::Answer::Result(result)) => {
+            let bytes = result.of(&body);
+            if !crate::registry::is_input_required(bytes) {
+                return completed(admitted, &body, bytes, revision, caller_revision);
+            }
+            // Normalize only a retained ask. Duplicate request keys have the same last-wins
+            // interpretation in its grant decision and its forwarded payload.
+            let Some(payload) = crate::codec::wire_json::raw_at(&body, result) else {
+                return upstream_failed(
+                    admitted,
+                    "MCP upstream returned an unreadable input-required result",
+                );
+            };
+            let kind =
+                wire::input_required_kind(payload.as_bytes()).unwrap_or(wire::ServerAsk::Sampling);
+            return match judge_ask(admitted, def, round, kind, payload) {
                 Ok(settled) => settled,
                 Err(refusal) => ask_refused(admitted, &refusal),
-            }
+            };
         }
-    }
+        Ok(wire::Answer::Error(error)) => wire::response_error(&body, error),
+        Err(failure) => failure,
+    };
+    upstream_failed(
+        admitted,
+        &failure_reason(status, &failure).unwrap_or_default(),
+    )
 }
 
 /// The correlated response of an event stream, else the body itself. Notifications may follow
@@ -1872,11 +1935,15 @@ pub(crate) fn answer_body<'a>(raw: &'a [u8], sse: bool, sent_id: &impl Serialize
 fn answering_event<'t>(text: &'t str, sent_id: &impl Serialize) -> Option<Cow<'t, str>> {
     let mut answering: Option<Cow<'t, str>> = None;
     let mut last: Option<Cow<'t, str>> = None;
+    let sent = Raw::of(sent_id);
     for event in event_stream_events(text) {
-        if matches!(
-            wire::parse_response_id(event.as_bytes(), sent_id),
-            RpcOutcome::Result(_) | RpcOutcome::InputRequired { .. } | RpcOutcome::Error { .. }
-        ) {
+        let bytes = event.as_bytes();
+        let correlated = match wire::read_answer(bytes, &sent) {
+            Ok(wire::Answer::Result(_)) => true,
+            Ok(wire::Answer::Error(error)) => wire::error_code(bytes, error).is_some(),
+            Err(_) => false,
+        };
+        if correlated {
             answering = Some(event);
             last = None;
         } else {
@@ -2264,15 +2331,13 @@ impl CallLine {
 
 /// A finished result: the terminal ask check, then the upstream's result relayed as it came
 /// (Law 11). `body` is the upstream's answer, read where it lies.
-fn completed(admitted: &AdmittedCall, body: &[u8]) -> Settled {
-    let normalised;
-    let result: &[u8] = match result_bytes(body) {
-        Some(sent) => sent.as_bytes(),
-        None => {
-            normalised = result_of(body).unwrap_or_default();
-            normalised.as_bytes()
-        }
-    };
+fn completed(
+    admitted: &AdmittedCall,
+    body: &[u8],
+    result: &[u8],
+    member: crate::revision::Revision,
+    caller: crate::revision::Revision,
+) -> Settled {
     if let Some(field) = upstream_ask_field(result) {
         let message: String = crate::cold::owned!(
             "MCP server `{}` answered with a complete result that still carries an ask's \
@@ -2295,6 +2360,20 @@ fn completed(admitted: &AdmittedCall, body: &[u8]) -> Settled {
                 .body(),
             line,
         };
+    }
+    // Session callers have their own correlated lowering refusal at delivery. Modern callers
+    // and task records consume this result directly, so check their schema here too.
+    let checked = crate::registry::validate_member_complete(member, result).and_then(|()| {
+        if !caller.has_sessions() && member != caller {
+            crate::registry::validate_complete(caller, result)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(field) = checked {
+        let reason: String =
+            crate::cold::owned!("MCP upstream returned an invalid tools/call result at `{field}`");
+        return upstream_failed(admitted, &reason);
     }
     Settled::Answer {
         status: STATUS_OK,

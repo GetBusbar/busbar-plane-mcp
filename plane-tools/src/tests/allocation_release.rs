@@ -53,6 +53,22 @@ fn the_answer_relayed_builds_is_released_with_the_call() {
 }
 
 #[test]
+fn classifying_a_completed_result_does_not_build_a_typed_vector_of_its_blocks() {
+    let blocks = vec![r#"{"type":"text","text":"a"}"#; 1024].join(",");
+    let result = format!(r#"{{"content":[{blocks}]}}"#);
+    let measured = ALLOCATOR.armed_here(b"", || {
+        assert!(!crate::registry::is_input_required(result.as_bytes()));
+        assert!(crate::registry::input_required_kind(result.as_bytes()).is_none());
+    });
+    assert!(
+        measured.alloc_bytes < result.len(),
+        "classifier allocated {} bytes for {} wire bytes",
+        measured.alloc_bytes,
+        result.len()
+    );
+}
+
+#[test]
 fn a_subscription_releases_its_frames_when_it_ends() {
     released("subscribe::Listen", || {
         let params = crate::raw::Raw::of(&json!({"notifications": {"toolsListChanged": true}}));
