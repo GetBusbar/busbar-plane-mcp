@@ -442,6 +442,33 @@ fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
     mcp.section.servers.contains_key(server)
 }
 
+/// Independent admissions sharing a cached member session need separate ID namespaces.
+#[derive(Debug, Default)]
+struct HttpOperationIds {
+    nonce: Option<String>,
+    sequence: u64,
+}
+
+impl HttpOperationIds {
+    fn next(&mut self, kind: &str, random: impl FnOnce() -> Option<[u8; 16]>) -> Result<Raw, Fail> {
+        if self.nonce.is_none() {
+            self.nonce = Some(URL_SAFE_NO_PAD.encode(random().ok_or_else(Fail::unsupported)?));
+        }
+        let nonce = self.nonce.as_deref().ok_or_else(Fail::unsupported)?;
+        self.sequence = self.sequence.checked_add(1).ok_or_else(Fail::unsupported)?;
+        Ok(Raw::of(&crate::cold::owned!(
+            "mcp.{nonce}.{kind}.{}",
+            self.sequence
+        )))
+    }
+}
+
+fn emitted_id(body: &[u8]) -> Result<Raw, Fail> {
+    crate::checks::member(body, "id")
+        .map(Raw::from_written)
+        .ok_or_else(Fail::unsupported)
+}
+
 /// One MCP request in flight (the session type of IF 6.5).
 #[derive(Debug)]
 pub struct Call {
@@ -504,6 +531,11 @@ pub struct Call {
     ses: Option<flows::Ses>,
     /// The request sent to the member, as built for the stateless revision.
     template: Option<crate::call::OutboundCall>,
+    http_ids: HttpOperationIds,
+    /// Exact ID on the last HTTP business or listing POST, independent of handshake traffic.
+    http_sent: Option<Raw>,
+    /// ID of the original answer the legacy link may return if negotiation fails.
+    link_fallback_id: Option<Raw>,
     /// The scope the member's token is asked for (every exchange of the call carries it).
     up_scope: Option<String>,
     /// The climb to a member that needs a session.
@@ -770,6 +802,9 @@ impl Call {
             callback_mono_ns: 0,
             ses: None,
             template: None,
+            http_ids: HttpOperationIds::default(),
+            http_sent: None,
+            link_fallback_id: None,
             up_scope: None,
             ladder: None,
             idless_revision: None,
@@ -1364,6 +1399,8 @@ impl Plane for Mcp {
         s.template = None;
         s.idless_revision = None;
         s.up_scope = None;
+        s.http_sent = None;
+        s.link_fallback_id = None;
         if let Some(member) = s.listing_member().map(crate::cold::text) {
             return self.listing_upstream(s, &member, target, out);
         }
@@ -1415,7 +1452,7 @@ impl Plane for Mcp {
         }) {
             look.step = LookStep::Listing;
             look.base = crate::cold::text(target.base_path.get());
-            return self.look_upstream(s, &admitted, member, def, &url, out);
+            return self.look_upstream(h, s, &admitted, def, &url, out);
         }
         if s.look
             .as_ref()
@@ -1451,7 +1488,7 @@ impl Plane for Mcp {
                 "task no longer owns the run",
             );
         }
-        self.send_call(s, &admitted, member, def, template, out)
+        self.send_call(h, s, &admitted, def, template, out)
     }
 
     fn piece(
@@ -2158,6 +2195,7 @@ impl Mcp {
         for (name, value) in &list.headers {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
+        s.http_sent = Some(emitted_id(&list.body)?);
         out.put(tag::UP_BODY, &list.body)?;
         s.template = Some(crate::call::OutboundCall {
             verb: "POST",
@@ -2170,18 +2208,38 @@ impl Mcp {
 
     /// A listing's member named a next page: ask for it on the next exchange (HTTP, `UP_NEW`), or as the next
     /// message on its channel (stdio, whose ID carries the slot and operation ordinal).
-    fn listing_next(&self, s: &mut Call, cursor: &str, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn listing_next(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        cursor: &str,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
         if s.channel != Channel::None {
             let id = s.next_child_id()?;
             let mut page = crate::client::jsonrpc::OutboundRequest::default();
             crate::client::jsonrpc::tools_list_page(&mut page, "", &id, cursor);
             return self.channel_read_request(s, page.body, out);
         }
-        Self::listing_http_page(s, cursor, out)
+        Self::listing_http_page(s, cursor, || h.random::<16>().ok(), out)
     }
 
-    fn listing_http_page(s: &mut Call, cursor: &str, out: &mut impl Writer) -> Result<(), Fail> {
-        let id = s.pages.next_id();
+    fn listing_http_page(
+        s: &mut Call,
+        cursor: &str,
+        random: impl FnOnce() -> Option<[u8; 16]>,
+        out: &mut impl Writer,
+    ) -> Result<(), Fail> {
+        let negotiated = s.link.as_ref().is_some_and(crate::link::Link::held)
+            || s.ladder
+                .as_ref()
+                .is_some_and(|climb| climb.rung() == crate::ladder::Rung::Calling)
+            || (Self::looking(s) && s.kept.is_some());
+        let id = if negotiated {
+            s.http_ids.next("list", random)?
+        } else {
+            Raw::of(&s.pages.next_id())
+        };
         let mut page = crate::client::jsonrpc::OutboundRequest::default();
         crate::client::jsonrpc::tools_list_page(&mut page, &s.listing_url, &id, cursor);
         // The negotiated dialect remains in force even if the member did not issue a session ID.
@@ -2229,20 +2287,21 @@ impl Mcp {
         for (name, value) in &page.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
+        s.http_sent = Some(emitted_id(&page.body)?);
         out.put(tag::UP_BODY, &page.body)?;
         s.raw.clear();
         s.failed = false;
         Ok(())
     }
 
-    /// The exact emitted child ID, or the page number over HTTP.
-    fn listing_sent_id(s: &Call) -> Raw {
-        let page = s.pages.next_id();
+    /// The exact emitted operation ID for the selected carrier.
+    fn sent_operation_id(s: &Call) -> Result<&Raw, Fail> {
         if s.channel != Channel::None {
-            s.child_expected.clone().unwrap_or_else(Raw::null)
+            s.child_expected.as_ref()
         } else {
-            Raw::of(&page)
+            s.http_sent.as_ref()
         }
+        .ok_or_else(Fail::unsupported)
     }
 
     /// One page of a listing answered: the next asked for, or the listing's outcome.
@@ -2255,9 +2314,9 @@ impl Mcp {
         sse: bool,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let sent = Self::listing_sent_id(s);
+        let sent = Self::sent_operation_id(s)?.clone();
         match s.pages.take(status, raw, sse, &sent) {
-            admin::Page::More(cursor) => self.listing_next(s, &cursor, out),
+            admin::Page::More(cursor) => self.listing_next(h, s, &cursor, out),
             admin::Page::Done(sighting) => self.listing_finish(h, s, sighting, out),
         }
     }
@@ -2396,9 +2455,12 @@ impl Mcp {
                 && crate::ladder::listed(status, &raw, sse);
             if s.ladder.is_none()
                 && s.pages.read() == 0
-                && (crate::ladder::begins_on(status, &raw, sse, &s.pages.next_id()) || discover)
+                && (crate::ladder::begins_on(status, &raw, sse, Self::sent_operation_id(s)?)
+                    || discover)
             {
-                if let Some(template) = s.template.take() {
+                if let Some(mut template) = s.template.take() {
+                    let id = s.http_ids.next("list", || h.random::<16>().ok())?;
+                    template.bind_member_id(&id).ok_or_else(Fail::unsupported)?;
                     let (climb, initialize) = crate::ladder::Ladder::start(
                         template,
                         crate::ladder::Answer { status, raw, sse },
@@ -2482,17 +2544,20 @@ impl Mcp {
     /// whose `UP_NEW` the caller stated first.
     fn send_call(
         &self,
+        h: &Host,
         s: &mut Call,
         admitted: &AdmittedCall,
-        member: &str,
         def: &McpServerDefCfg,
-        template: crate::call::OutboundCall,
+        mut template: crate::call::OutboundCall,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
-        // A look that held the member's `2024-11-05` stream: the call rides it, its answer read from the stream.
-        // A session this caller's last call to the member (or the look) opened and kept: the call goes out in
-        // it at once. Otherwise the template itself is what is sent: it is read here, not copied.
+        let member = &*admitted.entry.server;
+        let warm = s.kept.as_ref().filter(|_| admitted.relay.is_none());
+        let held = s.link.as_ref().is_some_and(crate::link::Link::held);
+        if held || warm.is_some() || s.idless_revision.is_some() {
+            let id = s.http_ids.next("call", || h.random::<16>().ok())?;
+            template.bind_member_id(&id).ok_or_else(Fail::unsupported)?;
+        }
         let carried = s
             .link
             .as_mut()
@@ -2501,16 +2566,16 @@ impl Mcp {
         let call = if let Some(carried) = carried {
             lowered = carried;
             &lowered
-        } else if let Some((revision, session)) = s.kept.clone().filter(|_| continuation.is_none())
-        {
+        } else if let Some((revision, session)) = warm {
             let (climb, resumed) =
-                crate::ladder::Ladder::resume(template.clone(), revision, session);
+                crate::ladder::Ladder::resume(template, *revision, session.clone());
             s.ladder = Some(climb);
             lowered = resumed;
             &lowered
         } else {
-            &template
+            s.template.insert(template)
         };
+        s.http_sent = Some(emitted_id(&call.body)?);
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
         // The scope this call asks the member's token for (round 22): derived, never configured.
@@ -2534,8 +2599,6 @@ impl Mcp {
         s.operation_sent = true;
         s.progress.sent(&call.body);
         s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
-        // A member that refuses the stateless revision is climbed to with this request as the template.
-        s.template = Some(template);
         Ok(())
     }
 
@@ -2551,32 +2614,36 @@ impl Mcp {
     /// registration's.
     fn look_upstream(
         &self,
+        h: &Host,
         s: &mut Call,
         admitted: &AdmittedCall,
-        member: &str,
         def: &McpServerDefCfg,
         url: &str,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let member = &*admitted.entry.server;
+        let id = if s.kept.is_some() {
+            s.http_ids.next("list", || h.random::<16>().ok())?
+        } else {
+            Raw::of(&admin::LISTING_ID)
+        };
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
-        crate::client::jsonrpc::tools_list(&mut list, url, admin::LISTING_ID, None);
+        crate::client::jsonrpc::tools_list_id(&mut list, url, &id, None);
         let template = crate::ladder::posted(list);
-        // The listing rides the member's session as the call would: in the session this caller's last call
-        // kept, or stateless first, climbing the ladder (or opening the `2024-11-05` link) when the member
-        // refuses it. The call itself follows in whatever session the look comes to.
         s.ladder = None;
         s.link = None;
         let lowered;
         let list = match s.kept.as_ref() {
             Some((revision, session)) => {
                 let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template.clone(), *revision, session.clone());
+                    crate::ladder::Ladder::resume(template, *revision, session.clone());
                 s.ladder = Some(climb);
                 lowered = resumed;
                 &lowered
             }
-            None => &template,
+            None => s.template.insert(template),
         };
+        s.http_sent = Some(emitted_id(&list.body)?);
         out.put_text(generic::H_METHOD, list.verb)?;
         out.put_text(generic::H_PATH, &list.target)?;
         s.pages = admin::Pages::default();
@@ -2599,8 +2666,6 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &list.body)?;
-        // A member that refuses the stateless listing is climbed to with the listing as the template.
-        s.template = Some(template);
         Ok(())
     }
 
@@ -2750,7 +2815,7 @@ impl Mcp {
                 _r: 0,
             },
         )?;
-        self.send_call(s, &admitted, &member, def, template, out)
+        self.send_call(h, s, &admitted, def, template, out)
     }
 
     /// Record a refusal before tool dispatch. A runner settles the task as failed.
@@ -3476,12 +3541,12 @@ impl Mcp {
         let template = crate::ladder::posted(request);
         let resumed;
         let call = if let Some((revision, session)) = s.kept.take() {
-            let (ladder, call) = crate::ladder::Ladder::resume(template.clone(), revision, session);
+            let (ladder, call) = crate::ladder::Ladder::resume(template, revision, session);
             s.ladder = Some(ladder);
             resumed = call;
             &resumed
         } else {
-            &template
+            s.template.insert(template)
         };
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
@@ -3493,7 +3558,6 @@ impl Mcp {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
         out.put(tag::UP_BODY, &call.body)?;
-        s.template = Some(template);
         s.stage = Stage::Forwarded;
         Ok(())
     }
@@ -5105,11 +5169,7 @@ impl Mcp {
             return Ok(());
         };
         let def = self.section.servers.get(&*admitted.entry.server);
-        let sent_id = if s.channel == Channel::None {
-            Raw::of(&crate::client::jsonrpc::dispatch_request_id(s.round))
-        } else {
-            s.child_expected.clone().ok_or_else(Fail::unsupported)?
-        };
+        let sent_id = Self::sent_operation_id(s)?.clone();
         let task_leg = s
             .task
             .as_ref()
@@ -5647,6 +5707,38 @@ mod listing_page_transport_tests {
     use crate::ladder::{Answer, Ladder};
     use busbar_plugin_abi::records::Reply;
 
+    #[test]
+    fn rebinding_a_session_tool_call_updates_only_its_id_and_existing_progress_token() {
+        let id = Raw::of(&"next.operation");
+        for body in [
+            br#"{"id":1,"method":"tools/call","params":{"_meta":{"progressToken":"busbar-1"},"arguments":{"id":1.00}}}"#.as_slice(),
+            br#"{"params":{"arguments":{"id":1.00},"_meta":{"progressToken":1}},"method":"tools/call","id":1}"#,
+        ] {
+            let mut call = crate::ladder::posted(crate::client::jsonrpc::OutboundRequest {
+                body: Vec::from(body), ..Default::default()
+            });
+            call.bind_member_id(&id).unwrap();
+            assert_eq!(emitted_id(&call.body).unwrap(), id);
+            let params = crate::checks::member(&call.body, "params").unwrap();
+            let meta = crate::checks::member(params, "_meta").unwrap();
+            assert_eq!(crate::checks::member(meta, "progressToken"), Some(br#""busbar-next.operation""#.as_slice()));
+            assert_eq!(crate::checks::member(params, "arguments"), Some(br#"{"id":1.00}"#.as_slice()));
+        }
+    }
+
+    #[test]
+    fn session_ids_require_entropy_and_do_not_wrap() {
+        let mut ids = HttpOperationIds::default();
+        assert!(ids.next("call", || None).is_err());
+        let first = ids.next("call", || Some([1; 16])).unwrap();
+        let second = ids
+            .next("call", || panic!("the admission already has its nonce"))
+            .unwrap();
+        assert_ne!(first, second);
+        ids.sequence = u64::MAX;
+        assert!(ids.next("call", || None).is_err());
+    }
+
     fn listing() -> Call {
         let mut s = Call::new(false, String::new());
         s.listing_url = "/mcp".to_string();
@@ -5694,13 +5786,13 @@ mod listing_page_transport_tests {
         assert!(link.held());
         receive_first_page(&mut s);
         let mut out = Reply::new();
-        Mcp::listing_http_page(&mut s, "second", &mut out).unwrap();
+        Mcp::listing_http_page(&mut s, "second", || Some([9; 16]), &mut out).unwrap();
         let path = Records::new(out.as_bytes())
             .flatten()
             .find(|r| r.tag == generic::H_PATH)
             .unwrap();
         assert_eq!(path.text().unwrap(), "/messages?session=one");
-        let id = s.pages.next_id();
+        let id = Mcp::sent_operation_id(&s).unwrap().clone();
         let final_page = json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}});
         let link = s.link.as_mut().unwrap();
         let crate::link::LinkStep::Settle(answer) =
@@ -5743,7 +5835,7 @@ mod listing_page_transport_tests {
         assert!(climb.notified(202, &[]).is_some());
         receive_first_page(&mut s);
         let mut out = Reply::new();
-        Mcp::listing_http_page(&mut s, "second", &mut out).unwrap();
+        Mcp::listing_http_page(&mut s, "second", || Some([9; 16]), &mut out).unwrap();
         let fields: Vec<_> = Records::new(out.as_bytes())
             .flatten()
             .filter(|r| r.tag == generic::PAIR)
