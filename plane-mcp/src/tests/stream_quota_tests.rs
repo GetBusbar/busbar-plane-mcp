@@ -98,6 +98,22 @@ fn an_owner_at_its_quota_is_refused_in_the_quotas_words() {
     );
 }
 
+#[test]
+fn a_refusal_keeps_the_limit_hit_after_a_stream_ends() {
+    let streams = Arc::new(Streams::with_cap(MAX_STREAMS_PER_OWNER));
+    let mut slots: Vec<Slot> = (0..MAX_STREAMS_PER_OWNER)
+        .map(|_| streams.hold("alice").expect("within both limits"))
+        .collect();
+
+    let owner_limit = streams.hold("alice").expect_err("both limits reached");
+    let instance_limit = streams.hold("bob").expect_err("instance cap reached");
+    drop(slots.pop().expect("a held stream"));
+
+    assert_eq!(owner_limit.refusal(None).status, 429);
+    assert_eq!(instance_limit.refusal(None).status, 503);
+    let _new_slot = streams.hold("alice").expect("both limits have room");
+}
+
 /// The quota sentence names the quota the plane holds, as the sentence written with `format!` did.
 #[test]
 fn the_quota_sentence_names_the_quota() {
