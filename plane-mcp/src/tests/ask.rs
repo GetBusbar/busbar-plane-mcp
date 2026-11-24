@@ -671,7 +671,10 @@ fn prompt_retry_answers_the_questions_actually_issued() {
             state: Some(&request_state),
             responses: Some(&responses),
         },
-        bind,
+        Bind {
+            roots_epoch: 1,
+            ..bind
+        },
         "d",
         Some(&mut seal),
     );
