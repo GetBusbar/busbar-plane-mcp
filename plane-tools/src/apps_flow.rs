@@ -152,6 +152,43 @@ pub(crate) fn record_key(uri: &str) -> Option<String> {
         .then(|| format!("{RECORD_PREFIX}{hash}"))
 }
 
+/// Choose the UI fields for a single local catalogue row before the bounded
+/// serializer writes it. A new mapping is held until the whole listing succeeds.
+pub(crate) fn list_projection(
+    tool: &crate::catalogue::ToolEntry,
+    cfg: &AppsCfg,
+    scope: Scope<'_>,
+    mappings: &mut Vec<(String, Mapping)>,
+) -> Result<crate::catalogue::Projection, String> {
+    use crate::catalogue::Projection;
+    use busbar_contract::json::JsonValueTrait as _;
+    if !cfg.enabled || !tool.meta.as_ref().is_some_and(Value::is_object) {
+        return Ok(Projection::Original);
+    }
+    let profile = scope.effective(cfg);
+    if !profile.enabled() {
+        return Ok(Projection::StripUi);
+    }
+    let Some(ui) = tool.listed_ui.as_ref().map_err(Clone::clone)? else {
+        return Ok(Projection::Original);
+    };
+    let published = match ui.get("resourceUri").and_then(Value::as_str) {
+        Some(original) => Some(
+            mapping_for(
+                mappings,
+                scope,
+                &profile,
+                &tool.server,
+                &tool.namespaced,
+                original,
+            )
+            .ok_or("The Apps resource could not be published.")?,
+        ),
+        None => None,
+    };
+    Ok(Projection::Publish(published))
+}
+
 /// A listed tool, as the catalogue and the member's registration hold it.
 #[cfg(test)]
 pub(crate) struct Listed<'a> {

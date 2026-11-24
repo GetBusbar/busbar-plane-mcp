@@ -159,7 +159,7 @@ pub(crate) fn complete_bounded(
     bounded_result(id, result, MAX_LOCAL_RESPONSE_BYTES).map_err(|()| reads::render_refusal(id))
 }
 
-fn bounded_result(
+pub(crate) fn bounded_result(
     id: &impl Serialize,
     result: &impl Serialize,
     limit: usize,

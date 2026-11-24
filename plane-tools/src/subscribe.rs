@@ -10,7 +10,7 @@
 //!   uri to what this caller is entitled to read. A request that opts in to nothing deliverable is
 //!   refused: a stream that can deliver nothing is a connection held open to say nothing.
 //! - WHAT COUNTS AS A CHANGE IS THIS CALLER'S CHANGE: compare the catalogue THIS CALLER CAN SEE
-//!   ([`change_keys`]) after re-asking its grants, including role changes within one generation.
+//!   ([`Catalogue::list_change_keys`]) after re-asking its grants, including role changes within one generation.
 //! - THE PERMISSION IS RE-ASKED ON EVERY FRAME (the door passes [`Standing`]): a principal that has
 //!   stopped resolving live ends the stream on that frame, with the reason.
 //! - THE STREAM IS BOUNDED ([`MAX_LIFETIME_NS`]) and ends by saying so: the revision's own

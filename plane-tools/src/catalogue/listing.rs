@@ -447,3 +447,76 @@ impl ResourceTemplateEntry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn projected_rows_stop_at_the_complete_wire_budget() {
+        let cfg = crate::statement::test_support::read_tools_section(
+            br#"{
+            "fs":{"url":"https://mcp.example/fs","pin":{"mechanism":"unpinned"},
+                "tools_allow":{"a":{"description":"escaped \"markup\" and a tab\t"},
+                    "b":{"description":"second row"},"c":{}}}
+        }"#,
+        )
+        .unwrap();
+        let catalogue = Catalogue::build(1, &cfg);
+        let id = "request\n42";
+        let visited = Cell::new(0);
+        let project = |_: &ToolEntry| {
+            visited.set(visited.get() + 1);
+            Ok(Projection::Original)
+        };
+        let listing = Listing(Rows {
+            catalogue: &catalogue,
+            kind: ListKind::Tools(Revision::R2026_07_28, &|_| false, &|_| false, &project),
+            admit: &crate::tests::everyone,
+        });
+        let public = catalogue.tools_list(&id, &crate::tests::everyone, |_| false);
+        assert_eq!(
+            crate::answer::bounded_result(&id, &listing, public.len()).unwrap(),
+            public
+        );
+        assert_eq!(visited.get(), 3);
+        assert!(crate::answer::bounded_result(&id, &listing, public.len() - 1).is_err());
+        let inside_first = std::str::from_utf8(&public)
+            .unwrap()
+            .find("escaped")
+            .unwrap()
+            + 2;
+        visited.set(0);
+        assert!(crate::answer::bounded_result(&id, &listing, inside_first).is_err());
+        assert_eq!(visited.get(), 1);
+    }
+
+    #[test]
+    fn unrequested_list_categories_do_not_query_grants_or_trust() {
+        let cfg = crate::statement::test_support::read_tools_section(
+            br#"{
+            "fs":{"url":"https://mcp.example/fs","pin":{"mechanism":"unpinned"},
+                "tools_allow":{"a":{}},"prompts_allow":{"p":{"template":"x"}}}
+        }"#,
+        )
+        .unwrap();
+        let catalogue = Catalogue::build(1, &cfg);
+        let none = catalogue.list_change_keys(
+            [false; 3],
+            &|_, _| panic!("no category requested"),
+            &|_| panic!("no tools requested"),
+        );
+        assert_eq!(none, [0; 3]);
+        let prompt = catalogue.list_change_keys(
+            [false, true, false],
+            &|_, name| {
+                assert_ne!(name, "fs_a");
+                true
+            },
+            &|_| panic!("trust belongs to the tool list"),
+        );
+        assert_ne!(prompt[1], 0);
+        assert_eq!([prompt[0], prompt[2]], [0, 0]);
+    }
+}

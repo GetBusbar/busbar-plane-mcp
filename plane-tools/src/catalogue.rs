@@ -66,7 +66,7 @@ pub struct ToolEntry {
 impl ToolEntry {
     /// Whether the caller's projection contains this tool. The authenticated host enforces app origin.
     pub(crate) fn visible_to(&self, app_sees: impl FnOnce(&Self) -> bool) -> bool {
-        self.model_visible || (self.app_visible && app_sees(self))
+        self.model_visible || (app_sees(self) && self.app_visible)
     }
 
     /// The `(server, tool)` pair this entry is keyed by in the trust and hide sets, borrowed: look
@@ -479,6 +479,10 @@ impl Catalogue {
     /// capability's published name.
     #[must_use]
     pub fn grants(&self) -> Vec<(&'static str, &str)> {
+        self.grant_names().collect()
+    }
+
+    pub(crate) fn grant_names(&self) -> impl Iterator<Item = (&'static str, &str)> {
         let servers = self.servers.iter().map(|s| (SCOPE, s.as_str()));
         let tools = self.tools.keys().map(|n| (SCOPE_TOOL, n.as_str()));
         let prompts = self.prompts.keys().map(|n| (SCOPE_TOOL, n.as_str()));
@@ -492,7 +496,6 @@ impl Catalogue {
             .chain(prompts)
             .chain(resources)
             .chain(templates)
-            .collect()
     }
 
     /// The entry a published tool name names, whoever asks.
@@ -520,11 +523,13 @@ impl Catalogue {
             .filter(move |t| &*t.server == server)
     }
 
+    pub(crate) fn all_tools(&self) -> impl Iterator<Item = &ToolEntry> {
+        self.tools.values().map(AsRef::as_ref)
+    }
+
     /// The tools this caller may see, in published-name order.
     pub fn tools_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&ToolEntry> {
-        self.tools
-            .values()
-            .map(|t| &**t)
+        self.all_tools()
             .filter(|t| granted(admit, &t.server, &t.namespaced))
             .collect()
     }

@@ -238,6 +238,43 @@ fn two_public_tools_sharing_a_resource_get_independent_current_mappings() {
         })
     })
     .unwrap();
+    // Compare the bounded, per-row path used by the plane with the document rewrite.
+    // This checks the actual projection bytes and the mappings published beside them.
+    for caller in [
+        scope,
+        Scope {
+            session: None,
+            ..scope
+        },
+    ] {
+        let mappings = std::cell::RefCell::new(Vec::new());
+        let project = |tool: &crate::catalogue::ToolEntry| {
+            list_projection(tool, cfg, caller, &mut mappings.borrow_mut())
+        };
+        let actual = catalogue
+            .list_reply(
+                &1,
+                crate::catalogue::ListKind::Tools(
+                    crate::revision::Revision::R2026_07_28,
+                    &|_| false,
+                    &|_| false,
+                    &project,
+                ),
+                &crate::tests::everyone,
+            )
+            .unwrap();
+        let expected = project_list(&body, caller, |name| {
+            let entry = catalogue.tool(name)?;
+            Some(Listed {
+                server: &entry.server,
+                apps: cfg,
+                meta: entry.meta.as_ref(),
+            })
+        })
+        .unwrap();
+        assert_eq!(actual, expected.body);
+        assert_eq!(mappings.into_inner(), expected.mappings);
+    }
     let body: Value = busbar_contract::json::parse(&done.body).unwrap();
     let tools = body["result"]["tools"].as_array().unwrap();
     let legacy_tuple = crate::codec::json(&("mcp-apps-uri-v2", "bob", 7, "files", ORIGINAL));

@@ -345,7 +345,7 @@ impl Mcp {
     /// The handshake asks core what the caller is entitled to, to answer from the discovery document.
     fn gather_open(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         call.stage = Stage::Gathering;
-        for (kind, name) in self.catalogue.grants() {
+        for (kind, name) in self.catalogue.grant_names() {
             call.ask_grant(out, kind, name)?;
         }
         if call.waiting == 0 {
