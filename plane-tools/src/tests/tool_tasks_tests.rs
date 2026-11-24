@@ -1371,3 +1371,51 @@ fn another_callers_scope_holds_no_such_task() {
     assert!(mine.read(ID).is_some());
     assert!(theirs.read(ID).is_none());
 }
+
+/// THE PRE-RELEASE V1 ACTIVE FORMAT IS NOT READ (V155-TRUTH: 1.5.5 had no MCP, so no released store holds
+/// it). Active work is read only from a versioned header; a terminal header keeps the four-field grammar.
+/// A terminal result is read only from the atomic layout its marker names, never from unmarked chunks.
+#[test]
+fn only_versioned_active_headers_and_marked_terminal_layouts_are_read() {
+    let meta = Meta {
+        created_ms: T0,
+        digest: "d".to_owned(),
+    }
+    .bytes();
+    let header = |state: &[u8]| Task::from_header(ID, state.to_vec(), meta.clone());
+    for unversioned in [
+        format!("working.1.{T0}.0"),
+        format!("input_required.2.{T0}.0"),
+    ] {
+        assert!(
+            header(unversioned.as_bytes()).is_none(),
+            "{unversioned} is the pre-release active format"
+        );
+    }
+    let versioned = State::new_active(T0, [7; 16]);
+    assert_eq!(header(&versioned.bytes()).map(|t| t.state), Some(versioned));
+    for terminal in [
+        format!("cancelled.1.{T0}.0"),
+        format!("completed.1.{T0}.+1"),
+        format!("failed.1.{T0}.+1"),
+    ] {
+        assert!(header(terminal.as_bytes()).is_some(), "{terminal} is read");
+    }
+
+    assert_eq!(
+        TerminalLayout::from_records(format!("completed.1.{T0}.1").as_bytes(), None),
+        None,
+        "unmarked result chunks are the pre-release layout"
+    );
+    assert_eq!(
+        TerminalLayout::from_records(
+            format!("completed.1.{T0}.+1").as_bytes(),
+            Some(b"r1".as_slice())
+        ),
+        Some(TerminalLayout::Atomic)
+    );
+    assert_eq!(
+        TerminalLayout::from_records(format!("completed.1.{T0}.+1").as_bytes(), None),
+        None
+    );
+}
