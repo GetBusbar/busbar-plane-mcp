@@ -1317,8 +1317,13 @@ fn c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_j
     flight.attach(&mut core, 3);
     flight.child(
         &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"kid","version":"1"}}}"#,
     );
+    let ping: Value = busbar_contract::json::parse(&flight.told.sent.last().unwrap().1).unwrap();
+    assert_eq!(ping["method"], "ping");
+    let pong = json!({"jsonrpc":"2.0","id":ping["id"].clone(),"result":{}});
+    flight.child(&mut core, &busbar_contract::json::to_vec(&pong).unwrap());
+    flight.step(&mut core, p::FROM_CORE, 0, p::P_TIMER, &[]);
     let (_, listing) = flight.told.sent.last().expect("the catalogue request");
     let listing: Value = busbar_contract::json::parse(listing).expect("a JSON-RPC request");
     assert_eq!(listing["method"], "tools/list");
@@ -1337,7 +1342,7 @@ fn c42_the_channel_the_plane_states_carries_no_program_and_the_arguments_go_as_j
     );
     flight.child(
         &mut core,
-        br#"{"jsonrpc":"2.0","id":"3.1","result":{"content":[]}}"#,
+        br#"{"jsonrpc":"2.0","id":"3.2","result":{"content":[]}}"#,
     );
     let told = flight.end(&mut core);
     assert_eq!(told.status, Some(200));

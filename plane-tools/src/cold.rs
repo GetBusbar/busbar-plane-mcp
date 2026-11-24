@@ -40,6 +40,7 @@ pub(crate) fn value_of<T: Serialize + ?Sized>(x: &T) -> Value {
 }
 
 /// `{}`.
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn empty_object() -> Value {
@@ -156,13 +157,18 @@ pub(crate) fn unserved_body(status: u32, description: &str) -> Vec<u8> {
 /// The `initialize` request busbar sends a stdio child on attach.
 #[cold]
 #[inline(never)]
-pub(crate) fn channel_initialize(id: String, protocol_version: &str, version: &str) -> Value {
+pub(crate) fn channel_initialize(
+    id: String,
+    protocol_version: &str,
+    version: &str,
+    capabilities: &crate::raw::Raw,
+) -> Value {
     let mut info = Map::new();
     info.insert("name", string("busbar"));
     info.insert("version", string(version));
     let mut params = Map::new();
     params.insert("protocolVersion", string(protocol_version));
-    params.insert("capabilities", empty_object());
+    params.insert("capabilities", capabilities.to_value());
     params.insert("clientInfo", Value::from(info));
     let mut map = Map::new();
     map.insert("jsonrpc", string("2.0"));

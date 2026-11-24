@@ -739,16 +739,8 @@ fn an_ungranted_ask_is_refused_and_never_forwarded() {
 fn a_granted_roots_ask_is_relayed_to_the_caller_as_it_came() {
     let far = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}},"requestState":"s"}}"#;
     match settle_far(far) {
-        Settled::Relay {
-            result,
-            round,
-            child,
-        } => {
+        Settled::Relay { result, round } => {
             assert_eq!(round, 0);
-            assert_eq!(
-                child, None,
-                "an `input_required` result is not a child's request"
-            );
             let sent: Value = busbar_contract::json::parse_str(far).expect("json");
             assert_eq!(
                 result.to_value(),
@@ -806,13 +798,8 @@ fn a_granted_sampling_ask_is_relayed_to_the_caller_unchanged() {
     def.grants.sampling = true;
     let far = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"s":{"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":5}}},"requestState":"opaque"}}"#;
     match settle_call(&admitted(), Some(&def), 200, far.as_bytes(), false, 0) {
-        Settled::Relay {
-            result,
-            round,
-            child,
-        } => {
+        Settled::Relay { result, round } => {
             assert_eq!(round, 0);
-            assert_eq!(child, None);
             let sent: Value = busbar_contract::json::parse_str(far).expect("json");
             assert_eq!(
                 result.to_value(),
@@ -1219,7 +1206,7 @@ fn sampling_bounds_measure_only_sampling_asks() {
 }
 
 #[test]
-fn http_ask_replies_are_bounded_by_the_written_continuation() {
+fn in_band_ask_replies_are_bounded_on_http_and_stdio() {
     let mut section = section();
     let catalogue = Catalogue::build(1, &section);
     let leg = crate::ask::UpstreamLeg {
@@ -1251,10 +1238,7 @@ fn http_ask_replies_are_bounded_by_the_written_continuation() {
     let def = section.servers.get_mut("fs").expect("fs");
     assert_eq!(def.transport, None);
     def.sampling_bounds.max_input_response_bytes = exact;
-    assert_eq!(
-        judge_http_continuation(admission.clone(), &section),
-        admission
-    );
+    assert_eq!(judge_continuation(admission.clone(), &section), admission);
 
     section
         .servers
@@ -1262,7 +1246,7 @@ fn http_ask_replies_are_bounded_by_the_written_continuation() {
         .expect("fs")
         .sampling_bounds
         .max_input_response_bytes = exact - 1;
-    let (refusal, line) = refused(judge_http_continuation(admission.clone(), &section));
+    let (refusal, line) = refused(judge_continuation(admission.clone(), &section));
     assert_eq!((refusal.status, refusal.code), (403, CODE_REFUSED));
     assert_eq!(refusal.id, Some(Raw::of(&7)));
     assert!(refusal.message.contains(&format!("{exact} bytes")));
@@ -1281,10 +1265,12 @@ fn http_ask_replies_are_bounded_by_the_written_continuation() {
     );
     assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
 
-    section.servers.get_mut("fs").expect("fs").transport = Some(ServerTransport::Stdio);
+    section.servers.get_mut("fs").expect("fs").transport =
+        Some(crate::tools_config::ServerTransport::Stdio);
+    let (refusal, _) = refused(judge_continuation(admission, &section));
     assert_eq!(
-        judge_http_continuation(admission.clone(), &section),
-        admission
+        refusal.data.unwrap().to_value(),
+        json!({"reason":"sampling_bound_exceeded"})
     );
 }
 
@@ -1307,7 +1293,7 @@ fn initial_input_responses_are_exempt_from_the_continuation_bound() {
         &everyone,
         &mut proceed,
     );
-    let admitted = go(judge_http_continuation(admission, &section));
+    let admitted = go(judge_continuation(admission, &section));
     assert!(admitted.relay.is_none());
     assert_eq!(
         admitted
@@ -1772,7 +1758,6 @@ fn relayed_input_responses_are_destination_judged() {
     call.relay = Some(Box::new(RelayedRetry {
         member: call.entry.server.to_string(),
         round: 1,
-        child: None,
         continuation: crate::raw::Raw::of(
             &json!({"inputResponses":{"answer":"http://169.254.169.254/"}}),
         ),

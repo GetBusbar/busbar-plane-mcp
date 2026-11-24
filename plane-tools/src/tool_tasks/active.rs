@@ -119,8 +119,9 @@ impl RelayPermit {
             return None;
         }
         let ask: crate::ask::AskState = json::parse(bytes).ok()?;
-        ask.upstream.as_ref()?;
-        if ask.ttl_secs != TASK_RELAY_TTL_SECS {
+        // A task update may write its next state before the resumed call is admitted.
+        // Only independently resumable in-band asks can authorize that transition.
+        if ask.upstream.as_ref()?.child.is_some() || ask.ttl_secs != TASK_RELAY_TTL_SECS {
             return None;
         }
         Some(Self {
