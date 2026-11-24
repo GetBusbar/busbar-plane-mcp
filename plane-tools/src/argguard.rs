@@ -161,12 +161,18 @@ pub struct ArgRefusal {
     pub why: ArgWhy,
 }
 
+impl ArgRefusal {
+    pub(crate) fn abbreviated_location(&self) -> bool {
+        self.pointer.len() > EXCERPT_BYTES
+    }
+}
+
 impl std::fmt::Display for ArgRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shown;
         let at = if self.pointer.is_empty() {
             "the argument"
-        } else if self.pointer.len() <= EXCERPT_BYTES {
+        } else if !self.abbreviated_location() {
             self.pointer.as_str()
         } else {
             shown = excerpt(&self.pointer);

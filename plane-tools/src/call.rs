@@ -986,26 +986,41 @@ pub fn judge_arguments(
         &admitted.arguments,
         |dest| judge(entry, dest),
     )
+    .map_err(|refused| ("arguments", refused))
     .and_then(|scan| {
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
         let responses = continuation
             .and_then(|c| member(c.as_bytes(), "inputResponses"))
             .or_else(|| admitted.initial_input_responses.as_ref().map(Raw::as_bytes));
         if let Some(responses) = responses {
-            crate::argguard::guard_responses(responses, |dest| judge(entry, dest))?;
+            crate::argguard::guard_responses(responses, |dest| judge(entry, dest))
+                .map_err(|refused| ("inputResponses", refused))?;
         }
         Ok(scan)
     });
     match checked {
         Ok(_) => Admission::Go(admitted),
-        Err(refused) => {
+        Err((input, refused)) => {
+            #[derive(Serialize)]
+            struct Location {
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pointer: Option<String>,
+                reason: &'static str,
+            }
+            let data = Location {
+                pointer: refused
+                    .abbreviated_location()
+                    .then(|| crate::cold::owned!("/{input}{}", refused.pointer)),
+                reason: REASON_TOOL_ARGUMENT_REFUSED,
+            };
             let message: String = crate::cold::owned!("{}", refused);
             Admission::Refused(
-                catalogue_refusal(
+                error(
                     STATUS_FORBIDDEN,
                     &admitted.id,
+                    CODE_REFUSED,
                     message,
-                    REASON_TOOL_ARGUMENT_REFUSED,
+                    Some(Raw::of(&data)),
                 ),
                 Some(CallLine::resolved(
                     entry,

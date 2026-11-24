@@ -410,6 +410,20 @@ fn judged(arguments: Value, judge: &mut dyn FnMut(&ToolEntry, &str) -> Option<u6
 }
 
 #[test]
+fn an_abbreviated_argument_diagnostic_supplies_its_full_effective_params_pointer() {
+    let key = format!("{}/note", "a".repeat(260));
+    let arguments = json!({"path":"/a", (key.as_str()):"https://member.example/"});
+    let (failure, _) = refused(judged(arguments, &mut |_, _| None));
+    let data = failure.data.expect("guard refusal data").to_value();
+    assert_eq!(
+        data["pointer"],
+        format!("/arguments/{}~1note", "a".repeat(260))
+    );
+    assert_eq!(data["reason"], REASON_TOOL_ARGUMENT_REFUSED);
+    assert!(failure.message.contains('…'));
+}
+
+#[test]
 fn the_hosts_verdict_decides_an_argument_url() {
     let arguments = json!({ "path": "/a", "fetch": "http://public.example/x", "peer": "https://[2001:db8::1]:8443/" });
     let mut asked = Vec::new();
