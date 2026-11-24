@@ -60,7 +60,7 @@ pub(crate) enum Reaction {
 #[cfg(test)]
 pub(crate) fn react(message: &Value, member: &str, def: Option<&McpServerDefCfg>) -> Reaction {
     let bytes = crate::codec::json(message);
-    react_classified(&bytes, peer::classify(&bytes), member, def)
+    react_classified(&bytes, peer::classify(&bytes), member, def, None)
 }
 
 /// React using the classification already read from the channel bytes. Only a granted ask
@@ -70,6 +70,7 @@ pub(crate) fn react_classified(
     class: Option<ServerMessage<'_>>,
     member: &str,
     def: Option<&McpServerDefCfg>,
+    caller_capabilities: Option<&crate::raw::Raw>,
 ) -> Reaction {
     let grants = def.map(|d| d.grants).unwrap_or_default();
     let bounds = def.map(|d| d.sampling_bounds).unwrap_or_default();
@@ -79,6 +80,15 @@ pub(crate) fn react_classified(
         }
         Some(ServerMessage::Request { id, verb }) => match verb.ask() {
             Some(ask) if grants.allows(ask) => {
+                if caller_capabilities.is_some_and(|caps| {
+                    !crate::checks::member(caps.as_bytes(), ask.key()).is_some_and(|v| v != b"null")
+                }) {
+                    return Reaction::Reply(peer::refused(
+                        &id,
+                        "ask_no_declared_capability",
+                        "The caller did not declare support for this request.",
+                    ));
+                }
                 if let Err(refusal) = crate::call::judge_sampling_bounds(member, &bounds, [bytes]) {
                     return Reaction::Reply(peer::refused(
                         &id,

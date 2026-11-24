@@ -2604,6 +2604,7 @@ impl Mcp {
                 }
                 // Previous answers cannot satisfy the completion authorization round.
                 s.grants.clear();
+                s.pending_grants.clear();
                 cleared(&mut s.entitled);
                 s.trusts.clear();
                 cleared(&mut s.trusted);
@@ -3726,8 +3727,13 @@ impl Mcp {
             return Ok(());
         };
         let member = &*admitted.entry.server;
-        match crate::child::react_classified(bytes, class, member, self.section.servers.get(member))
-        {
+        match crate::child::react_classified(
+            bytes,
+            class,
+            member,
+            self.section.servers.get(member),
+            Some(&admitted.capabilities),
+        ) {
             Reaction::Pass => Ok(()),
             Reaction::Reply(reply) => self.channel_write(out, &reply, plane::MSG_TEXT),
             Reaction::Relay(ask) => self.child_asked(h, s, &admitted, ask, out),
