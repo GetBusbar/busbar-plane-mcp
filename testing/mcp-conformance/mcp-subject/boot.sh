@@ -69,7 +69,8 @@ SEAM_VERIFY_TTL_S=5
 # `MCP_SUBJECT_PORT_BASE` is the exception: a shared conformance machine gives each suite its own
 # range, and a port the OS chose could land in a neighbour's. With it set, the ports are the base
 # and the three after it (the suite-facing listener, busbar, its admin listener, the upstream); the
-# reference upstream and its TLS front take base + 4 and base + 5.
+# reference upstream takes base + 4 behind the TLS front on the upstream port. The independent
+# right seam peer takes base + 5.
 subject_free_ports() {
   if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then
     local b="$MCP_SUBJECT_PORT_BASE"
@@ -1313,7 +1314,11 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
 
   if [ -n "${MCP_SEAM_UPSTREAM_URL:-}" ]; then
     local right_port unused_data unused_admin unused_upstream
-    read -r right_port unused_data unused_admin unused_upstream <<<"$(subject_free_ports)"
+    if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then
+      right_port=$((MCP_SUBJECT_PORT_BASE+5))
+    else
+      read -r right_port unused_data unused_admin unused_upstream <<<"$(subject_free_ports)"
+    fi
     export MCP_SEAM_RIGHT_CONTROL="$dir/seam-right-control.json"
     printf '%s\n' '{"mode":"honest","transcript":null}' > "$MCP_SEAM_RIGHT_CONTROL"
     export MCP_SEAM_RIGHT_UPSTREAM_URL="https://127.0.0.1:$right_port/mcp"

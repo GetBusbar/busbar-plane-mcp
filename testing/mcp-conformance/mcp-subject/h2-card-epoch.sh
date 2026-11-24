@@ -84,7 +84,7 @@ spend_a="$(h2_usage_field "$kid" spend_cents)"
 [ "$spend_a" -eq 1 ] || { failures=$((failures+1)); detail="${detail}spend after call A = ${spend_a}(want 1, card 0's fee -- the rest of this leg is meaningless if the opening card does not price its own window); "; }
 
 # ── CARD 1 ────────────────────────────────────────────────────────────────────────────────────────
-apply="$(h2_apply_plane_fee 7)"
+apply="$(h2_apply_plane_fee 7)" || h2_verdict FAIL "could not apply the second card"
 case "$apply" in
   *'"applied":true'*) ;;
   *) failures=$((failures+1)); detail="${detail}the second card (tools.fees.per_request 7, through POST /config/apply) did not apply: ${apply}; " ;;

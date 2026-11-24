@@ -217,7 +217,7 @@ h2_call() {
 
 h2_usage() {
   local kid="$1"
-  curl -sS -m 10 -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
+  curl -fsS -m 10 -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
     "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/keys/${kid}/usage"
 }
 
@@ -447,21 +447,23 @@ H2_YAML_READER
 # apply lands; the FIRST card a node resolves is effective from 0 (`HistorySeq::OPENING`) and every
 # later one from `now_ms`, and neither closes the one before it. Prints the apply's response body.
 h2_apply_plane_fee() {
-  local cents="$1" body
+  local cents="$1" body status=0
   body="${H2_WORKDIR}/apply-body.$$.json"
-  if ! h2_config_json "${H2_WORKDIR}/config.yaml" \
+  if ! (set -o pipefail
+    h2_config_json "${H2_WORKDIR}/config.yaml" \
       | H2_FEE="$cents" python3 -c "import json,os,sys
 doc=json.load(sys.stdin)
 doc.setdefault('tools', {}).setdefault('fees', {})['per_request']=int(os.environ['H2_FEE'])
-json.dump({'config': doc, 'providers': {}}, sys.stdout)" >"$body"; then
+json.dump({'config': doc, 'providers': {}}, sys.stdout)" >"$body"); then
     rm -f "$body"
-    printf 'harness: could not render this boot'"'"'s config as an apply body\n'
-    return
+    printf 'harness: could not render this boot'"'"'s config as an apply body\n' >&2
+    return 1
   fi
-  curl -sS -m 30 -X POST "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/config/apply" \
+  curl -fsS -m 30 -X POST "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/config/apply" \
     -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" -H 'content-type: application/json' \
-    --data-binary "@${body}"
+    --data-binary "@${body}" || status=$?
   rm -f "$body"
+  return "$status"
 }
 
 # `--validate` THIS boot's own config with its `rate_card:` line replaced by <card-yaml>, and print

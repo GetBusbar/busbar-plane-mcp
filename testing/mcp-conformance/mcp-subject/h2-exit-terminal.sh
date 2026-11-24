@@ -30,15 +30,15 @@ read -r kid tok <<<"$(h2_mint h2-oracle)"
 bound="$(h2_bind "$tok")"
 
 seq_before="$(h2_audit_max_seq)"
-usage_before="$(h2_usage "$kid")"
+req_before="$(h2_usage_field "$kid" requests)" && [[ "$req_before" =~ ^[0-9]+$ ]] ||
+  h2_verdict FAIL "could not read the initial usage request count"
 
 read -r s1 _ <<<"$(h2_call "$bound" "exit-1")"
 read -r s2 _ <<<"$(h2_call "$bound" "exit-2")"
 [ "$s1" = "200" ] && [ "$s2" = "200" ] || { failures=$((failures+1)); detail="${detail}call statuses: ${s1} ${s2} (want 200 200); "; }
 
-usage_after="$(h2_usage "$kid")"
-req_before="$(h2_read_usage_field requests <<<"$usage_before")"
-req_after="$(h2_read_usage_field requests <<<"$usage_after")"
+req_after="$(h2_usage_field "$kid" requests)" && [[ "$req_after" =~ ^[0-9]+$ ]] ||
+  h2_verdict FAIL "could not read the final usage request count"
 req_delta="$((req_after - req_before))"
 [ "$req_delta" -eq 2 ] || { failures=$((failures+1)); detail="${detail}usage_requests_delta=${req_delta}(want exactly 2 for two calls -- no double-post, no drop); "; }
 
