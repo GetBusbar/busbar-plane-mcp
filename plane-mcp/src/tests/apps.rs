@@ -789,3 +789,11 @@ fn the_byte_judges_answer_as_the_tree_judges_did() {
         }
     }
 }
+
+#[test]
+fn resource_content_pins_accept_the_hex_case_allowed_in_configuration() {
+    let digest = busbar_contract::redacted::sha256_hex(b"hello");
+    let pin = format!("sha256:{}", digest.to_ascii_uppercase());
+    assert!(super::digest_is(&pin, b"hello"));
+    assert!(!super::digest_is(&pin, b"changed"));
+}

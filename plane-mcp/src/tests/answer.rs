@@ -258,3 +258,15 @@ fn discovery_includes_a_server_that_only_publishes_resource_templates() {
     assert_eq!(value["result"]["counts"]["resourceTemplates"], 1);
     assert_eq!(value["result"]["registryEmpty"], false);
 }
+
+#[test]
+fn discovery_judges_each_tool_once_while_counting_reachable_servers() {
+    let visits = std::cell::Cell::new(0);
+    let reply = discover_visible(&catalogue(), &7, &everyone, |_| {
+        visits.set(visits.get() + 1);
+        false
+    });
+    let reply: Value = busbar_contract::json::parse(&reply).unwrap();
+    assert_eq!(reply["result"]["servers"], json!(["fs"]));
+    assert_eq!(visits.get(), 1);
+}
