@@ -308,7 +308,7 @@ fn absent_and_ungranted_resources_use_current_invalid_params_and_echo_only_reque
         );
 
         assert_eq!(
-            crate::adapt::lower_answer(&refused.body(), &mut Vec::new()),
+            crate::adapt::lower_answer(&refused.body(), None, &mut Vec::new()),
             Some(crate::adapt::Lowered::Unchanged),
         );
     }

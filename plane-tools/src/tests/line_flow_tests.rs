@@ -58,7 +58,8 @@ fn an_answer_is_lowered_into_the_carriers_revision() {
         lowered(
             complete,
             Revision::R2026_07_28,
-            &crate::raw::Raw::of(&json!(3))
+            &crate::raw::Raw::of(&json!(3)),
+            true
         ),
         complete.to_vec()
     );
@@ -66,6 +67,7 @@ fn an_answer_is_lowered_into_the_carriers_revision() {
         complete,
         Revision::R2025_06_18,
         &crate::raw::Raw::of(&json!(3)),
+        true,
     );
     let value: Value = busbar_contract::json::parse(&lowered_to).expect("JSON");
     assert!(value["result"].get("resultType").is_none());
@@ -76,8 +78,54 @@ fn an_answer_is_lowered_into_the_carriers_revision() {
         asking,
         Revision::R2025_11_25,
         &crate::raw::Raw::of(&json!(3)),
+        true,
     ))
     .expect("JSON");
     assert_eq!(refused["id"], 3);
     assert_eq!(refused["error"]["code"], crate::codec::CODE_INTERNAL);
+}
+
+#[test]
+fn tool_content_is_lowered_for_the_negotiated_revision_on_both_transports() {
+    let id = crate::raw::Raw::of(&3);
+    for (result, fits_2024, fits_2025) in [
+        (json!(null), false, false),
+        (json!({"content":[{"type":"text","text":"ok"}]}), true, true),
+        (
+            json!({"content":[{"type":"audio","data":"YQ==","mimeType":"audio/wav"}]}),
+            false,
+            true,
+        ),
+        (
+            json!({"content":[{"type":"resource_link","uri":"file:///a","name":"a"}]}),
+            false,
+            true,
+        ),
+        (
+            json!({"content":[],"structuredContent":{"x":1}}),
+            false,
+            true,
+        ),
+        (json!({"content":[],"structuredContent":[1]}), false, false),
+    ] {
+        let answer = crate::codec::json(&json!({"jsonrpc":"2.0","id":3,"result":&result}));
+        for (revision, fits) in [
+            (Revision::R2024_11_05, fits_2024),
+            (Revision::R2025_06_18, fits_2025),
+            (Revision::R2025_11_25, fits_2025),
+        ] {
+            let line = lowered(&answer, revision, &id, true);
+            let (status, http) = crate::sessions::lowered(200, &answer, Some(revision));
+            assert_eq!(status, 200);
+            for bytes in [line.as_ref(), http.as_slice()] {
+                let reply: Value = busbar_contract::json::parse(bytes).unwrap();
+                assert_eq!(reply["id"], 3);
+                if fits {
+                    assert_eq!(reply["result"], result);
+                } else {
+                    assert_eq!(reply["error"]["code"], crate::codec::CODE_INTERNAL);
+                }
+            }
+        }
+    }
 }

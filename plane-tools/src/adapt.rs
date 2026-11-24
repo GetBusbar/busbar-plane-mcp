@@ -440,14 +440,26 @@ pub enum Lowered {
 /// answer's own text into `out`, so every other member keeps its order, its spacing and its
 /// numbers' spelling.
 #[must_use]
-pub fn lower_answer(answer: &[u8], out: &mut Vec<u8>) -> Option<Lowered> {
+pub fn lower_answer(
+    answer: &[u8],
+    tool_revision: Option<Revision>,
+    out: &mut Vec<u8>,
+) -> Option<Lowered> {
     let text = std::str::from_utf8(answer).ok()?;
     if !crate::codec::wire_json::valid(answer) {
         return None;
     }
-    let Some(result) = member(answer, 0, "result").filter(|r| is_object_at(answer, *r)) else {
+    let Some(result) = member(answer, 0, "result") else {
         return Some(Lowered::Unchanged);
     };
+    if tool_revision.is_some_and(|revision| {
+        crate::registry::validate_complete(revision, result.of(answer)).is_err()
+    }) {
+        return Some(Lowered::Inexpressible);
+    }
+    if !is_object_at(answer, result) {
+        return Some(Lowered::Unchanged);
+    }
     let result_type = member(answer, result.start, "resultType")
         .and_then(|t| crate::codec::wire_json::text(answer, t));
     match result_type.as_deref() {

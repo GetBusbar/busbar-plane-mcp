@@ -51,12 +51,13 @@ pub(crate) fn lowered<'a>(
     body: &'a [u8],
     revision: Revision,
     id: &crate::raw::Raw,
+    tool_call: bool,
 ) -> Cow<'a, [u8]> {
     if revision == Revision::R2026_07_28 {
         return Cow::Borrowed(body);
     }
     let mut spliced = Vec::new();
-    match adapt::lower_answer(body, &mut spliced) {
+    match adapt::lower_answer(body, tool_call.then_some(revision), &mut spliced) {
         Some(Lowered::Unchanged) | None => Cow::Borrowed(body),
         Some(Lowered::Spliced) => Cow::Owned(spliced),
         Some(Lowered::Inexpressible) => Cow::Owned(busbar_contract::jsonrpc::error_bytes(

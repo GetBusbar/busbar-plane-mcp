@@ -3,7 +3,7 @@
 
 //! The sole entry point from core into revision implementations.
 use crate::dialects::{r2024_11_05, r2025_06_18, r2025_11_25, r2026_07_28};
-use crate::ir::{AskKind, Completion, Error, ResultData};
+use crate::ir::{AskKind, Error, Json, ResultData};
 /// Revisions served by the registry.
 pub use crate::revision::Revision;
 
@@ -31,28 +31,24 @@ pub fn write_result(
     }
 }
 
+/// Inspect the completion marker before deciding whether a retained, normalized ask is needed.
+pub(crate) fn is_input_required(body: &[u8]) -> bool {
+    Json::read(body).is_ok_and(r2026_07_28::input_required)
+}
+
 /// Classify the live upstream result through IR facts. A malformed input-required result still
 /// is classified by its method; unknown or absent methods require the strongest grant.
 pub(crate) fn input_required_kind(body: &[u8]) -> Option<AskKind> {
-    let revision = Revision::R2026_07_28;
-    match read_result(revision, body) {
-        Ok(result) if result.completion == Completion::InputRequired => Some(
-            result
-                .asks
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .map(|ask| ask.kind)
-                .max()
-                .unwrap_or(AskKind::Sampling),
-        ),
-        Ok(_) => None,
-        Err(_) => match revision {
-            Revision::R2024_11_05 => r2024_11_05::input_required_kind(body),
-            Revision::R2025_06_18 => r2025_06_18::input_required_kind(body),
-            Revision::R2025_11_25 => r2025_11_25::input_required_kind(body),
-            Revision::R2026_07_28 => r2026_07_28::input_required_kind(body),
-        },
+    r2026_07_28::input_required_kind(body)
+}
+
+/// Validate a completed tool result for delivery, allowing an absent legacy discriminator.
+pub(crate) fn validate_complete(revision: Revision, body: &[u8]) -> Result<(), Error> {
+    match revision {
+        Revision::R2024_11_05 => r2024_11_05::validate_complete(body),
+        Revision::R2025_06_18 => r2025_06_18::validate_complete(body),
+        Revision::R2025_11_25 => r2025_11_25::validate_complete(body),
+        Revision::R2026_07_28 => r2026_07_28::validate_complete(body),
     }
 }
 

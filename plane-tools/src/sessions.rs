@@ -501,31 +501,26 @@ pub(crate) fn initialize_answer(
 /// The status and body a session's client receives for one dispatch answer: the result in the session
 /// revision's shape (one it cannot carry becomes an error), every JSON-RPC answer at `200` but a
 /// malformed message, which keeps its refusal status.
-pub(crate) fn lowered(status: u32, body: &[u8]) -> (u32, Vec<u8>) {
-    let Ok(parsed) = json::parse_value(body) else {
+pub(crate) fn lowered(status: u32, body: &[u8], tool_revision: Option<Revision>) -> (u32, Vec<u8>) {
+    use crate::codec::wire_json::{at, int, member, valid};
+    if !valid(body) || member(body, 0, "jsonrpc").is_none() {
         return (status, body.to_vec());
-    };
-    let Some(envelope) = parsed.as_object().filter(|o| o.contains_key(&"jsonrpc")) else {
-        return (status, body.to_vec());
-    };
-    let id = envelope.get(&"id").cloned().unwrap_or_default();
-    let malformed = envelope
-        .get(&"error")
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_i64)
+    }
+    let malformed = at(body, "/error/code")
+        .and_then(|code| int(body, code))
         .is_some_and(|code| {
             code == busbar_contract::jsonrpc::PARSE_ERROR
                 || code == crate::codec::CODE_INVALID_REQUEST
         });
     let kept = if malformed { status } else { 200 };
     let mut spliced = Vec::new();
-    match adapt::lower_answer(body, &mut spliced) {
+    match adapt::lower_answer(body, tool_revision, &mut spliced) {
         None | Some(adapt::Lowered::Unchanged) => (kept, body.to_vec()),
         Some(adapt::Lowered::Spliced) => (kept, spliced),
         Some(adapt::Lowered::Inexpressible) => (
             200,
             busbar_contract::jsonrpc::error_bytes(
-                &crate::codec::json(&id),
+                member(body, 0, "id").map_or(b"null", |id| id.of(body)),
                 crate::codec::CODE_INTERNAL,
                 "This answer needs a revision that this session's revision does not define.",
                 None,

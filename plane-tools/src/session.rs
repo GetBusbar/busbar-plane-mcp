@@ -689,6 +689,7 @@ impl Call {
             self.stage = Stage::Answered;
         }
         self.responded = true;
+        let tool_call = matches!(&self.disposition, Some(Disposition::Request { row, .. }) if row.op == OP_TOOL_CALL);
         if self.line {
             let body = crate::line_flow::one_line(body);
             match self.revision {
@@ -697,13 +698,19 @@ impl Call {
                         Some(Disposition::Request { id, .. }) => id.clone(),
                         _ => Raw::null(),
                     };
-                    let lowered = crate::line_flow::lowered(&body, revision, &id);
+                    let lowered = crate::line_flow::lowered(&body, revision, &id, tool_call);
                     wire::respond_line(out, &lowered)
                 }
                 _ => wire::respond_line(out, &body),
             }
         } else if let Some(ses) = self.ses.as_mut().filter(|s| s.serving()) {
-            ses.deliver(out, &mut self.scratch, status, body)
+            ses.deliver(
+                out,
+                &mut self.scratch,
+                status,
+                body,
+                self.revision.filter(|_| tool_call),
+            )
         } else if self.progress.streaming() {
             // The response began as an event stream with the first relayed progress message: the
             // answer is its last event.

@@ -585,7 +585,7 @@ fn a_session_keeps_its_accepted_apps_mime_set_through_configuration_changes() {
 fn a_result_is_lowered_and_answered_at_200() {
     let body =
         br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[],"resultType":"complete","ttlMs":0}}"#;
-    let (status, lowered) = lowered(202, body);
+    let (status, lowered) = lowered(202, body, None);
     assert_eq!(status, 200);
     let value: Value = busbar_contract::json::parse(&lowered).expect("json");
     assert!(value["result"].get("resultType").is_none() && value["result"].get("ttlMs").is_none());
@@ -595,7 +595,7 @@ fn a_result_is_lowered_and_answered_at_200() {
 #[test]
 fn a_result_no_session_revision_can_carry_becomes_an_error() {
     let body = br#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"input_required"}}"#;
-    let (status, lowered) = lowered(200, body);
+    let (status, lowered) = lowered(200, body, None);
     assert_eq!(status, 200);
     let value: Value = busbar_contract::json::parse(&lowered).expect("json");
     assert_eq!(value["id"], json!(2));
@@ -611,13 +611,13 @@ fn a_malformed_message_keeps_its_refusal_status_and_other_answers_are_200() {
         message: "bad".into(),
         data: None,
     };
-    assert_eq!(lowered(400, &malformed.body()).0, 400);
+    assert_eq!(lowered(400, &malformed.body(), None).0, 400);
     let missing = crate::tool_arrival::Refusal {
         status: 404,
         code: crate::codec::CODE_METHOD_NOT_FOUND,
         ..malformed
     };
-    assert_eq!(lowered(404, &missing.body()).0, 200);
+    assert_eq!(lowered(404, &missing.body(), None).0, 200);
 }
 
 #[test]

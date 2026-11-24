@@ -143,8 +143,9 @@ impl Ses {
         buf: &mut Vec<u8>,
         status: u32,
         body: &[u8],
+        tool_revision: Option<Revision>,
     ) -> Result<(), Fail> {
-        let (status, body) = sessions::lowered(status, body);
+        let (status, body) = sessions::lowered(status, body, tool_revision);
         if !self.to_mailbox {
             return wire::respond(out, status, "application/json", &body);
         }

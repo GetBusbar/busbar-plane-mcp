@@ -265,6 +265,26 @@ fn is_number_start(b: u8) -> bool {
     b == b'-' || b.is_ascii_digit()
 }
 
+/// The input is a span of already validated JSON. Test the numeric wire type without rounding.
+pub(crate) fn is_number(value: &[u8]) -> bool {
+    value.first().copied().is_some_and(is_number_start)
+}
+
+/// The protocol allows progress tokens that are strings or integral JSON numbers.
+pub(crate) fn is_progress_token(value: &[u8]) -> bool {
+    if value.starts_with(b"\"") {
+        return true;
+    }
+    if !is_number(value) {
+        return false;
+    }
+    let number = Decimal::of(value);
+    number.is_zero()
+        || number
+            .power()
+            .map_or(!number.exponent.negative, |power| power >= 0)
+}
+
 /// A JSON number read as `sign * digits * 10^exponent`, its digits without leading or trailing
 /// zeros (zero has none).
 #[derive(Clone, Copy, Debug)]

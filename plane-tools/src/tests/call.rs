@@ -589,7 +589,7 @@ fn settle_far(far: &str) -> Settled {
 }
 
 /// A result with no `resultType` gets the dialect's `complete` ahead of the upstream's own members,
-/// which follow as they came; an empty result is the stamp alone.
+/// which follow as they came.
 #[test]
 fn a_result_is_stamped_and_dispatched() {
     let settled = settle_far(
@@ -608,8 +608,6 @@ fn a_result_is_stamped_and_dispatched() {
     assert_eq!(body["result"]["resultType"], json!("complete"));
     assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
     assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", true)));
-    let (_, empty, _) = answer_of(settle_far(r#"{"jsonrpc":"2.0","id":0,"result":{ }}"#));
-    assert_eq!(empty["result"], json!({ "resultType": "complete" }));
 }
 
 /// The far end's answer carrying `result` as the upstream wrote it.
@@ -690,9 +688,14 @@ fn an_upstream_error_message_reaches_its_caller_unchanged() {
 
 #[test]
 fn p_item_empty_reply_only_a_real_result_settles_complete() {
-    let (status, body, line) = answer_of(settle_far(r#"{"jsonrpc":"2.0","id":0,"result":{}}"#));
+    let (status, body, line) = answer_of(settle_far(
+        r#"{"jsonrpc":"2.0","id":0,"result":{"content":[]}}"#,
+    ));
     assert_eq!(status, 200);
-    assert_eq!(body["result"], json!({ "resultType": "complete" }));
+    assert_eq!(
+        body["result"],
+        json!({ "resultType": "complete", "content": [] })
+    );
     assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
 
     let (status, body, line) = answer_of(settle_far(r#"{"jsonrpc":"2.0","id":0}"#));
@@ -711,6 +714,32 @@ fn p_item_empty_reply_only_a_real_result_settles_complete() {
         "an empty envelope is the upstream's failure, never a delivered result"
     );
     assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
+}
+
+#[test]
+fn malformed_tool_results_fail_the_call_and_the_task() {
+    for result in [
+        "null",
+        "[]",
+        "{}",
+        r#"{"content":null}"#,
+        r#"{"content":[],"resultType":3}"#,
+        r#"{"content":[],"resultType":"other"}"#,
+        r#"{"content":[],"isError":"false"}"#,
+        r#"{"content":[{"type":"text","text":false}]}"#,
+        r#"{"content":[{"type":"resource","resource":{"uri":"file:///r"}}]}"#,
+    ] {
+        let far = far_result(result);
+        let settled = settle_far(&far);
+        assert!(
+            matches!(leg_of(&settled, far.as_bytes(), false, &0), Leg::Failed(_)),
+            "{result}"
+        );
+        let (_, reply, line) = answer_of(settled);
+        assert_eq!(reply["result"]["isError"], true, "{result}");
+        assert_eq!(line.reason, "upstream_failed", "{result}");
+        assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", false)));
+    }
 }
 
 #[test]
@@ -1801,9 +1830,8 @@ fn unknown_tool_uses_invalid_params_without_disclosing_existence() {
 
 #[test]
 fn completed_result_with_an_ask_keeps_the_executed_audit_outcome() {
-    let (status, body, line) = answer_of(completed(
-        &admitted(),
-        br#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"complete","inputRequests":{}}}"#,
+    let (status, body, line) = answer_of(settle_far(
+        r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"complete","inputRequests":{}}}"#,
     ));
     assert_eq!(status, STATUS_FORBIDDEN);
     assert_eq!(body["error"]["data"]["reason"], "ask_not_proxied");
@@ -2072,6 +2100,9 @@ fn a_progress_message_is_written_with_the_callers_token_in_key_order() {
 fn only_this_calls_token_is_relayed() {
     let mut relay = relay_sent_busbar_1();
     for message in [
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","message":"starting"}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":"1"}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":1,"total":"3"}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-2","progress":1}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"#,
@@ -2091,6 +2122,53 @@ fn only_this_calls_token_is_relayed() {
         .frame(MEMBER_MESSAGE.as_bytes(), &tok(), ProgressTo::Line(1))
         .is_some());
     assert_eq!(relay.relayed, 1);
+}
+
+#[test]
+fn the_member_only_receives_a_progress_token_when_the_caller_can_receive_progress() {
+    let right = |name: &str| (name == "mcp-param-path").then(|| "/a".to_string());
+    for (token, enabled) in [
+        (json!(7), true),
+        (json!("task-progress"), true),
+        (json!("t".repeat(PROGRESS_FRAME_MAX)), false),
+        (json!(false), false),
+        (json!(0.5), false),
+    ] {
+        let mut request = params("fs_read_file", json!({"path":"/a"}));
+        request["_meta"] = json!({"progressToken":token});
+        let admitted = go(admit_call(
+            &catalogue(),
+            &json!(7),
+            Some(&request),
+            &right,
+            &everyone,
+            &mut proceed,
+        ));
+        assert_eq!(admitted.progress_token.is_some(), enabled);
+    }
+}
+
+#[test]
+fn the_frame_budget_includes_the_caller_token_and_transport_framing() {
+    for to in [ProgressTo::Line(1), ProgressTo::Stream] {
+        let mut relay = relay_sent_busbar_1();
+        let overhead = relay
+            .frame(MEMBER_MESSAGE.as_bytes(), &Raw::of(&""), to)
+            .unwrap()
+            .len();
+        let token = "t".repeat(PROGRESS_FRAME_MAX - overhead);
+        let at = Raw::of(&token);
+        let above = Raw::of(&(token + "t"));
+        assert!(relay.frame(MEMBER_MESSAGE.as_bytes(), &above, to).is_none());
+        assert_eq!(
+            relay
+                .frame(MEMBER_MESSAGE.as_bytes(), &at, to)
+                .unwrap()
+                .len(),
+            PROGRESS_FRAME_MAX
+        );
+        assert_eq!(relay.relayed, 2);
+    }
 }
 
 #[test]
@@ -2176,7 +2254,8 @@ fn an_event_over_the_size_limit_is_not_read_and_later_ones_are() {
             r#"data: {{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"busbar-0","progress":{n}}}}}"#
         )
     };
-    let big = format!("data: {}\n\n", "x".repeat(70_000));
+    // SSE comments count toward the raw event budget but do not change its data.
+    let big = format!(":{}\n{}\n\n", "x".repeat(PROGRESS_FRAME_MAX), p(3));
     let body = format!("{}\n\n{big}{}\n\n", p(1), p(2));
     assert_eq!(progress_frames(body.as_bytes()).len(), 2);
 }
