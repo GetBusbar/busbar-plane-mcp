@@ -12,6 +12,7 @@ use super::*;
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const ACCEPT_JSON: &str = "application/json";
 const ACCEPT_STREAM: &str = "text/event-stream";
+const SESSION_REVISION: Revision = Revision::R2025_06_18;
 
 fn init(version: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -186,6 +187,55 @@ fn a_get_is_the_legacy_stream_a_sessions_held_stream_or_405() {
 }
 
 #[test]
+fn a_get_requires_an_explicit_acceptable_event_stream_media_range() {
+    for accept in [
+        "Text/Event-Stream",
+        "application/json;q=1, Text/Event-Stream; Q=0.001",
+        " text/event-stream ; q=1.000 ",
+        r#"application/example;profile="a,b;c",text/event-stream"#,
+    ] {
+        assert_eq!(
+            arrive("GET", "", Some(accept), None, None, None),
+            Arrival::OpenStream,
+            "{accept}"
+        );
+    }
+    for accept in [
+        "text/event-stream;q=0",
+        "text/*, text/event-stream;q=0.000",
+        "text/event-stream;q=1.001",
+        "text/event-stream;q=0.0001",
+        "text/event-stream;profile=example",
+        "text/event-stream;q=1;q=0",
+        "text/event-stream-example",
+        "*/*",
+        r#"application/example;profile="a, text/event-stream, b""#,
+    ] {
+        assert_eq!(
+            arrive("GET", "", Some(accept), Some(ID), None, None),
+            Arrival::NotAllowed,
+            "{accept}"
+        );
+    }
+    assert_eq!(
+        arrive(
+            "GET",
+            "",
+            [ACCEPT_JSON, ACCEPT_STREAM],
+            Some(ID),
+            None,
+            None
+        ),
+        Arrival::Session {
+            id: ID.to_owned(),
+            carriage: Carriage::Endpoint,
+            header: None,
+            then: Then::Stream,
+        }
+    );
+}
+
+#[test]
 fn a_session_is_served_on_its_own_carriage_and_revision() {
     let rec = SessionRec::new(Revision::R2025_06_18, false);
     assert_eq!(
@@ -248,19 +298,99 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
 fn a_notification_and_a_client_response_are_accepted_and_ping_is_empty() {
     let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     assert_eq!(
-        step(Some(&crate::raw::Raw::of(&note)), false),
+        step(Some(&Raw::of(&note)), false, SESSION_REVISION),
         Step::Accepted
     );
     let response = json!({"jsonrpc": "2.0", "id": 9, "result": {}});
     assert_eq!(
-        step(Some(&crate::raw::Raw::of(&response)), false),
+        step(Some(&Raw::of(&response)), false, SESSION_REVISION),
         Step::Accepted
     );
     let ping = json!({"jsonrpc": "2.0", "id": 4, "method": "ping"});
     assert_eq!(
-        step(Some(&crate::raw::Raw::of(&ping)), false),
+        step(Some(&Raw::of(&ping)), false, SESSION_REVISION),
         Step::Ping(json!(4))
     );
+}
+
+#[test]
+fn a_methodless_message_must_match_its_session_response_envelope() {
+    for (revision, legacy) in [
+        (Revision::R2024_11_05, true),
+        (Revision::R2024_11_05, false),
+        (Revision::R2025_06_18, false),
+        (Revision::R2025_11_25, false),
+    ] {
+        for message in [
+            json!({"jsonrpc":"2.0","id":"call","result":{"_meta":{},"extra":true}}),
+            json!({"jsonrpc":"2.0","id":-9,"error":{"code":-32601,"message":"Unavailable","data":null}}),
+        ] {
+            assert_eq!(
+                step(Some(&Raw::of(&message)), legacy, revision),
+                Step::Accepted
+            );
+        }
+        for (message, id) in [
+            (json!(null), None),
+            (json!({}), None),
+            (json!([{"jsonrpc":"2.0","id":1,"result":{}}]), None),
+            (json!({"jsonrpc":"1.0","id":1,"result":{}}), Some(json!(1))),
+            (
+                json!({"jsonrpc":"2.0","id":"call","params":{}}),
+                Some(json!("call")),
+            ),
+            (json!({"jsonrpc":"2.0","result":{}}), None),
+            (json!({"jsonrpc":"2.0","id":null,"result":{}}), None),
+            (json!({"jsonrpc":"2.0","id":true,"result":{}}), None),
+            (json!({"jsonrpc":"2.0","id":0.5,"result":{}}), None),
+            (
+                json!({"jsonrpc":"2.0","id":1,"result":null}),
+                Some(json!(1)),
+            ),
+            (
+                json!({"jsonrpc":"2.0","id":1,"result":{"_meta":[]}}),
+                Some(json!(1)),
+            ),
+            (
+                json!({"jsonrpc":"2.0","id":1,"result":{},"error":null}),
+                Some(json!(1)),
+            ),
+            (
+                json!({"jsonrpc":"2.0","id":1,"error":"Unavailable"}),
+                Some(json!(1)),
+            ),
+            (
+                json!({"jsonrpc":"2.0","id":1,"error":{"code":1.5,"message":"Unavailable"}}),
+                Some(json!(1)),
+            ),
+            (
+                json!({"jsonrpc":"2.0","id":1,"error":{"code":1}}),
+                Some(json!(1)),
+            ),
+        ] {
+            let Step::Refuse(refusal) = step(Some(&Raw::of(&message)), legacy, revision) else {
+                panic!("accepted malformed message {message} at {revision:?}");
+            };
+            assert_eq!(refusal.status, STATUS_BAD_REQUEST, "{message}");
+            assert_eq!(
+                refusal.code,
+                crate::codec::CODE_INVALID_REQUEST,
+                "{message}"
+            );
+            assert_eq!(refusal.id, id.as_ref().map(Raw::of), "{message}");
+        }
+
+        let idless_error =
+            Raw::of(&json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Invalid JSON"}}));
+        let step = step(Some(&idless_error), legacy, revision);
+        if revision == Revision::R2025_11_25 {
+            assert_eq!(step, Step::Accepted);
+        } else {
+            assert!(
+                matches!(step, Step::Refuse(r) if r.code == crate::codec::CODE_INVALID_REQUEST)
+            );
+        }
+    }
 }
 
 #[test]
@@ -288,7 +418,7 @@ fn only_well_formed_roots_notifications_move_the_epoch() {
             } else {
                 Step::Accepted
             };
-            assert_eq!(step(Some(&notice), legacy), want);
+            assert_eq!(step(Some(&notice), legacy, SESSION_REVISION), want);
         }
         assert_eq!(
             decide(Some(&notice), |_| None),
@@ -305,7 +435,10 @@ fn only_well_formed_roots_notifications_move_the_epoch() {
     ] {
         let invalid = Raw::of(&invalid);
         for legacy in [false, true] {
-            assert!(matches!(step(Some(&invalid), legacy), Step::Refuse(_)));
+            assert!(matches!(
+                step(Some(&invalid), legacy, SESSION_REVISION),
+                Step::Refuse(_)
+            ));
         }
         assert!(matches!(
             decide(Some(&invalid), |_| None),
@@ -316,7 +449,7 @@ fn only_well_formed_roots_notifications_move_the_epoch() {
 
 #[test]
 fn a_dispatched_message_is_raised_into_the_stateless_shape() {
-    let Step::Dispatch(raised) = step(Some(&crate::raw::Raw::of(&list())), false) else {
+    let Step::Dispatch(raised) = step(Some(&Raw::of(&list())), false, SESSION_REVISION) else {
         panic!("tools/list is dispatched");
     };
     assert_eq!(
@@ -339,23 +472,29 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
 fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize_is_the_handshake()
 {
     let discover = json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover"});
-    let Step::Refuse(refusal) = step(Some(&crate::raw::Raw::of(&discover)), false) else {
+    let Step::Refuse(refusal) = step(Some(&Raw::of(&discover)), false, SESSION_REVISION) else {
         panic!("not a session method");
     };
     assert_eq!(refusal.code, crate::codec::CODE_METHOD_NOT_FOUND);
     // initialize inside an endpoint session is not the handshake again.
     assert!(matches!(
-        step(Some(&crate::raw::Raw::of(&init("2025-06-18"))), false),
+        step(Some(&Raw::of(&init("2025-06-18"))), false, SESSION_REVISION),
         Step::Refuse(_)
     ));
     assert_eq!(
-        step(Some(&crate::raw::Raw::of(&init("2024-11-05"))), true),
+        step(
+            Some(&Raw::of(&init("2024-11-05"))),
+            true,
+            Revision::R2024_11_05
+        ),
         Step::Initialize {
             id: json!(1),
             caps: Some(Raw::empty_object())
         }
     );
-    assert!(matches!(step(None, false), Step::Refuse(r) if r.status == STATUS_BAD_REQUEST));
+    assert!(
+        matches!(step(None, false, SESSION_REVISION), Step::Refuse(r) if r.status == STATUS_BAD_REQUEST)
+    );
 }
 
 #[test]
@@ -520,7 +659,8 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         initialize["params"]["capabilities"] = offered.clone();
         let legacy = carriage == Carriage::Address;
         let caps = if legacy {
-            let Step::Initialize { caps, .. } = step(Some(&Raw::of(&initialize)), legacy) else {
+            let Step::Initialize { caps, .. } = step(Some(&Raw::of(&initialize)), legacy, revision)
+            else {
                 panic!("legacy initialize is a handshake");
             };
             caps
@@ -549,7 +689,7 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         assert_eq!(scope.effective(&cfg), accepted);
         assert!(!scope.effective(&AppsCfg::default()).enabled());
 
-        let Step::Dispatch(mut raised) = step(Some(&Raw::of(&list())), legacy) else {
+        let Step::Dispatch(mut raised) = step(Some(&Raw::of(&list())), legacy, revision) else {
             panic!("dispatch");
         };
         with_session_caps(&mut raised, rec.caps.as_ref().unwrap());

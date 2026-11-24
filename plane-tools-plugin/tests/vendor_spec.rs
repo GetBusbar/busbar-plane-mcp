@@ -2216,6 +2216,42 @@ fn vendor_spec_m4_initialize_is_answered_with_a_revision_the_plane_supports() {
     conforms(latest, "InitializeResult", &answer, &["result"]);
 }
 
+#[test]
+fn vendor_spec_m4_an_endpoint_session_rejects_invalid_methodless_posts() {
+    let mut core = Core::new();
+    let node = core.node();
+    let initialized = initialize_with_caps(&mut core, &node, APPS_SESSION_REVISION, json!({}));
+    let session = initialized
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
+        .map(|(_, value)| std::str::from_utf8(value).expect("a session id"))
+        .expect("initialize opens an HTTP session");
+    let post = |core: &mut Core, body| app_post(core, &node, session, 0, body).end(core);
+    for message in [
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":9,"result":{}}),
+        json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Invalid JSON"}}),
+    ] {
+        let answer = post(&mut core, message);
+        assert_eq!(answer.status, Some(202));
+        assert!(answer.body.is_empty());
+    }
+    for (message, id) in [
+        (json!([]), json!(null)),
+        (
+            json!({"jsonrpc":"2.0","id":"lost-method","params":{}}),
+            json!("lost-method"),
+        ),
+    ] {
+        let answer = post(&mut core, message);
+        assert_eq!(answer.status, Some(400));
+        let error = answer.json();
+        assert_eq!(error["error"]["code"], json!(-32600));
+        assert_eq!(error["id"], id);
+    }
+}
+
 // ---- M8: the stdio child link ----
 
 /// A child's link carries newline-delimited JSON-RPC: one message per line, none with an embedded newline.
