@@ -252,8 +252,17 @@ fn runner_transition(local: &Task, status: Status, callback_ms: u64) -> State {
     )
 }
 
-/// Each bounded lookup covers only the records needed by this generation.
-fn task_read_keys(id: &str, state: State) -> std::collections::VecDeque<(String, bool)> {
+/// Only get exposes the terminal document; other verbs need its state and metadata.
+fn needs_result(verb: Option<Verb>, state: State) -> bool {
+    verb == Some(Verb::Get) && state.status.is_terminal() && state.chunks > 0
+}
+
+/// Each bounded lookup covers only the records needed by this generation and verb.
+fn task_read_keys(
+    id: &str,
+    state: State,
+    verb: Option<Verb>,
+) -> std::collections::VecDeque<(String, bool)> {
     let base = crate::cold::owned!("task/{id}");
     let mut keys = std::collections::VecDeque::from([
         (crate::cold::owned!("{base}/meta"), false),
@@ -269,7 +278,7 @@ fn task_read_keys(id: &str, state: State) -> std::collections::VecDeque<(String,
     if state.status == Status::InputRequired {
         keys.push_back((crate::cold::owned!("{base}/q/{}/", state.gen), true));
     }
-    if state.status.is_terminal() && state.chunks > 0 {
+    if needs_result(verb, state) {
         keys.push_back((crate::cold::owned!("{base}/result"), false));
     }
     keys
@@ -463,7 +472,7 @@ impl Mcp {
                 let rpc_id = t.rpc_id.clone();
                 return s.refuse(out, &call::task_verb(&rpc_id, s.params.as_ref()));
             };
-            t.reads = task_read_keys(&t.id, state);
+            t.reads = task_read_keys(&t.id, state, t.verb);
             t.read_state = Some(bytes);
         }
         if let Some((key, prefix)) = t.reads.pop_front() {
@@ -478,7 +487,7 @@ impl Mcp {
         if !t.result_loaded {
             t.result_loaded = true;
             let state = t.read_state.as_deref().and_then(State::read);
-            if state.is_some_and(|state| state.status.is_terminal() && state.chunks > 0) {
+            if state.is_some_and(|state| needs_result(t.verb, state)) {
                 let pointer_key = crate::cold::owned!("task/{}/result", t.id);
                 let pointer = t
                     .hits
@@ -577,12 +586,10 @@ impl Mcp {
                     Update::Refused(words) => s.refuse(out, &invalid(&rpc_id, words)),
                     Update::Commit { next } => {
                         let relay = task.park.as_ref().is_some_and(|p| p.relay.is_some());
-                        let answers = task.answered(false, &responses);
-                        let relayed = task.answered(true, &responses);
                         let (answers, relayed) = if relay {
-                            (task.answers(), relayed)
+                            (task.answers(), task.answered(true, &responses))
                         } else {
-                            (answers, task.relay_answers())
+                            (task.answered(false, &responses), task.relay_answers())
                         };
                         let state = task.state.moved(Status::InputRequired, now);
                         let local = Box::new(task.moved(state, None));
