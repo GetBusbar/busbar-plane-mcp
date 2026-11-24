@@ -443,6 +443,8 @@ struct Up {
     exchange: u32,
     method: String,
     path: String,
+    /// The scope its credential is asked for (`UP_SCOPE`), when the plane stated one.
+    scope: Option<String>,
     body: Vec<u8>,
 }
 
@@ -555,6 +557,7 @@ impl Told {
             }),
             PlaneOut::UpMethod(method) => self.current().method = String::from(method),
             PlaneOut::UpPath(path) => self.current().path = String::from(path),
+            PlaneOut::UpScope(scope) => self.current().scope = Some(String::from(scope)),
             PlaneOut::UpBody(bytes) => self.current().body.extend_from_slice(bytes),
             _ => {}
         }
@@ -2519,6 +2522,28 @@ fn linked_call(
     node: &Arc<dyn PlanePort>,
     verify_over_link: bool,
 ) -> (Flight, u32) {
+    let mut flight = refused_twice(core, node, verify_over_link);
+    let link = flight
+        .told
+        .channel
+        .expect("a refused initialize holds the event stream");
+    assert_eq!(flight.told.channel_framing, p::CH_FRAME_SSE);
+    assert!(
+        flight
+            .told
+            .channel_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("busbar-2024-11-05:")),
+        "a key of the link's own: {:?}",
+        flight.told.channel_key
+    );
+    flight.attach(core, 1);
+    (flight, link)
+}
+
+/// The call to `fs` (or, `verify_over_link`, the look before it) refused by the member on the stateless
+/// revision and on `initialize` (405 both): the point at which the ladder turns to the `2024-11-05` link.
+fn refused_twice(core: &mut Core, node: &Arc<dyn PlanePort>, verify_over_link: bool) -> Flight {
     let body = stateless(
         "tools/call",
         7,
@@ -2550,22 +2575,60 @@ fn linked_call(
         before,
         "a refused initialize opens the event stream as a channel, not as an exchange"
     );
-    let link = flight
-        .told
-        .channel
-        .expect("a refused initialize holds the event stream");
-    assert_eq!(flight.told.channel_framing, p::CH_FRAME_SSE);
-    assert!(
-        flight
-            .told
-            .channel_key
-            .as_deref()
-            .is_some_and(|key| key.starts_with("busbar-2024-11-05:")),
-        "a key of the link's own: {:?}",
-        flight.told.channel_key
-    );
-    flight.attach(core, 1);
-    (flight, link)
+    flight
+}
+
+/// [`config`] with `fs` bound to the token exchange (`exchanges_token`, a per-caller binding): every request to
+/// it states the scope its credential is asked for (`UP_SCOPE`).
+fn scoped_config() -> Vec<u8> {
+    let mut doc = json::parse(&config()).expect("the configuration is JSON");
+    doc["servers"]["fs"]["exchanges_token"] = json!(true);
+    json::to_vec(&doc).expect("the configuration is written")
+}
+
+/// A call (or the look before it) whose credential is asked for a per-caller scope never has the member's
+/// `2024-11-05` event stream held for it: core's held CHANNEL head carries no `UP_SCOPE`, so the GET would reach
+/// the member under a credential the call was not asked under. Every exchange that went out carried the scope;
+/// no channel is asked for; the caller is refused, naming why. (Without a scope the GET and
+/// the POSTs ride the one shared credential: [`vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_stream_names`].)
+#[test]
+fn vendor_spec_m7_a_scoped_call_never_holds_an_unscoped_2024_11_05_stream() {
+    for verify_over_link in [false, true] {
+        let mut core = Core::new();
+        core.config = scoped_config();
+        let node = core.node();
+        let mut flight = refused_twice(&mut core, &node, verify_over_link);
+        assert!(
+            !flight.told.ups.is_empty()
+                && flight.told.ups.iter().all(|up| up
+                    .scope
+                    .as_deref()
+                    .is_some_and(|scope| scope.split(' ').any(|s| s == "fs_read_file"))),
+            "verify_over_link={verify_over_link}: every exchange carries the call's scope: {:?}",
+            flight
+                .told
+                .ups
+                .iter()
+                .map(|up| (up.exchange, up.scope.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            flight.told.channel, None,
+            "verify_over_link={verify_over_link}: no unscoped GET is held"
+        );
+        assert_eq!(
+            flight.told.status,
+            Some(502),
+            "verify_over_link={verify_over_link}: {}",
+            String::from_utf8_lossy(&flight.told.body)
+        );
+        assert!(
+            String::from_utf8_lossy(&flight.told.body).contains("per-caller credential scope"),
+            "verify_over_link={verify_over_link}: the refusal names why: {}",
+            String::from_utf8_lossy(&flight.told.body)
+        );
+        flight.end(&mut core);
+    }
 }
 
 /// One event core's SSE framing hands the plane: a `message` event's data alone, any other as
