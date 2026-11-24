@@ -4,7 +4,7 @@
 //! THE OPERATOR TRUST VERBS, PURE: what `connect`, `changes` and `health` read and write, and how a
 //! quarantined tool is hidden. The plane keeps no state of its own between requests: the kernel's trust
 //! book holds the approvals, every verdict and the last sighting, and answers `TRUST(TRUST_STATE)`; a
-//! listing fetched from a member is [`listing_sighting`], and what the trust book is told is
+//! listing fetched from a member is read by [`Pages::take`], and what the trust book is told is
 //! [`sight_catalogue`]. The `Plane` impl (`session`) drives these between its intents.
 
 use std::collections::BTreeSet;
@@ -165,9 +165,17 @@ impl<'a> StateRead<'a> {
         }
     }
 
-    /// The last contact, as far as the trust book remembers it: nothing sighted is `Never`. The trust book does
-    /// not remember a failed contact: that is [`Self::sighting_after`]'s record.
+    /// A sighted empty catalogue has a digest even though it has no current item rows.
+    /// Older hosts may return only the individual items.
     pub(crate) fn sighting(&self) -> Sighting<SightedIndex<'a>> {
+        let catalog = Records::new(self.tail)
+            .flatten()
+            .find(|record| record.tag == tag::TR_CATALOG && record.body.len() == 32);
+        if catalog
+            .is_some_and(|record| record.body == trust::catalogue_digest(&Observation::default()))
+        {
+            return Sighting::Seen(SightedIndex::default());
+        }
         let sighted = self.sighted();
         if sighted.0.is_empty() {
             Sighting::Never
@@ -231,56 +239,6 @@ pub(crate) fn read_state(bytes: &[u8], check: u32) -> Option<(u32, &[u8])> {
         }
     }
     None
-}
-
-/// A member's `tools/list` answer, as the sighting it is: the observation, or the reason there is none.
-pub(crate) fn listing_sighting(
-    status: u32,
-    raw: &[u8],
-    sse: bool,
-    sent_id: &impl serde::Serialize,
-) -> Sighting {
-    if (300..400).contains(&status) {
-        return Sighting::Failed(crate::cold::owned!(
-            "the upstream answered HTTP {status}, a redirect; busbar never follows one, and nothing \
-             it carried is read"
-        ));
-    }
-    let body = crate::call::answer_body(raw, sse, sent_id);
-    match parse_response_id(&body, sent_id) {
-        RpcOutcome::Result(_) if !(200..300).contains(&status) => {
-            Sighting::Failed(crate::cold::owned!(
-                "the upstream returned HTTP {status} for `tools/list`"
-            ))
-        }
-        RpcOutcome::Result(value)
-            if member(value.as_bytes(), "nextCursor").is_some_and(|c| c != b"null") =>
-        {
-            Sighting::Failed(crate::cold::owned!(
-                "the tool list is paginated (it names a nextCursor); this build reads one page, and a first page is not the whole catalogue"
-            ))
-        }
-        RpcOutcome::Result(value) => match trust::observe(&value) {
-            Ok(observation) => Sighting::Seen(observation),
-            Err(reason) => Sighting::Failed(reason),
-        },
-        RpcOutcome::Error { code, message } => Sighting::Failed(crate::cold::owned!(
-            "the upstream answered JSON-RPC error {code}: {message}"
-        )),
-        RpcOutcome::InputRequired { kind } => Sighting::Failed(crate::cold::owned!(
-            "the upstream answered `tools/list` with an input-required result asking for `{}`; a \
-             tool list is not a dispatch and busbar has no round to meter that ask against, so it \
-             is refused here",
-            kind.key()
-        )),
-        RpcOutcome::Malformed(reason) => Sighting::Failed(crate::cold::owned!(
-            "the upstream returned HTTP {status} and a body that is not a JSON-RPC response: {reason}"
-        )),
-        RpcOutcome::Uncorrelated(reason) => Sighting::Failed(crate::cold::owned!(
-            "the upstream returned HTTP {status} and a JSON-RPC response busbar cannot correlate to \
-             this refresh: {reason}"
-        )),
-    }
 }
 
 /// The whole listing's hash a sighting tells the trust book; `None` unless every tool's digest is
@@ -365,7 +323,7 @@ impl Pages {
 
     /// THE NEXT PAGE's answer (`sent_id` the id it was asked under): its tools are gathered and either the next
     /// page is asked for or the whole listing is the sighting. A non-2xx status or an answer that is
-    /// not a tool list fails the listing in [`listing_sighting`]'s words.
+    /// not a tool list fails the listing without exposing the member's diagnostic text.
     pub(crate) fn take(
         &mut self,
         status: u32,
@@ -373,12 +331,24 @@ impl Pages {
         sse: bool,
         sent_id: &impl serde::Serialize,
     ) -> Page {
-        if !(200..300).contains(&status) {
-            return Page::Done(listing_sighting(status, raw, sse, sent_id));
+        if (300..400).contains(&status) {
+            return Page::Done(Sighting::Failed(crate::cold::owned!(
+                "the upstream answered HTTP {status}, a redirect; busbar never follows one"
+            )));
         }
         let body = crate::call::answer_body(raw, sse, sent_id);
-        let RpcOutcome::Result(value) = parse_response_id(&body, sent_id) else {
-            return Page::Done(listing_sighting(status, raw, sse, sent_id));
+        let value = match parse_response_id(&body, sent_id) {
+            RpcOutcome::Result(value) if (200..300).contains(&status) => value,
+            response => {
+                let reason = match response {
+                    RpcOutcome::Result(_) => crate::cold::owned!("the upstream returned HTTP {status} for `tools/list`"),
+                    RpcOutcome::Error { code, .. } => crate::cold::owned!("the upstream returned HTTP {status} and JSON-RPC error {code} for `tools/list`"),
+                    RpcOutcome::InputRequired { .. } => crate::cold::text("the upstream requested input for `tools/list`, which does not accept an input round"),
+                    RpcOutcome::Malformed(_) => crate::cold::owned!("the upstream returned HTTP {status} and a body that is not a JSON-RPC response"),
+                    RpcOutcome::Uncorrelated(_) => crate::cold::owned!("the upstream returned HTTP {status} and a JSON-RPC response busbar cannot correlate to this refresh"),
+                };
+                return Page::Done(Sighting::Failed(reason));
+            }
         };
         self.pages = self.pages.saturating_add(1);
         let value = value.as_bytes();
@@ -421,7 +391,7 @@ impl Pages {
         self.listed_bytes = bytes;
         let cursor = member(value, "nextCursor");
         match cursor.map(|cursor| (text(cursor), cursor == b"null")) {
-            Some((Some(cursor), _)) if !cursor.is_empty() => {
+            Some((Some(cursor), _)) => {
                 if self.pages >= MAX_LISTING_PAGES {
                     Page::Done(Sighting::Failed(crate::cold::owned!(
                         "the tool list is paginated past {MAX_LISTING_PAGES} pages; busbar reads at most that many, and a part of a catalogue is not the catalogue"
@@ -435,7 +405,7 @@ impl Pages {
                 Page::Done(Sighting::Seen(std::mem::take(&mut self.observation)))
             }
             Some(_) => Page::Done(Sighting::Failed(crate::cold::owned!(
-                "the tool list names a nextCursor that is not a non-empty string"
+                "the tool list names a nextCursor that is not a string"
             ))),
         }
     }
