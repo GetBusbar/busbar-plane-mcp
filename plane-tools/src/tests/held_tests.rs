@@ -1,203 +1,125 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A session's held stream: it says an update of a subscribed uri the caller may read, only that, says it is
-//! alive when quiet, ends when its permission lapses, and registers for each uri the
-//! session subscribes to as it subscribes.
+//! Retention, source custody and release of a held session stream.
 
 use std::sync::Arc;
 
-use busbar_contract::json::json;
-
 use super::*;
 use crate::stream_quota::Streams;
-use crate::subscribe::KEEPALIVE_NS;
 
-fn held() -> Held {
-    let streams = Arc::new(Streams::default());
-    Held::new(streams.hold("alice").expect("a place"), 0)
+const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+fn stream() -> Held {
+    Held::new(
+        Arc::new(Streams::default()).hold("alice").unwrap(),
+        0,
+        NONCE.into(),
+    )
 }
 
-fn watchable() -> BTreeMap<String, Option<String>> {
-    BTreeMap::from([
-        ("file:///a".to_owned(), Some("fs".to_owned())),
-        ("file:///b".to_owned(), Some("fs".to_owned())),
-        ("file:///both".to_owned(), None),
-    ])
-}
-
-fn subs(uris: &[&str]) -> Vec<String> {
-    uris.iter().map(|u| (*u).to_owned()).collect()
+fn visible(server: Option<&str>) -> BTreeMap<String, Option<String>> {
+    BTreeMap::from([("file:///a".into(), server.map(str::to_owned))])
 }
 
 #[test]
-fn an_update_of_a_subscribed_uri_is_said_and_one_of_another_is_not() {
-    let mut stream = held();
+fn only_the_immutable_route_can_supply_a_pending_update() {
+    let mut stream = stream();
+    let subs = ["file:///a".into(), "file:///b".into()];
+    let grants = visible(Some("fs"));
     stream.hear("file:///a");
+    assert_eq!(stream.pending(), None);
+    assert_eq!(
+        stream.register(&subs, &grants).as_deref(),
+        Some("fs\nfile:///a")
+    );
     stream.hear("file:///b");
-    let tick = stream.step(1, &subs(&["file:///a"]), &watchable(), &Standing::Live);
-    assert_eq!(tick.frames.len(), 1);
-    assert_eq!(tick.frames[0]["method"], "notifications/resources/updated");
-    assert_eq!(tick.frames[0]["params"], json!({"uri": "file:///a"}));
-    assert!(!tick.end);
-}
-
-#[test]
-fn an_update_of_a_uri_two_servers_publish_or_one_unreadable_is_never_said() {
-    let mut stream = held();
-    stream.hear("file:///both");
-    stream.hear("file:///secret");
-    let tick = stream.step(
-        1,
-        &subs(&["file:///both", "file:///secret"]),
-        &watchable(),
-        &Standing::Live,
-    );
-    assert!(tick.frames.is_empty());
-    assert!(tick.register.is_empty(), "no key to listen under either");
-}
-
-#[test]
-fn the_stream_registers_once_for_each_uri_as_it_is_subscribed() {
-    let mut stream = held();
-    let first = stream.step(1, &subs(&["file:///a"]), &watchable(), &Standing::Live);
-    assert_eq!(first.register, vec!["fs\nfile:///a".to_owned()]);
-    let later = stream.step(
-        2,
-        &subs(&["file:///a", "file:///b"]),
-        &watchable(),
-        &Standing::Live,
-    );
-    assert_eq!(later.register, vec!["fs\nfile:///b".to_owned()]);
-}
-
-#[test]
-fn a_quiet_stream_says_it_is_alive_and_an_active_one_does_not() {
-    let mut stream = held();
-    assert!(!stream.step(1, &[], &watchable(), &Standing::Live).keepalive);
-    assert!(
-        stream
-            .step(KEEPALIVE_NS + 1, &[], &watchable(), &Standing::Live)
-            .keepalive
-    );
+    assert_eq!(stream.pending(), None);
     stream.hear("file:///a");
-    let tick = stream.step(
-        KEEPALIVE_NS * 2 + 2,
-        &subs(&["file:///a"]),
-        &watchable(),
-        &Standing::Live,
-    );
-    assert!(!tick.keepalive, "a frame is its own sign of life");
+    stream.hear("file:///a");
+    let update = stream.pending().unwrap();
+    assert_eq!(stream.pending(), None);
+    assert!(update.allowed(&subs, &grants));
+    assert!(!update.allowed(&[], &grants));
+    assert!(!update.allowed(&subs, &visible(Some("other"))));
+    assert!(!update.allowed(&subs, &visible(None)));
+    assert!(!update.allowed(&subs, &BTreeMap::new()));
+    assert!(Resource::new("fs\nsub", "uri").is_none());
+    assert!(Resource::new("fs", "sub\nuri").is_none());
+    assert!(Resource::new("fs", &"x".repeat(126)).is_none());
 }
 
 #[test]
-fn a_lapsed_permission_ends_the_stream() {
-    let mut stream = held();
-    let lapsed = Standing::Lapsed {
-        message: "gone".to_owned(),
-        reason: "identity_not_live".to_owned(),
-    };
-    assert!(stream.step(1, &[], &watchable(), &lapsed).end);
+fn quiet_ticks_and_grant_lapse() {
+    let mut stream = stream();
+    assert!(!stream.keepalive_due(1));
+    assert!(stream.keepalive_due(KEEPALIVE_NS));
+    stream.wrote(KEEPALIVE_NS);
+    assert!(!stream.keepalive_due(KEEPALIVE_NS + 1));
+    assert_eq!(stream.standing("alice", &BTreeMap::new()), Standing::Live);
+    let grants = BTreeMap::from([("mcp_server", BTreeMap::from([("fs".to_owned(), true)]))]);
+    assert_eq!(stream.standing("alice", &grants), Standing::Live);
+    assert!(matches!(
+        stream.standing("alice", &BTreeMap::new()),
+        Standing::Lapsed { .. }
+    ));
 }
 
 #[test]
-fn a_principal_that_held_grants_and_holds_none_has_lapsed() {
-    let mut stream = held();
-    let live = BTreeMap::from([("mcp_tool", BTreeMap::from([("fs".to_owned(), true)]))]);
-    stream.note_grants(&live);
-    assert_eq!(stream.standing("alice", &live), Standing::Live);
-    let none = BTreeMap::from([("mcp_tool", BTreeMap::from([("fs".to_owned(), false)]))]);
-    let Standing::Lapsed { reason, .. } = stream.standing("alice", &none) else {
-        panic!("a principal with no grants left is not live");
-    };
-    assert_eq!(reason, "identity_not_live");
-    // A principal that never held one is not judged lapsed by an empty answer.
-    let never = held();
-    assert_eq!(never.standing("alice", &none), Standing::Live);
-}
-
-#[test]
-fn held_announcements_are_bounded_and_deduplicated() {
-    let mut stream = held();
-    for n in 0..(MAX_PENDING_UPDATES + 10) {
-        stream.hear(&format!("file:///{n}"));
-        stream.hear(&format!("file:///{n}"));
+fn each_writer_prunes_only_its_own_window_and_never_wraps() {
+    let mut stream = stream();
+    for n in 1..=64 {
+        assert_eq!(stream.stamp(), Some((n, None)));
     }
-    assert_eq!(stream.updates.len(), MAX_PENDING_UPDATES);
+    assert_eq!(stream.stamp(), Some((65, Some(1))));
+    stream.next_event = Some(u64::MAX);
+    assert_eq!(stream.stamp(), Some((u64::MAX, Some(u64::MAX - 64))));
+    assert_eq!(stream.stamp(), None);
 }
 
-/// A held stream's events carry ids (`<nonce>-<n>`, numbered from 1, or from the event after the last a
-/// reconnecting client saw), and the 65th event makes the first give way from the replay records.
 #[test]
-fn a_held_streams_events_are_numbered_and_the_oldest_gives_way() {
-    let mut stream = held().numbered("ab12".to_owned(), 1);
-    assert_eq!(stream.nonce(), "ab12");
-    assert_eq!(stream.stamp(), (1, None));
-    for n in 2..=REPLAY_MAX {
-        assert_eq!(stream.stamp(), (n, None));
-    }
-    assert_eq!(stream.stamp(), (REPLAY_MAX + 1, Some(1)));
-    let mut resumed = held().numbered("ab12".to_owned(), 8);
+fn only_complete_modern_ids_select_a_retained_stream() {
     assert_eq!(
-        resumed.stamp().0,
-        8,
-        "a resumed stream numbers on after the last event seen"
+        parse_event_id(&format!(" {NONCE}-7 ")),
+        Some((NONCE.into(), 7))
     );
-    assert_eq!(held().nonce(), "", "a stream not numbered carries no ids");
-}
-
-/// An event is written with its id ahead of its data, and kept under a key ordered by its number.
-#[test]
-fn an_event_carries_its_id_and_is_kept_under_an_ordered_key() {
-    let frame = json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "file:///a"}});
-    let event = String::from_utf8(event_bytes(&frame, "ab12", 7)).unwrap();
-    assert!(event.starts_with("id: ab12-7\nevent: message\ndata: {"));
-    assert!(event.ends_with("\n\n"));
     assert_eq!(
-        event_key("s1", "ab12", 7),
-        "sev/s1/ab12/00000000000000000007"
+        parse_event_id(&format!("{NONCE}-{}", u64::MAX)),
+        Some((NONCE.into(), u64::MAX))
     );
-    assert!(event_key("s1", "ab12", 7) < event_key("s1", "ab12", 10));
-    assert!(event_key("s1", "ab12", 7).starts_with(&replay_prefix("s1", "ab12")));
-}
-
-/// Only an id this plane wrote names a stream: anything else replays nothing.
-#[test]
-fn a_last_event_id_names_a_stream_only_when_this_plane_wrote_it() {
-    assert_eq!(parse_event_id("ab12-7"), Some(("ab12".to_owned(), 7)));
-    assert_eq!(parse_event_id(" ab12-7 "), Some(("ab12".to_owned(), 7)));
-    for foreign in [
+    for id in [
         "",
-        "7",
-        "ab12-",
-        "-7",
-        "AB12-7",
-        "ab12-x",
-        "../x-1",
-        "ab12-7-",
-        &format!("{}-1", "a".repeat(33)),
+        "1234-1",
+        "../-1",
+        &format!("{NONCE}-0"),
+        &format!("{NONCE}-7-"),
+        &format!("{NONCE}-18446744073709551616"),
     ] {
-        assert_eq!(parse_event_id(foreign), None, "{foreign:?}");
+        assert_eq!(parse_event_id(id), None);
     }
 }
 
-/// A reconnection is replayed every kept event after the last it saw, in order, and nothing of another
-/// stream or session.
 #[test]
-fn a_reconnection_is_replayed_what_followed_its_last_event_in_order() {
-    let prefix = replay_prefix("s1", "ab12");
-    let k = |n: u64| event_key("s1", "ab12", n).into_bytes();
-    let other = event_key("s1", "ffff", 9).into_bytes();
-    let elsewhere = event_key("s2", "ab12", 9).into_bytes();
-    let (k5, k6, k9, k7) = (k(5), k(6), k(9), k(7));
-    let hits: Vec<(&[u8], &[u8])> = vec![
-        (&k9, b"nine"),
-        (&k5, b"five"),
-        (&other, b"other"),
-        (&k7, b"seven"),
-        (&elsewhere, b"elsewhere"),
-        (&k6, b"six"),
-    ];
-    let replay = replayed(hits, &prefix, 6);
-    assert_eq!(replay, vec![b"seven".to_vec(), b"nine".to_vec()]);
+fn replay_is_sorted_bounded_and_decodes_only_scoped_versioned_rows() {
+    let prefix = replay_prefix("s1", NONCE);
+    let key = |n| event_key("s1", NONCE, n);
+    let source = Resource::new("fs", "file:///a").unwrap();
+    let value = source.encode();
+    let mut rows: Vec<_> = (4..=100).rev().map(|n| (key(n), value.clone())).collect();
+    rows.extend([
+        (key(1), value.clone()),
+        (key(2), source.event_bytes(Some((NONCE, 2)))),
+        (key(3), b"\x01fs\nuri\nmore".to_vec()),
+        (event_key("s2", NONCE, 3), value.clone()),
+        (format!("{prefix}3"), value.clone()),
+        (event_key("s1", "foreign", 3), value),
+    ]);
+    let hits = || rows.iter().map(|(k, v)| (k.as_bytes(), v.as_slice()));
+    let replay = replayed(hits(), &prefix, 1);
+    assert_eq!(
+        replay.keys().copied().collect::<Vec<_>>(),
+        (4..68).collect::<Vec<_>>()
+    );
+    assert_eq!(replay[&4], source);
+    assert!(replayed(hits(), &prefix, u64::MAX).is_empty());
 }

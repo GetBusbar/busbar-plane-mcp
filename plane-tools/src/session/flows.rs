@@ -161,6 +161,15 @@ impl Ses {
     }
 }
 
+/// Extend the lifetime of an admitted session only while its exact row still exists.
+pub(super) fn renew_session(scratch: &mut Vec<u8>, out: &mut Out<'_>, id: &str, expected: &[u8]) {
+    let _ = crate::commit_writer::with_writer(scratch, |writer| {
+        writer.pred_equals(format_args!("ses/{id}"), expected)?;
+        writer.put(format_args!("ses/{id}"), expected, sessions::SESSION_TTL_S)?;
+        writer.finish(out, LEGACY_TOUCH_CHECK)
+    });
+}
+
 impl Call {
     /// Append a best-effort renewal after the complete local result or FORWARD is in the reply.
     pub(crate) fn touch_legacy(&mut self, out: &mut Out<'_>) {
@@ -170,12 +179,7 @@ impl Call {
         let Some(expected) = ses.legacy_touch.take() else {
             return;
         };
-        let id = &ses.id;
-        let _ = crate::commit_writer::with_writer(&mut self.scratch, |writer| {
-            writer.pred_equals(format_args!("ses/{id}"), &expected)?;
-            writer.put(format_args!("ses/{id}"), &expected, sessions::SESSION_TTL_S)?;
-            writer.finish(out, LEGACY_TOUCH_CHECK)
-        });
+        renew_session(&mut self.scratch, out, &ses.id, &expected);
     }
 
     /// Answer this request itself, whatever its session says (a refusal of the session, a notice).
@@ -563,12 +567,17 @@ impl Mcp {
                 Ok(())
             }
             Then::Message => self.session_message(h, s, rec, expected, revision, out),
-            Then::Stream => self.stream_open(h, s, &id, &rec, out),
+            Then::Stream => self.stream_open(h, s, &id, revision, out),
         }
     }
 
     /// A session that cannot serve this request answers it plainly (never through the session's shape).
-    fn session_refused(&self, s: &mut Call, status: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(super) fn session_refused(
+        &self,
+        s: &mut Call,
+        status: u32,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
         let refusal = session_refusal(status, s.message_id());
         s.direct(out, status, &refusal.body())
     }

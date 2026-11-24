@@ -2695,6 +2695,10 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // A held stream owns its retention receipt and any coalesced core answers.
+        if s.hold.is_some() {
+            return self.stream_piece(h, s, flags, bytes, out);
+        }
         let mut committed = None;
         if flags & plane::P_COMMITTED != 0 {
             let batch = read_committed(bytes);
@@ -2747,9 +2751,8 @@ impl Mcp {
             s.close_apps();
             return Ok(());
         }
-        // A held stream, an HTTP subscription or a line subscription's watcher: its own timer, announcements
-        // and re-asked grants.
-        if s.hold.is_some() || s.listen.is_some() || s.watch.is_some() {
+        // HTTP and line subscriptions handle their own timer, announcements and re-asked grants.
+        if s.listen.is_some() || s.watch.is_some() {
             streams::absorb(s, bytes);
             if flags & plane::P_ENTITLE != 0 {
                 s.waiting &= !wait::ENTITLE;
@@ -2759,10 +2762,8 @@ impl Mcp {
             }
             return if s.listen.is_some() {
                 self.listen_piece(h, s, flags, bytes, out)
-            } else if s.watch.is_some() {
-                self.watch_piece(h, s, flags, out)
             } else {
-                self.stream_piece(h, s, flags, bytes, out)
+                self.watch_piece(h, s, flags, out)
             };
         }
         if s.stage == Stage::Session {
