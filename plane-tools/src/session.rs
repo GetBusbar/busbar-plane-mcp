@@ -820,7 +820,7 @@ impl Call {
     pub(crate) fn ask_grant(
         &mut self,
         out: &mut Out<'_>,
-        kind: &str,
+        kind: &'static str,
         name: &str,
     ) -> Result<(), Fail> {
         self.ask_grant_at(out, kind, name, 0)
@@ -828,8 +828,8 @@ impl Call {
 
     fn ask_grant_at(
         &mut self,
-        out: &mut Out<'_>,
-        kind: &str,
+        out: &mut impl Writer,
+        kind: &'static str,
         name: &str,
         start: u32,
     ) -> Result<(), Fail> {
@@ -841,14 +841,16 @@ impl Call {
             return Ok(());
         }
         let grant = crate::cold::owned!("{kind}:{name}");
-        if self.grants.contains(&grant) {
-            return Ok(());
-        }
         let check = u32::try_from(self.grants.len())
             .ok()
             .and_then(|i| start.checked_add(i))
             .ok_or_else(Fail::unsupported)?;
         wire::entitle(out, check, &grant)?;
+        // A pending grant is denied until its numbered answer explicitly allows it.
+        std::sync::Arc::make_mut(&mut self.entitled)
+            .entry(kind)
+            .or_default()
+            .insert(crate::cold::text(name), false);
         self.grants.push(grant);
         self.waiting |= wait::ENTITLE;
         Ok(())

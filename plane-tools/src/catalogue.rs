@@ -549,8 +549,8 @@ impl Catalogue {
         let found = self
             .resource_templates
             .values()
-            .filter_map(|t| match_uri_template(&t.uri_template, uri).map(|b| (t, b)))
-            .filter(|(t, _)| granted(admit, &t.server, &t.namespaced));
+            .filter(|t| granted(admit, &t.server, &t.namespaced))
+            .filter_map(|t| match_uri_template(&t.uri_template, uri).map(|b| (t, b)));
         Lookup::of(found.collect(), |(t, _)| t.namespaced.clone())
     }
 
