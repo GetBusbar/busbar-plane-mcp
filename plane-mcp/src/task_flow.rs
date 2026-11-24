@@ -357,6 +357,9 @@ pub(crate) fn park_task(s: &mut Call, out: &mut Out<'_>, park: &Park) -> Result<
         }
     };
     t.settling = true;
+    tasks::refresh_dependencies(local, |key, value, ttl| {
+        crate::commit_writer::store_caller_key(out, &mut s.scratch, key, value, ttl)
+    })?;
     tasks::store_park(out, &mut s.scratch, &t.id, local.state.gen, &bytes)?;
     let next = runner_transition(local, Status::InputRequired, at);
     commit(out, &mut s.scratch, |w| {
@@ -562,6 +565,9 @@ impl Mcp {
                 let update = crate::commit_writer::with_writer(&mut s.scratch, |w| {
                     let update = tasks::plan_update(w, &task, &responses, now)?;
                     if matches!(update, Update::Commit { .. }) {
+                        tasks::refresh_dependencies(&task, |key, value, ttl| {
+                            w.store_dependency(out, key, value, ttl)
+                        })?;
                         w.finish(out, 1)?;
                     }
                     Ok::<_, Fail>(update)

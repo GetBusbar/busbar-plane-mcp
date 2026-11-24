@@ -466,9 +466,49 @@ pub(crate) fn store_park(
         buf,
         bytes,
         |n| ParkKey(id, gen, n),
-        ACTIVE_TASK_ABANDON_MS / 1000,
+        RUN_CLAIM_TTL_MS / 1000,
     )
     .map(|_| ())
+}
+
+/// Keep every immutable dependency needed by the next active state. These are STOREs,
+/// not transaction operations: a supported park can exceed the SDK's 64-op commit cap.
+/// A losing updater refreshes identical bytes only; accepted new answers remain predicated.
+pub(crate) fn refresh_dependencies(
+    task: &Task,
+    mut keep: impl FnMut(fmt::Arguments<'_>, &[u8], u64) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    let ttl = RUN_CLAIM_TTL_MS / 1000;
+    if let Some(park) = &task.park {
+        let bytes = park.kept().map_err(|_| Fail::unsupported())?;
+        for (index, chunk) in bytes.chunks(RESULT_CHUNK_BYTES).enumerate() {
+            let key = ParkKey(
+                &task.id,
+                task.state.gen,
+                u32::try_from(index).map_err(|_| Fail::unsupported())?,
+            );
+            keep(format_args!("{key}"), chunk, ttl)?;
+        }
+    }
+    for (relay, answers) in [(false, &task.own), (true, &task.relayed)] {
+        if answers.len() > MAX_TASK_ANSWERS {
+            return Err(Fail::unsupported());
+        }
+        for (key, value) in answers {
+            let record = document(&(key, value)).map_err(|_| Fail::unsupported())?;
+            if record.len() > RESULT_CHUNK_BYTES {
+                return Err(Fail::unsupported());
+            }
+            let key = AnswerKey {
+                id: &task.id,
+                relay,
+                generation: Some(relay_generation(task.state)),
+                key,
+            };
+            keep(format_args!("{key}"), &record, ttl)?;
+        }
+    }
+    Ok(())
 }
 
 /// `bytes` stored in records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`: how many.
@@ -1477,7 +1517,9 @@ pub(crate) fn plan_update(
         return Ok(Update::Ack);
     }
     let Some(park) = &task.park else {
-        return Ok(Update::Ack);
+        return Ok(Update::Refused(crate::cold::owned!(
+            "the parked task input is no longer available; start a new task"
+        )));
     };
     let relay = park.relay.is_some();
     let held = if relay { &task.relayed } else { &task.own };

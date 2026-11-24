@@ -83,6 +83,17 @@ impl<'b> CommitWriter<'b> {
         self.tail.as_bytes()
     }
 
+    /// Refresh an immutable dependency before publishing the buffered transaction.
+    pub(crate) fn store_dependency(
+        &mut self,
+        out: &mut Out<'_>,
+        key: fmt::Arguments<'_>,
+        value: &[u8],
+        ttl_s: u64,
+    ) -> Result<(), Fail> {
+        store_caller_key(out, self.body, key, value, ttl_s)
+    }
+
     /// The COMMIT record, `check` being the plane's own check word.
     ///
     /// # Errors

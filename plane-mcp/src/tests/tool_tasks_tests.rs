@@ -991,3 +991,50 @@ fn unavailable_park_is_refused_instead_of_acknowledging_an_unapplied_answer() {
         Planned::Refused(_)
     ));
 }
+
+#[test]
+fn legacy_relay_answers_are_kept_when_the_last_answer_resumes_the_task() {
+    let mut store = Store::default();
+    let task = started(&mut store, true);
+    store.0.remove(&format!("task/{ID}/relay_version"));
+    let doc = Park::relayed(
+        &raw(json!({"inputRequests": {
+            "first": {"method": "elicitation/create", "params": {}},
+            "second": {"method": "elicitation/create", "params": {}}
+        }})),
+        "sealed".into(),
+        raw(json!({"name": "fs_read"})),
+        "digest".into(),
+    );
+    store.put_all(doc.records(ID, 1).expect("park"));
+    store.put_all(vec![(
+        answer_key(ID, true, "first"),
+        answer_record("first", &"accepted"),
+    )]);
+    assert!(store.commit(&transition_ops(
+        ID,
+        &task.raw,
+        task.state.moved(Status::InputRequired, T0 + 1)
+    )));
+    let task = store.read(ID).expect("legacy partial park");
+    let answers = busbar_contract::json::from_value(&json!({"second": "accepted"})).expect("map");
+    let Planned::Commit {
+        ops,
+        next: Next::Continue { .. },
+    } = plan_update(&task, &answers, T0 + ACTIVE_TASK_ABANDON_MS - 1)
+    else {
+        panic!("resume")
+    };
+    let mut kept = Vec::new();
+    super::refresh_dependencies(&task, |key, value, ttl| {
+        assert!(ttl >= ACTIVE_TASK_ABANDON_MS / 1000);
+        kept.push(Op::Put(key.to_string(), value.to_vec(), ttl));
+        Ok(())
+    })
+    .expect("refresh");
+    assert!(store.commit(&kept));
+    assert!(store.commit(&ops));
+    let task = store.read(ID).expect("resumed");
+    assert_eq!(task.relay_answers().get("first"), Some(json!("accepted")));
+    assert_eq!(task.relay_answers().get("second"), Some(json!("accepted")));
+}
