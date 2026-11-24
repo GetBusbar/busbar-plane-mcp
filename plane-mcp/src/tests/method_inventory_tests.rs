@@ -53,7 +53,6 @@ const NOT_ISSUED: &[&str] = &[
     "prompts/get",
     "prompts/list",
     "resources/list",
-    "resources/read",
     "resources/subscribe",
     "resources/templates/list",
     "resources/unsubscribe",
