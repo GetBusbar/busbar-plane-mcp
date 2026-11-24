@@ -1161,9 +1161,27 @@ mod lifecycle_regressions {
     }
 
     #[test]
+    fn terminal_result_reads_are_reserved_for_get() {
+        for status in [Status::Completed, Status::Failed, Status::Cancelled] {
+            let state = State {
+                chunks: 480,
+                ..State::working(3, 1).moved(status, 2)
+            };
+            for verb in [Verb::Get, Verb::Cancel, Verb::Update] {
+                let reads = task_read_keys("large", state, Some(verb));
+                assert_eq!(
+                    reads.iter().any(|(key, _)| key == "task/large/result"),
+                    verb == Verb::Get
+                );
+                assert_eq!(needs_result(Some(verb), state), verb == Verb::Get);
+            }
+        }
+    }
+
+    #[test]
     fn third_large_park_reads_only_current_generation() {
         let state = State::working(3, 1).moved(Status::InputRequired, 2);
-        let reads = task_read_keys("large", state);
+        let reads = task_read_keys("large", state, Some(Verb::Get));
         let current = "task/large/q/3/";
         let records: Vec<_> = (1..=3)
             .flat_map(|generation| {
