@@ -1020,13 +1020,27 @@ fn legacy_relay_answers_are_kept_when_the_last_answer_resumes_the_task() {
         &task.raw,
         task.state.moved(Status::InputRequired, T0 + 1)
     )));
-    let task = store.read(ID).expect("legacy partial park");
-    assert_eq!(task.relay_deadline_ms(), Some(T0 + ACTIVE_TASK_ABANDON_MS));
+    let issued_at = (T0 + ACTIVE_TASK_ABANDON_MS) / 1000;
+    let seal = raw(json!({
+        "p":"me","m":"tools/call","c":"fs_read","d":"digest","g":0,"r":1,"n":"nonce",
+        "i":issued_at,"t":60,"u":{"m":"fs","r":1}
+    }));
+    let task = Rows::read(
+        ID,
+        store
+            .0
+            .iter()
+            .map(|(k, v)| (k.as_bytes(), v.as_slice()))
+            .chain(std::iter::once((b"ask/sealed".as_slice(), seal.as_bytes()))),
+    )
+    .task(ID)
+    .expect("legacy partial park");
+    assert_eq!(task.relay_deadline_ms(), Some((issued_at + 60) * 1000));
     let answers = busbar_contract::json::from_value(&json!({"second": "accepted"})).expect("map");
     let Planned::Commit {
         ops,
         next: Next::Continue { .. },
-    } = plan_update(&task, &answers, T0 + ACTIVE_TASK_ABANDON_MS - 1)
+    } = plan_update(&task, &answers, issued_at * 1000 + 1)
     else {
         panic!("resume")
     };
