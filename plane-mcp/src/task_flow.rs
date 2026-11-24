@@ -152,6 +152,14 @@ impl TaskCall {
         }
     }
 
+    /// A child belongs to this runner's channel, which a continuation on another replica cannot
+    /// recover. Settle through the task records instead of answering the creating RPC again.
+    pub(crate) fn child_ask_end(&self) -> Option<End> {
+        self.runner.then(|| {
+            End::Failed("stdio child input cannot be continued across task replicas".into())
+        })
+    }
+
     /// The body the client is owed.
     fn ack_body(&self) -> Vec<u8> {
         match (&self.ack, &self.local) {

@@ -3710,6 +3710,11 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // A terminal/park commit is already in flight. A late child answer must not replace it
+        // with another park or emit a response after the task acknowledgement.
+        if s.task.as_ref().is_some_and(|t| t.settling) {
+            return Ok(());
+        }
         // The message is classified once. The member's answer (the usual message) is settled from its bytes:
         // only a request or notice of the child's own is read as a tree.
         let class = crate::client::peer::classify(bytes);
@@ -3750,6 +3755,25 @@ impl Mcp {
         ask: ChildAsk,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if let Some(end) = s
+            .task
+            .as_ref()
+            .and_then(crate::task_flow::TaskCall::child_ask_end)
+        {
+            // The task's client already holds its creation/update acknowledgement. Its child is
+            // owned by this channel; never mint a synchronous retry or replay it on another child.
+            // Ignore subsequent asks while the predicated terminal commit is outstanding.
+            if s.task.as_ref().is_some_and(|t| t.settling) {
+                return Ok(());
+            }
+            let refusal = crate::client::peer::refused(
+                &Raw::of(&ask.id),
+                "task_child_input_unsupported",
+                "stdio child input cannot be continued across task replicas",
+            );
+            self.channel_write(out, &refusal, plane::MSG_TEXT)?;
+            return crate::task_flow::end_task(s, out, end);
+        }
         let cap = self
             .section
             .servers
