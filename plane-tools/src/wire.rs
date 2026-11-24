@@ -6,7 +6,7 @@
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
     self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EmitRec, EntitleRec, Forward, JudgeRec,
-    LookupRec, Respond, SightRec, SignalRec, StoreRec, TrustRec, WakeAt,
+    LookupRec, Respond, SightRec, StoreRec, TrustRec, WakeAt,
 };
 use busbar_plugin_abi::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, U32Rec, Writer,
@@ -308,19 +308,6 @@ pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<
             op: plane::TRUST_STATE,
         },
         tail.as_bytes(),
-    )?;
-    Ok(())
-}
-
-/// SIGNAL `key` to the sessions of this instance registered under it, within the caller's verified subject.
-pub(crate) fn signal_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::SIGNAL,
-        &SignalRec {
-            flags: plane::LK_CALLER,
-            _r: 0,
-        },
-        key.as_bytes(),
     )?;
     Ok(())
 }

@@ -197,6 +197,8 @@ struct Capabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     elicitation: Option<Declared>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<Raw>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     roots: Option<Declared>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sampling: Option<Declared>,
@@ -213,15 +215,22 @@ struct Meta<'a> {
     progress_token: Option<ProgressToken<'a>>,
 }
 
+impl AdvertisedCaps {
+    fn declaration(self, extensions: Option<Raw>) -> Capabilities {
+        let declared = |on: bool| on.then_some(Declared {});
+        Capabilities {
+            elicitation: declared(self.elicitation),
+            extensions,
+            roots: declared(self.roots),
+            sampling: declared(self.sampling),
+        }
+    }
+}
+
 impl<'a> Meta<'a> {
     fn of(advertise: AdvertisedCaps, request_id: &'a Raw) -> Self {
-        let declared = |on: bool| on.then_some(Declared {});
         Self {
-            capabilities: Capabilities {
-                elicitation: declared(advertise.elicitation),
-                roots: declared(advertise.roots),
-                sampling: declared(advertise.sampling),
-            },
+            capabilities: advertise.declaration(None),
             protocol_version: PROTOCOL_VERSION,
             progress_token: advertise.progress.then_some(ProgressToken(request_id)),
         }
@@ -367,6 +376,19 @@ pub fn tools_list_page(
 ) {
     let body = list_body(out, &Raw::of(request_id), Some(cursor));
     envelope(out, url, "tools/list", None, body, None);
+}
+
+/// A self-describing stateless discovery request on a child channel.
+pub(crate) fn channel_discover(id: &Raw) -> Vec<u8> {
+    let params = ListParams {
+        meta: Meta::of(AdvertisedCaps::default(), id),
+        cursor: None,
+    };
+    busbar_contract::jsonrpc::request_bytes(
+        id.as_bytes(),
+        "server/discover",
+        Some(&crate::codec::json(&params)),
+    )
 }
 
 /// The body of a `tools/list`; `out.body` holds its `params` meanwhile.
