@@ -15,12 +15,21 @@ fn completion_distinguishes_absent_and_malformed_discriminators() {
     let typed = registry::read_result(revision, br#"{"resultType":"complete"}"#).unwrap();
     assert_eq!(typed.completion, Completion::Complete);
     assert!(typed.explicit_completion);
-    for body in [br#"{"resultType":null}"#.as_slice(), br#"{"type":7}"#] {
+    for body in [br#"{"resultType":null}"#.as_slice(), br#"{"resultType":7}"#] {
         assert_eq!(
             registry::read_result(revision, body).unwrap_err(),
             Error("resultType")
         );
     }
+    let extended = br#"{"content":[],"type":"report"}"#;
+    let result = registry::read_result(revision, extended).unwrap();
+    assert_eq!(result.completion, Completion::Complete);
+    let mut written = Vec::new();
+    registry::write_result(revision, &result, &mut written).unwrap();
+    assert_eq!(
+        busbar_contract::json::parse::<busbar_contract::json::Value>(&written).unwrap(),
+        busbar_contract::json::parse::<busbar_contract::json::Value>(extended).unwrap()
+    );
     let ask = registry::read_result(
         revision,
         br#"{"resultType":"complete","type":"input_required"}"#,

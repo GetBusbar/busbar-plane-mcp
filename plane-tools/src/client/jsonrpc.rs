@@ -598,33 +598,7 @@ pub fn parse_response_id<'a>(body: &'a [u8], sent_id: &impl Serialize) -> RpcOut
         Err(outcome) => return outcome,
     };
     match answer {
-        Answer::Error(error) => {
-            let code = member(body, error.start, "code").and_then(|code| int(body, code));
-            let message = match member(body, error.start, "message").and_then(|m| text(body, m)) {
-                Some(message) => message,
-                // Non-conforming upstream: keep its text (bounded) rather than dropping it.
-                None => {
-                    let written = raw_at(body, error).unwrap_or_default();
-                    let end = written
-                        .as_text()
-                        .char_indices()
-                        .nth(512)
-                        .map_or(written.as_bytes().len(), |(at, _)| at);
-                    let mut kept = written.into_bytes();
-                    kept.truncate(end);
-                    Cow::Owned(String::from_utf8(kept).unwrap_or_default())
-                }
-            };
-            match code {
-                Some(code) => RpcOutcome::Error { code, message },
-                None => {
-                    let reason: String = crate::cold::fmt(format_args!(
-                        "upstream error object has no integer `code` (message: {message})"
-                    ));
-                    RpcOutcome::Malformed(Cow::Owned(reason))
-                }
-            }
-        }
+        Answer::Error(error) => response_error(body, error),
         Answer::Result(result) => {
             let Some(result) = raw_at(body, result) else {
                 return RpcOutcome::Malformed(Cow::Borrowed("upstream response is not valid JSON"));
@@ -633,6 +607,40 @@ pub fn parse_response_id<'a>(body: &'a [u8], sent_id: &impl Serialize) -> RpcOut
                 Some(ask) => RpcOutcome::InputRequired { kind: ask },
                 None => RpcOutcome::Result(result),
             }
+        }
+    }
+}
+
+/// The required integer code of a correlated error response.
+pub(crate) fn error_code(body: &[u8], error: Span) -> Option<i64> {
+    member(body, error.start, "code").and_then(|code| int(body, code))
+}
+
+/// Read the diagnostic from the error span of a correlated envelope.
+pub(crate) fn response_error(body: &[u8], error: Span) -> RpcOutcome<'_> {
+    let code = error_code(body, error);
+    let message = match member(body, error.start, "message").and_then(|m| text(body, m)) {
+        Some(message) => message,
+        // Non-conforming upstream: keep its text (bounded) rather than dropping it.
+        None => {
+            let written = raw_at(body, error).unwrap_or_default();
+            let end = written
+                .as_text()
+                .char_indices()
+                .nth(512)
+                .map_or(written.as_bytes().len(), |(at, _)| at);
+            let mut kept = written.into_bytes();
+            kept.truncate(end);
+            Cow::Owned(String::from_utf8(kept).unwrap_or_default())
+        }
+    };
+    match code {
+        Some(code) => RpcOutcome::Error { code, message },
+        None => {
+            let reason: String = crate::cold::fmt(format_args!(
+                "upstream error object has no integer `code` (message: {message})"
+            ));
+            RpcOutcome::Malformed(Cow::Owned(reason))
         }
     }
 }

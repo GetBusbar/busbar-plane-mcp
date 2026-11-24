@@ -444,7 +444,17 @@ impl Mcp {
                 };
                 s.status = first.status;
                 s.sse = first.sse;
-                self.settle(h, s, first.status, &first.raw, first.sse, out)
+                self.settle_member(
+                    h,
+                    s,
+                    crate::call::MemberReply {
+                        revision: crate::revision::Revision::R2026_07_28,
+                        status: first.status,
+                        raw: &first.raw,
+                        sse: first.sse,
+                    },
+                    out,
+                )
             }
         }
     }
