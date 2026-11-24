@@ -98,7 +98,10 @@ enum Then {
     /// Parked again before the call went out: acknowledge and end.
     Parked,
     /// A runner's terminal result is being committed.
-    Settled,
+    Settled {
+        /// An unacknowledged call can receive its connection refusal after the terminal write lands.
+        on_applied: Option<Refusal>,
+    },
 }
 
 #[derive(Debug)]
@@ -374,6 +377,16 @@ fn commit(
 /// SETTLE the task this session runs. Acknowledge the already committed start or update while the
 /// terminal commit is in flight.
 pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), Fail> {
+    end_task_with_reply(s, out, end, None)
+}
+
+/// A connection refusal can carry a one-use address. Keep its reply in this invocation alone.
+pub(crate) fn end_task_with_reply(
+    s: &mut Call,
+    out: &mut Out<'_>,
+    end: End,
+    on_applied: Option<Refusal>,
+) -> Result<(), Fail> {
     let at = wall_ms(s);
     let Some(t) = s.task.as_mut() else {
         return Ok(());
@@ -389,8 +402,12 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
         tasks::terminal_ops(w, local, &t.own, &terminal, Settle::Runner)
     })?;
     t.settling = true;
-    let ack = respond_ack(s, out);
-    answered_by_stage(s, Then::Settled);
+    let ack = if on_applied.is_none() {
+        respond_ack(s, out)
+    } else {
+        Ok(())
+    };
+    answered_by_stage(s, Then::Settled { on_applied });
     ack
 }
 
@@ -782,7 +799,7 @@ impl Mcp {
                     s.refuse(out, &unreadable_task(&rpc_id))
                 }
                 Then::Parked => respond_and_finish(s, out),
-                Then::Settled => finish_terminal(s, out, committed),
+                Then::Settled { on_applied } => finish_terminal(s, out, committed, on_applied),
                 Then::Recovered(_) if committed == Some(outcome::CONFLICT) => {
                     self.task_read_retry(s, out)
                 }
@@ -804,7 +821,7 @@ impl Mcp {
             Then::Recovered(body) => s.answer(out, 200, &body),
             Then::Cancelled => self.task_ack(s, out, true),
             Then::Parked => respond_and_finish(s, out),
-            Then::Settled => finish_terminal(s, out, committed),
+            Then::Settled { on_applied } => finish_terminal(s, out, committed, on_applied),
             Then::Update {
                 next,
                 answers,
@@ -1220,7 +1237,7 @@ impl Mcp {
         committed: Option<u32>,
     ) -> Result<(), Fail> {
         match s.task.as_mut().and_then(|t| t.then.take()) {
-            Some(Then::Settled) => finish_terminal(s, out, committed),
+            Some(Then::Settled { on_applied }) => finish_terminal(s, out, committed, on_applied),
             Some(Then::Parked) => respond_and_finish(s, out),
             _ => Ok(()),
         }
@@ -1228,7 +1245,19 @@ impl Mcp {
 }
 
 /// Report persistence failure separately from the acknowledgement of the caller's operation.
-fn finish_terminal(s: &mut Call, out: &mut Out<'_>, committed: Option<u32>) -> Result<(), Fail> {
+fn finish_terminal(
+    s: &mut Call,
+    out: &mut Out<'_>,
+    committed: Option<u32>,
+    on_applied: Option<Refusal>,
+) -> Result<(), Fail> {
+    // On conflict or storage failure, the caller still gets the already committed task ID or
+    // update acknowledgement so it can retrieve the outcome (including missing-lease recovery).
+    if committed == Some(outcome::APPLIED) && !s.responded {
+        if let Some(refusal) = on_applied {
+            s.answer(out, refusal.status, &refusal.body())?;
+        }
+    }
     if !matches!(committed, Some(outcome::APPLIED | outcome::CONFLICT)) {
         if let Some(t) = s.task.as_ref() {
             wire::audit(

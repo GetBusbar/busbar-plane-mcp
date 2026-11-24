@@ -526,6 +526,14 @@ pub(crate) fn read_request(
     request
 }
 
+/// Only the integer code of a recognized member error may leave the read parser.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadError {
+    Upstream(i64),
+    Invalid,
+    Policy(String),
+}
+
 /// The member's answer to the read, judged against the approved policy and answered under the published URI.
 #[cfg(test)]
 pub(crate) fn finish_read(
@@ -535,7 +543,7 @@ pub(crate) fn finish_read(
     mapping: &Mapping,
     published: &str,
     cfg: &AppsCfg,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ReadError> {
     finish_read_as(raw, sse, id, id, mapping, published, cfg)
 }
 
@@ -549,12 +557,23 @@ pub(crate) fn finish_read_as(
     mapping: &Mapping,
     published: &str,
     cfg: &AppsCfg,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ReadError> {
     let body = crate::call::answer_body(raw, sse, sent);
-    let RpcOutcome::Result(result) = parse_response_id(&body, sent) else {
-        return Err("UI resource returned an invalid result.".into());
+    let result = match parse_response_id(&body, sent) {
+        RpcOutcome::Result(result) => result,
+        // The shared call parser also recognizes errors with no string message. A resource read
+        // only exposes the code of a complete JSON-RPC error. These spans are validated JSON.
+        RpcOutcome::Error { code, .. }
+            if member(&body, "error")
+                .and_then(|error| member(error, "message"))
+                .is_some_and(|message| message.starts_with(b"\"")) =>
+        {
+            return Err(ReadError::Upstream(code));
+        }
+        _ => return Err(ReadError::Invalid),
     };
-    let result = apps::resource_result(&result, &mapping.original, published, cfg)?;
+    let result = apps::resource_result(&result, &mapping.original, published, cfg)
+        .map_err(ReadError::Policy)?;
     // The cacheable result: its two hints and `resultType`, the members in key order.
     let scope = Raw::of(&crate::catalogue::CACHE_SCOPE);
     let ttl = Raw::of(&crate::catalogue::CACHE_TTL_MS);

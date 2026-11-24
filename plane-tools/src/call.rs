@@ -2258,17 +2258,24 @@ struct UrlElicitations<'a> {
     elicitations: [UrlElicitation<'a>; 1],
 }
 
-/// `admitted`'s call waits on the caller's own connection to the member's upstream, which core holds none of:
-/// MCP 2025-11-25 `URLElicitationRequiredError` (`-32042`) whose one URL-mode elicitation is core's consent
-/// address `url`, exactly as core wrote it, under `elicitation_id` (an opaque id of this answer). `200`: a
-/// JSON-RPC error the client reads and retries after, never a transport failure. The call log and the audit
-/// row carry the reason only, never the address.
-#[must_use]
-pub fn connect_required(admitted: &AdmittedCall, url: &str, elicitation_id: &str) -> Settled {
+/// The core-minted address can be rendered only on a reply delivered directly to the caller.
+pub(crate) fn connect_required(
+    id: &Raw,
+    server: &str,
+    elicitation: Option<(&str, &str)>,
+) -> Refusal {
+    let Some((url, elicitation_id)) = elicitation else {
+        return error(
+            STATUS_FORBIDDEN,
+            id,
+            CODE_REFUSED,
+            "This request needs a connection to its upstream. To connect, retry using Streamable HTTP with URL elicitation.",
+            None,
+        );
+    };
     let message: String = crate::cold::owned!(
-        "MCP server `{}` is reached with your own connection to its upstream, and none is held: open the \
-         address, consent there, then retry the call.",
-        admitted.entry.server
+        "MCP server `{server}` is reached with your own connection to its upstream, and none is held: open the \
+         address, consent there, then retry the call."
     );
     let data = Raw::of(&UrlElicitations {
         elicitations: [UrlElicitation {
@@ -2278,21 +2285,18 @@ pub fn connect_required(admitted: &AdmittedCall, url: &str, elicitation_id: &str
             message: &message,
         }],
     });
-    Settled::Answer {
-        status: STATUS_OK,
-        body: error(
-            STATUS_OK,
-            &admitted.id,
-            CODE_URL_ELICITATION_REQUIRED,
-            "This request needs a connection to its upstream first.",
-            Some(data),
-        )
-        .body(),
-        line: CallLine::resolved(
-            &admitted.entry,
-            vocab::OUTCOME_REFUSED,
-            REASON_CONNECT_REQUIRED,
-        ),
+    error(
+        STATUS_OK,
+        id,
+        CODE_URL_ELICITATION_REQUIRED,
+        "This request needs a connection to its upstream first.",
+        Some(data),
+    )
+}
+
+impl CallLine {
+    pub(crate) fn connect_required(entry: &ToolEntry) -> Self {
+        Self::resolved(entry, vocab::OUTCOME_REFUSED, REASON_CONNECT_REQUIRED)
     }
 }
 

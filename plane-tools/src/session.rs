@@ -324,7 +324,7 @@ struct AppsJob {
     key: String,
     published: String,
     mapping: Option<crate::apps_flow::Mapping>,
-    pending: Option<Vec<u8>>,
+    pending: Option<(u32, Vec<u8>)>,
 }
 
 /// Separate the release grant and trust check numbers from the initial checks.
@@ -517,6 +517,27 @@ impl Call {
             principal: &self.principal,
             generation,
         }
+    }
+
+    fn connection_refusal(&self, h: &Host, id: &Raw, server: &str, url: Option<&str>) -> Refusal {
+        let Some(url) = url else {
+            return crate::call::error(403, id, crate::codec::CODE_REFUSED,
+                "This request needs an upstream connection. The consent address is unavailable. Retry later.", None);
+        };
+        // Legacy mailboxes and child handovers are stored. Only direct replies can carry the URL.
+        let direct = self.parked.is_none()
+            && !self
+                .ses
+                .as_ref()
+                .is_some_and(flows::Ses::delivers_to_mailbox);
+        let nonce = if direct {
+            h.random::<16>()
+                .ok()
+                .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+        } else {
+            None
+        };
+        crate::call::connect_required(id, server, nonce.as_deref().map(|nonce| (url, nonce)))
     }
 
     fn apps_read(&self) -> bool {
@@ -2513,6 +2534,11 @@ impl Mcp {
             return self.session_core(h, s, flags, committed.map(|done| done.outcome), bytes, out);
         }
         if flags & plane::P_EXHAUSTED != 0 {
+            if s.admitted.is_some() || s.apps_read() {
+                if let Some(refusal) = crate::connect::required(bytes) {
+                    return self.connection_required(h, s, refusal.url, out);
+                }
+            }
             if let Some(look) = s.look.as_mut() {
                 look.step = LookStep::Done;
             }
@@ -2862,10 +2888,10 @@ impl Mcp {
             );
         };
         if s.stage == Stage::AppsRelease {
-            let Some(body) = s.apps.as_mut().and_then(|job| job.pending.take()) else {
+            let Some((status, body)) = s.apps.as_mut().and_then(|job| job.pending.take()) else {
                 return Self::apps_refused(s, out, "UI resource read failed.");
             };
-            return s.answer(out, 200, &body);
+            return s.answer(out, status, &body);
         }
         if let Err(error) = wire::forward(out, &entry.server, false) {
             s.close_apps();
@@ -3014,16 +3040,32 @@ impl Mcp {
         };
         let read =
             crate::apps_flow::finish_read_as(raw, s.sse, sent, &id, mapping, &job.published, cfg);
-        match read {
-            Ok(body) => {
-                self.apps_check_access(s, out, Stage::AppsRelease)?;
-                if let Some(job) = s.apps.as_mut() {
-                    job.pending = Some(body);
-                }
-                Ok(())
+        use crate::apps_flow::ReadError;
+        let why = match read {
+            Ok(body) => return self.apps_release(s, out, 200, body),
+            Err(ReadError::Policy(why)) => return Self::apps_refused(s, out, &why),
+            Err(ReadError::Upstream(code)) => {
+                crate::cold::owned!("The UI resource server returned JSON-RPC error {code}.")
             }
-            Err(why) => Self::apps_refused(s, out, &why),
+            Err(ReadError::Invalid) => {
+                crate::cold::text("The UI resource server returned an invalid response.")
+            }
+        };
+        let refusal = crate::call::error(502, &id, crate::codec::CODE_INTERNAL, why, None);
+        self.apps_release(s, out, refusal.status, refusal.body())
+    }
+
+    fn apps_release(
+        &self,
+        s: &mut Call,
+        out: &mut Out<'_>,
+        status: u32,
+        body: Vec<u8>,
+    ) -> Result<(), Fail> {
+        if let Some(job) = s.apps.as_mut() {
+            job.pending = Some((status, body));
         }
+        self.apps_check_access(s, out, Stage::AppsRelease)
     }
 
     /// Write the mapping records a rewritten document needs, in the caller's scope.
@@ -3877,6 +3919,71 @@ impl Mcp {
         self.task_respond(h, s, out)
     }
 
+    /// Core can state R_CONNECT_REQUIRED on exchange zero, or when the entire walk is exhausted.
+    fn connection_required(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        url: Option<&str>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if s.apps_read() {
+            if !matches!(s.stage, Stage::AppsForwarded | Stage::Forwarded)
+                || s.channel != Channel::None
+            {
+                return Ok(());
+            }
+            let Some(entry) = self.apps_entry(s) else {
+                return Self::apps_refused(
+                    s,
+                    out,
+                    "UI resource is not currently authorized in this session.",
+                );
+            };
+            let Some(Disposition::Request { id, .. }) = &s.disposition else {
+                return Self::apps_refused(s, out, "UI resource read failed.");
+            };
+            let refusal = s.connection_refusal(h, id, &entry.server, url);
+            return self.apps_release(s, out, refusal.status, refusal.body());
+        }
+        let Some(admitted) = s.admitted.clone() else {
+            return Ok(());
+        };
+        let runner = s.task.as_ref().is_some_and(|t| t.runner);
+        if s.task.as_ref().is_some_and(|t| t.settling) || (s.responded && !runner) {
+            return Ok(());
+        }
+        s.failed = true;
+        if let Some(look) = s.look.as_mut() {
+            look.step = LookStep::Done;
+        }
+        let refusal = (!s.responded)
+            .then(|| s.connection_refusal(h, &admitted.id, &admitted.entry.server, url));
+        if runner {
+            if !s.responded {
+                self.record_line(
+                    out,
+                    &mut s.scratch,
+                    &CallLine::connect_required(&admitted.entry),
+                )?;
+            }
+            let end = crate::tool_tasks::End::Failed(
+                "This task requires an upstream connection. Connect and start a new tool call."
+                    .into(),
+            );
+            return crate::task_flow::end_task_with_reply(s, out, end, refusal);
+        }
+        if let Some(refusal) = refusal {
+            let settled = Settled::Answer {
+                status: refusal.status,
+                body: refusal.body(),
+                line: CallLine::connect_required(&admitted.entry),
+            };
+            return self.conclude(h, s, &admitted, settled, 0, out);
+        }
+        Ok(())
+    }
+
     /// The member's answer, piece by piece (IF 8.6 attempt rule).
     fn piece_from_upstream(
         &self,
@@ -3887,6 +3994,19 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.task.as_ref().is_some_and(|t| t.settling) {
+            return Ok(());
+        }
+        // Core uses exchange zero for the walk's refused open. Admitted tool calls also handle
+        // a structured failure of a later HTTP verification or negotiation exchange.
+        if flags == plane::P_ERROR
+            && s.channel == Channel::None
+            && (s.admitted.is_some() || (s.apps_read() && exchange == 0))
+        {
+            if let Some(refusal) = crate::connect::required(bytes) {
+                return self.connection_required(h, s, refusal.url, out);
+            }
+        }
         if s.apps_read() {
             return match (s.stage, s.channel, exchange) {
                 (Stage::Forwarded, Channel::None, 0) => self.apps_piece(s, flags, bytes, out),
@@ -3895,23 +4015,6 @@ impl Mcp {
                 }
                 _ => Ok(()),
             };
-        }
-        // Core's missing caller connection applies to every exchange of the admitted call,
-        // including verification and session negotiation. Read it before those exchanges can
-        // turn the refusal into a generic upstream failure. Consent grants no trust approval.
-        if flags & plane::P_ERROR != 0 && !s.responded {
-            if let Some(url) = crate::connect::required_url(bytes) {
-                if let Some(admitted) = s.admitted.clone() {
-                    s.failed = true;
-                    if let Some(look) = s.look.as_mut() {
-                        look.step = LookStep::Done;
-                    }
-                    let elicitation =
-                        URL_SAFE_NO_PAD.encode(h.random::<16>().map_err(|_| Fail::unsupported())?);
-                    let settled = crate::call::connect_required(&admitted, url, &elicitation);
-                    return self.conclude(h, s, &admitted, settled, 0, out);
-                }
-            }
         }
         if s.channel != Channel::None {
             return self.piece_from_channel(h, s, flags, bytes, out);

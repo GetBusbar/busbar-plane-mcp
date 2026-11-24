@@ -18,6 +18,10 @@
 //! What only core's ledger can show (DETACH/SIGNAL fan-out across replicas, the channel's slot table, a
 //! decode FAULT) is core's side of the same cases (`busbar-plugin-test/tests/c_mcp_*.rs`).
 
+#[path = "support/connection_refusal.rs"]
+mod connection_fixture;
+use connection_fixture::{connection_refusal, CONNECT_URL};
+
 #[path = "support/live_catalogue.rs"]
 mod live_catalogue;
 
@@ -2412,9 +2416,179 @@ fn g3_a_dispatched_call_cut_by_its_timeout_is_answered_with_the_same_minus_32030
 
 // ---- ARCH-X02: core owns the caller's connection; the plane renders core's connect URL ----
 
-/// The address core minted for alice's consent to `gh` (`RF_CONNECT_URL`): opaque to the plane, rendered as is.
-const CONNECT_URL: &str =
-    "https://gateway.example.com/auth/connect?id=q9Zx-3_kWm0aVb7cYd1eFg2hIj4kLm5n";
+/// Core resolves the terminal commit before releasing the pre-acknowledgement consent reply.
+#[test]
+fn connection_refusal_settles_the_task_before_releasing_its_url() {
+    for (url, acknowledged, conflict, failed_write) in [
+        (Some(CONNECT_URL), false, false, false),
+        (None, false, false, false),
+        (Some(CONNECT_URL), true, false, false),
+        (Some(CONNECT_URL), false, true, false),
+        (Some(CONNECT_URL), false, false, true),
+    ] {
+        let mut core = Core::new();
+        everyone(&mut core, "alice");
+        let mut config: Value = busbar_contract::json::parse(CONFIG).unwrap();
+        config["servers"]["gh"]["tools_allow"]["issues"]["task_support"] = json!("optional");
+        let node = core.open("node-a", &busbar_contract::json::to_vec(&config).unwrap());
+        let caps = json!({"extensions": {TASKS: {}}});
+        let mut runner = Flight::open(
+            &mut core,
+            &node,
+            "alice",
+            ROUTE_MCP,
+            0,
+            &tools_call("gh_issues", json!({}), json!({}), caps.clone()),
+        );
+        core.answers_looks = acknowledged;
+        runner.upstream(&mut core);
+        let [outstanding] = runner.told.up_bodies.as_slice() else {
+            panic!("one outstanding member request");
+        };
+        let request: Value = busbar_contract::json::parse(outstanding).unwrap();
+        if acknowledged {
+            assert_eq!(request["method"], "tools/call");
+        } else {
+            // A native refused open of exchange zero occurs before the first listing has any reply.
+            assert_eq!(request["method"], "tools/list");
+            assert!(runner.told.exchanges.is_empty() && runner.told.status.is_none());
+        }
+        let task = core
+            .records
+            .keys()
+            .find_map(|(owner, key)| {
+                let key = std::str::from_utf8(key).ok()?.strip_prefix("task/")?;
+                (owner == "alice" && !key.contains('/')).then(|| key.to_owned())
+            })
+            .expect("the committed working task");
+        // This fresh task has one active lease, including when the store namespaces it by incarnation.
+        let prefix = format!("task/{task}/");
+        let mut leases = core.records.keys().filter(|(owner, key)| {
+            owner == "alice" && key.starts_with(prefix.as_bytes()) && key.ends_with(b"/lease")
+        });
+        let lease = leases.next().expect("the initial runner lease").clone();
+        assert!(leases.next().is_none());
+        if acknowledged {
+            // Synthetic post-ACK ordering exercises the runner's one-response rule. Pinned core
+            // reports a cut after a successful head as R_NO_ROUTE, not R_CONNECT_REQUIRED.
+            runner.feed(&mut core, 0, 200, &[], false);
+            assert_eq!(
+                find_str(&runner.told.json(), "taskId").as_deref(),
+                Some(task.as_str())
+            );
+        }
+        let error = connection_refusal(url);
+        let pending = runner.upstream_piece(0, p::P_ERROR, error.as_bytes());
+        assert!(pending.status.is_none() && pending.body.is_empty());
+        let [(check, ops)] = pending.commits.as_slice() else {
+            panic!("one terminal commit")
+        };
+        let duplicate = runner.upstream_piece(0, p::P_ERROR, error.as_bytes());
+        assert!(duplicate.body.is_empty() && duplicate.commits.is_empty());
+        if conflict {
+            let cancelled = one(
+                &mut core,
+                &node,
+                "alice",
+                &message(
+                    "tasks/cancel",
+                    json!({"taskId": task.as_str()}),
+                    caps.clone(),
+                ),
+                None,
+            );
+            assert_eq!(cancelled.status, Some(200));
+        }
+        let (outcome, status) = if failed_write {
+            (0, busbar_plugin_abi::fail::refused::R_UNSUPPORTED)
+        } else {
+            let outcome = core.commit("alice", ops);
+            assert_eq!(
+                outcome,
+                if conflict {
+                    commit::CONFLICT
+                } else {
+                    commit::APPLIED
+                }
+            );
+            (outcome, 0)
+        };
+        let mut ack = Reply::new();
+        encode_committed(&mut ack, &[(*check, outcome, 0, status)]).unwrap();
+        let mut done = Told::default();
+        node.piece(
+            runner.session(),
+            p::FROM_CORE,
+            0,
+            p::P_COMMITTED,
+            ack.as_bytes(),
+            &mut |out| done.take(out),
+        )
+        .unwrap_or_else(|e| panic!("{}", why(&e)));
+        assert!(done.finished);
+        let resource = format!("mcp_task:{task}");
+        assert_eq!(
+            done.audits
+                .iter()
+                .any(|(verdict, action, object)| *verdict == p::AUDIT_REJECTED
+                    && action == "mcp_task.settle"
+                    && object == &resource),
+            failed_write
+        );
+        if acknowledged {
+            assert!(done.status.is_none() && done.body.is_empty());
+        } else if conflict || failed_write {
+            assert_eq!(
+                find_str(&done.json(), "taskId").as_deref(),
+                Some(task.as_str())
+            );
+            assert!(!String::from_utf8_lossy(&done.body).contains(CONNECT_URL));
+        } else if url.is_none() {
+            assert_eq!(done.status, Some(403));
+            let error = &done.json()["error"];
+            assert_eq!(error["code"], -32000);
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("consent address is unavailable"));
+            assert!(error.get("data").is_none());
+        } else {
+            let reply = done.json();
+            assert_eq!(reply["error"]["code"], -32042);
+            assert_eq!(
+                reply["error"]["data"]["elicitations"][0]["url"],
+                CONNECT_URL
+            );
+        }
+        assert!(core
+            .records
+            .values()
+            .all(|value| !String::from_utf8_lossy(value).contains(CONNECT_URL)));
+        for (_, action, resource) in pending.audits.iter().chain(&done.audits) {
+            assert!(!action.contains(CONNECT_URL) && !resource.contains(CONNECT_URL));
+        }
+        let read = one(
+            &mut core,
+            &node,
+            "alice",
+            &message("tasks/get", json!({"taskId": task}), caps),
+            None,
+        )
+        .json();
+        let expected = if conflict {
+            "cancelled"
+        } else if failed_write {
+            "working"
+        } else {
+            "failed"
+        };
+        assert_eq!(find_str(&read, "status").as_deref(), Some(expected));
+        if !conflict {
+            assert_eq!(core.records.contains_key(&lease), failed_write);
+        }
+        runner.end(&mut core);
+    }
+}
 
 /// A caller connection is required for verification too. Preserve core's consent URL before
 /// interpreting the failed exchange as a missing tool list; consent grants no tool approval.
@@ -2427,10 +2601,10 @@ fn a_connection_required_during_the_first_look_preserves_core_s_consent_url() {
         .insert(unsighted.clone(), p::DISTRUST_UNSIGHTED);
     let node = core.node("node-a");
     let mut flight = unsighted_call(&mut core, &node);
-    flight.connect_required(&mut core, CONNECT_URL);
+    flight.connect_required(&mut core);
     assert_eq!(flight.told.status, Some(200));
     // Neither a duplicate refusal nor a late listing may answer twice or dispatch the call.
-    flight.connect_required(&mut core, CONNECT_URL);
+    flight.connect_required(&mut core);
     flight.feed(&mut core, 0, 200, &[FS_TOOLS], true);
     let told = flight.end(&mut core);
     assert_eq!(told.status, Some(200));
@@ -2466,18 +2640,8 @@ fn a_connection_required_during_the_first_look_preserves_core_s_consent_url() {
 impl Flight {
     /// Core's caller-mode binding holds no connection for the caller: the exchange fails with P_ERROR carrying
     /// REFUSAL `R_CONNECT_REQUIRED`, then `RF_CONNECT_URL` (core's `connections::connect_required`).
-    fn connect_required(&mut self, core: &mut Core, url: &str) {
-        let mut error = Reply::new();
-        encode_refusal(
-            &mut error,
-            403,
-            busbar_plugin_abi::fail::refused::R_CONNECT_REQUIRED,
-            "a connection to the upstream is required",
-        )
-        .expect("a refusal fits");
-        error
-            .put_text(p::tag::RF_CONNECT_URL, url)
-            .expect("the URL fits");
+    fn connect_required(&mut self, core: &mut Core) {
+        let error = connection_refusal(Some(CONNECT_URL));
         let port = Arc::clone(&self.port);
         let subject = self.subject.clone();
         let mut told = Told::default();
@@ -2508,7 +2672,7 @@ fn x02_a_connect_required_refusal_is_answered_minus_32042_carrying_core_s_url_as
     let mut flight = Flight::open(&mut core, &node, "alice", ROUTE_MCP, 0, &body);
     assert!(flight.told.forward, "the call is forwarded to core's walk");
     flight.upstream(&mut core);
-    flight.connect_required(&mut core, CONNECT_URL);
+    flight.connect_required(&mut core);
     let told = flight.end(&mut core);
     assert_eq!(
         told.status,
