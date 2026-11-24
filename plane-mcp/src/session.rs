@@ -4027,6 +4027,7 @@ fn placeholder_state() -> AskState {
         roots_epoch: None,
         upstream: None,
         answers: None,
+        issued_keys: None,
     }
 }
 

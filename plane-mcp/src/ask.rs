@@ -323,6 +323,10 @@ pub struct AskState {
     /// and the exchange's last retry merges them all. `None` before any round was answered.
     #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<crate::raw::Raw>,
+    /// Keys actually issued in this round. Older states lack this field, so retries
+    /// conservatively require every configured key rather than trust new capabilities.
+    #[serde(rename = "q", default, skip_serializing_if = "Option::is_none")]
+    pub issued_keys: Option<Vec<String>>,
 }
 
 /// AN UPSTREAM'S ASK, RELAYED: the pool member that asked (the retry goes back to it), the state it
@@ -456,6 +460,8 @@ pub struct AskStateRef<'a> {
     upstream: Option<&'a UpstreamLeg>,
     #[serde(rename = "a", skip_serializing_if = "Option::is_none")]
     answers: Option<&'a Raw>,
+    #[serde(rename = "q", skip_serializing_if = "Option::is_none")]
+    issued_keys: Option<&'a [&'a str]>,
 }
 
 impl AskStateRef<'_> {
@@ -488,6 +494,7 @@ impl<'a> AskStateRef<'a> {
             roots_epoch: None,
             upstream: None,
             answers: None,
+            issued_keys: None,
         }
     }
 }
@@ -919,6 +926,7 @@ pub fn decide_digesting<'d>(
     // BUSBAR'S OWN ANSWERS SO FAR, in key order, each value as written: the sealed earlier rounds'
     // (held in `sealed`, which the map borrows from) then the answers this retry gives.
     let sealed: Option<Raw>;
+    let mut issued_keys = None;
     let mut answers: BTreeMap<Cow<'_, str>, Verbatim<'_>> = BTreeMap::new();
     let next_round = match retry.state {
         None => 0u32,
@@ -936,6 +944,7 @@ pub fn decide_digesting<'d>(
                 return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::StaleRoots));
             }
             let expires_at = opened.expires_at();
+            issued_keys = opened.issued_keys;
             sealed = opened.answers;
             if let Some(earlier) = &sealed {
                 members(earlier.as_bytes(), |key, value| {
@@ -954,19 +963,28 @@ pub fn decide_digesting<'d>(
         let Some(previous_round) = rounds.get(next_round as usize - 1) else {
             return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::WrongRequest));
         };
+        let expected: Vec<&str> = match &issued_keys {
+            Some(keys) => keys.iter().map(String::as_str).collect(),
+            None => previous_round.keys().map(String::as_str).collect(),
+        };
+        if expected.is_empty()
+            || expected
+                .iter()
+                .any(|key| !previous_round.contains_key(*key))
+        {
+            return AskDecision::Refuse(AskRefusal::StateRejected(Rejected::WrongRequest));
+        }
         let answered = retry.responses.is_some_and(|m| {
-            is_object(m.as_bytes())
-                && declared_asks(previous_round, caller_capabilities)
-                    .all(|(key, _)| has_member(m.as_bytes(), key))
+            is_object(m.as_bytes()) && expected.iter().all(|key| has_member(m.as_bytes(), key))
         });
         if !answered {
-            let previous = crate::cold::fmt(format_args!("{}", Joined(previous_round.keys())));
+            let previous = crate::cold::fmt(format_args!("{}", Joined(expected.iter())));
             return AskDecision::Refuse(AskRefusal::Unanswered { missing: previous });
         }
 
         if let Some(given) = retry.responses {
             members(given.as_bytes(), |key, value| {
-                if previous_round.contains_key(&*key) {
+                if expected.contains(&key.as_ref()) {
                     answers.entry(key).or_insert(Verbatim(value));
                 }
             });
@@ -1013,9 +1031,13 @@ pub fn decide_digesting<'d>(
         .flat_map(|round| round.values())
         .any(|cfg| cfg.method == ASK_ROOTS);
     let answered = (!answers.is_empty()).then(|| Raw::of(&answers));
+    let issued_keys: Vec<&str> = declared_asks(this_round, caller_capabilities)
+        .map(|(key, _)| key)
+        .collect();
     let Some(request_state) = seal.mint(&AskStateRef {
         roots_epoch: exchange_asks_roots.then_some(bind.roots_epoch),
         answers: answered.as_ref(),
+        issued_keys: Some(&issued_keys),
         ..AskStateRef::minted(bind, args_digest(), next_round, &nonce, DEFAULT_TTL_SECS)
     }) else {
         return no_sealer();

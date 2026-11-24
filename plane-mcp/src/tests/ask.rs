@@ -680,3 +680,122 @@ fn prompt_retry_answers_the_questions_actually_issued() {
     };
     assert_eq!(answers.to_value(), responses.to_value());
 }
+
+#[test]
+fn retries_keep_issued_keys_when_capabilities_change_and_ignore_unissued_answers() {
+    let rounds = vec![round(&[
+        ("ok", crate::tools_config::ASK_ELICITATION),
+        ("roots", crate::tools_config::ASK_ROOTS),
+    ])];
+    for method in ["tools/call", "prompts/get"] {
+        let mut seal = Plain::default();
+        let bind = Bind {
+            method,
+            ..bind("k")
+        };
+        let AskDecision::Ask { request_state, .. } = decide(
+            &rounds,
+            3,
+            &caps(),
+            Retry::default(),
+            bind,
+            "d",
+            Some(&mut seal),
+        ) else {
+            panic!("issued elicitation")
+        };
+        let state = seal.open(&request_state).unwrap();
+        assert_eq!(state.issued_keys, Some(vec!["ok".to_string()]));
+        let no_caps = Raw::of(&json!({}));
+        let missing = Raw::of(&json!({"roots": []}));
+        assert!(matches!(
+            decide(
+                &rounds,
+                3,
+                &no_caps,
+                Retry {
+                    state: Some(&request_state),
+                    responses: Some(&missing),
+                },
+                bind,
+                "d",
+                Some(&mut seal)
+            ),
+            AskDecision::Refuse(AskRefusal::Unanswered { .. })
+        ));
+        let given = Raw::of(&json!({"ok": true, "roots": ["unsolicited"]}));
+        let AskDecision::Answered(answers) = decide(
+            &rounds,
+            3,
+            &no_caps,
+            Retry {
+                state: Some(&request_state),
+                responses: Some(&given),
+            },
+            bind,
+            "d",
+            Some(&mut seal),
+        ) else {
+            panic!("answered issued key")
+        };
+        assert_eq!(answers.to_value(), json!({"ok": true}));
+    }
+}
+
+#[test]
+fn legacy_states_require_the_configured_round_without_reconstructing_capabilities() {
+    let rounds = vec![round(&[
+        ("ok", crate::tools_config::ASK_ELICITATION),
+        ("roots", crate::tools_config::ASK_ROOTS),
+    ])];
+    let mut seal = Plain::default();
+    let AskDecision::Ask { request_state, .. } = decide(
+        &rounds,
+        3,
+        &caps(),
+        Retry::default(),
+        bind("k"),
+        "d",
+        Some(&mut seal),
+    ) else {
+        panic!("issued elicitation")
+    };
+    let mut legacy = seal.open(&request_state).unwrap();
+    legacy.issued_keys = None;
+    let request_state = format!(
+        "{MARK}{}",
+        busbar_contract::json::to_string(&legacy).unwrap()
+    );
+    let given = Raw::of(&json!({"ok": true}));
+    assert!(matches!(
+        decide(
+            &rounds,
+            3,
+            &caps(),
+            Retry {
+                state: Some(&request_state),
+                responses: Some(&given),
+            },
+            bind("k"),
+            "d",
+            Some(&mut seal)
+        ),
+        AskDecision::Refuse(AskRefusal::Unanswered { .. })
+    ));
+    let given = Raw::of(&json!({"ok": true, "roots": []}));
+    assert!(matches!(
+        decide(
+            &rounds,
+            3,
+            &caps(),
+            Retry {
+                state: Some(&request_state),
+                responses: Some(&given),
+            },
+            bind("k"),
+            "d",
+            Some(&mut seal)
+        ),
+        AskDecision::Answered(_)
+    ));
+}

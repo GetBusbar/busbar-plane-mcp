@@ -41,6 +41,7 @@ fn full_state() -> AskState {
             answers: Some(Raw::of(&upstream_answers)),
         }),
         answers: Some(Raw::of(&answers)),
+        issued_keys: None,
     }
 }
 
