@@ -62,12 +62,12 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "61884b4851ce97e5763a1d625e1161fd505ba573" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "741075bc7a7d82fc2d24413f9a3f0c1a8f5f327a" }
 # The host-side plane port vocabulary and its codecs (dev-only): the flows drive the plane's port as
 # core's session task does.
-busbar-ports = { git = "https://github.com/GetBusbar/busbar", rev = "61884b4851ce97e5763a1d625e1161fd505ba573" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "61884b4851ce97e5763a1d625e1161fd505ba573" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "61884b4851ce97e5763a1d625e1161fd505ba573" }
+busbar-ports = { git = "https://github.com/GetBusbar/busbar", rev = "741075bc7a7d82fc2d24413f9a3f0c1a8f5f327a" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "741075bc7a7d82fc2d24413f9a3f0c1a8f5f327a" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "741075bc7a7d82fc2d24413f9a3f0c1a8f5f327a" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
 foldhash = "0.2"
@@ -83,10 +83,10 @@ percent-encoding = "2"
 
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "61884b4851ce97e5763a1d625e1161fd505ba573", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "741075bc7a7d82fc2d24413f9a3f0c1a8f5f327a", version = "=1.6.0" }
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 88ff9f77722e12aaa9cfc4a114b769bb7e9f66d8 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 64785aff86516f3580d167018f40f9264f64ca93 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
 # Dependency patches are effective only at the consuming workspace root.
@@ -108,4 +108,4 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # row heal does not render, so this workspace takes that crate from core's tree at the core commit (plugin-checks
 # check 3: a path patch resolves from core at the pin's tree). No published dimpl carries the change (0.9.0 newest).
 # Drop when heal renders core's dimpl row in the block above (a second key fails the manifest) or a release has it.
-dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "61884b4851ce97e5763a1d625e1161fd505ba573" }
+dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "741075bc7a7d82fc2d24413f9a3f0c1a8f5f327a" }
