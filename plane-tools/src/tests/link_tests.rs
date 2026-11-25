@@ -162,12 +162,12 @@ fn a_path_the_stream_names_is_posted_to_on_the_members_origin() {
         !open_request(&template()).origin,
         "the GET is the member's own url"
     );
-    let mut link = link();
-    let init = sent(link.message(&event("endpoint", "/messages?sessionId=abc")));
-    assert!(init.origin && link.origin_relative());
-    let initialized = sent(link.message(&message(&offer())));
+    let mut direct = link();
+    let init = sent(direct.message(&event("endpoint", "/messages?sessionId=abc")));
+    assert!(init.origin && direct.origin_relative());
+    let initialized = sent(direct.message(&message(&offer())));
     assert!(initialized.origin);
-    let call = sent(link.posted(initialized.exchange, 202));
+    let call = sent(direct.posted(initialized.exchange, 202));
     assert!(call.origin);
 
     let mut kept = Link::new(template(), refused()).keeping();
