@@ -3231,7 +3231,7 @@ impl Mcp {
                 .and_then(|p| p.text_at("/requestState"))
             {
                 wire::lookup_caller(out, &ask_key(&state))?;
-                call.loaded = Some((crate::cold::text(&state), placeholder_state()));
+                call.loaded = Some(unopened(crate::cold::text(&state)));
                 call.waiting |= wait::LOOKUP;
             }
         } else {
@@ -3250,7 +3250,7 @@ impl Mcp {
                     .map(|state| crate::cold::text(&state))
                 {
                     wire::lookup_caller(out, &ask_key(&state))?;
-                    call.loaded = Some((state, placeholder_state()));
+                    call.loaded = Some(unopened(state));
                 }
             }
             // A listing hides the tools the trust book holds quarantined or changed: ask it about each.
@@ -3491,7 +3491,7 @@ impl Mcp {
         }
         if miss_lookup {
             // The state is unknown, spent or expired: no hit leaves the placeholder, which opens to nothing.
-            s.loaded = s.loaded.take().map(|(id, _)| (id, placeholder_state()));
+            s.loaded = s.loaded.take().map(|(id, _)| unopened(id));
         }
         let publishing_park = s
             .task
@@ -5701,6 +5701,11 @@ impl Mcp {
     }
 }
 
+/// A presented state not (or not yet) found by its LOOKUP: the id it is matched by, and nothing opened.
+fn unopened(id: String) -> (String, AskState) {
+    (id, placeholder_state())
+}
+
 /// An ask state that opens to nothing: what a LOOKUP miss leaves in place of the state.
 fn placeholder_state() -> AskState {
     AskState {
@@ -5765,6 +5770,39 @@ mod ask_redemption_tests {
         }
         assert!(needs_issuance_receipt(false, true, false));
         assert!(!needs_issuance_receipt(true, true, false));
+    }
+
+    /// A presented state its LOOKUP did not find (never written, already spent, or lapsed in the
+    /// store) opens to nothing: refused as one the seal does not hold, never judged against a clock.
+    /// Loop 40798 answered such a miss `state_expired` because the miss opened to a state issued at
+    /// 0 with no window.
+    #[test]
+    fn a_state_its_lookup_missed_is_refused_as_not_held_not_as_expired() {
+        static HOST: Host = Host::new(
+            0,
+            busbar_plugin_abi::host::HostFns {
+                now: None,
+                mono: None,
+                random: None,
+                crypto: None,
+                log: None,
+                log_level: None,
+                grow: None,
+                deployment: None,
+                service: None,
+            },
+        );
+        let missed = unopened(String::from("v2.missed"));
+        let mut seal = RecordSeal {
+            h: &HOST,
+            loaded: Some(&missed),
+            original_params: None,
+            minted: Vec::new(),
+            observation: RootsEpoch::Missing,
+            redeemed: None,
+        };
+        assert_eq!(seal.open("v2.missed").err(), Some(Rejected::AlreadySpent));
+        assert_eq!(seal.open("v2.other").err(), Some(Rejected::AlreadySpent));
     }
 
     #[test]
