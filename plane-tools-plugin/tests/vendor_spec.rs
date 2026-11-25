@@ -2591,7 +2591,7 @@ fn refused_twice(core: &mut Core, node: &Arc<dyn PlanePort>, verify_over_link: b
 /// [`config`] with `fs` bound to the token exchange (`exchanges_token`, a per-caller binding): every request to
 /// it states the scope its credential is asked for (`UP_SCOPE`).
 fn scoped_config() -> Vec<u8> {
-    let mut doc = json::parse(&config()).expect("the configuration is JSON");
+    let mut doc: Value = json::parse(&config()).expect("the configuration is JSON");
     doc["servers"]["fs"]["exchanges_token"] = json!(true);
     json::to_vec(&doc).expect("the configuration is written")
 }
