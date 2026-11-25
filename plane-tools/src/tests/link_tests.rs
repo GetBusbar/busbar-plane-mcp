@@ -152,6 +152,57 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     );
 }
 
+/// An address the `endpoint` event names as a path is a path on the endpoint's ORIGIN (plane revision 2,
+/// `UP_ORIGIN_PATH`; 2A-sec DESIGN-RULING XD-MCP-4): every POST of the link says so, the ones `carry` lowers
+/// included; the GET that opened the stream (the member's own url) does not. A relative address joins under
+/// the member's url as before; a path core would refuse to send (`plane::origin_path_ok`) is never posted to.
+#[test]
+fn a_path_the_stream_names_is_posted_to_on_the_members_origin() {
+    assert!(
+        !open_request(&template()).origin,
+        "the GET is the member's own url"
+    );
+    let mut link = link();
+    let init = sent(link.message(&event("endpoint", "/messages?sessionId=abc")));
+    assert!(init.origin && link.origin_relative());
+    let initialized = sent(link.message(&message(&offer())));
+    assert!(initialized.origin);
+    let call = sent(link.posted(initialized.exchange, 202));
+    assert!(call.origin);
+
+    let mut kept = Link::new(template(), refused()).keeping();
+    sent(kept.message(&event("endpoint", "/messages?sessionId=abc")));
+    let initialized = sent(kept.message(&message(&offer())));
+    let first = sent(kept.posted(initialized.exchange, 202));
+    let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
+    assert!(matches!(
+        kept.message(&message(&result)),
+        LinkStep::Settle(_)
+    ));
+    assert!(first.origin && kept.held());
+    let carried = kept
+        .carry(&template(), false, 9)
+        .unwrap()
+        .expect("a held link carries the next message");
+    assert_eq!(carried.target, "/messages?sessionId=abc");
+    assert!(
+        kept.origin_relative(),
+        "the carried message is origin-relative too"
+    );
+
+    let mut relative = link();
+    let init = sent(relative.message(&event("endpoint", "messages?sessionId=abc")));
+    assert!(!init.origin && !relative.origin_relative());
+
+    let mut refused_path = link();
+    assert_eq!(
+        refused_path.message(&event("endpoint", "/a//messages")),
+        LinkStep::Abandon,
+        "an address core would never send is never posted to"
+    );
+    assert_eq!(refused_path.first(), refused());
+}
+
 #[test]
 fn unrelated_messages_are_read_in_order() {
     let mut link = link();

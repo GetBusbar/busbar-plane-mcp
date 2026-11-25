@@ -2482,10 +2482,13 @@ impl Mcp {
         // A look's page goes where its first page came to: on the `2024-11-05` stream the look holds, or in the
         // member session it opened (or rode); otherwise stateless, as it was asked.
         // A stream that ended while held carries nothing more: the page goes stateless, read as the first was.
+        // A page the link carries goes to the address its stream named: on the member's origin when that was a path.
+        let mut origin = false;
         let lowered = if let Some(link) = s.link.as_mut() {
             let carried = link
                 .carry(&page, true, first + s.pages.read())
                 .map_err(unrepresentable)?;
+            origin = carried.is_some() && link.origin_relative();
             if carried.is_none() {
                 s.link = None;
             }
@@ -2502,6 +2505,9 @@ impl Mcp {
         let page = lowered.as_ref().unwrap_or(&page);
         out.put_text(generic::H_METHOD, page.verb)?;
         out.put_text(generic::H_PATH, &page.target)?;
+        if origin {
+            out.put(tag::UP_ORIGIN_PATH, &[])?;
+        }
         if let Some(scope) = &s.listing_scope {
             out.put_text(tag::UP_SCOPE, scope)?;
         }
@@ -2822,6 +2828,11 @@ impl Mcp {
             .transpose()
             .map_err(unrepresentable)?
             .flatten();
+        // A call the link carries goes to the address its stream named: on the member's origin when that was a path.
+        let origin = carried.is_some()
+            && s.link
+                .as_ref()
+                .is_some_and(crate::link::Link::origin_relative);
         let lowered;
         let call = if let Some(carried) = carried {
             lowered = carried;
@@ -2839,6 +2850,9 @@ impl Mcp {
         s.http_sent = Some(emitted_id(&call.body)?);
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
+        if origin {
+            out.put(tag::UP_ORIGIN_PATH, &[])?;
+        }
         // The scope this call asks the member's token for (round 22): derived, never configured.
         if def.exchanges_token {
             let mut scope = s.up_scope.take().unwrap_or_default();

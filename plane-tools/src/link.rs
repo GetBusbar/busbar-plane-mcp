@@ -98,6 +98,11 @@ pub(crate) struct Link {
     notices: Vec<String>,
     /// The POST whose acknowledgement may still affect this stage, with its own response head.
     pending_post: Option<(u32, u32)>,
+    /// The `endpoint` event named its address as a path (`/messages?...`): a path on the ENDPOINT'S ORIGIN, so
+    /// every message is stated origin-relative (`UP_ORIGIN_PATH`, plane revision 2) and core sends it there,
+    /// never under the member's url (which such a server answers 405). Any other address it named (relative)
+    /// joins under the member's url, as before.
+    origin: bool,
 }
 
 fn request_of(call: &OutboundCall) -> OutboundRequest {
@@ -108,9 +113,12 @@ fn request_of(call: &OutboundCall) -> OutboundRequest {
     }
 }
 
-fn post(exchange: u32, request: OutboundRequest) -> Exchange {
+/// One POST of the link on `exchange`: `origin` = its target is a path on the member's origin (see
+/// [`Link::origin_relative`]).
+fn post(exchange: u32, request: OutboundRequest, origin: bool) -> Exchange {
     Exchange {
         exchange,
+        origin,
         call: OutboundCall {
             verb: "POST",
             target: std::borrow::Cow::Owned(request.url),
@@ -158,6 +166,7 @@ pub(crate) fn open_request(template: &OutboundCall) -> Exchange {
             fields,
             body: Vec::new(),
         },
+        origin: false,
     }
 }
 
@@ -175,6 +184,7 @@ impl Link {
             carried: false,
             notices: Vec::new(),
             pending_post: None,
+            origin: false,
         }
     }
 
@@ -187,6 +197,12 @@ impl Link {
     /// Whether the message in flight rode a held stream: a failure of it has no stateless answer to stand.
     pub(crate) fn carried(&self) -> bool {
         self.carried
+    }
+
+    /// Whether the link's messages go to a path on the member's ORIGIN (the `endpoint` event named its address as
+    /// a path): each is stated `UP_ORIGIN_PATH` right after its `H_PATH`, the ones [`Link::carry`] lowers included.
+    pub(crate) fn origin_relative(&self) -> bool {
+        self.origin
     }
 
     /// Whether the stream is held open for a further message.
@@ -220,7 +236,9 @@ impl Link {
         self.stage = Stage::Calling;
         self.carried = true;
         self.pending_post = Some((exchange, 0));
-        Ok(Some(post(ladder::exchange::CALL, request).call))
+        Ok(Some(
+            post(ladder::exchange::CALL, request, self.origin).call,
+        ))
     }
 
     /// The stateless answer the call falls back to.
@@ -290,7 +308,15 @@ impl Link {
                 else {
                     return self.end(LinkStep::Abandon);
                 };
+                // A path names the endpoint's origin (`message_address` refused `//` and a backslash): it is
+                // stated origin-relative, so it must be of the one form core sends (`origin_path_ok`); an address
+                // core would refuse is never posted to.
+                let origin = data.trim().starts_with('/');
+                if origin && !busbar_plugin_abi::plane::origin_path_ok(path.as_bytes()) {
+                    return self.end(LinkStep::Abandon);
+                }
                 self.address = path;
+                self.origin = origin;
                 self.stage = Stage::Initializing;
                 self.pending_post = Some((ladder::exchange::INITIALIZE, 0));
                 let mut request = OutboundRequest::default();
@@ -306,7 +332,7 @@ impl Link {
                         error,
                     )));
                 }
-                LinkStep::Send(post(ladder::exchange::INITIALIZE, request))
+                LinkStep::Send(post(ladder::exchange::INITIALIZE, request, self.origin))
             }
             Stage::Initializing if name.is_none() || name == Some("message") => {
                 match compat::offered_revision(data.as_bytes()) {
@@ -326,7 +352,7 @@ impl Link {
                                 error,
                             )));
                         }
-                        LinkStep::Send(post(ladder::exchange::INITIALIZED, request))
+                        LinkStep::Send(post(ladder::exchange::INITIALIZED, request, self.origin))
                     }
                     // Another message (not initialize's answer), or an answer that is not an offer.
                     None if self.answers_initialize(data) => self.end(LinkStep::Abandon),
@@ -419,7 +445,7 @@ impl Link {
                     error,
                 )));
             }
-            return LinkStep::Send(post(ladder::exchange::CALL, request));
+            return LinkStep::Send(post(ladder::exchange::CALL, request, self.origin));
         }
         LinkStep::Wait
     }

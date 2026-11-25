@@ -340,6 +340,10 @@ impl Mcp {
         )?;
         out.put_text(generic::H_METHOD, exchange.call.verb)?;
         out.put_text(generic::H_PATH, &exchange.call.target)?;
+        // A `2024-11-05` link's message goes to a path on the member's origin (plane revision 2).
+        if exchange.origin {
+            out.put(tag::UP_ORIGIN_PATH, &[])?;
+        }
         if let Some(scope) = scope {
             out.put_text(tag::UP_SCOPE, scope)?;
         }

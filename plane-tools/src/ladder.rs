@@ -132,6 +132,10 @@ pub(crate) struct Exchange {
     pub exchange: u32,
     /// The request.
     pub call: OutboundCall,
+    /// Its target is a path on the member's ORIGIN, not under its url: the address a `2024-11-05` stream's
+    /// `endpoint` event named as a path. Stated as `UP_ORIGIN_PATH` right after its `H_PATH` (plane revision 2,
+    /// 2A-sec DESIGN-RULING XD-MCP-4); core then sends it to the member's own origin and nowhere else.
+    pub origin: bool,
 }
 
 /// What an answer moves the ladder to.
@@ -289,6 +293,7 @@ impl Ladder {
         let send = Exchange {
             exchange: exchange::INITIALIZE,
             call: call_of("POST", request),
+            origin: false,
         };
         let ladder = Ladder {
             rung: Rung::Initializing,
@@ -442,6 +447,7 @@ impl Ladder {
         Next::Send(Exchange {
             exchange: exchange::INITIALIZED,
             call: call_of("POST", request),
+            origin: false,
         })
     }
 
@@ -482,6 +488,7 @@ impl Ladder {
         Some(Ok(Exchange {
             exchange: exchange::CALL,
             call: call_of("POST", request),
+            origin: false,
         }))
     }
 
@@ -518,6 +525,7 @@ impl Ladder {
             return Next::Send(Exchange {
                 exchange: exchange::INITIALIZE,
                 call: call_of("POST", request),
+                origin: false,
             });
         }
         if self.keep {
@@ -547,6 +555,7 @@ impl Ladder {
         Next::Send(Exchange {
             exchange: exchange::CLOSE,
             call: call_of("DELETE", request),
+            origin: false,
         })
     }
 
