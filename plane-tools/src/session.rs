@@ -554,8 +554,9 @@ pub struct Call {
     pub(crate) scratch: Vec<u8>,
     /// The progress this call relays to its caller (live, when the caller asked): its own state and buffer.
     pub(crate) progress: crate::call::ProgressRelay,
-    /// The ask state a presented `requestState` names, once looked up.
-    pub(crate) loaded: Option<(String, AskState)>,
+    /// The `requestState` a call presents, by id, and the ask state its LOOKUP found (`None`: not
+    /// found, or not yet looked up: unknown, spent or lapsed, it opens to nothing).
+    pub(crate) loaded: Option<(String, Option<AskState>)>,
     /// What the seal minted or redeemed deciding this call.
     pub(crate) minted: Vec<Minted>,
     publication: Option<PendingAsk>,
@@ -1025,7 +1026,7 @@ impl Call {
 
     /// Spend the validated ask before using its answers for admission or rendering.
     fn redeem_ask(&mut self, out: &mut Out<'_>, id: &str, prompt: bool) -> Result<(), Fail> {
-        let Some((_, state)) = self
+        let Some((_, Some(state))) = self
             .loaded
             .as_ref()
             .filter(|(loaded, _)| loaded.as_str() == id)
@@ -1267,7 +1268,7 @@ struct PendingAsk {
 /// busbar's own ask state, as records: every operation is recorded here and written by the call.
 struct RecordSeal<'a> {
     h: &'a Host,
-    loaded: Option<&'a (String, AskState)>,
+    loaded: Option<&'a (String, Option<AskState>)>,
     original_params: Option<&'a Raw>,
     minted: Vec<Minted>,
     observation: RootsEpoch,
@@ -1304,7 +1305,7 @@ impl Seal for RecordSeal<'_> {
 
     fn open(&mut self, blob: &str) -> Result<AskState, Rejected> {
         match self.loaded {
-            Some((id, state)) if id == blob => {
+            Some((id, Some(state))) if id == blob => {
                 let mut state = state.clone();
                 // Old ordinary relay legs selected values by configured name from merged
                 // arguments. The bound request digest identifies the original inputs. An
@@ -3460,7 +3461,7 @@ impl Mcp {
                     {
                         if let Ok(state) = json::parse::<AskState>(value) {
                             let id = id.clone();
-                            s.loaded = Some((id, state));
+                            s.loaded = Some((id, Some(state)));
                             miss_lookup = false;
                         }
                     }
@@ -4131,15 +4132,20 @@ impl Mcp {
                 }
             }
             if matches!(t.resume, Some(crate::task_flow::Resume::Relay(_))) {
-                if let Some((_, seal)) = &s.loaded {
-                    let leg_answers = seal.upstream.as_ref().and_then(|leg| leg.answers.as_ref());
-                    let valid = match &t.inputs {
-                        Some(inputs) => {
+                if let Some((_, state)) = &s.loaded {
+                    let leg_answers = state
+                        .as_ref()
+                        .and_then(|seal| seal.upstream.as_ref())
+                        .and_then(|leg| leg.answers.as_ref());
+                    let valid = match (state, &t.inputs) {
+                        // A state its LOOKUP missed carries no inputs: the seal refuses it below.
+                        (None, inputs) => inputs.is_none(),
+                        (Some(seal), Some(inputs)) => {
                             seal.issued.is_some()
                                 && inputs.answers.as_ref() == leg_answers
                                 && inputs.roots_epoch == seal.roots_epoch
                         }
-                        None => {
+                        (Some(seal), None) => {
                             seal.roots_epoch.is_none()
                                 && !leg_answers.is_some_and(|answers| {
                                     t.unbound_relay()
@@ -4318,7 +4324,8 @@ impl Mcp {
         };
         let old_epoch = match previous {
             Some(id) => {
-                let Some((_, old)) = s.loaded.as_ref().filter(|(loaded, _)| loaded == id) else {
+                let Some((_, Some(old))) = s.loaded.as_ref().filter(|(loaded, _)| loaded == id)
+                else {
                     return s.refuse(out, &ask_refusal_for(s, Rejected::AlreadySpent));
                 };
                 old.roots_epoch
@@ -4444,7 +4451,10 @@ impl Mcp {
             || AskDecision::Refuse(crate::ask::AskRefusal::StateRejected(Rejected::Unavailable));
         if roots_epoch == RootsEpoch::Malformed
             && seal.loaded.is_some_and(|(id, state)| {
-                retry.state == Some(id.as_str()) && state.roots_epoch.is_some()
+                retry.state == Some(id.as_str())
+                    && state
+                        .as_ref()
+                        .is_some_and(|opened| opened.roots_epoch.is_some())
             })
         {
             return roots_unavailable();
@@ -5702,28 +5712,8 @@ impl Mcp {
 }
 
 /// A presented state not (or not yet) found by its LOOKUP: the id it is matched by, and nothing opened.
-fn unopened(id: String) -> (String, AskState) {
-    (id, placeholder_state())
-}
-
-/// An ask state that opens to nothing: what a LOOKUP miss leaves in place of the state.
-fn placeholder_state() -> AskState {
-    AskState {
-        principal: String::new(),
-        method: String::new(),
-        capability: String::new(),
-        args_digest: String::new(),
-        generation: 0,
-        round: 0,
-        nonce: String::new(),
-        issued_at: 0,
-        ttl_secs: 0,
-        roots_epoch: None,
-        issued: None,
-        retained_roots: false,
-        upstream: None,
-        answers: None,
-    }
+fn unopened(id: String) -> (String, Option<AskState>) {
+    (id, None)
 }
 
 fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
