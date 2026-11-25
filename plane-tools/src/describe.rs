@@ -293,10 +293,14 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     for name in HEAD_READ {
         plane::head_read(d, name);
     }
+    // UsageClassRec (unit, flags, expected_units) + class. INTERFACE-MOVE row 10: flags 0, every class
+    // PRICE-REQUIRED (fail closed: a lane whose rate card leaves one unpriced is refused at config apply); this plane
+    // states no UC_PRICE_OPTIONAL class.
+    const CLASS_FLAGS: u32 = 0;
     for (unit, class) in USAGE_CLASSES {
         let mut body = Vec::with_capacity(16 + class.len());
         body.extend_from_slice(&unit.to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&CLASS_FLAGS.to_le_bytes());
         body.extend_from_slice(&f64::NAN.to_le_bytes());
         body.extend_from_slice(class.as_bytes());
         d.item(tag::D_USAGE_CLASS, &body);

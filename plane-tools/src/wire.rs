@@ -62,15 +62,16 @@ pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(
     Ok(())
 }
 
-/// EXPECT beside a FORWARD: this request's expected use of one declared class, `SRC_ESTIMATED`, for core's
-/// candidate cost recipes and budget reservation. Valid only in the answer that carries the FORWARD.
-pub(crate) fn expect(out: &mut Out<'_>, class: &str, amount: u64) -> Result<(), Fail> {
+/// EXPECT beside a FORWARD: this request's expected use of one declared class, for core's candidate cost recipes
+/// and budget reservation. Its `source` is reserved and 0 (INTERFACE-MOVE row 20: SRC_ESTIMATED is retired; core
+/// refuses any other value). Valid only in the answer that carries the FORWARD.
+pub(crate) fn expect(out: &mut impl Writer, class: &str, amount: u64) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::EXPECT,
         &UsageRec {
             amount,
             scale: 0,
-            source: plane::SRC_ESTIMATED,
+            source: 0,
         },
         class.as_bytes(),
     )?;
@@ -430,4 +431,25 @@ pub(crate) fn sight<'a>(
     }
     out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use busbar_plugin_abi::plane::{tag, UsageRec};
+    use busbar_plugin_abi::records::{Records, Reply};
+
+    /// INTERFACE-MOVE row 20: EXPECT states source 0 (the reserved value), never a retired usage source.
+    #[test]
+    fn expect_states_source_zero() {
+        let mut out = Reply::new();
+        super::expect(&mut out, crate::describe::CLASS_TOOL_CALLS, 1).expect("written");
+        let recs: Vec<_> = Records::new(out.as_bytes())
+            .collect::<Result<_, _>>()
+            .expect("framed");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].tag, tag::EXPECT);
+        let (rec, class) = recs[0].pod_tail::<UsageRec>().expect("a UsageRec");
+        assert_eq!((rec.amount, rec.scale, rec.source), (1, 0, 0));
+        assert_eq!(class, crate::describe::CLASS_TOOL_CALLS.as_bytes());
+    }
 }

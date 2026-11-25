@@ -253,7 +253,6 @@ impl Told {
             // CONNECT and MINT no longer exist (the loader refuses them). The MCP plane issues no credential either:
             // a plane that asks core to issue one (I_ISSUE_FOR_RESOURCE) fails every case.
             PlaneOut::IssueForResource { .. } => self.unserved.push("I_ISSUE_FOR_RESOURCE"),
-            PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Channel { exchange, .. } => self.channel = Some(exchange),
             PlaneOut::ChReady { tail, .. } => self.ready.push(tail.to_vec()),
             PlaneOut::ExMsg { flags, bytes, .. } => self.sent.push((flags, bytes.to_vec())),
@@ -4603,8 +4602,8 @@ fn output_gate_channel_refusal_ignores_late_result() {
 // ---- GENERIC UNITS: a tools/call states its expected tool call ----
 
 /// A budget on `tool_calls` reserves before the call goes out: the answer that FORWARDs a `tools/call` to
-/// its member states EXPECT `tool_calls` = 1 (scale 0; the loader accepts it only as `SRC_ESTIMATED` and
-/// only beside the FORWARD), once. A call that resumes busbar's own ask is forwarded the same way and
+/// its member states EXPECT `tool_calls` = 1 (scale 0, source 0: INTERFACE-MOVE row 20; the loader accepts it only
+/// beside the FORWARD), once. A call that resumes busbar's own ask is forwarded the same way and
 /// expects the same.
 #[test]
 fn a_forwarded_tools_call_expects_one_tool_call() {

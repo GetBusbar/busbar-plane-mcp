@@ -229,7 +229,6 @@ impl Told {
             // CONNECT and MINT no longer exist (the loader refuses them). The MCP plane issues no credential either:
             // a plane that asks core to issue one (I_ISSUE_FOR_RESOURCE) fails every case.
             PlaneOut::IssueForResource { .. } => self.unserved.push("I_ISSUE_FOR_RESOURCE"),
-            PlaneOut::Sign { .. } => self.unserved.push("SIGN"),
             PlaneOut::Work { .. } => self.unserved.push("WORK"),
             PlaneOut::UpBody(bytes) => self.up_bodies.push(bytes.to_vec()),
             PlaneOut::UpNew { exchange, .. } => self.exchanges.push(exchange),
