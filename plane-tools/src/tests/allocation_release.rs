@@ -6,8 +6,8 @@
 //! return to where they started. The engine's watch allocator counts them: every block allocated
 //! in the scope is freed by its end.
 
-use busbar_contract::abi::sdk::test_support::watch::Watch;
 use busbar_contract::json::json;
+use busbar_plugin_test::Watch;
 
 #[global_allocator]
 static ALLOCATOR: Watch = Watch::new();
