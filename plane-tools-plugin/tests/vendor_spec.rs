@@ -446,6 +446,9 @@ struct Up {
     /// The scope its credential is asked for (`UP_SCOPE`), when the plane stated one.
     scope: Option<String>,
     body: Vec<u8>,
+    /// The plane stated its path origin-relative (`UP_ORIGIN_PATH`, plane revision 2): core sends it to the
+    /// member's own origin, not under the member's url.
+    origin: bool,
 }
 
 struct ChildFrame {
@@ -566,6 +569,7 @@ impl Told {
             }),
             PlaneOut::UpMethod(method) => self.current().method = String::from(method),
             PlaneOut::UpPath(path) => self.current().path = String::from(path),
+            PlaneOut::UpOriginPath => self.current().origin = true,
             PlaneOut::UpScope(scope) => self.current().scope = Some(String::from(scope)),
             PlaneOut::UpBody(bytes) => self.current().body.extend_from_slice(bytes),
             _ => {}
@@ -2845,6 +2849,71 @@ fn vendor_spec_m7_an_upstream_2024_11_05_server_is_reached_at_the_address_its_st
     assert_eq!(flight.told.status, Some(200));
     assert_eq!(flight.told.json()["result"]["content"][0]["text"], "read");
     flight.end(&mut core);
+}
+
+/// The address a `2024-11-05` stream's `endpoint` event names as a path (`/messages?sessionId=...`) is a path on
+/// the ENDPOINT'S ORIGIN, not under the member's configured url (a member at `https://h/mcp` takes its messages at
+/// `https://h/messages?...`, not `https://h/mcp/messages?...`, which such a server answers 405). Every message of
+/// the link is stated origin-relative (`UP_ORIGIN_PATH`, plane revision 2; 2A-sec DESIGN-RULING XD-MCP-4), so core
+/// sends it to the member's own origin and nowhere else; the exchanges before the link, addressed to the member's
+/// url itself, are not.
+#[test]
+fn vendor_spec_m7_every_message_to_the_address_the_stream_names_is_origin_relative() {
+    rests_on(
+        &TRANSPORTS_2024_11_05,
+        "the client to use for sending messages. All subsequent client messages **MUST** be sent",
+    );
+    let mut core = Core::new();
+    let node = core.node();
+    let (mut flight, _link) = linked_call(&mut core, &node, true);
+    let before = flight.told.ups.len();
+    assert!(
+        flight.told.ups.iter().all(|up| !up.origin),
+        "the exchanges to the member's own url are not origin-relative"
+    );
+    flight.child(&mut core, &framed("endpoint", "/messages?sessionId=up-1"));
+    let (exchange, initialize) = {
+        let up = &flight.told.ups[before];
+        assert_eq!(up.path, "/messages?sessionId=up-1");
+        assert!(up.origin, "initialize goes to the endpoint's origin");
+        (up.exchange, parsed(&up.body))
+    };
+    flight.head(&mut core, exchange, 202, None);
+    flight.finished(&mut core, exchange);
+    let answer = json!({"jsonrpc": "2.0", "id": initialize["id"].clone(), "result": {
+        "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+        "serverInfo": {"name": "old", "version": "1"}}});
+    let event = String::from_utf8(json::to_vec(&answer).expect("a document")).expect("UTF-8");
+    flight.child(&mut core, &framed("message", &event));
+    let exchange = {
+        let up = &flight.told.ups[before + 1];
+        assert!(
+            up.origin,
+            "notifications/initialized goes to the endpoint's origin"
+        );
+        up.exchange
+    };
+    flight.head(&mut core, exchange, 202, None);
+    flight.finished(&mut core, exchange);
+    let (exchange, result) = {
+        let up = &flight.told.ups[before + 2];
+        assert_eq!(parsed(&up.body)["method"], "tools/list");
+        assert!(up.origin, "the listing goes to the endpoint's origin");
+        (
+            up.exchange,
+            live_catalogue::listed(&config(), "fs", &up.body),
+        )
+    };
+    flight.head(&mut core, exchange, 202, None);
+    flight.finished(&mut core, exchange);
+    flight.child(
+        &mut core,
+        &framed("message", &String::from_utf8(result).expect("UTF-8")),
+    );
+    let up = flight.told.ups.last().expect("the verified call");
+    assert_eq!(parsed(&up.body)["method"], "tools/call");
+    assert_eq!(up.path, "/messages?sessionId=up-1");
+    assert!(up.origin, "the call goes to the endpoint's origin");
 }
 
 /// An `endpoint` event naming another origin is never followed: no message is posted, the caller is answered
