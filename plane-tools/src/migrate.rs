@@ -645,16 +645,18 @@ mod documented_block_tests {
         assert!(s.section.servers.contains_key("files"));
     }
 
+    /// The two places a format-2 bag may still state the audience (beside the bag, inside its `resource`
+    /// block) must agree. The legacy `tools:`/`mcp:` roots this test once used are refused by `format` since bc3fee2b.
     #[test]
-    fn wrapped_and_flat_legacy_audiences_must_agree() {
-        let conflict = settle(br#"{"tools":{},"canonical_uri":"https://gateway.example.com/tools","mcp":{"canonical_uri":"https://gateway.example.com/mcp"}}"#)
-            .expect_err("the legacy audiences differ");
+    fn the_bag_and_block_audiences_must_agree() {
+        let conflict = settle(br#"{"format":2,"canonical_uri":"https://gateway.example.com/tools","resource":{"canonical_uri":"https://gateway.example.com/mcp"}}"#)
+            .expect_err("the audiences differ");
         assert!(conflict
             .text()
             .contains("audience and mcp.canonical_uri differ"));
 
-        let settled = settle(br#"{"tools":{},"canonical_uri":"https://gateway.example.com/mcp","mcp":{"canonical_uri":"https://gateway.example.com/mcp"}}"#)
-            .expect("the same legacy audience can be bound twice");
+        let settled = settle(br#"{"format":2,"canonical_uri":"https://gateway.example.com/mcp","resource":{"canonical_uri":"https://gateway.example.com/mcp"}}"#)
+            .expect("the same audience can be bound twice");
         let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
         for id in crate::describe::AUDIENCE_ROUTES {
             assert_eq!(
@@ -681,8 +683,9 @@ mod documented_block_tests {
             let settled = settle(bag).expect(std::str::from_utf8(bag).unwrap());
             assert!(settled.resource.authorization_servers.is_empty());
         }
-        let flat = settle(br#"{"scopes_supported":["mcp.tools.read"],"allowed_origins":["https://client.example"]}"#)
-            .expect("an issuer-free flat endpoint");
+        // The pre-format-2 flat spelling is gone (bc3fee2b); the same issuer-free endpoint is a format-2 block.
+        let flat = settle(br#"{"format":2,"resource":{"scopes_supported":["mcp.tools.read"],"allowed_origins":["https://client.example"]}}"#)
+            .expect("an issuer-free endpoint block");
         assert!(flat.resource.authorization_servers.is_empty());
         assert_eq!(flat.resource.scopes_supported, ["mcp.tools.read"]);
         assert_eq!(flat.resource.allowed_origins, ["https://client.example"]);
@@ -747,12 +750,15 @@ mod reboot_tests {
             ("own", "connection", UpstreamCreds::Connection),
             ("connection", "own", UpstreamCreds::Own),
         ] {
-            let mut source = json!({"upstream_credentials":default,"files":{
+            // Format 2 (the pre-format-2 flat section is refused since bc3fee2b): a per-user connection is a
+            // core-owned registration.
+            let mut source = json!({"format":2,"upstream_credentials":default,"servers":{"files":{
                 "url":"https://files.example/mcp","pin":{"mechanism":"unpinned"},"upstream_credentials":mode
-            }});
+            }}});
             if mode == "connection" {
-                source["files"]["auth"] = auth.clone();
-                source["files"]["apps"] = json!({"enabled":true});
+                source["servers"]["files"]["auth"] = auth.clone();
+                source["servers"]["files"]["apps"] = json!({"enabled":true});
+                source["servers"]["files"]["core_upstream"] = json!(true);
             }
             let first = settle(&json::to_vec(&source).unwrap()).expect("authored override");
             assert_eq!(
@@ -777,9 +783,15 @@ mod reboot_tests {
                 json!([])
             };
             let second = settle(&json::to_vec(&visible).unwrap()).expect("reopened member");
+            // Core consumed every `upstream_credentials` word; the binding list is all the plane reads. A
+            // member it names is a connection; one it does not name is no connection (core holds which
+            // mode), and an unmarked member is the default, `own`.
             assert_eq!(
-                second.section.effective_upstream_credentials("files"),
-                Some(expected)
+                second
+                    .section
+                    .effective_upstream_credentials("files")
+                    .unwrap_or_default(),
+                expected
             );
             assert_eq!(
                 second.section.servers["files"].apps.enabled,
