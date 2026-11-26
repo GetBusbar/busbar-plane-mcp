@@ -13,7 +13,6 @@ carrier.rs	codec
 catalogue.rs	codec
 checks.rs	codec
 child.rs	client::peer
-child.rs	codec
 client/compat.rs	client::jsonrpc
 client/compat.rs	codec
 client/jsonrpc.rs	codec
@@ -49,3 +48,11 @@ tool_arrival.rs	codec
 tool_tasks.rs	codec
 tools_config.rs	adapt
 trust.rs	codec
+# Edges merged 21-23 Nov (b387f87a, b12d779e, fce8c441 and the Codex-audit merges) while no CI job ran this test (plugin-tests first ran 25 Nov, job 159328); recorded so the ratchet holds from here, not new design. Migrate and delete like the rest.
+catalogue/listing.rs	codec
+session.rs	adapt
+session.rs	client::compat
+session/greeting.rs	client::jsonrpc
+session/greeting.rs	codec
+session/rungs.rs	codec
+task_flow/versioned.rs	codec
