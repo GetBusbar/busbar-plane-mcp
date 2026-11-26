@@ -15,9 +15,9 @@ pub fn read_tools_section(settings: &[u8]) -> Result<ToolsCfg, String> {
     if settings.is_empty() {
         return Ok(ToolsCfg::default());
     }
-    // Through `parse_foreign`: the section split reads each registration as a foreign YAML value.
-    let cfg =
-        busbar_contract::json::parse_foreign::<ToolsCfg>(settings).map_err(|e| e.to_string())?;
+    // Through `parse_foreign` (the section split reads each registration as a foreign YAML value), then
+    // the plane's rules outside serde (RULING E8).
+    let cfg = ToolsCfg::read(settings)?;
     crate::tools_config::validate_published_names(&cfg)?;
     Ok(cfg)
 }

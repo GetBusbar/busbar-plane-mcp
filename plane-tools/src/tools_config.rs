@@ -664,39 +664,62 @@ impl ToolsCfg {
             .and_then(|d| d.upstream_credentials)
             .or(self.all_server_upstream_credentials)
     }
+
+    /// THE SECTION READ: the shape through the JSON facade, then the value-level rules OUTSIDE serde
+    /// (RULING E8, option 2). The facade answers a serde refusal in its fixed words only (it never
+    /// echoes a value), so a rule judged inside `Deserialize` reached the operator as "JSON value does
+    /// not match the expected type". Judged here, each refusal is the plane's own sentence, naming the
+    /// registration and the key, never a value.
+    ///
+    /// # Errors
+    /// The facade's fixed text for a shape the types do not read; otherwise the first rule's own reason.
+    pub fn read(text: &[u8]) -> Result<Self, String> {
+        let cfg =
+            busbar_contract::json::parse_foreign::<ToolsCfg>(text).map_err(|e| e.to_string())?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// The value-level rules over every registration, in the order the section read them: each
+    /// entry's [`validate_server`], then each entry's connection rules under its effective mode.
+    ///
+    /// # Errors
+    /// The first refusal, in the plane's own words.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, def) in &self.servers {
+            validate_server(name, def)?;
+        }
+        for (name, def) in &self.servers {
+            validate_connection(
+                name,
+                def,
+                def.upstream_credentials
+                    .or(self.all_server_upstream_credentials),
+                false,
+            )?;
+        }
+        Ok(())
+    }
 }
 
+/// The SHAPE only: every value-level rule runs in [`ToolsCfg::validate`], outside serde (RULING E8).
 impl<'de> Deserialize<'de> for ToolsCfg {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        read_section(deserializer, false)
+        let section = split_section::<D, McpServerDefCfg>(
+            deserializer,
+            SECTION,
+            SUBJECT_NOUN,
+            |_, _| Ok(()),
+        )?;
+        Ok(ToolsCfg {
+            all_server_hooks: section.hooks,
+            all_server_upstream_credentials: section.upstream_credentials,
+            servers: section.entries,
+        })
     }
-}
-
-fn read_section<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-    migrating_legacy: bool,
-) -> Result<ToolsCfg, D::Error> {
-    let section =
-        split_section::<D, McpServerDefCfg>(deserializer, SECTION, SUBJECT_NOUN, validate_server)?;
-
-    for (name, def) in &section.entries {
-        validate_connection(
-            name,
-            def,
-            def.upstream_credentials.or(section.upstream_credentials),
-            migrating_legacy,
-        )
-        .map_err(serde::de::Error::custom)?;
-    }
-
-    Ok(ToolsCfg {
-        all_server_hooks: section.hooks,
-        all_server_upstream_credentials: section.upstream_credentials,
-        servers: section.entries,
-    })
 }
 
 fn validate_connection(

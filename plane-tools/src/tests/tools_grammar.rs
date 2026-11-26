@@ -18,7 +18,7 @@ use crate::client::jsonrpc::ServerAsk;
 /// registrations): what one server's well-formedness is judged by.
 fn grammar(section: Value) -> Result<ToolsCfg, String> {
     let text = busbar_contract::json::to_vec(&section).map_err(|e| e.to_string())?;
-    busbar_contract::json::parse_foreign::<ToolsCfg>(&text).map_err(|e| e.to_string())
+    ToolsCfg::read(&text)
 }
 
 /// The door's own `validate` over the whole section (what boot runs through the folded row).
@@ -884,6 +884,26 @@ fn refusal_of(extra: Value) -> String {
     let def: super::McpServerDefCfg =
         busbar_contract::json::from_value(&s).expect("the shape reads");
     super::validate_server("canary", &def).expect_err("the registration is refused")
+}
+
+/// RULING E8 (option 2): the section read reaches the operator with the plane's own reason, naming
+/// the registration and the key, and with no byte of the bad value.
+#[test]
+fn a_section_refusal_is_the_planes_own_reason_and_echoes_no_value() {
+    let pin = format!("sha256/{CANARY}");
+    let err = grammar(json!({"fs": {
+        "url": "https://fs.internal/mcp",
+        "pin": {"mechanism": "cert_spki"},
+        "tls": {"pin_spki": [pin]}
+    }}))
+    .expect_err("a malformed pin is refused");
+    assert!(err.contains("tools.fs"), "names the registration: {err}");
+    assert!(err.contains("`tls.pin_spki[0]`"), "names the key: {err}");
+    assert!(!err.contains(CANARY), "echoes no value: {err}");
+    assert!(
+        !err.contains("JSON value does not match the expected type"),
+        "the plane's reason, not the facade's fixed text: {err}"
+    );
 }
 
 /// An invalid endpoint is identified by its setting; its path and the other operator-supplied fields stay private.

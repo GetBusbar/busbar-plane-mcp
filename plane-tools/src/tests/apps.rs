@@ -294,8 +294,7 @@ fn scalar_ui_with_legacy_alias_is_refused_without_indexing_it() {
 fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy() {
     fn plane(cfg: &Value) -> Result<crate::tools_config::ToolsCfg, String> {
         let text = busbar_contract::json::to_vec(cfg).map_err(|e| e.to_string())?;
-        busbar_contract::json::parse_foreign::<crate::tools_config::ToolsCfg>(&text)
-            .map_err(|e| e.to_string())
+        crate::tools_config::ToolsCfg::read(&text)
     }
     let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
     // Existing approvals cover the original properties-only spelling.

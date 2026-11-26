@@ -262,7 +262,9 @@ fn parse_section(mut section: Map) -> Result<ToolsCfg, Fail> {
     // ToolsCfg reads each registration through the section split (a foreign YAML value): numbers reach
     // it through `parse_foreign`, in binary64, never as the facade's exact-number token map.
     let text = json::to_vec(&Value::from(section)).map_err(|e| config_error(e.to_string()))?;
-    let cfg = json::parse_foreign::<ToolsCfg>(&text).map_err(|e| config_error(e.to_string()))?;
+    // The shape, then the plane's own rules outside serde (RULING E8): a refusal reaches the operator in the
+    // plane's words, not the facade's fixed text.
+    let cfg = ToolsCfg::read(&text).map_err(config_error)?;
     crate::tools_config::validate_published_names(&cfg).map_err(config_error)?;
     Ok(cfg)
 }
