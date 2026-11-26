@@ -2690,14 +2690,23 @@ fn vendor_spec_m7_a_scoped_call_never_holds_an_unscoped_2024_11_05_stream() {
             .iter()
             .filter(|(_, action, _)| action.starts_with("mcp_tool."))
             .collect();
+        // The admission's row (written beside the FORWARD, before the member's transport is known),
+        // then the refusal's one row: the refused call's own, its tool, rejected.
         assert_eq!(
             rows,
-            [&(
-                p::AUDIT_REJECTED,
-                String::from("mcp_tool.call"),
-                String::from("mcp_tool:fs_read_file")
-            )],
-            "verify_over_link={verify_over_link}: the one audit row is the refused call's own"
+            [
+                &(
+                    p::AUDIT_APPLIED,
+                    String::from("mcp_tool.call"),
+                    String::from("mcp_tool:fs_read_file")
+                ),
+                &(
+                    p::AUDIT_REJECTED,
+                    String::from("mcp_tool.call"),
+                    String::from("mcp_tool:fs_read_file")
+                )
+            ],
+            "verify_over_link={verify_over_link}: the one refusal row is the refused call's own"
         );
         flight.end(&mut core);
     }
