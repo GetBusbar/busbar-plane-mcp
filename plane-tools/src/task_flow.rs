@@ -1195,6 +1195,21 @@ impl Mcp {
             let rounds =
                 tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
             if let Some((round, asks)) = tasks::next_round(rounds, 0, answers) {
+                // A park sends nothing, so the look a drifted tool was admitted on never runs: the
+                // book's current verdict decides (its grant was already asked afresh by the admission).
+                let verdict = s
+                    .trusted
+                    .get(&admitted.entry.key() as &dyn crate::catalogue::ToolPair)
+                    .copied()
+                    .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
+                if let Some(call::Admission::Refused(refusal, line)) =
+                    call::drifted_refusal(&admitted.id, &admitted.entry, verdict)
+                {
+                    if let Some(line) = line {
+                        self.record_line(out, &mut s.scratch, &line)?;
+                    }
+                    return s.refuse(out, &refusal);
+                }
                 let mut park = Park::asks(
                     round,
                     asks,

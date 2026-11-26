@@ -613,6 +613,20 @@ pub enum Trust {
 /// The refusal reason of a tool the server does not offer (the catalogue's own word).
 pub(crate) const REASON_UNKNOWN_TOOL: &str = "unknown_tool";
 
+/// The refusal of a drifted tool (`CHANGED`, `QUARANTINED`) the admission let through only on a look
+/// (VERIFY-ON-CALL): `None` for every other verdict. What sends nothing (a task parking on its next operator
+/// round) never reaches that look, so it is refused here on the book's verdict as it stands.
+pub(crate) fn drifted_refusal(
+    id: &impl Serialize,
+    entry: &ToolEntry,
+    verdict: u64,
+) -> Option<Admission> {
+    if verdict != DISTRUST_CHANGED && verdict != DISTRUST_QUARANTINED {
+        return None;
+    }
+    trust_answer(id, &entry.namespaced, entry, Trust::Verdict(verdict))
+}
+
 /// THE KERNEL'S VERDICT RENDERED in this dialect's words: `None` when it serves. An item the kernel
 /// never sighted is not found (`404`, as a name the catalogue does not carry); one it knows and the
 /// operator has not granted, and every other distrust, is refused (`403`).
