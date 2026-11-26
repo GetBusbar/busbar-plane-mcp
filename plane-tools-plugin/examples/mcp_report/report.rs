@@ -96,8 +96,8 @@ pub fn tally(results: &Path, required: &Path) -> Result<Tally, String> {
             .ok_or_else(|| format!("{scenario}: checks.json is not a non-empty array"))?;
         let mut evaluated = false;
         for check in list.iter() {
-            let id = check
-                .get("id")
+            let id_value = check.get("id");
+            let id = id_value
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("{scenario}: a check has no id"))?;
@@ -158,8 +158,8 @@ pub fn controls(legs: &BTreeMap<String, bool>) -> (&'static str, &'static str) {
 /// The number of cases the battery control's baseline accepts (its `expectedFailures`).
 pub fn baseline_cases(path: &Path) -> Result<u64, String> {
     let v = read_json(path)?;
-    let list = v
-        .get("expectedFailures")
+    let failures = v.get("expectedFailures");
+    let list = failures
         .as_array()
         .ok_or_else(|| format!("{}: no expectedFailures array", path.display()))?;
     Ok(list.iter().count() as u64)
