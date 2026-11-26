@@ -470,6 +470,18 @@ pub(crate) fn reject_changed_operator_task(s: &mut Call, out: &mut Out<'_>) -> R
     )
 }
 
+/// A park sends nothing, so the look a drifted tool was admitted on (VERIFY-ON-CALL) never runs: before a task
+/// parks on its own operator round (a new task's first, a resumed task's next), the book's current verdict
+/// decides. `Some` = the refusal to answer (its grant was already asked afresh by the admission).
+fn drifted_park(s: &Call, admitted: &AdmittedCall) -> Option<call::Admission> {
+    let verdict = s
+        .trusted
+        .get(&admitted.entry.key() as &dyn crate::catalogue::ToolPair)
+        .copied()
+        .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
+    call::drifted_refusal(&admitted.id, &admitted.entry, verdict)
+}
+
 /// PARK the task this session runs: the document's chunks, then the commit to `input_required` predicated on
 /// the state it last wrote. The session ends when the commit is answered.
 pub(crate) fn park_task(
@@ -1018,6 +1030,14 @@ impl Mcp {
             digest: tasks::run_digest(&run),
         };
         let parked = first.is_some();
+        if parked {
+            if let Some(call::Admission::Refused(refusal, line)) = drifted_park(s, &admitted) {
+                if let Some(line) = line {
+                    self.record_line(out, &mut s.scratch, &line)?;
+                }
+                return s.refuse(out, &refusal);
+            }
+        }
         let Ok(incarnation) = h.random::<16>() else {
             return s.refuse(out, &start_unavailable(admitted.id));
         };
@@ -1195,16 +1215,7 @@ impl Mcp {
             let rounds =
                 tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
             if let Some((round, asks)) = tasks::next_round(rounds, 0, answers) {
-                // A park sends nothing, so the look a drifted tool was admitted on never runs: the
-                // book's current verdict decides (its grant was already asked afresh by the admission).
-                let verdict = s
-                    .trusted
-                    .get(&admitted.entry.key() as &dyn crate::catalogue::ToolPair)
-                    .copied()
-                    .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
-                if let Some(call::Admission::Refused(refusal, line)) =
-                    call::drifted_refusal(&admitted.id, &admitted.entry, verdict)
-                {
+                if let Some(call::Admission::Refused(refusal, line)) = drifted_park(s, &admitted) {
                     if let Some(line) = line {
                         self.record_line(out, &mut s.scratch, &line)?;
                     }
