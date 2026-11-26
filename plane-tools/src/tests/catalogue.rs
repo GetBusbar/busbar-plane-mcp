@@ -335,9 +335,8 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
     apps["fs"]["tools_allow"]["dash"]["schema_hash"] =
         busbar_contract::json::Value::from(hash.as_str());
     // The member as core hands it over: its endpoint and consent registration are core's.
-    let cfg: crate::tools_config::ToolsCfg =
-        busbar_contract::json::parse_foreign(&busbar_contract::json::to_vec(&apps).unwrap())
-            .unwrap();
+    let cfg = crate::tools_config::ToolsCfg::read(&busbar_contract::json::to_vec(&apps).unwrap())
+        .unwrap();
     let c = Catalogue::build(1, &cfg);
     let listed = |app_sees: bool, hide_dash: bool| {
         names(
