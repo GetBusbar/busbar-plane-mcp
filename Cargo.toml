@@ -84,7 +84,6 @@ percent-encoding = "2"
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
 [patch.'https://github.com/GetBusbar/busbar']
 busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "c8da345e8d48978263c26c274c2f6a23bf729f78", version = "=1.6.0" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "c8da345e8d48978263c26c274c2f6a23bf729f78" }
 
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 893bb16f0fda091d7b29e14fdf3e25b8b03c2f77 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
