@@ -1102,10 +1102,10 @@ impl Mcp {
         admitted: std::sync::Arc<AdmittedCall>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        if s.task
-            .as_ref()
-            .is_some_and(|t| h.mono_ns() >= t.lease_until_ns)
-        {
+        // `channel` (pure: no host services) judges the lease by this reading, the last before the FORWARD.
+        let now = h.mono_ns();
+        s.callback_mono_ns = now;
+        if s.task.as_ref().is_some_and(|t| now >= t.lease_until_ns) {
             return end_task(
                 s,
                 out,

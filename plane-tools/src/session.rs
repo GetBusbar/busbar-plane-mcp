@@ -1834,14 +1834,16 @@ impl Plane for Mcp {
 
     fn channel(
         &self,
-        h: &Host,
+        _h: &Host,
         s: &mut Call,
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // `channel` is a pure entry (ABI: no host services; a clock read is FAULT BadRecords): the lease is
+        // judged by the reading the op that stated the FORWARD took (`task_forward`, `piece`).
         if s.task
             .as_ref()
-            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
+            .is_some_and(|t| t.live && !t.may_send(s.callback_mono_ns))
         {
             return Err(Fail::refused_because(
                 refused::R_INVALID,
