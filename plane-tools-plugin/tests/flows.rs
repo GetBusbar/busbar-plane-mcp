@@ -3288,6 +3288,42 @@ fn a_matching_operator_task_binding_still_requires_current_grants_and_trust() {
     }
 }
 
+/// A new task whose first operator round would park it sends nothing, so the look a drifted tool is admitted
+/// on never runs: the create is refused on the book's current verdict instead of parking a task that waits on
+/// a tool its trust check has already failed (the same rule task_gate keeps for a resumed task).
+#[test]
+fn a_new_operator_task_on_a_drifted_tool_is_refused_before_it_parks() {
+    for verdict in [p::DISTRUST_QUARANTINED, p::DISTRUST_CHANGED] {
+        let mut core = Core::new();
+        core.grant("alice", &["mcp_server:files", "mcp_tool:worksheet"]);
+        core.distrust
+            .insert(("files".to_owned(), "edit_sheet".to_owned()), verdict);
+        let node = core.open("first", WORKSHEET_TASK.as_bytes());
+        let created = one(
+            &mut core,
+            &node,
+            "alice",
+            &tools_call("worksheet", json!({}), json!({}), worksheet_tasks()),
+            None,
+        );
+        let body = String::from_utf8_lossy(&created.body).into_owned();
+        assert!(!created.forward, "{verdict}: nothing is sent: {body}");
+        assert_eq!(created.status, Some(403), "{verdict}: {body}");
+        assert!(
+            find_str(&created.json(), "taskId").is_none(),
+            "{verdict}: no task is created: {body}"
+        );
+        assert!(
+            !core
+                .records
+                .keys()
+                .any(|(owner, key)| owner == "alice" && key.starts_with(b"task/")),
+            "{verdict}: no task record is written"
+        );
+        assert!(body.contains("quarantined"), "{verdict}: {body}");
+    }
+}
+
 // ---- #389 breaker refusal rendering (G1 and G3), in the shape docs/mcp.md promises (PS-7) ----
 
 /// The text core writes for an exhausted walk (`refused_row(R_NO_ROUTE)` in core's `refusal.rs`).
