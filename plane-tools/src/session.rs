@@ -6206,7 +6206,9 @@ mod listing_page_transport_tests {
             .unwrap();
         assert_eq!(path.text().unwrap(), "/messages?session=one");
         let id = Mcp::sent_operation_id(&s).unwrap().clone();
-        let final_page = json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}});
+        // The id as the JSON value it is (a `Raw` in `json!` would be sonic's raw-value token map).
+        let sent = crate::codec::wire_json::parse(id.as_bytes()).unwrap();
+        let final_page = json::json!({"jsonrpc":"2.0","id":sent,"result":{"tools":[]}});
         let link = s.link.as_mut().unwrap();
         let crate::link::LinkStep::Settle(answer) = link.message(final_page.to_string().as_bytes())
         else {
