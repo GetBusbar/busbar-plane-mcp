@@ -598,7 +598,14 @@ fn the_streamed_digest_is_the_digest_of_the_whole_serialisation() {
 #[test]
 fn a_minted_state_is_the_stored_records_bytes() {
     let mut seal = Plain::default();
-    let leg = child_leg();
+    // An HTTP member's leg: a native child leg is never minted (7ad5c472).
+    let leg = UpstreamLeg {
+        member: "fs".to_owned(),
+        state: Some(Raw::of(&json!("upstream-state"))),
+        round: 1,
+        child: None,
+        answers: Some(Raw::of(&json!({"workspace": []}))),
+    };
     let blob = relay_state(bind("k"), "d", leg, &mut seal).expect("sealed");
     let written = blob.strip_prefix(MARK).expect("marked");
     let state: AskState = busbar_contract::json::parse_str(written).expect("a record");
