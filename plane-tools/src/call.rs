@@ -1649,13 +1649,15 @@ impl ProgressRelay {
     pub(crate) fn frame(&mut self, message: &[u8], caller: &Raw, to: ProgressTo) -> Option<&[u8]> {
         use crate::codec::wire_json::{canonical, same_id};
         use crate::ir::{Identifier, Json, Metadata, Notification, Operation};
-        let message = message.trim_ascii();
+        // The size limit is the member's message as it arrived: padding does not make an oversized
+        // message fit.
         if self.relayed >= PROGRESS_MAX
             || message.len() > PROGRESS_FRAME_MAX
             || caller.as_bytes().len() > PROGRESS_FRAME_MAX
         {
             return None;
         }
+        let message = message.trim_ascii();
         let (sent, source, target) = self.correlation.as_ref()?;
         let mut request = crate::registry::read_request(*source, message).ok()?;
         let Operation::Notification(Notification::Progress(progress)) = &mut request.operation
