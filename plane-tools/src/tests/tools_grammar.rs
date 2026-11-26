@@ -1508,3 +1508,43 @@ fn an_apps_registration_requires_http_even_with_an_explicit_connection() {
         "{error}"
     );
 }
+
+/// RULING E8 through the engine's `read_section`: the section-level refusals (a reserved name, the
+/// `hooks:` and `upstream_credentials:` knobs) reach the operator in the engine's own words, never
+/// masked as the facade's fixed text, and echo no byte of what was written.
+#[test]
+fn reserved_name_and_hooks_refusals_reach_the_operator_unmasked() {
+    const FIXED: &str = "JSON value does not match the expected type";
+    let reserved_hooks = grammar(json!({"hooks": {"x": CANARY}})).expect_err("a map under hooks");
+    assert!(
+        reserved_hooks.contains("may not be named `hooks`") && reserved_hooks.contains("`tools:`"),
+        "the reserved-name sentence: {reserved_hooks}"
+    );
+    let reserved_creds =
+        grammar(json!({"upstream_credentials": {"x": CANARY}})).expect_err("a map as the mode");
+    assert!(
+        reserved_creds.contains("may not be named `upstream_credentials`"),
+        "the reserved-name sentence: {reserved_creds}"
+    );
+    let hooks_shape = grammar(json!({"hooks": CANARY})).expect_err("hooks is not a list");
+    assert!(
+        hooks_shape.contains("`tools.hooks:`") && hooks_shape.contains("list of hook names"),
+        "names the key and the rule: {hooks_shape}"
+    );
+    let creds_shape =
+        grammar(json!({"upstream_credentials": CANARY})).expect_err("an unknown mode");
+    assert!(
+        creds_shape.contains("`tools.upstream_credentials:`"),
+        "names the key: {creds_shape}"
+    );
+    for refusal in [&reserved_hooks, &reserved_creds, &hooks_shape, &creds_shape] {
+        assert!(
+            !refusal.contains(FIXED),
+            "the engine's reason, not the facade's: {refusal}"
+        );
+        assert!(
+            !refusal.contains(CANARY),
+            "echoes no written value: {refusal}"
+        );
+    }
+}

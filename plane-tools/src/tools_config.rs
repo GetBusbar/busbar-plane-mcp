@@ -7,7 +7,7 @@
 //! name resolves to exactly one `(server, tool)`, enforced by [`validate_published_names`].
 
 use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
-use busbar_contract::{config::UpstreamCreds, section::split_section};
+use busbar_contract::{config::UpstreamCreds, section::read_section};
 
 use serde::{Deserialize, Serialize};
 
@@ -674,8 +674,14 @@ impl ToolsCfg {
     /// # Errors
     /// The facade's fixed text for a shape the types do not read; otherwise the first rule's own reason.
     pub fn read(text: &[u8]) -> Result<Self, String> {
-        let cfg =
-            busbar_contract::json::parse_foreign::<ToolsCfg>(text).map_err(|e| e.to_string())?;
+        // The engine's section read: the reserved names, the `hooks:` and `upstream_credentials:`
+        // knobs and each registration's shape, every refusal in its own words and quoting no value.
+        let section = read_section::<McpServerDefCfg>(text, SECTION, SUBJECT_NOUN, |_, _| Ok(()))?;
+        let cfg = ToolsCfg {
+            all_server_hooks: section.hooks,
+            all_server_upstream_credentials: section.upstream_credentials,
+            servers: section.entries,
+        };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -699,26 +705,6 @@ impl ToolsCfg {
             )?;
         }
         Ok(())
-    }
-}
-
-/// The SHAPE only: every value-level rule runs in [`ToolsCfg::validate`], outside serde (RULING E8).
-impl<'de> Deserialize<'de> for ToolsCfg {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let section = split_section::<D, McpServerDefCfg>(
-            deserializer,
-            SECTION,
-            SUBJECT_NOUN,
-            |_, _| Ok(()),
-        )?;
-        Ok(ToolsCfg {
-            all_server_hooks: section.hooks,
-            all_server_upstream_credentials: section.upstream_credentials,
-            servers: section.entries,
-        })
     }
 }
 
