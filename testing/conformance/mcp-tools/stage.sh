@@ -4,7 +4,7 @@
 # Usage: stage.sh --work <scratch> --output <bundle>
 # Run with Node 22.x (any 22 line) on PATH. --work and --output must be outside
 # the candidate checkout. Network access downloads only the locked public
-# SDK/npm/PyPI inputs. The output is a Linux x86_64/Python 3.11 bundle,
+# SDK/npm/PyPI inputs. The output is a Linux x86_64/Python 3.12 bundle,
 # independent of builder platform.
 set -euo pipefail
 
@@ -132,7 +132,7 @@ normalise_modes "$site"
 find "$site" -type f -exec chmod 644 {} +
 
 mkdir "$output/python/bin"
-printf '#!/bin/sh\nexec /usr/bin/python3 -I "$(dirname "$0")/../launch.py" "$@"\n' > "$output/python/bin/python"
+printf '#!/bin/sh\nexec "${CONFORMANCE_PYTHON:?the gate supplies the pinned interpreter}" -I "$(dirname "$0")/../launch.py" "$@"\n' > "$output/python/bin/python"
 chmod 755 "$output/python/bin/python"
 cp "$HERE/python-launch.py" "$output/python/launch.py"
 

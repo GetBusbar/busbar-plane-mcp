@@ -45,7 +45,7 @@ function complete(bytes, receipt, table) {
   }
   // The format validator binds every table row; also refuse an incomplete revision table.
   assert.deepEqual([...new Set(value.cells.map(cell => cell.key[0]))].sort(),
-    ['2024-11-05', '2025-06-18', '2025-11-25', '2026-07-28']);
+    ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25', '2026-07-28']);
   return value;
 }
 

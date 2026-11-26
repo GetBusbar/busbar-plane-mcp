@@ -19,6 +19,9 @@ cd "$here" || exit 2
 out="$CONFORMANCE_OUT"; mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 SPEC_VERSION="@modelcontextprotocol/conformance@0.2.0-alpha.11"
+KIT_NAME="@modelcontextprotocol/conformance"
+# sha256 of the pinned kit's npm archive (sources.lock.json conformance.sha256, product-suites mcp rows): the report's suite.commit.
+KIT_ARCHIVE_SHA256="67d28b0d50d64458232945d9b3af75178add5d05819c748ec2c8b26e5cb038c5"
 
 say() { printf 'mcp: %s\n' "$*" >&2; }
 failed=""
@@ -45,10 +48,28 @@ fi
 work="$(bash "$here/testing/conformance/mcp-workdir.sh" "$here" "$out")" || exit 1
 cd "$work" || exit 1
 
-leg() { # <name> <command...>: run, tee to $out/<name>.log, record failure
+# The row's report.json (busbar.conformance.report/1) is written on EVERY exit, from what the kit actually
+# wrote and the legs that actually ran: counts are the official kit's own (the subject leg's checks.json over
+# the scenarios it requires), a leg that did not run is not-run, never a pass. No report is a not-run row.
+write_report() {
+  local rc=$?
+  local base=testing/mcp-conformance/control/control-baseline.json
+  ( cd "$here" && cargo run --locked -q -p busbar-plane-tools-plugin --example mcp_report -- \
+      --out "$out" --results "$work/.mcp-conformance/subject" \
+      --required "$work/.mcp-conformance/subject/required.scenarios" \
+      --legs "$out/legs.tsv" --name "$KIT_NAME" --version "${SPEC_VERSION##*@}" --commit "$KIT_ARCHIVE_SHA256" \
+      --baseline "$here/$base" --baseline-path "$base" ) \
+    || say "report.json was not written: the row is not-run"
+  return "$rc"
+}
+: >"$out/legs.tsv"
+trap write_report EXIT
+
+leg() { # <name> <command...>: run, tee to $out/<name>.log, record the outcome in legs.tsv
   local name="$1"; shift
   say "== $name"
-  if "$@" >"$out/$name.log" 2>&1; then say "$name: pass"; else
+  if "$@" >"$out/$name.log" 2>&1; then say "$name: pass"; printf '%s\tpass\n' "$name" >>"$out/legs.tsv"; else
+    printf '%s\tfail\n' "$name" >>"$out/legs.tsv"
     say "$name: FAIL (tail of $name.log follows)"; tail -40 "$out/$name.log" >&2; failed="$failed $name"; fi
 }
 

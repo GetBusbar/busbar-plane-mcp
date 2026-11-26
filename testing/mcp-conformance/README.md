@@ -220,8 +220,8 @@ Before starting the candidate, the controller runs
 Node 22.x. Both directories must be outside the candidate checkout. Staging
 uses pnpm 10.26.1, the official SDK commit's frozen lockfile, the committed
 conformance lockfile, and the exact SHA-256-locked Python wheels in
-`sources.lock.json`. Its Linux x86_64 Python closure requires Python 3.11 at
-`/usr/bin/python3`; the official SDK fixture is compiled without changing its
+`sources.lock.json`. Its Linux x86_64 Python closure requires Python 3.12, the gate's pinned
+`CONFORMANCE_PYTHON`; the official SDK fixture is compiled without changing its
 source into a Node 22 CommonJS bundle. No runtime transpiler is needed.
 
 The sibling `<bundle>.manifest.json` records every regular file's SHA-256 and

@@ -3,8 +3,8 @@ import pathlib
 import runpy
 import sys
 
-if sys.version_info[:2] != (3, 11):
-    raise SystemExit("frozen MCP control requires Python 3.11")
+if sys.version_info[:2] != (3, 12):
+    raise SystemExit("frozen MCP control requires Python 3.12")
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "site-packages"))
 args = sys.argv[1:]
