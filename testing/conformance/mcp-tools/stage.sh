@@ -138,7 +138,7 @@ cp "$HERE/python-launch.py" "$output/python/launch.py"
 
 jq -n --slurpfile l "$LOCK" '$l[0] as $k | {schema: $k.schema, platform: $k.platform,
   python: $k.python, node: $k.node, pnpm: $k.pnpm.version, sdk: $k.sdk.revision,
-  conformance: "0.2.0-alpha.11", mcp: "2.2.0"}' > "$output/identity.json"
+  conformance: "0.2.0-alpha.12", mcp: "2.2.0"}' > "$output/identity.json"
 cp "$LOCK" "$output/sources.lock.json"
 cp "$work/sdk/pnpm-lock.yaml" "$output/sdk-pnpm-lock.yaml"
 cp "$work/sdk/LICENSE" "$output/sdk-LICENSE"

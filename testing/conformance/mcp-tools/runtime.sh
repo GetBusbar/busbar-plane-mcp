@@ -10,7 +10,7 @@ import json, sys
 expected = {
     "schema": "busbar.mcp-public-tools/1",
     "platform": "linux-x86_64", "python": "3.12", "node": "22.23.3",
-    "pnpm": "10.26.1", "conformance": "0.2.0-alpha.11", "mcp": "2.2.0",
+    "pnpm": "10.26.1", "conformance": "0.2.0-alpha.12", "mcp": "2.2.0",
     "sdk": "cc4b41617ce3601b1290d67216ea0b194a3cd9ac",
 }
 try:

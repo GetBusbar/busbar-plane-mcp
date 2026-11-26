@@ -1281,7 +1281,7 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
     # A scenario server that serves no tools (or refuses the listing, as an OAuth scenario's does)
     # is registered with nothing approved: what Busbar then does with it is the result.
     if [ "$client_initialize" = 1 ]; then
-      # @modelcontextprotocol/conformance@0.2.0-alpha.11's initialize scenario serves
+      # @modelcontextprotocol/conformance@0.2.0-alpha.12's initialize scenario serves
       # tools:[] by contract. Approve nothing, and leave ALL upstream traffic to Busbar:
       # the operator helper's initialize must not satisfy the kit's client handshake check.
       : > "$dir/reference-registration.yaml"

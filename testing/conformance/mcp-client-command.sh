@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# The official @modelcontextprotocol/conformance@0.2.0-alpha.11 client launcher.
+# The official @modelcontextprotocol/conformance@0.2.0-alpha.12 client launcher.
 # The kit appends its live server URL and sets MCP_CONFORMANCE_SCENARIO. Register that
 # server on a real Busbar and drive the operation the scenario judges through Busbar.
 # initialize serves no tools; the other core/backcompat scenarios name specific tools.

@@ -212,8 +212,8 @@
     }
   ],
   "conformance": {
-    "version": "0.2.0-alpha.11",
-    "uri": "https://registry.npmjs.org/@modelcontextprotocol/conformance/-/conformance-0.2.0-alpha.11.tgz",
-    "sha256": "67d28b0d50d64458232945d9b3af75178add5d05819c748ec2c8b26e5cb038c5"
+    "version": "0.2.0-alpha.12",
+    "uri": "https://registry.npmjs.org/@modelcontextprotocol/conformance/-/conformance-0.2.0-alpha.12.tgz",
+    "sha256": "6cd489231fe6a90de07ce940b1945ffef7d11063d17558b0a4c12a00f0e6f41f"
   }
 }

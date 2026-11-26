@@ -18,10 +18,10 @@ cd "$here" || exit 2
 : "${CONFORMANCE_OUT:?}" "${BUSBAR_CHECKOUT:?}"
 out="$CONFORMANCE_OUT"; mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-SPEC_VERSION="@modelcontextprotocol/conformance@0.2.0-alpha.11"
+SPEC_VERSION="@modelcontextprotocol/conformance@0.2.0-alpha.12"
 KIT_NAME="@modelcontextprotocol/conformance"
 # sha256 of the pinned kit's npm archive (sources.lock.json conformance.sha256, product-suites mcp rows): the report's suite.commit.
-KIT_ARCHIVE_SHA256="67d28b0d50d64458232945d9b3af75178add5d05819c748ec2c8b26e5cb038c5"
+KIT_ARCHIVE_SHA256="6cd489231fe6a90de07ce940b1945ffef7d11063d17558b0a4c12a00f0e6f41f"
 
 say() { printf 'mcp: %s\n' "$*" >&2; }
 failed=""
