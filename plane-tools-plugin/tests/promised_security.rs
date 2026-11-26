@@ -1297,9 +1297,15 @@ fn c13_b_a_relayed_request_state_with_one_byte_changed_is_refused() {
         )
     };
     let tampered = one(&mut core, &node, "alice", &retry(&altered), None);
-    // A state the plane holds no record of is one it did not mint: refused, Busbar-attributed.
-    assert_eq!(tampered.status, Some(403), "{}", tampered.json());
-    assert!(tampered.json()["error"]["data"]["reason"].is_str());
+    // A state the plane holds no record of is one it did not mint: refused as refused state, `400` `-32602`
+    // (AskRefusal::refusal, ask.rs: every StateRejected), its reason the one word for unknown, spent or
+    // lapsed (25425d19: a LOOKUP miss opens to nothing).
+    assert_eq!(tampered.status, Some(400), "{}", tampered.json());
+    assert_eq!(tampered.json()["error"]["code"], -32602);
+    assert_eq!(
+        tampered.json()["error"]["data"]["reason"],
+        "state_already_spent"
+    );
     assert!(!tampered.forward, "an altered state is never sent on");
     assert!(tampered.up_bodies.is_empty(), "nothing is sent");
 
