@@ -293,6 +293,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     for name in HEAD_READ {
         plane::head_read(d, name);
     }
+    // D_REWRITE_KEY (SECURITY, PT2b F13G): a hook's REWRITE is read for its `messages` alone (`call::rewritten`);
+    // core hands this plane no REWRITE carrying any other key.
+    plane::rewrite_key(d, "messages");
     // UsageClassRec (unit, flags, expected_units) + class. INTERFACE-MOVE row 10: flags 0, every class
     // PRICE-REQUIRED (fail closed: a lane whose rate card leaves one unpriced is refused at config apply); this plane
     // states no UC_PRICE_OPTIONAL class.
