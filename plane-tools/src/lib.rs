@@ -288,6 +288,8 @@ mod codec;
 mod connect;
 /// What the plane declares at describe: routes, methods, error numbers (IF 8.6).
 mod describe;
+/// The generic ledger record (SDK rc.2): a local adapter until the re-pin.
+mod ledger;
 // busbar:request-path
 #[cfg_attr(
     not(test),

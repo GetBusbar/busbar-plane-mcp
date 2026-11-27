@@ -345,39 +345,60 @@ fn the_endpoint_route_alone_serves_an_empty_walk() {
     assert_eq!(plane::tag::D_ROUTE_EMPTY_WALK, 0x01BA);
 }
 
-/// THE PLANE'S UNIT SET (GENERIC UNITS): every usage class it declares is a unit, priced, limited and
-/// budgeted under its own name with no further item. The set is exactly the three classes `usage` reports,
-/// each named once and well formed, `tool_calls` among them.
+/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): the plane declares the things a settled call
+/// counts as generic `D_LEDGER` items, each named once, price-required (flags 0), `tool_calls` among them; the
+/// retired plane classes (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8) are never stated.
 #[test]
-fn the_unit_set_is_the_declared_classes_and_holds_tool_calls() {
-    use crate::describe::USAGE_CLASSES;
-    let units: Vec<&str> = USAGE_CLASSES.iter().map(|(_, class)| *class).collect();
-    assert_eq!(units, ["tool_calls", "bytes", "per_request"]);
-    assert!(units.contains(&"tool_calls"));
-    let unique: BTreeSet<&str> = units.iter().copied().collect();
-    assert_eq!(unique.len(), units.len(), "each unit is named once");
-    for class in &units {
-        assert!(
-            class
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
-            "{class}"
-        );
-    }
-    assert_eq!(
-        USAGE_CLASSES
-            .iter()
-            .find(|(_, c)| *c == "tool_calls")
-            .map(|(u, _)| *u),
-        Some(plane::UNIT_COUNT)
+fn the_ledger_things_are_the_three_a_settled_call_counts() {
+    use busbar_plugin_abi::host::{Host, HostFns};
+    use busbar_plugin_abi::plugin::__rt::{host::OutLease, image::Admitted};
+    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_abi::types::Status;
+
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
     );
-    assert_eq!(
-        USAGE_CLASSES
+    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
+    let mut out = OutLease::new(vec![0; 65536], 65536).expect("answer storage");
+    assert_eq!(image.describe(&HOST, &mut out), Status::OK);
+    let (things, retired) = out.with_answer(|bytes| {
+        let recs: Vec<_> = Records::new(bytes)
+            .map(|r| r.expect("describe record"))
+            .collect();
+        let things: Vec<(String, u32)> = recs
             .iter()
-            .find(|(_, c)| *c == "bytes")
-            .map(|(u, _)| *u),
-        Some(plane::UNIT_BYTES)
+            .filter(|r| r.tag == crate::ledger::D_LEDGER)
+            .map(|r| {
+                let (thing, flags) = crate::ledger::decl(r.body).expect("a D_LEDGER body");
+                (thing.to_owned(), flags)
+            })
+            .collect();
+        let retired = recs
+            .iter()
+            .filter(|r| r.tag == 0x0183 || r.tag == 0x01C8)
+            .count();
+        (things, retired)
+    });
+    assert_eq!(
+        things,
+        [
+            ("tool_calls".to_owned(), 0),
+            ("bytes".to_owned(), 0),
+            ("per_request".to_owned(), 0),
+        ]
     );
+    assert_eq!(retired, 0, "no retired plane money item is described");
 }
 
 /// A refusal of a per-caller-scoped call, look or listing on a `2024-11-05`-only member is counted once on the
