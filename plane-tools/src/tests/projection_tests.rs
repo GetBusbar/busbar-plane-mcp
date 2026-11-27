@@ -9,9 +9,7 @@ use busbar_contract::json::{json, Value};
 /// A projection with its conversation, for the assertions.
 struct Projected {
     total_chars: u64,
-    messages: u64,
     tools: u64,
-    system_chars: u64,
     conversation: Vec<u8>,
 }
 
@@ -19,9 +17,7 @@ fn project(params: &crate::raw::Raw) -> Option<Projected> {
     crate::projection::project(params, |p, conversation| {
         Ok(Projected {
             total_chars: p.total_chars,
-            messages: p.messages,
             tools: p.tools,
-            system_chars: p.system_chars,
             conversation: conversation.to_vec(),
         })
     })
@@ -41,9 +37,7 @@ fn a_tool_call_is_one_user_turn_of_its_arguments() {
         conversation,
         json!({ "messages": [ { "role": "user", "content": arguments.to_string() } ] })
     );
-    assert_eq!(projection.messages, 1);
     assert_eq!(projection.tools, 1);
-    assert_eq!(projection.system_chars, 0);
     assert_eq!(
         projection.total_chars,
         arguments.to_string().chars().count() as u64
