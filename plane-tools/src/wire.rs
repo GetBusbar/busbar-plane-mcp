@@ -6,7 +6,7 @@
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
     self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EmitRec, EntitleRec, Forward, JudgeRec,
-    LookupRec, Respond, SightRec, StoreRec, TrustRec, UsageRec, WakeAt,
+    LookupRec, Respond, SightRec, StoreRec, TrustRec, WakeAt,
 };
 use busbar_plugin_abi::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, Reply, U32Rec, Writer,
@@ -62,19 +62,17 @@ pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(
     Ok(())
 }
 
-/// EXPECT beside a FORWARD: this request's expected use of one declared class, for core's candidate cost recipes
-/// and budget reservation. Its `source` is reserved and 0 (INTERFACE-MOVE row 20: SRC_ESTIMATED is retired; core
-/// refuses any other value). Valid only in the answer that carries the FORWARD.
-pub(crate) fn expect(out: &mut impl Writer, class: &str, amount: u64) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::EXPECT,
-        &UsageRec {
-            amount,
-            scale: 0,
-            source: 0,
-        },
-        class.as_bytes(),
-    )?;
+/// A settled call's LEDGER rows (SDK rc.2, additive per answer): one `tool_calls`, its `bytes` and one
+/// `per_request`. Stated once per request, so each row is the whole count, never a running total. The
+/// expectation core reserves a budget against comes from the operator's config (the plane states no EXPECT).
+pub(crate) fn call_ledger(out: &mut impl Writer, bytes: u64) -> Result<(), Fail> {
+    for (thing, count) in [
+        (crate::describe::CLASS_TOOL_CALLS, 1u64),
+        ("bytes", bytes),
+        ("per_request", 1),
+    ] {
+        crate::ledger::put(out, thing, count)?;
+    }
     Ok(())
 }
 
@@ -435,21 +433,21 @@ pub(crate) fn sight<'a>(
 
 #[cfg(test)]
 mod tests {
-    use busbar_plugin_abi::plane::{tag, UsageRec};
     use busbar_plugin_abi::records::{Records, Reply};
 
-    /// INTERFACE-MOVE row 20: EXPECT states source 0 (the reserved value), never a retired usage source.
+    /// A settled call states three LEDGER rows, the whole count of each (no retired USAGE or EXPECT).
     #[test]
-    fn expect_states_source_zero() {
+    fn a_settled_call_states_its_three_ledger_rows() {
         let mut out = Reply::new();
-        super::expect(&mut out, crate::describe::CLASS_TOOL_CALLS, 1).expect("written");
+        super::call_ledger(&mut out, 42).expect("written");
         let recs: Vec<_> = Records::new(out.as_bytes())
             .collect::<Result<_, _>>()
             .expect("framed");
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].tag, tag::EXPECT);
-        let (rec, class) = recs[0].pod_tail::<UsageRec>().expect("a UsageRec");
-        assert_eq!((rec.amount, rec.scale, rec.source), (1, 0, 0));
-        assert_eq!(class, crate::describe::CLASS_TOOL_CALLS.as_bytes());
+        assert!(recs.iter().all(|r| r.tag == crate::ledger::LEDGER));
+        let rows: Vec<_> = recs
+            .iter()
+            .map(|r| crate::ledger::row(r.body).expect("a LEDGER row"))
+            .collect();
+        assert_eq!(rows, [("tool_calls", 1), ("bytes", 42), ("per_request", 1)]);
     }
 }

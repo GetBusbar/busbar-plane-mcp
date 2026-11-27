@@ -296,17 +296,10 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // D_REWRITE_KEY (SECURITY, PT2b F13G): a hook's REWRITE is read for its `messages` alone (`call::rewritten`);
     // core hands this plane no REWRITE carrying any other key.
     plane::rewrite_key(d, "messages");
-    // UsageClassRec (unit, flags, expected_units) + class. INTERFACE-MOVE row 10: flags 0, every class
-    // PRICE-REQUIRED (fail closed: a lane whose rate card leaves one unpriced is refused at config apply); this plane
-    // states no UC_PRICE_OPTIONAL class.
-    const CLASS_FLAGS: u32 = 0;
-    for (unit, class) in USAGE_CLASSES {
-        let mut body = Vec::with_capacity(16 + class.len());
-        body.extend_from_slice(&unit.to_le_bytes());
-        body.extend_from_slice(&CLASS_FLAGS.to_le_bytes());
-        body.extend_from_slice(&f64::NAN.to_le_bytes());
-        body.extend_from_slice(class.as_bytes());
-        d.item(tag::D_USAGE_CLASS, &body);
+    // The things a settled call counts (generic D_LEDGER, SDK rc.2): every one PRICE-REQUIRED (flags 0, fail
+    // closed: a lane whose rate card leaves one unpriced is refused at config apply).
+    for thing in LEDGER_THINGS {
+        d.item(crate::ledger::D_LEDGER, &crate::ledger::decl_body(thing, 0));
     }
     for route in ROUTES {
         // The route, its record and its class together: none can be mounted unadmitted or without a class.
@@ -338,21 +331,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
 }
 
-/// The class of one tool call: reported 1 when a request settles a call's answer, and expected 1 (EXPECT, on
-/// the FORWARD of every `tools/call` the plane sends to a member) so a budget on it can reserve.
+/// The thing of one tool call: one LEDGER row of 1 when a request settles a call's answer.
 pub(crate) const CLASS_TOOL_CALLS: &str = "tool_calls";
 
-/// The usage classes this plane ledgers (D_USAGE_CLASS), each with its physical unit: one tool call, its bytes
-/// and the per-request fee, the three classes `usage` reports. Each is a unit in the one list, priced, limited
-/// and budgeted under its own name; no sum is declared. None states a finite `expected_units`: a request on the
-/// endpoint reports `tool_calls` only when it settles a call's answer (none for another method, an ask relayed
-/// to the caller, or a task run that does not complete), so no default holds for every request. The request
-/// that forwards a `tools/call` states its own expectation instead (EXPECT `tool_calls` = 1).
-pub(crate) const USAGE_CLASSES: [(u32, &str); 3] = [
-    (plane::UNIT_COUNT, CLASS_TOOL_CALLS),
-    (plane::UNIT_BYTES, "bytes"),
-    (plane::UNIT_COUNT, "per_request"),
-];
+/// The things this plane counts (generic D_LEDGER): one tool call, its bytes and the per-request fee, the three
+/// rows `usage` states. Each is priced, limited and budgeted by core under its own name; no sum is declared and
+/// no expectation is stated (core takes a request's expected use from the operator's config).
+pub(crate) const LEDGER_THINGS: [&str; 3] = [CLASS_TOOL_CALLS, "bytes", "per_request"];
 
 /// `D_PROVIDER_PROTOCOL`: the one provider-entry `protocol` word this plane serves, the word a library entry it
 /// owns names.

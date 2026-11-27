@@ -29,7 +29,7 @@ use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq, RefusalRec,
-    Target, UpNew, UsageRec,
+    Target, UpNew,
 };
 use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
 use busbar_plugin_abi::types::{Bytes, Str};
@@ -4666,8 +4666,6 @@ impl Mcp {
                 }
                 self.write_minted(s, out)?;
                 wire::forward(out, &admitted.entry.server, false)?;
-                // The call's expected use: one tool call, so a budget on `tool_calls` reserves it.
-                wire::expect(out, crate::describe::CLASS_TOOL_CALLS, 1)?;
                 wire::audit(
                     out,
                     &mut s.scratch,
@@ -5694,20 +5692,10 @@ impl Mcp {
         })
     }
 
-    /// The call's billable facts: one call, its bytes and the per-request fee.
+    /// The call's ledger rows: one call, its bytes and the per-request fee (stated once, when the request settles
+    /// the call's answer).
     pub(crate) fn usage(&self, out: &mut Out<'_>, bytes: u64) -> Result<(), Fail> {
-        for (class, amount) in [("tool_calls", 1u64), ("bytes", bytes), ("per_request", 1)] {
-            out.put_pod_tail(
-                tag::USAGE,
-                &UsageRec {
-                    amount,
-                    scale: 0,
-                    source: plane::SRC_REPORTED,
-                },
-                class.as_bytes(),
-            )?;
-        }
-        Ok(())
+        wire::call_ledger(out, bytes)
     }
 }
 
