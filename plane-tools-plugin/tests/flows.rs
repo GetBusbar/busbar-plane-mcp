@@ -169,8 +169,8 @@ struct Told {
     demux: Option<(u64, u32)>,
     /// The bodies of the requests written to members (`UpBody`).
     up_bodies: Vec<Vec<u8>>,
-    /// Every EXPECT the plane stated beside a FORWARD: (class, amount, scale).
-    expects: Vec<(String, u64, u32)>,
+    /// Every LEDGER row the plane stated: (thing, count), additive.
+    ledger: Vec<(String, u64)>,
     /// How many ATTEMPT records the plane stated.
     attempts: usize,
     retry: Option<(u32, u64)>,
@@ -271,11 +271,7 @@ impl Told {
                     self.retry = Some((class, retry_after_s));
                 }
             }
-            PlaneOut::Expect {
-                class,
-                amount,
-                scale,
-            } => self.expects.push((class.to_owned(), amount, scale)),
+            PlaneOut::Ledger { thing, count } => self.ledger.push((thing.to_owned(), count)),
             _ => {}
         }
     }
@@ -311,7 +307,7 @@ impl Told {
         self.demux = next.demux.or(self.demux);
         self.up_bodies.extend(next.up_bodies);
         self.attempts += next.attempts;
-        self.expects.extend(next.expects);
+        self.ledger.extend(next.ledger);
         self.retry = next.retry.or(self.retry);
     }
 
@@ -4527,14 +4523,24 @@ fn output_gate_channel_refusal_ignores_late_result() {
     flight.end(&mut core);
 }
 
-// ---- GENERIC UNITS: a tools/call states its expected tool call ----
+// ---- GENERIC LEDGER: a settled tools/call states one tool call ----
 
-/// A budget on `tool_calls` reserves before the call goes out: the answer that FORWARDs a `tools/call` to
-/// its member states EXPECT `tool_calls` = 1 (scale 0, source 0: INTERFACE-MOVE row 20; the loader accepts it only
-/// beside the FORWARD), once. A call that resumes busbar's own ask is forwarded the same way and
-/// expects the same.
+impl Told {
+    /// The sum of the LEDGER rows stated for `thing` (rows add up per request).
+    fn ledgered(&self, thing: &str) -> u64 {
+        self.ledger
+            .iter()
+            .filter(|(t, _)| t == thing)
+            .map(|(_, n)| n)
+            .sum()
+    }
+}
+
+/// SDK rc.2 (money out of the plane ABI): the plane states no expectation (core takes a request's expected use
+/// from the operator's `expected_units`); a `tools/call` its member answered states one `tool_calls` LEDGER
+/// row. A call that resumes busbar's own ask is billed the same; the ask answered here bills no call.
 #[test]
-fn a_forwarded_tools_call_expects_one_tool_call() {
+fn a_forwarded_tools_call_bills_one_tool_call() {
     let mut core = Core::new();
     everyone(&mut core, "alice");
     let node = core.node("node-a");
@@ -4553,9 +4559,9 @@ fn a_forwarded_tools_call_expects_one_tool_call() {
     );
     assert!(told.forward);
     assert_eq!(told.status, Some(200));
-    assert_eq!(told.expects, [("tool_calls".to_owned(), 1, 0)]);
+    assert_eq!(told.ledgered("tool_calls"), 1, "{:?}", told.ledger);
 
-    // Busbar's own ask is answered here and states nothing; its redeemed retry goes out expecting one call.
+    // Busbar's own ask is answered here and bills no call; its redeemed retry is billed one.
     let asked = one(
         &mut core,
         &node,
@@ -4569,9 +4575,10 @@ fn a_forwarded_tools_call_expects_one_tool_call() {
         None,
     );
     assert!(!asked.forward);
-    assert!(
-        asked.expects.is_empty(),
-        "an ask answered here expects no call"
+    assert_eq!(
+        asked.ledgered("tool_calls"),
+        0,
+        "an ask answered here bills no call"
     );
     let state = find_str(&asked.json(), "requestState").expect("a requestState");
     let resumed = one(
@@ -4587,13 +4594,13 @@ fn a_forwarded_tools_call_expects_one_tool_call() {
         Some(br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#),
     );
     assert!(resumed.forward);
-    assert_eq!(resumed.expects, [("tool_calls".to_owned(), 1, 0)]);
+    assert_eq!(resumed.ledgered("tool_calls"), 1, "{:?}", resumed.ledger);
 }
 
-/// Nothing but a forwarded `tools/call` states an expectation: another method (a prompt rendered here), a call
-/// refused before it reached its member, and a call answered with busbar's own ask state no EXPECT.
+/// Nothing but a settled `tools/call` bills a tool call: another method (a prompt rendered here), a call
+/// refused before it reached its member, and a call answered with busbar's own ask state no `tool_calls` row.
 #[test]
-fn only_a_forwarded_tools_call_states_an_expectation() {
+fn only_a_settled_tools_call_bills_a_tool_call() {
     let mut core = Core::new();
     everyone(&mut core, "alice");
     let node = core.node("node-a");
@@ -4607,11 +4614,12 @@ fn only_a_forwarded_tools_call_states_an_expectation() {
         ),
     ] {
         let told = one(&mut core, &node, "alice", &body, None);
-        assert!(
-            told.expects.is_empty(),
+        assert_eq!(
+            told.ledgered("tool_calls"),
+            0,
             "{}: {:?}",
             String::from_utf8_lossy(&body),
-            told.expects
+            told.ledger
         );
     }
     core.refused.insert("10.0.0.5".to_owned());
@@ -4628,5 +4636,9 @@ fn only_a_forwarded_tools_call_states_an_expectation() {
         None,
     );
     assert!(!refused.forward);
-    assert!(refused.expects.is_empty(), "a refused call expects nothing");
+    assert_eq!(
+        refused.ledgered("tool_calls"),
+        0,
+        "a refused call bills nothing"
+    );
 }
