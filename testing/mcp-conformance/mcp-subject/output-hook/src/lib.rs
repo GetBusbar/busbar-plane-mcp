@@ -24,7 +24,7 @@ impl Open for Witness {
 
     fn describe(d: &mut Describe<'_>) {
         d.methods(hook::M_ON)
-            .facts(hook::FB_WANTS_PROMPT)
+            .facts(hook::FB_WANTS_CONTENT)
             .schema(r#"{"type":"object","additionalProperties":false}"#);
         let points = hook::Points {
             mask: 1 << hook::POINT_ROUTE,
