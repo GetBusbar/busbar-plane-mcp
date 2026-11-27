@@ -3,69 +3,31 @@
 
 //! The generic ledger record (SDK rc.2, owner rulings X3/M2): a plugin states `{thing, count}` in any answer,
 //! additive per answer; core sums per request and posts once at request end. Money is not in the plane ABI:
-//! the plane names what it counted, core's rate card prices it.
-//!
-//! LOCAL ADAPTER. The pinned `busbar-plugin-abi` does not carry the ledger names yet. At the re-pin this file
-//! goes and its users name `busbar_plugin_abi::records::{tag::{D_LEDGER, D_LEDGER_SUM, LEDGER, LEDGER_UNREAD},
-//! ledger::{LD_PRICE_OPTIONAL, LU_UNREADABLE, LU_TRUNCATED}}` and `Writer::put_ledger` / `put_ledger_unread`.
-//! Numbers and layouts here are the engine's (`LedgerRec { count: u64, _r: u64 }` + thing,
-//! `LedgerDeclRec { flags: u32, _r: u32 }` + thing).
+//! the plane names what it counted, core's rate card prices it. The words are the engine's
+//! (`busbar_plugin_abi::records::{tag, ledger}`, `Writer::put_ledger`, `Describe::ledger`); this module adds
+//! only the plugin's own policy: a zero count states no row, and a running total is stated as its growth.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
+pub(crate) use busbar_plugin_abi::records::ledger::{
+    valid_thing, LD_PRICE_OPTIONAL, LU_TRUNCATED, LU_UNREADABLE, THING_MAX,
+};
+pub(crate) use busbar_plugin_abi::records::tag::{D_LEDGER, D_LEDGER_SUM, LEDGER, LEDGER_UNREAD};
 use busbar_plugin_abi::records::{Full, Writer};
 
-/// Describe: one ledger thing this plugin may state (`LedgerDeclRec` + thing).
-pub(crate) const D_LEDGER: u16 = 0x0050;
-/// Describe: a named sum of declared things (the old `D_UNIT_SUM` body grammar).
-pub(crate) const D_LEDGER_SUM: u16 = 0x0051;
-/// Answer: one ledger row (`LedgerRec` + thing), additive.
-pub(crate) const LEDGER: u16 = 0x0061;
-/// Answer: one reason byte, at most once per answer.
-pub(crate) const LEDGER_UNREAD: u16 = 0x0062;
-/// `LedgerDeclRec.flags`: a present rate card may leave this thing unpriced (else price-required).
-pub(crate) const LD_PRICE_OPTIONAL: u32 = 1;
-/// `LEDGER_UNREAD` reasons.
-pub(crate) const LU_UNREADABLE: u8 = 1;
-pub(crate) const LU_TRUNCATED: u8 = 2;
-/// The longest thing.
-pub(crate) const THING_MAX: usize = 64;
-
-/// A thing in the engine's grammar: `[a-z0-9_.:]{1,64}`.
-pub(crate) fn valid_thing(thing: &str) -> bool {
-    (1..=THING_MAX).contains(&thing.len())
-        && thing
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b':'))
-}
-
-/// One `D_LEDGER` item body. Describe runs once per load, so the body is an owned buffer.
-pub(crate) fn decl_body(thing: &str, flags: u32) -> Vec<u8> {
-    debug_assert!(valid_thing(thing), "{thing:?}");
-    let mut body = Vec::with_capacity(8 + thing.len());
-    body.extend_from_slice(&flags.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
-    body.extend_from_slice(thing.as_bytes());
-    body
-}
-
-/// One `LEDGER` row: `count` more of `thing` in this answer. Written from a stack buffer (no allocation). A zero
-/// count adds nothing, so it states nothing (a gap is `LEDGER_UNREAD`, never a zero row).
+/// One `LEDGER` row: `count` more of `thing` in this answer. A zero count adds nothing, so it states nothing (a
+/// gap is `LEDGER_UNREAD`, never a zero row).
 pub(crate) fn put<W: Writer + ?Sized>(out: &mut W, thing: &str, count: u64) -> Result<(), Full> {
     debug_assert!(valid_thing(thing), "{thing:?}");
     if count == 0 {
         return Ok(());
     }
-    let len = thing.len().min(THING_MAX);
-    let mut body = [0u8; 16 + THING_MAX];
-    body[..8].copy_from_slice(&count.to_le_bytes());
-    body[16..16 + len].copy_from_slice(&thing.as_bytes()[..len]);
-    out.put(LEDGER, &body[..16 + len])
+    out.put_ledger(thing, count)
 }
 
 /// The answer's one `LEDGER_UNREAD` mark.
 pub(crate) fn put_unread<W: Writer + ?Sized>(out: &mut W, reason: u8) -> Result<(), Full> {
-    out.put(LEDGER_UNREAD, &[reason])
+    out.put_ledger_unread(reason)
 }
 
 /// A running total the plugin keeps, stated as ledger deltas: the first statement carries the whole total, a
@@ -118,10 +80,10 @@ pub(crate) fn decl(body: &[u8]) -> Option<(&str, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use busbar_plugin_abi::records::{Records, Reply};
+    use busbar_plugin_abi::records::{Fixed, Records, Reply};
 
-    fn rows(out: &Reply) -> Vec<(String, u64)> {
-        Records::new(out.as_bytes())
+    fn rows(bytes: &[u8]) -> Vec<(String, u64)> {
+        Records::new(bytes)
             .map(|r| r.expect("framed"))
             .filter(|r| r.tag == LEDGER)
             .map(|r| {
@@ -131,9 +93,9 @@ mod tests {
             .collect()
     }
 
-    /// The engine's numbers and layouts (mr/sdk-ledger `ledger_items.rs`).
+    /// The engine's numbers and layouts (mr/sdk-ledger), as this plugin reads them back.
     #[test]
-    fn the_adapter_states_the_engine_numbers() {
+    fn the_rows_are_the_engine_layout() {
         assert_eq!(
             (D_LEDGER, D_LEDGER_SUM, LEDGER, LEDGER_UNREAD),
             (0x0050, 0x0051, 0x0061, 0x0062)
@@ -141,18 +103,8 @@ mod tests {
         assert_eq!((LD_PRICE_OPTIONAL, LU_UNREADABLE, LU_TRUNCATED), (1, 1, 2));
         let mut out = Reply::new();
         put(&mut out, "tokens.out", 7).expect("room");
-        let rec = Records::new(out.as_bytes())
-            .next()
-            .expect("one")
-            .expect("framed");
-        assert_eq!(rec.tag, LEDGER);
-        assert_eq!(&rec.body[..8], &7u64.to_le_bytes());
-        assert_eq!(&rec.body[8..16], &[0u8; 8]);
-        assert_eq!(&rec.body[16..], b"tokens.out");
-        assert_eq!(
-            decl(&decl_body("tasks", LD_PRICE_OPTIONAL)),
-            Some(("tasks", 1))
-        );
+        put(&mut out, "tokens.in", 0).expect("room");
+        assert_eq!(rows(out.as_bytes()), [("tokens.out".to_owned(), 7)]);
         let long = "a".repeat(THING_MAX + 1);
         for bad in ["", "Tokens", "a b", long.as_str()] {
             assert!(!valid_thing(bad), "{bad:?}");
@@ -166,19 +118,40 @@ mod tests {
         let mut stated = Stated::default();
         let mut out = Reply::new();
         stated.put(&mut out, "bytes", 0).expect("room");
-        assert!(rows(&out).is_empty(), "a zero total states no row");
+        assert!(
+            rows(out.as_bytes()).is_empty(),
+            "a zero total states no row"
+        );
         for total in [5, 5, 12, 12, 13] {
             stated.put(&mut out, "bytes", total).expect("room");
         }
         assert_eq!(
-            rows(&out),
+            rows(out.as_bytes()),
             [
                 ("bytes".to_owned(), 5),
                 ("bytes".to_owned(), 7),
                 ("bytes".to_owned(), 1)
             ]
         );
-        let sum: u64 = rows(&out).iter().map(|(_, n)| n).sum();
-        assert_eq!(sum, 13, "the rows add up to the total");
+    }
+
+    /// Each total's mark moves with its own row: an answer that takes one row and fills leaves the other
+    /// total unstated, and the next answer states only it.
+    #[test]
+    fn a_partly_filled_answer_leaves_only_the_rest_to_state() {
+        let mut one = Reply::new();
+        put(&mut one, "sent", 5).expect("room");
+        let mut room = vec![0u8; one.as_bytes().len()];
+        let (mut sent, mut received) = (Stated::default(), Stated::default());
+        let mut partial = Fixed::new(&mut room);
+        sent.put(&mut partial, "sent", 5).expect("room");
+        assert!(received.put(&mut partial, "received", 9).is_err());
+        let taken = partial.len();
+        let mut next = Reply::new();
+        sent.put(&mut next, "sent", 5).expect("room");
+        received.put(&mut next, "received", 9).expect("room");
+        let mut all = rows(&room[..taken]);
+        all.extend(rows(next.as_bytes()));
+        assert_eq!(all, [("sent".to_owned(), 5), ("received".to_owned(), 9)]);
     }
 }

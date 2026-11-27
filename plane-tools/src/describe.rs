@@ -299,7 +299,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // The things a settled call counts (generic D_LEDGER, SDK rc.2): every one PRICE-REQUIRED (flags 0, fail
     // closed: a lane whose rate card leaves one unpriced is refused at config apply).
     for thing in LEDGER_THINGS {
-        d.item(crate::ledger::D_LEDGER, &crate::ledger::decl_body(thing, 0));
+        d.ledger(thing, 0);
     }
     for route in ROUTES {
         // The route, its record and its class together: none can be mounted unadmitted or without a class.
