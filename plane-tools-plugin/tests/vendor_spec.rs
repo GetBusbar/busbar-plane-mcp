@@ -2091,7 +2091,11 @@ fn vendor_spec_m4_legacy_dispatch_renews_alongside_its_completed_route() {
                     .as_str()
                     .expect("arguments as JSON text");
                 assert_eq!(parsed(text.as_bytes()), json!({"path":"notes.txt"}));
-                assert!(posted.told.facts.contains(&(fact::PJ_MESSAGE_COUNT, 1)));
+                assert!(!posted
+                    .told
+                    .facts
+                    .iter()
+                    .any(|(key, _)| *key == 0x12 || *key == 0x14));
                 assert!(posted.told.facts.contains(&(fact::PJ_TEXT_COMPLETE, 1)));
             } else {
                 assert!(conversations.is_empty());

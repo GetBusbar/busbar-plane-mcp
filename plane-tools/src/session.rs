@@ -3144,13 +3144,11 @@ impl Mcp {
         };
         projection::project(params, |p, conversation| -> Result<(), Fail> {
             out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
-            out.put_fact(fact::PJ_MESSAGE_COUNT, p.messages)?;
             out.put_pair(
                 tag::PROJECT_FIELD,
                 crate::describe::TOOL_COUNT_KEY,
                 p.tools.to_string().as_bytes(),
             )?;
-            out.put_fact(fact::PJ_SYSTEM_CHARS, p.system_chars)?;
             out.put_fact(fact::PJ_STREAM, 0)?;
             // The arguments as JSON text read back whole by `call::rewritten`: the conversation is lossless.
             out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
