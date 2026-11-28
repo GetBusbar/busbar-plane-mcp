@@ -1156,7 +1156,9 @@ fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration
         0
     );
     let declared: Vec<Vec<CallerAsk>> =
-        task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({ "elicitation": {} }))).collect();
+        task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({ "elicitation": {} })))
+            .map(|round| round.map(PendingAsk::into_caller_ask).collect())
+            .collect();
     assert_eq!(declared.len(), 1);
     assert_eq!(declared[0][0].key(), "confirm");
 

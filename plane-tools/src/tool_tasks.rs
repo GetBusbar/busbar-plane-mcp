@@ -1907,23 +1907,59 @@ impl Serialize for Overlay<'_> {
 pub fn task_ask_rounds<'a>(
     rounds: &'a [crate::tools_config::AskRoundCfg],
     capabilities: &'a crate::raw::Raw,
-) -> impl Iterator<Item = Vec<CallerAsk>> + 'a {
+) -> impl Iterator<Item = impl Iterator<Item = crate::ask::RoundAsk<'a>> + Clone + 'a> + 'a {
     rounds
         .iter()
-        .map(|round| crate::ask::asks_for_round(round, capabilities))
-        .filter(|round| !round.is_empty())
+        .map(move |round| crate::ask::asks_for_round(round, capabilities))
+        .filter(|round| round.clone().next().is_some())
+}
+
+/// An ask a round holds before it is parked on: its key is read first, and only an unanswered one is
+/// made into the [`CallerAsk`] the park keeps.
+pub trait PendingAsk {
+    /// The ask's key.
+    fn key(&self) -> &str;
+    /// The ask, made.
+    fn into_caller_ask(self) -> CallerAsk;
+}
+
+impl PendingAsk for crate::ask::RoundAsk<'_> {
+    fn key(&self) -> &str {
+        crate::ask::RoundAsk::key(self)
+    }
+
+    fn into_caller_ask(self) -> CallerAsk {
+        crate::ask::RoundAsk::into_caller_ask(self)
+    }
+}
+
+impl PendingAsk for CallerAsk {
+    fn key(&self) -> &str {
+        CallerAsk::key(self)
+    }
+
+    fn into_caller_ask(self) -> CallerAsk {
+        self
+    }
 }
 
 /// The first round at or after `from` that still has an unanswered ask under `answers`: its index and its
 /// asks (the answered ones left out). `None` = every remaining round is answered and the task runs.
 #[must_use]
-pub fn next_round(
-    rounds: impl Iterator<Item = Vec<CallerAsk>>,
+pub fn next_round<A: PendingAsk>(
+    rounds: impl Iterator<Item = impl IntoIterator<Item = A>>,
     from: usize,
     answers: &Raw,
 ) -> Option<(usize, Vec<CallerAsk>)> {
-    rounds.enumerate().skip(from).find_map(|(i, mut asks)| {
-        asks.retain(|a| member(answers.as_bytes(), a.key()).is_none());
+    rounds.enumerate().skip(from).find_map(|(i, round)| {
+        // Filtered as it is written: an answered ask is never made, so nothing is swept out after.
+        let mut asks = Vec::new();
+        asks.extend(
+            round
+                .into_iter()
+                .filter(|ask| member(answers.as_bytes(), ask.key()).is_none())
+                .map(PendingAsk::into_caller_ask),
+        );
         (!asks.is_empty()).then_some((i, asks))
     })
 }

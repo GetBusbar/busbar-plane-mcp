@@ -854,17 +854,39 @@ fn declared_asks<'a>(
 /// THE ASKS OF ONE ROUND busbar makes of its caller from inside a task, filtered to the capabilities
 /// the caller declared (the served engine's `asks_for_round`): an ask whose capability the caller
 /// did not declare is not made.
-#[must_use]
-pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Raw) -> Vec<CallerAsk> {
-    let mut asks = Vec::with_capacity(round.len());
-    for (key, cfg) in round {
-        if capability_of(&cfg.method)
-            .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
-        {
-            asks.push(CallerAsk::from_config(key, cfg));
-        }
+/// Read lazily: an ask is made a [`CallerAsk`] only when it is kept ([`RoundAsk::into_caller_ask`]).
+pub fn asks_for_round<'a>(
+    round: &'a AskRoundCfg,
+    capabilities: &'a Raw,
+) -> impl Iterator<Item = RoundAsk<'a>> + Clone + 'a {
+    round
+        .iter()
+        .filter(move |(_, cfg)| {
+            capability_of(&cfg.method)
+                .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
+        })
+        .map(|(key, cfg)| RoundAsk { key, cfg })
+}
+
+/// One configured ask of a round, not yet made: its key is read first, and only a kept ask is built.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundAsk<'a> {
+    key: &'a str,
+    cfg: &'a crate::tools_config::AskEntryCfg,
+}
+
+impl RoundAsk<'_> {
+    /// The ask's key.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        self.key
     }
-    asks
+
+    /// The ask, made.
+    #[must_use]
+    pub fn into_caller_ask(self) -> CallerAsk {
+        CallerAsk::from_config(self.key, self.cfg)
+    }
 }
 
 /// The decision, in order: no rounds; the presented state opened and matched; the
