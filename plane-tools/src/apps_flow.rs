@@ -54,12 +54,12 @@ pub(crate) const RECORD_TTL_S: u64 = 3_600;
 /// The Apps profile accepted during initialization of an admitted HTTP session.
 #[derive(Debug)]
 pub(crate) struct Session {
-    id: String,
+    id: crate::sessions::SessionId,
     profile: Profile,
 }
 
 impl Session {
-    pub(crate) fn initialized(id: String, profile: &Profile) -> Option<Self> {
+    pub(crate) fn initialized(id: crate::sessions::SessionId, profile: &Profile) -> Option<Self> {
         profile.enabled().then(|| Self {
             id,
             profile: profile.clone(),

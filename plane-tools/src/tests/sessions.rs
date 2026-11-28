@@ -130,7 +130,7 @@ fn a_post_naming_a_session_is_read_in_it_and_one_naming_none_is_stateless() {
     assert_eq!(
         arrive("POST", "", None, Some(ID), Some("2025-06-18"), Some(&body)),
         Arrival::Session {
-            id: ID,
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Endpoint,
             header: VersionHeader::Names(Revision::R2025_06_18),
             then: Then::Message,
@@ -168,7 +168,7 @@ fn a_message_posted_to_the_address_is_read_in_the_session_its_query_names() {
             Some(&body)
         ),
         Arrival::Session {
-            id: ID,
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Address,
             header: VersionHeader::Absent,
             then: Then::Message,
@@ -181,7 +181,7 @@ fn delete_names_a_session_or_is_405() {
     assert_eq!(
         arrive("DELETE", "", None, Some(ID), None, None),
         Arrival::Session {
-            id: ID,
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Endpoint,
             header: VersionHeader::Absent,
             then: Then::Delete,
@@ -226,7 +226,7 @@ fn a_get_is_the_legacy_stream_a_sessions_held_stream_or_405() {
             None
         ),
         Arrival::Session {
-            id: ID,
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Endpoint,
             header: VersionHeader::Names(Revision::R2025_06_18),
             then: Then::Stream,
@@ -291,7 +291,7 @@ fn a_get_requires_an_explicit_acceptable_event_stream_media_range() {
             None
         ),
         Arrival::Session {
-            id: ID,
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Endpoint,
             header: VersionHeader::Absent,
             then: Then::Stream,
@@ -774,7 +774,9 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         };
         assert_eq!(caps.as_ref(), Some(&Raw::of(&offered)));
         let mut rec = SessionRec::new(revision, legacy);
-        assert!(rec.apps_session(ID.to_owned()).is_none());
+        assert!(rec
+            .apps_session(SessionId::new(ID).expect("a valid id"))
+            .is_none());
         let accepted = rec.initialize(caps, [&cfg].into_iter()).clone();
         let answer = initialize_answer(&Raw::of(&1), &discovery, revision, &accepted).unwrap();
         let answer: Value = busbar_plugin_sdk::json::parse(&answer).unwrap();
@@ -785,7 +787,7 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
 
         let rec = SessionRec::decode(&rec.encode()).unwrap();
         assert_eq!(admits(&rec, carriage, VersionHeader::Absent), Ok(revision));
-        let session = rec.apps_session(ID.to_owned());
+        let session = rec.apps_session(SessionId::new(ID).expect("a valid id"));
         let scope = Scope {
             session: session.as_ref(),
             principal: "caller",
@@ -839,7 +841,9 @@ fn a_session_keeps_its_accepted_apps_mime_set_through_configuration_changes() {
         let mut old = SessionRec::decode(&rec.encode()).unwrap();
         assert_eq!(old.apps_mime_types, None);
         assert_eq!(old.caps.as_ref(), Some(&offer));
-        assert!(old.apps_session(ID.to_owned()).is_none());
+        assert!(old
+            .apps_session(SessionId::new(ID).expect("a valid id"))
+            .is_none());
         if legacy {
             assert!(old
                 .initialize(Some(offer.clone()), [&enabled].into_iter())
@@ -854,7 +858,7 @@ fn a_session_keeps_its_accepted_apps_mime_set_through_configuration_changes() {
         let mut rec = SessionRec::decode(&rec.encode()).unwrap();
         assert_eq!(rec.apps_mime_types, Some(Profile::default()));
         assert_eq!(rec.caps.as_ref(), Some(&offer));
-        let session = rec.apps_session(ID.to_owned());
+        let session = rec.apps_session(SessionId::new(ID).expect("a valid id"));
         let scope = Scope {
             session: session.as_ref(),
             principal: "caller",

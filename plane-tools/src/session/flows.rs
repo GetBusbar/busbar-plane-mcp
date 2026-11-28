@@ -53,7 +53,7 @@ struct Stream {
 /// What a call knows of its session.
 #[derive(Debug)]
 pub(super) struct Ses {
-    id: String,
+    id: sessions::SessionId,
     carriage: Carriage,
     header: crate::revision::VersionHeader,
     then: Then,
@@ -79,7 +79,7 @@ impl Ses {
     #[cfg(test)]
     pub(super) fn in_session() -> Self {
         Ses {
-            id: String::new(),
+            id: sessions::SessionId::default(),
             carriage: Carriage::Endpoint,
             header: crate::revision::VersionHeader::Absent,
             then: Then::Message,
@@ -108,7 +108,7 @@ impl Ses {
 
     fn new(h: &Host, now_ns: u64) -> Self {
         Ses {
-            id: String::new(),
+            id: sessions::SessionId::default(),
             carriage: Carriage::Endpoint,
             header: crate::revision::VersionHeader::Absent,
             then: Then::Message,
@@ -346,7 +346,7 @@ impl Mcp {
                 then,
             } => {
                 let ses = Ses {
-                    id: id.to_owned(),
+                    id,
                     carriage,
                     header,
                     then,
@@ -554,9 +554,9 @@ impl Mcp {
                 mono_ns: h.mono_ns().saturating_add(sessions::POLL_NS),
             },
         )?;
-        self.stream_adopt(call, slot, id.clone(), h.mono_ns());
         let mut ses = Ses::new(h, call.wall_ns);
-        ses.id = id;
+        ses.id = sessions::SessionId::new(&id).ok_or_else(Fail::unsupported)?;
+        self.stream_adopt(call, slot, id, h.mono_ns());
         ses.stream = Some(Stream { armed: true });
         call.ses = Some(ses);
         call.stage = Stage::Answered;
@@ -930,6 +930,6 @@ impl Mcp {
 }
 
 /// The id of the session a call is in (empty when it is in none).
-fn ses_id(s: &Call) -> String {
-    s.ses.as_ref().map(|x| x.id.clone()).unwrap_or_default()
+fn ses_id(s: &Call) -> sessions::SessionId {
+    s.ses.as_ref().map(|x| x.id).unwrap_or_default()
 }

@@ -54,7 +54,11 @@ fn listing() -> Vec<u8> {
 }
 
 fn session(id: &str) -> Session {
-    Session::initialized(id.to_owned(), &offered()).expect("negotiated Apps")
+    Session::initialized(
+        crate::sessions::SessionId::new(id).expect("a valid id"),
+        &offered(),
+    )
+    .expect("negotiated Apps")
 }
 
 fn scope(session: Option<&Session>) -> Scope<'_> {

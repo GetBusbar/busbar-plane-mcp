@@ -126,6 +126,59 @@ pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A session's id, held inline: 32 lowercase hex digits ([`valid_id`]), so taking or copying one is
+/// never a heap allocation. The default is no id (empty).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionId {
+    bytes: [u8; 32],
+    set: bool,
+}
+
+impl SessionId {
+    /// `id`, when it is a well-formed session id.
+    #[must_use]
+    pub fn new(id: &str) -> Option<Self> {
+        let bytes: [u8; 32] = id.as_bytes().try_into().ok()?;
+        valid_id(id).then_some(Self { bytes, set: true })
+    }
+
+    /// The id.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        if self.set {
+            std::str::from_utf8(&self.bytes).unwrap_or_default()
+        } else {
+            ""
+        }
+    }
+}
+
+impl std::ops::Deref for SessionId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl Serialize for SessionId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// A message of a session, raised for the one dispatch, decided under the capabilities its client declared in
 /// `initialize`: `caps` stands as the message's `_meta` client capabilities unless the message declares its own
 /// (a request's own declaration wins, as it does on the stateless revision).
@@ -203,7 +256,7 @@ impl SessionRec {
     }
 
     /// The Apps state for a call after its HTTP session record is admitted.
-    pub(crate) fn apps_session(&self, id: String) -> Option<crate::apps_flow::Session> {
+    pub(crate) fn apps_session(&self, id: SessionId) -> Option<crate::apps_flow::Session> {
         crate::apps_flow::Session::initialized(id, self.apps_mime_types.as_ref()?)
     }
 
@@ -268,7 +321,7 @@ pub(crate) enum Then {
 
 /// What one arrival on the endpoint is, before any record is read.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Arrival<'a> {
+pub(crate) enum Arrival {
     /// Not a session's: the stateless revision, carried as before.
     Stateless,
     /// `initialize`: opens a session.
@@ -284,8 +337,8 @@ pub(crate) enum Arrival<'a> {
     Notice,
     /// A request in a session: read the record first.
     Session {
-        /// The session id (a well-formed one), as the request carried it.
-        id: &'a str,
+        /// The session id (a well-formed one), held inline.
+        id: SessionId,
         /// How it arrived.
         carriage: Carriage,
         /// The `MCP-Protocol-Version` the request carried, as read.
@@ -391,22 +444,19 @@ pub(crate) fn arrive<'a>(
     session: Option<&'a str>,
     versions: impl IntoIterator<Item = &'a str>,
     body: Option<&Value>,
-) -> Arrival<'a> {
+) -> Arrival {
     let mut versions = versions.into_iter();
     let version = versions.next();
     let repeated_version = versions.next().is_some();
     let session = session.filter(|s| !s.is_empty());
-    let known = |id: &'a str, carriage: Carriage, then: Then| {
-        if valid_id(id) {
-            Arrival::Session {
-                id,
-                carriage,
-                header: VersionHeader::of(version),
-                then,
-            }
-        } else {
-            Arrival::Unknown
-        }
+    let known = |id: &str, carriage: Carriage, then: Then| match SessionId::new(id) {
+        Some(id) => Arrival::Session {
+            id,
+            carriage,
+            header: VersionHeader::of(version),
+            then,
+        },
+        None => Arrival::Unknown,
     };
     match verb {
         "GET" => {
