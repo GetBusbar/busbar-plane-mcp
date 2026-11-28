@@ -248,7 +248,7 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
         assert_eq!(
             asked
                 .iter()
-                .map(|(s, t)| (s.to_string(), t.clone()))
+                .map(|(s, t)| (s.to_string(), t.to_string()))
                 .collect::<Vec<_>>(),
             [("fs".to_string(), "draft".to_string())],
             "the verdict is asked once, of the called tool's registration and trust key"
@@ -441,7 +441,7 @@ fn the_hosts_verdict_decides_an_argument_url() {
     let arguments = json!({ "path": "/a", "fetch": "http://public.example/x", "peer": "https://[2001:db8::1]:8443/" });
     let mut asked = Vec::new();
     let a = go(judged(arguments.clone(), &mut |entry, dest| {
-        asked.push((entry.tool.clone(), dest.to_string()));
+        asked.push((entry.tool.to_string(), dest.to_string()));
         Some(u64::from(busbar_plugin_sdk::plane::DEST_ALLOWED))
     }));
     assert_eq!(

@@ -441,8 +441,8 @@ enum LookStep {
 /// that cannot be sighted, or any other verdict, refuses the call. Either way nothing of the call is sent.
 #[derive(Debug)]
 struct Look {
-    server: String,
-    tool: String,
+    server: std::sync::Arc<str>,
+    tool: std::sync::Arc<str>,
     /// The complete HTTP observation this look may mark verified.
     observation: Option<u64>,
     step: LookStep,
@@ -2995,7 +2995,7 @@ impl Mcp {
         if let Some(look) = s.look.as_mut() {
             look.observation = self
                 .freshness
-                .get(&look.server)
+                .get(&*look.server)
                 .and_then(super::Freshness::invalidate);
         }
         s.checked_digest = None;
@@ -3027,7 +3027,7 @@ impl Mcp {
                 )?;
                 if let Some(digest) = observation
                     .capabilities
-                    .get(&look.tool)
+                    .get(&*look.tool)
                     .and_then(|text| admin::digest_bytes(text))
                 {
                     s.look_check = s.look_check.checked_add(1).ok_or_else(Fail::unsupported)?;
@@ -3103,7 +3103,7 @@ impl Mcp {
             look.step = LookStep::Passed;
             // Only the latest completed observation may supply the approved digest to later calls.
             if let (Some(fresh), Some(observation), Some(digest)) = (
-                self.freshness.get(&look.server),
+                self.freshness.get(&*look.server),
                 look.observation,
                 s.checked_digest,
             ) {
@@ -4241,8 +4241,8 @@ impl Mcp {
                 // Dispatch rechecks freshness after this cached digest's serving answer.
                 let cached = served && s.checked_digest.is_some();
                 looked = Some(Look {
-                    server: entry.server.to_string(),
-                    tool: entry.tool.clone(),
+                    server: std::sync::Arc::clone(&entry.server),
+                    tool: std::sync::Arc::clone(&entry.tool),
                     observation: None,
                     step: if cached {
                         LookStep::Passed

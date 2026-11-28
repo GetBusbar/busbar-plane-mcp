@@ -297,7 +297,7 @@ fn publish_as_is_the_published_name_and_the_namespaced_default_is_then_gone() {
     );
     assert_eq!(&*all[0].namespaced, "greet");
     assert_eq!(&*all[0].server, "github");
-    assert_eq!(all[0].tool, "greet");
+    assert_eq!(&*all[0].tool, "greet");
 }
 
 /// A core-bound exchanged registration's published name is one RFC 6749 scope token: core asks for it

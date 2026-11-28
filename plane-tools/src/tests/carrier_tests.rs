@@ -460,7 +460,7 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
             .copied()
             .unwrap_or(false)
     };
-    let hide_stat = |entry: &crate::catalogue::ToolEntry| entry.tool == "stat";
+    let hide_stat = |entry: &crate::catalogue::ToolEntry| &*entry.tool == "stat";
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let open = |hidden: &dyn Fn(&crate::catalogue::ToolEntry) -> bool| {
         let mut listen = Box::new(

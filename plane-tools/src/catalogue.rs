@@ -41,8 +41,8 @@ pub struct ToolEntry {
     pub(crate) meta: Option<Value>,
     /// The registered server id (shared: a call line copies the count, not the text).
     pub server: std::sync::Arc<str>,
-    /// The tool's name as the upstream spells it.
-    pub tool: String,
+    /// The tool's name as the upstream spells it (shared as `server` is).
+    pub tool: std::sync::Arc<str>,
     /// The published name: `publish_as`, else `{server}_{tool}` (shared as `server` is).
     pub namespaced: std::sync::Arc<str>,
     /// The approved schema hash; a blank one is none.
@@ -450,7 +450,7 @@ impl Catalogue {
                         app_visible: crate::apps::app_visible(allow.meta.as_ref()),
                         meta: allow.meta.as_ref().map(ordered),
                         server: std::sync::Arc::from(id.as_str()),
-                        tool: tool.clone(),
+                        tool: std::sync::Arc::from(tool.as_str()),
                         namespaced: std::sync::Arc::from(published),
                         schema_hash: approved_hash(allow.schema_hash.as_deref()),
                         description: allow.description.as_deref().map(normalise),

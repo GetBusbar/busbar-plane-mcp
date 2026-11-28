@@ -607,7 +607,7 @@ impl OperatorBinding {
         Some(Self {
             contract_digest: Self::contract_digest(entry, caller_ask_cap)?,
             server: crate::cold::text(&entry.server),
-            tool: entry.tool.clone(),
+            tool: crate::cold::text(&entry.tool),
         })
     }
 

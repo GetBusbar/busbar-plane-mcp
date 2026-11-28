@@ -78,7 +78,7 @@ fn the_whole_catalogue_is_listed_under_published_names_pending_included() {
 
     assert!(tools["result"]["tools"][3].get("_meta").is_none());
     assert!(tools["result"]["tools"][1].get("_meta").is_none());
-    assert_eq!(c.tool("file_stat").map(|t| t.tool.as_str()), Some("stat"));
+    assert_eq!(c.tool("file_stat").map(|t| &*t.tool), Some("stat"));
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
                 &json!(1),
                 Revision::R2026_07_28,
                 &everyone,
-                |t: &ToolEntry| hide_dash && t.tool == "dash",
+                |t: &ToolEntry| hide_dash && &*t.tool == "dash",
                 |_: &ToolEntry| app_sees,
             )),
             "tools",

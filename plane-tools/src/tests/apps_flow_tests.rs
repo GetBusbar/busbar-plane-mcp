@@ -308,7 +308,7 @@ fn two_public_tools_sharing_a_resource_get_independent_current_mappings() {
         assert!(!scope.matches(uri, row, other, cfg));
         assert!(!scope.matches(&former_uri, row, entry, cfg));
     }
-    assert_eq!(catalogue.tool("open_dashboard").unwrap().tool, "show");
+    assert_eq!(&*catalogue.tool("open_dashboard").unwrap().tool, "show");
 }
 
 #[test]
