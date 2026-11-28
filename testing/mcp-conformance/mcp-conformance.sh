@@ -321,7 +321,7 @@ PY
 # `subject_free_ports` exists in boot.sh. On a fixed port there is no proof that the thing answering
 # is the peer THIS leg started: a fixture left behind by a killed run, or an unrelated dev server on
 # a developer's machine, answers the readiness probe and is then judged as the reference. That is a
-# control leg reporting on somebody else's process, and if it happens to pass it licenses every
+# control leg reporting on somebody else's process, and if it happens to pass it vouches for every
 # subject verdict in the run.
 SDK_REF="cc4b41617ce3601b1290d67216ea0b194a3cd9ac"
 CONTROL_READY_TIMEOUT=240
