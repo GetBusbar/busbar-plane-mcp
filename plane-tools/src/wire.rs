@@ -62,8 +62,8 @@ pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(
     Ok(())
 }
 
-/// A settled call's LEDGER rows (SDK rc.2, additive per answer): one `tool_calls`, its `bytes` and one
-/// `per_request`. Stated once per request, so each row is the whole count, never a running total. The
+/// A settled call's LEDGER rows (SDK rc.2): the request's total of `tool_calls` (one), of its `bytes` and of
+/// `per_request` (one), each a whole count in millionths, stated once the call settles. The
 /// expectation core reserves a budget against comes from the operator's config (the plane states no EXPECT).
 pub(crate) fn call_ledger(out: &mut impl Writer, bytes: u64) -> Result<(), Fail> {
     for (thing, count) in [

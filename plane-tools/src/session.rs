@@ -11,7 +11,7 @@
 //!    is admitted (`call::admit_trusted`). A completed ask is redeemed once (`COMMIT` on the record), every
 //!    destination the argument guard extracts is judged (`JUDGE`), and only then `FORWARD` names the member.
 //! 3. `upstream` encodes exchange 0 for core's chosen attempt (HTTP), or attaches the member's channel (stdio);
-//!    `piece(FROM_UPSTREAM)` classifies the answer (`ATTEMPT`), settles it and relays it, reports `USAGE`.
+//!    `piece(FROM_UPSTREAM)` classifies the answer (`ATTEMPT`), settles it and relays it, states its LEDGER totals.
 //! 4. `demux` says which attachment of a member's channel an inbound message belongs to; `render` states a core
 //!    refusal as a JSON-RPC error.
 //! 5. A standalone child ask receives a correlated refusal on the outstanding call's attachment.
