@@ -31,8 +31,9 @@ impl fmt::Write for Bytes<'_> {
     }
 }
 
-/// `key` formatted into `body` (cleared first); the key's length.
-fn key_into(body: &mut Vec<u8>, key: fmt::Arguments<'_>) -> Result<u32, Fail> {
+/// `key` formatted into `body` (cleared first); the key's length. The one key formatter: every record key
+/// built from parts is written by it into the caller's reused buffer.
+pub(crate) fn key_into(body: &mut Vec<u8>, key: fmt::Arguments<'_>) -> Result<u32, Fail> {
     body.clear();
     Bytes(body)
         .write_fmt(key)

@@ -451,3 +451,125 @@ mod tests {
         assert_eq!(rows, [("tool_calls", 1), ("bytes", 42), ("per_request", 1)]);
     }
 }
+
+/// A record key built from parts (`format_args!`), formatted into `buf` (the caller's reused buffer, cleared
+/// first): the key's bytes, for a record whose tail is the key alone.
+fn key_of<'b>(buf: &'b mut Vec<u8>, key: std::fmt::Arguments<'_>) -> Result<&'b [u8], Fail> {
+    crate::commit_writer::key_into(buf, key)?;
+    Ok(buf.as_slice())
+}
+
+/// [`lookup_caller`] of a key built from parts, formatted into `buf`.
+pub(crate) fn lookup_caller_at(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    key: std::fmt::Arguments<'_>,
+) -> Result<(), Fail> {
+    let key = key_of(buf, key)?;
+    out.put_pod_tail(
+        tag::LOOKUP,
+        &LookupRec {
+            flags: plane::LK_CALLER,
+            limit: 1,
+        },
+        key,
+    )?;
+    Ok(())
+}
+
+/// [`lookup_prefix_caller`] of a prefix built from parts, formatted into `buf`.
+pub(crate) fn lookup_prefix_caller_at(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    prefix: std::fmt::Arguments<'_>,
+    limit: u32,
+) -> Result<(), Fail> {
+    let prefix = key_of(buf, prefix)?;
+    out.put_pod_tail(
+        tag::LOOKUP,
+        &LookupRec {
+            flags: plane::LK_CALLER | plane::LK_PREFIX,
+            limit,
+        },
+        prefix,
+    )?;
+    Ok(())
+}
+
+/// [`store_caller`] of a key built from parts: key and value formatted into `buf`, one record body.
+pub(crate) fn store_caller_at(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    key: std::fmt::Arguments<'_>,
+    value: &[u8],
+    ttl_s: u64,
+) -> Result<(), Fail> {
+    let key_len = crate::commit_writer::key_into(buf, key)?;
+    buf.extend_from_slice(value);
+    let record = StoreRec {
+        flags: plane::LK_CALLER,
+        key_len,
+        ttl_s,
+    };
+    out.put_pod_tail(tag::STORE, &record, buf)?;
+    Ok(())
+}
+
+/// [`delete_caller`] of a key built from parts, formatted into `buf`.
+pub(crate) fn delete_caller_at(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    key: std::fmt::Arguments<'_>,
+) -> Result<(), Fail> {
+    let key = key_of(buf, key)?;
+    out.put_pod_tail(
+        tag::DELETE,
+        &U32Rec {
+            value: plane::LK_CALLER,
+            _r: 0,
+        },
+        key,
+    )?;
+    Ok(())
+}
+
+/// [`lookup_shared`] of a key built from parts, formatted into `buf`.
+pub(crate) fn lookup_shared_at(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    key: std::fmt::Arguments<'_>,
+) -> Result<(), Fail> {
+    let key = key_of(buf, key)?;
+    out.put_pod_tail(tag::LOOKUP, &LookupRec { flags: 0, limit: 1 }, key)?;
+    Ok(())
+}
+
+/// [`store_shared`] of a key built from parts: key and value formatted into `buf`, one record body.
+pub(crate) fn store_shared_at(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    key: std::fmt::Arguments<'_>,
+    value: &[u8],
+    ttl_s: u64,
+) -> Result<(), Fail> {
+    let key_len = crate::commit_writer::key_into(buf, key)?;
+    buf.extend_from_slice(value);
+    let record = StoreRec {
+        flags: 0,
+        key_len,
+        ttl_s,
+    };
+    out.put_pod_tail(tag::STORE, &record, buf)?;
+    Ok(())
+}
+
+/// [`delete_shared`] of a key built from parts, formatted into `buf`.
+pub(crate) fn delete_shared_at(
+    out: &mut Out<'_>,
+    buf: &mut Vec<u8>,
+    key: std::fmt::Arguments<'_>,
+) -> Result<(), Fail> {
+    let key = key_of(buf, key)?;
+    out.put_pod_tail(tag::DELETE, &U32Rec { value: 0, _r: 0 }, key)?;
+    Ok(())
+}
