@@ -393,7 +393,10 @@ impl Mcp {
         }
         let nonce = h.random::<16>().map_err(|_| Fail::unsupported())?;
         let mut tail = Reply::new();
-        tail.put_text(generic::TEXT, &link::channel_key(&nonce))?;
+        tail.put_text(
+            generic::TEXT,
+            link::channel_key_into(&mut s.scratch, &nonce),
+        )?;
         tail.put_text(generic::H_METHOD, open.call.verb)?;
         tail.put_text(generic::H_PATH, &open.call.target)?;
         for (name, value) in &open.call.fields {

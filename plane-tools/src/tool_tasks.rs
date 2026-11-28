@@ -225,7 +225,10 @@ impl State {
     /// state it last wrote.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
-        format!("{self}").into_bytes()
+        let mut out = Vec::new();
+        // Writing into a `Vec` cannot fail.
+        let _ = std::io::Write::write_fmt(&mut out, format_args!("{self}"));
+        out
     }
 
     /// A state read back; `None` for bytes that are not one.
@@ -276,7 +279,10 @@ impl Meta {
     /// The record's bytes ([`Meta`]'s `Display`): `m1|<created>|<digest>`.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
-        format!("{self}").into_bytes()
+        let mut out = Vec::new();
+        // Writing into a `Vec` cannot fail.
+        let _ = std::io::Write::write_fmt(&mut out, format_args!("{self}"));
+        out
     }
 
     /// A meta read back; `None` for bytes that are not one.
@@ -467,6 +473,25 @@ pub(crate) enum TerminalLayout {
     Atomic,
 }
 
+/// The lookup prefix of a task's atomic terminal chunks (`task/<id>/r/!`), written where it is used.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LookupPrefix<'a>(&'a str);
+
+impl fmt::Display for LookupPrefix<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "task/{}/r/!", self.0)
+    }
+}
+
+impl LookupPrefix<'_> {
+    /// What follows the prefix in `key`; `None` when `key` is not under it.
+    pub(crate) fn suffix_of<'k>(&self, key: &'k [u8]) -> Option<&'k [u8]> {
+        key.strip_prefix(b"task/")?
+            .strip_prefix(self.0.as_bytes())?
+            .strip_prefix(b"/r/!")
+    }
+}
+
 impl TerminalLayout {
     pub(crate) fn from_records(state: &[u8], marker: Option<&[u8]>) -> Option<Self> {
         // The signed count and the marker are published by one commit; either alone is a
@@ -478,9 +503,9 @@ impl TerminalLayout {
         }
     }
 
-    pub(crate) fn lookup_prefix(self, id: &str) -> String {
+    pub(crate) fn lookup_prefix(self, id: &str) -> LookupPrefix<'_> {
         match self {
-            Self::Atomic => format!("task/{id}/r/!"),
+            Self::Atomic => LookupPrefix(id),
         }
     }
 
@@ -514,7 +539,7 @@ impl TerminalLayout {
         };
         let mut chunks = vec![None; count];
         for (key, value) in hits {
-            let Some(suffix) = key.strip_prefix(prefix.as_bytes()) else {
+            let Some(suffix) = prefix.suffix_of(key) else {
                 continue;
             };
             if suffix.len() != digits || !suffix.iter().all(u8::is_ascii_digit) {

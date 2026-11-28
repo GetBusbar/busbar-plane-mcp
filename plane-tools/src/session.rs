@@ -1058,7 +1058,7 @@ impl Call {
         }
         if self.task.as_ref().is_some_and(|t| t.runner) {
             let end = crate::tool_tasks::End::Failed(refusal.message.clone());
-            return crate::task_flow::end_task(self, out, end);
+            return crate::task_flow::end_task(self, out, &end);
         }
         self.answer(out, refusal.status, &refusal.body())
     }
@@ -5034,7 +5034,7 @@ impl Mcp {
                 "This task requires an upstream connection. Connect and start a new tool call."
                     .into(),
             );
-            return crate::task_flow::end_task_with_reply(s, out, end, refusal);
+            return crate::task_flow::end_task_with_reply(s, out, &end, refusal);
         }
         if let Some(refusal) = refusal {
             let settled = Settled::Answer {
@@ -5195,7 +5195,7 @@ impl Mcp {
             let end = crate::tool_tasks::End::Failed(std::borrow::Cow::Borrowed(
                 "the exchange with the member failed",
             ));
-            return crate::task_flow::end_task(s, out, end);
+            return crate::task_flow::end_task(s, out, &end);
         }
         if flags & plane::P_ERROR != 0 && s.progress.streaming() && !s.responded {
             return self.fail_streaming(h, s, "the exchange with the member failed", out);
@@ -5296,7 +5296,7 @@ impl Mcp {
         s.failed = true;
         const WHY: &str = "the member's channel failed after submission; completion is unknown";
         if s.task.as_ref().is_some_and(|t| t.runner) {
-            return crate::task_flow::end_task(s, out, crate::tool_tasks::End::Failed(WHY.into()));
+            return crate::task_flow::end_task(s, out, &crate::tool_tasks::End::Failed(WHY.into()));
         }
         if !s.responded {
             if let Some(admitted) = s.admitted.clone() {
@@ -5522,7 +5522,7 @@ impl Mcp {
                     return crate::task_flow::end_task(
                         s,
                         out,
-                        crate::tool_tasks::End::Failed(crate::child::NO_OWNER_MESSAGE.into()),
+                        &crate::tool_tasks::End::Failed(crate::child::NO_OWNER_MESSAGE.into()),
                     );
                 }
                 Ok(())

@@ -427,7 +427,7 @@ fn commit(
 
 /// SETTLE the task this session runs. Acknowledge the already committed start or update while the
 /// terminal commit is in flight.
-pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), Fail> {
+pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: &End) -> Result<(), Fail> {
     end_task_with_reply(s, out, end, None)
 }
 
@@ -435,7 +435,7 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
 pub(crate) fn end_task_with_reply(
     s: &mut Call,
     out: &mut Out<'_>,
-    end: End,
+    end: &End,
     on_applied: Option<Refusal>,
 ) -> Result<(), Fail> {
     let at = wall_ms(s);
@@ -448,7 +448,7 @@ pub(crate) fn end_task_with_reply(
     let Some(local) = t.local.as_ref() else {
         return Ok(());
     };
-    let terminal = TerminalRecord::new(local, at, &end)?;
+    let terminal = TerminalRecord::new(local, at, end)?;
     commit(out, &mut s.scratch, |w| {
         tasks::terminal_ops(w, local, &t.own, &terminal, Settle::Runner)
     })?;
@@ -466,7 +466,7 @@ pub(crate) fn reject_changed_operator_task(s: &mut Call, out: &mut Out<'_>) -> R
     end_task(
         s,
         out,
-        End::Failed("This task can no longer continue. Start a new tool call.".into()),
+        &End::Failed("This task can no longer continue. Start a new tool call.".into()),
     )
 }
 
@@ -597,11 +597,11 @@ impl Mcp {
         };
         t.hits.clear();
         t.read_bad = false;
-        let key = tasks::key_prefix(&mut call.scratch, &t.id);
-        wire::lookup_caller(out, key)?;
-        wire::lookup_caller(out, &format!("{key}/meta"))?;
+        let buf = &mut call.scratch;
+        wire::lookup_caller_at(out, buf, format_args!("task/{}", t.id))?;
+        wire::lookup_caller_at(out, buf, format_args!("task/{}/meta", t.id))?;
         if t.verb == Some(Verb::Get) {
-            wire::lookup_caller(out, &format!("{key}/layout"))?;
+            wire::lookup_caller_at(out, buf, format_args!("task/{}/layout", t.id))?;
         }
         t.read = TaskRead::Header;
         call.stage = Stage::TaskRead;
@@ -715,7 +715,12 @@ impl Mcp {
                 let refusal = unreadable_result(&t.rpc_id);
                 return s.refuse(out, &refusal);
             };
-            wire::lookup_prefix_caller(out, &layout.lookup_prefix(id), limit)?;
+            wire::lookup_prefix_caller_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", layout.lookup_prefix(id)),
+                limit,
+            )?;
             wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, id))?;
             t.read = TaskRead::Terminal {
                 task: Box::new(task),
@@ -1077,13 +1082,14 @@ impl Mcp {
         }
         let sent_ns = h.mono_ns();
         commit(out, &mut s.scratch, |w| local.publish_start(w, roots))?;
-        let mut t = TaskCall::new(id.clone(), None, admitted.id.clone(), Ack::Created);
+        let mut t = TaskCall::new(id, None, admitted.id.clone(), Ack::Created);
         t.lease_from(sent_ns);
         t.runner = !parked;
         t.inputs = Some(tasks::OperatorInputs::admitted(&admitted));
         t.operator = operator;
-        t.own = local.raw.clone();
-        t.initial_inputs = admitted.initial_input_responses.clone();
+        t.own.clone_from(&local.raw);
+        t.initial_inputs
+            .clone_from(&admitted.initial_input_responses);
         t.local = Some(local);
         t.then = Some(Then::Start { parked });
         s.task = Some(t);
@@ -1133,7 +1139,7 @@ impl Mcp {
             return end_task(
                 s,
                 out,
-                End::Failed("This task's run lease expired before dispatch.".into()),
+                &End::Failed("This task's run lease expired before dispatch.".into()),
             );
         }
         if let Some(relay) = &admitted.relay {
@@ -1298,7 +1304,7 @@ impl Mcp {
                         End::Failed("the member asked for input this task cannot relay".into())
                     }
                 };
-                end_task(s, out, end)
+                end_task(s, out, &end)
             }
             call::Settled::Relay { result, round } => match self
                 .relay_state(h, s, admitted, &result, round)
@@ -1326,9 +1332,11 @@ impl Mcp {
                     let roots = s.minted.first().and_then(|m| m.roots);
                     park_task(s, out, &park, roots)
                 }
-                Err(refusal) => {
-                    end_task(s, out, End::Failed(crate::cold::owned!("{refusal}").into()))
-                }
+                Err(refusal) => end_task(
+                    s,
+                    out,
+                    &End::Failed(crate::cold::owned!("{refusal}").into()),
+                ),
             },
         }
     }
@@ -1482,7 +1490,7 @@ fn finish_park(s: &mut Call, out: &mut Out<'_>, committed: Option<u32>) -> Resul
     end_task(
         s,
         out,
-        End::Failed("This task's input request could not be retained.".into()),
+        &End::Failed("This task's input request could not be retained.".into()),
     )
 }
 
@@ -1588,7 +1596,7 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
             0 if *chunks_left > 0
                 && value.len() <= layout.chunk_bytes()
                 && value.len() <= *bytes_left
-                && key.starts_with(layout.lookup_prefix(&t.id).as_bytes()) =>
+                && layout.lookup_prefix(&t.id).suffix_of(key).is_some() =>
             {
                 *chunks_left -= 1;
                 *bytes_left -= value.len();
