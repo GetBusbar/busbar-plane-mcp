@@ -310,7 +310,7 @@ impl Mcp {
 /// Historical asks used a bare nonce. The newer serializer prefixes the same nonce.
 fn relay_ask_key(handle: &str) -> Option<String> {
     let nonce = handle.strip_prefix("v2.").unwrap_or(handle);
-    well_formed(nonce).then(|| crate::session::ask_key(handle))
+    well_formed(nonce).then(|| crate::cold::fmt(format_args!("{}", crate::session::AskKey(handle))))
 }
 
 /// Check the live caller-scoped seal independently of the park. Admission and one-time

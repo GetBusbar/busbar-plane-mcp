@@ -462,7 +462,7 @@ impl Task {
             return Err(Fail::unsupported());
         }
         o.pred_equals(format_args!("task/{}", self.id), expected)?;
-        let ask_key = mint.map(|m| crate::session::ask_key(&m.id));
+        let ask_key = mint.map(|m| crate::session::AskKey(&m.id));
         if let Some(key) = &ask_key {
             o.pred_absent(format_args!("{key}"))?;
         }
@@ -639,7 +639,7 @@ impl Task {
                 return Ok(Progress::Unavailable);
             };
             o.pred_equals(
-                format_args!("{}", crate::session::ask_key(&relay.state)),
+                format_args!("{}", crate::session::AskKey(&relay.state)),
                 bytes,
             )?;
         }

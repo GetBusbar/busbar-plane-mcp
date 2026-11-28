@@ -190,12 +190,29 @@ pub(crate) fn cleared<K: Ord, V>(map: &mut std::sync::Arc<BTreeMap<K, V>>) {
     }
 }
 
-/// The record key of one ask state.
-pub(crate) fn ask_key(id: &str) -> String {
-    if id.starts_with("v2.") {
-        crate::cold::owned!("ask2/{id}")
-    } else {
-        crate::cold::owned!("ask/{id}")
+/// The record key of one ask state (`ask2/<id>` for a v2 id, `ask/<id>` else), written where it is used:
+/// into the call's reused buffer or a writer, matched against a key read back by its parts.
+#[derive(Clone, Copy)]
+pub(crate) struct AskKey<'a>(pub(crate) &'a str);
+
+impl AskKey<'_> {
+    fn prefix(&self) -> &'static str {
+        if self.0.starts_with("v2.") {
+            "ask2/"
+        } else {
+            "ask/"
+        }
+    }
+
+    /// Whether `key` (a record key as read back) is exactly this one.
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        key.strip_prefix(self.prefix().as_bytes()) == Some(self.0.as_bytes())
+    }
+}
+
+impl std::fmt::Display for AskKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.prefix(), self.0)
     }
 }
 
@@ -1041,7 +1058,9 @@ impl Call {
                 return self.refuse(out, &refusal);
             }
         };
-        wire::commit_redeem(out, COMMIT_CHECK, &ask_key(id), roots)?;
+        crate::commit_writer::key_into(&mut self.scratch, format_args!("{}", AskKey(id)))?;
+        let key = std::str::from_utf8(&self.scratch).map_err(|_| Fail::unsupported())?;
+        wire::commit_redeem(out, COMMIT_CHECK, key, roots)?;
         self.waiting |= wait::COMMIT;
         self.stage = Stage::Redeeming {
             prompt,
@@ -1218,13 +1237,13 @@ impl Minted {
     fn transition(
         &self,
         w: &mut crate::commit_writer::CommitWriter<'_>,
-        previous: Option<&str>,
+        previous: Option<AskKey<'_>>,
         predicate: Option<crate::roots::Predicate>,
     ) -> Result<(), Fail> {
         use crate::tool_tasks::Ops as _;
-        let key = ask_key(&self.id);
+        let key = AskKey(&self.id);
         if let Some(old) = previous {
-            w.pred_present(old)?;
+            w.pred_present(format_args!("{old}"))?;
         }
         if let Some(binding) = self.roots {
             binding.check(w)?;
@@ -3281,7 +3300,7 @@ impl Mcp {
                 .as_ref()
                 .and_then(|p| p.text_at("/requestState"))
             {
-                wire::lookup_caller(out, &ask_key(&state))?;
+                wire::lookup_caller_at(out, &mut call.scratch, format_args!("{}", AskKey(&state)))?;
                 call.loaded = Some(unopened(crate::cold::text(&state)));
                 call.waiting |= wait::LOOKUP;
             }
@@ -3300,7 +3319,11 @@ impl Mcp {
                     .and_then(|p| p.text_at("/requestState"))
                     .map(|state| crate::cold::text(&state))
                 {
-                    wire::lookup_caller(out, &ask_key(&state))?;
+                    wire::lookup_caller_at(
+                        out,
+                        &mut call.scratch,
+                        format_args!("{}", AskKey(&state)),
+                    )?;
                     call.loaded = Some(unopened(state));
                 }
             }
@@ -3504,10 +3527,8 @@ impl Mcp {
                         previous.clear();
                         previous.extend_from_slice(value);
                         s.kept = crate::ladder::kept_of(value);
-                    } else if let Some((id, _)) = s
-                        .loaded
-                        .as_ref()
-                        .filter(|(id, _)| key == ask_key(id).as_bytes())
+                    } else if let Some((id, _)) =
+                        s.loaded.as_ref().filter(|(id, _)| AskKey(id).names(key))
                     {
                         if let Ok(state) = json::parse::<AskState>(value) {
                             let id = id.clone();
@@ -4352,10 +4373,10 @@ impl Mcp {
             if mint.roots.is_some() {
                 return Err(Fail::unsupported());
             }
-            wire::store_caller(
+            wire::store_caller_at(
                 out,
                 &mut s.scratch,
-                &ask_key(&mint.id),
+                format_args!("{}", AskKey(&mint.id)),
                 &mint.value,
                 mint.ttl,
             )?;
@@ -4393,18 +4414,18 @@ impl Mcp {
         };
         let bound = predicate.is_some() || mint.roots.is_some();
         if !needs_issuance_receipt(s.project, previous.is_some(), bound) {
-            wire::store_caller(
+            wire::store_caller_at(
                 out,
                 &mut s.scratch,
-                &ask_key(&mint.id),
+                format_args!("{}", AskKey(&mint.id)),
                 &mint.value,
                 mint.ttl,
             )?;
             return self.published(h, s, out, action);
         }
-        let previous = previous.map(ask_key);
+        let previous = previous.map(AskKey);
         crate::commit_writer::with_writer(&mut s.scratch, |w| {
-            mint.transition(w, previous.as_deref(), predicate)?;
+            mint.transition(w, previous, predicate)?;
             w.finish(out, COMMIT_CHECK)
         })?;
         s.publication = Some(PendingAsk {
@@ -5851,7 +5872,7 @@ mod ask_redemption_tests {
         };
         let mut scratch = Vec::new();
         crate::commit_writer::with_writer(&mut scratch, |w| {
-            mint.transition(w, Some("ask2/v2.old"), None).unwrap();
+            mint.transition(w, Some(AskKey("v2.old")), None).unwrap();
             let mut ops = Records::new(w.tail());
             for (flags, key) in [
                 (commit::PRED_PRESENT, "ask2/v2.old"),
@@ -5889,8 +5910,9 @@ mod ask_redemption_tests {
 
     #[test]
     fn versioned_handles_use_an_independent_physical_key() {
-        assert_eq!(ask_key("older"), "ask/older");
-        assert_eq!(ask_key("v2.new"), "ask2/v2.new");
+        assert_eq!(AskKey("older").to_string(), "ask/older");
+        assert_eq!(AskKey("v2.new").to_string(), "ask2/v2.new");
+        assert!(AskKey("v2.new").names(b"ask2/v2.new") && !AskKey("v2.new").names(b"ask/v2.new"));
     }
 
     #[test]
