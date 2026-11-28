@@ -32,13 +32,16 @@ pub(crate) const CHANNEL_KEY_PREFIX: &str = "busbar-2024-11-05:";
 /// The slot core numbers the one attachment of a link's channel with (its generation's first).
 pub(crate) const CHANNEL_SLOT: u64 = 1;
 
-/// The channel key of one call's link: the prefix, then `nonce` in hex.
-pub(crate) fn channel_key(nonce: &[u8]) -> String {
-    let mut key = String::from(CHANNEL_KEY_PREFIX);
+/// The channel key of one call's link (the prefix, then `nonce` in hex), written into the reused `buf`.
+pub(crate) fn channel_key_into<'b>(buf: &'b mut Vec<u8>, nonce: &[u8]) -> &'b str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf.clear();
+    buf.extend_from_slice(CHANNEL_KEY_PREFIX.as_bytes());
     for byte in nonce {
-        key.push_str(&format!("{byte:02x}"));
+        buf.push(HEX[usize::from(byte >> 4)]);
+        buf.push(HEX[usize::from(byte & 0x0f)]);
     }
-    key
+    std::str::from_utf8(buf).unwrap_or_default()
 }
 
 /// Whether `key` names a link's channel.
@@ -297,14 +300,15 @@ impl Link {
     fn event(&mut self, name: Option<&str>, data: &str) -> LinkStep {
         match self.stage {
             Stage::Opening if name == Some("endpoint") => {
-                let base = format!("{PLACEHOLDER_ORIGIN}{}", self.template.target);
-                let Some(path) = compat::message_address(&base, data)
+                // The address field is the working buffer: the base first, then the endpoint's path and query.
+                self.address.clear();
+                let _ = std::fmt::Write::write_fmt(
+                    &mut self.address,
+                    format_args!("{PLACEHOLDER_ORIGIN}{}", self.template.target),
+                );
+                let Some(parsed) = compat::message_address(&self.address, data)
                     .ok()
                     .and_then(|address| url::Url::parse(&address).ok())
-                    .map(|address| match address.query() {
-                        Some(query) => format!("{}?{query}", address.path()),
-                        None => address.path().to_owned(),
-                    })
                 else {
                     return self.end(LinkStep::Abandon);
                 };
@@ -312,10 +316,15 @@ impl Link {
                 // stated origin-relative, so it must be of the one form core sends (`origin_path_ok`); an address
                 // core would refuse is never posted to.
                 let origin = data.trim().starts_with('/');
-                if origin && !busbar_plugin_sdk::plane::origin_path_ok(path.as_bytes()) {
+                self.address.clear();
+                self.address.push_str(parsed.path());
+                if let Some(query) = parsed.query() {
+                    self.address.push('?');
+                    self.address.push_str(query);
+                }
+                if origin && !busbar_plugin_sdk::plane::origin_path_ok(self.address.as_bytes()) {
                     return self.end(LinkStep::Abandon);
                 }
-                self.address = path;
                 self.origin = origin;
                 self.stage = Stage::Initializing;
                 self.pending_post = Some((ladder::exchange::INITIALIZE, 0));
