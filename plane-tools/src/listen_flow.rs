@@ -21,7 +21,7 @@
 //! change detection as it is from `tools/list`. The ABI's ENTITLE answers a grant, not whether a principal is
 //! still live, so "lapsed" is read as a principal that held grants and now holds none.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Host, HostExt};
@@ -82,19 +82,10 @@ pub(crate) fn sse(buf: &mut Vec<u8>, frame: &impl serde::Serialize) {
 }
 
 /// Whether the trust book's verdict on a tool, as `trusted` holds it, hides the tool from a listing.
-fn hides(trusted: &BTreeMap<(String, String), u64>, entry: &ToolEntry) -> bool {
+fn hides(trusted: &BTreeMap<crate::catalogue::TrustKey, u64>, entry: &ToolEntry) -> bool {
     trusted
         .get(&entry.key() as &dyn crate::catalogue::ToolPair)
         .is_some_and(|verdict| crate::admin::hides(*verdict))
-}
-
-/// The tools the trust book's verdicts, as `trusted` holds them, hide from a listing.
-fn hidden_set(trusted: &BTreeMap<(String, String), u64>) -> BTreeSet<(String, String)> {
-    trusted
-        .iter()
-        .filter(|(_, verdict)| crate::admin::hides(**verdict))
-        .map(|(pair, _)| pair.clone())
-        .collect()
 }
 
 impl Mcp {
@@ -131,10 +122,12 @@ impl Mcp {
         if s.line {
             let watches_tools = listen.watches_tools();
             let had_grants = crate::session::any_granted(&grants);
-            let Some(sub) =
-                self.carriers
-                    .subscribe_watched(s.carrier, listen, grants, hidden_set(&s.trusted))
-            else {
+            let Some(sub) = self.carriers.subscribe_watched(
+                s.carrier,
+                listen,
+                grants,
+                std::sync::Arc::clone(&s.trusted),
+            ) else {
                 let refusal = Refusal {
                     status: 429,
                     id: Some(id),
@@ -299,7 +292,7 @@ impl Mcp {
             return wire::wake_at(out, now.saturating_add(POLL_NS));
         }
         let grants = s.entitled.clone();
-        let hidden = hidden_set(&s.trusted);
+        let hidden = std::sync::Arc::clone(&s.trusted);
         let principal = s.principal.clone();
         let Some(w) = s.watch.as_mut() else {
             return Ok(());

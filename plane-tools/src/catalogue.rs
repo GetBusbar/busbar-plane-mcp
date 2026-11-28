@@ -80,18 +80,61 @@ impl ToolEntry {
     }
 }
 
-/// A `(server, tool)` pair, owned or borrowed. The trust verdicts and the hidden set are keyed by
-/// owned `(String, String)` pairs; an owned pair borrows as `dyn ToolPair`, so a lookup by a
-/// catalogue entry's names reads them in place. Compared as the tuple of its two names is (server,
-/// then tool, each byte by byte), which is how `(String, String)` orders.
+/// A `(server, tool)` pair, keyed or borrowed. The trust verdicts are keyed by [`TrustKey`] (the
+/// catalogue's shared entry); a key borrows as `dyn ToolPair`, so a lookup by a catalogue entry's
+/// names reads them in place. Compared as the tuple of its two names is (server, then tool, each
+/// byte by byte).
 pub(crate) trait ToolPair {
     /// The two names.
     fn pair(&self) -> (&str, &str);
 }
 
-impl ToolPair for (String, String) {
+/// A tool as the trust verdicts key it: the catalogue's shared entry (taking one is a reference
+/// count, never a copy of its names), ordered by its `(server, tool)` pair. The entry outlives a
+/// generation change in the key, and the pair still names the same tool in the next.
+/// Cloning one is a reference count (the shared map copies on write, key by key, never the names).
+#[derive(Clone, Debug)]
+pub(crate) struct TrustKey(pub(crate) std::sync::Arc<ToolEntry>);
+
+impl TrustKey {
+    /// The key of `entry`, sharing it.
+    pub(crate) fn of(entry: &std::sync::Arc<ToolEntry>) -> Self {
+        Self(std::sync::Arc::clone(entry))
+    }
+
+    /// Another key of the same entry.
+    pub(crate) fn share(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl PartialEq for TrustKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.key() == other.0.key()
+    }
+}
+
+impl Eq for TrustKey {}
+
+impl PartialOrd for TrustKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TrustKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.key().cmp(&other.0.key())
+    }
+}
+
+/// The trust book's verdicts by tool, shared: a reader (a call's gate, a held subscription) takes a
+/// reference count, never a copy of the map.
+pub(crate) type Verdicts = std::sync::Arc<BTreeMap<TrustKey, u64>>;
+
+impl ToolPair for TrustKey {
     fn pair(&self) -> (&str, &str) {
-        (&self.0, &self.1)
+        self.0.key()
     }
 }
 
@@ -121,7 +164,7 @@ impl Ord for dyn ToolPair + '_ {
     }
 }
 
-impl<'a> std::borrow::Borrow<dyn ToolPair + 'a> for (String, String) {
+impl<'a> std::borrow::Borrow<dyn ToolPair + 'a> for TrustKey {
     fn borrow(&self) -> &(dyn ToolPair + 'a) {
         self
     }
@@ -538,7 +581,12 @@ impl Catalogue {
     }
 
     pub(crate) fn all_tools(&self) -> impl Iterator<Item = &ToolEntry> {
-        self.tools.values().map(AsRef::as_ref)
+        self.tool_entries().map(AsRef::as_ref)
+    }
+
+    /// Every tool, shared (what a trust ask keys its verdict by), in published-name order.
+    pub(crate) fn tool_entries(&self) -> impl Iterator<Item = &std::sync::Arc<ToolEntry>> {
+        self.tools.values()
     }
 
     /// The tools this caller may see, in published-name order.

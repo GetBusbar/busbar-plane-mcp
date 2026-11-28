@@ -546,9 +546,9 @@ pub struct Call {
     /// The grant answers, shared (a copy handed to a reader is a reference count, not the map).
     pub(crate) entitled: std::sync::Arc<Grants>,
     /// (Server, tool) in trust check-number order within the current round.
-    pub(crate) trusts: Vec<(String, String)>,
+    pub(crate) trusts: Vec<crate::catalogue::TrustKey>,
     /// (server, tool) -> the trust book's verdict, shared as `entitled` is.
-    pub(crate) trusted: std::sync::Arc<BTreeMap<(String, String), u64>>,
+    pub(crate) trusted: crate::catalogue::Verdicts,
     /// One buffer the call's record writers reuse (a record's key and value joined for the host, a COMMIT's
     /// tail): made with the call, cleared by each writer, kept across its pieces, released with it.
     pub(crate) scratch: Vec<u8>,
@@ -3252,8 +3252,7 @@ impl Mcp {
                     &entry.tool,
                     call.checked_digest.as_ref(),
                 )?;
-                call.trusts
-                    .push((entry.server.to_string(), entry.tool.clone()));
+                call.trusts.push(crate::catalogue::TrustKey::of(entry));
                 call.waiting |= wait::TRUST;
                 // The session this caller's last call to the member opened and kept, if it kept one.
                 let member = std::sync::Arc::clone(&entry.server);
@@ -3655,7 +3654,7 @@ impl Mcp {
     }
 
     /// The mapped tool must still be visible in this session and match the published identity.
-    fn apps_entry(&self, s: &Call) -> Option<&ToolEntry> {
+    fn apps_entry(&self, s: &Call) -> Option<&std::sync::Arc<ToolEntry>> {
         let job = s.apps.as_ref()?;
         let mapping = job.mapping.as_ref()?;
         let scope = s.apps_scope(self.catalogue.generation());
@@ -3663,7 +3662,7 @@ impl Mcp {
         let def = self.section.servers.get(&*entry.server)?;
         (entry.visible_to(|entry| self.app_sees(s, entry))
             && scope.matches(&job.published, mapping, entry, &def.apps))
-        .then_some(entry.as_ref())
+        .then_some(entry)
     }
 
     /// Ask core about just the mapped server, public tool, and underlying tool's trust verdict.
@@ -3722,8 +3721,7 @@ impl Mcp {
             s.close_apps();
             return Err(error);
         }
-        s.trusts
-            .push((entry.server.to_string(), entry.tool.clone()));
+        s.trusts.push(crate::catalogue::TrustKey::of(entry));
         s.waiting |= wait::TRUST;
         s.stage = stage;
         Ok(())

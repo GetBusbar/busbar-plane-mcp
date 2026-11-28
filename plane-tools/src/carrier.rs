@@ -47,8 +47,8 @@ struct Subscription {
     listen: Box<Listen>,
     /// The grants it watches under, `kind:name` -> granted: its opening's, then each round its watcher read.
     grants: Arc<crate::session::Grants>,
-    /// The tools the trust book held quarantined or changed when its watcher last asked.
-    hidden: BTreeSet<(String, String)>,
+    /// The trust book's verdicts when its watcher last asked: a tool they hold quarantined or changed is hidden.
+    hidden: crate::catalogue::Verdicts,
     /// Whether its caller's permission still stood when its watcher last asked.
     standing: Standing,
 }
@@ -226,7 +226,7 @@ impl Carriers {
         id: u64,
         listen: Box<Listen>,
         grants: Arc<crate::session::Grants>,
-        hidden: BTreeSet<(String, String)>,
+        hidden: crate::catalogue::Verdicts,
     ) -> Option<u64> {
         self.make(id, |c| {
             if c.subs.len() >= MAX_SUBSCRIPTIONS {
@@ -255,7 +255,7 @@ impl Carriers {
         id: u64,
         sub: u64,
         grants: Arc<crate::session::Grants>,
-        hidden: BTreeSet<(String, String)>,
+        hidden: crate::catalogue::Verdicts,
         standing: Standing,
     ) -> bool {
         self.peek(id, |c| {
@@ -300,7 +300,9 @@ impl Carriers {
                 let held_hidden = &sub.hidden;
                 let hides = |entry: &crate::catalogue::ToolEntry| {
                     hidden(entry)
-                        || held_hidden.contains(&entry.key() as &dyn crate::catalogue::ToolPair)
+                        || held_hidden
+                            .get(&entry.key() as &dyn crate::catalogue::ToolPair)
+                            .is_some_and(|verdict| crate::admin::hides(*verdict))
                 };
                 let standing = sub.standing.clone();
                 let keep =

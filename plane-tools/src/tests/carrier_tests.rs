@@ -550,7 +550,7 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     );
 
     // The watcher's round: the trust book now quarantines `stat`.
-    let hidden = std::collections::BTreeSet::from([("fs".to_owned(), "stat".to_owned())]);
+    let hidden = quarantined(&cat, "fs", "stat");
     assert!(carriers.regrant(
         1,
         sub,
@@ -567,7 +567,7 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
 
     let mut reduced = everything.clone();
     assert_eq!(reduced.remove("mcp_server:fs"), Some(true));
-    let hidden = std::collections::BTreeSet::from([("fs".to_owned(), "stat".to_owned())]);
+    let hidden = quarantined(&cat, "fs", "stat");
     assert!(carriers.regrant(
         1,
         sub,
@@ -679,4 +679,16 @@ fn by_kind(flat: &std::collections::BTreeMap<String, bool>) -> crate::session::G
             .insert(name.to_owned(), *granted);
     }
     grants
+}
+
+/// The trust book's verdicts holding `server`'s `tool` quarantined.
+fn quarantined(cat: &Catalogue, server: &str, tool: &str) -> crate::catalogue::Verdicts {
+    let entry = cat
+        .tool_entries()
+        .find(|entry| entry.key() == (server, tool))
+        .expect("listed");
+    std::sync::Arc::new(std::collections::BTreeMap::from([(
+        crate::catalogue::TrustKey::of(entry),
+        u64::from(busbar_plugin_sdk::plane::DISTRUST_QUARANTINED),
+    )]))
 }
