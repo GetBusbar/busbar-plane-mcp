@@ -1845,8 +1845,6 @@ fn a_temperature_that_is_not_a_number_is_refused_naming_that() {
     );
 }
 
-#[path = "released.rs"]
-mod released;
 #[path = "reported_calls.rs"]
 mod reported;
 

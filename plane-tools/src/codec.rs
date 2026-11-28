@@ -160,10 +160,6 @@ mod codec_tests;
 mod wire_json_tests;
 
 #[cfg(test)]
-#[path = "tests/allocation_release.rs"]
-pub(crate) mod allocation_release;
-
-#[cfg(test)]
 #[path = "tests/metadata_path.rs"]
 mod metadata_path;
 

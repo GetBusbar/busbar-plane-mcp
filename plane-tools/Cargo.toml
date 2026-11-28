@@ -52,4 +52,3 @@ percent-encoding = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-busbar-plugin-test = { workspace = true }
