@@ -922,3 +922,7 @@ impl Open for Mcp {
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
 busbar_plugin_sdk::plugin!(Plane, Mcp, former_names: "tools,mcp,busbar-plane-mcp");
+
+#[cfg(test)]
+#[path = "tests/head_read.rs"]
+mod head_read;
