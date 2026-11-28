@@ -41,7 +41,7 @@ fn parked(status_gen: u64, doc: &str, extra: Vec<(String, Vec<u8>)>) -> Vec<(Str
             "task/t1/meta".to_owned(),
             Meta {
                 created_ms: T0,
-                digest: "sha256:abc".to_owned(),
+                digest: RunDigest::new("sha256:abc").expect("a digest"),
             }
             .bytes(),
         ),
@@ -65,7 +65,7 @@ fn the_state_and_meta_records_are_these_bytes() {
     assert_eq!(State::read(&state.bytes()), Some(state));
     let meta = Meta {
         created_ms: T0,
-        digest: "sha256:abc".to_owned(),
+        digest: RunDigest::new("sha256:abc").expect("a digest"),
     };
     assert_eq!(meta.bytes(), b"m1|1700000000000|sha256:abc");
     assert_eq!(Meta::read(&meta.bytes()), Some(meta));
@@ -145,7 +145,7 @@ fn a_terminal_value_is_chunked_in_these_bytes_and_read_back() {
             "task/t1/meta".to_owned(),
             Meta {
                 created_ms: T0,
-                digest: "d".to_owned(),
+                digest: RunDigest::new("d").expect("a digest"),
             }
             .bytes(),
         ),

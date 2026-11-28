@@ -57,7 +57,7 @@ fn completed(result: Value) -> End {
     End::Completed(raw(result))
 }
 
-fn run_digest(params: &Value) -> String {
+fn run_digest(params: &Value) -> RunDigest {
     super::run_digest(&raw(params.clone()))
 }
 
@@ -600,7 +600,7 @@ fn versioned_operator_parks_preserve_opaque_configured_parameters() {
             State::new_active(T0, [3; 16]),
             Meta {
                 created_ms: T0,
-                digest: "test".into(),
+                digest: RunDigest::new("test").expect("a digest"),
             },
         );
         let bundle = ParkBundle::encode(&park, None).expect("configured operator document");
@@ -627,7 +627,7 @@ fn versioned_progress_advances_at_equal_wall_time_and_stops_at_the_last_generati
         state,
         Meta {
             created_ms: T0,
-            digest: "test".into(),
+            digest: RunDigest::new("test").expect("a digest"),
         },
     );
     let park = Park::asks(
@@ -739,7 +739,7 @@ fn versioned_task_roots_follow_the_issued_round_and_atomic_claim() {
         State::new_active(T0, [3; 16]),
         Meta {
             created_ms: T0,
-            digest: "test".into(),
+            digest: RunDigest::new("test").expect("a digest"),
         },
     );
     let bundle = ParkBundle::encode(&park, None).unwrap();
@@ -816,7 +816,7 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
         State::new_active(T0, [5; 16]),
         Meta {
             created_ms: T0,
-            digest: "test".into(),
+            digest: RunDigest::new("test").expect("a digest"),
         },
     );
     let next = task.parked(T0, park, bundle).unwrap();
@@ -1325,7 +1325,7 @@ fn a_start_claims_its_id_once() {
     let mut store = Store::default();
     let meta = Meta {
         created_ms: T0,
-        digest: String::new(),
+        digest: RunDigest::default(),
     };
     assert!(store.commit(&start_ops(ID, &State::working(1, T0), &meta, true)));
     assert!(!store.commit(&start_ops(ID, &State::working(1, T0), &meta, true)));
@@ -1352,7 +1352,7 @@ fn another_callers_scope_holds_no_such_task() {
 fn only_versioned_active_headers_and_marked_terminal_layouts_are_read() {
     let meta = Meta {
         created_ms: T0,
-        digest: "d".to_owned(),
+        digest: RunDigest::new("d").expect("a digest"),
     }
     .bytes();
     let header = |state: &[u8]| Task::from_header(ID, state.to_vec(), meta.clone());

@@ -1734,7 +1734,7 @@ mod runner_clock_tests {
         let created_ms = 1_250;
         let meta = Meta {
             created_ms,
-            digest: String::new(),
+            digest: tasks::RunDigest::default(),
         };
         let running = Task::new(
             TaskId::new("t").expect("well formed"),

@@ -266,7 +266,69 @@ pub struct Meta {
     /// When the task was created (Unix ms).
     pub created_ms: u64,
     /// The digest of the call it runs ([`run_digest`]).
-    pub digest: String,
+    pub digest: RunDigest,
+}
+
+/// The digest a task's meta names, held inline: at most 64 bytes of text (a run digest is 64 hex digits),
+/// so minting one or reading a meta back never allocates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RunDigest {
+    bytes: [u8; 64],
+    len: u8,
+}
+
+impl Default for RunDigest {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+}
+
+impl RunDigest {
+    /// `text`, when it fits.
+    #[must_use]
+    pub fn new(text: &str) -> Option<Self> {
+        let mut bytes = [0u8; 64];
+        bytes
+            .get_mut(..text.len())?
+            .copy_from_slice(text.as_bytes());
+        Some(Self {
+            bytes,
+            len: u8::try_from(text.len()).ok()?,
+        })
+    }
+
+    /// A SHA-256 in lowercase hex.
+    fn of_sha256(digest: &[u8; 32]) -> Self {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut bytes = [0u8; 64];
+        for ([high, low], byte) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
+            *high = DIGITS[usize::from(byte >> 4)];
+            *low = DIGITS[usize::from(byte & 0x0f)];
+        }
+        Self { bytes, len: 64 }
+    }
+
+    /// The digest's text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        let bytes = self.bytes.get(..usize::from(self.len)).unwrap_or_default();
+        std::str::from_utf8(bytes).unwrap_or_default()
+    }
+}
+
+impl fmt::Display for RunDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for RunDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
 }
 
 impl fmt::Display for Meta {
@@ -294,7 +356,7 @@ impl Meta {
         }
         let meta = Meta {
             created_ms: parts.next()?.parse().ok()?,
-            digest: parts.next()?.to_owned(),
+            digest: RunDigest::new(parts.next()?)?,
         };
         parts.next().is_none().then_some(meta)
     }
@@ -303,8 +365,8 @@ impl Meta {
 /// THE DIGEST of the call a task runs (the published name, the arguments as admitted and the caller's
 /// `_meta`), written in the task's meta by the creating call.
 #[must_use]
-pub fn run_digest(params: &Raw) -> String {
-    crate::digest::sha256_hex(params.as_bytes())
+pub fn run_digest(params: &Raw) -> RunDigest {
+    RunDigest::of_sha256(&crate::digest::sha256(params.as_bytes()))
 }
 
 /// The key of task `id`'s state and the prefix every record of the task is keyed under, as a `String`
