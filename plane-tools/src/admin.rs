@@ -323,8 +323,8 @@ pub(crate) const MAX_LISTED_TOOLS: usize = 4_096;
 /// What one page of a listing comes to.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Page {
-    /// The member named a next page: ask for it with this cursor.
-    More(String),
+    /// The member named a next page: ask for it with the cursor [`Pages::cursor`] holds.
+    More,
     /// The listing is whole (every page read), or it failed: the sighting.
     Done(Sighting),
 }
@@ -337,12 +337,30 @@ pub(crate) struct Pages {
     /// The cumulative wire bytes of the tools arrays accepted so far.
     listed_bytes: usize,
     pages: u32,
+    /// The cursor the last page named, written again in place for each page.
+    cursor: String,
 }
 
 impl Pages {
     /// How many pages have been read.
     pub(crate) fn read(&self) -> u32 {
         self.pages
+    }
+
+    /// The cursor the last page named ([`Page::More`]).
+    #[cfg(test)]
+    pub(crate) fn cursor(&self) -> &str {
+        &self.cursor
+    }
+
+    /// The cursor, taken to ask the next page with while the call is borrowed; handed back after.
+    pub(crate) fn take_cursor(&mut self) -> String {
+        std::mem::take(&mut self.cursor)
+    }
+
+    /// The cursor [`Pages::take_cursor`] took, its buffer the listing's again.
+    pub(crate) fn give_back_cursor(&mut self, cursor: String) {
+        self.cursor = cursor;
     }
 
     /// The numeric ID for the next stateless HTTP page (the first is [`LISTING_ID`]).
@@ -426,8 +444,10 @@ impl Pages {
                         "the tool list is paginated past {MAX_LISTING_PAGES} pages; busbar reads at most that many, and a part of a catalogue is not the catalogue"
                     )))
                 } else {
-                    // The cursor the next page is asked with: kept by the call until it is sent.
-                    Page::More(cursor.into_owned())
+                    // The cursor the next page is asked with: kept by the listing until it is sent.
+                    self.cursor.clear();
+                    self.cursor.push_str(&cursor);
+                    Page::More
                 }
             }
             None | Some((None, true)) => {
@@ -455,7 +475,8 @@ mod page_budget_tests {
                 ..Pages::default()
             };
             assert!(
-                matches!(pages.take(200, first, false, &LISTING_ID), Page::More(cursor) if cursor == "last")
+                matches!(pages.take(200, first, false, &LISTING_ID), Page::More)
+                    && pages.cursor() == "last"
             );
             let result = pages.take(200, page, false, &(LISTING_ID + 1));
             if extra == 0 {

@@ -2581,7 +2581,12 @@ impl Mcp {
     ) -> Result<(), Fail> {
         let sent = Self::sent_operation_id(s)?.clone();
         match s.pages.take(status, raw, sse, &sent) {
-            admin::Page::More(cursor) => self.listing_next(h, s, &cursor, out),
+            admin::Page::More => {
+                let cursor = s.pages.take_cursor();
+                let asked = self.listing_next(h, s, &cursor, out);
+                s.pages.give_back_cursor(cursor);
+                asked
+            }
             admin::Page::Done(sighting) => self.listing_finish(h, s, sighting, out),
         }
     }
@@ -6209,7 +6214,15 @@ mod listing_page_transport_tests {
     fn receive_first_page(s: &mut Call) {
         let page = json::json!({"jsonrpc":"2.0","id":admin::LISTING_ID,"result":{"tools":[],"nextCursor":"second"}});
         assert!(
-            matches!(s.pages.take(200,&json::to_vec(&page).unwrap(),false,&Raw::of(&admin::LISTING_ID)),admin::Page::More(cursor) if cursor == "second")
+            matches!(
+                s.pages.take(
+                    200,
+                    &json::to_vec(&page).unwrap(),
+                    false,
+                    &Raw::of(&admin::LISTING_ID)
+                ),
+                admin::Page::More
+            ) && s.pages.cursor() == "second"
         );
     }
 

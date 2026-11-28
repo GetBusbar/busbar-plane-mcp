@@ -238,9 +238,19 @@ fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
     assert!(failed(200, duplicate).contains("repeats"));
     let paged =
         br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a"}],"nextCursor":"page-2"}}"#;
-    assert!(matches!(listing(200, paged, false), Page::More(cursor) if cursor == "page-2"));
+    let mut pages = Pages::default();
+    assert!(matches!(
+        pages.take(200, paged, false, &json!(1)),
+        Page::More
+    ));
+    assert_eq!(pages.cursor(), "page-2");
     let empty = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"nextCursor":""}}"#;
-    assert!(matches!(listing(200, empty, false), Page::More(cursor) if cursor.is_empty()));
+    let mut pages = Pages::default();
+    assert!(matches!(
+        pages.take(200, empty, false, &json!(1)),
+        Page::More
+    ));
+    assert!(pages.cursor().is_empty());
 }
 
 #[test]
@@ -414,8 +424,9 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
             false,
             &json!(1)
         ),
-        Page::More("p2".to_owned())
+        Page::More
     );
+    assert_eq!(pages.cursor(), "p2");
     assert_eq!((pages.read(), pages.next_id()), (1, 2));
     assert_eq!(
         pages.take(
@@ -424,8 +435,9 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
             false,
             &json!(2)
         ),
-        Page::More("p3".to_owned())
+        Page::More
     );
+    assert_eq!(pages.cursor(), "p3");
     let Page::Done(Sighting::Seen(obs)) = pages.take(
         200,
         &page(3, json!([{"name": "c"}]), None),
@@ -484,7 +496,7 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
 
     // Past the bound: not sighted, never a part of the catalogue taken for all of it.
     let mut pages = Pages::default();
-    let mut last = Page::More(String::new());
+    let mut last = Page::More;
     for n in 1..=u64::from(MAX_LISTING_PAGES) {
         let name = format!("t{n}");
         last = pages.take(
@@ -504,8 +516,9 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
             false,
             &json!(1)
         ),
-        Page::More(cursor) if cursor.is_empty()
+        Page::More
     ));
+    assert!(pages.cursor().is_empty());
     assert!(matches!(
         pages.take(200, &page(2, json!([{"name":"b"}]), None), false, &json!(2)),
         Page::Done(Sighting::Seen(obs)) if obs.capabilities.contains_key("a") && obs.capabilities.contains_key("b")
