@@ -169,7 +169,7 @@ struct Told {
     demux: Option<(u64, u32)>,
     /// The bodies of the requests written to members (`UpBody`).
     up_bodies: Vec<Vec<u8>>,
-    /// Every LEDGER row the plane stated: (thing, count), additive.
+    /// Every LEDGER row the plane stated: (thing, whole count), the latest of a thing standing.
     ledger: Vec<(String, u64)>,
     /// How many ATTEMPT records the plane stated.
     attempts: usize,
@@ -271,7 +271,13 @@ impl Told {
                     self.retry = Some((class, retry_after_s));
                 }
             }
-            PlaneOut::Ledger { thing, count } => self.ledger.push((thing.to_owned(), count)),
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
+            } => self.ledger.push((
+                thing.to_owned(),
+                total_micros / busbar_plugin_abi::records::ledger::MICROS,
+            )),
             _ => {}
         }
     }
@@ -4526,13 +4532,12 @@ fn output_gate_channel_refusal_ignores_late_result() {
 // ---- GENERIC LEDGER: a settled tools/call states one tool call ----
 
 impl Told {
-    /// The sum of the LEDGER rows stated for `thing` (rows add up per request).
+    /// The latest LEDGER total stated for `thing` (0 when none was).
     fn ledgered(&self, thing: &str) -> u64 {
         self.ledger
             .iter()
-            .filter(|(t, _)| t == thing)
-            .map(|(_, n)| n)
-            .sum()
+            .rfind(|(t, _)| t == thing)
+            .map_or(0, |(_, n)| *n)
     }
 }
 
