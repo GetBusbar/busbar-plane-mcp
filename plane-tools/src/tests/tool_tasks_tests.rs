@@ -8,8 +8,8 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
 use serde::Serialize;
 
 use super::*;
@@ -24,7 +24,7 @@ trait Tree {
 
 impl<T: Serialize> Tree for T {
     fn tree(&self) -> Value {
-        busbar_contract::json::parse_value(&crate::codec::json(self)).expect("written JSON")
+        busbar_plugin_sdk::json::parse_value(&crate::codec::json(self)).expect("written JSON")
     }
 }
 
@@ -114,7 +114,7 @@ impl Ops for Recorder {
     ) -> Result<(), Fail> {
         self.0.push(Op::Put(
             key.to_string(),
-            busbar_contract::json::to_vec(value).expect("JSON"),
+            busbar_plugin_sdk::json::to_vec(value).expect("JSON"),
             ttl_s,
         ));
         Ok(())
@@ -438,7 +438,7 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
     assert_eq!(task.detailed().tree()["status"], "input_required");
 
     let answered: Map =
-        busbar_contract::json::from_value(&json!({ "first": { "action": "accept" } }))
+        busbar_plugin_sdk::json::from_value(&json!({ "first": { "action": "accept" } }))
             .expect("map");
     let Planned::Commit { ops, next } = plan_update(&task, &answered, T0 + 2) else {
         panic!("an answer to a held ask commits");
@@ -458,8 +458,9 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
         "an unanswered key MUST remain"
     );
 
-    let rest: Map = busbar_contract::json::from_value(&json!({ "second": { "action": "accept" } }))
-        .expect("map");
+    let rest: Map =
+        busbar_plugin_sdk::json::from_value(&json!({ "second": { "action": "accept" } }))
+            .expect("map");
     let Planned::Commit { ops, next } = plan_update(&task, &rest, T0 + 3) else {
         panic!("the last answer commits");
     };
@@ -485,7 +486,7 @@ fn two_updates_that_both_complete_a_park_resume_the_task_once() {
     let mut store = Store::default();
     let task = started(&mut store, true);
     let task = park(&mut store, &task, vec![elicitation("only")]);
-    let answer: Map = busbar_contract::json::from_value(&json!({ "only": 1 })).expect("map");
+    let answer: Map = busbar_plugin_sdk::json::from_value(&json!({ "only": 1 })).expect("map");
     let a = plan_update(&task, &answer, T0 + 2);
     let b = plan_update(&task, &answer, T0 + 2);
     let (Planned::Commit { ops: a, .. }, Planned::Commit { ops: b, .. }) = (a, b) else {
@@ -504,7 +505,7 @@ fn two_updates_that_both_complete_a_park_resume_the_task_once() {
 fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
     let mut store = Store::default();
     let working = started(&mut store, true);
-    let any: Map = busbar_contract::json::from_value(&json!({ "a": 1 })).expect("map");
+    let any: Map = busbar_plugin_sdk::json::from_value(&json!({ "a": 1 })).expect("map");
     assert_eq!(plan_update(&working, &any, T0 + 1), Planned::Ack);
     let parked = park(&mut store, &working, vec![elicitation("held")]);
     assert_eq!(
@@ -512,7 +513,7 @@ fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
         Planned::Ack,
         "keys the task is not waiting on are IGNORED rather than refused"
     );
-    let held: Map = busbar_contract::json::from_value(&json!({ "held": 1 })).expect("map");
+    let held: Map = busbar_plugin_sdk::json::from_value(&json!({ "held": 1 })).expect("map");
     let Planned::Commit { ops, .. } = plan_update(&parked, &held, T0 + 2) else {
         panic!("the answer resumes the parked task");
     };
@@ -532,7 +533,7 @@ fn an_oversized_legacy_operator_park_can_be_read_and_cancelled() {
         .map(|i| elicitation(&format!("k{i}")))
         .collect();
     let task = park(&mut store, &task, asks);
-    let answer = busbar_contract::json::from_value(&json!({"k0":1})).expect("an answer map");
+    let answer = busbar_plugin_sdk::json::from_value(&json!({"k0":1})).expect("an answer map");
     assert_eq!(plan_update(&task, &answer, T0 + 2), Planned::Unanswerable);
     assert_eq!(task.open_asks().count(), MAX_TASK_ANSWERS + 1);
     store
@@ -568,12 +569,12 @@ fn the_largest_update_fits_one_commit() {
     let Planned::Commit { ops, .. } = plan_update(&task, &all, T0 + 2) else {
         panic!("a full set of answers commits");
     };
-    assert!(ops.len() <= busbar_plugin_abi::records::commit::MAX_OPS as usize);
+    assert!(ops.len() <= busbar_plugin_sdk::records::commit::MAX_OPS as usize);
     store
         .records
         .insert(answer_key(ID, false, "k0"), answer_record("k0", &0));
     let partial = store.read(ID).expect("a park at the retained-key limit");
-    let repeated = busbar_contract::json::from_value(&json!({"k0":"again"})).expect("a map");
+    let repeated = busbar_plugin_sdk::json::from_value(&json!({"k0":"again"})).expect("a map");
     assert_eq!(plan_update(&partial, &repeated, T0 + 2), Planned::Ack);
     assert_eq!(partial.answers().get(&"k0"), Some(json!(0)));
 }
@@ -917,7 +918,7 @@ fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
         assert!(!obj.contains_key(&legacy), "the v1 `{legacy}` key is gone");
     }
     let envelope: Value =
-        busbar_contract::json::parse(&task_result(&json!(4), created)).expect("JSON");
+        busbar_plugin_sdk::json::parse(&task_result(&json!(4), created)).expect("JSON");
     assert_eq!(envelope["id"], 4);
     assert_eq!(envelope["result"]["resultType"], "task");
     assert_eq!(envelope["result"]["status"], "working");
@@ -1023,7 +1024,7 @@ fn a_result_is_written_in_ordered_chunks_and_read_back_whole() {
 
 #[test]
 fn a_maximum_terminal_document_fits_one_commit() {
-    use busbar_plugin_abi::records::{commit, tag as generic, RecPutRec, Records};
+    use busbar_plugin_sdk::records::{commit, tag as generic, RecPutRec, Records};
 
     let mut store = Store::default();
     let working = started(&mut store, true);
@@ -1087,7 +1088,7 @@ fn a_late_completion_or_cancellation_retains_metadata_for_the_full_terminal_ttl(
         let parked = store.read(ID).expect("parked near metadata expiry");
         let ops = if status == Status::Completed {
             let responses: Map =
-                busbar_contract::json::from_value(&json!({"confirm": 1})).expect("answers");
+                busbar_plugin_sdk::json::from_value(&json!({"confirm": 1})).expect("answers");
             let Planned::Commit { ops, .. } = plan_update(&parked, &responses, terminal_at) else {
                 panic!("the answer resumes the task");
             };

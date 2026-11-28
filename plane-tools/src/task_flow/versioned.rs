@@ -320,7 +320,7 @@ impl Mcp {
         let Some(park) = task.park.as_ref() else {
             return false;
         };
-        let Ok(ask) = busbar_contract::json::parse::<crate::ask::AskState>(bytes) else {
+        let Ok(ask) = busbar_plugin_sdk::json::parse::<crate::ask::AskState>(bytes) else {
             return false;
         };
         ask.principal == s.principal

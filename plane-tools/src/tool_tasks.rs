@@ -37,9 +37,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use busbar_contract::json;
+use busbar_plugin_sdk::json;
 
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_sdk::fail::Fail;
 use serde::{ser::SerializeMap as _, Deserialize, Serialize};
 
 use crate::ask::CallerAsk;
@@ -1904,7 +1904,7 @@ pub fn next_round(
 #[must_use]
 pub fn task_result(id: &impl Serialize, mut created: Created) -> Vec<u8> {
     created.result_type = Some("task");
-    busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&created))
+    busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&created))
 }
 
 /// Unix milliseconds as an ISO-8601 UTC instant, `YYYY-MM-DDTHH:MM:SS.mmmZ`, written as the string it is

@@ -4,7 +4,7 @@
 //! The trust surface's derivations: the digest, the observation, the state, the changes
 //! queue and the views.
 
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 
@@ -63,14 +63,14 @@ fn the_last_kernel_row_decides_whether_a_missing_tool_is_reported_once() {
         ([demoted, revoked], json!([])),
     ] {
         let view: Value =
-            busbar_contract::json::parse(&trust_view("fs", &registration, &offered, &rows))
+            busbar_plugin_sdk::json::parse(&trust_view("fs", &registration, &offered, &rows))
                 .unwrap();
         assert_eq!(view["removed"], expected);
     }
 }
 
 fn def(doc: Value) -> McpServerDefCfg {
-    busbar_contract::json::from_value(&doc).expect("a registration")
+    busbar_plugin_sdk::json::from_value(&doc).expect("a registration")
 }
 
 fn schema() -> Value {
@@ -193,7 +193,8 @@ fn the_views_render_the_served_engines_fields_in_its_order() {
     let good =
         seen(json!([{ "name": "read", "description": "reads a file", "inputSchema": schema() }]));
     let items = [item("read", "same", Some(&digest))];
-    let view: Value = busbar_contract::json::parse(&trust_view("fs", &def, &good, &items)).unwrap();
+    let view: Value =
+        busbar_plugin_sdk::json::parse(&trust_view("fs", &def, &good, &items)).unwrap();
     assert_eq!(
         view,
         json!({
@@ -209,7 +210,8 @@ fn the_views_render_the_served_engines_fields_in_its_order() {
     assert!(
         trust_view("fs", &def, &good, &items).starts_with(br#"{"name":"fs","state":"approved","#)
     );
-    let health: Value = busbar_contract::json::parse(&health_view("fs", &never(), &items)).unwrap();
+    let health: Value =
+        busbar_plugin_sdk::json::parse(&health_view("fs", &never(), &items)).unwrap();
     assert_eq!(
         health,
         json!({ "name": "fs", "state": "approved", "serving": true, "contacted": false,
@@ -264,14 +266,14 @@ fn the_views_read_the_verdict_the_kernel_enforces() {
     let restored = [item("read", "quarantined", Some(&digest))];
     assert_eq!(state(&restored, &never()), State::Quarantined);
     let health: Value =
-        busbar_contract::json::parse(&health_view("fs", &never(), &restored)).unwrap();
+        busbar_plugin_sdk::json::parse(&health_view("fs", &never(), &restored)).unwrap();
     assert_eq!(
         (&health["state"], &health["serving"]),
         (&json!("quarantined"), &json!(false)),
         "a restored quarantine does not serve: {health}"
     );
     let view: Value =
-        busbar_contract::json::parse(&trust_view("fs", &def, &never(), &restored)).unwrap();
+        busbar_plugin_sdk::json::parse(&trust_view("fs", &def, &never(), &restored)).unwrap();
     assert_eq!(view["changed"], json!(["read"]), "{view}");
     assert_ne!(view["capabilities"][0]["status"], "approved", "{view}");
 
@@ -279,10 +281,10 @@ fn the_views_read_the_verdict_the_kernel_enforces() {
     for sighting in [Sighting::Never, good] {
         assert_eq!(state(&revoked, &sighting), State::Pending, "{sighting:?}");
         let health: Value =
-            busbar_contract::json::parse(&health_view("fs", &sighting, &revoked)).unwrap();
+            busbar_plugin_sdk::json::parse(&health_view("fs", &sighting, &revoked)).unwrap();
         assert_eq!(health["serving"], false, "{health}");
         let view: Value =
-            busbar_contract::json::parse(&trust_view("fs", &def, &sighting, &revoked)).unwrap();
+            busbar_plugin_sdk::json::parse(&trust_view("fs", &def, &sighting, &revoked)).unwrap();
         assert_ne!(view["capabilities"][0]["status"], "approved", "{view}");
     }
 }
@@ -297,7 +299,7 @@ fn demoted_capability_keeps_its_approved_digest_visible() {
     let registration = rooted(&old);
     let items = [item("read", "drifted", Some(&old))];
     let view: Value =
-        busbar_contract::json::parse(&trust_view("fs", &registration, &never(), &items)).unwrap();
+        busbar_plugin_sdk::json::parse(&trust_view("fs", &registration, &never(), &items)).unwrap();
     assert_eq!(view["capabilities"][0]["approved_digest"], json!(old));
     assert_eq!(view["capabilities"][0]["status"], "rejected");
 }
@@ -346,7 +348,9 @@ mod reference {
     }
 
     use crate::tools_config::McpServerDefCfg;
-    use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+    use busbar_plugin_sdk::json::{
+        self, json, JsonContainerTrait as _, JsonValueTrait as _, Value,
+    };
     use std::collections::BTreeMap;
 
     /// THE OBSERVATION a `tools/list` result carries, or why it is not one. Strict about the shape: a

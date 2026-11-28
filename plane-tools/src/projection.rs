@@ -8,8 +8,8 @@
 
 use crate::sdk::invoke::InvokeReq;
 use crate::sdk::secret_json::{SecretJson, SecretJsonError};
-use busbar_contract::secure::SecureVec;
-use busbar_plugin_abi::fail::{failed, Fail};
+use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::secure::SecureVec;
 use serde::ser::SerializeSeq as _;
 use serde::{Serialize, Serializer};
 
@@ -88,7 +88,7 @@ pub(crate) fn project<R>(
         tools: u64::try_from(shape.tool_count).unwrap_or(u64::MAX),
     };
     let mut conversation = SecureVec::default();
-    busbar_contract::json::to_writer(
+    busbar_plugin_sdk::json::to_writer(
         &mut conversation,
         &Conversation {
             messages: Turns(&invocation),

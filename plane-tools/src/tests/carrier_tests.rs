@@ -5,7 +5,7 @@
 //! lines, busbar's own asks as live requests with the retry at the end, an ask nobody answers lapsed by the
 //! tick, a subscription stepped by the tick, and everything dropped when the carrier ends.
 
-use busbar_contract::json::{json, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::line::ASK_TIMEOUT_NS;
@@ -57,7 +57,7 @@ fn fallback() -> Vec<u8> {
 }
 
 fn line_of(bytes: &[u8]) -> Value {
-    busbar_contract::json::parse(bytes).expect("a line is JSON")
+    busbar_plugin_sdk::json::parse(bytes).expect("a line is JSON")
 }
 
 /// (b) A call answered `input_required`: busbar writes its own request (`busbar:<n>`), the caller's answer

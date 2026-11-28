@@ -6,8 +6,8 @@
 use std::sync::OnceLock;
 
 use busbar_contract::{json, spans};
-use busbar_plugin_abi::plane::{tag, ChanAttach};
-use busbar_plugin_abi::records::{tag as generic, Records};
+use busbar_plugin_sdk::plane::{tag, ChanAttach};
+use busbar_plugin_sdk::records::{tag as generic, Records};
 
 use crate::client::jsonrpc::{read_answer, Answer};
 use crate::codec::wire_json::{int, is_object, member, text};

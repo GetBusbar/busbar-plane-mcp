@@ -5,7 +5,7 @@
 //! `a_session_presented_by_another_owner_is_unknown`, `a_sessionless_get_is_the_legacy_stream_or_405`),
 //! restated over the pure arrival rules, the record and the lowering.
 
-use busbar_contract::json::{json, JsonValueMutTrait as _, Value};
+use busbar_plugin_sdk::json::{json, JsonValueMutTrait as _, Value};
 
 use super::*;
 
@@ -517,14 +517,14 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
         panic!("tools/list is dispatched");
     };
     assert_eq!(
-        busbar_contract::json::pointer(
+        busbar_plugin_sdk::json::pointer(
             &raised,
             "/params/_meta/io.modelcontextprotocol~1protocolVersion"
         ),
         Some(&json!("2026-07-28"))
     );
     assert_eq!(
-        busbar_contract::json::pointer(
+        busbar_plugin_sdk::json::pointer(
             &raised,
             "/params/_meta/io.modelcontextprotocol~1clientCapabilities"
         ),
@@ -715,7 +715,7 @@ fn initialize_answers_the_revision_asked_for_in_the_session_shape() {
         &Default::default(),
     )
     .expect("a result");
-    let body: Value = busbar_contract::json::parse(&answer).expect("json");
+    let body: Value = busbar_plugin_sdk::json::parse(&answer).expect("json");
     assert_eq!(body["id"], json!(1));
     assert_eq!(body["result"]["protocolVersion"], json!("2025-06-18"));
     assert!(body["result"]["capabilities"]["tools"].is_object());
@@ -769,7 +769,7 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         assert!(rec.apps_session(ID.to_owned()).is_none());
         let accepted = rec.initialize(caps, [&cfg].into_iter()).clone();
         let answer = initialize_answer(&Raw::of(&1), &discovery, revision, &accepted).unwrap();
-        let answer: Value = busbar_contract::json::parse(&answer).unwrap();
+        let answer: Value = busbar_plugin_sdk::json::parse(&answer).unwrap();
         assert_eq!(
             answer["result"]["capabilities"]["extensions"],
             json!({EXTENSION: {"mimeTypes": [MIME]}})
@@ -802,7 +802,7 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         let profile = Profile::negotiate(caps, [&cfg].into_iter());
         let answer =
             initialize_answer(&Raw::of(&1), &discovery, Revision::R2025_11_25, &profile).unwrap();
-        let answer: Value = busbar_contract::json::parse(&answer).unwrap();
+        let answer: Value = busbar_plugin_sdk::json::parse(&answer).unwrap();
         assert!(answer["result"]["capabilities"].get("extensions").is_none());
     }
 }
@@ -866,7 +866,7 @@ fn a_result_is_lowered_and_answered_at_200() {
         br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[],"resultType":"complete","ttlMs":0}}"#;
     let (status, lowered) = lowered(202, body, None);
     assert_eq!(status, 200);
-    let value: Value = busbar_contract::json::parse(&lowered).expect("json");
+    let value: Value = busbar_plugin_sdk::json::parse(&lowered).expect("json");
     assert!(value["result"].get("resultType").is_none() && value["result"].get("ttlMs").is_none());
     assert_eq!(value["result"]["tools"], json!([]));
 }
@@ -876,7 +876,7 @@ fn a_result_no_session_revision_can_carry_becomes_an_error() {
     let body = br#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"input_required"}}"#;
     let (status, lowered) = lowered(200, body, None);
     assert_eq!(status, 200);
-    let value: Value = busbar_contract::json::parse(&lowered).expect("json");
+    let value: Value = busbar_plugin_sdk::json::parse(&lowered).expect("json");
     assert_eq!(value["id"], json!(2));
     assert_eq!(value["error"]["code"], json!(crate::codec::CODE_INTERNAL));
 }
@@ -924,21 +924,21 @@ fn mailbox_keys_order_by_the_clock_then_the_sequence() {
 /// own session-bound profile.
 #[test]
 fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declared() {
-    let caps = busbar_contract::json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
+    let caps = busbar_plugin_sdk::json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
     let mut rec = SessionRec::new(Revision::R2025_11_25, false);
     rec.caps = Some(crate::raw::Raw::of(&caps));
     assert_eq!(SessionRec::decode(&rec.encode()), Some(rec.clone()));
     let older = br#"{"v":"2025-11-25"}"#;
     assert_eq!(SessionRec::decode(older).and_then(|r| r.caps), None);
 
-    let mut call = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
+    let mut call = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
     with_session_caps(&mut call, &crate::raw::Raw::of(&caps));
     assert_eq!(
         call["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         caps
     );
     let mut bare =
-        busbar_contract::json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
+        busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
     with_session_caps(&mut bare, &crate::raw::Raw::of(&caps));
     assert_eq!(
         bare["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
@@ -946,8 +946,8 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
     );
 
     // A message's own declaration wins.
-    let own = busbar_contract::json::json!({"sampling": {}});
-    let mut declared = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+    let own = busbar_plugin_sdk::json::json!({"sampling": {}});
+    let mut declared = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": {"name": "fs_read", "_meta": {}}});
     declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES] = own.clone();
     with_session_caps(&mut declared, &crate::raw::Raw::of(&caps));
@@ -956,7 +956,7 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
         own
     );
     // A response from the client carries no method and is left as it is.
-    let mut reply = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
+    let mut reply = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
     with_session_caps(&mut reply, &crate::raw::Raw::of(&caps));
     assert!(reply.get("params").is_none());
 }

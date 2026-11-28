@@ -16,7 +16,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use busbar_contract::json::Value;
+use busbar_plugin_sdk::json::Value;
 use serde::{Deserialize, Serialize};
 
 use crate::apps::{self, AppsCfg, Profile, ResourcePolicy, Written};
@@ -161,7 +161,7 @@ pub(crate) fn list_projection(
     mappings: &mut Vec<(String, Mapping)>,
 ) -> Result<crate::catalogue::Projection, String> {
     use crate::catalogue::Projection;
-    use busbar_contract::json::JsonValueTrait as _;
+    use busbar_plugin_sdk::json::JsonValueTrait as _;
     if !cfg.enabled || !tool.meta.as_ref().is_some_and(Value::is_object) {
         return Ok(Projection::Original);
     }
@@ -564,7 +564,7 @@ pub(crate) fn read_request(
         meta,
         uri: &mapping.original,
     });
-    let body = busbar_contract::jsonrpc::request_bytes(
+    let body = busbar_plugin_sdk::jsonrpc::request_bytes(
         &crate::codec::json(id),
         "resources/read",
         Some(&params),
@@ -641,7 +641,7 @@ pub(crate) fn finish_read_as(
             ("ttlMs", Some(ttl.as_bytes())),
         ],
     );
-    Ok(busbar_contract::jsonrpc::result_bytes(
+    Ok(busbar_plugin_sdk::jsonrpc::result_bytes(
         &crate::codec::json(id),
         result.as_bytes(),
     ))

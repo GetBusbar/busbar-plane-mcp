@@ -5,8 +5,8 @@
 //! published name, the normalised description, the caching hints, and an approval visible from the
 //! generation that carries it and no earlier one.
 
-use busbar_contract::json::{json, Value};
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
+use busbar_plugin_sdk::json::{json, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
 use super::*;
 use crate::tests::everyone;
@@ -46,7 +46,7 @@ fn holding(grants: &'static [&'static str]) -> impl Fn(&str, &str) -> bool {
 }
 
 fn read(bytes: Vec<u8>) -> Value {
-    busbar_contract::json::parse(&bytes).expect("a document")
+    busbar_plugin_sdk::json::parse(&bytes).expect("a document")
 }
 
 fn names(listing: &Value, member: &str, key: &str) -> Vec<String> {
@@ -97,7 +97,7 @@ fn configured_schemas_are_published_for_the_negotiated_revision() {
         normalized["type"] = json!("object");
         let entry = catalogue.tool("fs_read").unwrap();
         assert_eq!(
-            busbar_contract::json::parse::<Value>(entry.guarded_schema()).unwrap(),
+            busbar_plugin_sdk::json::parse::<Value>(entry.guarded_schema()).unwrap(),
             normalized
         );
         for &revision in crate::revision::ALL {
@@ -323,7 +323,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
         }
       }
     }"#;
-    let mut apps: Value = busbar_contract::json::parse(APPS).unwrap();
+    let mut apps: Value = busbar_plugin_sdk::json::parse(APPS).unwrap();
     let hash = crate::apps::digest(
         "dash",
         "",
@@ -333,9 +333,9 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
     )
     .unwrap();
     apps["fs"]["tools_allow"]["dash"]["schema_hash"] =
-        busbar_contract::json::Value::from(hash.as_str());
+        busbar_plugin_sdk::json::Value::from(hash.as_str());
     // The member as core hands it over: its endpoint and consent registration are core's.
-    let cfg = crate::tools_config::ToolsCfg::read(&busbar_contract::json::to_vec(&apps).unwrap())
+    let cfg = crate::tools_config::ToolsCfg::read(&busbar_plugin_sdk::json::to_vec(&apps).unwrap())
         .unwrap();
     let c = Catalogue::build(1, &cfg);
     let listed = |app_sees: bool, hide_dash: bool| {
@@ -389,7 +389,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
             &everyone,
             &mut |_| {
                 checked = true;
-                crate::call::Trust::Verdict(u64::from(busbar_plugin_abi::plane::DISTRUST_NONE))
+                crate::call::Trust::Verdict(u64::from(busbar_plugin_sdk::plane::DISTRUST_NONE))
             },
             &mut |_, _| crate::ask::AskDecision::Proceed,
         );

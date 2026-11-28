@@ -14,8 +14,8 @@ use crate::ir::decimal::Decimal;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{self, Value};
 use busbar_contract::spans::{self, Resolved, Span};
+use busbar_plugin_sdk::json::{self, Value};
 
 /// TRANSITIONAL (STATUS-o1 "O1b lanes": the last merge deletes it with `Raw::to_value`): the tree of
 /// one wire document, for the files not yet converted. This crate's own readers use [`valid`], [`at`]

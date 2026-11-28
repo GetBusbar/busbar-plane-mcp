@@ -20,7 +20,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use busbar_contract::jsonrpc::{error_bytes, INVALID_REQUEST};
+use busbar_plugin_sdk::jsonrpc::{error_bytes, INVALID_REQUEST};
 use serde::Serialize;
 
 use crate::catalogue::Catalogue;

@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use busbar_contract::json;
-use busbar_contract::jsonrpc::result_bytes;
+use busbar_plugin_sdk::json;
+use busbar_plugin_sdk::jsonrpc::result_bytes;
 
 use crate::codec::json;
 use crate::raw::Raw;
@@ -45,8 +45,8 @@ pub(crate) mod read {
     use std::borrow::Cow;
     use std::collections::BTreeMap;
 
-    use busbar_contract::json::{self, LazyValue};
     use busbar_contract::spans;
+    use busbar_plugin_sdk::json::{self, LazyValue};
     /// One member's value, as its written bytes, in a map the facade writes in key order.
     pub(crate) struct Verbatim<'a>(pub(crate) &'a [u8]);
 

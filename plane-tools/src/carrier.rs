@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 use crate::catalogue::Catalogue;
 use crate::line::{self, LiveAsk, Reply};

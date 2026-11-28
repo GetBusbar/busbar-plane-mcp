@@ -9,10 +9,10 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{self, tag, LookupHit};
-use busbar_plugin_abi::records::{commit, Out, Records, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::plane::{self, tag, LookupHit};
+use busbar_plugin_sdk::records::{commit, Out, Records, Writer};
 
 use super::{wait, Call, Stage};
 use crate::held::{self, Held};
@@ -564,7 +564,7 @@ mod retention_tests {
 
     #[test]
     fn a_grant_reply_changes_only_its_pending_check() {
-        use busbar_plugin_abi::records::Reply;
+        use busbar_plugin_sdk::records::Reply;
         let mut call = Call::new(false, String::new());
         let scope = crate::statement::SCOPE_TOOL;
         let mut pending = Reply::new();
@@ -600,7 +600,7 @@ mod retention_tests {
 
     #[test]
     fn a_timeout_ambiguous_ack_or_stale_check_cannot_publish_an_id() {
-        let mut ack = busbar_plugin_abi::records::Reply::new();
+        let mut ack = busbar_plugin_sdk::records::Reply::new();
         let applied = plane::CommittedRec {
             check: RESERVED_CHECKS + 1,
             outcome: commit::APPLIED,

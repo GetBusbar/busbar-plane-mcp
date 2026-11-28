@@ -52,7 +52,7 @@ pub(crate) fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
 pub(crate) fn text_of(value: &[u8]) -> Option<Cow<'_, str>> {
     let inner = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     if inner.contains(&b'\\') {
-        busbar_contract::json::parse::<String>(value)
+        busbar_plugin_sdk::json::parse::<String>(value)
             .ok()
             .map(Cow::Owned)
     } else {

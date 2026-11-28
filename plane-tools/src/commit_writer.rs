@@ -8,9 +8,9 @@
 
 use std::fmt::{self, Write as _};
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane::{tag, CommitRec};
-use busbar_plugin_abi::records::{
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::plane::{tag, CommitRec};
+use busbar_plugin_sdk::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
 
@@ -178,7 +178,7 @@ impl Ops for CommitWriter<'_> {
         ttl_s: u64,
     ) -> Result<(), Fail> {
         let key_len = key_into(self.body, key)?;
-        busbar_contract::json::to_writer(&mut *self.body, value)
+        busbar_plugin_sdk::json::to_writer(&mut *self.body, value)
             .map_err(|_| Fail::unsupported())?;
         self.tail.put_pod_tail(
             generic::REC_PUT,

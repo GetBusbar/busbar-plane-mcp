@@ -4,7 +4,7 @@
 //! The line carrier's meanings: the fields a body implies, the stdio-era verbs, busbar's
 //! own asks issued in order and their retry, and what a line that answers busbar is.
 
-use busbar_contract::json::json;
+use busbar_plugin_sdk::json::json;
 
 use super::*;
 
@@ -137,12 +137,12 @@ fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_t
     let mut ask =
         LiveAsk::of(crate::raw::Raw::of(&original), b"{}".to_vec(), &result, 0).expect("a round");
     let first: Value =
-        busbar_contract::json::parse(&ask.issue(10).expect("the first ask")).unwrap();
+        busbar_plugin_sdk::json::parse(&ask.issue(10).expect("the first ask")).unwrap();
     assert_eq!(first["id"], "busbar:10");
     assert_eq!(first["method"], "elicitation/create");
     ask.answered(json!({ "action": "accept" }));
     let second: Value =
-        busbar_contract::json::parse(&ask.issue(11).expect("the second ask")).unwrap();
+        busbar_plugin_sdk::json::parse(&ask.issue(11).expect("the second ask")).unwrap();
     assert_eq!(second["method"], "roots/list");
     ask.answered(json!({ "roots": [] }));
     assert!(ask.issue(12).is_none(), "the round is spent");
@@ -209,7 +209,7 @@ fn an_upstream_ask_without_params_remains_without_params() {
         0,
     )
     .unwrap();
-    let request: Value = busbar_contract::json::parse(&live.issue(1).unwrap()).unwrap();
+    let request: Value = busbar_plugin_sdk::json::parse(&live.issue(1).unwrap()).unwrap();
     assert_eq!(request["method"], "roots/list");
     assert!(
         request.get("params").is_none(),
@@ -223,7 +223,7 @@ fn an_upstream_ask_without_params_remains_without_params() {
         0,
     )
     .unwrap();
-    let request: Value = busbar_contract::json::parse(&live.issue(2).unwrap()).unwrap();
+    let request: Value = busbar_plugin_sdk::json::parse(&live.issue(2).unwrap()).unwrap();
     assert_eq!(request.get("params"), Some(&Value::new()));
 }
 

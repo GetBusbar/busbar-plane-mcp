@@ -23,10 +23,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane;
-use busbar_plugin_abi::records::{Out, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::records::{Out, Writer};
 
 use crate::catalogue::ToolEntry;
 use crate::held::signal_key;

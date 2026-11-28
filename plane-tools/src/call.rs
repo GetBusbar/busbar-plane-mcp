@@ -43,9 +43,9 @@ use crate::tools_config::{
     McpServerDefCfg, SamplingBoundsCfg, TaskSupport, ToolsCfg, DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
 };
 use busbar_contract::vocab;
-use busbar_plugin_abi::fail::{fact, refused};
-use busbar_plugin_abi::plane::{self, RefusalRec};
-use busbar_plugin_abi::records::{tag as generic, FactRec, Records};
+use busbar_plugin_sdk::fail::{fact, refused};
+use busbar_plugin_sdk::plane::{self, RefusalRec};
+use busbar_plugin_sdk::records::{tag as generic, FactRec, Records};
 
 /// The `DISTRUST_*` verdicts core's TRUST answers with, in the verdict's width.
 const DISTRUST_CHANGED: u64 = plane::DISTRUST_CHANGED as u64;
@@ -965,8 +965,8 @@ impl Serialize for Merged<'_> {
                 let value = bytes
                     .get(member.value_start..member.value_end)
                     .ok_or_else(|| S::Error::custom("a member outside its object"))?;
-                let value: busbar_contract::json::LazyValue<'_> =
-                    busbar_contract::json::parse(value).map_err(S::Error::custom)?;
+                let value: busbar_plugin_sdk::json::LazyValue<'_> =
+                    busbar_plugin_sdk::json::parse(value).map_err(S::Error::custom)?;
                 map.serialize_entry(&member.key, &value)?;
             }
         }
@@ -1067,7 +1067,7 @@ pub fn rewritten(params: &Raw, rewrite: &[u8]) -> Option<Raw> {
     struct Reply {
         messages: Vec<Raw>,
     }
-    let reply: Reply = busbar_contract::json::parse(rewrite).ok()?;
+    let reply: Reply = busbar_plugin_sdk::json::parse(rewrite).ok()?;
     let mut arguments: Option<Raw> = None;
     for message in &reply.messages {
         let message = message.as_bytes();
@@ -1082,7 +1082,7 @@ pub fn rewritten(params: &Raw, rewrite: &[u8]) -> Option<Raw> {
         arguments = match candidate.first() {
             Some(b'{') => Some(Raw::from_written(candidate)),
             Some(b'"') => text_of(candidate)
-                .and_then(|text| busbar_contract::json::parse::<Raw>(text.as_bytes()).ok())
+                .and_then(|text| busbar_plugin_sdk::json::parse::<Raw>(text.as_bytes()).ok())
                 .filter(|parsed| parsed.as_bytes().first() == Some(&b'{')),
             _ => None,
         };
@@ -1096,7 +1096,7 @@ pub fn rewritten(params: &Raw, rewrite: &[u8]) -> Option<Raw> {
         Cow::Borrowed(arguments.as_bytes()),
     )];
     match busbar_contract::spans::apply_top(params.as_bytes(), &edit) {
-        Some(edited) => busbar_contract::json::parse::<Raw>(&edited).ok(),
+        Some(edited) => busbar_plugin_sdk::json::parse::<Raw>(&edited).ok(),
         None => Some(params.clone()),
     }
 }
@@ -2347,7 +2347,7 @@ pub fn judge_sampling_bounds<'a>(
         }
         if let Some(t) = params.temperature {
             let t = t.json().bytes();
-            let temperature = busbar_contract::json::parse::<f64>(t)
+            let temperature = busbar_plugin_sdk::json::parse::<f64>(t)
                 .ok()
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| malformed("temperature is not a number"))?;
@@ -2500,8 +2500,8 @@ fn completed(
 /// where it lies, then written once.
 fn result_of(body: &[u8]) -> Option<Raw> {
     match result_bytes(body) {
-        Some(result) => busbar_contract::json::parse::<Raw>(result.as_bytes()).ok(),
-        None => busbar_contract::json::parse::<Raw>(body)
+        Some(result) => busbar_plugin_sdk::json::parse::<Raw>(result.as_bytes()).ok(),
+        None => busbar_plugin_sdk::json::parse::<Raw>(body)
             .ok()
             .and_then(|whole| member(whole.as_bytes(), "result").map(Raw::from_written)),
     }
@@ -2523,9 +2523,9 @@ fn relayed(id: &Raw, body: &[u8]) -> Vec<u8> {
             Cow::Owned(kind),
         )];
         let typed = busbar_contract::spans::apply_top(result.as_bytes(), &edit)
-            .and_then(|edited| busbar_contract::json::parse::<Raw>(&edited).ok())
+            .and_then(|edited| busbar_plugin_sdk::json::parse::<Raw>(&edited).ok())
             .unwrap_or(result);
-        return busbar_contract::jsonrpc::result_bytes(id.as_bytes(), typed.as_bytes());
+        return busbar_plugin_sdk::jsonrpc::result_bytes(id.as_bytes(), typed.as_bytes());
     };
     // The result, as `{"resultType":"complete"` ahead of the upstream's own members when it named
     // no `resultType`, else the upstream's bytes alone: written once, straight into the answer.
@@ -2560,7 +2560,7 @@ fn relayed(id: &Raw, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The contract's success envelope (`busbar_contract::jsonrpc::result_bytes`), around the id:
+/// The contract's success envelope (`busbar_plugin_sdk::jsonrpc::result_bytes`), around the id:
 /// `{"id":<id>,"jsonrpc":"2.0","result":<result>}`. A test holds [`relayed`] to the contract's
 /// writer byte for byte.
 const ENVELOPE_ID: &[u8] = b"{\"id\":";

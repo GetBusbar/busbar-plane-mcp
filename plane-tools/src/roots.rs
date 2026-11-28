@@ -101,7 +101,7 @@ impl Binding {
     pub(crate) fn check(
         self,
         ops: &mut impl crate::tool_tasks::Ops,
-    ) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    ) -> Result<(), busbar_plugin_sdk::fail::Fail> {
         match self.expected {
             Predicate::Absent => ops.pred_absent(format_args!("{KEY}")),
             Predicate::Equals(bytes) => ops.pred_equals(format_args!("{KEY}"), &bytes),
@@ -111,7 +111,7 @@ impl Binding {
     pub(crate) fn renew(
         self,
         ops: &mut impl crate::tool_tasks::Ops,
-    ) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    ) -> Result<(), busbar_plugin_sdk::fail::Fail> {
         ops.put(format_args!("{KEY}"), &self.epoch.to_le_bytes(), TTL_S)
     }
 }

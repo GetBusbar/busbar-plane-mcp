@@ -4,8 +4,8 @@
 //! A subscription: the acknowledgement first and narrowed, a change only when what THIS caller can
 //! see changed, the permission re-asked on every frame, a keepalive when quiet, and its bound.
 
-use busbar_contract::json::{json, Value};
-use busbar_contract::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+use busbar_plugin_sdk::json::{json, Value};
+use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
 
 use super::*;
 use crate::subscribe::Stepped;
@@ -48,7 +48,7 @@ fn content_only_changes_use_full_visible_lists_and_ignore_unlisted_content() {
         "resource_templates_allow":{"file:///{name}":{"description":"old","text":"body {name}"}}
     }});
     let build = |generation, value: &Value| {
-        catalogue(generation, &busbar_contract::json::to_vec(value).unwrap())
+        catalogue(generation, &busbar_plugin_sdk::json::to_vec(value).unwrap())
     };
     for (kind, field) in [
         (0, "tools_allow"),

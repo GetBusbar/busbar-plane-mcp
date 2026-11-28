@@ -3,7 +3,7 @@
 
 //! `prompts/get` and `resources/read` answer from the section as the served engine does.
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::tests::everyone;
@@ -85,7 +85,7 @@ fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result
 }
 
 fn read(bytes: Vec<u8>) -> Value {
-    busbar_contract::json::parse(&bytes).expect("a document")
+    busbar_plugin_sdk::json::parse(&bytes).expect("a document")
 }
 
 #[test]

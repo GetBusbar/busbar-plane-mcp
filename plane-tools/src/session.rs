@@ -24,16 +24,16 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::json::{self, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::plane::{
     self, tag, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq, RefusalRec,
-    Target, UpNew, UsageRec,
+    Target, UpNew,
 };
-use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
-use busbar_plugin_abi::types::{Bytes, Str};
-use busbar_plugin_abi::Plane;
+use busbar_plugin_sdk::records::{commit, ledger, tag as generic, Out, Records, U32Rec, Writer};
+use busbar_plugin_sdk::types::{Bytes, Str};
+use busbar_plugin_sdk::Plane;
 
 use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
@@ -1137,7 +1137,7 @@ fn attach_channel(s: &mut Call, member: &str, out: &mut impl Writer) -> Result<(
         look.step = LookStep::Due;
     }
     s.release_channel(Channel::Attaching);
-    let mut tail = busbar_plugin_abi::records::Reply::new();
+    let mut tail = busbar_plugin_sdk::records::Reply::new();
     tail.put_text(generic::TEXT, member)?;
     out.put_pod_tail(
         tag::CHANNEL,
@@ -1424,7 +1424,7 @@ impl Plane for Mcp {
         let repeated = origins.next().is_some();
         if repeated
             || origin.is_some_and(|o| {
-                !busbar_contract::jsonrpc::origin_admitted(o, &self.resource.allowed_origins)
+                !busbar_plugin_sdk::jsonrpc::origin_admitted(o, &self.resource.allowed_origins)
             })
         {
             call.stage = Stage::Answered;
@@ -1873,9 +1873,9 @@ impl Plane for Mcp {
         &self,
         h: &'static Host,
         op: u32,
-        arg: busbar_plugin_abi::need::ChainBytes,
-    ) -> Result<busbar_plugin_abi::records::Reply, Fail> {
-        let mut answer = busbar_plugin_abi::records::Reply::new();
+        arg: busbar_plugin_sdk::need::ChainBytes,
+    ) -> Result<busbar_plugin_sdk::records::Reply, Fail> {
+        let mut answer = busbar_plugin_sdk::records::Reply::new();
         match op {
             plane::ADMIN_TICK => self.emit_owed(h, &mut answer)?,
             plane::ADMIN_CARRIER_END => {
@@ -2099,7 +2099,7 @@ fn unscreened_refusal(id: Option<Raw>) -> Refusal {
         code: crate::codec::CODE_REFUSED,
         message: "the output gate cannot screen this server-initiated message".into(),
         data: Some(Raw::of(
-            &busbar_contract::json::json!({"reason": "hook_rejected"}),
+            &busbar_plugin_sdk::json::json!({"reason": "hook_rejected"}),
         )),
     }
 }
@@ -2183,7 +2183,7 @@ fn core_refusal_for(head: &RefusalRec, text: &[u8], id: Option<Raw>) -> Refusal 
         code: crate::codec::CODE_REFUSED,
         message: crate::cold::owned!("{}", String::from_utf8_lossy(text)).into(),
         data: (head.code == refused::R_POLICY)
-            .then(|| Raw::of(&busbar_contract::json::json!({"reason": "hook_rejected"}))),
+            .then(|| Raw::of(&busbar_plugin_sdk::json::json!({"reason": "hook_rejected"}))),
     }
 }
 
@@ -4666,8 +4666,6 @@ impl Mcp {
                 }
                 self.write_minted(s, out)?;
                 wire::forward(out, &admitted.entry.server, false)?;
-                // The call's expected use: one tool call, so a budget on `tool_calls` reserves it.
-                wire::expect(out, crate::describe::CLASS_TOOL_CALLS, 1)?;
                 wire::audit(
                     out,
                     &mut s.scratch,
@@ -5365,7 +5363,7 @@ impl Mcp {
                 // can arrive only after the peer has read the earlier acknowledgement on this slot.
                 let phase = Greeting::Confirm(revision, nonce);
                 let id = Raw::of(&phase.id(s.slot));
-                let ping = busbar_contract::jsonrpc::request_bytes(id.as_bytes(), "ping", None);
+                let ping = busbar_plugin_sdk::jsonrpc::request_bytes(id.as_bytes(), "ping", None);
                 let initialized =
                     crate::cold::channel_initialized(crate::adapt::METHOD_INITIALIZED);
                 self.channel_send(out, &initialized, plane::MSG_TEXT)?;
@@ -5404,7 +5402,7 @@ impl Mcp {
                 "the channel's capability declaration is unavailable",
             );
         };
-        let mut handed = busbar_plugin_abi::records::Reply::new();
+        let mut handed = busbar_plugin_sdk::records::Reply::new();
         let offer = self
             .child_declaration(s, crate::ladder::ASKED)
             .ok_or_else(Fail::unsupported)?;
@@ -5697,15 +5695,8 @@ impl Mcp {
     /// The call's billable facts: one call, its bytes and the per-request fee.
     pub(crate) fn usage(&self, out: &mut Out<'_>, bytes: u64) -> Result<(), Fail> {
         for (class, amount) in [("tool_calls", 1u64), ("bytes", bytes), ("per_request", 1)] {
-            out.put_pod_tail(
-                tag::USAGE,
-                &UsageRec {
-                    amount,
-                    scale: 0,
-                    source: plane::SRC_REPORTED,
-                },
-                class.as_bytes(),
-            )?;
+            // A LEDGER row: the total in millionths of a unit, a whole count ''x MICROS''.
+            out.put_ledger(class, amount.saturating_mul(ledger::MICROS))?;
         }
         Ok(())
     }
@@ -5727,7 +5718,7 @@ fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
 #[cfg(test)]
 mod ask_redemption_tests {
     use super::*;
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
 
     #[test]
     fn duplicate_awaited_commit_records_cannot_authorize_a_transition() {
@@ -5770,7 +5761,7 @@ mod ask_redemption_tests {
     fn a_state_its_lookup_missed_is_refused_as_not_held_not_as_expired() {
         static HOST: Host = Host::new(
             0,
-            busbar_plugin_abi::host::HostFns {
+            busbar_plugin_sdk::host::HostFns {
                 now: None,
                 mono: None,
                 random: None,
@@ -5797,7 +5788,7 @@ mod ask_redemption_tests {
 
     #[test]
     fn intermediate_transition_commits_the_spend_anchor_and_successor_together() {
-        use busbar_plugin_abi::records::{RecDelRec, RecPredRec, RecPutRec};
+        use busbar_plugin_sdk::records::{RecDelRec, RecPredRec, RecPutRec};
         let binding = RootsEpoch::Missing.bind(None, || Some([3; 8])).unwrap();
         let mint = Minted {
             expires_at: ASK_TTL_S,
@@ -5940,7 +5931,7 @@ mod ask_redemption_tests {
 #[cfg(test)]
 mod channel_record_tests {
     use super::*;
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
 
     #[test]
     fn ordinary_http_and_line_calls_have_the_model_projection() {
@@ -5980,7 +5971,7 @@ mod channel_record_tests {
             base_path: Str::EMPTY,
             upstream: Str::new("other"),
             provider: Str::EMPTY,
-            params: busbar_plugin_abi::types::Slice::EMPTY,
+            params: busbar_plugin_sdk::types::Slice::EMPTY,
             admission: Bytes::EMPTY,
         };
         let mut answer = Reply::new();
@@ -6115,7 +6106,7 @@ mod core_refusal_tests;
 mod listing_page_transport_tests {
     use super::*;
     use crate::ladder::{Answer, Ladder};
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
 
     #[test]
     fn rebinding_a_session_tool_call_updates_only_its_id_and_existing_progress_token() {
@@ -6265,7 +6256,7 @@ mod listing_page_transport_tests {
 #[cfg(test)]
 mod attempt_head_tests {
     use super::*;
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
 
     #[test]
     fn retry_after_accepts_a_delay_or_a_member_date() {

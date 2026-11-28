@@ -181,7 +181,7 @@ impl Serialize for ResultWire<'_, '_> {
 pub(crate) fn write_result(result: &ResultData<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
     representable(result)?;
     // Write only after the whole result is representable; no partial answer on refusal.
-    busbar_contract::json::to_writer(out, &ResultWire(result)).map_err(|_| Error("result"))
+    busbar_plugin_sdk::json::to_writer(out, &ResultWire(result)).map_err(|_| Error("result"))
 }
 
 struct AskParametersWire<'r, 'a>(&'r AskParameters<'a>);
@@ -233,5 +233,5 @@ pub(crate) fn write_tool_call(
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     tool_call_fits(call)?;
-    busbar_contract::json::to_writer(out, &Field(call)).map_err(|_| Error("params"))
+    busbar_plugin_sdk::json::to_writer(out, &Field(call)).map_err(|_| Error("params"))
 }

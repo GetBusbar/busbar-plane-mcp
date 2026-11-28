@@ -9,9 +9,9 @@
 //! and hands it to the caller as is (MCP 2025-11-25 URL-mode elicitation, `-32042`). It never parses, rewrites,
 //! stores or logs it.
 
-use busbar_plugin_abi::fail::refused::R_CONNECT_REQUIRED;
-use busbar_plugin_abi::plane::{tag, RefusalRec};
-use busbar_plugin_abi::records::Records;
+use busbar_plugin_sdk::fail::refused::R_CONNECT_REQUIRED;
+use busbar_plugin_sdk::plane::{tag, RefusalRec};
+use busbar_plugin_sdk::records::Records;
 
 /// The longest `RF_CONNECT_URL` (ABI E01-NAMES: a TEXT absolute URL of at most 2,048 bytes).
 pub(crate) const CONNECT_URL_MAX: usize = 2048;

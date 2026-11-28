@@ -254,7 +254,7 @@ pub(crate) fn lowering_refusal(body: &[u8], error: crate::ir::Error) -> Vec<u8> 
         .ok()
         .and_then(|request| request.member("id"))
         .map_or(b"null".as_slice(), crate::ir::Json::bytes);
-    busbar_contract::jsonrpc::error_bytes(id, CODE_INVALID_PARAMS, error.0, None)
+    busbar_plugin_sdk::jsonrpc::error_bytes(id, CODE_INVALID_PARAMS, error.0, None)
 }
 
 /// The shared session-revision envelope: `template`'s headers without the stateless mirror, plus

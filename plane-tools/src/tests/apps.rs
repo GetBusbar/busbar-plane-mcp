@@ -293,7 +293,7 @@ fn scalar_ui_with_legacy_alias_is_refused_without_indexing_it() {
 #[test]
 fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy() {
     fn plane(cfg: &Value) -> Result<crate::tools_config::ToolsCfg, String> {
-        let text = busbar_contract::json::to_vec(cfg).map_err(|e| e.to_string())?;
+        let text = busbar_plugin_sdk::json::to_vec(cfg).map_err(|e| e.to_string())?;
         crate::tools_config::ToolsCfg::read(&text)
     }
     let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
@@ -308,9 +308,10 @@ fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy(
     let read = plane(&cfg);
     assert!(read.is_ok(), "{read:?}");
     let mut legacy_hash = cfg.clone();
-    legacy_hash["s"]["tools_allow"]["refresh"]["schema_hash"] = busbar_contract::json::Value::from(
-        crate::trust::tool_digest("refresh", "", &schema).as_str(),
-    );
+    legacy_hash["s"]["tools_allow"]["refresh"]["schema_hash"] =
+        busbar_plugin_sdk::json::Value::from(
+            crate::trust::tool_digest("refresh", "", &schema).as_str(),
+        );
     let refused = plane(&legacy_hash).expect_err("a pre-Apps digest is no Apps approval");
     assert!(
         refused.contains("Apps approval requires the versioned definition and metadata digest"),
@@ -370,7 +371,7 @@ mod reference {
         ui: &Value,
         meta: &Value,
     ) -> Value {
-        let mut map = busbar_contract::json::Map::new();
+        let mut map = busbar_plugin_sdk::json::Map::new();
         map.insert("version", Value::from("busbar-mcp-apps-v1"));
         map.insert("name", Value::from(name));
         map.insert("description", Value::from(description));

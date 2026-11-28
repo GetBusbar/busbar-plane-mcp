@@ -11,7 +11,7 @@
 //! (`lg/<id>/<order>`) that the stream session collects on its signal and on its poll tick. Pure:
 //! the flows that write the records are `session.rs`.
 
-use busbar_contract::json::{
+use busbar_plugin_sdk::json::{
     self, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
 };
 use serde::{Deserialize, Serialize};
@@ -503,7 +503,7 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
         return Step::Refuse(Refusal {
             status: STATUS_BAD_REQUEST,
             id: None,
-            code: busbar_contract::jsonrpc::PARSE_ERROR,
+            code: busbar_plugin_sdk::jsonrpc::PARSE_ERROR,
             message: "The body is not JSON.".into(),
             data: None,
         });
@@ -645,7 +645,7 @@ pub(crate) fn state_verb(
 
 /// A JSON-RPC answer whose result is the empty object.
 pub(crate) fn empty_result(id: &Value) -> Vec<u8> {
-    busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), b"{}")
+    busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), b"{}")
 }
 
 /// A client's initialize capabilities as written, when supplied as an object.
@@ -668,7 +668,7 @@ pub(crate) fn initialize_answer(
     }
     let result = crate::codec::wire_json::at(discovery, "/result")?;
     let result = adapt::initialize_result(result.of(discovery), revision, apps);
-    Some(busbar_contract::jsonrpc::result_bytes(
+    Some(busbar_plugin_sdk::jsonrpc::result_bytes(
         id.as_bytes(),
         result.as_bytes(),
     ))
@@ -709,7 +709,7 @@ pub(crate) fn lowered(status: u32, body: &[u8], tool_revision: Option<Revision>)
     let malformed = at(body, "/error/code")
         .and_then(|code| int(body, code))
         .is_some_and(|code| {
-            code == busbar_contract::jsonrpc::PARSE_ERROR
+            code == busbar_plugin_sdk::jsonrpc::PARSE_ERROR
                 || code == crate::codec::CODE_INVALID_REQUEST
         });
     let kept = if malformed { status } else { 200 };
@@ -719,7 +719,7 @@ pub(crate) fn lowered(status: u32, body: &[u8], tool_revision: Option<Revision>)
         Some(adapt::Lowered::Spliced) => (kept, spliced),
         Some(adapt::Lowered::Inexpressible) => (
             200,
-            busbar_contract::jsonrpc::error_bytes(
+            busbar_plugin_sdk::jsonrpc::error_bytes(
                 member(body, 0, "id").map_or(b"null", |id| id.of(body)),
                 crate::codec::CODE_INTERNAL,
                 "This answer needs a revision that this session's revision does not define.",

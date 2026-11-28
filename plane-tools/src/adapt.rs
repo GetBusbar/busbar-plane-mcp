@@ -490,7 +490,7 @@ pub fn lower_answer(
             cut.remove(*key);
         }
         top.insert(Cow::Borrowed("result"), Part::Object(cut));
-        busbar_contract::json::to_writer(&mut *out, &Part::Object(top)).ok()?;
+        busbar_plugin_sdk::json::to_writer(&mut *out, &Part::Object(top)).ok()?;
     }
     Some(Lowered::Spliced)
 }

@@ -5,13 +5,13 @@
 //! session, the session's DELETE, the legacy `2024-11-05` event stream (a detached response that collects
 //! its answers from a mailbox of records). The rules and words are `sessions`; this writes the records.
 
-use busbar_contract::json::{JsonValueTrait as _, Value};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
+use busbar_plugin_sdk::plane::{
     self, tag, DetachRec, LookupHit, LookupRec, PlaneReq, Respond, SignalRec, WakeAt,
 };
-use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
+use busbar_plugin_sdk::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
 
 use super::{wait, Call, Stage};
 use crate::answer::STATUS_ACCEPTED;
@@ -496,7 +496,7 @@ impl Mcp {
                 .swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             h.log_error(
-                busbar_plugin_abi::host::level::WARN,
+                busbar_plugin_sdk::host::level::WARN,
                 sessions::UNGOVERNED_STREAM,
                 "an MCP 2024-11-05 event stream opened on the ungoverned chain: every caller is one owner, so a session id isolates nothing between callers",
             );

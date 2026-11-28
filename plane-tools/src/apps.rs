@@ -8,7 +8,7 @@
 //! what is answered is written once, its members in key order, each kept member as its bytes.
 use base64::Engine as _;
 #[cfg(test)]
-use busbar_contract::json::{
+use busbar_plugin_sdk::json::{
     json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
 };
 use serde::{Deserialize, Serialize};

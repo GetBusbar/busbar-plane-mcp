@@ -34,10 +34,10 @@ use versioned::DependencyRead;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{self, LookupHit};
-use busbar_plugin_abi::records::{commit as outcome, Out};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::plane::{self, LookupHit};
+use busbar_plugin_sdk::records::{commit as outcome, Out};
 
 use crate::call::{self, AdmittedCall};
 use crate::raw::Raw;
@@ -1149,8 +1149,6 @@ impl Mcp {
         }
         self.write_minted(s, out)?;
         wire::forward(out, &admitted.entry.server, false)?;
-        // The task's call is one tool call, as a direct call is: a budget on `tool_calls` reserves it.
-        wire::expect(out, crate::describe::CLASS_TOOL_CALLS, 1)?;
         wire::audit(
             out,
             &mut s.scratch,
@@ -1608,7 +1606,7 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
 /// an object.
 fn edited(params: &Raw, edits: &[busbar_contract::spans::Edit<'_>]) -> Raw {
     busbar_contract::spans::apply_top(params.as_bytes(), edits)
-        .and_then(|bytes| busbar_contract::json::parse::<Raw>(&bytes).ok())
+        .and_then(|bytes| busbar_plugin_sdk::json::parse::<Raw>(&bytes).ok())
         .unwrap_or_else(|| params.clone())
 }
 
@@ -1647,7 +1645,7 @@ pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Raw>) -> Raw {
 #[cfg(test)]
 mod update_tests {
     use super::*;
-    use busbar_contract::json::json;
+    use busbar_plugin_sdk::json::json;
 
     #[test]
     fn only_the_confirmed_run_window_allows_member_sends() {

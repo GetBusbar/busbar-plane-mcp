@@ -17,10 +17,10 @@
 
 use std::collections::BTreeSet;
 
-use busbar_contract::json::{
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::json::{
     self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
 };
-use busbar_plugin_abi::fail::{refused, Fail};
 
 use crate::tools_config::ToolsCfg;
 
@@ -426,7 +426,7 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
 fn to_bytes(value: &Value) -> Result<Vec<u8>, Fail> {
     json::to_vec(value).map_err(|e| {
         Fail::failed_because(
-            busbar_plugin_abi::fail::failed::F_INTERNAL,
+            busbar_plugin_sdk::fail::failed::F_INTERNAL,
             format!("the mcp plane could not write its settings: {e}"),
         )
     })
@@ -1031,15 +1031,15 @@ mod check_open_tests {
     // Exercise the real describe/check/open entry points, including CONFIG and CORE_CFG framing.
     #[test]
     fn declared_formats_and_check_records_match_open_for_a_current_bag() {
-        use busbar_plugin_abi::host::{Host, HostFns};
-        use busbar_plugin_abi::plugin::__rt::{
+        use busbar_plugin_sdk::host::{Host, HostFns};
+        use busbar_plugin_sdk::plugin::__rt::{
             host::{OpenAnswer, OutLease},
             image::Admitted,
             kind,
         };
-        use busbar_plugin_abi::plugin::OPEN_DRY_RUN;
-        use busbar_plugin_abi::records::{tag, Records, FMT_CHECK_SETTLES};
-        use busbar_plugin_abi::types::Status;
+        use busbar_plugin_sdk::plugin::OPEN_DRY_RUN;
+        use busbar_plugin_sdk::records::{tag, Records, FMT_CHECK_SETTLES};
+        use busbar_plugin_sdk::types::Status;
 
         static HOST: Host = Host::new(
             0,

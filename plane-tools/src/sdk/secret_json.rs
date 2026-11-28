@@ -5,8 +5,8 @@
 
 use std::fmt;
 
-use busbar_contract::json;
-use busbar_contract::secure::{SecureString, SecureVec};
+use busbar_plugin_sdk::json;
+use busbar_plugin_sdk::secure::{SecureString, SecureVec};
 
 /// The canonical arguments, wiped on drop. Debug prints their length only.
 #[derive(Clone, PartialEq, Eq)]

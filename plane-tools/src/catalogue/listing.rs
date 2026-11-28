@@ -6,7 +6,7 @@
 
 use std::io::Write;
 
-use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
+use busbar_plugin_sdk::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 

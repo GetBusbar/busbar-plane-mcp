@@ -26,7 +26,7 @@
 //! - A SUBSCRIPTION is answered with its acknowledgement and kept on the session: what changes, a
 //!   keepalive and its end are emitted on the session, until the carrier ends.
 
-use busbar_contract::json::{
+use busbar_plugin_sdk::json::{
     self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
 };
 
@@ -54,7 +54,7 @@ pub fn result(id: &Value, result: Value) -> Value {
 
 /// One method-not-found envelope.
 fn unsupported(id: Value, message: &str) -> Value {
-    busbar_contract::jsonrpc::error_body(id, crate::codec::CODE_METHOD_NOT_FOUND, message, None)
+    busbar_plugin_sdk::jsonrpc::error_body(id, crate::codec::CODE_METHOD_NOT_FOUND, message, None)
 }
 
 /// What the stateless revision tells a client in its `initialize` answer, written out once (the
@@ -219,9 +219,11 @@ pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
                 return None;
             }
             let n = ask_of(obj.get(&"id")?)?;
-            match busbar_contract::jsonrpc::read_response(value, obj.get(&"id")?).ok()? {
-                busbar_contract::jsonrpc::Reply::Result(result) => Some(Reply::Answered(n, result)),
-                busbar_contract::jsonrpc::Reply::Error { .. } => Some(Reply::Failed(n)),
+            match busbar_plugin_sdk::jsonrpc::read_response(value, obj.get(&"id")?).ok()? {
+                busbar_plugin_sdk::jsonrpc::Reply::Result(result) => {
+                    Some(Reply::Answered(n, result))
+                }
+                busbar_plugin_sdk::jsonrpc::Reply::Error { .. } => Some(Reply::Failed(n)),
             }
         }
         Some("notifications/elicitation/response") => {
@@ -380,7 +382,7 @@ impl LiveAsk {
             cursor.len()
         };
         // No terminator: EMIT writes the tail and one `\n`.
-        Some(busbar_contract::jsonrpc::request_bytes(
+        Some(busbar_plugin_sdk::jsonrpc::request_bytes(
             &id[..id.len() - free],
             &method,
             params.as_deref(),

@@ -23,7 +23,7 @@ pub(crate) struct ActiveV2 {
 // A full V2 park has at most 15 document chunks. Even a repark with a relay and a
 // roots anchor fits all predicates and mutations.
 const _: () = assert!(
-    kept_bytes().div_ceil(PARK_CHUNK) + 10 <= busbar_plugin_abi::records::commit::MAX_OPS as usize
+    kept_bytes().div_ceil(PARK_CHUNK) + 10 <= busbar_plugin_sdk::records::commit::MAX_OPS as usize
 );
 
 impl ActiveV2 {

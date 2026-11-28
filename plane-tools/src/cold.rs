@@ -7,7 +7,7 @@
 //! `#[cold]`, none loops, and none sweeps request data. The hot path calls in, and the allocation (a message,
 //! a JSON tree) is paid on the path that is already leaving the fast lane.
 
-use busbar_contract::json::{self, Map, Value};
+use busbar_plugin_sdk::json::{self, Map, Value};
 use serde::Serialize;
 use std::fmt;
 

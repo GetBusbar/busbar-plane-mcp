@@ -8,7 +8,7 @@
 //! is held (`Rows::read`, `Park::records`, `answer_record`, `result_chunks`, `End::terminal`, JSON
 //! written by `crate::codec::json`).
 
-use busbar_contract::json::json;
+use busbar_plugin_sdk::json::json;
 
 use super::*;
 

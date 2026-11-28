@@ -19,10 +19,10 @@
 
 use std::borrow::Cow;
 
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::records::Out;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::json::{self, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::records::Out;
 
 use crate::adapt::{self, Lowered};
 use crate::carrier::{Carriers, Live};
@@ -60,7 +60,7 @@ pub(crate) fn lowered<'a>(
     match adapt::lower_answer(body, tool_call.then_some(revision), &mut spliced) {
         Some(Lowered::Unchanged) | None => Cow::Borrowed(body),
         Some(Lowered::Spliced) => Cow::Owned(spliced),
-        Some(Lowered::Inexpressible) => Cow::Owned(busbar_contract::jsonrpc::error_bytes(
+        Some(Lowered::Inexpressible) => Cow::Owned(busbar_plugin_sdk::jsonrpc::error_bytes(
             id.as_bytes(),
             crate::codec::CODE_INTERNAL,
             "this result cannot be expressed in the revision this session negotiated",
@@ -78,7 +78,7 @@ fn line_era_reply(carriers: &Carriers, carrier: u64, message: &Value) -> Option<
             if carriers.set_revision(carrier, revision) {
                 Some(answer)
             } else {
-                Some(busbar_contract::jsonrpc::error_body(
+                Some(busbar_plugin_sdk::jsonrpc::error_body(
                     answer["id"].clone(),
                     crate::codec::CODE_INTERNAL,
                     "The line carrier table is full.",
@@ -143,7 +143,7 @@ impl Mcp {
                 }
                 Err(error) => match crate::tool_arrival::request(&written) {
                     Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
-                        let body = busbar_contract::jsonrpc::error_bytes(
+                        let body = busbar_plugin_sdk::jsonrpc::error_bytes(
                             id.as_bytes(),
                             crate::codec::CODE_INVALID_PARAMS,
                             &crate::cold::owned!(

@@ -5,7 +5,7 @@
 //! and `a_stateless_upstream_sees_the_stateless_request_unchanged` assert it: a refused stateless attempt
 //! opens a session (`initialize`, `initialized`), the call rides it lowered, and the session is closed.
 
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 
@@ -31,7 +31,7 @@ fn template() -> OutboundCall {
             ("mcp-method".to_owned(), "tools/call".to_owned()),
             ("mcp-name".to_owned(), "read_file".to_owned()),
         ],
-        body: busbar_contract::json::to_vec(&body).expect("a request"),
+        body: busbar_plugin_sdk::json::to_vec(&body).expect("a request"),
     }
 }
 
@@ -48,7 +48,7 @@ fn offer(version: &str) -> Answer {
         "result": {"protocolVersion": version, "capabilities": {}, "serverInfo": {"name": "up", "version": "1"}}});
     Answer {
         status: 200,
-        raw: busbar_contract::json::to_vec(&body).expect("an answer"),
+        raw: busbar_plugin_sdk::json::to_vec(&body).expect("an answer"),
         sse: false,
     }
 }
@@ -61,7 +61,7 @@ fn field<'a>(call: &'a OutboundCall, name: &str) -> Option<&'a str> {
 }
 
 fn body(call: &OutboundCall) -> Value {
-    busbar_contract::json::parse(&call.body).expect("a JSON-RPC message")
+    busbar_plugin_sdk::json::parse(&call.body).expect("a JSON-RPC message")
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
     assert_eq!(sent["method"], json!("tools/call"));
     assert_eq!(sent["id"], json!(0), "the round's own id");
     assert!(
-        busbar_contract::json::pointer(
+        busbar_plugin_sdk::json::pointer(
             &sent,
             "/params/_meta/io.modelcontextprotocol~1protocolVersion"
         )
@@ -439,7 +439,7 @@ fn a_kept_record_reads_back_only_as_written() {
 
 #[test]
 fn cache_mutations_compare_the_exact_selected_row_or_absence() {
-    use busbar_plugin_abi::records::{commit, tag, RecPredRec, Records};
+    use busbar_plugin_sdk::records::{commit, tag, RecPredRec, Records};
     for previous in [None, Some(b"2025-11-25 old".to_vec())] {
         for next in [Some(&b"2025-11-25 new"[..]), None] {
             let cache = KeptCache {
@@ -529,7 +529,7 @@ fn an_unrepresentable_call_closes_the_new_session_and_returns_its_own_error() {
     assert_eq!(field(&close.call, "mcp-session-id"), Some(SESSION));
     assert!(ladder.kept().is_none());
     let answer = ladder.closed().unwrap();
-    let body: Value = busbar_contract::json::parse(&answer.raw).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&answer.raw).unwrap();
     assert_eq!(body["id"], json!("caller"));
     assert_eq!(
         body["error"]["code"],

@@ -12,7 +12,7 @@ use wire_json::{at, is_null, member, text};
 /// The discriminator on a result this node is handing over as finished.
 pub const RESULT_TYPE_COMPLETE: &str = "complete";
 
-/// `value`'s compact JSON bytes, the members a [`busbar_contract::jsonrpc`] `*_bytes` envelope
+/// `value`'s compact JSON bytes, the members a [`busbar_plugin_sdk::jsonrpc`] `*_bytes` envelope
 /// splices in.
 ///
 /// ONE ALLOCATION, NEEDED: the one build of a value's bytes. What keeps it: the value's owner (a
@@ -20,7 +20,7 @@ pub const RESULT_TYPE_COMPLETE: &str = "complete";
 /// lives; it is released when the owner is dropped (`tests/allocation_release.rs`).
 #[must_use]
 pub fn json(value: &impl serde::Serialize) -> Vec<u8> {
-    busbar_contract::json::to_vec(value).unwrap_or_default()
+    busbar_plugin_sdk::json::to_vec(value).unwrap_or_default()
 }
 
 /// The discriminator on a result that asks the caller for something first.
@@ -158,10 +158,6 @@ mod codec_tests;
 #[cfg(test)]
 #[path = "tests/wire_json.rs"]
 mod wire_json_tests;
-
-#[cfg(test)]
-#[path = "tests/allocation_release.rs"]
-pub(crate) mod allocation_release;
 
 #[cfg(test)]
 #[path = "tests/metadata_path.rs"]

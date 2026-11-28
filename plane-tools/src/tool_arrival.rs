@@ -49,7 +49,7 @@ impl Refusal {
     /// The refusal as the wire carries it: the one JSON-RPC error envelope.
     #[must_use]
     pub fn body(&self) -> Vec<u8> {
-        busbar_contract::jsonrpc::error_bytes(
+        busbar_plugin_sdk::jsonrpc::error_bytes(
             self.id.as_ref().map_or(&b"null"[..], Raw::as_bytes),
             self.code,
             &self.message,
@@ -101,7 +101,7 @@ fn invalid(message: &'static str, id: Option<Raw>) -> Refusal {
     Refusal {
         status: STATUS,
         id,
-        code: busbar_contract::jsonrpc::INVALID_REQUEST,
+        code: busbar_plugin_sdk::jsonrpc::INVALID_REQUEST,
         message: Cow::Borrowed(message),
         data: None,
     }
@@ -271,7 +271,7 @@ pub fn decide<'a>(body: Option<&Raw>, field: impl Fn(&str) -> Option<&'a str>) -
         return Disposition::Refused(Refusal {
             status: STATUS,
             id: None,
-            code: busbar_contract::jsonrpc::PARSE_ERROR,
+            code: busbar_plugin_sdk::jsonrpc::PARSE_ERROR,
             message: Cow::Borrowed(NOT_JSON),
             data: None,
         });

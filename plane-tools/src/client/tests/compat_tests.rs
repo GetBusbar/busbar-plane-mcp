@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_contract::json::json;
+use busbar_plugin_sdk::json::json;
 
 fn envelope(
     url: &str,
@@ -49,7 +49,7 @@ fn lower_request(
     super::lower_request(&mut out, req, url, revision, session, id).unwrap();
     out
 }
-use busbar_contract::json::{JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
 
 #[test]
 fn application_errors_mentioning_sessions_are_not_revision_refusals() {
@@ -192,7 +192,7 @@ fn lowering_drops_the_stateless_meta_and_mirror_and_keeps_the_credential() {
         Some("sid1"),
         None,
     );
-    let body: Value = busbar_contract::json::parse(&lowered.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&lowered.body).unwrap();
     assert_eq!(
         body["params"]["_meta"],
         json!({"progressToken":3}),
@@ -209,10 +209,10 @@ fn lowering_drops_the_stateless_meta_and_mirror_and_keeps_the_credential() {
 #[test]
 fn the_event_stream_revision_carries_no_version_header_and_an_empty_meta_goes() {
     let mut req = stateless_call();
-    let mut body: Value = busbar_contract::json::parse(&req.body).unwrap();
+    let mut body: Value = busbar_plugin_sdk::json::parse(&req.body).unwrap();
     body["params"]["_meta"] =
         json!({META_PROTOCOL_VERSION:"2026-07-28",META_CLIENT_CAPABILITIES:{}});
-    req.body = busbar_contract::json::to_vec(&body).unwrap();
+    req.body = busbar_plugin_sdk::json::to_vec(&body).unwrap();
     let lowered = lower_request(
         &req,
         "https://up.example/messages?sessionId=a",
@@ -222,7 +222,7 @@ fn the_event_stream_revision_carries_no_version_header_and_an_empty_meta_goes() 
     );
     assert_eq!(lowered.url, "https://up.example/messages?sessionId=a");
     assert_eq!(header(&lowered, H_PROTOCOL_VERSION), None);
-    let body: Value = busbar_contract::json::parse(&lowered.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&lowered.body).unwrap();
     assert!(body["params"].get("_meta").is_none());
 }
 
@@ -234,7 +234,7 @@ fn initialize_asks_for_a_revision_and_names_busbar() {
         Revision::R2025_11_25,
         "1.6.0",
     );
-    let body: Value = busbar_contract::json::parse(&init.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&init.body).unwrap();
     assert_eq!(body["method"], "initialize");
     assert_eq!(body["params"]["protocolVersion"], "2025-11-25");
     assert_eq!(body["params"]["clientInfo"]["version"], "1.6.0");
@@ -250,7 +250,7 @@ fn initialize_asks_for_a_revision_and_names_busbar() {
         Revision::R2025_11_25,
         Some("s"),
     );
-    let body: Value = busbar_contract::json::parse(&done.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&done.body).unwrap();
     assert!(body.get("id").is_none());
     assert_eq!(header(&done, crate::adapt::H_SESSION_ID), Some("s"));
 }
@@ -420,13 +420,13 @@ fn the_handshake_request_carries_its_id_and_the_notification_none() {
         Revision::R2025_11_25,
         "1.6.0",
     );
-    let body: Value = busbar_contract::json::parse(&init.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&init.body).unwrap();
     assert_eq!(body["jsonrpc"], "2.0");
     assert_eq!(body["method"], crate::adapt::METHOD_INITIALIZE);
     assert_eq!(body["id"], INITIALIZE_ID);
     let done =
         initialized_notification(&init, "https://up.example/rpc", Revision::R2025_11_25, None);
-    let body: Value = busbar_contract::json::parse(&done.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&done.body).unwrap();
     assert_eq!(body["jsonrpc"], "2.0");
     assert_eq!(body["method"], crate::adapt::METHOD_INITIALIZED);
     assert!(

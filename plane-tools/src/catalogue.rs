@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{JsonValueMutTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _, Value};
 use serde::Serialize;
 
 mod listing;
@@ -339,7 +339,7 @@ pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
     if let Some(obj) = value.as_object_mut() {
         obj.insert("resultType", RESULT_TYPE_COMPLETE);
     }
-    busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&value))
+    busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&value))
 }
 
 impl Catalogue {
@@ -381,7 +381,7 @@ impl Catalogue {
                             )
                             .and_then(|ui| {
                                 ui.map(|ui| {
-                                    busbar_contract::json::parse_value(ui.as_bytes()).map_err(
+                                    busbar_plugin_sdk::json::parse_value(ui.as_bytes()).map_err(
                                         |_| crate::cold::text("Invalid Apps tool metadata"),
                                     )
                                 })

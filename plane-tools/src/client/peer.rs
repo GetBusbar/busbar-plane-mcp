@@ -23,8 +23,8 @@ use crate::codec::CODE_METHOD_NOT_FOUND;
 use crate::ir::AskKind as ServerAsk;
 use crate::raw::Raw;
 use crate::tools_config::ServerRequestGrants;
-use busbar_contract::jsonrpc::{error_bytes, result_bytes};
 use busbar_contract::spans;
+use busbar_plugin_sdk::jsonrpc::{error_bytes, result_bytes};
 
 /// The code an authority ask busbar will not relay is refused with: a policy answer, not `-32601`.
 const ASK_REFUSED: i64 = -32001;

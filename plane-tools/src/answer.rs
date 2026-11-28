@@ -119,7 +119,7 @@ fn discover_visible(
 /// A successful answer whose result is already a typed shape carrying its own `resultType`: its
 /// members are declared in the byte order the DOM form sorted them in, so the bytes are the same.
 pub(crate) fn complete_typed(id: &impl Serialize, result: &impl Serialize) -> Vec<u8> {
-    busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(result))
+    busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(result))
 }
 
 /// Maximum wire bytes of a locally rendered successful reply, including its JSON-RPC envelope.
@@ -174,7 +174,7 @@ pub(crate) fn bounded_result(
         bytes: Vec::new(),
         limit,
     };
-    busbar_contract::json::to_writer(
+    busbar_plugin_sdk::json::to_writer(
         &mut output,
         &Envelope {
             id,

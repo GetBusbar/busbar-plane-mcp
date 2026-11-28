@@ -5,9 +5,9 @@
 //! serializes these semantic fields as RFC 7464 records, never relaying the envelope bytes.
 
 use crate::raw::Raw;
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane::tag;
-use busbar_plugin_abi::records::{Out, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::plane::tag;
+use busbar_plugin_sdk::records::{Out, Writer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -52,7 +52,7 @@ impl ResultBody {
 
 /// Raise the dialect answer at the upstream decoder boundary, before any client rendering.
 pub(crate) fn raise(body: &[u8]) -> Option<Answer> {
-    let mut answer = busbar_contract::json::parse::<Answer>(body).ok()?;
+    let mut answer = busbar_plugin_sdk::json::parse::<Answer>(body).ok()?;
     let result = answer.result.as_mut()?;
     result
         .fields
@@ -69,11 +69,11 @@ pub(crate) fn state(answer: Option<&Answer>, out: &mut Out<'_>) -> Result<(), Fa
     if answer.result.as_ref().is_some_and(ResultBody::unread) {
         out.put(tag::OUTPUT_UNREAD, &[])?;
     }
-    let mut document = busbar_contract::secure::SecureVec::default();
+    let mut document = busbar_plugin_sdk::secure::SecureVec::default();
     document
         .write_all(&[0x1e])
         .map_err(|_| Fail::unsupported())?;
-    busbar_contract::json::to_writer(&mut document, answer).map_err(|_| Fail::unsupported())?;
+    busbar_plugin_sdk::json::to_writer(&mut document, answer).map_err(|_| Fail::unsupported())?;
     document.write_all(b"\n").map_err(|_| Fail::unsupported())?;
     out.put(tag::OUTPUT, &document)?;
     Ok(())

@@ -47,7 +47,7 @@ use crate::tools_config::McpServerDefCfg;
 pub fn tool_digest(
     name: &str,
     description: &str,
-    input_schema: &busbar_contract::json::Value,
+    input_schema: &busbar_plugin_sdk::json::Value,
 ) -> String {
     let mut framed = Vec::new();
 
@@ -62,15 +62,15 @@ pub fn tool_digest(
 /// value or shape is.
 #[cfg(test)]
 #[must_use]
-pub fn canonical_json(value: &busbar_contract::json::Value) -> String {
+pub fn canonical_json(value: &busbar_plugin_sdk::json::Value) -> String {
     let mut out = String::new();
     write_canonical(value, &mut out);
     out
 }
 
 #[cfg(test)]
-fn write_canonical(value: &busbar_contract::json::Value, out: &mut String) {
-    use busbar_contract::json::{self, JsonContainerTrait as _};
+fn write_canonical(value: &busbar_plugin_sdk::json::Value, out: &mut String) {
+    use busbar_plugin_sdk::json::{self, JsonContainerTrait as _};
     if let Some(map) = value.as_object() {
         let mut sorted: Vec<_> = map.iter().collect();
         sorted.sort_by_key(|(a, _)| *a);

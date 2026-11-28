@@ -2,14 +2,14 @@
 //! Policy fixture for the real MCP subject. Only a policy match returns 451. An invalid
 //! view faults, and unread content must be rejected by core even when this policy abstains.
 
-use busbar_contract::json::{JsonValueTrait as _, Value};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::hook::{self, Hook};
-use busbar_plugin_abi::host::Host;
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Out, Records, Writer};
-use busbar_plugin_abi::types::Bytes;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::hook::{self, Hook};
+use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{tag, FactRec, FactTextRec, Out, Records, Writer};
+use busbar_plugin_sdk::types::Bytes;
 
 pub struct Witness;
 
@@ -41,7 +41,7 @@ fn blocked(document: &[u8]) -> Result<bool, Fail> {
     let mut reject = false;
     for entry in entries.split(|byte| *byte == 0x1e) {
         let entry = entry.strip_suffix(b"\n").ok_or_else(Fail::unsupported)?;
-        let doc: Value = busbar_contract::json::parse(entry).map_err(|_| Fail::unsupported())?;
+        let doc: Value = busbar_plugin_sdk::json::parse(entry).map_err(|_| Fail::unsupported())?;
         let result = &doc["result"];
         let part = &result["content"][0];
         reject |= [
@@ -110,4 +110,4 @@ impl Hook for Witness {
     }
 }
 
-busbar_plugin_abi::plugin!(Hook, Witness);
+busbar_plugin_sdk::plugin!(Hook, Witness);

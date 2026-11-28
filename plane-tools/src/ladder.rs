@@ -58,7 +58,7 @@ impl KeptCache {
         &self,
         w: &mut impl crate::tool_tasks::Ops,
         next: Option<&[u8]>,
-    ) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    ) -> Result<(), busbar_plugin_sdk::fail::Fail> {
         let key = &self.key;
         if let Some(bytes) = &self.previous {
             w.pred_equals(format_args!("{key}"), bytes)?;

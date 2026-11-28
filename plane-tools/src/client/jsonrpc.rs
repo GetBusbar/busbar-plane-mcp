@@ -462,7 +462,7 @@ pub const fn dispatch_request_id(round: u32) -> u64 {
 
 /// Parse an upstream response body AS THE ANSWER TO THE REQUEST `sent_id` NAMES. The envelope rules
 /// (the `jsonrpc` member, the `id` cases, exactly one of `result`/`error`) are
-/// [`busbar_contract::jsonrpc::read_response`]'s, read over the bytes.
+/// [`busbar_plugin_sdk::jsonrpc::read_response`]'s, read over the bytes.
 #[cfg(test)]
 pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome<'_> {
     parse_response_id(body, &sent_id)
@@ -479,7 +479,7 @@ pub(crate) enum Answer {
 }
 
 /// Read `body` as the JSON-RPC 2.0 response to the request whose id was `sent_id`, without
-/// building a tree: [`busbar_contract::jsonrpc::read_response`]'s judgement, its reasons in its
+/// building a tree: [`busbar_plugin_sdk::jsonrpc::read_response`]'s judgement, its reasons in its
 /// words. `Err` is the outcome of a body that is no answer.
 pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutcome<'static>> {
     use crate::cold::fmt;

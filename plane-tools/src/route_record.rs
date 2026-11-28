@@ -12,7 +12,7 @@
 //! This file is the same in every plane: it is the wire layout, not the plane's choices. The
 //! choices are the plane's route table.
 
-use busbar_plugin_abi::vocab::route1::{
+use busbar_plugin_sdk::vocab::route1::{
     RouteAdmissionRec, CALLERS_DISTINCT, CALLERS_SHARED, MONEY_NONE, MONEY_UNIT, SCOPE_NONE,
     SCOPE_WALK,
 };

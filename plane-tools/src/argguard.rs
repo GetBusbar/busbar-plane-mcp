@@ -5,10 +5,10 @@
 //! against the pinned input schema, asking the host's one destination judge (`dest.judge`)
 //! about every host they carry.
 
-#[cfg(test)]
-use busbar_contract::json::Value;
-use busbar_contract::json::{self};
 use busbar_contract::spans::Span;
+#[cfg(test)]
+use busbar_plugin_sdk::json::Value;
+use busbar_plugin_sdk::json::{self};
 
 use crate::checks::{elements, text_of};
 use crate::codec::wire_json::{
@@ -16,7 +16,7 @@ use crate::codec::wire_json::{
 };
 use crate::raw::Raw;
 use busbar_contract::net::{extract_normalized_host, url_host_to_ascii};
-use busbar_plugin_abi::plane;
+use busbar_plugin_sdk::plane;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 

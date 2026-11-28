@@ -14,7 +14,7 @@
 //! credential, the pin and the dial are core's on every one, the held GET's included. Pure: it reads what each exchange answered and
 //! says what is sent next, or which answer is the call's.
 
-use busbar_contract::json::{JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
 
 use crate::call::OutboundCall;
 use crate::client::compat;
@@ -312,7 +312,7 @@ impl Link {
                 // stated origin-relative, so it must be of the one form core sends (`origin_path_ok`); an address
                 // core would refuse is never posted to.
                 let origin = data.trim().starts_with('/');
-                if origin && !busbar_plugin_abi::plane::origin_path_ok(path.as_bytes()) {
+                if origin && !busbar_plugin_sdk::plane::origin_path_ok(path.as_bytes()) {
                     return self.end(LinkStep::Abandon);
                 }
                 self.address = path;

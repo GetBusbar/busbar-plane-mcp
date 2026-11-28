@@ -4,7 +4,7 @@
 //! The hook projection of a `tools/call`: one `user` turn whose text is the arguments as JSON, the size facts
 //! beside it, and a hook's REWRITE of that conversation read back as the call's arguments.
 
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 /// A projection with its conversation, for the assertions.
 struct Projected {
@@ -32,7 +32,7 @@ fn call(arguments: Value) -> Value {
 fn a_tool_call_is_one_user_turn_of_its_arguments() {
     let arguments = json!({ "path": "/tmp/café" });
     let projection = project(&crate::raw::Raw::of(&call(arguments.clone()))).expect("a tools/call");
-    let conversation: Value = busbar_contract::json::parse(&projection.conversation).unwrap();
+    let conversation: Value = busbar_plugin_sdk::json::parse(&projection.conversation).unwrap();
     assert_eq!(
         conversation,
         json!({ "messages": [ { "role": "user", "content": arguments.to_string() } ] })
@@ -48,7 +48,7 @@ fn a_tool_call_is_one_user_turn_of_its_arguments() {
 fn a_call_with_no_arguments_projects_the_empty_object() {
     let projection =
         project(&crate::raw::Raw::of(&json!({ "name": "files_read" }))).expect("a tools/call");
-    let conversation: Value = busbar_contract::json::parse(&projection.conversation).unwrap();
+    let conversation: Value = busbar_plugin_sdk::json::parse(&projection.conversation).unwrap();
     assert_eq!(conversation["messages"][0]["content"], "{}");
 }
 
@@ -60,7 +60,7 @@ fn projection_retains_the_exact_canonical_arguments() {
     .unwrap();
     let expected = r#"{"a":"quote \" [ ] { }","z":1e+02}"#;
     let projected = project(&params).unwrap();
-    let conversation: Value = busbar_contract::json::parse(&projected.conversation).unwrap();
+    let conversation: Value = busbar_plugin_sdk::json::parse(&projected.conversation).unwrap();
     assert_eq!(conversation["messages"][0]["content"], expected);
     assert_eq!(projected.total_chars, expected.chars().count() as u64);
 }
