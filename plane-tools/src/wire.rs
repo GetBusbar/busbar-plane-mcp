@@ -62,6 +62,20 @@ pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(
     Ok(())
 }
 
+/// A settled call's LEDGER rows (SDK rc.2): the request's total of `tool_calls` (one), of its `bytes` and of
+/// `per_request` (one), each a whole count in millionths, stated once the call settles. The
+/// expectation core reserves a budget against comes from the operator's config (the plane states no EXPECT).
+pub(crate) fn call_ledger(out: &mut impl Writer, bytes: u64) -> Result<(), Fail> {
+    for (thing, count) in [
+        (crate::describe::CLASS_TOOL_CALLS, 1u64),
+        ("bytes", bytes),
+        ("per_request", 1),
+    ] {
+        crate::ledger::put(out, thing, count)?;
+    }
+    Ok(())
+}
+
 /// One AUDIT row: action, then the resource it was done to.
 pub(crate) fn audit(
     out: &mut Out<'_>,
@@ -415,4 +429,25 @@ pub(crate) fn sight<'a>(
     }
     out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use busbar_plugin_sdk::records::{Records, Reply};
+
+    /// A settled call states three LEDGER rows, the whole count of each (no retired USAGE or EXPECT).
+    #[test]
+    fn a_settled_call_states_its_three_ledger_rows() {
+        let mut out = Reply::new();
+        super::call_ledger(&mut out, 42).expect("written");
+        let recs: Vec<_> = Records::new(out.as_bytes())
+            .collect::<Result<_, _>>()
+            .expect("framed");
+        assert!(recs.iter().all(|r| r.tag == crate::ledger::LEDGER));
+        let rows: Vec<_> = recs
+            .iter()
+            .map(|r| crate::ledger::row(r.body).expect("a LEDGER row"))
+            .collect();
+        assert_eq!(rows, [("tool_calls", 1), ("bytes", 42), ("per_request", 1)]);
+    }
 }

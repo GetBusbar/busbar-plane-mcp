@@ -345,13 +345,13 @@ fn the_endpoint_route_alone_serves_an_empty_walk() {
     assert_eq!(plane::tag::D_ROUTE_EMPTY_WALK, 0x01BA);
 }
 
-/// THE PLANE'S UNIT SET (GENERIC UNITS): every usage class it declares is a unit, priced, limited and
-/// budgeted under its own name with no further item. The set is exactly the three classes `usage` reports,
-/// each named once and well formed, `tool_calls` among them.
+/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): the plane declares the things a settled call
+/// counts as generic `D_LEDGER` items, each named once, price-required (flags 0), `tool_calls` among them; the
+/// retired plane classes (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8) are never stated.
 #[test]
 fn the_unit_set_is_the_declared_classes_and_holds_tool_calls() {
-    use crate::describe::USAGE_CLASSES;
-    let units: Vec<&str> = USAGE_CLASSES.to_vec();
+    use crate::describe::LEDGER_THINGS;
+    let units: Vec<&str> = LEDGER_THINGS.to_vec();
     assert_eq!(units, ["tool_calls", "bytes", "per_request"]);
     assert!(units.contains(&"tool_calls"));
     let unique: BTreeSet<&str> = units.iter().copied().collect();

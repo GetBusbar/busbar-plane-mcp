@@ -296,10 +296,10 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // D_REWRITE_KEY (SECURITY, PT2b F13G): a hook's REWRITE is read for its `messages` alone (`call::rewritten`);
     // core hands this plane no REWRITE carrying any other key.
     plane::rewrite_key(d, "messages");
-    // The generic ledger (SDK rc.2): every class is a price-required thing (fail closed: a lane whose rate card
-    // leaves one unpriced is refused at config apply); this plane states no price-optional thing.
-    for class in USAGE_CLASSES {
-        d.ledger(class, 0);
+    // The things a settled call counts (generic D_LEDGER, SDK rc.2): every one PRICE-REQUIRED (flags 0, fail
+    // closed: a lane whose rate card leaves one unpriced is refused at config apply).
+    for thing in LEDGER_THINGS {
+        d.ledger(thing, 0);
     }
     for route in ROUTES {
         // The route, its record and its class together: none can be mounted unadmitted or without a class.
@@ -331,14 +331,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
 }
 
-/// The class of one tool call: reported 1 when a request settles a call's answer (the expectation a budget reserves is the operator's).
+/// The thing of one tool call: one LEDGER row of 1 when a request settles a call's answer.
 pub(crate) const CLASS_TOOL_CALLS: &str = "tool_calls";
 
-/// The ledger things this plane states (D_LEDGER): one tool call, its bytes and the per-request fee, the three
-/// classes `usage` reports. Each is a unit in the one list, priced, limited and budgeted under its own name; no sum
-/// is declared. A request reports `tool_calls` only when it settles a call's answer; the expectation a budget
-/// reserves on a `tools/call` is the operator's (`expected_units: {tool_calls: 1}` in the plane block).
-pub(crate) const USAGE_CLASSES: [&str; 3] = [CLASS_TOOL_CALLS, "bytes", "per_request"];
+/// The things this plane counts (generic D_LEDGER): one tool call, its bytes and the per-request fee, the three
+/// rows `usage` states. Each is priced, limited and budgeted by core under its own name; no sum is declared and
+/// no expectation is stated (core takes a request's expected use from the operator's config).
+pub(crate) const LEDGER_THINGS: [&str; 3] = [CLASS_TOOL_CALLS, "bytes", "per_request"];
 
 /// `D_PROVIDER_PROTOCOL`: the one provider-entry `protocol` word this plane serves, the word a library entry it
 /// owns names.

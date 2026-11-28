@@ -288,6 +288,8 @@ mod codec;
 mod connect;
 /// What the plane declares at describe: routes, methods, error numbers (IF 8.6).
 mod describe;
+/// The sdk's generic ledger words and the `put` that states one row; the test row readers.
+mod ledger;
 // busbar:request-path
 #[cfg_attr(
     not(test),

@@ -11,7 +11,7 @@
 //!    is admitted (`call::admit_trusted`). A completed ask is redeemed once (`COMMIT` on the record), every
 //!    destination the argument guard extracts is judged (`JUDGE`), and only then `FORWARD` names the member.
 //! 3. `upstream` encodes exchange 0 for core's chosen attempt (HTTP), or attaches the member's channel (stdio);
-//!    `piece(FROM_UPSTREAM)` classifies the answer (`ATTEMPT`), settles it and relays it, reports `USAGE`.
+//!    `piece(FROM_UPSTREAM)` classifies the answer (`ATTEMPT`), settles it and relays it, states its LEDGER totals.
 //! 4. `demux` says which attachment of a member's channel an inbound message belongs to; `render` states a core
 //!    refusal as a JSON-RPC error.
 //! 5. A standalone child ask receives a correlated refusal on the outstanding call's attachment.
@@ -31,7 +31,7 @@ use busbar_plugin_sdk::plane::{
     self, tag, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq, RefusalRec,
     Target, UpNew,
 };
-use busbar_plugin_sdk::records::{commit, ledger, tag as generic, Out, Records, U32Rec, Writer};
+use busbar_plugin_sdk::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
 use busbar_plugin_sdk::types::{Bytes, Str};
 use busbar_plugin_sdk::Plane;
 
@@ -5692,13 +5692,10 @@ impl Mcp {
         })
     }
 
-    /// The call's billable facts: one call, its bytes and the per-request fee.
+    /// The call's ledger rows: one call, its bytes and the per-request fee (stated once, when the request settles
+    /// the call's answer).
     pub(crate) fn usage(&self, out: &mut Out<'_>, bytes: u64) -> Result<(), Fail> {
-        for (class, amount) in [("tool_calls", 1u64), ("bytes", bytes), ("per_request", 1)] {
-            // A LEDGER row: the total in millionths of a unit, a whole count ''x MICROS''.
-            out.put_ledger(class, amount.saturating_mul(ledger::MICROS))?;
-        }
-        Ok(())
+        wire::call_ledger(out, bytes)
     }
 }
 
