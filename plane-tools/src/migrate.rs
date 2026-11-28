@@ -1027,7 +1027,6 @@ mod check_open_tests {
             refused::R_VERSION
         );
     }
-
 }
 
 #[cfg(test)]
