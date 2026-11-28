@@ -9,8 +9,7 @@
 //! generation, trust hash), and a wrong or zero one must never stand in for it. The unit tests run without a host
 //! table and hash with `ring` (a dev-dependency), the reference the host's own digest is checked against.
 //!
-//! [`Sha256`] gathers its pieces and hashes them once (the one-shot form); a streaming host digest replaces the
-//! gathering when core offers one.
+//! [`Sha256`] is the host's digest stream: pieces are absorbed by the host as they arrive.
 
 use busbar_plugin_sdk::codec::hex_lower;
 
@@ -20,6 +19,11 @@ mod host {
     use std::sync::OnceLock;
 
     static HOST: OnceLock<&'static Host> = OnceLock::new();
+
+    /// The installed host table, if `open` has run.
+    pub(super) fn table() -> Option<&'static Host> {
+        HOST.get().copied()
+    }
 
     pub(super) fn install(h: &'static Host) {
         let _ = HOST.set(h);
@@ -74,27 +78,76 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_lower(&sha256(bytes))
 }
 
-/// A SHA-256 over pieces fed one after another: gathered, then hashed once.
-#[derive(Default)]
+/// A SHA-256 over pieces fed one after another: the host keeps the running digest (`HostExt::hash_stream`), each
+/// piece absorbed as it arrives, nothing gathered here. Like [`sha256`], a host that cannot digest fails the call.
+#[cfg(not(test))]
 pub(crate) struct Sha256 {
-    gathered: Vec<u8>,
+    stream: busbar_plugin_sdk::host::HashStream<'static>,
 }
 
+#[cfg(not(test))]
 impl Sha256 {
     /// An empty hash.
     #[must_use]
     pub(crate) fn new() -> Self {
-        Self::default()
+        use busbar_plugin_sdk::host::{Hash, HostExt};
+        let Some(h) = host::table() else {
+            panic!("the SHA-256 was asked for before the plane was opened");
+        };
+        match h.hash_stream(Hash::Sha256) {
+            Ok(stream) => Self { stream },
+            Err(_) => panic!("the host could not start a SHA-256"),
+        }
     }
 
     /// Add `bytes` to what is hashed.
     pub(crate) fn update(&mut self, bytes: &[u8]) {
-        self.gathered.extend_from_slice(bytes);
+        if self.stream.update(bytes).is_err() {
+            panic!("the host could not absorb into a SHA-256");
+        }
     }
 
     /// The digest of everything added.
     #[must_use]
     pub(crate) fn finish(self) -> [u8; 32] {
-        sha256(&self.gathered)
+        let mut digest = busbar_plugin_sdk::host::Digest::empty();
+        if self.stream.finish_into(&mut digest).is_err() {
+            panic!("the host could not finish a SHA-256");
+        }
+        let mut out = [0u8; 32];
+        for (to, from) in out.iter_mut().zip(digest.as_slice()) {
+            *to = *from;
+        }
+        out
+    }
+}
+
+/// A SHA-256 over pieces fed one after another (unit tests: the reference implementation).
+#[cfg(test)]
+pub(crate) struct Sha256 {
+    context: ring::digest::Context,
+}
+
+#[cfg(test)]
+impl Sha256 {
+    /// An empty hash.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            context: ring::digest::Context::new(&ring::digest::SHA256),
+        }
+    }
+
+    /// Add `bytes` to what is hashed.
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.context.update(bytes);
+    }
+
+    /// The digest of everything added.
+    #[must_use]
+    pub(crate) fn finish(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(self.context.finish().as_ref());
+        out
     }
 }
