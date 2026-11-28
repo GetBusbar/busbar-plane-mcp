@@ -8,7 +8,8 @@ use crate::raw::Raw;
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane::tag;
 use busbar_plugin_sdk::records::{Out, Writer};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 
@@ -22,14 +23,62 @@ pub(crate) struct Answer {
     error: Option<Raw>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 struct ResultBody {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<Vec<Raw>>,
     #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
     structured_content: Option<Raw>,
     #[serde(flatten)]
     fields: BTreeMap<String, Raw>,
+}
+
+/// Read as one map: `content` and `structuredContent` are the named members, every other member is kept as it
+/// came (a derived `flatten` buffers each unknown key and value through serde's content tree, which copies).
+impl<'de> Deserialize<'de> for ResultBody {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members;
+
+        impl<'de> Visitor<'de> for Members {
+            type Value = ResultBody;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a tool result object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ResultBody, A::Error> {
+                let mut content: Option<Option<Vec<Raw>>> = None;
+                let mut structured_content: Option<Option<Raw>> = None;
+                let mut fields = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "content" => {
+                            if content.is_some() {
+                                return Err(A::Error::duplicate_field("content"));
+                            }
+                            content = Some(map.next_value()?);
+                        }
+                        "structuredContent" => {
+                            if structured_content.is_some() {
+                                return Err(A::Error::duplicate_field("structuredContent"));
+                            }
+                            structured_content = Some(map.next_value()?);
+                        }
+                        _ => {
+                            fields.insert(key, map.next_value()?);
+                        }
+                    }
+                }
+                Ok(ResultBody {
+                    content: content.flatten(),
+                    structured_content: structured_content.flatten(),
+                    fields,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Members)
+    }
 }
 
 impl ResultBody {
