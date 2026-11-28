@@ -9,7 +9,7 @@
 
 use busbar_plugin_sdk::spans;
 
-use super::jsonrpc::OutboundRequest;
+use super::jsonrpc::{OutboundRequest, Template};
 use crate::codec::wire_json::{at, int, is_object, member, raw_of, text, valid};
 use crate::codec::{
     CODE_HEADER_MISMATCH, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST, CODE_METHOD_NOT_FOUND,
@@ -156,12 +156,12 @@ pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
 /// carries. `client_version` is the caller's own version string.
 pub fn initialize_request(
     out: &mut OutboundRequest,
-    template: &OutboundRequest,
+    template: &impl Template,
     url: &str,
     asked: Revision,
     client_version: &str,
 ) -> Result<(), crate::ir::Error> {
-    let body = &template.body;
+    let body = template.body();
     let capabilities = valid(body)
         .then(|| {
             at(
@@ -189,7 +189,7 @@ pub fn initialize_request(
 /// `notifications/initialized`, completing the opening of `revision`'s session.
 pub fn initialized_notification(
     out: &mut OutboundRequest,
-    template: &OutboundRequest,
+    template: &impl Template,
     url: &str,
     revision: Revision,
     session: Option<&str>,
@@ -220,13 +220,13 @@ pub fn offered_revision(body: &[u8]) -> Option<Revision> {
 /// own next id: a session revision forbids reusing one).
 pub fn lower_request(
     out: &mut OutboundRequest,
-    req: &OutboundRequest,
+    req: &impl Template,
     url: &str,
     revision: Revision,
     session: Option<&str>,
     id: Option<u64>,
 ) -> Result<(), crate::ir::Error> {
-    let body = match crate::registry::read_request(Revision::R2026_07_28, &req.body) {
+    let body = match crate::registry::read_request(Revision::R2026_07_28, req.body()) {
         Ok(request) => {
             let mut bytes = Vec::new();
             crate::registry::write_request(revision, &request, id, &mut bytes)?;
@@ -234,13 +234,13 @@ pub fn lower_request(
         }
         // Preserve the facade's historical handling of non-request documents.
         Err(crate::ir::Error("request" | "method"))
-            if crate::ir::Json::read(&req.body)
+            if crate::ir::Json::read(req.body())
                 .ok()
                 .and_then(|v| v.member("method"))
                 .and_then(crate::ir::Json::text)
                 .is_none() =>
         {
-            raw_of(&req.body).unwrap_or_default()
+            raw_of(req.body()).unwrap_or_default()
         }
         Err(error) => return Err(error),
     };
@@ -261,7 +261,7 @@ pub(crate) fn lowering_refusal(body: &[u8], error: crate::ir::Error) -> Vec<u8> 
 /// the version and session headers `revision` and `session` call for.
 pub(crate) fn session_envelope(
     out: &mut OutboundRequest,
-    template: &OutboundRequest,
+    template: &impl Template,
     url: &str,
     body: Vec<u8>,
     revision: Option<Revision>,
@@ -271,7 +271,7 @@ pub(crate) fn session_envelope(
     out.url.push_str(url);
     out.body = body;
     out.headers.clear();
-    for (name, value) in &template.headers {
+    for (name, value) in template.rows() {
         if name != H_PROTOCOL_VERSION
             && name != H_MCP_METHOD
             && name != H_MCP_NAME

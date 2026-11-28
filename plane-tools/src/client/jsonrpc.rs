@@ -34,13 +34,6 @@ pub struct Headers {
 }
 
 impl Headers {
-    /// Header rows holding `rows`.
-    #[must_use]
-    pub fn from_rows(rows: Vec<(String, String)>) -> Self {
-        let live = rows.len();
-        Self { rows, live }
-    }
-
     /// The rows, moved out.
     #[must_use]
     pub fn into_rows(mut self) -> Vec<(String, String)> {
@@ -142,6 +135,28 @@ impl<'a> IntoIterator for &'a Headers {
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+/// What a lowering reads from the request it re-envelopes: its head rows and its body, borrowed
+/// from an [`OutboundRequest`] or from the call as built (never copied into a request first).
+pub trait Template {
+    /// The head rows, in order.
+    fn rows(&self) -> &[(String, String)];
+    /// The body.
+    fn body(&self) -> &[u8];
+}
+
+impl Template for OutboundRequest {
+    fn rows(&self) -> &[(String, String)] {
+        self.headers
+            .rows
+            .get(..self.headers.live)
+            .unwrap_or_default()
+    }
+
+    fn body(&self) -> &[u8] {
+        &self.body
     }
 }
 

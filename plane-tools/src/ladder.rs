@@ -245,14 +245,6 @@ pub(crate) fn listed(status: u32, raw: &[u8], sse: bool) -> bool {
         .is_some_and(|tools| tools.bytes().starts_with(b"["))
 }
 
-fn request_of(call: &OutboundCall) -> OutboundRequest {
-    OutboundRequest {
-        url: call.target.clone().into_owned(),
-        headers: crate::client::jsonrpc::Headers::from_rows(call.fields.clone()),
-        body: call.body.clone(),
-    }
-}
-
 fn call_of(verb: &'static str, request: OutboundRequest) -> OutboundCall {
     OutboundCall {
         verb,
@@ -284,7 +276,7 @@ pub(crate) fn in_session(
     let mut lowered = OutboundRequest::default();
     compat::lower_request(
         &mut lowered,
-        &request_of(call),
+        call,
         &call.target,
         revision,
         Some(session),
@@ -302,7 +294,7 @@ impl Ladder {
         let mut request = OutboundRequest::default();
         compat::initialize_request(
             &mut request,
-            &request_of(&template),
+            &template,
             &template.target,
             ASKED,
             CLIENT_VERSION,
@@ -390,10 +382,13 @@ impl Ladder {
 
     /// The operation following a verification also uses the confirmed revision when no ID was issued.
     pub(crate) fn lower_idless(&self, call: &OutboundCall) -> Option<OutboundCall> {
-        if self.rung != Rung::Calling || self.revision.is_none() || self.session.is_some() {
+        if self.rung != Rung::Calling || self.session.is_some() {
             return None;
         }
-        Some(call_of("POST", self.lower(request_of(call)).ok()?))
+        let revision = self.revision?;
+        let mut lowered = OutboundRequest::default();
+        compat::lower_request(&mut lowered, call, &call.target, revision, None, None).ok()?;
+        Some(call_of("POST", lowered))
     }
 
     /// A further page of this operation, carried in the session already negotiated for it.
@@ -454,7 +449,7 @@ impl Ladder {
         let mut request = OutboundRequest::default();
         if let Err(error) = compat::initialized_notification(
             &mut request,
-            &request_of(&self.template),
+            &self.template,
             &self.template.target,
             revision,
             self.session.as_deref(),
@@ -493,7 +488,7 @@ impl Ladder {
         let mut request = OutboundRequest::default();
         if let Err(error) = compat::lower_request(
             &mut request,
-            &request_of(&self.template),
+            &self.template,
             &self.template.target,
             revision,
             self.session.as_deref(),
@@ -528,7 +523,7 @@ impl Ladder {
             let mut request = OutboundRequest::default();
             if let Err(error) = compat::initialize_request(
                 &mut request,
-                &request_of(&self.template),
+                &self.template,
                 &self.template.target,
                 ASKED,
                 CLIENT_VERSION,
@@ -560,7 +555,7 @@ impl Ladder {
         let mut request = OutboundRequest::default();
         compat::session_envelope(
             &mut request,
-            &request_of(&self.template),
+            &self.template,
             &self.template.target,
             Vec::new(),
             Some(revision),

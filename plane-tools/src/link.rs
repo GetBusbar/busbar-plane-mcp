@@ -108,14 +108,6 @@ pub(crate) struct Link {
     origin: bool,
 }
 
-fn request_of(call: &OutboundCall) -> OutboundRequest {
-    OutboundRequest {
-        url: call.target.clone().into_owned(),
-        headers: crate::client::jsonrpc::Headers::from_rows(call.fields.clone()),
-        body: call.body.clone(),
-    }
-}
-
 /// One POST of the link on `exchange`: `origin` = its target is a path on the member's origin (see
 /// [`Link::origin_relative`]).
 fn post(exchange: u32, request: OutboundRequest, origin: bool) -> Exchange {
@@ -151,7 +143,7 @@ pub(crate) fn open_request(template: &OutboundCall) -> Exchange {
     let mut lowered = OutboundRequest::default();
     compat::session_envelope(
         &mut lowered,
-        &request_of(template),
+        template,
         &template.target,
         Vec::new(),
         Some(Revision::R2024_11_05),
@@ -228,7 +220,7 @@ impl Link {
         let mut request = OutboundRequest::default();
         compat::lower_request(
             &mut request,
-            &request_of(call),
+            call,
             &self.address,
             Revision::R2024_11_05,
             None,
@@ -331,7 +323,7 @@ impl Link {
                 let mut request = OutboundRequest::default();
                 if let Err(error) = compat::initialize_request(
                     &mut request,
-                    &request_of(&self.template),
+                    &self.template,
                     &self.address,
                     Revision::R2024_11_05,
                     ladder::CLIENT_VERSION,
@@ -351,7 +343,7 @@ impl Link {
                         let mut request = OutboundRequest::default();
                         if let Err(error) = compat::initialized_notification(
                             &mut request,
-                            &request_of(&self.template),
+                            &self.template,
                             &self.address,
                             Revision::R2024_11_05,
                             None,
@@ -443,7 +435,7 @@ impl Link {
             let mut request = OutboundRequest::default();
             if let Err(error) = compat::lower_request(
                 &mut request,
-                &request_of(&self.template),
+                &self.template,
                 &self.address,
                 Revision::R2024_11_05,
                 None,

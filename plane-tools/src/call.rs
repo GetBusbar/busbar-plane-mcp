@@ -1115,6 +1115,16 @@ pub struct OutboundCall {
     pub body: Vec<u8>,
 }
 
+impl crate::client::jsonrpc::Template for OutboundCall {
+    fn rows(&self) -> &[(String, String)] {
+        &self.fields
+    }
+
+    fn body(&self) -> &[u8] {
+        &self.body
+    }
+}
+
 impl OutboundCall {
     /// Rebind a locally generated HTTP operation before it enters an upstream session.
     /// Edit only the two correlation fields so application-owned bytes keep their spelling.
