@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::Value;
+#[cfg(test)]
+use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
 #[cfg(test)]
 use serde::Serialize;
 
@@ -20,8 +22,7 @@ use crate::statement::{SCOPE, SCOPE_TOOL};
 
 #[cfg(test)]
 use crate::revision::Revision;
-use crate::sanitize::normalise;
-use crate::tools_config::{namespaced, AskRoundCfg, PromptMessageCfg, TaskSupport, ToolsCfg};
+use crate::tools_config::{AskRoundCfg, PromptMessageCfg, TaskSupport, ToolsCfg};
 #[cfg(test)]
 use listing::ListedValue as _;
 
@@ -34,10 +35,10 @@ pub const CACHE_TTL_MS: i64 = 0;
 /// One listed tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEntry {
-    list_hash: u64,
+    pub(crate) list_hash: u64,
     pub(crate) listed_ui: Result<Option<Value>, String>,
-    model_visible: bool,
-    app_visible: bool,
+    pub(crate) model_visible: bool,
+    pub(crate) app_visible: bool,
     pub(crate) meta: Option<Value>,
     /// The registered server id (shared: a call line copies the count, not the text).
     pub server: std::sync::Arc<str>,
@@ -47,14 +48,14 @@ pub struct ToolEntry {
     pub namespaced: std::sync::Arc<str>,
     /// The approved schema hash; a blank one is none.
     pub schema_hash: Option<String>,
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     /// Set once, when the catalogue is built: the argument guard's plan ([`Self::schema_plan`])
     /// is derived from it for the generation.
     pub(crate) input_schema: Option<Value>,
     /// The configured bytes retained by the v1 parked-task binding and parameter annotations.
     pub(crate) input_raw: Option<crate::raw::Raw>,
     /// The guard's bytes when the configured schema omitted its root type.
-    normalized_input_raw: Option<crate::raw::Raw>,
+    pub(crate) normalized_input_raw: Option<crate::raw::Raw>,
     pub(crate) output_schema: Option<Value>,
     /// The argument guard's plan of the input schema, built on the tool's first call and shared
     /// by every copy of the entry for its generation.
@@ -198,7 +199,7 @@ const UNDECLARED_SCHEMA: &[u8] = br#"{"type":"object"}"#;
 /// One listed prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptEntry {
-    list_hash: u64,
+    pub(crate) list_hash: u64,
     /// The registered server id.
     pub server: String,
     /// The prompt's name as the operator wrote it.
@@ -215,15 +216,15 @@ pub struct PromptEntry {
 /// One listed resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceEntry {
-    list_hash: u64,
+    pub(crate) list_hash: u64,
     /// The registered server id.
     pub server: String,
     /// The resource's own uri, which is what a caller reads it by.
     pub uri: String,
     /// `{server}_{uri}`: the grant value.
     pub namespaced: String,
-    name: Option<String>,
-    description: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
     pub(crate) mime_type: Option<String>,
     pub(crate) text: Option<String>,
     pub(crate) blob: Option<String>,
@@ -232,15 +233,15 @@ pub struct ResourceEntry {
 /// One listed resource template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceTemplateEntry {
-    list_hash: u64,
+    pub(crate) list_hash: u64,
     /// The registered server id.
     pub server: String,
     /// The template as the operator wrote it.
     pub uri_template: String,
     /// `{server}_{uri_template}`: the grant value.
     pub namespaced: String,
-    name: Option<String>,
-    description: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
     pub(crate) mime_type: Option<String>,
     pub(crate) text: Option<String>,
 }
@@ -248,13 +249,13 @@ pub struct ResourceTemplateEntry {
 /// ONE GENERATION'S CATALOGUE. Built whole from one section and never changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalogue {
-    generation: u64,
-    servers: Vec<String>,
+    pub(crate) generation: u64,
+    pub(crate) servers: Vec<String>,
     /// Each entry is shared: a call admitted on a tool holds the entry, never a copy of its schemas.
-    tools: BTreeMap<String, std::sync::Arc<ToolEntry>>,
-    prompts: BTreeMap<String, PromptEntry>,
-    resources: BTreeMap<String, ResourceEntry>,
-    resource_templates: BTreeMap<String, ResourceTemplateEntry>,
+    pub(crate) tools: BTreeMap<String, std::sync::Arc<ToolEntry>>,
+    pub(crate) prompts: BTreeMap<String, PromptEntry>,
+    pub(crate) resources: BTreeMap<String, ResourceEntry>,
+    pub(crate) resource_templates: BTreeMap<String, ResourceTemplateEntry>,
 }
 
 /// Which approval an address names, after the caller's grants narrowed the field.
@@ -348,32 +349,6 @@ pub fn match_uri_template<'a>(
     matching(template, uri, 0, &mut 100_000)
 }
 
-/// Materialize the facade's ordered maps once per generation. Otherwise its serializer
-/// sorts the keys of each borrowed DOM object into a temporary vector on every listing.
-fn ordered(value: &Value) -> Value {
-    fn prepare(value: &mut Value) {
-        if let Some(map) = value.as_object_mut() {
-            for (_, child) in map.iter_mut() {
-                prepare(child);
-            }
-        } else if let Some(array) = value.as_array_mut() {
-            for child in array.iter_mut() {
-                prepare(child);
-            }
-        }
-    }
-    let mut value = value.clone();
-    prepare(&mut value);
-    value
-}
-
-/// A blank hash is no hash.
-fn approved_hash(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_string)
-}
-
 /// Both grants a capability needs: the server first, then the capability.
 pub(crate) fn granted(admit: &impl Fn(&str, &str) -> bool, server: &str, namespaced: &str) -> bool {
     admit(SCOPE, server) && admit(SCOPE_TOOL, namespaced)
@@ -405,121 +380,7 @@ impl Catalogue {
     /// BUILD one generation's catalogue from the section it was published over.
     #[must_use]
     pub fn build(generation: u64, cfg: &ToolsCfg) -> Self {
-        let mut catalogue = Catalogue {
-            generation,
-            servers: cfg.servers.keys().cloned().collect(),
-            tools: BTreeMap::new(),
-            prompts: BTreeMap::new(),
-            resources: BTreeMap::new(),
-            resource_templates: BTreeMap::new(),
-        };
-        for (id, def) in &cfg.servers {
-            for (tool, allow) in &def.tools_allow {
-                let published = allow
-                    .publish_as
-                    .clone()
-                    .unwrap_or_else(|| namespaced(id, tool));
-                // Approval hashes use the configured definition. Only the published and guarded
-                // schema gains the object type implicit in MCP tool arguments.
-                let mut input_schema = allow.input_schema.as_ref().map(ordered);
-                let normalized_input_raw = input_schema.as_mut().and_then(|schema| {
-                    if schema.get("type").is_some() {
-                        return None;
-                    }
-                    schema.as_object_mut()?.insert("type", "object");
-                    Some(crate::raw::Raw::of(schema))
-                });
-                catalogue.tools.insert(
-                    published.clone(),
-                    std::sync::Arc::new(ToolEntry {
-                        list_hash: 0,
-                        listed_ui: if def.apps.enabled {
-                            crate::apps::tool_meta(
-                                allow.meta.as_ref(),
-                                def.apps.allow_legacy_resource_meta,
-                            )
-                            .and_then(|ui| {
-                                ui.map(|ui| {
-                                    busbar_plugin_sdk::json::parse_value(ui.as_bytes()).map_err(
-                                        |_| crate::cold::text("Invalid Apps tool metadata"),
-                                    )
-                                })
-                                .transpose()
-                            })
-                        } else {
-                            Ok(None)
-                        },
-                        model_visible: crate::apps::model_visible(allow.meta.as_ref(), true),
-                        app_visible: crate::apps::app_visible(allow.meta.as_ref()),
-                        meta: allow.meta.as_ref().map(ordered),
-                        server: std::sync::Arc::from(id.as_str()),
-                        tool: std::sync::Arc::from(tool.as_str()),
-                        namespaced: std::sync::Arc::from(published),
-                        schema_hash: approved_hash(allow.schema_hash.as_deref()),
-                        description: allow.description.as_deref().map(normalise),
-                        input_raw: allow.input_schema.as_ref().map(crate::raw::Raw::of),
-                        normalized_input_raw,
-                        input_schema,
-                        output_schema: allow.output_schema.as_ref().map(ordered),
-                        ask_caller: allow.ask_caller.clone(),
-                        task_support: allow.task_support,
-                        task_ask_caller: allow.task_ask_caller.clone(),
-                        plan: PlanCell::default(),
-                    }),
-                );
-            }
-            for (name, allow) in &def.prompts_allow {
-                let key = namespaced(id, name);
-                catalogue.prompts.insert(
-                    key.clone(),
-                    PromptEntry {
-                        list_hash: 0,
-                        server: id.clone(),
-                        name: name.clone(),
-                        namespaced: key,
-                        description: allow.description.as_deref().map(normalise),
-                        template: allow.template.clone(),
-                        messages: allow.messages.clone(),
-                        ask_caller: allow.ask_caller.clone(),
-                    },
-                );
-            }
-            for (uri, allow) in &def.resources_allow {
-                let key = namespaced(id, uri);
-                catalogue.resources.insert(
-                    key.clone(),
-                    ResourceEntry {
-                        list_hash: 0,
-                        server: id.clone(),
-                        uri: uri.clone(),
-                        namespaced: key,
-                        name: Some(normalise(allow.name.as_deref().unwrap_or(uri))),
-                        description: allow.description.as_deref().map(normalise),
-                        mime_type: allow.mime_type.clone(),
-                        text: allow.text.as_deref().map(normalise),
-                        blob: allow.blob.clone(),
-                    },
-                );
-            }
-            for (template, allow) in &def.resource_templates_allow {
-                let key = namespaced(id, template);
-                catalogue.resource_templates.insert(
-                    key.clone(),
-                    ResourceTemplateEntry {
-                        list_hash: 0,
-                        server: id.clone(),
-                        uri_template: template.clone(),
-                        namespaced: key,
-                        name: Some(normalise(allow.name.as_deref().unwrap_or(template))),
-                        description: allow.description.as_deref().map(normalise),
-                        mime_type: allow.mime_type.clone(),
-                        text: allow.text.clone(),
-                    },
-                );
-            }
-        }
-        catalogue.hash_list_entries();
-        catalogue
+        crate::cold::catalogue(generation, cfg)
     }
 
     /// The generation this catalogue was built for.

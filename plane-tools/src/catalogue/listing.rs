@@ -133,7 +133,7 @@ impl Catalogue {
         )
     }
 
-    pub(super) fn hash_list_entries(&mut self) {
+    pub(crate) fn hash_list_entries(&mut self) {
         // All entries belong exclusively to the catalogue being built.
         for tool in self.tools.values_mut().filter_map(std::sync::Arc::get_mut) {
             tool.list_hash = fingerprint(&tool.listed(Revision::R2026_07_28));
