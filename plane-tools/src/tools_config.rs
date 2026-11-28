@@ -149,7 +149,7 @@ pub struct McpTlsCfg {
     pub trust: Option<String>,
     /// busbar's client certificate (PEM chain and key, one secret reference; core's
     /// `tls.client_identity`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_reference")]
     pub client_identity: Option<Value>,
 }
 
@@ -165,7 +165,9 @@ impl McpTlsCfg {
     pub fn presents_identity(&self) -> bool {
         // Core's generic secret pass walks this subtree and resolves every reference position; the plane keeps it
         // verbatim and never reads the reference's shape. Present = configured.
-        self.client_identity.is_some()
+        self.client_identity
+            .as_ref()
+            .is_some_and(|reference| !is_none_reference(reference))
     }
 }
 
@@ -603,7 +605,40 @@ pub enum ChildEnvValue {
     Plain(String),
     /// A secret reference (`{ env: K }` / `{ file: P }`): an opaque subtree kept verbatim. Core's generic secret pass
     /// resolves every reference position in the plugin's settings; the plane never matches on its shape.
-    Secret(Value),
+    Secret(#[serde(deserialize_with = "reference")] Value),
+}
+
+/// A secret reference is an object or a string; a number, a bool or an array is no reference.
+fn reference<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    use serde::de::Error as _;
+    let value = <Value as serde::Deserialize>::deserialize(d)?;
+    if value.is_object() || value.is_str() {
+        Ok(value)
+    } else {
+        Err(D::Error::custom(
+            "a secret reference is an object or a string",
+        ))
+    }
+}
+
+/// [`reference`] where the key may be absent or null.
+fn optional_reference<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    use serde::de::Error as _;
+    let value = <Option<Value> as serde::Deserialize>::deserialize(d)?;
+    match value {
+        Some(v) if !(v.is_null() || v.is_object() || v.is_str()) => Err(D::Error::custom(
+            "a secret reference is an object or a string",
+        )),
+        other => Ok(other),
+    }
+}
+
+/// Whether a reference names no secret at all (null, `"none"`, `{ module: none }`): the old `SecretRef::None`.
+/// Nothing else of the reference is read; core's secret pass owns the rest.
+fn is_none_reference(reference: &Value) -> bool {
+    reference.is_null()
+        || reference.as_str() == Some("none")
+        || reference.get("module").and_then(|m| m.as_str()) == Some("none")
 }
 
 /// `Debug` by hand: a literal has no bytes to show; a reference names where the value lives.
@@ -655,6 +690,40 @@ pub struct ToolsCfg {
 }
 
 impl ToolsCfg {
+    /// The Apps approval digests: every approved tool whose metadata carries UI must hold the versioned definition and
+    /// metadata digest. This hashes, so it is NOT part of `read` or the offline check (core runs CHECK on a host that
+    /// denies crypto, often before open); `open` runs it after the host table is installed.
+    ///
+    /// # Errors
+    /// The first approval whose digest is not the versioned one, in the plane's own words.
+    pub fn validate_apps_digests(&self) -> Result<(), String> {
+        for (name, def) in &self.servers {
+            let at = format!("`tools.{name}`");
+            for (tool, allow) in &def.tools_allow {
+                if crate::apps::tool_meta(allow.meta.as_ref(), def.apps.allow_legacy_resource_meta)?
+                    .is_none()
+                {
+                    continue;
+                }
+                let expected = crate::apps::digest(
+                    tool,
+                    allow.description.as_deref().unwrap_or(""),
+                    allow.input_schema.as_ref().unwrap_or(&json!({})),
+                    allow.meta.as_ref(),
+                    def.apps.allow_legacy_resource_meta,
+                )?;
+                if allow
+                    .schema_hash
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty() && h.trim() != expected)
+                {
+                    return Err(format!("{at}: Apps approval requires the versioned definition and metadata digest {expected}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The effective upstream-credential mode for one server (SCALAR ⇒ OVERRIDE).
     pub fn effective_upstream_credentials(&self, server: &str) -> Option<UpstreamCreds> {
         self.servers
@@ -1150,20 +1219,6 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
         {
             if !def.apps.enabled {
                 return Err(format!("{at}: UI metadata requires apps.enabled"));
-            }
-            let expected = crate::apps::digest(
-                tool,
-                allow.description.as_deref().unwrap_or(""),
-                allow.input_schema.as_ref().unwrap_or(&json!({})),
-                allow.meta.as_ref(),
-                def.apps.allow_legacy_resource_meta,
-            )?;
-            if allow
-                .schema_hash
-                .as_deref()
-                .is_some_and(|h| !h.trim().is_empty() && h.trim() != expected)
-            {
-                return Err(format!("{at}: Apps approval requires the versioned definition and metadata digest {expected}"));
             }
             if let Some(uri) = crate::apps::resource_uri(&ui) {
                 if !def.apps.resources.contains_key(&*uri) {

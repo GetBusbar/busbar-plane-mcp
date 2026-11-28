@@ -5,9 +5,13 @@
 //!
 //! The host table is one process-wide static handed to `open` (`&'static Host`); `open` installs it here, so the
 //! digest helpers deep in the catalogue, trust and ask code take no host argument. A host that cannot digest fails
-//! the call it is in (a panic the entry guard turns into FAILED): a digest is a binding (ask state, catalogue
+//! closed as a fault: the panic is caught by the entry guard and answered Status::FAULT (FaultReason::Panic), charged
+//! to the instance, not a FAILED answer of the call. A digest is a binding (ask state, catalogue
 //! generation, trust hash), and a wrong or zero one must never stand in for it. The unit tests run without a host
 //! table and hash with `ring` (a dev-dependency), the reference the host's own digest is checked against.
+//!
+//! CHECK (`Open::check`, `check_settled`, `migrate::settle`) never digests: core runs it on a host that denies crypto, often
+//! before `open`, so every hash lives on the open path and later (`ToolsCfg::validate_apps_digests` is called by `open`).
 //!
 //! [`Sha256`] is the host's digest stream: pieces are absorbed by the host as they arrive.
 
@@ -66,6 +70,7 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 #[must_use]
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
+    counted();
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
     let mut out = [0u8; 32];
     out.copy_from_slice(digest.as_ref());
@@ -133,6 +138,7 @@ impl Sha256 {
     /// An empty hash.
     #[must_use]
     pub(crate) fn new() -> Self {
+        counted();
         Self {
             context: ring::digest::Context::new(&ring::digest::SHA256),
         }
@@ -150,4 +156,20 @@ impl Sha256 {
         out.copy_from_slice(self.context.finish().as_ref());
         out
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn counted() {
+    CALLS.with(|c| c.set(c.get() + 1));
+}
+
+/// How many digests this thread has asked for (unit tests: proves a path hashes, or does not).
+#[cfg(test)]
+pub(crate) fn calls() -> usize {
+    CALLS.with(std::cell::Cell::get)
 }

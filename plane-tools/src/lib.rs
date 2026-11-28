@@ -863,6 +863,10 @@ impl Open for Mcp {
         digest::install(h);
         let (settled, generation) =
             config.with(|bag| migrate::settle(bag).map(|s| (s, generation_of(bag))))?;
+        // The Apps approval digests hash, so they are judged here (the host table is installed), never in CHECK.
+        settled.section.validate_apps_digests().map_err(|text| {
+            Fail::refused_because(busbar_plugin_sdk::fail::refused::R_CONFIG, text)
+        })?;
         let catalogue = catalogue::Catalogue::build(generation, &settled.section);
         let converted = settled.config.map(|config| Converted { config });
         let freshness = settled

@@ -294,7 +294,10 @@ fn scalar_ui_with_legacy_alias_is_refused_without_indexing_it() {
 fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy() {
     fn plane(cfg: &Value) -> Result<crate::tools_config::ToolsCfg, String> {
         let text = busbar_plugin_sdk::json::to_vec(cfg).map_err(|e| e.to_string())?;
-        crate::tools_config::ToolsCfg::read(&text)
+        let read = crate::tools_config::ToolsCfg::read(&text)?;
+        // The digest comparison hashes, so it is `open`'s, not CHECK's.
+        read.validate_apps_digests()?;
+        Ok(read)
     }
     let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
     // Existing approvals cover the original properties-only spelling.
@@ -806,4 +809,35 @@ fn the_byte_judges_answer_as_the_tree_judges_did() {
             );
         }
     }
+}
+
+/// CHECK never hashes: core runs it on a host that denies crypto, often before `open` has installed one. A valid
+/// Apps configuration settles (the check's whole judgement) without a single digest; the digest comparison is
+/// `validate_apps_digests`, run by `open`, and it does hash (the counter would catch the old `read` doing it).
+#[test]
+fn check_and_settle_never_digest_and_the_apps_digest_is_open_only() {
+    let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
+    let schema = json!({"properties":{"path":{"type":"string"}}});
+    let hash = digest("refresh", "", &schema, Some(&meta), false).unwrap();
+    let bag = json!({"format": 2, "servers": {"s": {
+        "core_upstream": true, "pin":{"mechanism":"unpinned"}, "upstream_credentials":"connection",
+        "apps":{"enabled":true,"resources":{ORIGINAL:{"ui":{}}}},
+        "tools_allow":{"refresh":{"schema_hash":hash,"input_schema":schema,"meta":meta}}
+    }}});
+    let text = busbar_plugin_sdk::json::to_vec(&bag).unwrap();
+    let before = crate::digest::calls();
+    let settled = crate::migrate::settle(&text).expect("a valid Apps configuration settles");
+    assert_eq!(
+        crate::digest::calls(),
+        before,
+        "CHECK (settle) must not hash: it runs on a crypto-denied host, often before open"
+    );
+    settled
+        .section
+        .validate_apps_digests()
+        .expect("the approved digest matches");
+    assert!(
+        crate::digest::calls() > before,
+        "the Apps digest comparison is open's, and it hashes"
+    );
 }
