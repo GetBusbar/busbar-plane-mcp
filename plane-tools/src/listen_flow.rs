@@ -70,11 +70,15 @@ pub(crate) struct LineWatch {
 }
 
 /// One frame of the stream: a `message` event.
-pub(crate) fn sse(frame: &impl serde::Serialize) -> Vec<u8> {
-    let mut out = b"event: message\ndata: ".to_vec();
-    out.extend_from_slice(&crate::codec::json(frame));
-    out.extend_from_slice(b"\n\n");
-    out
+pub(crate) fn sse(buf: &mut Vec<u8>, frame: &impl serde::Serialize) {
+    const HEAD: &[u8] = b"event: message\ndata: ";
+    buf.clear();
+    buf.extend_from_slice(HEAD);
+    // A frame with no JSON form is an empty payload, as `codec::json` makes it.
+    if busbar_plugin_sdk::json::to_writer(&mut *buf, frame).is_err() {
+        buf.truncate(HEAD.len());
+    }
+    buf.extend_from_slice(b"\n\n");
 }
 
 /// Whether the trust book's verdict on a tool, as `trusted` holds it, hides the tool from a listing.
@@ -159,7 +163,8 @@ impl Mcp {
         };
         // On HTTP the session is the subscription: its response is the stream, its keys the uris it watches.
         wire::respond_stream(out)?;
-        wire::body(out, &sse(&acknowledgement))?;
+        sse(&mut s.scratch, &acknowledgement);
+        wire::body(out, &s.scratch)?;
         s.responded = true;
         let ttl_s = MAX_LIFETIME_NS / 1_000_000_000 + 5;
         let mut watched: BTreeMap<String, String> = BTreeMap::new();
@@ -253,14 +258,16 @@ impl Mcp {
         match step {
             Step::Frames => {
                 for frame in l.listen.frames() {
-                    wire::body(out, &sse(frame))?;
+                    sse(&mut s.scratch, frame);
+                    wire::body(out, &s.scratch)?;
                 }
             }
             Step::Keepalive => wire::body(out, b": keepalive\n\n")?,
             Step::Quiet => {}
             Step::End => {
                 for frame in l.listen.frames() {
-                    wire::body(out, &sse(frame))?;
+                    sse(&mut s.scratch, frame);
+                    wire::body(out, &s.scratch)?;
                 }
                 return end_stream(out);
             }
