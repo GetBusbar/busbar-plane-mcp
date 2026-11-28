@@ -374,7 +374,11 @@ impl Mcp {
             // The sole registration is its mailbox. This stream has no attributable resource input.
             Some(Vec::new())
         } else {
-            wire::lookup_caller(out, &sessions::session_key(&hc.id))?;
+            wire::lookup_caller_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", sessions::SessionKey(&hc.id)),
+            )?;
             None
         };
         hc.round = Some(Round {
@@ -453,9 +457,9 @@ impl Mcp {
                 return self.stream_refresh(s, out, None);
             }
             if let Some(round) = hc.round.as_mut().filter(|r| r.subs.is_none()) {
-                let key = sessions::session_key(&hc.id);
+                let key = sessions::SessionKey(&hc.id);
                 let Some((rec, value)) = lookup_rows(bytes)
-                    .find(|(name, _)| *name == key.as_bytes())
+                    .find(|(name, _)| key.names(name))
                     .and_then(|(_, value)| SessionRec::decode(value).map(|rec| (rec, value)))
                     .filter(|(rec, _)| !rec.legacy && rec.revision() == hc.revision)
                 else {
@@ -497,7 +501,11 @@ impl Mcp {
         if hc.held.standing(&s.principal, &s.entitled) != crate::subscribe::Standing::Live {
             hc.closed = true;
             if hc.revision.is_none() {
-                wire::delete_caller(out, &sessions::session_key(&hc.id))?;
+                wire::delete_caller_at(
+                    out,
+                    &mut s.scratch,
+                    format_args!("{}", sessions::SessionKey(&hc.id)),
+                )?;
             }
             return end(out);
         }

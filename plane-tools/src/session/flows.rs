@@ -9,7 +9,7 @@ use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Host, HostExt};
 use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
 use busbar_plugin_sdk::plane::{
-    self, tag, DetachRec, LookupHit, LookupRec, PlaneReq, Respond, SignalRec, WakeAt,
+    self, tag, DetachRec, LookupHit, PlaneReq, Respond, SignalRec, WakeAt,
 };
 use busbar_plugin_sdk::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
 
@@ -171,10 +171,21 @@ impl Ses {
         buf: &mut Vec<u8>,
         message: &[u8],
     ) -> Result<(), Fail> {
-        let key = sessions::mailbox_key(&self.id, self.now_ns, &self.salt, self.seq);
+        let key = sessions::MailboxKey {
+            id: &self.id,
+            now_ns: self.now_ns,
+            salt: &self.salt,
+            seq: self.seq,
+        };
         self.seq = self.seq.saturating_add(1);
         sessions::message_event(message, |event| {
-            wire::store_caller(out, buf, &key, event, sessions::MAILBOX_TTL_S)
+            wire::store_caller_at(
+                out,
+                buf,
+                format_args!("{key}"),
+                event,
+                sessions::MAILBOX_TTL_S,
+            )
         })?;
         out.put_pod_tail(
             tag::SIGNAL,
@@ -343,7 +354,11 @@ impl Mcp {
                 // The session id is the anonymous caller's caller reference: its records are
                 // looked up under it (a foreign or guessed id finds nothing: 404).
                 wire::handle(out, &ses.id)?;
-                wire::lookup_caller(out, &sessions::session_key(&ses.id))?;
+                wire::lookup_caller_at(
+                    out,
+                    &mut call.scratch,
+                    format_args!("{}", sessions::SessionKey(&ses.id)),
+                )?;
                 if call.project
                     && then == Then::Message
                     && value
@@ -440,10 +455,10 @@ impl Mcp {
         };
         let id = sessions::hex(&raw);
         wire::handle(out, &id)?;
-        wire::store_caller(
+        wire::store_caller_at(
             out,
             &mut s.scratch,
-            &sessions::session_key(&id),
+            format_args!("{}", sessions::SessionKey(&id)),
             &rec.encode(),
             sessions::SESSION_TTL_S,
         )?;
@@ -508,10 +523,10 @@ impl Mcp {
         let id = sessions::hex(&raw);
         let rec = SessionRec::new(Revision::R2024_11_05, true);
         wire::handle(out, &id)?;
-        wire::store_caller(
+        wire::store_caller_at(
             out,
             &mut call.scratch,
-            &sessions::session_key(&id),
+            format_args!("{}", sessions::SessionKey(&id)),
             &rec.encode(),
             sessions::SESSION_TTL_S,
         )?;
@@ -562,7 +577,6 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let id = ses_id(s);
-        let key = sessions::session_key(&id);
         let mut found = None;
         for rec in Records::new(bytes).flatten() {
             if rec.tag != tag::LOOKUP_HIT {
@@ -573,7 +587,7 @@ impl Mcp {
                     .ok()
                     .and_then(|n| tail.split_at_checked(n))
                 {
-                    if name == key.as_bytes() {
+                    if sessions::SessionKey(&id).names(name) {
                         found = SessionRec::decode(value).map(|rec| (rec, value));
                     }
                 }
@@ -585,7 +599,7 @@ impl Mcp {
                 match committed {
                     Some(commit::APPLIED) => {
                         return match next {
-                            SessionNext::Message(step) => self.session_step(h, s, step, rec, out),
+                            SessionNext::Message(step) => self.session_step(h, s, step, &rec, out),
                             SessionNext::Answer(Ok(body)) => s.answer(out, 200, &body),
                             SessionNext::Answer(Err(refusal)) => s.refuse(out, &refusal),
                         };
@@ -595,7 +609,11 @@ impl Mcp {
                         if let Some(ses) = s.ses.as_mut().filter(|ses| ses.write_retries < 3) {
                             ses.write_retries += 1;
                             s.waiting |= wait::SESSION;
-                            return wire::lookup_caller(out, &key);
+                            return wire::lookup_caller_at(
+                                out,
+                                &mut s.scratch,
+                                format_args!("{}", sessions::SessionKey(&id)),
+                            );
                         }
                     }
                     _ => {}
@@ -726,7 +744,7 @@ impl Mcp {
             Step::State { id, method, params } => {
                 s.serve(rec.legacy);
                 let (fields, answer) =
-                    match sessions::state_verb(&mut rec, &id, &method, params.as_ref()) {
+                    match sessions::state_verb(&mut rec, &id, method, params.as_ref()) {
                         Ok([]) if !rec.legacy => {
                             if let Some(ses) = s.ses.as_mut() {
                                 ses.session_touch = Some(Vec::from(expected));
@@ -746,7 +764,7 @@ impl Mcp {
                 if let Some(ses) = s.ses.as_mut() {
                     ses.session_touch = Some(Vec::from(expected));
                 }
-                self.session_step(h, s, step, rec, out)
+                self.session_step(h, s, step, &rec, out)
             }
         }
     }
@@ -756,7 +774,7 @@ impl Mcp {
         h: &Host,
         s: &mut Call,
         step: Step,
-        rec: SessionRec,
+        rec: &SessionRec,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let legacy = rec.legacy;
@@ -842,13 +860,10 @@ impl Mcp {
             return Ok(());
         };
         if flags & plane::P_CLIENT_GONE != 0 {
-            out.put_pod_tail(
-                tag::DELETE,
-                &U32Rec {
-                    value: plane::LK_CALLER,
-                    _r: 0,
-                },
-                sessions::session_key(&id).as_bytes(),
+            wire::delete_caller_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", sessions::SessionKey(&id)),
             )?;
             out.put(tag::FINISH, &[])?;
             return Ok(());
@@ -868,7 +883,7 @@ impl Mcp {
                 else {
                     continue;
                 };
-                if !key.starts_with(sessions::mailbox_prefix(&id).as_bytes()) {
+                if !sessions::MailboxPrefix(&id).holds(key) {
                     continue;
                 }
                 taken += 1;
@@ -903,13 +918,11 @@ impl Mcp {
             *armed = false;
         }
         if flags & (plane::P_SIGNAL | plane::P_TIMER) != 0 {
-            out.put_pod_tail(
-                tag::LOOKUP,
-                &LookupRec {
-                    flags: plane::LK_CALLER | plane::LK_PREFIX,
-                    limit: sessions::POLL_LIMIT,
-                },
-                sessions::mailbox_prefix(&id).as_bytes(),
+            wire::lookup_prefix_caller_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", sessions::MailboxPrefix(&id)),
+                sessions::POLL_LIMIT,
             )?;
         }
         Ok(())

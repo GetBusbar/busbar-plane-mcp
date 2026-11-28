@@ -28,6 +28,17 @@ pub(crate) const MAILBOX_TTL_S: u64 = 300;
 pub(crate) const POLL_NS: u64 = 1_000_000_000;
 /// The most mailbox answers one poll collects (a full poll polls again at once).
 pub(crate) const POLL_LIMIT: u32 = 16;
+/// The MCP logging levels `logging/setLevel` accepts.
+const LOG_LEVELS: &[&str] = &[
+    "debug",
+    "info",
+    "notice",
+    "warning",
+    "error",
+    "critical",
+    "alert",
+    "emergency",
+];
 /// The most resources one session subscribes to.
 pub(crate) const MAX_SUBSCRIPTIONS: usize = 256;
 /// The ceiling on one subscribed uri, in bytes.
@@ -43,19 +54,60 @@ pub(crate) const STATUS_BAD_REQUEST: u32 = 400;
 /// The status of a verb a session's endpoint does not serve as it came.
 pub(crate) const STATUS_METHOD_NOT_ALLOWED: u32 = crate::statement::STATUS_METHOD_NOT_ALLOWED;
 
-/// The record key of one session.
-pub(crate) fn session_key(id: &str) -> String {
-    format!("ses/{id}")
+/// The record key of one session (`ses/<id>`), written where it is used.
+pub(crate) struct SessionKey<'a>(pub &'a str);
+
+impl SessionKey<'_> {
+    /// Whether `key` (a record key as read back) is exactly this session's key.
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        key.strip_prefix(b"ses/") == Some(self.0.as_bytes())
+    }
 }
 
-/// The key prefix of one legacy stream's mailbox.
-pub(crate) fn mailbox_prefix(id: &str) -> String {
-    format!("lg/{id}/")
+impl std::fmt::Display for SessionKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ses/{}", self.0)
+    }
+}
+
+/// The key prefix of one legacy stream's mailbox (`lg/<id>/`), written where it is used.
+pub(crate) struct MailboxPrefix<'a>(pub &'a str);
+
+impl MailboxPrefix<'_> {
+    /// Whether `key` (a record key as read back) lies under this mailbox.
+    pub(crate) fn holds(&self, key: &[u8]) -> bool {
+        key.strip_prefix(b"lg/")
+            .and_then(|rest| rest.strip_prefix(self.0.as_bytes()))
+            .is_some_and(|rest| rest.starts_with(b"/"))
+    }
+}
+
+impl std::fmt::Display for MailboxPrefix<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "lg/{}/", self.0)
+    }
 }
 
 /// The key of one mailbox answer: ordered by the clock, then by a per-call salt and sequence.
-pub(crate) fn mailbox_key(id: &str, now_ns: u64, salt: &str, seq: u32) -> String {
-    format!("lg/{id}/{now_ns:020}-{salt}-{seq:04}")
+pub(crate) struct MailboxKey<'a> {
+    /// The stream session's id.
+    pub id: &'a str,
+    /// The clock reading that orders the answer.
+    pub now_ns: u64,
+    /// The per-call salt.
+    pub salt: &'a str,
+    /// The answer's sequence in its call.
+    pub seq: u32,
+}
+
+impl std::fmt::Display for MailboxKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "lg/{}/{:020}-{}-{:04}",
+            self.id, self.now_ns, self.salt, self.seq
+        )
+    }
 }
 
 /// 128 bits as 32 lower-case hex digits: a session id.
@@ -99,13 +151,13 @@ pub(crate) fn with_session_caps(message: &mut Value, caps: &crate::raw::Raw) {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionRec {
     /// The revision's wire string.
-    pub v: String,
+    pub v: std::borrow::Cow<'static, str>,
     /// Carried on the `2024-11-05` event stream (its messages arrive at the message address).
     #[serde(default)]
     pub legacy: bool,
     /// The log level `logging/setLevel` set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log: Option<String>,
+    pub log: Option<std::borrow::Cow<'static, str>>,
     /// The resources `resources/subscribe` named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subs: Vec<String>,
@@ -122,7 +174,7 @@ impl SessionRec {
     /// A new session at `revision`.
     pub(crate) fn new(revision: Revision, legacy: bool) -> Self {
         SessionRec {
-            v: revision.wire().to_owned(),
+            v: std::borrow::Cow::Borrowed(revision.wire()),
             legacy,
             log: None,
             subs: Vec::new(),
@@ -485,12 +537,23 @@ pub(crate) enum Step {
         /// The request id.
         id: Value,
         /// The method.
-        method: String,
+        method: &'static str,
         /// The request's `params`.
         params: Option<Value>,
     },
     /// Refused: the session revisions do not define it, or it is malformed.
     Refuse(Refusal),
+}
+
+/// The session state verb a method names, as its own text (the verbs `adapt::session_method` routes to the
+/// session): the empty string for none, which `state_verb` refuses as unknown.
+fn state_method(method: &str) -> &'static str {
+    match method {
+        "resources/subscribe" => "resources/subscribe",
+        "resources/unsubscribe" => "resources/unsubscribe",
+        "logging/setLevel" => "logging/setLevel",
+        _ => "",
+    }
 }
 
 /// Reads one message in its negotiated revision. `legacy` = it arrived at the message address.
@@ -568,7 +631,7 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
             let params = value.get_mut("params").map(Value::take);
             Step::State {
                 id,
-                method: method.into_owned(),
+                method: state_method(&method),
                 params,
             }
         }
@@ -576,7 +639,8 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
             status: 200,
             id: Some(crate::raw::Raw::of(&id)),
             code: crate::codec::CODE_METHOD_NOT_FOUND,
-            message: format!("Method `{method}` is not implemented by this server.").into(),
+            message: crate::cold::owned!("Method `{method}` is not implemented by this server.")
+                .into(),
             data: None,
         }),
     }
@@ -589,11 +653,11 @@ pub(crate) fn state_verb(
     method: &str,
     params: Option<&Value>,
 ) -> Result<&'static [&'static str], Refusal> {
-    let invalid = |message: &str| Refusal {
+    let invalid = |message: &'static str| Refusal {
         status: 200,
         id: Some(crate::raw::Raw::of(&id)),
         code: crate::codec::CODE_INVALID_PARAMS,
-        message: message.to_owned().into(),
+        message: message.into(),
         data: None,
     };
     match method {
@@ -610,8 +674,8 @@ pub(crate) fn state_verb(
             if present == (method == "resources/subscribe") {
                 return Ok(&[]);
             }
-            if present {
-                rec.subs.retain(|s| s != uri);
+            if let Some(at) = rec.subs.iter().position(|s| s == uri) {
+                rec.subs.swap_remove(at);
             } else {
                 if rec.subs.len() >= MAX_SUBSCRIPTIONS {
                     return Err(invalid(
@@ -623,18 +687,17 @@ pub(crate) fn state_verb(
             Ok(&["subs"])
         }
         "logging/setLevel" => {
-            let level = params.and_then(|p| p.get("level")).and_then(Value::as_str);
-            let Some(
-                level @ ("debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert"
-                | "emergency"),
-            ) = level
-            else {
+            let level = params
+                .and_then(|p| p.get("level"))
+                .and_then(Value::as_str)
+                .and_then(|asked| LOG_LEVELS.iter().copied().find(|level| *level == asked));
+            let Some(level) = level else {
                 return Err(invalid("`params.level` must name an MCP logging level."));
             };
             if rec.log.as_deref() == Some(level) {
                 return Ok(&[]);
             }
-            rec.log = Some(level.to_owned());
+            rec.log = Some(std::borrow::Cow::Borrowed(level));
             Ok(&["log"])
         }
         _ => Err(invalid("Unknown session state method.")),
@@ -699,10 +762,15 @@ pub(crate) fn unidentified_error(refusal: &Refusal) -> Vec<u8> {
 /// The status and body a session's client receives for one dispatch answer: the result in the session
 /// revision's shape (one it cannot carry becomes an error), every JSON-RPC answer at `200` but a
 /// malformed message, which keeps its refusal status.
-pub(crate) fn lowered(status: u32, body: &[u8], tool_revision: Option<Revision>) -> (u32, Vec<u8>) {
+pub(crate) fn lowered(
+    status: u32,
+    body: &[u8],
+    tool_revision: Option<Revision>,
+) -> (u32, std::borrow::Cow<'_, [u8]>) {
     use crate::codec::wire_json::{at, int, member, valid};
+    use std::borrow::Cow;
     if !valid(body) || member(body, 0, "jsonrpc").is_none() {
-        return (status, body.to_vec());
+        return (status, Cow::Borrowed(body));
     }
     let malformed = at(body, "/error/code")
         .and_then(|code| int(body, code))
@@ -713,16 +781,16 @@ pub(crate) fn lowered(status: u32, body: &[u8], tool_revision: Option<Revision>)
     let kept = if malformed { status } else { 200 };
     let mut spliced = Vec::new();
     match adapt::lower_answer(body, tool_revision, &mut spliced) {
-        None | Some(adapt::Lowered::Unchanged) => (kept, body.to_vec()),
-        Some(adapt::Lowered::Spliced) => (kept, spliced),
+        None | Some(adapt::Lowered::Unchanged) => (kept, Cow::Borrowed(body)),
+        Some(adapt::Lowered::Spliced) => (kept, Cow::Owned(spliced)),
         Some(adapt::Lowered::Inexpressible) => (
             200,
-            busbar_plugin_sdk::jsonrpc::error_bytes(
+            Cow::Owned(busbar_plugin_sdk::jsonrpc::error_bytes(
                 member(body, 0, "id").map_or(b"null", |id| id.of(body)),
                 crate::codec::CODE_INTERNAL,
                 "This answer needs a revision that this session's revision does not define.",
                 None,
-            ),
+            )),
         ),
     }
 }

@@ -335,7 +335,7 @@ fn a_session_is_served_on_its_own_carriage_and_revision() {
 fn a_record_round_trips_and_a_foreign_one_is_nothing() {
     let mut rec = SessionRec::new(Revision::R2025_11_25, false);
     rec.subs.push("file:///a".to_owned());
-    rec.log = Some("debug".to_owned());
+    rec.log = Some("debug".into());
     assert_eq!(SessionRec::decode(&rec.encode()), Some(rec));
     assert_eq!(SessionRec::decode(b"not json"), None);
     assert_eq!(SessionRec::decode(br#"["2025-11-25",false]"#), None);
@@ -344,7 +344,7 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
         None
     );
     let odd = SessionRec {
-        v: "1999-01-01".to_owned(),
+        v: "1999-01-01".into(),
         legacy: false,
         log: None,
         subs: Vec::new(),
@@ -913,11 +913,23 @@ fn the_legacy_stream_opens_with_the_endpoint_event_and_carries_answers_as_messag
 
 #[test]
 fn mailbox_keys_order_by_the_clock_then_the_sequence() {
-    let early = mailbox_key(ID, 5, "aa", 0);
-    let later = mailbox_key(ID, 10, "aa", 0);
-    let second = mailbox_key(ID, 10, "aa", 1);
+    let key = |now_ns, seq| {
+        MailboxKey {
+            id: ID,
+            now_ns,
+            salt: "aa",
+            seq,
+        }
+        .to_string()
+    };
+    let early = key(5, 0);
+    let later = key(10, 0);
+    let second = key(10, 1);
     assert!(early < later && later < second);
-    assert!(early.starts_with(&mailbox_prefix(ID)));
+    assert!(
+        early.starts_with(&MailboxPrefix(ID).to_string())
+            && MailboxPrefix(ID).holds(early.as_bytes())
+    );
 }
 
 /// The generic capability fallback preserves an existing request declaration. Apps have their
