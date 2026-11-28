@@ -596,7 +596,7 @@ fn versioned_operator_parks_preserve_opaque_configured_parameters() {
             operator_binding(),
         );
         let local = Task::new(
-            ID,
+            TaskId::new(ID).expect("well formed"),
             State::new_active(T0, [3; 16]),
             Meta {
                 created_ms: T0,
@@ -623,7 +623,7 @@ fn versioned_operator_parks_preserve_opaque_configured_parameters() {
 fn versioned_progress_advances_at_equal_wall_time_and_stops_at_the_last_generation() {
     let state = State::new_active(T0, [7; 16]);
     let local = Task::new(
-        ID,
+        TaskId::new(ID).expect("well formed"),
         state,
         Meta {
             created_ms: T0,
@@ -735,7 +735,7 @@ fn versioned_task_roots_follow_the_issued_round_and_atomic_claim() {
         issued_epoch: Some(epoch.epoch),
     });
     let task = Task::new(
-        ID,
+        TaskId::new(ID).expect("well formed"),
         State::new_active(T0, [3; 16]),
         Meta {
             created_ms: T0,
@@ -812,7 +812,7 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
     let permit = RelayPermit::from_ask(ask.as_bytes()).unwrap();
     let bundle = ParkBundle::encode(&park, Some(permit)).unwrap();
     let task = Task::new(
-        ID,
+        TaskId::new(ID).expect("well formed"),
         State::new_active(T0, [5; 16]),
         Meta {
             created_ms: T0,

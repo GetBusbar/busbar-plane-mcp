@@ -45,7 +45,7 @@ use crate::session::{wait, Call, Channel, Stage};
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{method_row_for, OP_TASK_GET, OP_TASK_UPDATE};
 use crate::tool_tasks::{
-    self as tasks, End, Meta, Next, OperatorBinding, Park, Settle, State, Status, Task,
+    self as tasks, End, Meta, Next, OperatorBinding, Park, Settle, State, Status, Task, TaskId,
     TerminalLayout, TerminalRecord, RUNNER_TICK_NS,
 };
 use crate::wire;
@@ -321,62 +321,7 @@ fn done(id: &impl serde::Serialize) -> Vec<u8> {
 }
 
 /// Whether `id` is shaped like a task id this plane minted.
-/// A task's id, held inline: at most 64 bytes of `[A-Za-z0-9_-]` ([`well_formed`]), so taking or
-/// copying one is never a heap allocation (read once from the request, or minted).
-#[derive(Clone, Copy)]
-pub(crate) struct TaskId {
-    bytes: [u8; 64],
-    len: u8,
-}
-
-impl TaskId {
-    /// `id`, when it is well formed.
-    pub(crate) fn new(id: &str) -> Option<Self> {
-        if !well_formed(id) {
-            return None;
-        }
-        let mut bytes = [0u8; 64];
-        bytes.get_mut(..id.len())?.copy_from_slice(id.as_bytes());
-        Some(Self {
-            bytes,
-            len: u8::try_from(id.len()).ok()?,
-        })
-    }
-
-    /// The id.
-    pub(crate) fn as_str(&self) -> &str {
-        let bytes = self.bytes.get(..usize::from(self.len)).unwrap_or_default();
-        std::str::from_utf8(bytes).unwrap_or_default()
-    }
-}
-
-impl std::ops::Deref for TaskId {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl std::fmt::Display for TaskId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::fmt::Debug for TaskId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self.as_str(), f)
-    }
-}
-
-impl PartialEq for TaskId {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-fn well_formed(id: &str) -> bool {
+pub(crate) fn well_formed(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
             .bytes()
@@ -1117,7 +1062,7 @@ impl Mcp {
             return s.refuse(out, &start_unavailable(admitted.id));
         };
         let state = State::new_active(now, incarnation);
-        let mut local = Task::new(&id, state, meta);
+        let mut local = Task::new(id, state, meta);
         // A member can park even when this task starts without operator questions.
         let Some(binding) =
             OperatorBinding::capture(&admitted.entry, self.caller_ask_cap(&admitted.entry.server))
@@ -1791,7 +1736,11 @@ mod runner_clock_tests {
             created_ms,
             digest: String::new(),
         };
-        let running = Task::new("t", State::working(2, 1_600), meta.clone());
+        let running = Task::new(
+            TaskId::new("t").expect("well formed"),
+            State::working(2, 1_600),
+            meta.clone(),
+        );
         for status in [Status::InputRequired, Status::Completed, Status::Failed] {
             let moved = runner_transition(&running, status, 2_345);
             assert_eq!(moved.status, status);
@@ -1801,7 +1750,11 @@ mod runner_clock_tests {
             let clock_went_back = runner_transition(&running, status, 1_500);
             assert_eq!(clock_went_back.at_ms, 1_600);
 
-            let older_state = Task::new("t", State::working(2, 1_000), meta.clone());
+            let older_state = Task::new(
+                TaskId::new("t").expect("well formed"),
+                State::working(2, 1_000),
+                meta.clone(),
+            );
             let moved = runner_transition(&older_state, status, 1_100);
             assert_eq!(moved.at_ms, created_ms);
         }

@@ -1129,7 +1129,7 @@ impl<'a> Rows<'a> {
             None
         };
         Some(Task {
-            id: id.to_owned(),
+            id: TaskId::new(id)?,
             state,
             raw: state_raw.to_vec(),
             meta,
@@ -1144,11 +1144,74 @@ impl<'a> Rows<'a> {
     }
 }
 
+/// A task's id, held inline: at most 64 bytes of `[A-Za-z0-9_-]` ([`crate::task_flow::well_formed`]), so taking or
+/// copying one is never a heap allocation (read once from the request, or minted).
+#[derive(Clone, Copy)]
+pub struct TaskId {
+    bytes: [u8; 64],
+    len: u8,
+}
+
+impl TaskId {
+    /// `id`, when it is well formed.
+    #[must_use]
+    pub fn new(id: &str) -> Option<Self> {
+        if !crate::task_flow::well_formed(id) {
+            return None;
+        }
+        let mut bytes = [0u8; 64];
+        bytes.get_mut(..id.len())?.copy_from_slice(id.as_bytes());
+        Some(Self {
+            bytes,
+            len: u8::try_from(id.len()).ok()?,
+        })
+    }
+
+    /// The id.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        let bytes = self.bytes.get(..usize::from(self.len)).unwrap_or_default();
+        std::str::from_utf8(bytes).unwrap_or_default()
+    }
+}
+
+impl std::ops::Deref for TaskId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for TaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for TaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq for TaskId {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Serialize for TaskId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// ONE MCP TASK, as its records read back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
     /// The `taskId`.
-    pub id: String,
+    pub id: TaskId,
     /// Where it is.
     pub state: State,
     /// The exact bytes of its state record.
@@ -1179,7 +1242,7 @@ impl Task {
             return None;
         }
         Some(Self {
-            id: String::from(id),
+            id: TaskId::new(id)?,
             state,
             meta: Meta::read(&meta_raw)?,
             raw,
@@ -1199,9 +1262,9 @@ impl Task {
 
     /// A task as its creator holds it the moment it is created: no records read, nothing parked.
     #[must_use]
-    pub fn new(id: &str, state: State, meta: Meta) -> Self {
+    pub fn new(id: TaskId, state: State, meta: Meta) -> Self {
         Task {
-            id: id.to_owned(),
+            id,
             raw: state.bytes(),
             state,
             meta_raw: meta.bytes(),
@@ -1302,7 +1365,7 @@ impl Task {
                 .map(Raw::from_written),
             result_type: None,
             status: self.state.status.token(),
-            task_id: self.id.clone(),
+            task_id: self.id,
             ttl_ms: TASK_TTL_MS,
         }
     }
@@ -1319,7 +1382,7 @@ impl Task {
             poll_interval_ms: TASK_POLL_INTERVAL_MS,
             result_type: None,
             status: self.state.status.token(),
-            task_id: self.id.clone(),
+            task_id: self.id,
             ttl_ms: TASK_TTL_MS,
         }
     }
@@ -1344,7 +1407,7 @@ pub struct Detailed {
     result_type: Option<&'static str>,
     status: &'static str,
     #[serde(rename = "taskId")]
-    task_id: String,
+    task_id: TaskId,
     #[serde(rename = "ttlMs")]
     ttl_ms: u64,
 }
@@ -1372,7 +1435,7 @@ pub struct Created {
     result_type: Option<&'static str>,
     status: &'static str,
     #[serde(rename = "taskId")]
-    task_id: String,
+    task_id: TaskId,
     #[serde(rename = "ttlMs")]
     ttl_ms: u64,
 }
