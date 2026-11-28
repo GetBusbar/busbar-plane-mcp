@@ -1323,7 +1323,7 @@ fn in_band_ask_replies_are_bounded_on_http_and_stdio() {
     let mut section = section();
     let catalogue = Catalogue::build(1, &section);
     let leg = crate::ask::UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: Some(Raw::of(&"upstream state")),
         round: 1,
         child: None,
@@ -1591,7 +1591,7 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
         "busbar's own answers, as written"
     );
     let leg = crate::ask::UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: None,
         round: 1,
         child: None,
@@ -1869,7 +1869,7 @@ fn incomplete_sse_events_are_discarded_and_bare_data_is_a_field() {
 fn relayed_input_responses_are_destination_judged() {
     let mut call = admitted();
     call.relay = Some(Box::new(RelayedRetry {
-        member: call.entry.server.to_string(),
+        member: std::sync::Arc::clone(&call.entry.server),
         round: 1,
         continuation: crate::raw::Raw::of(
             &json!({"inputResponses":{"answer":"http://169.254.169.254/"}}),

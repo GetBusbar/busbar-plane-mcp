@@ -30,7 +30,7 @@ fn full_state() -> AskState {
         issued: None,
         retained_roots: false,
         upstream: Some(UpstreamLeg {
-            member: "fs".to_string(),
+            member: "fs".into(),
             state: Some(Raw::of(&json!("s1"))),
             round: 1,
             child: Some(ChildLeg {

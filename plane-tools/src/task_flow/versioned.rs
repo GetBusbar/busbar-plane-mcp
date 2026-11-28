@@ -331,7 +331,7 @@ impl Mcp {
             && ask.upstream.as_ref().is_some_and(|leg| {
                 park.operator
                     .as_ref()
-                    .is_none_or(|b| b.server() == leg.member)
+                    .is_none_or(|b| b.server() == &*leg.member)
                     && match &park.inputs {
                         Some(inputs) => {
                             ask.issued.as_ref().is_some_and(Vec::is_empty)

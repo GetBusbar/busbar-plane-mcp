@@ -338,7 +338,7 @@ pub struct AskState {
 pub struct UpstreamLeg {
     /// The registration that asked.
     #[serde(rename = "m")]
-    pub member: String,
+    pub member: std::sync::Arc<str>,
     /// The upstream's own `requestState`, verbatim.
     #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
     pub state: Option<crate::raw::Raw>,

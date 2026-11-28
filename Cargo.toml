@@ -71,7 +71,7 @@ foldhash = "0.2"
 httpdate = "1.0"
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.49", default-features = false }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 tracing = "0.1.44"
 url = "2"
 zeroize = "1"

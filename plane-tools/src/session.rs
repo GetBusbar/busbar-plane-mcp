@@ -5692,7 +5692,7 @@ impl Mcp {
             ASK_TTL_S
         };
         let leg = crate::ask::UpstreamLeg {
-            member: admitted.entry.server.to_string(),
+            member: std::sync::Arc::clone(&admitted.entry.server),
             state: result.at("/requestState"),
             round: round.saturating_add(1),
             child: None,

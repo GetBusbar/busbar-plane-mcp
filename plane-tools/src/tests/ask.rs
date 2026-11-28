@@ -383,7 +383,7 @@ fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
 fn a_relayed_asks_retry_is_pinned_spent_once_and_bound_to_its_caller() {
     let mut seal = Plain::default();
     let leg = UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: Some(crate::raw::Raw::of(&json!("upstream-state"))),
         round: 1,
         child: None,
@@ -460,7 +460,7 @@ fn the_relayed_result_keeps_the_upstreams_requests_verbatim() {
 /// A stdio child's two requests, relayed: the keys the caller was handed, the child's own ids.
 fn child_leg() -> UpstreamLeg {
     UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: None,
         round: 1,
         child: Some(ChildLeg {
@@ -598,7 +598,7 @@ fn a_minted_state_is_the_stored_records_bytes() {
     let mut seal = Plain::default();
     // An HTTP member's leg: a native child leg is never minted (7ad5c472).
     let leg = UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: Some(Raw::of(&json!("upstream-state"))),
         round: 1,
         child: None,
@@ -737,7 +737,7 @@ fn relays_keep_the_epoch_of_the_accepted_operator_roots() {
         ..bind("k")
     };
     let leg = UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: None,
         round: 1,
         child: None,

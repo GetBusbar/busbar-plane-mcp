@@ -283,7 +283,7 @@ pub struct AdmittedCall {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelayedRetry {
     /// The registration that asked.
-    pub member: String,
+    pub member: std::sync::Arc<str>,
     /// The upstream round it answers.
     pub round: u32,
     /// `{inputResponses, requestState}`, the caller's answers and the upstream's state verbatim, as written.

@@ -1148,7 +1148,7 @@ impl Mcp {
                 .as_ref()
                 .and_then(|t| t.operator.as_ref())
                 .is_some_and(|binding| {
-                    binding.matches_identity(&admitted.entry) && binding.server() == relay.member
+                    binding.matches_identity(&admitted.entry) && binding.server() == &*relay.member
                 });
             if !matches {
                 return reject_changed_operator_task(s, out);
