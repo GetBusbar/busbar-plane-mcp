@@ -245,7 +245,7 @@ pub(super) fn absorb_access(s: &mut Call, bytes: &[u8], start: u32, classes: u8)
                 if let Ok(ans) = rec.pod::<plane::TrustAns>() {
                     if let Some(pair) = index(ans.check).and_then(|i| s.trusts.get(i)) {
                         std::sync::Arc::make_mut(&mut s.trusted)
-                            .insert(pair.share(), u64::from(ans.verdict));
+                            .insert(pair.clone(), u64::from(ans.verdict));
                     }
                 }
             }
@@ -284,7 +284,7 @@ impl Mcp {
 
     /// Ask the trust book about every tool: a listing hides the ones it holds quarantined or changed.
     pub(crate) fn ask_all_trust(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        for entry in self.catalogue.tool_entries() {
+        for entry in self.catalogue.all_tools() {
             let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
             wire::trust_serves(out, check, &entry.server, &entry.tool, None)?;
             s.trusts.push(crate::catalogue::TrustKey::of(entry));

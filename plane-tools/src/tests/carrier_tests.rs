@@ -684,7 +684,7 @@ fn by_kind(flat: &std::collections::BTreeMap<String, bool>) -> crate::session::G
 /// The trust book's verdicts holding `server`'s `tool` quarantined.
 fn quarantined(cat: &Catalogue, server: &str, tool: &str) -> crate::catalogue::Verdicts {
     let entry = cat
-        .tool_entries()
+        .all_tools()
         .find(|entry| entry.key() == (server, tool))
         .expect("listed");
     std::sync::Arc::new(std::collections::BTreeMap::from([(

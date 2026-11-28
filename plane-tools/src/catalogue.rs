@@ -89,28 +89,31 @@ pub(crate) trait ToolPair {
     fn pair(&self) -> (&str, &str);
 }
 
-/// A tool as the trust verdicts key it: the catalogue's shared entry (taking one is a reference
-/// count, never a copy of its names), ordered by its `(server, tool)` pair. The entry outlives a
-/// generation change in the key, and the pair still names the same tool in the next.
-/// Cloning one is a reference count (the shared map copies on write, key by key, never the names).
+/// A tool as the trust verdicts key it: the catalogue entry's shared server and tool names (taking
+/// or cloning one is two reference counts, never a copy of the names), ordered by the pair.
 #[derive(Clone, Debug)]
-pub(crate) struct TrustKey(pub(crate) std::sync::Arc<ToolEntry>);
+pub(crate) struct TrustKey {
+    server: std::sync::Arc<str>,
+    tool: std::sync::Arc<str>,
+}
 
 impl TrustKey {
-    /// The key of `entry`, sharing it.
-    pub(crate) fn of(entry: &std::sync::Arc<ToolEntry>) -> Self {
-        Self(std::sync::Arc::clone(entry))
+    /// The key of `entry`, sharing its names.
+    pub(crate) fn of(entry: &ToolEntry) -> Self {
+        Self {
+            server: std::sync::Arc::clone(&entry.server),
+            tool: std::sync::Arc::clone(&entry.tool),
+        }
     }
 
-    /// Another key of the same entry.
-    pub(crate) fn share(&self) -> Self {
-        Self(std::sync::Arc::clone(&self.0))
+    fn key(&self) -> (&str, &str) {
+        (&self.server, &self.tool)
     }
 }
 
 impl PartialEq for TrustKey {
     fn eq(&self, other: &Self) -> bool {
-        self.0.key() == other.0.key()
+        self.key() == other.key()
     }
 }
 
@@ -124,7 +127,7 @@ impl PartialOrd for TrustKey {
 
 impl Ord for TrustKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.key().cmp(&other.0.key())
+        self.key().cmp(&other.key())
     }
 }
 
@@ -134,7 +137,7 @@ pub(crate) type Verdicts = std::sync::Arc<BTreeMap<TrustKey, u64>>;
 
 impl ToolPair for TrustKey {
     fn pair(&self) -> (&str, &str) {
-        self.0.key()
+        self.key()
     }
 }
 
@@ -581,12 +584,7 @@ impl Catalogue {
     }
 
     pub(crate) fn all_tools(&self) -> impl Iterator<Item = &ToolEntry> {
-        self.tool_entries().map(AsRef::as_ref)
-    }
-
-    /// Every tool, shared (what a trust ask keys its verdict by), in published-name order.
-    pub(crate) fn tool_entries(&self) -> impl Iterator<Item = &std::sync::Arc<ToolEntry>> {
-        self.tools.values()
+        self.tools.values().map(AsRef::as_ref)
     }
 
     /// The tools this caller may see, in published-name order.
