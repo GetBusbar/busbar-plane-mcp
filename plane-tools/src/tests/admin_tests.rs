@@ -11,8 +11,8 @@ use busbar_plugin_sdk::plane::{self, tag, TrustAns, TrustItemState};
 use busbar_plugin_sdk::records::{Reply, Writer};
 
 use crate::admin::{
-    contact_failure, contact_key, contact_value, digest_bytes, hides, read_contact,
-    sight_catalogue, sight_items, subject, verb_of, view, StateRead, Verb,
+    contact_failure, contact_value, digest_bytes, hides, read_contact, sight_catalogue,
+    sight_items, subject, verb_of, view, ContactKey, StateRead, Verb,
 };
 use crate::describe::id;
 use crate::trust::{observe, Items, Sighting};
@@ -335,20 +335,20 @@ fn contact_hit(key: &str, value: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
-    assert_eq!(contact_key("fs"), "contact/fs");
+    assert_eq!(ContactKey("fs").to_string(), "contact/fs");
     let reason = "the upstream answered HTTP 302, a redirect";
     let record = contact_value(reason);
     assert_eq!(contact_failure(record), Some(reason));
     assert_eq!(contact_failure(b""), None, "an empty record is no failure");
 
-    let hit = contact_hit(&contact_key("fs"), record);
-    assert_eq!(read_contact(&hit, &contact_key("fs")), Some(reason));
+    let hit = contact_hit(&ContactKey("fs").to_string(), record);
+    assert_eq!(read_contact(&hit, "fs"), Some(reason));
     assert_eq!(
-        read_contact(&hit, &contact_key("other")),
+        read_contact(&hit, "other"),
         None,
         "another server's record is not this one's"
     );
-    assert_eq!(read_contact(&[], &contact_key("fs")), None);
+    assert_eq!(read_contact(&[], "fs"), None);
 
     // The trust book saw the server once; the failure since is the latest word.
     let bytes = state_answer(

@@ -381,7 +381,8 @@ fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
         kept_of(&value),
         Some((Revision::R2025_11_25, SESSION.to_owned()))
     );
-    assert_eq!(kept_key("fs"), "ups/fs");
+    assert_eq!(KeptKey("fs").to_string(), "ups/fs");
+    assert!(KeptKey("fs").names(b"ups/fs") && !KeptKey("fs").names(b"ups/fsx"));
     // A member that issued no session has nothing to keep.
     let (ladder, _) = Ladder::start(template(), refused()).unwrap();
     let mut ladder = ladder.keeping();
@@ -443,7 +444,7 @@ fn cache_mutations_compare_the_exact_selected_row_or_absence() {
     for previous in [None, Some(b"2025-11-25 old".to_vec())] {
         for next in [Some(&b"2025-11-25 new"[..]), None] {
             let cache = KeptCache {
-                key: kept_key("fs"),
+                member: std::sync::Arc::from("fs"),
                 previous: previous.clone(),
             };
             crate::commit_writer::with_writer(&mut Vec::new(), |w| {

@@ -4,7 +4,7 @@
 //! THE UPSTREAM SESSION LADDER: a member that refuses the stateless revision (an unrecognised 400, 404
 //! or 405, or a "not initialized" answer) is reached by opening a session with it: `initialize`,
 //! `notifications/initialized`, the call lowered into the negotiated revision. The `Plane` impl keeps that
-//! session for the caller's next call to the member (a record in the caller's scope, [`kept_key`]): the next
+//! session for the caller's next call to the member (a record in the caller's scope, [`KeptKey`]): the next
 //! call goes out in it at once ([`Ladder::resume`]), and a member that no longer knows it is climbed to
 //! afresh. A ladder that does not keep its session closes it with a DELETE after the call.
 //! Each rung is one upstream exchange the plane asks core to carry (`UP_NEW`); the credential, the pin
@@ -41,15 +41,28 @@ pub(crate) const KEPT_TTL_S: u64 = 600;
 /// The host accepts record values up to 64 KiB, including the revision and separating space.
 const KEPT_RECORD_MAX: usize = 64 * 1024;
 
-/// The record (in the caller's scope) that keeps the session the ladder opened with `member`.
-pub(crate) fn kept_key(member: &str) -> String {
-    format!("ups/{member}")
+/// The record (in the caller's scope, `ups/<member>`) that keeps the session the ladder opened with `member`,
+/// written where it is used.
+pub(crate) struct KeptKey<'a>(pub &'a str);
+
+impl KeptKey<'_> {
+    /// Whether `key` (a record key as read back) is exactly this member's key.
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        key.strip_prefix(b"ups/") == Some(self.0.as_bytes())
+    }
+}
+
+impl std::fmt::Display for KeptKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ups/{}", self.0)
+    }
 }
 
 /// The exact caller record selected for this admission, including older unreadable values.
 #[derive(Debug)]
 pub(crate) struct KeptCache {
-    pub(crate) key: String,
+    /// The member whose kept-session record this is ([`KeptKey`]).
+    pub(crate) member: std::sync::Arc<str>,
     pub(crate) previous: Option<Vec<u8>>,
 }
 
@@ -59,7 +72,7 @@ impl KeptCache {
         w: &mut impl crate::tool_tasks::Ops,
         next: Option<&[u8]>,
     ) -> Result<(), busbar_plugin_sdk::fail::Fail> {
-        let key = &self.key;
+        let key = KeptKey(&self.member);
         if let Some(bytes) = &self.previous {
             w.pred_equals(format_args!("{key}"), bytes)?;
         } else {
@@ -74,7 +87,11 @@ impl KeptCache {
 
 /// A kept session's record value: the revision it speaks and its id.
 pub(crate) fn kept_value(revision: Revision, session: &str) -> Vec<u8> {
-    format!("{} {session}", revision.wire()).into_bytes()
+    use std::io::Write as _;
+    let mut value = Vec::new();
+    // Writing into a Vec cannot fail.
+    let _ = write!(value, "{} {session}", revision.wire());
+    value
 }
 
 /// A kept session read back: `None` for anything this plane did not write (a revision it does not speak, one

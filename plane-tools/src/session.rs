@@ -1317,11 +1317,12 @@ impl Seal for RecordSeal<'_> {
                         if let (Some(bag), Some(original)) =
                             (leg.answers.as_ref(), params.at("/arguments"))
                         {
-                            let mut accepted = crate::ask::read::map_of(bag.as_bytes());
-                            accepted.retain(|key, _| {
-                                !crate::ask::read::has_member(original.as_bytes(), key)
-                            });
-                            leg.answers = (!accepted.is_empty()).then(|| Raw::of(&accepted));
+                            let accepted = crate::ask::read::map_of(bag.as_bytes());
+                            let unclaimed = Unclaimed {
+                                accepted: &accepted,
+                                original: original.as_bytes(),
+                            };
+                            leg.answers = unclaimed.any().then(|| Raw::of(&unclaimed));
                         }
                     }
                 }
@@ -1345,6 +1346,32 @@ impl Seal for RecordSeal<'_> {
             }
             None => false,
         }
+    }
+}
+
+/// The members of an accepted answer bag that the original arguments do not already carry: the operator's
+/// answers that stand, read in place and written as the object they form (no sweep of the bag, no second map).
+struct Unclaimed<'a> {
+    accepted: &'a crate::ask::read::Members<'a>,
+    original: &'a [u8],
+}
+
+impl Unclaimed<'_> {
+    /// Whether any member stands.
+    fn any(&self) -> bool {
+        self.accepted
+            .keys()
+            .any(|key| !crate::ask::read::has_member(self.original, key))
+    }
+}
+
+impl serde::Serialize for Unclaimed<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.accepted
+                .iter()
+                .filter(|(key, _)| !crate::ask::read::has_member(self.original, key)),
+        )
     }
 }
 
@@ -1703,14 +1730,18 @@ impl Plane for Mcp {
         };
         let outcome = probe.outcome.unwrap_or_default();
         match &outcome {
-            Sighting::Failed(reason) => wire::store_shared(
+            Sighting::Failed(reason) => wire::store_shared_at(
                 out,
                 &mut s.scratch,
-                &admin::contact_key(&probe.name),
+                format_args!("{}", admin::ContactKey(&probe.name)),
                 admin::contact_value(reason),
                 admin::CONTACT_TTL_S,
             )?,
-            Sighting::Seen(_) => wire::delete_shared(out, &admin::contact_key(&probe.name))?,
+            Sighting::Seen(_) => wire::delete_shared_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", admin::ContactKey(&probe.name)),
+            )?,
             Sighting::Never => {}
         }
         out.put_fact(plane::F_PROBE_OK, u64::from(outcome.seen().is_some()))?;
@@ -2325,7 +2356,11 @@ impl Mcp {
         } else {
             wire::trust_state(out, 0, &name)?;
             // The trust book keeps no failed contact: the plane's own record of it is read beside the state.
-            wire::lookup_shared(out, &admin::contact_key(&name))?;
+            wire::lookup_shared_at(
+                out,
+                &mut call.scratch,
+                format_args!("{}", admin::ContactKey(&name)),
+            )?;
             call.waiting |= wait::TRUST | wait::LOOKUP;
             call.stage = Stage::Viewing;
         }
@@ -2777,14 +2812,18 @@ impl Mcp {
         // The trust book keeps a sighting, not a failure: the failed contact is the plane's own record, which
         // `changes` and `health` read, and a contact that succeeded deletes.
         match &sighting {
-            Sighting::Failed(reason) => wire::store_shared(
+            Sighting::Failed(reason) => wire::store_shared_at(
                 out,
                 &mut s.scratch,
-                &admin::contact_key(&job.name),
+                format_args!("{}", admin::ContactKey(&job.name)),
                 admin::contact_value(reason),
                 admin::CONTACT_TTL_S,
             )?,
-            _ => wire::delete_shared(out, &admin::contact_key(&job.name))?,
+            _ => wire::delete_shared_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", admin::ContactKey(&job.name)),
+            )?,
         }
         job.sighting = sighting;
         wire::trust_state(out, 0, &job.name)?;
@@ -3048,8 +3087,8 @@ impl Mcp {
             .map(|look| look.base.clone())
             .unwrap_or_default();
         let member = &*admitted.entry.server;
-        let built = member_def(self, &member, &base)
-            .and_then(|(def, url)| Some((def, self.template(s, &admitted, &member, def, &url)?)));
+        let built = member_def(self, member, &base)
+            .and_then(|(def, url)| Some((def, self.template(s, &admitted, member, def, &url)?)));
         let Some((def, template)) = built else {
             if let Some(look) = s.look.as_mut() {
                 look.step = LookStep::Done;
@@ -3143,12 +3182,15 @@ impl Mcp {
             return Ok(());
         };
         projection::project(params, |p, conversation| -> Result<(), Fail> {
+            use std::io::Write as _;
             out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
-            out.put_pair(
-                tag::PROJECT_FIELD,
-                crate::describe::TOOL_COUNT_KEY,
-                p.tools.to_string().as_bytes(),
-            )?;
+            // The count as decimal text, written into the stack (a u64 has at most 20 digits).
+            let mut digits = [0u8; 20];
+            let mut cursor = &mut digits[..];
+            write!(cursor, "{}", p.tools).map_err(|_| Fail::unsupported())?;
+            let left = cursor.len();
+            let written = digits.get(..digits.len() - left).unwrap_or_default();
+            out.put_pair(tag::PROJECT_FIELD, crate::describe::TOOL_COUNT_KEY, written)?;
             out.put_fact(fact::PJ_STREAM, 0)?;
             // The arguments as JSON text read back whole by `call::rewritten`: the conversation is lossless.
             out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
@@ -3214,10 +3256,14 @@ impl Mcp {
                     .push((entry.server.to_string(), entry.tool.clone()));
                 call.waiting |= wait::TRUST;
                 // The session this caller's last call to the member opened and kept, if it kept one.
-                let key = crate::ladder::kept_key(&entry.server);
-                wire::lookup_caller(out, &key)?;
+                let member = std::sync::Arc::clone(&entry.server);
+                wire::lookup_caller_at(
+                    out,
+                    &mut call.scratch,
+                    format_args!("{}", crate::ladder::KeptKey(&member)),
+                )?;
                 call.kept_cache = Some(crate::ladder::KeptCache {
-                    key,
+                    member,
                     previous: None,
                 });
                 call.kept = None;
@@ -3448,7 +3494,7 @@ impl Mcp {
                     } else if let Some(cache) = s
                         .kept_cache
                         .as_mut()
-                        .filter(|cache| key == cache.key.as_bytes())
+                        .filter(|cache| crate::ladder::KeptKey(&cache.member).names(key))
                     {
                         let previous = cache.previous.get_or_insert_default();
                         previous.clear();
@@ -3485,7 +3531,7 @@ impl Mcp {
                 job.trust_tail.clear();
                 job.trust_tail.extend_from_slice(tail);
             }
-            if let Some(failure) = admin::read_contact(bytes, &admin::contact_key(&job.name)) {
+            if let Some(failure) = admin::read_contact(bytes, &job.name) {
                 job.failure.clear();
                 job.failure.push_str(failure);
             }
@@ -4273,7 +4319,7 @@ impl Mcp {
             Admission::Go(mut go) => {
                 if let Some(t) = s.task.as_ref().filter(|t| t.resume.is_some()) {
                     if let Some(inputs) = &t.inputs {
-                        go.operator_answers = inputs.answers.clone();
+                        go.operator_answers.clone_from(&inputs.answers);
                         go.roots_epoch = inputs.roots_epoch;
                     } else if matches!(t.resume, Some(crate::task_flow::Resume::Relay(_))) {
                         // Legacy relay params already carry their original merged arguments.

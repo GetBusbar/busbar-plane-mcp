@@ -156,7 +156,7 @@ impl<'a> StateRead<'a> {
         SightedIndex(names)
     }
 
-    /// The last contact: a failure the plane recorded (`failure`, from `contact_key`) is the latest word, since a
+    /// The last contact: a failure the plane recorded (`failure`, from `ContactKey`) is the latest word, since a
     /// successful contact deletes it; otherwise what the trust book remembers.
     pub(crate) fn sighting_after(&self, failure: Option<String>) -> Sighting<SightedIndex<'a>> {
         match failure {
@@ -198,9 +198,20 @@ pub(crate) const CONTACT_TTL_S: u64 = 7 * 24 * 3600;
 /// The most of a failure's reason the record keeps.
 const CONTACT_REASON_MAX: usize = 2_048;
 
-/// The record that holds the last failed contact with server `name`.
-pub(crate) fn contact_key(name: &str) -> String {
-    format!("contact/{name}")
+/// The record (`contact/<name>`) that holds the last failed contact with server `name`, written where it is used.
+pub(crate) struct ContactKey<'a>(pub &'a str);
+
+impl ContactKey<'_> {
+    /// Whether `key` (a record key as read back) is exactly this server's key.
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        key.strip_prefix(b"contact/") == Some(self.0.as_bytes())
+    }
+}
+
+impl std::fmt::Display for ContactKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "contact/{}", self.0)
+    }
 }
 
 /// The record's value for a failure: its reason, bounded.
@@ -219,9 +230,27 @@ pub(crate) fn contact_failure(value: &[u8]) -> Option<&str> {
         .filter(|reason| !reason.is_empty())
 }
 
-/// The failed contact among the records core answered a LOOKUP with: the hit at `key`.
-pub(crate) fn read_contact<'a>(bytes: &'a [u8], key: &str) -> Option<&'a str> {
-    crate::wire::lookup_value(bytes, key).and_then(contact_failure)
+/// The failed contact among the records core answered a LOOKUP with: the hit at server `name`'s record.
+pub(crate) fn read_contact<'a>(bytes: &'a [u8], name: &str) -> Option<&'a str> {
+    let key = ContactKey(name);
+    for rec in Records::new(bytes).flatten() {
+        if rec.tag != tag::LOOKUP_HIT {
+            continue;
+        }
+        let Ok((head, tail)) = rec.pod_tail::<plane::LookupHit>() else {
+            continue;
+        };
+        let Some((hit, value)) = usize::try_from(head.key_len)
+            .ok()
+            .and_then(|n| tail.split_at_checked(n))
+        else {
+            continue;
+        };
+        if key.names(hit) {
+            return contact_failure(value);
+        }
+    }
+    None
 }
 
 /// The `TRUST_ANS` for `check` among the records core answered with: its verdict on the server and its
