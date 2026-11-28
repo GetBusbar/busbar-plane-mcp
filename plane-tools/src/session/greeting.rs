@@ -5,7 +5,8 @@
 
 use std::sync::OnceLock;
 
-use busbar_contract::{json, spans};
+use busbar_contract::spans;
+use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::plane::{tag, ChanAttach};
 use busbar_plugin_sdk::records::{tag as generic, Records};
 

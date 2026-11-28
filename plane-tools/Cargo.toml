@@ -30,6 +30,9 @@ path = "src/lib.rs"
 [dependencies]
 # THE MIN-3 SDK (IF §15 rule 1): the one busbar crate a plugin names for its interface.
 busbar-plugin-sdk = { workspace = true }
+# The pure helpers the sdk does not carry yet: spans, the redaction digest, the URL and host parsers, the crypto seam, the section
+# grammar, the secret reference, the duration reader, vocab words.
+busbar-contract = { workspace = true }
 # The `Mcp-Name` header's `=?base64?…?=` sentinel for a name a header value cannot carry, and the base64url
 # of a random ask-state id.
 base64 = { workspace = true }
@@ -49,3 +52,4 @@ percent-encoding = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+busbar-plugin-test = { workspace = true }
