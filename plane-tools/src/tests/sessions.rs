@@ -130,9 +130,9 @@ fn a_post_naming_a_session_is_read_in_it_and_one_naming_none_is_stateless() {
     assert_eq!(
         arrive("POST", "", None, Some(ID), Some("2025-06-18"), Some(&body)),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: ID,
             carriage: Carriage::Endpoint,
-            header: Some("2025-06-18".to_owned()),
+            header: VersionHeader::Names(Revision::R2025_06_18),
             then: Then::Message,
         }
     );
@@ -168,9 +168,9 @@ fn a_message_posted_to_the_address_is_read_in_the_session_its_query_names() {
             Some(&body)
         ),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: ID,
             carriage: Carriage::Address,
-            header: None,
+            header: VersionHeader::Absent,
             then: Then::Message,
         }
     );
@@ -181,9 +181,9 @@ fn delete_names_a_session_or_is_405() {
     assert_eq!(
         arrive("DELETE", "", None, Some(ID), None, None),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: ID,
             carriage: Carriage::Endpoint,
-            header: None,
+            header: VersionHeader::Absent,
             then: Then::Delete,
         }
     );
@@ -226,9 +226,9 @@ fn a_get_is_the_legacy_stream_a_sessions_held_stream_or_405() {
             None
         ),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: ID,
             carriage: Carriage::Endpoint,
-            header: Some("2025-06-18".to_owned()),
+            header: VersionHeader::Names(Revision::R2025_06_18),
             then: Then::Stream,
         }
     );
@@ -291,9 +291,9 @@ fn a_get_requires_an_explicit_acceptable_event_stream_media_range() {
             None
         ),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: ID,
             carriage: Carriage::Endpoint,
-            header: None,
+            header: VersionHeader::Absent,
             then: Then::Stream,
         }
     );
@@ -303,30 +303,38 @@ fn a_get_requires_an_explicit_acceptable_event_stream_media_range() {
 fn a_session_is_served_on_its_own_carriage_and_revision() {
     let rec = SessionRec::new(Revision::R2025_06_18, false);
     assert_eq!(
-        admits(&rec, Carriage::Endpoint, Some("2025-06-18")),
+        admits(
+            &rec,
+            Carriage::Endpoint,
+            VersionHeader::of(Some("2025-06-18"))
+        ),
         Ok(Revision::R2025_06_18)
     );
     assert_eq!(
-        admits(&rec, Carriage::Endpoint, None),
+        admits(&rec, Carriage::Endpoint, VersionHeader::Absent),
         Ok(Revision::R2025_06_18),
         "an absent header never disagrees"
     );
     assert_eq!(
-        admits(&rec, Carriage::Endpoint, Some("2025-11-25")),
+        admits(
+            &rec,
+            Carriage::Endpoint,
+            VersionHeader::of(Some("2025-11-25"))
+        ),
         Err(STATUS_BAD_REQUEST)
     );
     assert_eq!(
-        admits(&rec, Carriage::Address, None),
+        admits(&rec, Carriage::Address, VersionHeader::Absent),
         Err(STATUS_NOT_FOUND),
         "an endpoint session is not at the address"
     );
     let legacy = SessionRec::new(Revision::R2024_11_05, true);
     assert_eq!(
-        admits(&legacy, Carriage::Address, None),
+        admits(&legacy, Carriage::Address, VersionHeader::Absent),
         Ok(Revision::R2024_11_05)
     );
     assert_eq!(
-        admits(&legacy, Carriage::Endpoint, None),
+        admits(&legacy, Carriage::Endpoint, VersionHeader::Absent),
         Err(STATUS_NOT_FOUND)
     );
 }
@@ -353,7 +361,7 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
     };
     assert_eq!(odd.revision(), None);
     assert_eq!(
-        admits(&odd, Carriage::Endpoint, None),
+        admits(&odd, Carriage::Endpoint, VersionHeader::Absent),
         Err(STATUS_NOT_FOUND)
     );
 }
@@ -776,7 +784,7 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         );
 
         let rec = SessionRec::decode(&rec.encode()).unwrap();
-        assert_eq!(admits(&rec, carriage, None), Ok(revision));
+        assert_eq!(admits(&rec, carriage, VersionHeader::Absent), Ok(revision));
         let session = rec.apps_session(ID.to_owned());
         let scope = Scope {
             session: session.as_ref(),

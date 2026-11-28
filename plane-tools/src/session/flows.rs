@@ -55,7 +55,7 @@ struct Stream {
 pub(super) struct Ses {
     id: String,
     carriage: Carriage,
-    header: Option<String>,
+    header: crate::revision::VersionHeader,
     then: Then,
     /// The message the session record is being read for, as written.
     message: Option<Raw>,
@@ -81,7 +81,7 @@ impl Ses {
         Ses {
             id: String::new(),
             carriage: Carriage::Endpoint,
-            header: None,
+            header: crate::revision::VersionHeader::Absent,
             then: Then::Message,
             message: None,
             opening: None,
@@ -110,7 +110,7 @@ impl Ses {
         Ses {
             id: String::new(),
             carriage: Carriage::Endpoint,
-            header: None,
+            header: crate::revision::VersionHeader::Absent,
             then: Then::Message,
             message: None,
             opening: None,
@@ -346,7 +346,7 @@ impl Mcp {
                 then,
             } => {
                 let mut ses = Ses::new(h, call.wall_ns);
-                ses.id = id;
+                ses.id = id.to_owned();
                 ses.carriage = carriage;
                 ses.header = header;
                 ses.then = then;
@@ -369,11 +369,7 @@ impl Mcp {
                 {
                     // Core accepts the conversation only here, before it answers the session lookup.
                     // The message is read in the revision its header names (none: `2024-11-05`).
-                    let revision = ses
-                        .header
-                        .as_deref()
-                        .and_then(Revision::parse)
-                        .unwrap_or(Revision::R2024_11_05);
+                    let revision = ses.header.revision().unwrap_or(Revision::R2024_11_05);
                     let params = ses
                         .message
                         .as_ref()
@@ -645,10 +641,7 @@ impl Mcp {
         let Some((rec, expected)) = found else {
             return self.session_refused(s, sessions::STATUS_NOT_FOUND, out);
         };
-        let Some((carriage, header, then)) = s
-            .ses
-            .as_ref()
-            .map(|x| (x.carriage, x.header.as_deref(), x.then))
+        let Some((carriage, header, then)) = s.ses.as_ref().map(|x| (x.carriage, x.header, x.then))
         else {
             return Ok(());
         };

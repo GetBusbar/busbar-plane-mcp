@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapt::{self, PostKind, SessionMethod};
 use crate::apps::{AppsCfg, Profile};
 use crate::raw::Raw;
-use crate::revision::{self, Revision};
+use crate::revision::{self, Revision, VersionHeader};
 use crate::tool_arrival::Refusal;
 
 /// How long a session lives without a message, in seconds (the record's TTL, renewed per message).
@@ -268,7 +268,7 @@ pub(crate) enum Then {
 
 /// What one arrival on the endpoint is, before any record is read.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Arrival {
+pub(crate) enum Arrival<'a> {
     /// Not a session's: the stateless revision, carried as before.
     Stateless,
     /// `initialize`: opens a session.
@@ -284,12 +284,12 @@ pub(crate) enum Arrival {
     Notice,
     /// A request in a session: read the record first.
     Session {
-        /// The session id (a well-formed one).
-        id: String,
+        /// The session id (a well-formed one), as the request carried it.
+        id: &'a str,
         /// How it arrived.
         carriage: Carriage,
-        /// The `MCP-Protocol-Version` the request carried.
-        header: Option<String>,
+        /// The `MCP-Protocol-Version` the request carried, as read.
+        header: VersionHeader,
         /// What it asks.
         then: Then,
     },
@@ -386,22 +386,22 @@ fn initialize_version<'a>(value: &'a Value, id: &impl Serialize) -> Result<&'a s
 /// `accept` holds the Accept field values, and `query` is the request's query string.
 pub(crate) fn arrive<'a>(
     verb: &str,
-    query: &str,
+    query: &'a str,
     accept: impl IntoIterator<Item = &'a str>,
-    session: Option<&str>,
+    session: Option<&'a str>,
     versions: impl IntoIterator<Item = &'a str>,
     body: Option<&Value>,
-) -> Arrival {
+) -> Arrival<'a> {
     let mut versions = versions.into_iter();
     let version = versions.next();
     let repeated_version = versions.next().is_some();
     let session = session.filter(|s| !s.is_empty());
-    let known = |id: &str, carriage: Carriage, then: Then| {
+    let known = |id: &'a str, carriage: Carriage, then: Then| {
         if valid_id(id) {
             Arrival::Session {
-                id: id.to_owned(),
+                id,
                 carriage,
-                header: version.map(str::to_owned),
+                header: VersionHeader::of(version),
                 then,
             }
         } else {
@@ -500,7 +500,7 @@ pub(crate) fn arrive<'a>(
 pub(crate) fn admits(
     rec: &SessionRec,
     carriage: Carriage,
-    header: Option<&str>,
+    header: VersionHeader,
 ) -> Result<Revision, u32> {
     let Some(revision) = rec.revision() else {
         return Err(STATUS_NOT_FOUND);
@@ -508,7 +508,7 @@ pub(crate) fn admits(
     if rec.legacy != (carriage == Carriage::Address) {
         return Err(STATUS_NOT_FOUND);
     }
-    if carriage == Carriage::Endpoint && revision::header_disagrees(revision, header) {
+    if carriage == Carriage::Endpoint && header.disagrees(revision) {
         return Err(STATUS_BAD_REQUEST);
     }
     Ok(revision)
