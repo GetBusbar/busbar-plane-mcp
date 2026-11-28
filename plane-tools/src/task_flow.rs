@@ -896,6 +896,7 @@ impl Mcp {
                 relayed,
                 local,
             } => match next {
+                #[cfg(test)]
                 Next::Parked => self.task_ack(s, out, false),
                 Next::Continue {
                     gen: _,

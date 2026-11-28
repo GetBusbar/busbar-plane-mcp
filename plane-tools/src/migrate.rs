@@ -43,8 +43,6 @@ pub(crate) struct Settled {
     pub config: Option<Vec<u8>>,
     /// The registrations, judged.
     pub section: ToolsCfg,
-    /// Core's public base URL, as bound (None when the bag held none).
-    pub public_url: Option<String>,
     /// The resource facts and admitted origins.
     pub resource: Resource,
 }
@@ -320,11 +318,9 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         }
     }
     let bindings = take_bindings(&mut top)?;
-    // Written by core at D_PUBLIC_URL_PATH before every open; the plane reads it, never writes it back: core
-    // refuses an operator config that already holds that position.
-    let public_url = top
-        .remove(&"public_url")
-        .and_then(|v| v.as_str().map(str::to_owned));
+    // Core writes `public_url` at D_PUBLIC_URL_PATH before every open; the plane keeps none of it in its
+    // settings, so the position is dropped from the bag.
+    top.remove(&"public_url");
     // CC-53: the audience (RFC 8707 `canonical_uri`) is core's, read only as `routes.<id>.audience`. A
     // current-shape block that still states it, beside the bag or inside its `resource` block, is written back
     // with it bound to every route a caller's credential is presented on, so core never reads the plane's word.
@@ -418,7 +414,6 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
     Ok(Settled {
         config: Some(normalized),
         section: parse_section(section)?,
-        public_url,
         resource,
     })
 }

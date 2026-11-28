@@ -341,18 +341,11 @@ pub(crate) fn is_bool(doc: &[u8], span: Span) -> bool {
 pub(crate) enum Part<'a> {
     /// A value as written.
     Written(&'a [u8]),
-    /// A string.
-    Text(&'a str),
     /// An object, member by member.
     Object(BTreeMap<Cow<'a, str>, Part<'a>>),
 }
 
 impl<'a> Part<'a> {
-    /// `{}`.
-    pub(crate) fn empty() -> Self {
-        Part::Object(BTreeMap::new())
-    }
-
     /// The object `doc` is (its members as written, the last of a duplicate key kept); `None` where
     /// it is no readable object.
     pub(crate) fn object_of(doc: &'a [u8]) -> Option<BTreeMap<Cow<'a, str>, Part<'a>>> {
@@ -372,7 +365,6 @@ impl serde::Serialize for Part<'_> {
                     json::parse(bytes).map_err(serde::ser::Error::custom)?;
                 serde::Serialize::serialize(&lazy, serializer)
             }
-            Part::Text(text) => serializer.serialize_str(text),
             Part::Object(members) => serializer.collect_map(members),
         }
     }

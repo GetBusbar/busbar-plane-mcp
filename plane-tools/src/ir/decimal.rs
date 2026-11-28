@@ -95,7 +95,7 @@ impl<'a> Decimal<'a> {
             return self.exponent.negative;
         };
         let digits = (self.significant - self.trailing) as i128;
-        power + digits <= 0 || (power == 0 && self.digits().copied().eq([b'1']))
+        power + digits <= 0 || (power == 0 && self.digits().copied().eq(*b"1"))
     }
 
     fn is_zero(&self) -> bool {

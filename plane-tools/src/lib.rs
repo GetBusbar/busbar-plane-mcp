@@ -785,8 +785,6 @@ pub struct Mcp {
     pub(crate) section: tools_config::ToolsCfg,
     pub(crate) catalogue: catalogue::Catalogue,
     pub(crate) resource: migrate::Resource,
-    /// Core's public base URL, written at `D_PUBLIC_URL_PATH`.
-    pub(crate) public_url: Option<String>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
     /// The ungoverned-stream diagnostic was raised (once per instance).
@@ -888,7 +886,6 @@ impl Open for Mcp {
             section: settled.section,
             catalogue,
             resource: settled.resource,
-            public_url: settled.public_url,
             carriers: carrier::Carriers::default(),
             converted,
             ungoverned_stream_noted: std::sync::atomic::AtomicBool::new(false),

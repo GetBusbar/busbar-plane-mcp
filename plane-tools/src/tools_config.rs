@@ -651,31 +651,6 @@ impl std::fmt::Debug for ChildEnvValue {
     }
 }
 
-/// Whether `url` is plaintext `http://` to a LOOPBACK host (`localhost`, `*.localhost`, `127/8`,
-/// `::1`): the one plaintext a registration's own URL may use at 1.6.0. Every other host needs
-/// https; a per-destination plaintext opt-in in core's `advanced.allow_destinations` arrives later.
-pub(crate) fn http_to_loopback(url: &str) -> bool {
-    let Ok(parts) = busbar_plugin_sdk::net::parse_url(url) else {
-        return false;
-    };
-    if !parts.scheme.eq_ignore_ascii_case("http") {
-        return false;
-    }
-    let host = parts
-        .host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    match busbar_plugin_sdk::net::host_ip(&host) {
-        Some(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Some(std::net::IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        None => host == "localhost" || host.ends_with(".localhost"),
-    }
-}
-
 /// The top-level `tools:` map, carrying the two `RESERVED_SECTION_KEYS`
 /// alongside the servers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

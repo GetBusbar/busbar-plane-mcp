@@ -33,12 +33,6 @@ impl OpClassId {
     pub const fn new(key: &'static str) -> Self {
         Self(key)
     }
-
-    /// The declared name.
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        self.0
-    }
 }
 
 impl std::fmt::Display for OpClassId {

@@ -409,6 +409,7 @@ pub type Records = Vec<(String, Vec<u8>)>;
 /// # Errors
 ///
 /// The value's length, when the records do not keep it.
+#[cfg(test)]
 pub fn document(value: &impl Serialize) -> Result<Vec<u8>, usize> {
     let bytes = json::to_vec(value).unwrap_or_default();
     if bytes.len() > kept_bytes() {
@@ -1497,6 +1498,7 @@ pub(crate) trait Ops {
         ttl_s: u64,
     ) -> Result<(), Fail>;
     /// Write the JSON of `value` under the key, expiring after `ttl_s` seconds.
+    #[cfg(test)]
     fn put_json<T: Serialize + ?Sized>(
         &mut self,
         key: fmt::Arguments<'_>,
@@ -1682,6 +1684,7 @@ pub enum Update {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Next {
     /// Some asks remain: the task stays parked.
+    #[cfg(test)]
     Parked,
     /// Every ask is answered: this node continues the task at `gen`, running the park's call.
     Continue {

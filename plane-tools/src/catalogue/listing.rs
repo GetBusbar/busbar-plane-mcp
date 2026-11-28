@@ -236,11 +236,13 @@ fn hash_rows(rows: impl IntoIterator<Item = u64>) -> u64 {
     key.0
 }
 
+#[cfg(test)]
 pub(super) trait ListedValue: Serialize {
     fn tree(&self) -> Value {
         json::to_value(self).unwrap_or_default()
     }
 }
+#[cfg(test)]
 impl<T: Serialize> ListedValue for T {}
 
 #[derive(Serialize)]

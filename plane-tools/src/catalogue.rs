@@ -8,17 +8,21 @@
 use std::collections::BTreeMap;
 
 use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _, Value};
+#[cfg(test)]
 use serde::Serialize;
 
 mod listing;
 pub(crate) use listing::{ListKind, Projection};
 
+#[cfg(test)]
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 
+#[cfg(test)]
 use crate::revision::Revision;
 use crate::sanitize::normalise;
 use crate::tools_config::{namespaced, AskRoundCfg, PromptMessageCfg, TaskSupport, ToolsCfg};
+#[cfg(test)]
 use listing::ListedValue as _;
 
 /// The caching scope every cacheable result names: a result is scoped to its caller's grant.
@@ -334,6 +338,7 @@ fn visible<'a, T>(
 }
 
 /// A successful answer: the result stamped `complete`, the id echoed.
+#[cfg(test)]
 #[must_use]
 pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
     if let Some(obj) = value.as_object_mut() {
@@ -478,6 +483,7 @@ impl Catalogue {
     /// EVERY GRANT A REQUEST ON THIS CATALOGUE CAN ASK, `(scope kind, name)`: each server, then each
     /// capability's published name.
     #[must_use]
+    #[cfg(test)]
     pub fn grants(&self) -> Vec<(&'static str, &str)> {
         self.grant_names().collect()
     }
@@ -597,6 +603,7 @@ impl Catalogue {
     }
 
     /// `tools/list`: the caller's tools, minus any the kernel's trust verdict hides (`hidden`).
+    #[cfg(test)]
     pub fn tools_list(
         &self,
         id: &impl Serialize,
@@ -610,6 +617,7 @@ impl Catalogue {
     /// app only (`visibility: ["app"]`) is listed when `app_sees` it (its member's Apps are on and the caller
     /// declared the extension), since the host, not the model, calls it and the host keeps it from the model;
     /// to any other caller it stays unlisted. The trust book's `hidden` hides whatever it hides either way.
+    #[cfg(test)]
     pub fn tools_list_seen(
         &self,
         id: &impl Serialize,
@@ -627,6 +635,7 @@ impl Catalogue {
     }
 
     /// `prompts/list`.
+    #[cfg(test)]
     pub fn prompts_list(
         &self,
         id: &impl Serialize,
@@ -637,6 +646,7 @@ impl Catalogue {
     }
 
     /// `resources/list`.
+    #[cfg(test)]
     pub fn resources_list(
         &self,
         id: &impl Serialize,
@@ -647,6 +657,7 @@ impl Catalogue {
     }
 
     /// `resources/templates/list`: the empty list for a caller who reaches none.
+    #[cfg(test)]
     pub fn resource_templates_list(
         &self,
         id: &impl Serialize,
@@ -684,6 +695,7 @@ impl ToolEntry {
 
     /// The entry as `tools/list` writes it.
     #[must_use]
+    #[cfg(test)]
     pub fn render(&self, revision: Revision) -> Value {
         self.listed(revision).tree()
     }
@@ -692,6 +704,7 @@ impl ToolEntry {
 impl PromptEntry {
     /// The entry as `prompts/list` writes it.
     #[must_use]
+    #[cfg(test)]
     pub fn render(&self) -> Value {
         self.listed().tree()
     }
@@ -700,6 +713,7 @@ impl PromptEntry {
 impl ResourceEntry {
     /// The entry as `resources/list` writes it.
     #[must_use]
+    #[cfg(test)]
     pub fn render(&self) -> Value {
         self.listed().tree()
     }
@@ -708,6 +722,7 @@ impl ResourceEntry {
 impl ResourceTemplateEntry {
     /// The entry as `resources/templates/list` writes it.
     #[must_use]
+    #[cfg(test)]
     pub fn render(&self) -> Value {
         self.listed().tree()
     }

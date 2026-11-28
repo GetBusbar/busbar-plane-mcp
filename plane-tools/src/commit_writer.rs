@@ -171,6 +171,7 @@ impl Ops for CommitWriter<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn put_json<T: serde::Serialize + ?Sized>(
         &mut self,
         key: fmt::Arguments<'_>,

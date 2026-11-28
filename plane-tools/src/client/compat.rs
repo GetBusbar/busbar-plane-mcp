@@ -332,6 +332,7 @@ pub fn message_address(base: &str, event_data: &str) -> Result<String, AddressRe
 }
 
 /// One event read off an event stream.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamEvent {
     /// The `event:` name, when the event named one.
@@ -351,6 +352,7 @@ pub struct StreamEvent {
 /// Completed comments and ignored fields release their budget. An oversized retained event or
 /// unfinished line is dropped and [`Self::overflowed`] says so.
 #[derive(Debug)]
+#[cfg(test)]
 pub struct EventReader {
     /// The current line, its terminator not yet seen.
     line: Vec<u8>,
@@ -368,6 +370,7 @@ pub struct EventReader {
     overflowed: bool,
 }
 
+#[cfg(test)]
 impl EventReader {
     /// A reader holding at most `max_pending` bytes of an unfinished event.
     #[must_use]
