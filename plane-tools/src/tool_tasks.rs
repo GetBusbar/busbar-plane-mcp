@@ -646,14 +646,12 @@ pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> 
     let end = busbar_plugin_sdk::spans::value_end(&bytes, 0)?;
     json::parse::<Raw>(bytes.get(..end)?).ok()
 }
-/// What an upstream's ask a task is parked on keeps: busbar's sealed state the retry presents, and the keys
-/// the upstream asked.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// What an upstream's ask a task is parked on keeps: busbar's sealed state the retry presents. The keys
+/// the upstream asked are the park's request keys, in its order: written from them, never kept twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relay {
     /// Busbar's sealed state the retry presents.
     pub state: String,
-    /// The upstream's `inputRequests` keys, in its order.
-    pub keys: Vec<String>,
 }
 
 /// The admitted registration and upstream tool, and the contract under which the caller answered.
@@ -831,10 +829,7 @@ impl Park {
             })
             .collect();
         Park {
-            relay: Some(Relay {
-                state,
-                keys: requests.iter().map(|(k, _)| k.clone()).collect(),
-            }),
+            relay: Some(Relay { state }),
             requests,
             round: 0,
             params,
@@ -910,7 +905,7 @@ impl Park {
             }),
             params: self.operator.is_none().then_some(&self.params),
             relay: self.relay.as_ref().map(|r| RelayDoc {
-                keys: &r.keys,
+                keys: Keys(&self.requests),
                 state: &r.state,
             }),
             requests: Pairs(&self.requests),
@@ -938,9 +933,15 @@ impl Park {
             digest: String,
             params: Option<Raw>,
             operator_v1: Option<StoredOperator>,
-            relay: Option<Relay>,
+            relay: Option<StoredRelay>,
             requests: Vec<(String, Raw)>,
             round: usize,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StoredRelay {
+            state: String,
+            keys: Vec<String>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -1017,7 +1018,7 @@ impl Park {
         }
         Some(Park {
             requests: stored.requests,
-            relay: stored.relay,
+            relay: stored.relay.map(|relay| Relay { state: relay.state }),
             round: stored.round,
             params,
             digest: stored.digest,
@@ -1080,7 +1081,7 @@ struct OperatorParkDoc<'a> {
 /// The relay member of a park document. Members in byte order.
 #[derive(Serialize)]
 struct RelayDoc<'a> {
-    keys: &'a [String],
+    keys: Keys<'a>,
     state: &'a str,
 }
 
@@ -1094,6 +1095,15 @@ impl<'a, I: Iterator<Item = (&'a str, &'a Raw)> + Clone> Serialize for Members<I
             map.serialize_entry(key, value)?;
         }
         map.end()
+    }
+}
+
+/// A relayed park's keys: its requests' keys, written as an array in their order.
+struct Keys<'a>(&'a [(String, Raw)]);
+
+impl Serialize for Keys<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|(key, _)| key.as_str()))
     }
 }
 

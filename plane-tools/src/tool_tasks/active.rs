@@ -226,10 +226,6 @@ fn representable(park: &Park) -> bool {
                     (true, params) => params.is_none_or(|p| p.first() == Some(&b'{')),
                 }
         })
-        && park
-            .relay
-            .as_ref()
-            .is_none_or(|r| r.keys.iter().eq(park.requests.iter().map(|(k, _)| k)))
 }
 
 type Answers = BTreeMap<String, Raw>;
@@ -359,7 +355,7 @@ impl ParkRead {
             || !task
                 .relayed
                 .keys()
-                .all(|k| park.relay.as_ref().is_some_and(|r| r.keys.contains(k)))
+                .all(|k| park.relay.is_some() && park.requests.iter().any(|(key, _)| key == k))
         {
             return None;
         }
