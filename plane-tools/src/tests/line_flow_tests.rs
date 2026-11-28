@@ -117,7 +117,7 @@ fn tool_content_is_lowered_for_the_negotiated_revision_on_both_transports() {
             let line = lowered(&answer, revision, &id, true);
             let (status, http) = crate::sessions::lowered(200, &answer, Some(revision));
             assert_eq!(status, 200);
-            for bytes in [line.as_ref(), http.as_slice()] {
+            for bytes in [line.as_ref(), &*http] {
                 let reply: Value = busbar_plugin_sdk::json::parse(bytes).unwrap();
                 assert_eq!(reply["id"], 3);
                 if fits {

@@ -658,7 +658,12 @@ impl Mcp {
         };
         match then {
             Then::Delete => {
-                wire::commit_redeem(out, super::COMMIT_CHECK, &key, None)?;
+                crate::commit_writer::key_into(
+                    &mut s.scratch,
+                    format_args!("{}", sessions::SessionKey(&id)),
+                )?;
+                let key = std::str::from_utf8(&s.scratch).map_err(|_| Fail::unsupported())?;
+                wire::commit_redeem(out, super::COMMIT_CHECK, key, None)?;
                 s.waiting |= wait::COMMIT;
                 Ok(())
             }
