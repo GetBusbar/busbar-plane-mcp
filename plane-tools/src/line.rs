@@ -275,14 +275,36 @@ fn notification(revision: Revision, body: &crate::raw::Raw) -> Option<crate::ir:
     }
 }
 
-/// A stable key for a JSON-RPC id: type-tagged, so the string `"1"` and the number `1` (which never
-/// correlate on the wire) never collide.
-#[must_use]
-pub fn id_key(id: &Value) -> String {
-    match id.as_str() {
-        Some(s) => format!("s:{s}"),
-        None => format!("n:{id}"),
+/// A sink that only checks the bytes written to it are `expected`, in order: it compares without building them.
+struct Same<'a> {
+    expected: &'a [u8],
+    equal: bool,
+}
+
+impl std::io::Write for Same<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.expected.strip_prefix(buf) {
+            Some(rest) => self.expected = rest,
+            None => self.equal = false,
+        }
+        Ok(buf.len())
     }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether `written`, a JSON-RPC id as the carrier wrote it, is `id`. The text is type-tagged by its quotes, so
+/// the string `"1"` and the number `1` (which never correlate on the wire) never match; `id` is written
+/// against `written` as it goes, and nothing is built.
+#[must_use]
+pub fn id_is(written: &[u8], id: &Value) -> bool {
+    let mut same = Same {
+        expected: written,
+        equal: true,
+    };
+    json::to_writer(&mut same, id).is_ok() && same.equal && same.expected.is_empty()
 }
 
 /// ONE LIVE ASK ROUND for one request: the request it continues, the round's asks in order, the
@@ -291,8 +313,6 @@ pub fn id_key(id: &Value) -> String {
 pub struct LiveAsk {
     /// The request as the caller sent it (its id is the caller's), as written.
     pub original: crate::raw::Raw,
-    /// The request's id as [`id_key`] names it, `None` when it has none: what a cancel names it by.
-    pub request: Option<String>,
     /// The `input_required` result itself: what the caller is handed when it does not answer.
     pub fallback: Vec<u8>,
     /// The asks not yet issued, in order: `(key, method, params)`.
@@ -335,18 +355,8 @@ impl LiveAsk {
             return None;
         }
         queued.reverse();
-        // The id alone is read out of the written request: the rest stays bytes until a retry.
-        let request = match busbar_plugin_sdk::spans::resolve_pointer(original.as_bytes(), "/id") {
-            busbar_plugin_sdk::spans::Resolved::Found(span) => {
-                crate::codec::wire_json::parse(span.of(original.as_bytes()))
-                    .ok()
-                    .map(|id| id_key(&id))
-            }
-            _ => None,
-        };
         Some(LiveAsk {
             original,
-            request,
             fallback,
             queued,
             current: String::new(),
@@ -355,6 +365,18 @@ impl LiveAsk {
             round,
             deadline_ns: 0,
         })
+    }
+
+    /// Whether this round continues the request whose id is `id`: the id alone is read out of the written
+    /// request (the rest stays bytes until a retry), and a request with no id is never named.
+    #[must_use]
+    pub fn continues(&self, id: &Value) -> bool {
+        match busbar_plugin_sdk::spans::resolve_pointer(self.original.as_bytes(), "/id") {
+            busbar_plugin_sdk::spans::Resolved::Found(span) => {
+                id_is(span.of(self.original.as_bytes()), id)
+            }
+            _ => false,
+        }
     }
 
     /// Starts the clock on the ask in flight: it lapses [`ASK_TIMEOUT_NS`] after `now_ns`.
