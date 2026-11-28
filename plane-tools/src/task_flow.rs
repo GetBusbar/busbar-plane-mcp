@@ -138,7 +138,7 @@ struct Continue {
 #[derive(Debug)]
 pub(crate) struct TaskCall {
     /// The `taskId`.
-    pub id: String,
+    pub id: TaskId,
     /// The verb, when this session started as one.
     pub verb: Option<Verb>,
     /// The JSON-RPC id of the request that began this session.
@@ -179,7 +179,7 @@ pub(crate) struct TaskCall {
 }
 
 impl TaskCall {
-    fn new(id: String, verb: Option<Verb>, rpc_id: Raw, ack: Ack) -> Self {
+    fn new(id: TaskId, verb: Option<Verb>, rpc_id: Raw, ack: Ack) -> Self {
         TaskCall {
             id,
             verb,
@@ -236,7 +236,12 @@ impl TaskCall {
     /// A runner whose call went out at `sent_ns`, its lease taken then (the session gate's tests).
     #[cfg(test)]
     pub(crate) fn live_for_test(sent_ns: u64) -> Self {
-        let mut t = TaskCall::new(String::from("test"), None, Raw::null(), Ack::Created);
+        let mut t = TaskCall::new(
+            TaskId::new("test").expect("well formed"),
+            None,
+            Raw::null(),
+            Ack::Created,
+        );
         t.lease_from(sent_ns);
         t.runner = true;
         t.live = true;
@@ -316,6 +321,61 @@ fn done(id: &impl serde::Serialize) -> Vec<u8> {
 }
 
 /// Whether `id` is shaped like a task id this plane minted.
+/// A task's id, held inline: at most 64 bytes of `[A-Za-z0-9_-]` ([`well_formed`]), so taking or
+/// copying one is never a heap allocation (read once from the request, or minted).
+#[derive(Clone, Copy)]
+pub(crate) struct TaskId {
+    bytes: [u8; 64],
+    len: u8,
+}
+
+impl TaskId {
+    /// `id`, when it is well formed.
+    pub(crate) fn new(id: &str) -> Option<Self> {
+        if !well_formed(id) {
+            return None;
+        }
+        let mut bytes = [0u8; 64];
+        bytes.get_mut(..id.len())?.copy_from_slice(id.as_bytes());
+        Some(Self {
+            bytes,
+            len: u8::try_from(id.len()).ok()?,
+        })
+    }
+
+    /// The id.
+    pub(crate) fn as_str(&self) -> &str {
+        let bytes = self.bytes.get(..usize::from(self.len)).unwrap_or_default();
+        std::str::from_utf8(bytes).unwrap_or_default()
+    }
+}
+
+impl std::ops::Deref for TaskId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for TaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for TaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq for TaskId {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
 fn well_formed(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -574,8 +634,7 @@ impl Mcp {
             .params
             .as_ref()
             .and_then(|p| crate::checks::text_member(p.as_bytes(), "taskId"))
-            .filter(|t| well_formed(t))
-            .map(std::borrow::Cow::into_owned);
+            .and_then(|t| TaskId::new(&t));
         let Some(task_id) = task_id else {
             return call.refuse(out, &call::task_verb(id, call.params.as_ref()));
         };
@@ -623,7 +682,7 @@ impl Mcp {
         }
         let mut hits = std::mem::take(&mut t.hits);
         let bad = std::mem::take(&mut t.read_bad);
-        let (id, rpc_id) = (t.id.clone(), t.rpc_id.clone());
+        let (id, rpc_id) = (t.id, t.rpc_id.clone());
         match std::mem::replace(&mut t.read, TaskRead::Header) {
             TaskRead::Versioned(_) if bad => s.refuse(out, &unreadable_task(&rpc_id)),
             TaskRead::Versioned(read) => self.versioned_read_done(s, out, read),
@@ -808,7 +867,7 @@ impl Mcp {
         let Some(t) = s.task.as_ref() else {
             return Ok(());
         };
-        let (id, rpc_id) = (t.id.clone(), t.rpc_id.clone());
+        let (id, rpc_id) = (t.id, t.rpc_id.clone());
         if cancelled {
             let row = call::AuditRow::task_cancel(&id);
             wire::audit(
@@ -1023,7 +1082,17 @@ impl Mcp {
         let Ok(random) = h.random::<16>() else {
             return s.refuse(out, &start_unavailable(admitted.id));
         };
-        let id = URL_SAFE_NO_PAD.encode(random);
+        // 16 random bytes are 22 url-safe base64 digits, encoded on the stack.
+        let mut minted = [0u8; 22];
+        let id = URL_SAFE_NO_PAD
+            .encode_slice(random, &mut minted)
+            .ok()
+            .and_then(|n| minted.get(..n))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(TaskId::new);
+        let Some(id) = id else {
+            return s.refuse(out, &start_unavailable(admitted.id));
+        };
         let now = wall_ms(s);
         let run = run_params(&admitted, s.params.as_ref());
         let first = tasks::next_round(
@@ -1662,7 +1731,7 @@ mod update_tests {
     #[test]
     fn only_the_confirmed_run_window_allows_member_sends() {
         let mut call = TaskCall::new(
-            String::from("test"),
+            TaskId::new("test").expect("well formed"),
             Some(Verb::Update),
             Raw::null(),
             Ack::Updated,
