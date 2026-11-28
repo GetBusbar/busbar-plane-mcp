@@ -2594,9 +2594,3 @@ fn result_bytes(body: &[u8]) -> Option<&str> {
 #[cfg(test)]
 #[path = "tests/call.rs"]
 mod tests;
-
-/// [`relayed`], for the release test.
-#[cfg(test)]
-pub(crate) fn relayed_for_test(id: &Raw, body: &[u8]) -> Vec<u8> {
-    relayed(id, body)
-}

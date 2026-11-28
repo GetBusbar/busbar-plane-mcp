@@ -701,33 +701,6 @@ impl ToolEntry {
     }
 }
 
-impl PromptEntry {
-    /// The entry as `prompts/list` writes it.
-    #[must_use]
-    #[cfg(test)]
-    pub fn render(&self) -> Value {
-        self.listed().tree()
-    }
-}
-
-impl ResourceEntry {
-    /// The entry as `resources/list` writes it.
-    #[must_use]
-    #[cfg(test)]
-    pub fn render(&self) -> Value {
-        self.listed().tree()
-    }
-}
-
-impl ResourceTemplateEntry {
-    /// The entry as `resources/templates/list` writes it.
-    #[must_use]
-    #[cfg(test)]
-    pub fn render(&self) -> Value {
-        self.listed().tree()
-    }
-}
-
 #[cfg(test)]
 #[path = "tests/catalogue.rs"]
 mod tests;

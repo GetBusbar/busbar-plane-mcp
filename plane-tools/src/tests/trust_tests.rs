@@ -718,7 +718,6 @@ fn the_lazily_written_views_are_the_tree_views_bytes() {
     ];
     for items in &sets {
         let old_items = old_items(items);
-        let items = items;
         for sighting in &sightings {
             assert_eq!(
                 reference::old_trust_view("fs", &def, sighting, &old_items).into_bytes(),

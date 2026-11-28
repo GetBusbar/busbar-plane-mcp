@@ -904,8 +904,8 @@ impl Mcp {
                     state,
                 } => {
                     let parts = Continue {
-                        park,
-                        state,
+                        park: *park,
+                        state: *state,
                         local: *local,
                         answers,
                         relayed,

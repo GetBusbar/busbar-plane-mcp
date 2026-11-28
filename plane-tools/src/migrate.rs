@@ -492,7 +492,8 @@ mod declared_tests {
             b"{}",
             br#"{"public_url":"https://gateway.example.com"}"#,
         ] {
-            let settled = settle(empty).expect(std::str::from_utf8(empty).unwrap());
+            let settled = settle(empty)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", std::str::from_utf8(empty).unwrap()));
             assert!(settled.section.servers.is_empty());
             assert_eq!(settled.resource, Resource::default());
             let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
@@ -612,7 +613,8 @@ mod documented_block_tests {
             "authorization_servers": [format!(" \t{issuer}\r\n ")],
             "scopes_supported": [scope],
         });
-        for bag in [json!({"format": FORMAT, "resource": block})] {
+        {
+            let bag = json!({"format": FORMAT, "resource": block});
             let open = settle(&json::to_vec(&bag).expect("JSON")).expect("padded issuer");
             assert_eq!(open.resource.authorization_servers, vec![issuer.to_owned()]);
             assert_eq!(open.resource.scopes_supported, vec![scope.to_owned()]);
@@ -675,7 +677,8 @@ mod documented_block_tests {
             br#"{"format":2,"canonical_uri":"https://gateway.example.com/mcp"}"#,
             br#"{"format":2,"resource":{},"servers":{}}"#,
         ] {
-            let settled = settle(bag).expect(std::str::from_utf8(bag).unwrap());
+            let settled = settle(bag)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", std::str::from_utf8(bag).unwrap()));
             assert!(settled.resource.authorization_servers.is_empty());
         }
         // The pre-format-2 flat spelling is gone (bc3fee2b); the same issuer-free endpoint is a format-2 block.

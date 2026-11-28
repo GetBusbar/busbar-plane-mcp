@@ -341,7 +341,7 @@ fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
     assert_eq!(contact_failure(record), Some(reason));
     assert_eq!(contact_failure(b""), None, "an empty record is no failure");
 
-    let hit = contact_hit(&contact_key("fs"), &record);
+    let hit = contact_hit(&contact_key("fs"), record);
     assert_eq!(read_contact(&hit, &contact_key("fs")), Some(reason));
     assert_eq!(
         read_contact(&hit, &contact_key("other")),

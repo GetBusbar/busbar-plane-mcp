@@ -1691,9 +1691,9 @@ pub enum Next {
         /// The new generation, whose run claim the commit took.
         gen: u64,
         /// The park resumed.
-        park: Park,
+        park: Box<Park>,
         /// The state the commit wrote (exact: the runner predicates on it).
-        state: State,
+        state: Box<State>,
     },
 }
 
@@ -1793,8 +1793,8 @@ pub(crate) fn plan_update(
         Ok(Update::Commit {
             next: Next::Continue {
                 gen,
-                park: park.clone(),
-                state,
+                park: Box::new(park.clone()),
+                state: Box::new(state),
             },
         })
     } else {

@@ -421,8 +421,10 @@ mod page_budget_tests {
         let first = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"nextCursor":"last"}}"#;
         let page = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"last"}]}}"#;
         for extra in [0, 1] {
-            let mut pages = Pages::default();
-            pages.listed_bytes = crate::session::ANSWER_MAX - 2 - tools.len() + extra;
+            let mut pages = Pages {
+                listed_bytes: crate::session::ANSWER_MAX - 2 - tools.len() + extra,
+                ..Pages::default()
+            };
             assert!(
                 matches!(pages.take(200, first, false, &LISTING_ID), Page::More(cursor) if cursor == "last")
             );
