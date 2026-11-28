@@ -141,8 +141,11 @@ impl Mcp {
                     // seam (lane D): the raised line as the tree the session lane still reads.
                     *message = raised.to_value();
                 }
-                Err(error) => match crate::tool_arrival::request(&written) {
-                    Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
+                Err(error) => {
+                    // Notifications and malformed envelopes retain the dispatcher's normal handling.
+                    if let Ok(crate::tool_arrival::Envelope::Request { id, .. }) =
+                        crate::tool_arrival::request(&written)
+                    {
                         let body = busbar_plugin_sdk::jsonrpc::error_bytes(
                             id.as_bytes(),
                             crate::codec::CODE_INVALID_PARAMS,
@@ -154,9 +157,7 @@ impl Mcp {
                         );
                         return self.line_answer(call, out, &body);
                     }
-                    // Notifications and malformed envelopes retain the dispatcher's normal handling.
-                    _ => (),
-                },
+                }
             }
         }
         call.original = Some(crate::raw::Raw::of(message));

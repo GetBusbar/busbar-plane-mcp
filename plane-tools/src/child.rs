@@ -61,7 +61,7 @@ pub(crate) fn react(
                     return Reaction::Reply(peer::refused(
                         &id,
                         refusal.audit_reason(),
-                        &refusal.to_string(),
+                        &crate::cold::owned!("{refusal}"),
                     ));
                 }
                 Reaction::NeedsOwner(id)
@@ -99,7 +99,7 @@ pub(crate) fn unattributed(
         Some(ServerMessage::Request { id, verb }) => match verb.ask() {
             Some(ask) if grants.allows(ask) => {
                 let kind = ask.key();
-                let text = format!(
+                let text = crate::cold::owned!(
                     "server `{member}` asked for `{kind}` while busbar was relaying it no call, and a \
                      request over stdio names no call it serves, so the ask has no caller to go to; it \
                      is refused rather than put to another caller."

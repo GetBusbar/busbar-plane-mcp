@@ -79,7 +79,9 @@ fn a_line_answers_busbar_only_under_an_id_busbar_minted() {
         cancelled(crate::registry::Revision::R2026_07_28, &cancel),
         Some(json!(3))
     );
-    assert_ne!(id_key(&json!("1")), id_key(&json!(1)));
+    assert!(id_is(b"1", &json!(1)) && id_is(b"\"1\"", &json!("1")));
+    assert!(!id_is(b"\"1\"", &json!(1)) && !id_is(b"1", &json!("1")));
+    assert!(!id_is(b"12", &json!(1)) && !id_is(b"1", &json!(12)));
 }
 
 #[test]

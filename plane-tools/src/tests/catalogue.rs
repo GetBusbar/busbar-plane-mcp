@@ -207,13 +207,13 @@ fn the_server_grant_and_the_capability_grant_are_both_required() {
     ];
     for half in halves {
         let admit = holding(half);
-        assert!(c.tools_for(&admit).is_empty());
-        assert!(c.prompts_for(&admit).is_empty());
-        assert!(c.resources_for(&admit).is_empty());
-        assert!(c.resource_templates_for(&admit).is_empty());
+        assert_eq!(c.tools_for(&admit).count(), 0);
+        assert_eq!(c.prompts_for(&admit).count(), 0);
+        assert_eq!(c.resources_for(&admit).count(), 0);
+        assert_eq!(c.resource_templates_for(&admit).count(), 0);
     }
     let prompt = holding(&["mcp_server:fs", "mcp_tool:fs_summarise"]);
-    assert_eq!(c.prompts_for(&prompt).len(), 1);
+    assert_eq!(c.prompts_for(&prompt).count(), 1);
 
     let resource = holding(&["mcp_server:fs", "mcp_tool:fs_file:///readme"]);
     let listed = read(c.resources_list(&json!(1), &resource));
@@ -285,7 +285,7 @@ fn an_empty_section_is_an_empty_registry() {
 #[test]
 fn uri_template_backtracks_when_a_binding_contains_the_suffix() {
     let bound = match_uri_template("notes://{id}.md", "notes://v1.md.md").unwrap();
-    assert_eq!(bound.get("id").map(String::as_str), Some("v1.md"));
+    assert_eq!(bound.get("id").copied(), Some("v1.md"));
     assert!(match_uri_template("notes://{id}.md", "notes://a/b.md").is_none());
 }
 
@@ -302,8 +302,8 @@ fn resource_lookup_does_not_probe_grants_for_unrelated_uris() {
 #[test]
 fn uri_template_matches_overlapping_literal_suffixes() {
     let bound = match_uri_template("test:///{x}aa{y}", "test:///aaab").unwrap();
-    assert_eq!(bound.get("x").map(String::as_str), Some("a"));
-    assert_eq!(bound.get("y").map(String::as_str), Some("b"));
+    assert_eq!(bound.get("x").copied(), Some("a"));
+    assert_eq!(bound.get("y").copied(), Some("b"));
 }
 
 /// A tool visible to its app only is not listed to a caller whose host does not render the member's Apps, and

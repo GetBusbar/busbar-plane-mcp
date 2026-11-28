@@ -248,7 +248,6 @@ fn published_names(cfg: &ToolsCfg) -> Vec<String> {
     let cat = crate::catalogue::Catalogue::build(1, cfg);
     let mut names: Vec<String> = cat
         .tools_for(&|_, _| true)
-        .into_iter()
         .map(|t| t.namespaced.to_string())
         .collect();
     names.sort();
@@ -289,7 +288,7 @@ fn publish_as_is_the_published_name_and_the_namespaced_default_is_then_gone() {
     validate_published_names(&cfg).expect("one tool cannot collide with itself");
 
     let cat = crate::catalogue::Catalogue::build(1, &cfg);
-    let all = cat.tools_for(&|_, _| true);
+    let all: Vec<_> = cat.tools_for(&|_, _| true).collect();
 
     assert_eq!(
         all.len(),

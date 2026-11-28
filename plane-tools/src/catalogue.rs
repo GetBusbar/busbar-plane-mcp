@@ -5,7 +5,7 @@
 //! registers, built once per generation from the section that generation's snapshot was published
 //! over.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _, Value};
 #[cfg(test)]
@@ -218,22 +218,28 @@ pub enum Lookup<T> {
     One(T),
     /// None, or none the caller may see: one answer for both.
     NotFound,
-    /// More than one the caller may see, named and sorted.
-    Ambiguous(Vec<String>),
+    /// More than one the caller may see, named (and so sorted).
+    Ambiguous(BTreeSet<String>),
 }
 
 impl<T> Lookup<T> {
-    /// What `found` comes to: none, exactly one, or several named (by `name`) and sorted.
-    fn of(mut found: Vec<T>, name: impl Fn(&T) -> String) -> Self {
-        match found.len() {
-            0 => Lookup::NotFound,
-            1 => Lookup::One(found.remove(0)),
-            _ => {
-                let mut names: Vec<String> = found.iter().map(name).collect();
-                names.sort();
-                Lookup::Ambiguous(names)
-            }
-        }
+    /// What `found` comes to: none, exactly one, or several named (by `name`) and sorted. Only a second
+    /// item makes it a refusal, and only then are names built (the set keeps them sorted).
+    fn of(mut found: impl Iterator<Item = T>, name: impl Fn(&T) -> &str) -> Self {
+        let Some(first) = found.next() else {
+            return Lookup::NotFound;
+        };
+        let Some(second) = found.next() else {
+            return Lookup::One(first);
+        };
+        let mut names = BTreeSet::new();
+        names.extend(
+            std::iter::once(first)
+                .chain(std::iter::once(second))
+                .chain(found)
+                .map(|item| crate::cold::owned!("{}", name(&item))),
+        );
+        Lookup::Ambiguous(names)
     }
 }
 
@@ -243,13 +249,16 @@ pub(crate) const MAX_TEMPLATE_DEPTH: usize = 64;
 /// MATCH one level-1 uri template against a concrete uri. A binding is non-empty and holds no `/`,
 /// so one template approves one shape and never a subtree.
 #[must_use]
-pub fn match_uri_template(template: &str, uri: &str) -> Option<BTreeMap<String, String>> {
-    fn matching(
-        template: &str,
-        uri: &str,
+pub fn match_uri_template<'a>(
+    template: &'a str,
+    uri: &'a str,
+) -> Option<BTreeMap<&'a str, &'a str>> {
+    fn matching<'a>(
+        template: &'a str,
+        uri: &'a str,
         depth: usize,
         budget: &mut usize,
-    ) -> Option<BTreeMap<String, String>> {
+    ) -> Option<BTreeMap<&'a str, &'a str>> {
         *budget = budget.checked_sub(1)?;
         if depth > MAX_TEMPLATE_DEPTH {
             return None;
@@ -267,7 +276,9 @@ pub fn match_uri_template(template: &str, uri: &str) -> Option<BTreeMap<String, 
             if uri.is_empty() || uri.contains('/') || !tail.is_empty() {
                 return None;
             }
-            return Some(BTreeMap::from([(name.to_string(), uri.to_string())]));
+            let mut bindings = BTreeMap::new();
+            bindings.insert(name, uri);
+            return Some(bindings);
         }
         for (at, _) in uri.char_indices() {
             *budget = budget.checked_sub(1)?;
@@ -282,9 +293,7 @@ pub fn match_uri_template(template: &str, uri: &str) -> Option<BTreeMap<String, 
                 continue;
             }
             if let Some(mut bindings) = matching(tail, &uri[at..], depth + 1, budget) {
-                bindings
-                    .entry(name.to_string())
-                    .or_insert_with(|| value.to_string());
+                bindings.entry(name).or_insert(value);
                 return Some(bindings);
             }
         }
@@ -327,14 +336,13 @@ pub(crate) fn granted(admit: &impl Fn(&str, &str) -> bool, server: &str, namespa
 /// The entries the caller may see: both grants of each (`names`: its server and published name).
 fn visible<'a, T>(
     entries: &'a BTreeMap<String, T>,
-    admit: &impl Fn(&str, &str) -> bool,
-    names: impl Fn(&T) -> (&str, &str),
-) -> Vec<&'a T> {
-    let seen = |e: &&T| {
+    admit: &'a (impl Fn(&str, &str) -> bool),
+    names: impl Fn(&T) -> (&str, &str) + 'a,
+) -> impl Iterator<Item = &'a T> + 'a {
+    entries.values().filter(move |e| {
         let (server, published) = names(e);
         granted(admit, server, published)
-    };
-    entries.values().filter(seen).collect()
+    })
 }
 
 /// A successful answer: the result stamped `complete`, the id echoed.
@@ -534,27 +542,35 @@ impl Catalogue {
     }
 
     /// The tools this caller may see, in published-name order.
-    pub fn tools_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&ToolEntry> {
+    pub fn tools_for<'a>(
+        &'a self,
+        admit: &'a (impl Fn(&str, &str) -> bool),
+    ) -> impl Iterator<Item = &'a ToolEntry> + 'a {
         self.all_tools()
-            .filter(|t| granted(admit, &t.server, &t.namespaced))
-            .collect()
+            .filter(move |t| granted(admit, &t.server, &t.namespaced))
     }
 
     /// The prompts this caller may see.
-    pub fn prompts_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&PromptEntry> {
+    pub fn prompts_for<'a>(
+        &'a self,
+        admit: &'a (impl Fn(&str, &str) -> bool),
+    ) -> impl Iterator<Item = &'a PromptEntry> + 'a {
         visible(&self.prompts, admit, |p| (&p.server, &p.namespaced))
     }
 
     /// The resources this caller may see.
-    pub fn resources_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&ResourceEntry> {
+    pub fn resources_for<'a>(
+        &'a self,
+        admit: &'a (impl Fn(&str, &str) -> bool),
+    ) -> impl Iterator<Item = &'a ResourceEntry> + 'a {
         visible(&self.resources, admit, |r| (&r.server, &r.namespaced))
     }
 
     /// The resource templates this caller may see.
-    pub fn resource_templates_for(
-        &self,
-        admit: &impl Fn(&str, &str) -> bool,
-    ) -> Vec<&ResourceTemplateEntry> {
+    pub fn resource_templates_for<'a>(
+        &'a self,
+        admit: &'a (impl Fn(&str, &str) -> bool),
+    ) -> impl Iterator<Item = &'a ResourceTemplateEntry> + 'a {
         visible(&self.resource_templates, admit, |t| {
             (&t.server, &t.namespaced)
         })
@@ -574,32 +590,32 @@ impl Catalogue {
 
     /// The resource a caller's uri names, among those its grants reach. Two reachable approvals of
     /// one uri are named, sorted by server, never picked between.
-    pub fn resource_by_uri(
-        &self,
+    pub fn resource_by_uri<'a>(
+        &'a self,
         admit: &impl Fn(&str, &str) -> bool,
         uri: &str,
-    ) -> Lookup<&ResourceEntry> {
+    ) -> Lookup<&'a ResourceEntry> {
         let found = self
             .resources
             .values()
             .filter(|r| r.uri == uri)
             .filter(|r| granted(admit, &r.server, &r.namespaced));
-        Lookup::of(found.collect(), |r| r.server.clone())
+        Lookup::of(found, |r| r.server.as_str())
     }
 
     /// The template a caller's expanded uri matches, among those its grants reach, with its
     /// bindings.
-    pub fn resource_template_for(
-        &self,
+    pub fn resource_template_for<'a>(
+        &'a self,
         admit: &impl Fn(&str, &str) -> bool,
-        uri: &str,
-    ) -> Lookup<(&ResourceTemplateEntry, BTreeMap<String, String>)> {
+        uri: &'a str,
+    ) -> Lookup<(&'a ResourceTemplateEntry, BTreeMap<&'a str, &'a str>)> {
         let found = self
             .resource_templates
             .values()
             .filter(|t| granted(admit, &t.server, &t.namespaced))
             .filter_map(|t| match_uri_template(&t.uri_template, uri).map(|b| (t, b)));
-        Lookup::of(found.collect(), |(t, _)| t.namespaced.clone())
+        Lookup::of(found, |(t, _)| t.namespaced.as_str())
     }
 
     /// `tools/list`: the caller's tools, minus any the kernel's trust verdict hides (`hidden`).

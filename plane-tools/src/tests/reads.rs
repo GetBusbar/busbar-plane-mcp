@@ -289,7 +289,7 @@ fn nothing_reachable_is_not_found_and_a_missing_uri_is_invalid() {
 fn a_template_binds_one_segment_and_never_a_subtree() {
     let t = "file:///t/{id}/data";
     assert_eq!(
-        crate::catalogue::match_uri_template(t, "file:///t/7/data").map(|b| b["id"].clone()),
+        crate::catalogue::match_uri_template(t, "file:///t/7/data").map(|b| b["id"].to_string()),
         Some("7".to_string())
     );
     assert_eq!(
