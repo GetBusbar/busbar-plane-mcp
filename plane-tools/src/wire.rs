@@ -326,55 +326,6 @@ pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<
     Ok(())
 }
 
-/// DELETE of one record key in the caller's scope.
-pub(crate) fn delete_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::DELETE,
-        &U32Rec {
-            value: plane::LK_CALLER,
-            _r: 0,
-        },
-        key.as_bytes(),
-    )?;
-    Ok(())
-}
-
-/// LOOKUP of one record key shared by the whole instance (not scoped to the caller).
-pub(crate) fn lookup_shared(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::LOOKUP,
-        &LookupRec { flags: 0, limit: 1 },
-        key.as_bytes(),
-    )?;
-    Ok(())
-}
-
-/// STORE of one record shared by the whole instance, expiring after `ttl_s`.
-pub(crate) fn store_shared(
-    out: &mut Out<'_>,
-    buf: &mut Vec<u8>,
-    key: &str,
-    value: &[u8],
-    ttl_s: u64,
-) -> Result<(), Fail> {
-    let record = StoreRec {
-        flags: 0,
-        key_len: len32(key.len())?,
-        ttl_s,
-    };
-    buf.clear();
-    buf.extend_from_slice(key.as_bytes());
-    buf.extend_from_slice(value);
-    out.put_pod_tail(tag::STORE, &record, buf)?;
-    Ok(())
-}
-
-/// DELETE of one record key shared by the whole instance.
-pub(crate) fn delete_shared(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
-    out.put_pod_tail(tag::DELETE, &U32Rec { value: 0, _r: 0 }, key.as_bytes())?;
-    Ok(())
-}
-
 /// FINISH: this session is over.
 pub(crate) fn finish(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(tag::FINISH, &[])?;
@@ -429,27 +380,6 @@ pub(crate) fn sight<'a>(
     }
     out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use busbar_plugin_sdk::records::{Records, Reply};
-
-    /// A settled call states three LEDGER rows, the whole count of each (no retired USAGE or EXPECT).
-    #[test]
-    fn a_settled_call_states_its_three_ledger_rows() {
-        let mut out = Reply::new();
-        super::call_ledger(&mut out, 42).expect("written");
-        let recs: Vec<_> = Records::new(out.as_bytes())
-            .collect::<Result<_, _>>()
-            .expect("framed");
-        assert!(recs.iter().all(|r| r.tag == crate::ledger::LEDGER));
-        let rows: Vec<_> = recs
-            .iter()
-            .map(|r| crate::ledger::row(r.body).expect("a LEDGER row"))
-            .collect();
-        assert_eq!(rows, [("tool_calls", 1), ("bytes", 42), ("per_request", 1)]);
-    }
 }
 
 /// A record key built from parts (`format_args!`), formatted into `buf` (the caller's reused buffer, cleared
@@ -515,7 +445,7 @@ pub(crate) fn store_caller_at(
     Ok(())
 }
 
-/// [`delete_caller`] of a key built from parts, formatted into `buf`.
+/// DELETE of one record key in the caller's scope, the key built from parts, formatted into `buf`.
 pub(crate) fn delete_caller_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -533,7 +463,7 @@ pub(crate) fn delete_caller_at(
     Ok(())
 }
 
-/// [`lookup_shared`] of a key built from parts, formatted into `buf`.
+/// LOOKUP of one record key shared by the whole instance, built from parts, formatted into `buf`.
 pub(crate) fn lookup_shared_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -544,7 +474,8 @@ pub(crate) fn lookup_shared_at(
     Ok(())
 }
 
-/// [`store_shared`] of a key built from parts: key and value formatted into `buf`, one record body.
+/// STORE of one instance-wide record, expiring after `ttl_s`, its key built from parts: key and
+/// value formatted into `buf`, one record body.
 pub(crate) fn store_shared_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -563,7 +494,7 @@ pub(crate) fn store_shared_at(
     Ok(())
 }
 
-/// [`delete_shared`] of a key built from parts, formatted into `buf`.
+/// DELETE of one record key shared by the whole instance, built from parts, formatted into `buf`.
 pub(crate) fn delete_shared_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -572,4 +503,25 @@ pub(crate) fn delete_shared_at(
     let key = key_of(buf, key)?;
     out.put_pod_tail(tag::DELETE, &U32Rec { value: 0, _r: 0 }, key)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use busbar_plugin_sdk::records::{Records, Reply};
+
+    /// A settled call states three LEDGER rows, the whole count of each (no retired USAGE or EXPECT).
+    #[test]
+    fn a_settled_call_states_its_three_ledger_rows() {
+        let mut out = Reply::new();
+        super::call_ledger(&mut out, 42).expect("written");
+        let recs: Vec<_> = Records::new(out.as_bytes())
+            .collect::<Result<_, _>>()
+            .expect("framed");
+        assert!(recs.iter().all(|r| r.tag == crate::ledger::LEDGER));
+        let rows: Vec<_> = recs
+            .iter()
+            .map(|r| crate::ledger::row(r.body).expect("a LEDGER row"))
+            .collect();
+        assert_eq!(rows, [("tool_calls", 1), ("bytes", 42), ("per_request", 1)]);
+    }
 }
