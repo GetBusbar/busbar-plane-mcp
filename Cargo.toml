@@ -39,7 +39,7 @@ edition = "2021"
 rust-version = "1.98"
 license = "Apache-2.0"
 publish = false
-repository = "https://github.com/GetBusbar/busbar-plane-mcp"
+repository = "https://github.com/GetBusbar/busbar.git-plane-mcp"
 
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
@@ -63,7 +63,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 # THE ONE busbar crate a plugin names: the plugin SDK, from the engine on the forge (heal renders this row by tag `sdk-v1.6.0-rc.2`).
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "640c8b49cc8ba1214186839beed1c71a53f4c370", version = "=1.6.0-rc.2", features = ["json", "net", "codec", "config", "date"] }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "acde4be5b06e938a32555bf1459fc8721173fd2e", version = "=1.6.0-rc.2", features = ["json", "net", "codec", "config", "date"] }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
 ring = "0.17"
