@@ -54,13 +54,16 @@ const PLACEHOLDER_ORIGIN: &str = "https://upstream.invalid";
 
 /// What an answer moves the link to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LinkStep {
+pub(crate) enum LinkStep<'a> {
     /// Nothing yet: wait for the next piece.
     Wait,
     /// Carry this exchange.
     Send(Exchange),
     /// This answer is the call's: the stream is cut.
     Settle(Answer),
+    /// The stream carried the call's answer (status 200, not an event stream), as the event the host
+    /// delivered it in: read in place, never copied out of the piece.
+    Answered(&'a [u8]),
     /// The member is not a `2024-11-05` server (or it failed): the stateless answer stands, the stream is cut.
     Abandon,
 }
@@ -82,6 +85,47 @@ enum Stage {
     Over,
 }
 
+/// The member's own messages a held stream carried while the call was out, in order: one buffer of
+/// their bytes end to end and where each ends. Taken to be relayed and handed back, so the link's
+/// buffers are written again in place.
+#[derive(Debug, Default)]
+pub(crate) struct Notices {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Notices {
+    fn push(&mut self, message: &[u8]) {
+        self.bytes.extend_from_slice(message);
+        self.ends.push(self.bytes.len());
+    }
+
+    /// How many there are.
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether there are none.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Each message, in order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let message = self.bytes.get(start..end).unwrap_or_default();
+            start = end;
+            message
+        })
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+}
+
 /// One call's link.
 #[derive(Debug)]
 pub(crate) struct Link {
@@ -98,7 +142,7 @@ pub(crate) struct Link {
     carried: bool,
     /// The member's own messages (not the answer) the stream carried while the call was out, in order,
     /// for the call to relay (a `notifications/progress` naming busbar's token); taken after each chunk.
-    notices: Vec<String>,
+    notices: Notices,
     /// The POST whose acknowledgement may still affect this stage, with its own response head.
     pending_post: Option<(u32, u32)>,
     /// The `endpoint` event named its address as a path (`/messages?...`): a path on the ENDPOINT'S ORIGIN, so
@@ -177,7 +221,7 @@ impl Link {
             call_id,
             keep: false,
             carried: false,
-            notices: Vec::new(),
+            notices: Notices::default(),
             pending_post: None,
             origin: false,
         }
@@ -242,8 +286,14 @@ impl Link {
     }
 
     /// The member's messages the last chunk carried while the call was out, in order (see `notices`).
-    pub(crate) fn take_notices(&mut self) -> Vec<String> {
+    pub(crate) fn take_notices(&mut self) -> Notices {
         std::mem::take(&mut self.notices)
+    }
+
+    /// The notices [`Link::take_notices`] took, relayed: their buffers are the link's again, emptied.
+    pub(crate) fn give_back(&mut self, mut notices: Notices) {
+        notices.clear();
+        self.notices = notices;
     }
 
     /// The listing has finished. Ignore late POST acknowledgements and exhaustion of its cut stream.
@@ -256,14 +306,14 @@ impl Link {
         self.stage == Stage::Over
     }
 
-    fn end(&mut self, step: LinkStep) -> LinkStep {
+    fn end<'a>(&mut self, step: LinkStep<'a>) -> LinkStep<'a> {
         self.stage = Stage::Over;
         step
     }
 
     /// The stream ended, or an exchange failed, before the call was answered. A held stream that ends with no
     /// message in flight loses nothing: the link is over, and a further message cannot ride it.
-    pub(crate) fn broken(&mut self) -> LinkStep {
+    pub(crate) fn broken(&mut self) -> LinkStep<'static> {
         if self.stage == Stage::Held {
             self.stage = Stage::Over;
             return LinkStep::Wait;
@@ -273,7 +323,7 @@ impl Link {
 
     /// One event of the held stream, as core's SSE framing delivers it: an unnamed (or `message`) event as its
     /// data, any other as `event: <name>\ndata: <data>`. One that is not UTF-8 gives the link up.
-    pub(crate) fn message(&mut self, message: &[u8]) -> LinkStep {
+    pub(crate) fn message<'a>(&mut self, message: &'a [u8]) -> LinkStep<'a> {
         if self.stage == Stage::Over {
             return LinkStep::Wait;
         }
@@ -289,7 +339,7 @@ impl Link {
         }
     }
 
-    fn event(&mut self, name: Option<&str>, data: &str) -> LinkStep {
+    fn event<'a>(&mut self, name: Option<&str>, data: &'a str) -> LinkStep<'a> {
         match self.stage {
             Stage::Opening if name == Some("endpoint") => {
                 // The address field is the working buffer: the base first, then the endpoint's path and query.
@@ -364,11 +414,7 @@ impl Link {
                 if (name.is_none() || name == Some("message")) && self.answers_call(data) =>
             {
                 self.pending_post = None;
-                let answer = LinkStep::Settle(Answer {
-                    status: 200,
-                    raw: data.as_bytes().to_vec(),
-                    sse: false,
-                });
+                let answer = LinkStep::Answered(data.as_bytes());
                 if self.keep {
                     self.stage = Stage::Held;
                     return answer;
@@ -383,7 +429,7 @@ impl Link {
                     && u32::try_from(self.notices.len())
                         .is_ok_and(|n| n < crate::call::PROGRESS_MAX) =>
             {
-                self.notices.push(data.to_owned());
+                self.notices.push(data.as_bytes());
                 LinkStep::Wait
             }
             _ => LinkStep::Wait,
@@ -413,13 +459,13 @@ impl Link {
         }
     }
 
-    pub(crate) fn post_end(&mut self, exchange: u32) -> LinkStep {
+    pub(crate) fn post_end(&mut self, exchange: u32) -> LinkStep<'static> {
         let status = self.pending_post.map_or(0, |(_, head)| head);
         self.posted(exchange, status)
     }
 
     /// A POST of the link ended with `status`: the notification's ending sends the call.
-    pub(crate) fn posted(&mut self, exchange: u32, status: u32) -> LinkStep {
+    pub(crate) fn posted(&mut self, exchange: u32, status: u32) -> LinkStep<'static> {
         if matches!(self.stage, Stage::Over | Stage::Held)
             || !self.pending_post.is_some_and(|(id, _)| id == exchange)
         {

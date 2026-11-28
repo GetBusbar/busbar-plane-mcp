@@ -58,7 +58,7 @@ fn message(value: &Value) -> Vec<u8> {
     value.to_string().into_bytes()
 }
 
-fn sent(step: LinkStep) -> Exchange {
+fn sent(step: LinkStep<'_>) -> Exchange {
     match step {
         LinkStep::Send(exchange) => exchange,
         other => panic!("an exchange was due: {other:?}"),
@@ -135,15 +135,11 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     assert_eq!(link.posted(call.exchange, 202), LinkStep::Wait);
 
     let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
-    let LinkStep::Settle(answer) = link.message(&message(&result)) else {
+    let answered = message(&result);
+    let LinkStep::Answered(raw) = link.message(&answered) else {
         panic!("the call's answer settles the link");
     };
-    assert_eq!(answer.status, 200);
-    assert!(!answer.sse);
-    assert_eq!(
-        busbar_plugin_sdk::json::parse_value(&answer.raw).unwrap(),
-        result
-    );
+    assert_eq!(busbar_plugin_sdk::json::parse_value(raw).unwrap(), result);
     assert!(link.over());
     assert_eq!(
         link.message(&message(&result)),
@@ -177,7 +173,7 @@ fn a_path_the_stream_names_is_posted_to_on_the_members_origin() {
     let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
     assert!(matches!(
         kept.message(&message(&result)),
-        LinkStep::Settle(_)
+        LinkStep::Answered(_)
     ));
     assert!(first.origin && kept.held());
     let carried = kept
@@ -281,12 +277,12 @@ fn a_members_message_ahead_of_the_calls_answer_is_kept_for_the_call_to_relay() {
         "params": {"progressToken": "busbar-1", "progress": 1, "total": 2}});
     let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
     assert_eq!(link.message(&message(&progress)), LinkStep::Wait);
-    let LinkStep::Settle(_) = link.message(&message(&result)) else {
+    let LinkStep::Answered(_) = link.message(&message(&result)) else {
         panic!("the call's answer settles the link");
     };
     let notices = link.take_notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
-    let kept: Value = busbar_plugin_sdk::json::parse(notices[0].as_bytes()).unwrap();
+    let kept: Value = busbar_plugin_sdk::json::parse(notices.iter().next().unwrap()).unwrap();
     assert_eq!(kept, progress);
     assert!(link.take_notices().is_empty(), "taken once");
 }

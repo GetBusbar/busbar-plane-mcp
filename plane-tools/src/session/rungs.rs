@@ -515,19 +515,23 @@ impl Mcp {
             .as_mut()
             .map(link::Link::take_notices)
             .unwrap_or_default();
-        if !notices.is_empty() && !Self::looking(s) {
+        let relayed = (!notices.is_empty() && !Self::looking(s)).then(|| {
             let answered = s.responded;
-            for notice in &notices {
-                super::relay_message(s, notice.as_bytes(), out)?;
-            }
+            notices
+                .iter()
+                .try_for_each(|notice| super::relay_message(s, notice, out))
+                .map(|()| !answered && s.responded)
+        });
+        if let Some(link) = s.link.as_mut() {
+            link.give_back(notices);
+        }
+        if relayed.transpose()? == Some(true) {
             // The output gate refused a relayed message: that refusal is the call's answer, and nothing
             // more the link reads is (its stream was cut with the refusal).
-            if !answered && s.responded {
-                if let Some(link) = s.link.as_mut() {
-                    let _abandoned = link.broken();
-                }
-                return Ok(());
+            if let Some(link) = s.link.as_mut() {
+                let _abandoned = link.broken();
             }
+            return Ok(());
         }
         self.link_step(h, s, step, out)
     }
@@ -537,7 +541,7 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        step: LinkStep,
+        step: LinkStep<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         match step {
@@ -547,6 +551,11 @@ impl Mcp {
                 s.status = answer.status;
                 s.sse = answer.sse;
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
+            }
+            LinkStep::Answered(raw) => {
+                s.status = 200;
+                s.sse = false;
+                self.settle(h, s, 200, raw, false, out)
             }
             LinkStep::Abandon => {
                 // The channel is let go when the session ends, which the call's answer ends.

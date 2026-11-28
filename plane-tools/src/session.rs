@@ -6224,7 +6224,7 @@ mod listing_page_transport_tests {
         let page = json::json!({"jsonrpc":"2.0","id":admin::LISTING_ID,"result":{"tools":[],"nextCursor":"second"}});
         assert!(matches!(
             link.message(page.to_string().as_bytes()),
-            crate::link::LinkStep::Settle(_)
+            crate::link::LinkStep::Answered(_)
         ));
         assert!(link.held());
         receive_first_page(&mut s);
@@ -6240,13 +6240,12 @@ mod listing_page_transport_tests {
         let sent = crate::codec::wire_json::parse(id.as_bytes()).unwrap();
         let final_page = json::json!({"jsonrpc":"2.0","id":sent,"result":{"tools":[]}});
         let link = s.link.as_mut().unwrap();
-        let crate::link::LinkStep::Settle(answer) = link.message(final_page.to_string().as_bytes())
-        else {
+        let final_page = final_page.to_string();
+        let crate::link::LinkStep::Answered(raw) = link.message(final_page.as_bytes()) else {
             panic!("second page")
         };
         assert!(matches!(
-            s.pages
-                .take(answer.status, &answer.raw, answer.sse, &Raw::of(&id)),
+            s.pages.take(200, raw, false, &Raw::of(&id)),
             admin::Page::Done(Sighting::Seen(_))
         ));
         link.release();
