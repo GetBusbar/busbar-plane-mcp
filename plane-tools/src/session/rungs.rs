@@ -169,7 +169,7 @@ impl Mcp {
                 return Ok(());
             };
             let next = match climb.rung() {
-                Rung::Initializing => climb.initialized(&answer, session.as_deref()),
+                Rung::Initializing => climb.initialized(&answer, session),
                 Rung::Initialized => match climb.notified(answer.status, &answer.raw) {
                     Some(Ok(exchange)) => Next::Send(exchange),
                     Some(Err(error)) => climb.refused_operation(error),

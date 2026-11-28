@@ -140,7 +140,7 @@ fn the_ladder_opens_with_initialize_without_the_stateless_mirror() {
 #[test]
 fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
     let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
-    let Next::Send(note) = ladder.initialized(&offer("2025-06-18"), Some(SESSION)) else {
+    let Next::Send(note) = ladder.initialized(&offer("2025-06-18"), Some(SESSION.into())) else {
         panic!("a session revision continues");
     };
     assert_eq!(ladder.rung(), Rung::Initialized);
@@ -191,7 +191,7 @@ fn an_initialize_event_is_used_when_a_notification_follows_it() {
         sse: true,
     };
     let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
-    let Next::Send(note) = ladder.initialized(&answer, Some(SESSION)) else {
+    let Next::Send(note) = ladder.initialized(&answer, Some(SESSION.into())) else {
         panic!("the initialize response carries a supported revision");
     };
     assert_eq!(note.exchange, exchange::INITIALIZED);
@@ -205,7 +205,7 @@ fn an_initialize_event_is_used_when_a_notification_follows_it() {
 #[test]
 fn the_session_is_closed_before_the_answer_is_the_calls() {
     let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
-    ladder.initialized(&offer("2025-11-25"), Some(SESSION));
+    ladder.initialized(&offer("2025-11-25"), Some(SESSION.into()));
     ladder
         .notified(202, &[])
         .expect("the call")
@@ -240,7 +240,7 @@ fn refused_or_missing_notification_acknowledgements_never_send_the_call_or_keep_
         let (ladder, _) = Ladder::start(template(), refused()).unwrap();
         let mut ladder = ladder.keeping();
         assert!(matches!(
-            ladder.initialized(&offer("2025-11-25"), Some(SESSION)),
+            ladder.initialized(&offer("2025-11-25"), Some(SESSION.into())),
             Next::Send(_)
         ));
         assert!(ladder.notified(status, body).is_none());
@@ -290,7 +290,7 @@ fn a_member_that_cannot_be_spoken_to_leaves_the_stateless_answer_the_calls() {
     ] {
         let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
         assert_eq!(
-            ladder.initialized(&answer, Some(SESSION)),
+            ladder.initialized(&answer, Some(SESSION.into())),
             Next::Settle(refused()),
             "{answer:?}"
         );
@@ -326,7 +326,7 @@ fn an_initialize_answered_as_an_event_stream_is_read() {
         sse: true,
     };
     assert!(matches!(
-        ladder.initialized(&answer, Some(SESSION)),
+        ladder.initialized(&answer, Some(SESSION.into())),
         Next::Send(_)
     ));
 }
@@ -368,7 +368,7 @@ fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
         None,
         "nothing is kept before the member offered a session"
     );
-    ladder.initialized(&offer("2025-11-25"), Some(SESSION));
+    ladder.initialized(&offer("2025-11-25"), Some(SESSION.into()));
     ladder
         .notified(202, &[])
         .expect("the call")
@@ -416,7 +416,7 @@ fn a_kept_record_reads_back_only_as_written() {
         let (ladder, _) = Ladder::start(template(), refused()).unwrap();
         let mut ladder = ladder.keeping();
         assert!(matches!(
-            ladder.initialized(&offer(revision.wire()), Some(&session)),
+            ladder.initialized(&offer(revision.wire()), Some(session.clone())),
             Next::Send(_)
         ));
         ladder.notified(202, &[]).unwrap().unwrap();
@@ -430,7 +430,7 @@ fn a_kept_record_reads_back_only_as_written() {
     assert!(kept_of(&kept_value(revision, &large)).is_none());
     let (ladder, _) = Ladder::start(template(), refused()).unwrap();
     let mut ladder = ladder.keeping();
-    let Next::Send(close) = ladder.initialized(&offer(revision.wire()), Some(&large)) else {
+    let Next::Send(close) = ladder.initialized(&offer(revision.wire()), Some(large.clone())) else {
         panic!("close the session whose record exceeds the host bound");
     };
     assert_eq!(close.call.verb, "DELETE");
@@ -521,7 +521,7 @@ fn an_unrepresentable_call_closes_the_new_session_and_returns_its_own_error() {
     call.body = br#"{"jsonrpc":"2.0","id":"caller","method":"tools/call","params":{"name":"read_file","requestState":"s"}}"#.to_vec();
     let (ladder, _) = Ladder::start(call, refused()).unwrap();
     let mut ladder = ladder.keeping();
-    ladder.initialized(&offer("2025-11-25"), Some(SESSION));
+    ladder.initialized(&offer("2025-11-25"), Some(SESSION.into()));
     let error = ladder.notified(202, &[]).unwrap().unwrap_err();
     let Next::Send(close) = ladder.refused_operation(error) else {
         panic!("the new session must close");

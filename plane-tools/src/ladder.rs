@@ -413,7 +413,7 @@ impl Ladder {
 
     /// `initialize` was answered (`session` = the `Mcp-Session-Id` its head carried): the member's
     /// revision when it is one this plane speaks, else the stateless answer is the call's.
-    pub(crate) fn initialized(&mut self, answer: &Answer, session: Option<&str>) -> Next {
+    pub(crate) fn initialized(&mut self, answer: &Answer, session: Option<String>) -> Next {
         let body = answer_body(&answer.raw, answer.sse, &compat::INITIALIZE_ID);
         let offered = (200..300)
             .contains(&answer.status)
@@ -435,14 +435,16 @@ impl Ladder {
             });
         };
         self.revision = Some(revision);
-        if session.is_some_and(|id| !valid_session(id)) {
+        if session.as_deref().is_some_and(|id| !valid_session(id)) {
             self.rung = Rung::Failed;
             return Next::Settle(Answer::failure(502));
         }
-        self.session = session.map(str::to_owned);
-        if self.keep
-            && session.is_some_and(|id| id.len() > KEPT_RECORD_MAX - revision.wire().len() - 1)
-        {
+        let too_long = session
+            .as_deref()
+            .is_some_and(|id| id.len() > KEPT_RECORD_MAX - revision.wire().len() - 1);
+        // The id the head carried, moved in (the call read it once into its own field).
+        self.session = session;
+        if self.keep && too_long {
             return self.close(Answer::failure(502));
         }
         self.rung = Rung::Initialized;
