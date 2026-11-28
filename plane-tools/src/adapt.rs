@@ -23,7 +23,7 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 
-use busbar_contract::spans::{members, Span};
+use busbar_plugin_sdk::spans::{members, Span};
 use serde::Serialize;
 
 use crate::codec::wire_json::{each_member, member, Part};
@@ -450,7 +450,7 @@ pub fn lower_answer(
     }
     let mut result = None;
     let mut repeated = false;
-    let _ = busbar_contract::spans::scan(answer, 0, |m| {
+    let _ = busbar_plugin_sdk::spans::scan(answer, 0, |m| {
         if m.is("result") {
             repeated |= result.replace(m.value()).is_some();
         }

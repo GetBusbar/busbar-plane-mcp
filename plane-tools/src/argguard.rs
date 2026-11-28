@@ -5,17 +5,17 @@
 //! against the pinned input schema, asking the host's one destination judge (`dest.judge`)
 //! about every host they carry.
 
-use busbar_contract::spans::Span;
 #[cfg(test)]
 use busbar_plugin_sdk::json::Value;
 use busbar_plugin_sdk::json::{self};
+use busbar_plugin_sdk::spans::Span;
 
 use crate::checks::{elements, text_of};
 use crate::codec::wire_json::{
     each_element, each_member, is_bool, is_object, is_true, member, text,
 };
 use crate::raw::Raw;
-use busbar_contract::net::{extract_normalized_host, url_host_to_ascii};
+use busbar_plugin_sdk::net::{extract_normalized_host, url_host_to_ascii};
 use busbar_plugin_sdk::plane;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -477,7 +477,7 @@ fn weigh_written(value: &[u8], depth: usize, nodes: &mut usize) -> Result<(), Ar
         Some(b'{') => {
             // The wire scanner borrows one member at a time, including after the budget fails.
             let mut result = Ok(());
-            busbar_contract::spans::scan(value, 0, |member| {
+            busbar_plugin_sdk::spans::scan(value, 0, |member| {
                 if result.is_err() {
                     return;
                 }
@@ -591,7 +591,7 @@ fn walk(
         };
         if value.first() == Some(&b'{') {
             let object =
-                busbar_contract::spans::members(value, 0).ok_or_else(|| unreadable(pointer))?;
+                busbar_plugin_sdk::spans::members(value, 0).ok_or_else(|| unreadable(pointer))?;
             let Some(first) = object.members.first() else {
                 return Ok(());
             };
@@ -723,7 +723,7 @@ fn judge_declared(
 const SPECIAL_SCHEMES: [&str; 6] = ["http", "https", "ws", "wss", "ftp", "file"];
 
 /// THE HOST A WHATWG URL READER FINDS IN `value`, read as a fetching client reads it, by the
-/// contract's one URL reader (`busbar_contract::net::parse_url`, the reader the host's own
+/// contract's one URL reader (`busbar_plugin_sdk::net::parse_url`, the reader the host's own
 /// destination guard reads with): leading and trailing C0 controls and spaces stripped, every tab
 /// and newline removed, a backslash read as a slash under a special scheme and any run of slashes
 /// after it skipped, the authority ended at `/`, `?`, `#` or `\`, the host percent-decoded.
@@ -785,11 +785,13 @@ fn whatwg_host_read(value: &str) -> Option<Option<String>> {
             FileHost::Unread => None,
         },
         Some((scheme, after)) if scheme.eq_ignore_ascii_case("ftp") => {
-            joined(&["http:", after], busbar_contract::net::parse_url)
+            joined(&["http:", after], busbar_plugin_sdk::net::parse_url)
                 .ok()
                 .map(|p| p.host)
         }
-        _ => busbar_contract::net::parse_url(value).ok().map(|p| p.host),
+        _ => busbar_plugin_sdk::net::parse_url(value)
+            .ok()
+            .map(|p| p.host),
     };
     match read {
         Some(mut host) => {
@@ -855,7 +857,7 @@ fn file_host(after: &str) -> FileHost {
     }
     match joined(
         &["http://", authority, "/"],
-        busbar_contract::net::parse_url,
+        busbar_plugin_sdk::net::parse_url,
     ) {
         Ok(parts) => FileHost::Named(parts.host),
         Err(_) => FileHost::Unread,
@@ -958,7 +960,7 @@ fn judge_absolute(url: &str, judge: &mut Judge<'_>) -> Result<(), ArgWhy> {
     let host = if cleaned.contains("://") {
         extract_normalized_host(&cleaned)
     } else {
-        busbar_contract::net::parse_url(&cleaned)
+        busbar_plugin_sdk::net::parse_url(&cleaned)
             .ok()
             .map(|p| p.host)
     }
@@ -1066,7 +1068,7 @@ fn dial_host(raw: &str) -> Option<String> {
 /// the same reader: an IPv6 literal is bracketed so the reader sees an authority rather than a
 /// host:port, and everything else is passed as written.
 fn normalize_host(raw: &str) -> Option<String> {
-    if busbar_contract::net::host_ip(raw).is_some_and(|ip| ip.is_ipv6()) {
+    if busbar_plugin_sdk::net::host_ip(raw).is_some_and(|ip| ip.is_ipv6()) {
         joined(&["https://[", raw, "]/"], extract_normalized_host)
     } else {
         joined(&["https://", raw, "/"], extract_normalized_host)
@@ -1448,8 +1450,8 @@ impl SchemaReferences {
         }
         if fragment.starts_with('/') {
             let within = resource.of(doc);
-            let busbar_contract::spans::Resolved::Found(found) =
-                busbar_contract::spans::resolve_pointer(within, &fragment)
+            let busbar_plugin_sdk::spans::Resolved::Found(found) =
+                busbar_plugin_sdk::spans::resolve_pointer(within, &fragment)
             else {
                 return None;
             };

@@ -5,10 +5,10 @@
 
 use std::sync::OnceLock;
 
-use busbar_contract::spans;
 use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::plane::{tag, ChanAttach};
 use busbar_plugin_sdk::records::{tag as generic, Records};
+use busbar_plugin_sdk::spans;
 
 use crate::client::jsonrpc::{read_answer, Answer};
 use crate::codec::wire_json::{int, is_object, member, text};
@@ -144,7 +144,7 @@ fn result_schema(revision: Revision) -> Option<&'static jsonschema::Validator> {
 /// A session can be reused only with precisely its original client capability declaration.
 pub(super) fn receipt(revision: Revision, capabilities: &Raw, features: Features) -> String {
     if revision.has_sessions() {
-        let digest = busbar_contract::crypto::sha256(capabilities.as_bytes());
+        let digest = crate::digest::sha256(capabilities.as_bytes());
         crate::cold::owned!(
             "{RECEIPT_PREFIX}{} {}{} {}",
             revision.wire(),

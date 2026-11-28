@@ -238,6 +238,12 @@ allow-git = [
     # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar d46b4f7af654cb8d290fe43d32c6b074d0599f18 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     # The engine on the forge: busbar-plugin-sdk's one source.
     "https://github.com/GetBusbar/busbar.git",
+    # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
+    "https://github.com/MattJackson/http",
+    # YAML: busbar's opt-in serde_yaml-compatibility patches, offered upstream; exact revisions in the root/dist
+    # [patch.crates-io] rows and locks.
+    "https://github.com/MattJackson/serde-saphyr",
+    "https://github.com/MattJackson/granit-parser",
     # JSON (SERDE-NUMBERS r17, SERDE-JSON-EXIT): exact numbers through foreign deserializers; offered upstream. Exact revisions in the
     # root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/sonic-rs",

@@ -3,9 +3,9 @@
 
 use super::wire_json::{parse, parse_str};
 use crate::client::jsonrpc::{parse_response_id, RpcOutcome};
-use busbar_contract::spans::MAX_JSON_DEPTH;
 use busbar_plugin_sdk::json::JsonValueTrait as _;
 use busbar_plugin_sdk::json::Value;
+use busbar_plugin_sdk::spans::MAX_JSON_DEPTH;
 
 #[test]
 fn marker_object_ids_are_rejected_after_actual_wire_parse() {
@@ -101,12 +101,12 @@ fn malformed_or_excessively_nested_wire_documents_are_rejected() {
 }
 
 /// THE ONE-PASS READER IS THE CONTRACT'S READER. `parse` answers exactly what
-/// `busbar_contract::spans::parse_value` answers (accepted or refused; when accepted, the same
+/// `busbar_plugin_sdk::spans::parse_value` answers (accepted or refused; when accepted, the same
 /// value and the same serialized bytes, so number lexemes and key order are the contract's),
 /// over a hand corpus of the edges and a generated corpus of structural pieces.
 fn same_as_contract(body: &[u8]) {
     let ours = parse(body);
-    let theirs = busbar_contract::spans::parse_value(body);
+    let theirs = busbar_plugin_sdk::spans::parse_value(body);
     match (&ours, &theirs) {
         (Ok(a), Ok(b)) => {
             assert_eq!(a, b, "{}", String::from_utf8_lossy(body));
@@ -323,7 +323,7 @@ fn the_moved_result_is_the_outcome_the_contract_reader_answers() {
 
 /// What the readers over bytes are measured against: the facade's own reading of the same bytes.
 fn tree_bytes(body: &[u8]) -> Option<Vec<u8>> {
-    busbar_contract::spans::parse_value(body)
+    busbar_plugin_sdk::spans::parse_value(body)
         .ok()
         .map(|value| busbar_plugin_sdk::json::to_vec(&value).unwrap())
 }
@@ -416,7 +416,7 @@ fn the_member_readers_read_what_a_tree_reads() {
         "1e400",
     ] {
         let doc = format!(r#"{{"x":{lexeme}}}"#);
-        let tree = busbar_contract::spans::parse_value(doc.as_bytes()).unwrap();
+        let tree = busbar_plugin_sdk::spans::parse_value(doc.as_bytes()).unwrap();
         let span = at(doc.as_bytes(), "/x").unwrap();
         assert_eq!(
             int(doc.as_bytes(), span),
@@ -437,7 +437,7 @@ fn the_member_readers_read_what_a_tree_reads() {
         r#"{"y":{"x":"deep"},"x":"top"}"#,
         r#"{"x":"é"}"#,
     ] {
-        let tree = busbar_contract::spans::parse_value(body.as_bytes()).unwrap();
+        let tree = busbar_plugin_sdk::spans::parse_value(body.as_bytes()).unwrap();
         let ours = at(body.as_bytes(), "/x").and_then(|span| text(body.as_bytes(), span));
         assert_eq!(ours.as_deref(), tree["x"].as_str(), "{body}");
     }
@@ -452,7 +452,7 @@ fn the_member_readers_read_what_a_tree_reads() {
         (r#"{"a\u0062":1}"#, "/ab"),
         (r#"[1]"#, "/a"),
     ] {
-        let tree = busbar_contract::spans::parse_value(body.as_bytes()).unwrap();
+        let tree = busbar_plugin_sdk::spans::parse_value(body.as_bytes()).unwrap();
         let ours = at(body.as_bytes(), pointer).is_some();
         let theirs = busbar_plugin_sdk::json::pointer(&tree, pointer).is_some();
         assert_eq!(ours, theirs, "{body} at {pointer}");
@@ -546,8 +546,8 @@ fn the_same_id_is_the_one_the_contract_correlates() {
         for sent in ids {
             let body = format!(r#"{{"jsonrpc":"2.0","id":{got},"result":null}}"#);
             let (Ok(tree), Ok(sent_tree)) = (
-                busbar_contract::spans::parse_value(body.as_bytes()),
-                busbar_contract::spans::parse_value(sent.as_bytes()),
+                busbar_plugin_sdk::spans::parse_value(body.as_bytes()),
+                busbar_plugin_sdk::spans::parse_value(sent.as_bytes()),
             ) else {
                 panic!("{got} {sent}")
             };

@@ -397,7 +397,7 @@ pub(crate) fn digest(
         // length-framed, hashed as they are written.
         let mut canon_len = 0;
         canonical(&schema, &mut |part| canon_len += part.len());
-        let mut context = busbar_contract::crypto::Sha256::new();
+        let mut context = crate::digest::Sha256::new();
         for part in [name.as_bytes(), description.as_bytes()] {
             context.update(&(part.len() as u64).to_be_bytes());
             context.update(part);
@@ -419,7 +419,7 @@ pub(crate) fn digest(
         ui: Verbatim(ui.as_bytes()),
         version: "busbar-mcp-apps-v1",
     });
-    let mut context = busbar_contract::crypto::Sha256::new();
+    let mut context = crate::digest::Sha256::new();
     canonical(body.as_bytes(), &mut |part| context.update(part));
     Ok(sha256_text(&context.finish()))
 }
@@ -637,7 +637,7 @@ pub(crate) fn resource_content(
 /// Whether `expected` is `sha256:` then the SHA-256 of `bytes` in case-insensitive ASCII hex.
 fn digest_is(expected: &str, bytes: &[u8]) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = busbar_contract::crypto::sha256(bytes);
+    let digest = crate::digest::sha256(bytes);
     let digest = digest.as_slice();
     expected.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 2 * digest.len()

@@ -125,7 +125,7 @@ impl RelayPermit {
             return None;
         }
         Some(Self {
-            digest: busbar_contract::redacted::sha256_hex(bytes),
+            digest: crate::digest::sha256_hex(bytes),
             expires_at: ask.issued_at.checked_add(ask.ttl_secs)?,
         })
     }
@@ -563,7 +563,7 @@ impl Task {
         let Some(park) = self.park.as_ref() else {
             return Ok(Progress::Unavailable);
         };
-        let Some(given) = busbar_contract::spans::members(responses.as_bytes(), 0) else {
+        let Some(given) = busbar_plugin_sdk::spans::members(responses.as_bytes(), 0) else {
             return Ok(Progress::Unavailable);
         };
         let mut after = self.clone();

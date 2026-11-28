@@ -55,7 +55,7 @@ pub fn tool_digest(
         framed.extend_from_slice(&(part.len() as u64).to_be_bytes());
         framed.extend_from_slice(part.as_bytes());
     }
-    format!("sha256:{}", busbar_contract::redacted::sha256_hex(&framed))
+    format!("sha256:{}", crate::digest::sha256_hex(&framed))
 }
 
 /// `value` with every object's keys sorted, recursively: key ORDER is not drift, any change of key,
@@ -216,7 +216,7 @@ pub fn catalogue_hash(observation: &Observation) -> String {
 /// The 32 bytes [`catalogue_hash`] writes as hex.
 #[must_use]
 pub fn catalogue_digest(observation: &Observation) -> [u8; 32] {
-    let mut context = busbar_contract::crypto::Sha256::new();
+    let mut context = crate::digest::Sha256::new();
     for (name, digest) in &observation.capabilities {
         context.update(name.as_bytes());
         context.update(&[0]);

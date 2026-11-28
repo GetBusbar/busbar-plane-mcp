@@ -26,7 +26,6 @@ busbar-plane-tools = { path = "../plane-tools" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-busbar-contract = { workspace = true }
 busbar-plane-tools-plugin = { path = ".", features = ["dropped-in"] }
 # The vendor-specification tests (tests/vendor_spec.rs): every message checked against the pinned MCP
 # schema of its revision by the fleet's JSON Schema validator, the one the plane's argument guard uses.

@@ -288,6 +288,7 @@ mod codec;
 mod connect;
 /// What the plane declares at describe: routes, methods, error numbers (IF 8.6).
 mod describe;
+mod digest;
 /// The sdk's generic ledger words and the `put` that states one row; the test row readers.
 mod ledger;
 // busbar:request-path
@@ -850,7 +851,7 @@ struct Converted {
 /// The catalogue generation of one settings bag: the first eight bytes of its SHA-256, so an ask state
 /// minted under one catalogue is refused under another and survives a reload that changed nothing.
 fn generation_of(bag: &[u8]) -> u64 {
-    let digest = busbar_contract::crypto::sha256(bag);
+    let digest = crate::digest::sha256(bag);
     let mut word = [0u8; 8];
     word.copy_from_slice(&digest[..8]);
     u64::from_be_bytes(word)
@@ -858,7 +859,8 @@ fn generation_of(bag: &[u8]) -> u64 {
 
 impl Open for Mcp {
     /// The bag is judged on every load path (boot, reload, admin install).
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        digest::install(h);
         let (settled, generation) =
             config.with(|bag| migrate::settle(bag).map(|s| (s, generation_of(bag))))?;
         let catalogue = catalogue::Catalogue::build(generation, &settled.section);
@@ -874,7 +876,7 @@ impl Open for Mcp {
                         .section
                         .effective_upstream_credentials(name)
                         .unwrap_or_default()
-                        == busbar_contract::config::UpstreamCreds::Own
+                        == busbar_plugin_sdk::config::UpstreamCreds::Own
             })
             .map(|(name, def)| (name.clone(), Freshness::of(def)))
             .collect();

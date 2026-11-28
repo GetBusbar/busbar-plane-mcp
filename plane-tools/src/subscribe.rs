@@ -26,7 +26,7 @@ use serde::Serialize;
 use crate::catalogue::Catalogue;
 use crate::codec::wire_json::{each_element, is_bool, is_object, member, text};
 use crate::raw::Raw;
-use busbar_contract::spans::Span;
+use busbar_plugin_sdk::spans::Span;
 
 /// How long one subscription is held before it is closed with a graceful result. LOAD-BEARING FOR
 /// AUTHORISATION as well as liveness: it bounds everything a frame cannot re-derive.

@@ -10,8 +10,8 @@ mod sampling;
 pub use sampling::*;
 pub(crate) mod decimal;
 
-use busbar_contract::spans;
 use busbar_plugin_sdk::json;
+use busbar_plugin_sdk::spans;
 use serde::{Serialize, Serializer};
 use std::borrow::Cow;
 

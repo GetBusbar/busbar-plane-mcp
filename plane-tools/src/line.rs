@@ -336,8 +336,8 @@ impl LiveAsk {
         }
         queued.reverse();
         // The id alone is read out of the written request: the rest stays bytes until a retry.
-        let request = match busbar_contract::spans::resolve_pointer(original.as_bytes(), "/id") {
-            busbar_contract::spans::Resolved::Found(span) => {
+        let request = match busbar_plugin_sdk::spans::resolve_pointer(original.as_bytes(), "/id") {
+            busbar_plugin_sdk::spans::Resolved::Found(span) => {
                 crate::codec::wire_json::parse(span.of(original.as_bytes()))
                     .ok()
                     .map(|id| id_key(&id))

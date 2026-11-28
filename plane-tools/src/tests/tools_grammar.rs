@@ -74,7 +74,7 @@ fn the_locked_section_shape_parses_into_the_values_it_declares() {
 
     assert_eq!(
         cfg.effective_upstream_credentials("filesystem"),
-        Some(busbar_contract::config::UpstreamCreds::Own)
+        Some(busbar_plugin_sdk::config::UpstreamCreds::Own)
     );
     door_validate(&locked_example()).expect("the door's validate accepts it");
 }
@@ -1286,7 +1286,7 @@ fn core_converted_connection_accepts_host_owned_endpoint_and_metadata() {
     let cfg = grammar(section.clone()).expect("core owns the endpoint and consent metadata");
     assert_eq!(
         cfg.effective_upstream_credentials("fs"),
-        Some(busbar_contract::config::UpstreamCreds::Connection)
+        Some(busbar_plugin_sdk::config::UpstreamCreds::Connection)
     );
     assert_eq!(door_validate(&section).unwrap(), cfg);
 }
@@ -1351,7 +1351,7 @@ fn core_converted_apps_settles_with_core_connection_input() {
         .expect("core-converted Apps connection settles");
     assert_eq!(
         settled.section.effective_upstream_credentials("fs"),
-        Some(busbar_contract::config::UpstreamCreds::Connection)
+        Some(busbar_plugin_sdk::config::UpstreamCreds::Connection)
     );
     let written: Value = busbar_plugin_sdk::json::parse(&settled.config.unwrap()).unwrap();
     assert_eq!(

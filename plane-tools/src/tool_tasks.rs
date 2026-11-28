@@ -298,7 +298,7 @@ impl Meta {
 /// `_meta`), written in the task's meta by the creating call.
 #[must_use]
 pub fn run_digest(params: &Raw) -> String {
-    busbar_contract::redacted::sha256_hex(params.as_bytes())
+    crate::digest::sha256_hex(params.as_bytes())
 }
 
 /// The key of task `id`'s state and the prefix every record of the task is keyed under, as a `String`
@@ -346,7 +346,7 @@ struct AnswerKey<'a> {
 #[cfg(test)]
 impl fmt::Display for AnswerKey<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let digest = busbar_contract::redacted::sha256_hex(self.key.as_bytes());
+        let digest = crate::digest::sha256_hex(self.key.as_bytes());
         write!(
             f,
             "task/{}/{}/{}",
@@ -539,7 +539,7 @@ impl TerminalLayout {
             }
             document.extend_from_slice(chunk);
         }
-        let object = busbar_contract::spans::members(&document, 0)?;
+        let object = busbar_plugin_sdk::spans::members(&document, 0)?;
         if object.close + 1 != document.len()
             || !matches!(object.members.as_slice(), [member] if member.key == expected)
         {
@@ -555,7 +555,7 @@ impl TerminalLayout {
 #[cfg(test)]
 pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> {
     let bytes = joined(chunks);
-    let end = busbar_contract::spans::value_end(&bytes, 0)?;
+    let end = busbar_plugin_sdk::spans::value_end(&bytes, 0)?;
     json::parse::<Raw>(bytes.get(..end)?).ok()
 }
 /// What an upstream's ask a task is parked on keeps: busbar's sealed state the retry presents, and the keys
@@ -613,7 +613,7 @@ impl OperatorBinding {
         // Sort object members inside ask params and the input schema while preserving array order.
         let mut canonical = Vec::with_capacity(bytes.len());
         crate::codec::wire_json::canonical(&bytes, &mut canonical).ok()?;
-        Some(busbar_contract::redacted::sha256_hex(&canonical))
+        Some(crate::digest::sha256_hex(&canonical))
     }
 }
 
@@ -734,7 +734,7 @@ impl Park {
         operator: Option<Arc<OperatorBinding>>,
     ) -> Self {
         let bytes = member(result.as_bytes(), "inputRequests").unwrap_or_default();
-        let requests: Vec<(String, Raw)> = busbar_contract::spans::members(bytes, 0)
+        let requests: Vec<(String, Raw)> = busbar_plugin_sdk::spans::members(bytes, 0)
             .into_iter()
             .flat_map(|object| object.members)
             .filter_map(|m| {
@@ -861,7 +861,7 @@ impl Park {
             params: Raw,
         }
 
-        if busbar_contract::spans::value_end(document, 0)? != document.len() {
+        if busbar_plugin_sdk::spans::value_end(document, 0)? != document.len() {
             return None;
         }
         let stored: StoredPark = json::parse(document).ok()?;
@@ -952,7 +952,7 @@ impl Park {
 /// A duplicate in the saved call or request must not select a different name or method when
 /// the JSON facade canonicalizes the value for continuation.
 fn unique_object_members(bytes: &[u8]) -> bool {
-    let Some(object) = busbar_contract::spans::members(bytes, 0) else {
+    let Some(object) = busbar_plugin_sdk::spans::members(bytes, 0) else {
         return false;
     };
     let mut names = std::collections::BTreeSet::new();
@@ -1096,7 +1096,7 @@ impl<'a> Rows<'a> {
                     })
                     .map(|(_, v)| *v),
             );
-            busbar_contract::spans::value_end(&chunks, 0)
+            busbar_plugin_sdk::spans::value_end(&chunks, 0)
                 .and_then(|end| chunks.get(..end))
                 .and_then(Park::read)
         } else {
@@ -1736,8 +1736,8 @@ pub(crate) fn plan_update(
             .iter()
             .any(|(k, _)| k == key && !held.contains_key(key))
     };
-    let given = busbar_contract::spans::members(responses.as_bytes(), 0);
-    let given: &[busbar_contract::spans::Member] = given.as_ref().map_or(&[], |o| &o.members);
+    let given = busbar_plugin_sdk::spans::members(responses.as_bytes(), 0);
+    let given: &[busbar_plugin_sdk::spans::Member] = given.as_ref().map_or(&[], |o| &o.members);
     let accepted = || {
         given.iter().filter(|m| open(&m.key)).filter_map(|m| {
             let value = responses.as_bytes().get(m.value_start..m.value_end)?;
@@ -1807,7 +1807,7 @@ pub(crate) fn plan_update(
 /// mutation.
 #[must_use]
 pub fn merge_answers(arguments: &Raw, answers: &Raw) -> Raw {
-    let Some(extra) = busbar_contract::spans::members(answers.as_bytes(), 0) else {
+    let Some(extra) = busbar_plugin_sdk::spans::members(answers.as_bytes(), 0) else {
         return arguments.clone();
     };
     if extra.members.is_empty() {
@@ -1819,7 +1819,7 @@ pub fn merge_answers(arguments: &Raw, answers: &Raw) -> Raw {
     } else {
         &empty
     };
-    let Some(held) = busbar_contract::spans::members(base.as_bytes(), 0) else {
+    let Some(held) = busbar_plugin_sdk::spans::members(base.as_bytes(), 0) else {
         return arguments.clone();
     };
     Raw::of(&Overlay {
@@ -1834,9 +1834,9 @@ pub fn merge_answers(arguments: &Raw, answers: &Raw) -> Raw {
 /// key order (both are in it already).
 struct Overlay<'a> {
     base: &'a [u8],
-    held: &'a [busbar_contract::spans::Member],
+    held: &'a [busbar_plugin_sdk::spans::Member],
     extra: &'a [u8],
-    added: &'a [busbar_contract::spans::Member],
+    added: &'a [busbar_plugin_sdk::spans::Member],
 }
 
 impl Serialize for Overlay<'_> {
@@ -1844,7 +1844,7 @@ impl Serialize for Overlay<'_> {
         use serde::ser::Error as _;
         fn value<'b, E: serde::ser::Error>(
             bytes: &'b [u8],
-            m: &busbar_contract::spans::Member,
+            m: &busbar_plugin_sdk::spans::Member,
         ) -> Result<&'b [u8], E> {
             bytes
                 .get(m.value_start..m.value_end)
@@ -1919,7 +1919,7 @@ impl fmt::Display for Iso8601 {
         let millis = ms.rem_euclid(1000);
         let days = secs.div_euclid(86_400);
         let tod = secs.rem_euclid(86_400);
-        let (y, m, d) = busbar_contract::civil::civil_from_days(days);
+        let (y, m, d) = busbar_plugin_sdk::date::civil_from_days(days);
         let (h, mi, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
         write!(f, "{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{millis:03}Z")
     }

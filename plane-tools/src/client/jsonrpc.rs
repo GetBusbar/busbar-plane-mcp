@@ -21,7 +21,7 @@ use crate::codec::{H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, PROTOCOL_VERSIO
 use crate::identity::ToolKey;
 use crate::ir::{self, Json, Operation};
 use crate::raw::Raw;
-use busbar_contract::spans::{self, Span};
+use busbar_plugin_sdk::spans::{self, Span};
 use serde::{Serialize, Serializer};
 
 /// The header rows of a request, name and value, in the order they are written. Rows keep their

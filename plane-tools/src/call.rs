@@ -42,7 +42,7 @@ use crate::tool_arrival::Refusal;
 use crate::tools_config::{
     McpServerDefCfg, SamplingBoundsCfg, TaskSupport, ToolsCfg, DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
 };
-use busbar_contract::vocab;
+use busbar_plugin_sdk::audit_vocab as vocab;
 use busbar_plugin_sdk::fail::{fact, refused};
 use busbar_plugin_sdk::plane::{self, RefusalRec};
 use busbar_plugin_sdk::records::{tag as generic, FactRec, Records};
@@ -857,8 +857,8 @@ pub fn admit_trusted<'a>(
     }
 
     if let Some(responses) = &answered {
-        let responses = busbar_contract::spans::members(responses.as_bytes(), 0);
-        let sealed = busbar_contract::spans::members(arguments.as_bytes(), 0);
+        let responses = busbar_plugin_sdk::spans::members(responses.as_bytes(), 0);
+        let sealed = busbar_plugin_sdk::spans::members(arguments.as_bytes(), 0);
         if let Some(offending) = responses.iter().flat_map(|o| &o.members).find(|m| {
             !entry
                 .ask_caller
@@ -932,8 +932,8 @@ struct Continuation<'a> {
 /// a `base` member of the same name), written once through the facade: both are objects the facade
 /// wrote, the result is one too. `None` when `extra` is not an object.
 fn merged(base: &[u8], extra: &[u8]) -> Option<Raw> {
-    let base_members = busbar_contract::spans::members(base, 0)?;
-    let extra_members = busbar_contract::spans::members(extra, 0)?;
+    let base_members = busbar_plugin_sdk::spans::members(base, 0)?;
+    let extra_members = busbar_plugin_sdk::spans::members(extra, 0)?;
     Some(Raw::of(&Merged {
         base,
         base_members: &base_members,
@@ -945,9 +945,9 @@ fn merged(base: &[u8], extra: &[u8]) -> Option<Raw> {
 /// The members of two objects as one map, the second's winning; the facade writes it in key order.
 struct Merged<'a> {
     base: &'a [u8],
-    base_members: &'a busbar_contract::spans::Object,
+    base_members: &'a busbar_plugin_sdk::spans::Object,
     extra: &'a [u8],
-    extra_members: &'a busbar_contract::spans::Object,
+    extra_members: &'a busbar_plugin_sdk::spans::Object,
 }
 
 impl Serialize for Merged<'_> {
@@ -1091,11 +1091,11 @@ pub fn rewritten(params: &Raw, rewrite: &[u8]) -> Option<Raw> {
     if params.as_bytes().first() != Some(&b'{') {
         return None;
     }
-    let edit = [busbar_contract::spans::Edit::Set(
+    let edit = [busbar_plugin_sdk::spans::Edit::Set(
         "arguments",
         Cow::Borrowed(arguments.as_bytes()),
     )];
-    match busbar_contract::spans::apply_top(params.as_bytes(), &edit) {
+    match busbar_plugin_sdk::spans::apply_top(params.as_bytes(), &edit) {
         Some(edited) => busbar_plugin_sdk::json::parse::<Raw>(&edited).ok(),
         None => Some(params.clone()),
     }
@@ -1125,7 +1125,7 @@ impl OutboundCall {
             .and_then(|p| field(&self.body, p.start, "_meta"))
             .and_then(|m| field(&self.body, m.start, "progressToken"))
             .filter(|s| s.of(&self.body) != b"null");
-        let replace = |body: &mut Vec<u8>, span: busbar_contract::spans::Span, bytes: &[u8]| {
+        let replace = |body: &mut Vec<u8>, span: busbar_plugin_sdk::spans::Span, bytes: &[u8]| {
             body.splice(span.start..span.end, bytes.iter().copied());
         };
         if let Some(progress) = progress {
@@ -2175,13 +2175,13 @@ fn judge_ask(
     }
     let grants = def.map(|d| d.grants).unwrap_or_default();
     let requests = member(payload.as_bytes(), "inputRequests")
-        .and_then(|requests| busbar_contract::spans::members(requests, 0).map(|o| (requests, o)))
+        .and_then(|requests| busbar_plugin_sdk::spans::members(requests, 0).map(|o| (requests, o)))
         .ok_or_else(|| AskRefusal::Malformed {
             server: server(),
             reason: Cow::Borrowed("inputRequests is not an object"),
         })?;
     let (bytes, requests) = &requests;
-    let method_of = |at: &busbar_contract::spans::Member| {
+    let method_of = |at: &busbar_plugin_sdk::spans::Member| {
         bytes
             .get(at.value_start..at.value_end)
             .and_then(|request| text_member(request, "method"))
@@ -2518,11 +2518,11 @@ fn relayed(id: &Raw, body: &[u8]) -> Vec<u8> {
         // The upstream named its `result` twice: the answer is the one the facade reads (the last).
         let result = result_of(body).unwrap_or_default();
         let kind = crate::codec::json(&RESULT_TYPE_COMPLETE);
-        let edit = [busbar_contract::spans::Edit::Set(
+        let edit = [busbar_plugin_sdk::spans::Edit::Set(
             "resultType",
             Cow::Owned(kind),
         )];
-        let typed = busbar_contract::spans::apply_top(result.as_bytes(), &edit)
+        let typed = busbar_plugin_sdk::spans::apply_top(result.as_bytes(), &edit)
             .and_then(|edited| busbar_plugin_sdk::json::parse::<Raw>(&edited).ok())
             .unwrap_or(result);
         return busbar_plugin_sdk::jsonrpc::result_bytes(id.as_bytes(), typed.as_bytes());
@@ -2574,7 +2574,7 @@ const RESULT_TYPE_OPENING: &[u8] = b"{\"resultType\":\"";
 fn result_bytes(body: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(body).ok()?;
     let (mut found, mut twice) = (None, false);
-    let (_, close) = busbar_contract::spans::scan(body, 0, |m| {
+    let (_, close) = busbar_plugin_sdk::spans::scan(body, 0, |m| {
         if m.is("result") {
             twice |= found.replace(m.value()).is_some();
         }

@@ -7,7 +7,7 @@
 //! the ladder. Pure: no I/O, no clock, no randomness. A body is read where it lies and a lowered
 //! one passes through request IR and its destination writer.
 
-use busbar_contract::spans;
+use busbar_plugin_sdk::spans;
 
 use super::jsonrpc::OutboundRequest;
 use crate::codec::wire_json::{at, int, is_object, member, raw_of, text, valid};

@@ -22,7 +22,30 @@
 //! NOTIFICATION is neither: it carries no identifier, obliges no answer, and the specification
 //! forbids replying to one.
 
-use busbar_contract::ids::OpClassId;
+/// One class of operation this plane declares: the name its units carry (the plugin's own vocabulary; core
+/// reads no operation class from a plane's code).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OpClassId(&'static str);
+
+impl OpClassId {
+    /// Name an operation class.
+    #[must_use]
+    pub const fn new(key: &'static str) -> Self {
+        Self(key)
+    }
+
+    /// The declared name.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Display for OpClassId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
 
 /// Ask the server what it is and what it supports.
 pub const OP_DISCOVER: OpClassId = OpClassId::new("discover");

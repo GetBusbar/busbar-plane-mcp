@@ -72,7 +72,7 @@ impl<'a> Arguments<'a> {
     fn gather(params: Option<&'a Raw>) -> Self {
         let mut bindings = BTreeMap::new();
         if let Some(args) = params.and_then(|p| member(p.as_bytes(), "arguments")) {
-            let object = busbar_contract::spans::scan(args, 0, |m| {
+            let object = busbar_plugin_sdk::spans::scan(args, 0, |m| {
                 if let Some(key) = text_of(m.raw_key) {
                     if let Some(value) = text_of(&args[m.value_start..m.value_end]) {
                         bindings.insert(key, value);
@@ -255,7 +255,7 @@ pub fn prompt_named<'c>(
     })?;
     if let Some(args) = params.and_then(|p| member(p.as_bytes(), "arguments")) {
         let mut all_strings = true;
-        let object = busbar_contract::spans::scan(args, 0, |m| {
+        let object = busbar_plugin_sdk::spans::scan(args, 0, |m| {
             all_strings &= args.get(m.value_start) == Some(&b'"');
         });
         if object.is_none() || !all_strings {

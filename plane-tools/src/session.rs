@@ -2298,7 +2298,7 @@ impl Mcp {
         };
         if verb == Verb::Connect
             && self.section.effective_upstream_credentials(&name)
-                == Some(busbar_contract::config::UpstreamCreds::Passthrough)
+                == Some(busbar_plugin_sdk::config::UpstreamCreds::Passthrough)
         {
             let text = crate::cold::owned!(
                 "server `{name}` is configured `upstream_credentials: passthrough`, so its \

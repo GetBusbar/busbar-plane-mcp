@@ -280,7 +280,7 @@ fn two_public_tools_sharing_a_resource_get_independent_current_mappings() {
     let legacy_tuple = crate::codec::json(&("mcp-apps-uri-v2", "bob", 7, "files", ORIGINAL));
     let former_uri = format!(
         "ui://busbar/{}",
-        crate::ask::Hex(busbar_contract::crypto::sha256(&legacy_tuple).as_ref()),
+        crate::ask::Hex(crate::digest::sha256(&legacy_tuple).as_ref()),
     );
     assert_eq!(done.mappings.len(), 2);
     assert_ne!(

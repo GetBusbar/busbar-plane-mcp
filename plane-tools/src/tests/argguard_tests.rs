@@ -11,11 +11,11 @@
 
 use super::{guard, ArgRefusal, ArgWhy};
 use super::{DEST_ALLOWED, DEST_INTERNAL, DEST_METADATA, DEST_OBFUSCATED};
-use busbar_contract::net::{
+use busbar_plugin_sdk::json::{json, Value};
+use busbar_plugin_sdk::net::{
     dns_name_is_internal, host_ip, host_is_cloud_metadata, ip_is_internal,
     is_alternate_ipv4_encoding,
 };
-use busbar_plugin_sdk::json::{json, Value};
 
 #[test]
 fn overlapping_patterns_convert_each_member_name_once() {
@@ -838,7 +838,7 @@ fn the_internal_range_table_is_pinned() {
     for addr in internal {
         let ip: core::net::IpAddr = addr.parse().expect("table entry parses");
         assert!(
-            busbar_contract::net::ip_is_internal(&ip),
+            busbar_plugin_sdk::net::ip_is_internal(&ip),
             "`{addr}` must be internal"
         );
         let url = if ip.is_ipv6() {
@@ -858,7 +858,7 @@ fn the_internal_range_table_is_pinned() {
     for addr in not_internal {
         let ip: core::net::IpAddr = addr.parse().expect("table entry parses");
         assert!(
-            !busbar_contract::net::ip_is_internal(&ip),
+            !busbar_plugin_sdk::net::ip_is_internal(&ip),
             "`{addr}` must not be internal"
         );
     }

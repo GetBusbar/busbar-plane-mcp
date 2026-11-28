@@ -335,7 +335,7 @@ fn a_roots_answer_goes_stale_when_the_caller_moves_its_roots() {
 fn the_digest_is_the_serialisations() {
     assert_eq!(
         digest_arguments(&json!({ "b": 1, "a": 2 })),
-        busbar_contract::redacted::sha256_hex(br#"{"a":2,"b":1}"#)
+        crate::digest::sha256_hex(br#"{"a":2,"b":1}"#)
     );
 }
 
@@ -585,9 +585,7 @@ fn the_streamed_digest_is_the_digest_of_the_whole_serialisation() {
     for v in &values {
         assert_eq!(
             digest_arguments(v),
-            busbar_contract::redacted::sha256_hex(
-                &busbar_plugin_sdk::json::to_vec(v).unwrap_or_default()
-            ),
+            crate::digest::sha256_hex(&busbar_plugin_sdk::json::to_vec(v).unwrap_or_default()),
             "{v}"
         );
     }

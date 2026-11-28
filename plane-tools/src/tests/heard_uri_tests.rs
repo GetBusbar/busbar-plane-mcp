@@ -76,7 +76,7 @@ fn nothing_is_heard_from_a_document_the_reader_refuses_or_without_a_string_uri()
 
 #[test]
 fn the_depth_the_reader_accepts_bounds_what_is_heard() {
-    let max = busbar_contract::spans::MAX_JSON_DEPTH;
+    let max = busbar_plugin_sdk::spans::MAX_JSON_DEPTH;
     let accepted = crate::codec::wire_json::parse(&nested(max - 2)).is_ok();
     assert_eq!(heard_uri(&nested(max - 2)).is_some(), accepted);
     let too_deep = crate::codec::wire_json::parse(&nested(max + 8)).is_ok();

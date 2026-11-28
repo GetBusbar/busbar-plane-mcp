@@ -254,7 +254,7 @@ fn resource_csp_drift_and_unsafe_security_metadata_are_refused() {
 #[test]
 fn immutable_resources_pin_decoded_bytes_and_override_mutability_claims() {
     let text = "<html>approved</html>";
-    let hex = busbar_contract::redacted::sha256_hex(text.as_bytes());
+    let hex = crate::digest::sha256_hex(text.as_bytes());
     let (first_half, second_half) = hex.split_at(32);
     let mixed_case = format!("{}{second_half}", first_half.to_ascii_uppercase());
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
@@ -610,7 +610,7 @@ mod reference {
         let body = apps_digest_body(name, description, schema, &ui, &normalized);
         Ok(crate::cold::fmt(format_args!(
             "sha256:{}",
-            busbar_contract::redacted::sha256_hex(crate::trust::canonical_json(&body).as_bytes())
+            crate::digest::sha256_hex(crate::trust::canonical_json(&body).as_bytes())
         )))
     }
 }
@@ -740,7 +740,7 @@ fn the_byte_judges_answer_as_the_tree_judges_did() {
     }
     let html = "<h1>hi</h1>";
     let digest_of = |bytes: &[u8]| {
-        let digest = busbar_contract::crypto::sha256(bytes);
+        let digest = crate::digest::sha256(bytes);
         let hex: String = digest
             .as_slice()
             .iter()

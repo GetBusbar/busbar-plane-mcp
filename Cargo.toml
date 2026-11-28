@@ -63,10 +63,10 @@ large_futures = "deny"
 
 [workspace.dependencies]
 # THE ONE busbar crate a plugin names: the plugin SDK, from the engine on the forge (heal renders this row by tag `sdk-v1.6.0-rc.2`).
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "93e0c5edda8263b1aee7e4cfd8c7314bbafdf239", version = "=1.6.0-rc.2", features = ["json"] }
-busbar-contract = { git = "https://github.com/GetBusbar/busbar.git", rev = "93e0c5edda8263b1aee7e4cfd8c7314bbafdf239" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "a9ddb4d4bb3682314eb91af61b2368b2ddc54a45", version = "=1.6.0-rc.2", features = ["json", "net", "codec", "config", "date"] }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
+ring = "0.17"
 foldhash = "0.2"
 httpdate = "1.0"
 indexmap = { version = "2", features = ["serde"] }
@@ -79,14 +79,14 @@ zeroize = "1"
 percent-encoding = "2"
 
 [patch.crates-io]
-rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar a9ddb4d4bb3682314eb91af61b2368b2ddc54a45 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# Native HTTP allocation projection and serializer provenance (adopted transport cohort).
 http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
-h2 = { git = "https://github.com/MattJackson/h2", rev = "345627cc8d7616135be7662cb02dbe020053a0cb" }
-hyper = { git = "https://github.com/MattJackson/hyper", rev = "9847bcc20dd22134cbc288d783ed4844b57a2078" }
-tungstenite = { git = "https://github.com/MattJackson/tungstenite-rs", rev = "357a1896b7bb87f4c446262d0cb48272de8c0c46" }
+# YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options
+# (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content), offered
+# upstream; forks of the exact published versions (2.2.0) plus those commits.
 serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "cda48920bb6a79b12fb9bc92164da5defe598782" }
 granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6597ae7f5622872c6e242af590342de05300d601" }
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar e94a9cf2e6e09ac2c9c295547648ac9016c7d908 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }

@@ -1107,7 +1107,7 @@ fn an_ask_of_the_caller_and_a_task_are_audited_in_the_engines_words() {
     );
     let entry = catalogue().tool("fs_batch").expect("registered").clone();
     assert_eq!(
-        task_line(&entry, busbar_contract::vocab::REASON_TASK_CREATED).audit,
+        task_line(&entry, busbar_plugin_sdk::audit_vocab::REASON_TASK_CREATED).audit,
         Some(AuditRow::tool("fs_batch", true))
     );
     assert_eq!(

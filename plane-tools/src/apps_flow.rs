@@ -98,7 +98,7 @@ impl Scope<'_> {
         let _ = write!(
             uri,
             "{}",
-            crate::ask::Hex(busbar_contract::crypto::sha256(&tuple).as_ref())
+            crate::ask::Hex(crate::digest::sha256(&tuple).as_ref())
         );
         Some(uri)
     }
@@ -129,7 +129,7 @@ pub(crate) fn session_cache_key(
     let identity = crate::codec::json(&(generation, member, token_scope, effective.capabilities()));
     crate::cold::owned!(
         "app-ups/v1/{}",
-        crate::ask::Hex(busbar_contract::crypto::sha256(&identity).as_ref())
+        crate::ask::Hex(crate::digest::sha256(&identity).as_ref())
     )
 }
 

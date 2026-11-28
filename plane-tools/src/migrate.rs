@@ -438,7 +438,7 @@ mod declared_tests {
 
     #[test]
     fn a_member_credential_override_beats_the_section_default_in_the_served_section() {
-        use busbar_contract::config::UpstreamCreds;
+        use busbar_plugin_sdk::config::UpstreamCreds;
 
         for default in [None, Some("own"), Some("connection")] {
             let mut bag = json!({
@@ -740,7 +740,7 @@ mod reboot_tests {
     ];
     #[test]
     fn reopening_a_projected_registration_uses_its_resolved_credential_override() {
-        use busbar_contract::config::UpstreamCreds;
+        use busbar_plugin_sdk::config::UpstreamCreds;
         let auth = json!({"connection":{
             "issuer":"https://issuer.example", "resource":"https://files.example/mcp",
             "client_id":"files", "redirect_uri":"https://client.example/callback",
@@ -886,7 +886,7 @@ mod reboot_tests {
 #[cfg(test)]
 mod injected_conversion_tests {
     use super::*;
-    use busbar_contract::config::UpstreamCreds;
+    use busbar_plugin_sdk::config::UpstreamCreds;
 
     #[test]
     fn a_native_binding_changes_only_the_served_member_mode() {

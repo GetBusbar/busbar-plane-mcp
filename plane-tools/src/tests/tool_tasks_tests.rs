@@ -294,7 +294,7 @@ fn elicitation(key: &str) -> CallerAsk {
 
 fn operator_binding() -> Arc<OperatorBinding> {
     Arc::new(OperatorBinding {
-        contract_digest: busbar_contract::redacted::sha256_hex(b"test contract"),
+        contract_digest: crate::digest::sha256_hex(b"test contract"),
         server: "fs".to_owned(),
         tool: "read".to_owned(),
     })

@@ -45,8 +45,8 @@ pub(crate) mod read {
     use std::borrow::Cow;
     use std::collections::BTreeMap;
 
-    use busbar_contract::spans;
     use busbar_plugin_sdk::json::{self, LazyValue};
+    use busbar_plugin_sdk::spans;
     /// One member's value, as its written bytes, in a map the facade writes in key order.
     pub(crate) struct Verbatim<'a>(pub(crate) &'a [u8]);
 
@@ -759,14 +759,14 @@ pub struct Bind<'a> {
 #[must_use]
 pub fn digest_arguments(arguments: &(impl serde::Serialize + ?Sized)) -> String {
     let mut hashing = Hashing {
-        context: busbar_contract::crypto::Sha256::new(),
+        context: crate::digest::Sha256::new(),
         buf: [0; HASHING_CHUNK],
         len: 0,
     };
     let digest = match json::to_writer(&mut hashing, arguments) {
         Ok(()) => hashing.finish(),
         // As `to_vec(..).unwrap_or_default()`: a serialisation that fails hashes nothing.
-        Err(_) => busbar_contract::crypto::sha256(b""),
+        Err(_) => crate::digest::sha256(b""),
     };
     hex_text(digest.as_ref())
 }
@@ -775,7 +775,7 @@ pub fn digest_arguments(arguments: &(impl serde::Serialize + ?Sized)) -> String 
 /// taken straight over those bytes.
 #[must_use]
 pub fn digest_written(arguments: &crate::raw::Raw) -> String {
-    hex_text(busbar_contract::crypto::sha256(arguments.as_bytes()).as_ref())
+    hex_text(crate::digest::sha256(arguments.as_bytes()).as_ref())
 }
 
 /// `bytes` as lowercase hex text: the digest the call keeps.
@@ -792,7 +792,7 @@ const HASHING_CHUNK: usize = 512;
 /// A writer hashing what is written, in [`HASHING_CHUNK`] pieces (the facade writes a value in
 /// many small pieces; one hash update each would cost more than the copy).
 struct Hashing {
-    context: busbar_contract::crypto::Sha256,
+    context: crate::digest::Sha256,
     buf: [u8; HASHING_CHUNK],
     len: usize,
 }

@@ -564,7 +564,7 @@ impl Mcp {
         &self,
         call: &mut Call,
         out: &mut Out<'_>,
-        op: busbar_contract::ids::OpClassId,
+        op: crate::tool_ops::OpClassId,
         id: &Raw,
     ) -> Result<(), Fail> {
         if !call::client_declares_tasks(&call::client_capabilities(call.params.as_ref())) {
@@ -939,7 +939,7 @@ impl Mcp {
         t.own = state.bytes();
         t.local = Some(local.moved(state, None));
 
-        use busbar_contract::spans::Edit;
+        use busbar_plugin_sdk::spans::Edit;
         use std::borrow::Cow;
         let Some(inputs) = park.continued_inputs(&answers) else {
             return reject_changed_operator_task(s, out);
@@ -1106,7 +1106,10 @@ impl Mcp {
         self.record_line(
             out,
             &mut s.scratch,
-            &call::task_line(&admitted.entry, busbar_contract::vocab::REASON_TASK_CREATED),
+            &call::task_line(
+                &admitted.entry,
+                busbar_plugin_sdk::audit_vocab::REASON_TASK_CREATED,
+            ),
         )?;
         if parked {
             return respond_and_finish(s, out);
@@ -1305,7 +1308,7 @@ impl Mcp {
                     if let Some(initial) = s.task.as_ref().and_then(|t| t.initial_inputs.as_ref()) {
                         params = edited(
                             &params,
-                            &[busbar_contract::spans::Edit::Set(
+                            &[busbar_plugin_sdk::spans::Edit::Set(
                                 "inputResponses",
                                 std::borrow::Cow::Borrowed(initial.as_bytes()),
                             )],
@@ -1604,8 +1607,8 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
 /// `params` (an object as written) with `edits` made, written once by the facade (an edit inserts at the
 /// front, the facade puts every member in byte order); `params` as it is where nothing changes or it is not
 /// an object.
-fn edited(params: &Raw, edits: &[busbar_contract::spans::Edit<'_>]) -> Raw {
-    busbar_contract::spans::apply_top(params.as_bytes(), edits)
+fn edited(params: &Raw, edits: &[busbar_plugin_sdk::spans::Edit<'_>]) -> Raw {
+    busbar_plugin_sdk::spans::apply_top(params.as_bytes(), edits)
         .and_then(|bytes| busbar_plugin_sdk::json::parse::<Raw>(&bytes).ok())
         .unwrap_or_else(|| params.clone())
 }
@@ -1628,8 +1631,8 @@ pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Raw>) -> Raw {
     let meta = params
         .and_then(|p| crate::checks::member(p.as_bytes(), "_meta"))
         .map(|meta| {
-            let cut = [busbar_contract::spans::Edit::Remove("progressToken")];
-            busbar_contract::spans::apply_top(meta, &cut).map_or_else(
+            let cut = [busbar_plugin_sdk::spans::Edit::Remove("progressToken")];
+            busbar_plugin_sdk::spans::apply_top(meta, &cut).map_or_else(
                 || Raw::from_written(meta),
                 |edited| Raw::from_written(&edited),
             )
