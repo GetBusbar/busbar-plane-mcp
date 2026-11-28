@@ -345,12 +345,14 @@ impl Mcp {
                 header,
                 then,
             } => {
-                let mut ses = Ses::new(h, call.wall_ns);
-                ses.id = id.to_owned();
-                ses.carriage = carriage;
-                ses.header = header;
-                ses.then = then;
-                ses.message = value.as_ref().map(Raw::of);
+                let ses = Ses {
+                    id: id.to_owned(),
+                    carriage,
+                    header,
+                    then,
+                    message: value.as_ref().map(Raw::of),
+                    ..Ses::new(h, call.wall_ns)
+                };
                 // The session id is the anonymous caller's caller reference: its records are
                 // looked up under it (a foreign or guessed id finds nothing: 404).
                 wire::handle(out, &ses.id)?;
