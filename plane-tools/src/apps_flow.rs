@@ -145,11 +145,41 @@ pub(crate) struct Mapping {
     pub generation: u64,
 }
 
+/// The record key of a published URI: its 64 hex digits, held inline (a key is never a heap copy),
+/// written as `app/<hash>`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordKey([u8; 64]);
+
+impl RecordKey {
+    /// The hash, as text (hex digits: always UTF-8).
+    fn hash(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or_default()
+    }
+
+    /// Whether `key` (a record key as read back) is exactly this one.
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        key.strip_prefix(RECORD_PREFIX.as_bytes()) == Some(self.0.as_slice())
+    }
+}
+
+impl std::fmt::Display for RecordKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{RECORD_PREFIX}{}", self.hash())
+    }
+}
+
+impl std::fmt::Debug for RecordKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 /// The record key of a published URI; any other `ui://` URI (or malformed hash) names none.
-pub(crate) fn record_key(uri: &str) -> Option<String> {
+pub(crate) fn record_key(uri: &str) -> Option<RecordKey> {
     let hash = uri.strip_prefix(PUBLIC_PREFIX)?;
-    (hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .then(|| format!("{RECORD_PREFIX}{hash}"))
+    let hex = hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let hash: [u8; 64] = hash.as_bytes().try_into().ok()?;
+    hex.then_some(RecordKey(hash))
 }
 
 /// Choose the UI fields for a single local catalogue row before the bounded
@@ -158,7 +188,7 @@ pub(crate) fn list_projection(
     tool: &crate::catalogue::ToolEntry,
     cfg: &AppsCfg,
     scope: Scope<'_>,
-    mappings: &mut Vec<(String, Mapping)>,
+    mappings: &mut Vec<(RecordKey, Mapping)>,
 ) -> Result<crate::catalogue::Projection, String> {
     use crate::catalogue::Projection;
     use busbar_plugin_sdk::json::JsonValueTrait as _;
@@ -202,11 +232,11 @@ pub(crate) struct Listed<'a> {
 #[derive(Debug)]
 pub(crate) struct Rewritten {
     pub body: Vec<u8>,
-    pub mappings: Vec<(String, Mapping)>,
+    pub mappings: Vec<(RecordKey, Mapping)>,
 }
 
 pub(crate) fn mapping_for(
-    mappings: &mut Vec<(String, Mapping)>,
+    mappings: &mut Vec<(RecordKey, Mapping)>,
     scope: Scope<'_>,
     effective: &Profile,
     server: &str,
@@ -322,7 +352,7 @@ fn project_tool<'x>(
     tool: &[u8],
     scope: Scope<'_>,
     tool_of: &impl Fn(&str) -> Option<Listed<'x>>,
-    mappings: &mut Vec<(String, Mapping)>,
+    mappings: &mut Vec<(RecordKey, Mapping)>,
 ) -> Result<Option<Raw>, String> {
     let Some(name) = member(tool, "name").and_then(text) else {
         return Ok(None);
@@ -367,7 +397,7 @@ fn publish_reference<'a>(
     cfg: &'a AppsCfg,
     scope: Scope<'_>,
     effective: &Profile,
-    mappings: &mut Vec<(String, Mapping)>,
+    mappings: &mut Vec<(RecordKey, Mapping)>,
 ) -> Result<(String, &'a ResourcePolicy), String> {
     let policy = cfg
         .resources

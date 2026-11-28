@@ -354,7 +354,7 @@ struct AdminJob {
 /// A relayed `ui://` read in flight: the published URI asked for, its record key and what the record held.
 #[derive(Debug)]
 struct AppsJob {
-    key: String,
+    key: crate::apps_flow::RecordKey,
     published: String,
     mapping: Option<crate::apps_flow::Mapping>,
     pending: Option<(u32, Vec<u8>)>,
@@ -3616,11 +3616,11 @@ impl Mcp {
         &self,
         call: &mut Call,
         out: &mut Out<'_>,
-        key: String,
+        key: crate::apps_flow::RecordKey,
         published: String,
     ) -> Result<(), Fail> {
         call.stage = Stage::AppsMap;
-        wire::lookup_caller(out, &key)?;
+        wire::lookup_caller_at(out, &mut call.scratch, format_args!("{key}"))?;
         call.waiting |= wait::LOOKUP;
         call.apps = Some(AppsJob {
             key,
@@ -3741,8 +3741,8 @@ impl Mcp {
                 return Ok(());
             }
             if let Some(job) = s.apps.as_mut() {
-                job.mapping =
-                    wire::lookup_value(bytes, &job.key).and_then(|value| json::parse(value).ok());
+                job.mapping = wire::lookup_value_named(bytes, &|name| job.key.names(name))
+                    .and_then(|value| json::parse(value).ok());
             }
             s.waiting &= !wait::LOOKUP;
             return self.apps_check_access(s, out, Stage::AppsGrant);
@@ -4022,11 +4022,17 @@ impl Mcp {
     fn apps_records(
         out: &mut Out<'_>,
         buf: &mut Vec<u8>,
-        mappings: &[(String, crate::apps_flow::Mapping)],
+        mappings: &[(crate::apps_flow::RecordKey, crate::apps_flow::Mapping)],
     ) -> Result<(), Fail> {
         for (key, mapping) in mappings {
             let value = json::to_vec(mapping).map_err(|_| Fail::unsupported())?;
-            wire::store_caller(out, buf, key, &value, crate::apps_flow::RECORD_TTL_S)?;
+            wire::store_caller_at(
+                out,
+                buf,
+                format_args!("{key}"),
+                &value,
+                crate::apps_flow::RECORD_TTL_S,
+            )?;
         }
         Ok(())
     }

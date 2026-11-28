@@ -149,7 +149,7 @@ fn only_a_published_uri_names_a_mapping_record() {
     let session = session("0123456789abcdef0123456789abcdef");
     let uri = dash_uri(scope(Some(&session)), &enabled_cfg());
     let key = record_key(&uri).expect("a record key");
-    assert!(key.starts_with(RECORD_PREFIX));
+    assert!(key.to_string().starts_with(RECORD_PREFIX));
     assert_eq!(record_key("ui://dashboard/index.html"), None);
     assert_eq!(record_key("ui://busbar/short"), None);
     assert_eq!(
@@ -190,7 +190,7 @@ fn a_listing_publishes_session_uris_for_an_enabled_member_and_a_capable_caller()
     assert_eq!(tools[1], json!({"name": "plain", "_meta": {"other": 1}}));
     assert_eq!(done.mappings.len(), 1);
     let (key, mapping) = &done.mappings[0];
-    assert_eq!(Some(key.as_str()), record_key(&uri).as_deref());
+    assert_eq!(Some(*key), record_key(&uri));
     assert_eq!(
         mapping,
         &Mapping {
