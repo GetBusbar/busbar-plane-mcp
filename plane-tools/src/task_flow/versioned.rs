@@ -293,8 +293,8 @@ impl Mcp {
                 let then = Then::Update {
                     next: Next::Continue {
                         gen: state.gen,
-                        park,
-                        state,
+                        park: Box::new(park),
+                        state: Box::new(state),
                     },
                     answers: local.answers(),
                     relayed: relay,
