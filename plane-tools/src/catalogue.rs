@@ -336,7 +336,7 @@ pub(crate) fn granted(admit: &impl Fn(&str, &str) -> bool, server: &str, namespa
 /// The entries the caller may see: both grants of each (`names`: its server and published name).
 fn visible<'a, T>(
     entries: &'a BTreeMap<String, T>,
-    admit: &'a (impl Fn(&str, &str) -> bool),
+    admit: &'a impl Fn(&str, &str) -> bool,
     names: impl Fn(&T) -> (&str, &str) + 'a,
 ) -> impl Iterator<Item = &'a T> + 'a {
     entries.values().filter(move |e| {
@@ -544,7 +544,7 @@ impl Catalogue {
     /// The tools this caller may see, in published-name order.
     pub fn tools_for<'a>(
         &'a self,
-        admit: &'a (impl Fn(&str, &str) -> bool),
+        admit: &'a impl Fn(&str, &str) -> bool,
     ) -> impl Iterator<Item = &'a ToolEntry> + 'a {
         self.all_tools()
             .filter(move |t| granted(admit, &t.server, &t.namespaced))
@@ -553,7 +553,7 @@ impl Catalogue {
     /// The prompts this caller may see.
     pub fn prompts_for<'a>(
         &'a self,
-        admit: &'a (impl Fn(&str, &str) -> bool),
+        admit: &'a impl Fn(&str, &str) -> bool,
     ) -> impl Iterator<Item = &'a PromptEntry> + 'a {
         visible(&self.prompts, admit, |p| (&p.server, &p.namespaced))
     }
@@ -561,7 +561,7 @@ impl Catalogue {
     /// The resources this caller may see.
     pub fn resources_for<'a>(
         &'a self,
-        admit: &'a (impl Fn(&str, &str) -> bool),
+        admit: &'a impl Fn(&str, &str) -> bool,
     ) -> impl Iterator<Item = &'a ResourceEntry> + 'a {
         visible(&self.resources, admit, |r| (&r.server, &r.namespaced))
     }
@@ -569,7 +569,7 @@ impl Catalogue {
     /// The resource templates this caller may see.
     pub fn resource_templates_for<'a>(
         &'a self,
-        admit: &'a (impl Fn(&str, &str) -> bool),
+        admit: &'a impl Fn(&str, &str) -> bool,
     ) -> impl Iterator<Item = &'a ResourceTemplateEntry> + 'a {
         visible(&self.resource_templates, admit, |t| {
             (&t.server, &t.namespaced)
