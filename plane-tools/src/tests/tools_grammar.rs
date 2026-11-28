@@ -9,9 +9,7 @@
 //! and the Statement facts the root side reads the plane's words from.
 
 use busbar_plugin_sdk::json::{json, Value};
-use busbar_plugin_sdk::json::{
-    JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _,
-};
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueMutTrait as _};
 
 use super::{namespaced, validate_published_names, ToolsCfg};
 use crate::client::jsonrpc::ServerAsk;

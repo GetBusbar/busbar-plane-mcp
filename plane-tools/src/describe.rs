@@ -296,10 +296,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     // D_REWRITE_KEY (SECURITY, PT2b F13G): a hook's REWRITE is read for its `messages` alone (`call::rewritten`);
     // core hands this plane no REWRITE carrying any other key.
     plane::rewrite_key(d, "messages");
-    // The things a settled call counts (generic D_LEDGER, SDK rc.2): every one PRICE-REQUIRED (flags 0, fail
-    // closed: a lane whose rate card leaves one unpriced is refused at config apply).
+    // The things a settled call counts.
     for thing in LEDGER_THINGS {
-        d.ledger(thing, 0);
+        d.ledger(thing);
     }
     for route in ROUTES {
         // The route, its record and its class together: none can be mounted unadmitted or without a class.

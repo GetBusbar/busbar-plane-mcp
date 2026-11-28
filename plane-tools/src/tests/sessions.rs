@@ -5,7 +5,7 @@
 //! `a_session_presented_by_another_owner_is_unknown`, `a_sessionless_get_is_the_legacy_stream_or_405`),
 //! restated over the pure arrival rules, the record and the lowering.
 
-use busbar_plugin_sdk::json::{json, JsonValueMutTrait as _, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 

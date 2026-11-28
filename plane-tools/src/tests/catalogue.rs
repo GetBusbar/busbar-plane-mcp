@@ -5,8 +5,8 @@
 //! published name, the normalised description, the caching hints, and an approval visible from the
 //! generation that carries it and no earlier one.
 
+use busbar_plugin_sdk::json::JsonContainerTrait as _;
 use busbar_plugin_sdk::json::{json, Value};
-use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
 use super::*;
 use crate::tests::everyone;

@@ -11,9 +11,7 @@
 //! (`lg/<id>/<order>`) that the stream session collects on its signal and on its poll tick. Pure:
 //! the flows that write the records are `session.rs`.
 
-use busbar_plugin_sdk::json::{
-    self, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
-};
+use busbar_plugin_sdk::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::adapt::{self, PostKind, SessionMethod};

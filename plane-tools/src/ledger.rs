@@ -14,7 +14,7 @@ use busbar_plugin_sdk::records::{Full, Writer};
 #[cfg(test)]
 pub(crate) use busbar_plugin_sdk::records::ledger::valid_thing;
 #[cfg(test)]
-pub(crate) use busbar_plugin_sdk::records::tag::{D_LEDGER, LEDGER};
+pub(crate) use busbar_plugin_sdk::records::tag::LEDGER;
 
 /// One `LEDGER` row: the request's total so far of `thing`, `count` whole units.
 pub(crate) fn put<W: Writer + ?Sized>(out: &mut W, thing: &str, count: u64) -> Result<(), Full> {
@@ -27,17 +27,6 @@ pub(crate) fn row(body: &[u8]) -> Option<(&str, u64)> {
     let total = u64::from_le_bytes(body.get(..8)?.try_into().ok()?);
     let thing = core::str::from_utf8(&body[8..]).ok()?;
     (valid_thing(thing) && total % MICROS == 0).then_some((thing, total / MICROS))
-}
-
-/// A `D_LEDGER` body read back as (thing, flags).
-#[cfg(test)]
-pub(crate) fn decl(body: &[u8]) -> Option<(&str, u32)> {
-    let flags = u32::from_le_bytes(body.get(..4)?.try_into().ok()?);
-    if body.get(4..8)? != [0u8; 4] {
-        return None;
-    }
-    let thing = core::str::from_utf8(&body[8..]).ok()?;
-    valid_thing(thing).then_some((thing, flags))
 }
 
 #[cfg(test)]
