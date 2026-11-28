@@ -333,8 +333,11 @@ struct Content<'a> {
 /// `template` with each `{name}` that `bindings` holds replaced by its value, in ONE pass over the
 /// template: a bound value is copied as it is, so a value that itself spells `{other}` is never
 /// substituted again.
-fn substitute(template: &str, bindings: &BTreeMap<String, String>) -> Result<String, ()> {
-    substitute_with(template, |name| bindings.get(name).map(String::as_str))
+fn substitute<K: Ord + std::borrow::Borrow<str>, V: AsRef<str>>(
+    template: &str,
+    bindings: &BTreeMap<K, V>,
+) -> Result<String, ()> {
+    substitute_with(template, |name| bindings.get(name).map(AsRef::as_ref))
 }
 fn substitute_with<'a>(
     template: &str,
@@ -391,7 +394,7 @@ fn concrete_content(res: &ResourceEntry) -> Content<'_> {
 fn templated_content<'a>(
     requested: &'a str,
     template: &'a ResourceTemplateEntry,
-    bindings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<&str, &str>,
 ) -> Result<Content<'a>, ()> {
     let text = substitute(template.text.as_deref().unwrap_or_default(), bindings)?;
     Ok(Content {
@@ -402,7 +405,11 @@ fn templated_content<'a>(
     })
 }
 
-fn ambiguous(id: &impl Serialize, uri: &str, candidates: &[String]) -> Refusal {
+fn ambiguous(
+    id: &impl Serialize,
+    uri: &str,
+    candidates: &std::collections::BTreeSet<String>,
+) -> Refusal {
     let mut listed = String::new();
     for candidate in candidates {
         if !listed.is_empty() {

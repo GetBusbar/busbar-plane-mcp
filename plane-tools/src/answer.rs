@@ -76,12 +76,21 @@ fn discover_visible(
             tools += 1;
         }
     }
-    let prompts = catalogue.prompts_for(admit);
-    let resources = catalogue.resources_for(admit);
-    let templates = catalogue.resource_templates_for(admit);
-    servers.extend(prompts.iter().map(|p| p.server.as_str()));
-    servers.extend(resources.iter().map(|r| r.server.as_str()));
-    servers.extend(templates.iter().map(|t| t.server.as_str()));
+    let mut prompts = 0;
+    for prompt in catalogue.prompts_for(admit) {
+        servers.insert(prompt.server.as_str());
+        prompts += 1;
+    }
+    let mut resources = 0;
+    for resource in catalogue.resources_for(admit) {
+        servers.insert(resource.server.as_str());
+        resources += 1;
+    }
+    let mut templates = 0;
+    for template in catalogue.resource_templates_for(admit) {
+        servers.insert(template.server.as_str());
+        templates += 1;
+    }
     let result = Discover {
         meta: DiscoverMeta {
             server_info: SERVER_INFO,
@@ -99,9 +108,9 @@ fn discover_visible(
             tools: ListChanged { list_changed: true },
         },
         counts: Counts {
-            prompts: prompts.len(),
-            resource_templates: templates.len(),
-            resources: resources.len(),
+            prompts,
+            resource_templates: templates,
+            resources,
             tools,
         },
         methods: IMPLEMENTED_METHODS,
