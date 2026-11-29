@@ -48,6 +48,15 @@ fi
 work="$(bash "$here/testing/conformance/mcp-workdir.sh" "$here" "$out")" || exit 1
 cd "$work" || exit 1
 
+# The harness's own Rust tool (plane-tools-plugin/examples/mcp_harness: the official-suite evidence
+# reader and the H2 pricing judge), built once from this checkout for every leg below
+# (testing/mcp-conformance/scripts/harness.sh). Unbuilt, the legs that need it fail.
+if ( cd "$here" && cargo build --locked -q -p busbar-plane-tools-plugin --example mcp_harness ); then
+  export MCP_HARNESS_BIN="${CARGO_TARGET_DIR:-$here/target}/debug/examples/mcp_harness"
+else
+  say "the harness tool (examples/mcp_harness) did not build"
+fi
+
 # The row's report.json (busbar.conformance.report/1) is written on EVERY exit, from what the kit actually
 # wrote and the legs that actually ran: counts are the official kit's own (the subject leg's checks.json over
 # the scenarios it requires), a leg that did not run is not-run, never a pass. No report is a not-run row.
