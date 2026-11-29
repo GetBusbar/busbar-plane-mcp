@@ -629,6 +629,11 @@ fn optional_reference<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<V
         Some(v) if !(v.is_null() || v.is_object() || v.is_str()) => Err(D::Error::custom(
             "a secret reference is an object or a string",
         )),
+        // One reference names the one module that resolves it; a map of several (`cert:` and `key:`
+        // apart) is not core's `tls.client_identity` spelling.
+        Some(v) if v.is_object() && v.get("module").is_none() => Err(D::Error::custom(
+            "a secret reference object names its `module`",
+        )),
         other => Ok(other),
     }
 }
