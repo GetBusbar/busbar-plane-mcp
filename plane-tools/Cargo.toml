@@ -51,5 +51,3 @@ percent-encoding = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-# The reference SHA-256 the unit tests hash with in place of the host's digest (`digest.rs`; tests only).
-ring = { workspace = true }
