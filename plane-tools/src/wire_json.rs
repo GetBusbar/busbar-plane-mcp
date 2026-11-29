@@ -157,12 +157,12 @@ pub(crate) fn member(doc: &[u8], at: usize, key: &str) -> Option<Span> {
 pub(crate) fn canonical(src: &[u8], out: &mut Vec<u8>) -> Result<(), json::Error> {
     json::parse::<Anything>(src)?;
     let start = skip_ws(src, 0);
-    write_value(src, start, out)
+    write_value(src, start, out, &mut Vec::new())
 }
 
 /// [`canonical`] for the value at `span` of a document that was already accepted.
 pub(crate) fn canonical_at(doc: &[u8], span: Span, out: &mut Vec<u8>) -> Result<(), json::Error> {
-    write_value(doc, span.start, out)
+    write_value(doc, span.start, out, &mut Vec::new())
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
@@ -176,11 +176,20 @@ fn refused() -> json::Error {
     <json::Error as serde::de::Error>::custom("JSON document is not well formed")
 }
 
-fn write_value(src: &[u8], at: usize, out: &mut Vec<u8>) -> Result<(), json::Error> {
+/// The members of the objects being written, kept on one stack across the nesting (one allocation
+/// for a document, not one map per object).
+type Members<'s> = Vec<(Cow<'s, str>, Span)>;
+
+fn write_value<'s>(
+    src: &'s [u8],
+    at: usize,
+    out: &mut Vec<u8>,
+    members: &mut Members<'s>,
+) -> Result<(), json::Error> {
     let end = spans::value_end(src, at).ok_or_else(refused)?;
     match src.get(at) {
-        Some(b'{') => write_object(src, at, out),
-        Some(b'[') => write_array(src, at, end, out),
+        Some(b'{') => write_object(src, at, out, members),
+        Some(b'[') => write_array(src, at, end, out, members),
         Some(b'"') => write_string(src, Span::new(at, end), out),
         _ => {
             out.extend_from_slice(src.get(at..end).ok_or_else(refused)?);
@@ -194,7 +203,13 @@ fn write_string(src: &[u8], span: Span, out: &mut Vec<u8>) -> Result<(), json::E
     json::to_writer(&mut *out, &*decoded)
 }
 
-fn write_array(src: &[u8], at: usize, end: usize, out: &mut Vec<u8>) -> Result<(), json::Error> {
+fn write_array<'s>(
+    src: &'s [u8],
+    at: usize,
+    end: usize,
+    out: &mut Vec<u8>,
+    members: &mut Members<'s>,
+) -> Result<(), json::Error> {
     out.push(b'[');
     let mut i = skip_ws(src, at + 1);
     let mut first = true;
@@ -203,7 +218,7 @@ fn write_array(src: &[u8], at: usize, end: usize, out: &mut Vec<u8>) -> Result<(
             out.push(b',');
         }
         first = false;
-        write_value(src, i, out)?;
+        write_value(src, i, out, members)?;
         i = skip_ws(src, spans::value_end(src, i).ok_or_else(refused)?);
         if src.get(i) == Some(&b',') {
             i = skip_ws(src, i + 1);
@@ -213,32 +228,47 @@ fn write_array(src: &[u8], at: usize, end: usize, out: &mut Vec<u8>) -> Result<(
     Ok(())
 }
 
-fn write_object(src: &[u8], at: usize, out: &mut Vec<u8>) -> Result<(), json::Error> {
+fn write_object<'s>(
+    src: &'s [u8],
+    at: usize,
+    out: &mut Vec<u8>,
+    members: &mut Members<'s>,
+) -> Result<(), json::Error> {
     // By decoded key, a later member of one name replacing an earlier: the order the facade writes
-    // an object in, and the member a last-wins reader reads.
-    let mut members: BTreeMap<Cow<'_, str>, Span> = BTreeMap::new();
+    // an object in, and the member a last-wins reader reads. The stable sort keeps a duplicate key's
+    // members in the order written, so the last of a run is the one kept.
+    let base = members.len();
+    if members.capacity() == 0 {
+        members.reserve(16);
+    }
     let mut readable = true;
     spans::scan(src, at, |m| {
         match text(src, Span::new(m.key_start, m.key_start + m.raw_key.len())) {
-            Some(key) => {
-                members.insert(key, m.value());
-            }
+            Some(key) => members.push((key, m.value())),
             None => readable = false,
         }
     })
     .filter(|_| readable)
     .ok_or_else(refused)?;
+    let end = members.len();
+    members[base..end].sort_by(|a, b| a.0.cmp(&b.0));
     out.push(b'{');
     let mut first = true;
-    for (key, value) in &members {
+    for i in base..end {
+        if i + 1 < end && members[i].0 == members[i + 1].0 {
+            continue;
+        }
         if !first {
             out.push(b',');
         }
         first = false;
-        json::to_writer(&mut *out, &**key)?;
+        let key = std::mem::take(&mut members[i].0);
+        let value_at = members[i].1.start;
+        json::to_writer(&mut *out, &*key)?;
         out.push(b':');
-        write_value(src, value.start, out)?;
+        write_value(src, value_at, out, members)?;
     }
+    members.truncate(base);
     out.push(b'}');
     Ok(())
 }

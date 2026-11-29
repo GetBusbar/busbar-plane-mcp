@@ -590,8 +590,36 @@ fn initialize_version<'a>(value: &'a Value, id: &impl Serialize) -> Result<&'a s
         .ok_or_else(|| missing("protocolVersion"))
 }
 
+/// [`initialize_version`] over the message as `Raw` holds it.
+fn initialize_version_written<'m>(
+    message: &'m Raw,
+    id: &impl Serialize,
+) -> Result<std::borrow::Cow<'m, str>, Refusal> {
+    let missing = |name| Refusal {
+        status: STATUS_BAD_REQUEST,
+        id: Some(Raw::of(id)),
+        code: crate::codec::CODE_INVALID_PARAMS,
+        message: crate::cold::owned!("HTTP initialize requires `params.{name}`.").into(),
+        data: None,
+    };
+    for (path, name) in [
+        ("/params/capabilities", "capabilities"),
+        ("/params/clientInfo/name", "clientInfo.name"),
+        ("/params/clientInfo/version", "clientInfo.version"),
+    ] {
+        if !message.has(path) {
+            return Err(missing(name));
+        }
+    }
+    message
+        .text_at("/params/protocolVersion")
+        .ok_or_else(|| missing("protocolVersion"))
+}
+
 /// READ ONE ARRIVAL on the endpoint. The session and version are their corresponding MCP headers,
-/// `accept` holds the Accept field values, and `query` is the request's query string.
+/// `accept` holds the Accept field values, and `query` is the request's query string. The message is
+/// held as a tree (the unit tests build one); the endpoint reads [`arrive_written`].
+#[cfg(test)]
 pub(crate) fn arrive<'a>(
     verb: &str,
     query: &'a str,
@@ -599,6 +627,25 @@ pub(crate) fn arrive<'a>(
     session: Option<&'a str>,
     versions: impl IntoIterator<Item = &'a str>,
     body: Option<&Value>,
+) -> Arrival {
+    arrive_written(
+        verb,
+        query,
+        accept,
+        session,
+        versions,
+        body.map(Raw::of).as_ref(),
+    )
+}
+
+/// [`arrive`] over the message as `Raw` holds it: read in place, no tree.
+pub(crate) fn arrive_written<'a>(
+    verb: &str,
+    query: &'a str,
+    accept: impl IntoIterator<Item = &'a str>,
+    session: Option<&'a str>,
+    versions: impl IntoIterator<Item = &'a str>,
+    body: Option<&Raw>,
 ) -> Arrival {
     let mut versions = versions.into_iter();
     let version = versions.next();
@@ -632,15 +679,14 @@ pub(crate) fn arrive<'a>(
         "POST" => {
             let at = adapt::message_session_of(Some(query));
             let kind = match body {
-                Some(value) => adapt::classify_post(&crate::codec::json(value), session, at),
+                Some(written) => adapt::classify_post(written.as_bytes(), session, at),
                 None if at.is_some() => PostKind::EventStreamMessage,
                 None if session.is_some() => PostKind::InSession,
                 None => PostKind::Stateless,
             };
             match (kind, body) {
-                (PostKind::Initialize, Some(value)) => {
-                    let written = Raw::of(value);
-                    let request = crate::tool_arrival::request(&written);
+                (PostKind::Initialize, Some(written)) => {
+                    let request = crate::tool_arrival::request(written);
                     if repeated_version
                         || version.is_some_and(|header| Revision::parse(header).is_none())
                     {
@@ -660,9 +706,9 @@ pub(crate) fn arrive<'a>(
                     }
                     match request {
                         Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
-                            match initialize_version(value, &id) {
+                            match initialize_version_written(written, &id) {
                                 Ok(asked)
-                                    if Revision::parse(asked) == Some(Revision::R2024_11_05) =>
+                                    if Revision::parse(&asked) == Some(Revision::R2024_11_05) =>
                                 {
                                     // The pinned client fallback opens the legacy GET after a 400.
                                     Arrival::Rejected(Refusal {
@@ -675,7 +721,7 @@ pub(crate) fn arrive<'a>(
                                 }
                                 Ok(asked) => Arrival::Open {
                                     id: id.to_value(),
-                                    revision: revision::negotiate(Some(asked)),
+                                    revision: revision::negotiate(Some(&asked)),
                                 },
                                 Err(refusal) => Arrival::Rejected(refusal),
                             }
@@ -709,13 +755,18 @@ pub(crate) fn arrive_body<'a>(
     versions: impl IntoIterator<Item = &'a str>,
     body: &[u8],
 ) -> (Arrival, Option<Raw>) {
-    let value: Option<Value> = if body.is_empty() {
+    // Validated once and written once, into a buffer sized for the body: no tree between the two.
+    let written = if body.is_empty() {
         None
     } else {
-        crate::codec::wire_json::parse(body).ok()
+        Raw::built(|out| {
+            out.reserve(body.len());
+            crate::codec::wire_json::canonical(body, out)
+        })
+        .ok()
     };
-    let arrival = arrive(verb, query, accept, session, versions, value.as_ref());
-    (arrival, value.as_ref().map(Raw::of))
+    let arrival = arrive_written(verb, query, accept, session, versions, written.as_ref());
+    (arrival, written)
 }
 
 /// Whether the session record may be served on this carriage and header: the address carries exactly
