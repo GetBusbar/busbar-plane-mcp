@@ -49,7 +49,7 @@ impl Mcp {
                     .bind_member_id(&next_id)
                     .ok_or_else(Fail::unsupported)?;
             }
-            let next = climb.called(Answer { status, raw, sse });
+            let next = climb.called(Answer { status, raw, sse }, &s.texts);
             if climb.rung() == Rung::Initializing {
                 if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
                     cache.update(&mut s.scratch, out, None)?;
@@ -85,7 +85,7 @@ impl Mcp {
         }
         if exchange == ladder::exchange::CALL {
             if let Some(climb) = s.ladder.as_mut() {
-                let next = climb.called(Answer { status, raw, sse });
+                let next = climb.called(Answer { status, raw, sse }, &s.texts);
                 return self.after(h, s, next, out);
             }
         }
@@ -127,7 +127,7 @@ impl Mcp {
                         if let Ok((name, value)) = rec.pair() {
                             let value = String::from_utf8_lossy(value);
                             if name.eq_ignore_ascii_case(crate::registry::H_SESSION_ID) {
-                                s.rung_session = Some(crate::cold::text(&value));
+                                s.rung_session = Some(s.texts.hold(&value));
                             } else if name.eq_ignore_ascii_case("retry-after") {
                                 retry_after = super::retry_delay(value.trim(), s.wall_ns);
                             } else if name.eq_ignore_ascii_case("content-type") {
@@ -169,11 +169,11 @@ impl Mcp {
                 return Ok(());
             };
             let next = match climb.rung() {
-                Rung::Initializing => climb.initialized(&answer, session),
-                Rung::Initialized => match climb.notified(answer.status, &answer.raw) {
+                Rung::Initializing => climb.initialized(&answer, session, &s.texts),
+                Rung::Initialized => match climb.notified(answer.status, &answer.raw, &s.texts) {
                     Some(Ok(exchange)) => Next::Send(exchange),
-                    Some(Err(error)) => climb.refused_operation(error),
-                    None => climb.close(Answer::failure(answer.status)),
+                    Some(Err(error)) => climb.refused_operation(error, &s.texts),
+                    None => climb.close(Answer::failure(answer.status), &s.texts),
                 },
                 Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
                 Rung::Calling | Rung::Failed => return Ok(()),
@@ -198,7 +198,7 @@ impl Mcp {
             Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
             Rung::Initialized => {
                 climb.reject_notification();
-                climb.close(Answer::failure(status))
+                climb.close(Answer::failure(status), &s.texts)
             }
             Rung::Failed => return Ok(()),
             Rung::Initializing => {
@@ -269,16 +269,13 @@ impl Mcp {
                     s.kept_cache.as_ref(),
                     s.ladder.as_ref().and_then(Ladder::kept),
                 ) {
-                    let value = ladder::kept_value(revision, session);
+                    let value = ladder::kept_value(revision, s.texts.get(session));
                     Self::update_kept(s, Some(value), out)?;
                 }
                 if Self::looking(s) {
                     // The look opened (or rode) the member's session: its further pages and the call go in it.
-                    s.kept = s
-                        .ladder
-                        .as_ref()
-                        .and_then(Ladder::kept)
-                        .map(|(revision, session)| (revision, crate::cold::text(session)));
+                    // The call keeps the climb's own held id: the same text, never a second copy.
+                    s.kept = s.ladder.as_ref().and_then(Ladder::kept);
                 }
                 s.status = answer.status;
                 s.sse = answer.sse;

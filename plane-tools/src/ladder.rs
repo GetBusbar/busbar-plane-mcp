@@ -96,12 +96,43 @@ pub(crate) fn kept_value(revision: Revision, session: &str) -> Vec<u8> {
 
 /// A kept session read back: `None` for anything this plane did not write (a revision it does not speak, one
 /// without sessions, an id that is empty, too long or not visible ASCII).
-pub(crate) fn kept_of(value: &[u8]) -> Option<(Revision, String)> {
+pub(crate) fn kept_of(value: &[u8]) -> Option<(Revision, &str)> {
     let text = std::str::from_utf8(value).ok()?;
     let (wire, session) = text.split_once(' ')?;
     let revision = Revision::parse(wire).filter(|r| r.has_sessions())?;
     let fits = value.len() <= KEPT_RECORD_MAX && valid_session(session);
-    fits.then(|| (revision, session.to_owned()))
+    fits.then_some((revision, session))
+}
+
+/// The text a call holds across its events: the member session ids it reads from host buffers that are gone
+/// by the next event (a kept session's record, an answer's `Mcp-Session-Id`). Each is appended to the one
+/// buffer the call owns and read back by its [`TextId`]: a call's held ids are one growing buffer, never a
+/// String each, and a climb and the call share an id by its span.
+#[derive(Debug, Default)]
+pub(crate) struct Texts(String);
+
+/// Where one held text lies in the call's [`Texts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextId {
+    start: usize,
+    end: usize,
+}
+
+impl Texts {
+    /// `text` held: appended, and named by where it lies.
+    pub(crate) fn hold(&mut self, text: &str) -> TextId {
+        let start = self.0.len();
+        self.0.push_str(text);
+        TextId {
+            start,
+            end: self.0.len(),
+        }
+    }
+
+    /// The text `id` names.
+    pub(crate) fn get(&self, id: TextId) -> &str {
+        self.0.get(id.start..id.end).unwrap_or_default()
+    }
 }
 
 fn valid_session(session: &str) -> bool {
@@ -188,7 +219,8 @@ pub(crate) struct Ladder {
     /// The stateless request, as the dialect builds it.
     template: OutboundCall,
     revision: Option<Revision>,
-    session: Option<String>,
+    /// The member session, held in the call's [`Texts`].
+    session: Option<TextId>,
     /// The stateless answer that moved the ladder: the call's answer when the ladder cannot be climbed.
     first: Answer,
     /// The call's answer, held until the session is closed.
@@ -328,9 +360,10 @@ impl Ladder {
     pub(crate) fn resume(
         template: OutboundCall,
         revision: Revision,
-        session: String,
+        session: TextId,
+        texts: &Texts,
     ) -> Result<(Self, OutboundCall), crate::ir::Error> {
-        let lowered = in_session(&template, revision, &session)?;
+        let lowered = in_session(&template, revision, texts.get(session))?;
         let ladder = Ladder {
             rung: Rung::Calling,
             template,
@@ -360,11 +393,11 @@ impl Ladder {
     }
 
     /// The session to keep for the caller's next call, once the call rode it: its revision and id.
-    pub(crate) fn kept(&self) -> Option<(Revision, &str)> {
+    pub(crate) fn kept(&self) -> Option<(Revision, TextId)> {
         if !self.keep || self.rung != Rung::Calling {
             return None;
         }
-        Some((self.revision?, self.session.as_deref()?))
+        Some((self.revision?, self.session?))
     }
 
     /// The exchange the ladder waits on.
@@ -395,6 +428,7 @@ impl Ladder {
     pub(crate) fn lower(
         &self,
         request: OutboundRequest,
+        texts: &Texts,
     ) -> Result<OutboundRequest, crate::ir::Error> {
         let Some(revision) = self.revision else {
             return Ok(request);
@@ -405,7 +439,7 @@ impl Ladder {
             &request,
             &request.url,
             revision,
-            self.session.as_deref(),
+            self.session.map(|id| texts.get(id)),
             None,
         )?;
         Ok(lowered)
@@ -413,7 +447,12 @@ impl Ladder {
 
     /// `initialize` was answered (`session` = the `Mcp-Session-Id` its head carried): the member's
     /// revision when it is one this plane speaks, else the stateless answer is the call's.
-    pub(crate) fn initialized(&mut self, answer: &Answer, session: Option<String>) -> Next {
+    pub(crate) fn initialized(
+        &mut self,
+        answer: &Answer,
+        session: Option<TextId>,
+        texts: &Texts,
+    ) -> Next {
         let body = answer_body(&answer.raw, answer.sse, &compat::INITIALIZE_ID);
         let offered = (200..300)
             .contains(&answer.status)
@@ -435,17 +474,17 @@ impl Ladder {
             });
         };
         self.revision = Some(revision);
-        if session.as_deref().is_some_and(|id| !valid_session(id)) {
+        let text = session.map(|id| texts.get(id));
+        if text.is_some_and(|id| !valid_session(id)) {
             self.rung = Rung::Failed;
             return Next::Settle(Answer::failure(502));
         }
-        let too_long = session
-            .as_deref()
-            .is_some_and(|id| id.len() > KEPT_RECORD_MAX - revision.wire().len() - 1);
-        // The id the head carried, moved in (the call read it once into its own field).
+        let too_long =
+            text.is_some_and(|id| id.len() > KEPT_RECORD_MAX - revision.wire().len() - 1);
+        // The id the head carried, as the call holds it.
         self.session = session;
         if self.keep && too_long {
-            return self.close(Answer::failure(502));
+            return self.close(Answer::failure(502), texts);
         }
         self.rung = Rung::Initialized;
         let mut request = OutboundRequest::default();
@@ -454,9 +493,9 @@ impl Ladder {
             &self.template,
             &self.template.target,
             revision,
-            self.session.as_deref(),
+            text,
         ) {
-            return self.refused_operation(error);
+            return self.refused_operation(error, texts);
         }
         Next::Send(Exchange {
             exchange: exchange::INITIALIZED,
@@ -476,6 +515,7 @@ impl Ladder {
         &mut self,
         status: u32,
         body: &[u8],
+        texts: &Texts,
     ) -> Option<Result<Exchange, crate::ir::Error>> {
         if self.rung != Rung::Initialized {
             return None;
@@ -493,7 +533,7 @@ impl Ladder {
             &self.template,
             &self.template.target,
             revision,
-            self.session.as_deref(),
+            self.session.map(|id| texts.get(id)),
             None,
         ) {
             return Some(Err(error));
@@ -507,14 +547,14 @@ impl Ladder {
     }
 
     /// A local lowering refusal ends the call and closes any session just opened for it.
-    pub(crate) fn refused_operation(&mut self, error: crate::ir::Error) -> Next {
+    pub(crate) fn refused_operation(&mut self, error: crate::ir::Error, texts: &Texts) -> Next {
         let answer = Answer::unrepresentable(&self.template.body, error);
         self.keep = false;
-        self.called(answer)
+        self.called(answer, texts)
     }
 
     /// The lowered call was answered: the session is closed, then the answer is the call's.
-    pub(crate) fn called(&mut self, answer: Answer) -> Next {
+    pub(crate) fn called(&mut self, answer: Answer, texts: &Texts) -> Next {
         if self.resumed {
             self.resumed = false;
             if answer.status != 404 {
@@ -530,7 +570,7 @@ impl Ladder {
                 ASKED,
                 CLIENT_VERSION,
             ) {
-                return self.refused_operation(error);
+                return self.refused_operation(error, texts);
             }
             self.revision = None;
             self.session = None;
@@ -546,12 +586,13 @@ impl Ladder {
             // Kept for the caller's next call: nothing is closed, the answer is the call's now.
             return Next::Settle(answer);
         }
-        self.close(answer)
+        self.close(answer, texts)
     }
 
     /// Release an issued ID, even if the initialized notification failed before the operation.
-    pub(crate) fn close(&mut self, answer: Answer) -> Next {
-        let (Some(revision), Some(session)) = (self.revision, self.session.as_deref()) else {
+    pub(crate) fn close(&mut self, answer: Answer, texts: &Texts) -> Next {
+        let (Some(revision), Some(session)) = (self.revision, self.session.map(|id| texts.get(id)))
+        else {
             return Next::Settle(answer);
         };
         let mut request = OutboundRequest::default();

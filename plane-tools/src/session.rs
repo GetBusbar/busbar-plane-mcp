@@ -603,7 +603,9 @@ pub struct Call {
     // A verified tool can reuse an idless negotiation after its listing ladder is released.
     idless_revision: Option<crate::revision::Revision>,
     /// The session the caller's last call to this member opened and kept, read back with the first answers.
-    kept: Option<(crate::revision::Revision, String)>,
+    kept: Option<(crate::revision::Revision, crate::ladder::TextId)>,
+    /// The member session ids the call holds across its events (its kept session, a climb's session).
+    pub(crate) texts: crate::ladder::Texts,
     kept_cache: Option<crate::ladder::KeptCache>,
     /// The member's `2024-11-05` event stream, once its `initialize` was refused as one that may speak it.
     link: Option<crate::link::Link>,
@@ -612,7 +614,7 @@ pub struct Call {
     held_link: bool,
     /// What the ladder's current exchange answered in its head.
     rung_status: u32,
-    rung_session: Option<String>,
+    rung_session: Option<crate::ladder::TextId>,
     rung_sse: bool,
     /// A verification handshake's retryable status and delay, held through session cleanup.
     rung_backoff: Option<(u32, u64)>,
@@ -899,6 +901,7 @@ impl Call {
             ladder: None,
             idless_revision: None,
             kept: None,
+            texts: crate::ladder::Texts::default(),
             kept_cache: None,
             link: None,
             held_link: false,
@@ -2522,7 +2525,7 @@ impl Mcp {
             .as_ref()
             .filter(|climb| climb.rung() == crate::ladder::Rung::Calling);
         if let Some(climb) = climb {
-            page = climb.lower(page).map_err(unrepresentable)?;
+            page = climb.lower(page, &s.texts).map_err(unrepresentable)?;
         }
         // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
         let first = LOOK_PAGES - 1;
@@ -2553,7 +2556,9 @@ impl Mcp {
         } else if climb.is_none() && Self::looking(s) {
             s.kept
                 .as_ref()
-                .map(|(revision, session)| crate::ladder::in_session(&page, *revision, session))
+                .map(|(revision, session)| {
+                    crate::ladder::in_session(&page, *revision, s.texts.get(*session))
+                })
                 .transpose()
                 .map_err(unrepresentable)?
         } else {
@@ -2634,11 +2639,14 @@ impl Mcp {
             .filter(|c| !looking && c.rung() == crate::ladder::Rung::Calling)
         {
             s.listing_sighting = Some(sighting);
-            let next = climb.called(crate::ladder::Answer {
-                status: s.status,
-                raw: Vec::new(),
-                sse: false,
-            });
+            let next = climb.called(
+                crate::ladder::Answer {
+                    status: s.status,
+                    raw: Vec::new(),
+                    sse: false,
+                },
+                &s.texts,
+            );
             self.after(h, s, next, out)
         } else {
             self.listing_done(s, sighting, out)
@@ -2905,7 +2913,7 @@ impl Mcp {
             &lowered
         } else if let Some((revision, session)) = warm {
             let (climb, resumed) =
-                crate::ladder::Ladder::resume(template, *revision, session.clone())
+                crate::ladder::Ladder::resume(template, *revision, *session, &s.texts)
                     .map_err(unrepresentable)?;
             s.ladder = Some(climb);
             lowered = resumed;
@@ -2978,7 +2986,7 @@ impl Mcp {
         let list = match s.kept.as_ref() {
             Some((revision, session)) => {
                 let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template, *revision, session.clone())
+                    crate::ladder::Ladder::resume(template, *revision, *session, &s.texts)
                         .map_err(unrepresentable)?;
                 s.ladder = Some(climb);
                 lowered = resumed;
@@ -3526,7 +3534,8 @@ impl Mcp {
                         let previous = cache.previous.get_or_insert_default();
                         previous.clear();
                         previous.extend_from_slice(value);
-                        s.kept = crate::ladder::kept_of(value);
+                        s.kept = crate::ladder::kept_of(value)
+                            .map(|(revision, session)| (revision, s.texts.hold(session)));
                     } else if let Some((id, _)) =
                         s.loaded.as_ref().filter(|(id, _)| AskKey(id).names(key))
                     {
@@ -3782,7 +3791,8 @@ impl Mcp {
         if flags & plane::P_LOOKUP != 0 && s.waiting & wait::LOOKUP != 0 {
             if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
                 if let Some(value) = wire::lookup_value(bytes, &cache.key) {
-                    s.kept = crate::ladder::kept_of(value);
+                    s.kept = crate::ladder::kept_of(value)
+                        .map(|(revision, session)| (revision, s.texts.hold(session)));
                     if s.kept.is_some() {
                         cache.observed = Some(Vec::from(value));
                     }
@@ -3837,7 +3847,7 @@ impl Mcp {
                 if status != 200 || crate::codec::wire_json::member(&body, 0, "result").is_none() {
                     return s.answer(out, status, &body);
                 }
-                let value = crate::ladder::kept_value(revision, session);
+                let value = crate::ladder::kept_value(revision, s.texts.get(session));
                 if crate::ladder::kept_of(&value).is_some() {
                     cache.update(&mut s.scratch, out, Some(&value))?;
                 }
@@ -3902,8 +3912,9 @@ impl Mcp {
         let template = crate::ladder::posted(request);
         let resumed;
         let call = if let Some((revision, session)) = s.kept.take() {
-            let (ladder, call) = crate::ladder::Ladder::resume(template, revision, session)
-                .map_err(unrepresentable)?;
+            let (ladder, call) =
+                crate::ladder::Ladder::resume(template, revision, session, &s.texts)
+                    .map_err(unrepresentable)?;
             s.ladder = Some(ladder);
             resumed = call;
             &resumed
@@ -6315,8 +6326,8 @@ mod listing_page_transport_tests {
             raw: json::to_vec(&offer).unwrap(),
             sse: false,
         };
-        climb.initialized(&answer, None);
-        assert!(climb.notified(202, &[]).is_some());
+        climb.initialized(&answer, None, &s.texts);
+        assert!(climb.notified(202, &[], &s.texts).is_some());
         receive_first_page(&mut s);
         let mut out = Reply::new();
         Mcp::listing_http_page(&mut s, "second", || Some([9; 16]), &mut out).unwrap();
