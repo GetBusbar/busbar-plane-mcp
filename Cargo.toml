@@ -63,7 +63,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 # THE ONE busbar crate a plugin names: the plugin SDK, from the engine on the forge (heal renders this row by tag `sdk-v1.6.0-rc.2`).
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "2f32a4c08301eccfb3cd942527f7c27cf3f31028", version = "=1.6.0-rc.2", features = ["json", "net", "codec", "config", "date"] }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "d329b994962b962dee9b107020902841f4bbeaab", version = "=1.6.0-rc.2", features = ["json", "net", "codec", "config", "date"] }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
 ring = "0.17"
