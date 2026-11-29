@@ -1498,22 +1498,26 @@ impl Plane for Mcp {
             call.refuse(out, &refusal)?;
             return Ok(call);
         }
-        let mut value: Option<Value> = if body.is_empty() {
-            None
-        } else {
-            crate::codec::wire_json::parse(body).ok()
-        };
         call.project = req.flags & plane::RQ_PROJECT != 0;
         if line {
+            let mut value: Option<Value> = if body.is_empty() {
+                None
+            } else {
+                crate::codec::wire_json::parse(body).ok()
+            };
             call.carrier = req.carrier;
             if self.line_arrival(h, &mut call, &mut value, out)? {
                 return Ok(call);
             }
-        // The endpoint's session revisions: `initialize`, a request in a session, DELETE, the legacy stream.
-        } else if self.session_arrival(h, req, &mut call, &value, out)? {
+            self.proceed(h, &mut call, value.as_ref().map(Raw::of).as_ref(), out)?;
             return Ok(call);
         }
-        self.proceed(h, &mut call, value.as_ref().map(Raw::of).as_ref(), out)?;
+        let mut raw = None;
+        // The endpoint's session revisions: `initialize`, a request in a session, DELETE, the legacy stream.
+        if self.session_arrival(h, req, &mut call, body, &mut raw, out)? {
+            return Ok(call);
+        }
+        self.proceed(h, &mut call, raw.as_ref(), out)?;
         Ok(call)
     }
 

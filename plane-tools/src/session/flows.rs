@@ -7,7 +7,6 @@
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Host, HostExt};
-use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
 use busbar_plugin_sdk::plane::{
     self, tag, DetachRec, LookupHit, PlaneReq, Respond, SignalRec, WakeAt,
 };
@@ -281,10 +280,11 @@ impl Mcp {
         h: &Host,
         req: &PlaneReq<'_>,
         call: &mut Call,
-        value: &Option<Value>,
+        body: &[u8],
+        raw: &mut Option<Raw>,
         out: &mut Out<'_>,
     ) -> Result<bool, Fail> {
-        let arrival = sessions::arrive(
+        let (arrival, written) = sessions::arrive_body(
             req.method.get(),
             req.query.get().trim_start_matches('?'),
             call.fields
@@ -296,8 +296,10 @@ impl Mcp {
                 .iter()
                 .filter(|(name, _)| name == crate::codec::H_PROTOCOL_VERSION)
                 .map(|(_, value)| value.as_str()),
-            value.as_ref(),
+            body,
         );
+        *raw = written;
+        let value = &*raw;
         match arrival {
             Arrival::Stateless => return Ok(false),
             Arrival::NotAllowed => {
@@ -310,9 +312,8 @@ impl Mcp {
             Arrival::Unknown => {
                 let id = value
                     .as_ref()
-                    .and_then(|v| v.get("id"))
-                    .filter(|id| !id.is_null())
-                    .map(Raw::of);
+                    .and_then(|v| v.at("/id"))
+                    .filter(|id| id.as_bytes() != b"null");
                 call.direct(
                     out,
                     sessions::STATUS_NOT_FOUND,
@@ -333,7 +334,7 @@ impl Mcp {
                     id: Raw::of(&id),
                     revision,
                     legacy: None,
-                    caps: value.as_ref().and_then(sessions::initialize_caps),
+                    caps: value.as_ref().and_then(sessions::initialize_caps_written),
                 });
                 call.ses = Some(ses);
                 self.gather_open(h, call, out)?;
@@ -350,7 +351,7 @@ impl Mcp {
                     carriage,
                     header,
                     then,
-                    message: value.as_ref().map(Raw::of),
+                    message: value.clone(),
                     ..Ses::new(h, call.wall_ns)
                 };
                 // The session id is the anonymous caller's caller reference: its records are
@@ -363,10 +364,7 @@ impl Mcp {
                 )?;
                 if call.project
                     && then == Then::Message
-                    && value
-                        .as_ref()
-                        .and_then(|v| v.get("method"))
-                        .and_then(Value::as_str)
+                    && value.as_ref().and_then(|v| v.text_at("/method")).as_deref()
                         == Some(crate::codec::METHOD_TOOLS_CALL)
                 {
                     // Core accepts the conversation only here, before it answers the session lookup.

@@ -699,6 +699,25 @@ pub(crate) fn arrive<'a>(
     }
 }
 
+/// [`arrive`] for a POSTed body as it lies on the wire: the arrival, and the message as `Raw` holds it
+/// (`None` for an empty or unreadable body).
+pub(crate) fn arrive_body<'a>(
+    verb: &str,
+    query: &'a str,
+    accept: impl IntoIterator<Item = &'a str>,
+    session: Option<&'a str>,
+    versions: impl IntoIterator<Item = &'a str>,
+    body: &[u8],
+) -> (Arrival, Option<Raw>) {
+    let value: Option<Value> = if body.is_empty() {
+        None
+    } else {
+        crate::codec::wire_json::parse(body).ok()
+    };
+    let arrival = arrive(verb, query, accept, session, versions, value.as_ref());
+    (arrival, value.as_ref().map(Raw::of))
+}
+
 /// Whether the session record may be served on this carriage and header: the address carries exactly
 /// the legacy sessions, the endpoint carries the rest, and a version header that names another
 /// revision than the session's is a `400` (an absent one never is).
@@ -919,6 +938,13 @@ pub(crate) fn initialize_caps(value: &Value) -> Option<Raw> {
         .map(Raw::of)
 }
 
+/// [`initialize_caps`] for a message held as written bytes.
+pub(crate) fn initialize_caps_written(message: &Raw) -> Option<Raw> {
+    message
+        .at("/params/capabilities")
+        .filter(|caps| caps.as_bytes().first() == Some(&b'{'))
+}
+
 /// The `initialize` answer for `id`, at `revision`, from the discovery answer's bytes: `None` when
 /// that answer is not a result.
 pub(crate) fn initialize_answer(
@@ -1016,3 +1042,7 @@ pub(crate) fn opening_event<R>(mount_path: &str, session: &str, f: impl FnOnce(&
 #[cfg(test)]
 #[path = "tests/sessions.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/arrive_body.rs"]
+mod arrive_body_tests;

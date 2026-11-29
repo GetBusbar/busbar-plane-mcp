@@ -931,3 +931,33 @@ busbar_plugin_sdk::plugin!(Plane, Mcp, former_names: "tools,mcp,busbar-plane-mcp
 #[cfg(test)]
 #[path = "tests/head_read.rs"]
 mod head_read;
+
+/// One POSTed body read as the endpoint reads it (the arrival and the message's bytes); the allocation
+/// guard in `tests/arrival_allocs.rs` measures it. Not part of the plane's surface.
+#[doc(hidden)]
+pub struct PostRead {
+    /// The message as `Raw` holds it; `None` for an empty or unreadable body.
+    pub raw: Option<Vec<u8>>,
+    arrival: sessions::Arrival,
+}
+
+impl PostRead {
+    /// The arrival's debug text.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn arrival_text(&self) -> String {
+        format!("{:?}", self.arrival)
+    }
+}
+
+/// See [`PostRead`].
+#[doc(hidden)]
+#[must_use]
+pub fn read_post(body: &[u8], session: Option<&str>, version: Option<&str>) -> PostRead {
+    let (arrival, raw) =
+        sessions::arrive_body("POST", "", ["application/json"], session, version, body);
+    PostRead {
+        raw: raw.map(raw::Raw::into_bytes),
+        arrival,
+    }
+}
