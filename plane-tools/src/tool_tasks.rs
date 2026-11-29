@@ -760,7 +760,7 @@ impl OperatorInputs {
 pub struct Park {
     /// The asks of the round, in the operator's (or the upstream's) own order, as `inputRequests` carries
     /// them.
-    pub requests: Vec<(String, Raw)>,
+    pub requests: Requests,
     /// Set when the asks are the upstream's, relayed.
     pub relay: Option<Relay>,
     /// The round of the task's own asks it is parked on (0 for a relayed park).
@@ -774,30 +774,107 @@ pub struct Park {
     pub(crate) inputs: Option<OperatorInputs>,
 }
 
+/// A park's asks as one document, `[[key, ask], ...]`, written exactly as the park document carries them:
+/// the bytes are kept once and every pair is read from them in place.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Requests(Raw);
+
+impl Requests {
+    /// The asks `pairs`, in order, written as the park document carries them.
+    fn of<K: Serialize, V: Serialize>(pairs: impl Iterator<Item = (K, V)> + Clone) -> Option<Self> {
+        struct Pairs<I>(I);
+        impl<K: Serialize, V: Serialize, I: Iterator<Item = (K, V)> + Clone> Serialize for Pairs<I> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.clone())
+            }
+        }
+        Raw::built(|buf| json::to_writer(buf, &Pairs(pairs)))
+            .ok()
+            .map(Self)
+    }
+
+    /// Each ask, in order: its key and its value as written.
+    #[must_use]
+    pub fn iter(&self) -> RequestPairs<'_> {
+        RequestPairs {
+            doc: self.0.as_bytes(),
+            at: 1,
+        }
+    }
+
+    /// How many asks there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+}
+
+impl Serialize for Requests {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+/// The pairs of a [`Requests`] document, read in place: the document is compact (it is only ever
+/// written by [`Requests::of`]), so one pair follows another after one comma.
+#[derive(Clone)]
+pub struct RequestPairs<'a> {
+    doc: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Iterator for RequestPairs<'a> {
+    type Item = (std::borrow::Cow<'a, str>, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        use busbar_plugin_sdk::spans::{value_end, Span};
+        let doc = self.doc;
+        if doc.get(self.at) != Some(&b'[') {
+            return None;
+        }
+        let end = value_end(doc, self.at)?;
+        let pair = doc.get(self.at..end)?;
+        self.at = if doc.get(end) == Some(&b',') {
+            end + 1
+        } else {
+            end
+        };
+        let key_end = value_end(pair, 1)?;
+        let key = crate::codec::wire_json::text(pair, Span::new(1, key_end))?;
+        let value_start = key_end.checked_add(1)?;
+        let value = pair.get(value_start..value_end(pair, value_start)?)?;
+        Some((key, value))
+    }
+}
+
 impl Park {
     /// A park on a round of the task's own asks.
     #[must_use]
     pub(crate) fn asks(
         round: usize,
-        asks: Vec<CallerAsk>,
+        asks: &[CallerAsk],
         params: Raw,
         operator: Arc<OperatorBinding>,
     ) -> Self {
-        let requests = asks
-            .into_iter()
-            .map(|a| {
-                let (key, method, ask_params) = a.into_parts();
-                // The operator's params, as the ask holds them: read in the order they are written.
-                let ask_params: Raw = json::parse(ask_params.as_bytes()).unwrap_or_default();
-                (
-                    key,
-                    Raw::of(&AskRequest {
-                        method,
-                        params: ask_params,
-                    }),
-                )
-            })
-            .collect();
+        // Each ask written once, straight into the park's one requests document.
+        let requests = Requests::of(asks.iter().map(|ask| {
+            // The operator's params, as the ask holds them: read in the order they are written.
+            let params: Raw = json::parse(ask.params().as_bytes()).unwrap_or_default();
+            (
+                ask.key(),
+                AskRequest {
+                    method: ask.method(),
+                    params,
+                },
+            )
+        }))
+        .unwrap_or_default();
         Park {
             requests,
             relay: None,
@@ -820,14 +897,15 @@ impl Park {
         operator: Option<Arc<OperatorBinding>>,
     ) -> Self {
         let bytes = member(result.as_bytes(), "inputRequests").unwrap_or_default();
-        let requests: Vec<(String, Raw)> = busbar_plugin_sdk::spans::members(bytes, 0)
-            .into_iter()
-            .flat_map(|object| object.members)
-            .filter_map(|m| {
+        // The upstream's asks written once, verbatim and in its order, into the park's requests document.
+        let members = busbar_plugin_sdk::spans::members(bytes, 0);
+        let requests = Requests::of(members.iter().flat_map(|object| {
+            object.members.iter().filter_map(|m| {
                 let value = bytes.get(m.value_start..m.value_end)?;
-                Some((m.key, Raw::from_written(value)))
+                Some((m.key.as_str(), lazy(value)))
             })
-            .collect();
+        }))
+        .unwrap_or_default();
         Park {
             relay: Some(Relay { state }),
             requests,
@@ -841,9 +919,10 @@ impl Park {
 
     pub(crate) fn asks_roots(&self) -> bool {
         self.relay.is_none()
-            && self.requests.iter().any(|(_, req)| {
-                req.text_at("/method").as_deref() == Some(crate::tools_config::ASK_ROOTS)
-            })
+            && self
+                .requests
+                .iter()
+                .any(|(_, req)| ask_method(req).as_deref() == Some(crate::tools_config::ASK_ROOTS))
     }
 
     /// Capture the exact accepted map at publication and anchor this round's actual own asks.
@@ -879,14 +958,12 @@ impl Park {
             .answers
             .as_ref()
             .map_or_else(BTreeMap::new, |a| crate::ask::read::map_of(a.as_bytes()));
-        for (key, req) in &self.requests {
-            let value = member(answers.as_bytes(), key)?;
-            if member(original, key).is_none() {
-                accepted.insert(
-                    std::borrow::Cow::Borrowed(key.as_str()),
-                    crate::ask::read::Verbatim(value),
-                );
-                if req.text_at("/method").as_deref() == Some(crate::tools_config::ASK_ROOTS) {
+        for (key, req) in self.requests.iter() {
+            let value = member(answers.as_bytes(), &key)?;
+            if member(original, &key).is_none() {
+                let roots = ask_method(req).as_deref() == Some(crate::tools_config::ASK_ROOTS);
+                accepted.insert(key, crate::ask::read::Verbatim(value));
+                if roots {
                     inputs.roots_epoch = Some(issued_epoch?);
                 }
             }
@@ -905,10 +982,10 @@ impl Park {
             }),
             params: self.operator.is_none().then_some(&self.params),
             relay: self.relay.as_ref().map(|r| RelayDoc {
-                keys: Keys(&self.requests),
+                keys: Keys(self.requests.iter()),
                 state: &r.state,
             }),
-            requests: Pairs(&self.requests),
+            requests: &self.requests,
             round: self.round,
         }
     }
@@ -1017,7 +1094,7 @@ impl Park {
             }
         }
         Some(Park {
-            requests: stored.requests,
+            requests: Requests::of(stored.requests.iter().map(|(key, ask)| (key.as_str(), ask)))?,
             relay: stored.relay.map(|relay| Relay { state: relay.state }),
             round: stored.round,
             params,
@@ -1053,8 +1130,8 @@ fn unique_object_members(bytes: &[u8]) -> bool {
 
 /// One ask of a park, as its document keeps it. Members in byte order.
 #[derive(Serialize)]
-struct AskRequest {
-    method: String,
+struct AskRequest<'a> {
+    method: &'a str,
     params: Raw,
 }
 
@@ -1068,7 +1145,7 @@ struct ParkDoc<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     params: Option<&'a Raw>,
     relay: Option<RelayDoc<'a>>,
-    requests: Pairs<'a>,
+    requests: &'a Requests,
     round: usize,
 }
 
@@ -1081,39 +1158,35 @@ struct OperatorParkDoc<'a> {
 /// The relay member of a park document. Members in byte order.
 #[derive(Serialize)]
 struct RelayDoc<'a> {
-    keys: Keys<'a>,
+    keys: Keys<RequestPairs<'a>>,
     state: &'a str,
 }
 
 /// Members under their keys, written as one object in the order given (the callers give byte order).
 struct Members<I>(I);
 
-impl<'a, I: Iterator<Item = (&'a str, &'a Raw)> + Clone> Serialize for Members<I> {
+impl<K: AsRef<str>, V: Serialize, I: Iterator<Item = (K, V)> + Clone> Serialize for Members<I> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         for (key, value) in self.0.clone() {
-            map.serialize_entry(key, value)?;
+            map.serialize_entry(key.as_ref(), &value)?;
         }
         map.end()
     }
 }
 
 /// A relayed park's keys: its requests' keys, written as an array in their order.
-struct Keys<'a>(&'a [(String, Raw)]);
+struct Keys<I>(I);
 
-impl Serialize for Keys<'_> {
+impl<'a, I: Iterator<Item = (std::borrow::Cow<'a, str>, &'a [u8])> + Clone> Serialize for Keys<I> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(|(key, _)| key.as_str()))
+        serializer.collect_seq(self.0.clone().map(|(key, _)| key))
     }
 }
 
-/// A park's requests written as an array of `[key, value]` arrays.
-struct Pairs<'a>(&'a [(String, Raw)]);
-
-impl Serialize for Pairs<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(|(key, value)| (key.as_str(), value)))
-    }
+/// The `method` an ask names, as written.
+fn ask_method(ask: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    crate::codec::wire_json::text(ask, crate::codec::wire_json::at(ask, "/method")?)
 }
 
 /// What a read of task `id`'s records found, before it is judged.
@@ -1383,7 +1456,7 @@ impl Task {
     }
 
     /// The asks of the park not yet answered, in order.
-    fn open_asks(&self) -> impl Iterator<Item = &(String, Raw)> + Clone {
+    fn open_asks(&self) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, &[u8])> + Clone {
         let held = match &self.park {
             Some(park) if park.relay.is_some() => &self.relayed,
             _ => &self.own,
@@ -1391,14 +1464,16 @@ impl Task {
         self.park
             .iter()
             .flat_map(|park| park.requests.iter())
-            .filter(move |(k, _)| !held.contains_key(k))
+            .filter(move |(k, _)| !held.contains_key(k.as_ref()))
     }
 
     /// [`Task::open_asks`] as a list.
     #[cfg(test)]
     #[must_use]
     pub fn remaining(&self) -> Vec<(String, Raw)> {
-        self.open_asks().cloned().collect()
+        self.open_asks()
+            .map(|(k, v)| (k.into_owned(), Raw::from_written(v)))
+            .collect()
     }
 
     /// The answers to its own asks, to merge into the tool arguments, as one written object.
@@ -1429,7 +1504,7 @@ impl Task {
                 .clone()
                 .next()
                 .is_some()
-                .then(|| Raw::of(&Members(open.map(|(k, v)| (k.as_str(), v))))),
+                .then(|| Raw::of(&Members(open.map(|(k, v)| (k, lazy(v)))))),
             last_updated_at: Iso8601(self.state.at_ms),
             poll_interval_ms: TASK_POLL_INTERVAL_MS,
             result: terminal
@@ -1888,7 +1963,7 @@ pub(crate) fn plan_update(
         let outstanding = park
             .requests
             .iter()
-            .filter(|(key, _)| !held.contains_key(key))
+            .filter(|(key, _)| !held.contains_key(key.as_ref()))
             .count();
         if held.len().saturating_add(outstanding) > MAX_TASK_ANSWERS {
             return Ok(Update::Unanswerable);
@@ -1933,7 +2008,7 @@ pub(crate) fn plan_update(
     let complete = park
         .requests
         .iter()
-        .filter(|(k, _)| !held.contains_key(k.as_str()))
+        .filter(|(k, _)| !held.contains_key(k.as_ref()))
         .all(|(k, _)| given.iter().any(|m| m.key == *k));
     o.pred_equals(format_args!("task/{id}"), &task.raw)?;
     if complete {

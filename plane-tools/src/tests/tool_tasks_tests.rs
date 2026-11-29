@@ -304,7 +304,7 @@ fn operator_binding() -> Arc<OperatorBinding> {
 fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
     let doc = Park::asks(
         0,
-        asks,
+        &asks,
         raw(json!({ "name": "fs_read" })),
         operator_binding(),
     );
@@ -589,12 +589,7 @@ fn versioned_operator_parks_preserve_opaque_configured_parameters() {
                 params: Some(params.clone()),
             },
         );
-        let park = Park::asks(
-            0,
-            vec![ask],
-            raw(json!({"name":"read"})),
-            operator_binding(),
-        );
+        let park = Park::asks(0, &[ask], raw(json!({"name":"read"})), operator_binding());
         let local = Task::new(
             TaskId::new(ID).expect("well formed"),
             State::new_active(T0, [3; 16]),
@@ -632,7 +627,7 @@ fn versioned_progress_advances_at_equal_wall_time_and_stops_at_the_last_generati
     );
     let park = Park::asks(
         0,
-        vec![
+        &[
             elicitation("first"),
             elicitation("second"),
             elicitation("third"),
@@ -725,7 +720,7 @@ fn versioned_task_roots_follow_the_issued_round_and_atomic_claim() {
     );
     let mut park = Park::asks(
         0,
-        vec![elicitation("label"), question],
+        &[elicitation("label"), question],
         raw(json!({"name":"read","arguments":{"label":"original","ordinary":true}})),
         operator_binding(),
     );
@@ -1199,7 +1194,7 @@ fn relay_requests() -> Value {
 fn a_legacy_park_with_trailing_chunks_cannot_supply_a_continuation() {
     let short = Park::asks(
         1,
-        vec![elicitation("b")],
+        &[elicitation("b")],
         raw(json!({"name":"fs_x"})),
         operator_binding(),
     );
@@ -1265,7 +1260,9 @@ fn stored_operator_requests_keep_their_opaque_required_params() {
     ] {
         doc["requests"][0][1]["params"] = params.clone();
         let park = Park::read(&crate::codec::json(&doc)).expect("opaque operator params");
-        assert_eq!(park.requests[0].1.tree()["params"], params);
+        let (_, ask) = park.requests.iter().next().expect("one ask");
+        let ask: Value = busbar_plugin_sdk::json::parse(ask).expect("an ask");
+        assert_eq!(ask["params"], params);
     }
 }
 
@@ -1274,12 +1271,7 @@ fn stored_operator_requests_keep_their_opaque_required_params() {
 fn a_park_is_read_only_at_its_own_generation() {
     let mut store = Store::default();
     let task = started(&mut store, true);
-    let stale = Park::asks(
-        0,
-        vec![elicitation("old")],
-        raw(json!({})),
-        operator_binding(),
-    );
+    let stale = Park::asks(0, &[elicitation("old")], raw(json!({})), operator_binding());
     store.put_all(stale.records(ID, 7).expect("kept"));
     let task = park(&mut store, &task, vec![elicitation("now")]);
     let remaining = task.remaining();

@@ -249,11 +249,16 @@ mod authored {
             &self.key
         }
 
-        /// The ask taken apart, its key, method and `params` moved out: what a parked task
-        /// keeps of it.
+        /// The ask's method.
         #[must_use]
-        pub fn into_parts(self) -> (String, String, Raw) {
-            (self.key, self.method, self.params)
+        pub fn method(&self) -> &str {
+            &self.method
+        }
+
+        /// The ask's `params`, as written.
+        #[must_use]
+        pub fn params(&self) -> &Raw {
+            &self.params
         }
     }
 }

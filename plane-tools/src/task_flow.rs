@@ -1072,7 +1072,7 @@ impl Mcp {
         let operator = Some(Arc::new(binding));
         let roots;
         if let (Some((round, asks)), Some(binding)) = (first, operator.as_ref()) {
-            let mut park = Park::asks(round, asks, run, Arc::clone(binding));
+            let mut park = Park::asks(round, &asks, run, Arc::clone(binding));
             let Ok(bound) = park.bind_inputs(&admitted, s.roots_epoch, || h.random::<8>().ok())
             else {
                 return s.refuse(out, &start_unavailable(admitted.id));
@@ -1245,7 +1245,7 @@ impl Mcp {
                 }
                 let mut park = Park::asks(
                     round,
-                    asks,
+                    &asks,
                     run_params(&admitted, s.params.as_ref()),
                     Arc::clone(binding),
                 );
