@@ -140,7 +140,7 @@ fn the_session_record_is_written_as_these_bytes_and_reads_back_unchanged() {
     use crate::sessions::SessionRec;
     let mut rec = SessionRec::new(crate::revision::Revision::R2025_11_25, true);
     rec.log = Some("debug".into());
-    rec.subs = vec!["file:///a".to_string()];
+    rec.subs = crate::sessions::Subs::of(&["file:///a"]);
     rec.caps = Some(Raw::of(
         &json!({"sampling": {}, "elicitation": {"form": {}}}),
     ));

@@ -199,7 +199,7 @@ fn retention_applied(bytes: &[u8], check: u32) -> bool {
 struct Round {
     /// Exact bytes of the second lookup, for the opening response's conditional idle renewal.
     renewal: Option<Vec<u8>>,
-    subs: Option<Vec<String>>,
+    subs: Option<sessions::Subs>,
     update: Option<Update>,
 }
 
@@ -371,7 +371,7 @@ impl Mcp {
         };
         let subs = if hc.revision.is_none() {
             // The sole registration is its mailbox. This stream has no attributable resource input.
-            Some(Vec::new())
+            Some(sessions::Subs::default())
         } else {
             wire::lookup_caller_at(
                 out,
@@ -593,8 +593,8 @@ mod retention_tests {
     }
 
     fn awaiting() -> Retention {
-        let subs = ["file:///a".to_owned()];
-        let grants = BTreeMap::from([(subs[0].clone(), Some("fs".to_owned()))]);
+        let subs = sessions::Subs::of(&["file:///a"]);
+        let grants = BTreeMap::from([("file:///a".to_owned(), Some("fs".to_owned()))]);
         Retention::Awaiting {
             resource: held::Resource::first(&subs, &grants).unwrap(),
             stamp: Stamp {

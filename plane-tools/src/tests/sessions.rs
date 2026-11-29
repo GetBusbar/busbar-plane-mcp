@@ -342,7 +342,7 @@ fn a_session_is_served_on_its_own_carriage_and_revision() {
 #[test]
 fn a_record_round_trips_and_a_foreign_one_is_nothing() {
     let mut rec = SessionRec::new(Revision::R2025_11_25, false);
-    rec.subs.push("file:///a".to_owned());
+    rec.subs.push("file:///a");
     rec.log = Some("debug".into());
     assert_eq!(SessionRec::decode(&rec.encode()), Some(rec));
     assert_eq!(SessionRec::decode(b"not json"), None);
@@ -355,7 +355,7 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
         v: "1999-01-01".into(),
         legacy: false,
         log: None,
-        subs: Vec::new(),
+        subs: Subs::default(),
         caps: None,
         apps_mime_types: None,
     };
@@ -614,7 +614,7 @@ fn a_sessions_own_verbs_keep_its_state() {
         Some(&json!({"uri": "file:///a"})),
     )
     .expect("again");
-    assert_eq!(rec.subs, vec!["file:///a".to_owned()]);
+    assert_eq!(rec.subs.uris(), vec!["file:///a".to_owned()]);
     state_verb(
         &mut rec,
         &id,

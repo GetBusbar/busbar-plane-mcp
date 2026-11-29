@@ -200,6 +200,157 @@ pub(crate) fn with_session_caps(message: &mut Value, caps: &crate::raw::Raw) {
     }
 }
 
+/// The resources a session subscribed, kept as the array its record writes (`["uri",...]`): a new
+/// subscription is written into those bytes (the ones the record's commit carries), never held as a
+/// String of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Subs(Vec<u8>);
+
+impl Default for Subs {
+    fn default() -> Self {
+        Self(vec![b'[', b']'])
+    }
+}
+
+impl Subs {
+    fn whole(&self) -> busbar_plugin_sdk::spans::Span {
+        busbar_plugin_sdk::spans::Span::new(0, self.0.len())
+    }
+
+    /// Where the first uri `wanted` accepts (by its place and text) lies, and how many there are.
+    fn find(
+        &self,
+        mut wanted: impl FnMut(usize, &str) -> bool,
+    ) -> (Option<busbar_plugin_sdk::spans::Span>, usize) {
+        let mut found = None;
+        let mut count = 0;
+        let doc = self.0.as_slice();
+        let _ = crate::codec::wire_json::each_element(doc, self.whole(), |span| {
+            if found.is_none()
+                && crate::codec::wire_json::text(doc, span).is_some_and(|uri| wanted(count, &uri))
+            {
+                found = Some(span);
+            }
+            count += 1;
+        });
+        (found, count)
+    }
+
+    /// How many there are.
+    pub(crate) fn len(&self) -> usize {
+        self.find(|_, _| false).1
+    }
+
+    /// Whether there are none.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether `uri` is one of them.
+    pub(crate) fn contains(&self, uri: &str) -> bool {
+        self.find(|_, held| held == uri).0.is_some()
+    }
+
+    /// `uri` added at the end, written into the array.
+    pub(crate) fn push(&mut self, uri: &str) {
+        if self.0.pop() != Some(b']') {
+            return;
+        }
+        if self.0.len() > 1 {
+            self.0.push(b',');
+        }
+        let _ = json::to_writer(&mut self.0, uri);
+        self.0.push(b']');
+    }
+
+    /// `uri` taken out, the last uri moved into its place (as a vector's `swap_remove` orders them);
+    /// `false` when it is not one of them.
+    pub(crate) fn swap_remove(&mut self, uri: &str) -> bool {
+        let (Some(target), count) = self.find(|_, held| held == uri) else {
+            return false;
+        };
+        let (Some(last), _) = self.find(|n, _| n + 1 == count) else {
+            return false;
+        };
+        let doc = self.0.as_slice();
+        let mut rewritten = Vec::with_capacity(doc.len());
+        rewritten.push(b'[');
+        let _ = crate::codec::wire_json::each_element(doc, self.whole(), |span| {
+            if span.start == last.start {
+                return;
+            }
+            let piece = if span.start == target.start {
+                last
+            } else {
+                span
+            };
+            if rewritten.len() > 1 {
+                rewritten.push(b',');
+            }
+            rewritten.extend_from_slice(doc.get(piece.start..piece.end).unwrap_or_default());
+        });
+        rewritten.push(b']');
+        self.0 = rewritten;
+        true
+    }
+
+    /// The first of `found` over the uris in order.
+    pub(crate) fn first_where<T>(&self, mut found: impl FnMut(&str) -> Option<T>) -> Option<T> {
+        let doc = self.0.as_slice();
+        let mut first = None;
+        let _ = crate::codec::wire_json::each_element(doc, self.whole(), |span| {
+            if first.is_none() {
+                first = crate::codec::wire_json::text(doc, span).and_then(|uri| found(&uri));
+            }
+        });
+        first
+    }
+
+    /// The uris `uris`, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn of(uris: &[&str]) -> Self {
+        let mut subs = Self::default();
+        for uri in uris {
+            subs.push(uri);
+        }
+        subs
+    }
+
+    /// The uris, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn uris(&self) -> Vec<String> {
+        let doc = self.0.as_slice();
+        let mut uris = Vec::new();
+        let _ = crate::codec::wire_json::each_element(doc, self.whole(), |span| {
+            uris.extend(crate::codec::wire_json::text(doc, span).map(std::borrow::Cow::into_owned));
+        });
+        uris
+    }
+}
+
+impl Serialize for Subs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let lazy: json::LazyValue<'_> = json::parse(&self.0).map_err(serde::ser::Error::custom)?;
+        lazy.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Subs {
+    /// The array as the record holds it, written once more as the facade writes a value; anything but an
+    /// array of strings is no record.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let subs = Self(crate::raw::Raw::deserialize(deserializer)?.into_bytes());
+        let doc = subs.0.as_slice();
+        let mut strings = true;
+        crate::codec::wire_json::each_element(doc, subs.whole(), |span| {
+            strings &= crate::codec::wire_json::text(doc, span).is_some();
+        })
+        .filter(|()| strings)
+        .ok_or_else(|| serde::de::Error::custom("subs: an array of strings"))?;
+        Ok(subs)
+    }
+}
+
 /// What a session is: its revision, how it is carried, and the two things its own verbs keep.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionRec {
@@ -212,8 +363,8 @@ pub(crate) struct SessionRec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<std::borrow::Cow<'static, str>>,
     /// The resources `resources/subscribe` named.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Subs::is_empty")]
+    pub subs: Subs,
     /// The client's initialize declaration for the generic session request adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Raw>,
@@ -230,7 +381,7 @@ impl SessionRec {
             v: std::borrow::Cow::Borrowed(revision.wire()),
             legacy,
             log: None,
-            subs: Vec::new(),
+            subs: Subs::default(),
             caps: None,
             apps_mime_types: None,
         }
@@ -720,19 +871,17 @@ pub(crate) fn state_verb(
             if uri.len() > MAX_URI_BYTES {
                 return Err(invalid("`params.uri` is longer than this server keeps."));
             }
-            let present = rec.subs.iter().any(|s| s == uri);
+            let present = rec.subs.contains(uri);
             if present == (method == "resources/subscribe") {
                 return Ok(&[]);
             }
-            if let Some(at) = rec.subs.iter().position(|s| s == uri) {
-                rec.subs.swap_remove(at);
-            } else {
+            if !rec.subs.swap_remove(uri) {
                 if rec.subs.len() >= MAX_SUBSCRIPTIONS {
                     return Err(invalid(
                         "This session already holds the most subscriptions.",
                     ));
                 }
-                rec.subs.push(uri.to_owned());
+                rec.subs.push(uri);
             }
             Ok(&["subs"])
         }

@@ -66,16 +66,15 @@ impl Resource {
     }
 
     pub(crate) fn first(
-        subs: &[String],
+        subs: &crate::sessions::Subs,
         watchable: &BTreeMap<String, Option<String>>,
     ) -> Option<Self> {
-        subs.iter()
-            .find_map(|uri| Self::new(watchable.get(uri)?.as_deref()?, uri))
+        subs.first_where(|uri| Self::new(watchable.get(uri)?.as_deref()?, uri))
     }
 
     pub(crate) fn allowed(
         &self,
-        subs: &[String],
+        subs: &crate::sessions::Subs,
         watchable: &BTreeMap<String, Option<String>>,
     ) -> bool {
         subs.contains(&self.uri)
@@ -187,7 +186,7 @@ impl Held {
     /// Called once, in the answer opening the modern response.
     pub(crate) fn register(
         &mut self,
-        subs: &[String],
+        subs: &crate::sessions::Subs,
         watchable: &BTreeMap<String, Option<String>>,
     ) -> Option<String> {
         self.watch = Resource::first(subs, watchable);
