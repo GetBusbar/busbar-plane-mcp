@@ -309,20 +309,25 @@ pub fn id_is(written: &[u8], id: &Value) -> bool {
 
 /// ONE LIVE ASK ROUND for one request: the request it continues, the round's asks in order, the
 /// answers so far, the sealed state the retry echoes, and the unit holding the caller's answer.
+/// The asks and the state are read where they lie in the round's own copy of the answer (`fallback`):
+/// the ask keeps that one copy, never a copy of each piece.
 #[derive(Debug, Clone)]
 pub struct LiveAsk {
     /// The request as the caller sent it (its id is the caller's), as written.
     pub original: crate::raw::Raw,
-    /// The `input_required` result itself: what the caller is handed when it does not answer.
-    pub fallback: Vec<u8>,
-    /// The asks not yet issued, in order: `(key, method, params)`.
-    pub queued: Vec<(String, String, Option<Value>)>,
-    /// The key of the ask in flight.
-    pub current: String,
+    /// The `input_required` answer itself: what the caller is handed when it does not answer, and what
+    /// the asks and the state are read from.
+    pub fallback: crate::raw::Raw,
+    /// Where the round's `inputRequests` object lies in `fallback`.
+    requests: busbar_plugin_sdk::spans::Span,
+    /// How many of its asks were issued, in order.
+    issued: usize,
+    /// Where the key of the ask in flight lies in `fallback`.
+    current: Option<busbar_plugin_sdk::spans::Span>,
     /// The answers so far, by key.
     pub responses: Map,
-    /// The sealed state the retry echoes.
-    pub state: String,
+    /// Where the sealed state the retry echoes lies in `fallback`.
+    state: busbar_plugin_sdk::spans::Span,
     /// The live round this is (`0` = the request's first).
     pub round: u32,
     /// When the ask in flight lapses, on the host's monotonic clock.
@@ -330,36 +335,27 @@ pub struct LiveAsk {
 }
 
 impl LiveAsk {
-    /// The round an `input_required` `result` asks of `original`; `None` when the result names no
-    /// asks or no state (it is then handed to the caller as it is).
+    /// The round the `input_required` answer `fallback` asks of `original`; `None` when its result names
+    /// no asks or no state (it is then handed to the caller as it is).
     #[must_use]
-    pub fn of(
-        original: crate::raw::Raw,
-        fallback: Vec<u8>,
-        result: &Value,
-        round: u32,
-    ) -> Option<Self> {
-        let requests = result.get("inputRequests")?.as_object()?;
-        let state = result.get("requestState")?.as_str()?.to_string();
-        let mut queued: Vec<(String, String, Option<Value>)> = requests
-            .iter()
-            .filter_map(|(key, ask)| {
-                Some((
-                    key.to_owned(),
-                    ask.get("method")?.as_str()?.to_string(),
-                    ask.get("params").cloned(),
-                ))
-            })
-            .collect();
-        if queued.is_empty() || queued.len() != requests.len() {
-            return None;
-        }
-        queued.reverse();
-        Some(LiveAsk {
+    pub fn of(original: crate::raw::Raw, fallback: crate::raw::Raw, round: u32) -> Option<Self> {
+        use crate::codec::wire_json::{at, each_member, member, text};
+        let doc = fallback.as_bytes();
+        let requests = at(doc, "/result/inputRequests")?;
+        let state = at(doc, "/result/requestState")?;
+        text(doc, state)?;
+        let mut count = 0usize;
+        let mut askable = true;
+        each_member(doc, requests, |_, ask| {
+            count += 1;
+            askable &= member(doc, ask.start, "method").is_some_and(|m| text(doc, m).is_some());
+        })?;
+        (count > 0 && askable).then_some(LiveAsk {
             original,
             fallback,
-            queued,
-            current: String::new(),
+            requests,
+            issued: 0,
+            current: None,
             responses: Map::new(),
             state,
             round,
@@ -393,9 +389,26 @@ impl LiveAsk {
     /// The next ask as the request line busbar writes, under ask number `n`; `None` once every ask
     /// was issued.
     pub fn issue(&mut self, n: u64) -> Option<Vec<u8>> {
-        let (key, method, params) = self.queued.pop()?;
-        self.current = key;
-        let params = params.as_ref().map(crate::codec::json);
+        use crate::codec::wire_json::{member, parse, text};
+        let doc = self.fallback.as_bytes();
+        let mut index = 0usize;
+        let mut next = None;
+        busbar_plugin_sdk::spans::scan(doc, self.requests.start, |m| {
+            if index == self.issued {
+                let key =
+                    busbar_plugin_sdk::spans::Span::new(m.key_start, m.key_start + m.raw_key.len());
+                next = Some((key, m.value()));
+            }
+            index += 1;
+        })?;
+        let (key, ask) = next?;
+        self.issued += 1;
+        self.current = Some(key);
+        let method = text(doc, member(doc, ask.start, "method")?)?;
+        // The ask's params as busbar writes a value (the same bytes a parsed copy of them wrote).
+        let params = member(doc, ask.start, "params")
+            .and_then(|span| parse(span.of(doc)).ok())
+            .map(|params| crate::codec::json(&params));
         // The id's JSON string, `"busbar:<n>"`, written on the stack: the prefix needs no escape.
         let mut id = [0u8; ASK_ID_PREFIX.len() + 22];
         let free = {
@@ -413,8 +426,13 @@ impl LiveAsk {
 
     /// The caller's answer to the ask in flight.
     pub fn answered(&mut self, response: Value) {
-        self.responses
-            .insert(&std::mem::take(&mut self.current), response);
+        let doc = self.fallback.as_bytes();
+        let key = self
+            .current
+            .take()
+            .and_then(|key| crate::codec::wire_json::text(doc, key))
+            .unwrap_or_default();
+        self.responses.insert(&*key, response);
     }
 
     /// THE RETRY: the request as the caller sent it, carrying the round's answers and the sealed
@@ -424,7 +442,8 @@ impl LiveAsk {
         let mut retry = crate::codec::wire_json::parse(self.original.as_bytes()).ok()?;
         let params = retry.get_mut("params")?.as_object_mut()?;
         params.insert("inputResponses", Value::from(self.responses.clone()));
-        params.insert("requestState", self.state.as_str());
+        let state = crate::codec::wire_json::text(self.fallback.as_bytes(), self.state)?;
+        params.insert("requestState", &*state);
         Some(retry)
     }
 }

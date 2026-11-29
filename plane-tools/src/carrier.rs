@@ -136,21 +136,21 @@ impl Carriers {
         self.make(id, |c| c.revision = Some(revision)).is_some()
     }
 
-    /// An `input_required` result on carrier `id` for `original`, whose answer would have been `fallback`:
+    /// An `input_required` answer `fallback` on carrier `id` for `original` (the answer the caller is handed
+    /// when it does not answer, and what the round is read from):
     /// livened, the first line to write; `None` = the result is handed to the caller as it is (it names no ask
     /// busbar can write, or the carrier holds all it may).
     #[must_use]
     pub fn liven(
         &self,
         id: u64,
-        (original, fallback, round): (crate::raw::Raw, Vec<u8>, u32),
-        result: &Value,
+        (original, fallback, round): (crate::raw::Raw, crate::raw::Raw, u32),
         now_ns: u64,
     ) -> Option<Vec<u8>> {
         if round >= line::MAX_LIVE_ASK_ROUNDS {
             return None;
         }
-        let mut ask = LiveAsk::of(original, fallback, result, round)?;
+        let mut ask = LiveAsk::of(original, fallback, round)?;
         self.make(id, |c| {
             if c.asks.len() >= MAX_LIVE_ASKS {
                 return None;
@@ -175,10 +175,10 @@ impl Carriers {
                 return Live::Nothing;
             };
             if ask.lapsed(now_ns) {
-                return Live::Fallback(ask.fallback);
+                return Live::Fallback(ask.fallback.into_bytes());
             }
             match reply {
-                Reply::Failed(_) => Live::Fallback(ask.fallback),
+                Reply::Failed(_) => Live::Fallback(ask.fallback.into_bytes()),
                 Reply::Answered(_, response) => {
                     ask.answered(response);
                     let next = c.number();
@@ -190,7 +190,7 @@ impl Carriers {
                         }
                         None => match ask.retry() {
                             Some(request) => Live::Retry(request, ask.round.saturating_add(1)),
-                            None => Live::Fallback(ask.fallback),
+                            None => Live::Fallback(ask.fallback.into_bytes()),
                         },
                     }
                 }
@@ -289,7 +289,7 @@ impl Carriers {
                 }
                 carrier.due.pop_first();
                 if let Some(ask) = carrier.asks.remove(&n) {
-                    lines.push(&ask.fallback);
+                    lines.push(ask.fallback.as_bytes());
                 }
             }
             let mut pings = 0;

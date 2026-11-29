@@ -184,12 +184,13 @@ impl Mcp {
             return crate::session::refuse_unscreened(s, out);
         }
         if s.line && s.carrier != 0 {
-            let parsed = crate::codec::wire_json::parse(body).ok();
-            let result = parsed.as_ref().and_then(|v| v.get("result"));
+            let answered = crate::codec::wire_json::valid(body)
+                && crate::codec::wire_json::at(body, "/result").is_some();
             let original = s.original.clone();
-            if let (Some(original), Some(result)) = (original, result) {
-                let held = (original, body.to_vec(), s.live_round);
-                if let Some(first) = self.carriers.liven(s.carrier, held, result, h.mono_ns()) {
+            if let (Some(original), true) = (original, answered) {
+                // The round keeps this one copy of the answer, and reads its asks and state from it.
+                let held = (original, crate::raw::Raw::from_written(body), s.live_round);
+                if let Some(first) = self.carriers.liven(s.carrier, held, h.mono_ns()) {
                     wire::emit(out, s.carrier, &first)?;
                     return s.answer(out, 200, &[]);
                 }

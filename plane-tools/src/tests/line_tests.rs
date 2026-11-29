@@ -137,7 +137,7 @@ fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_t
         "requestState": "sealed"
     });
     let mut ask =
-        LiveAsk::of(crate::raw::Raw::of(&original), b"{}".to_vec(), &result, 0).expect("a round");
+        LiveAsk::of(crate::raw::Raw::of(&original), answer_of(&result), 0).expect("a round");
     let first: Value =
         busbar_plugin_sdk::json::parse(&ask.issue(10).expect("the first ask")).unwrap();
     assert_eq!(first["id"], "busbar:10");
@@ -159,7 +159,7 @@ fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_t
 
     let no_state =
         json!({ "resultType": "input_required", "inputRequests": { "a": { "method": "m" } } });
-    assert!(LiveAsk::of(crate::raw::Raw::of(&json!({})), Vec::new(), &no_state, 0).is_none());
+    assert!(LiveAsk::of(crate::raw::Raw::of(&json!({})), answer_of(&no_state), 0).is_none());
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn a_live_ask_lapses_at_its_timeout() {
         "requestState": "sealed"
     });
     let mut ask =
-        LiveAsk::of(crate::raw::Raw::of(&json!({})), b"{}".to_vec(), &result, 0).expect("a round");
+        LiveAsk::of(crate::raw::Raw::of(&json!({})), answer_of(&result), 0).expect("a round");
     ask.issue(1).expect("the ask");
     assert!(!ask.lapsed(u64::MAX), "an ask never armed has no deadline");
     ask.arm(1_000);
@@ -206,8 +206,7 @@ fn an_upstream_ask_without_params_remains_without_params() {
     let result = json!({"inputRequests":{"a":{"method":"roots/list"}},"requestState":"sealed"});
     let mut live = LiveAsk::of(
         crate::raw::Raw::of(&json!({"params":{}})),
-        b"{}".to_vec(),
-        &result,
+        answer_of(&result),
         0,
     )
     .unwrap();
@@ -220,8 +219,7 @@ fn an_upstream_ask_without_params_remains_without_params() {
     let explicit = json!({"inputRequests":{"a":{"method":"roots/list","params":null}},"requestState":"sealed"});
     let mut live = LiveAsk::of(
         crate::raw::Raw::of(&json!({"params":{}})),
-        Vec::new(),
-        &explicit,
+        answer_of(&explicit),
         0,
     )
     .unwrap();
@@ -247,4 +245,9 @@ fn an_unknown_requested_line_revision_uses_the_shared_session_negotiation() {
     };
     assert_eq!(revision, crate::revision::negotiate(Some("2025-03-26")));
     assert_eq!(answer["result"]["protocolVersion"], revision.wire());
+}
+
+/// The `input_required` answer carrying `result`, as a line's caller is answered it.
+fn answer_of(result: &Value) -> crate::raw::Raw {
+    crate::raw::Raw::of(&json!({ "jsonrpc": "2.0", "id": "call-0", "result": result }))
 }
