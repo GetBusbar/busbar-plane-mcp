@@ -1002,3 +1002,22 @@ fn completion_context_is_checked_against_the_negotiated_session_revision() {
         Step::Dispatch(_)
     ));
 }
+
+/// Unsubscribing moves the last uri into the removed one's place, as a vector's `swap_remove` does, and the
+/// array the record writes stays compact.
+#[test]
+fn an_unsubscribe_swaps_the_last_uri_into_place() {
+    let mut subs = Subs::of(&["file:///a", "file:///bb", "file:///ccc"]);
+    assert!(subs.swap_remove("file:///a"));
+    assert_eq!(subs.uris(), ["file:///ccc", "file:///bb"]);
+    assert_eq!(
+        busbar_plugin_sdk::json::to_string(&subs).unwrap(),
+        r#"["file:///ccc","file:///bb"]"#
+    );
+    assert!(subs.swap_remove("file:///bb"));
+    assert_eq!(subs.uris(), ["file:///ccc"]);
+    assert!(!subs.swap_remove("file:///zz"));
+    assert!(subs.swap_remove("file:///ccc"));
+    assert!(subs.is_empty());
+    assert_eq!(busbar_plugin_sdk::json::to_string(&subs).unwrap(), "[]");
+}

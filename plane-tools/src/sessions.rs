@@ -272,25 +272,29 @@ impl Subs {
         let (Some(last), _) = self.find(|n, _| n + 1 == count) else {
             return false;
         };
-        let doc = self.0.as_slice();
-        let mut rewritten = Vec::with_capacity(doc.len());
-        rewritten.push(b'[');
-        let _ = crate::codec::wire_json::each_element(doc, self.whole(), |span| {
-            if span.start == last.start {
-                return;
-            }
-            let piece = if span.start == target.start {
-                last
+        // The array is compact (the record's canonical bytes, or written here): elements are separated by
+        // one comma, so the edit is made in place, with no second buffer.
+        if target.start == last.start {
+            // The last uri goes with the comma before it (or alone, when it is the only one).
+            self.0.truncate(if target.start > 1 {
+                target.start - 1
             } else {
-                span
+                target.start
+            });
+        } else {
+            // `T mid , L` becomes `L mid`: the last uri rotated over the removed one, the tail cut.
+            let (t, l) = (target.end - target.start, last.end - last.start);
+            let mid = (last.start - 1) - target.end;
+            let Some(span) = self.0.get_mut(target.start..last.end) else {
+                return false;
             };
-            if rewritten.len() > 1 {
-                rewritten.push(b',');
+            span.rotate_right(l);
+            if let Some(rest) = span.get_mut(l..) {
+                rest.rotate_left(t);
             }
-            rewritten.extend_from_slice(doc.get(piece.start..piece.end).unwrap_or_default());
-        });
-        rewritten.push(b']');
-        self.0 = rewritten;
+            self.0.truncate(target.start + l + mid);
+        }
+        self.0.push(b']');
         true
     }
 
