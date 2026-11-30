@@ -101,11 +101,14 @@ id = "mcp.apps"
 description = "MCP Apps extension 2026-01-26: ui:// resources"
 claimed_in = ["docs/mcp.md:262-323", "README.md:78", "marketing:website/src/pages/planes/mcp.astro:528-531"]
 
+[[feature]]
+id = "mcp.client.oauth_per_caller"
+description = "Per-caller upstream OAuth connection (PKCE, refresh) (owner ruling F2)"
+claimed_in = ["docs/connections.md:1-12", "docs/mcp.md:658", "marketing:website/src/pages/planes/mcp.astro:523-526"]
+
 # Waiting on owner decision D8 (does a claimed revision claim every scenario it requires?):
 # [[feature]] id = "mcp.2026-07-28.caching"      # kit scenario `caching`
 # [[feature]] id = "mcp.progress"                # kit scenario `tools-call-with-progress`
 # [[feature]] id = "mcp.json_schema_2020_12"     # kit scenario `json-schema-2020-12` (not scored)
 # [[feature]] id = "mcp.client.elicitation_defaults" # Busbar relays asks, answers none itself (mcp.md:142)
-# Waiting on owner decisions D8 and F2 (contradicted: docs/connections.md vs docs/per-user-upstream-connections.md "not implemented"):
-# [[feature]] id = "mcp.client.oauth_per_caller"
 # Not claimed: MCP 2025-03-26 (not implemented; answered with 2025-11-25, mcp.md:477).
