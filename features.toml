@@ -1,8 +1,9 @@
 # What this plane supports, as claimed (busbar.plane.features/1; busbar-release docs/CONFORMANCE-FEATURES.md).
 # busbar-conformance runs third-party conformance cases for exactly these features. A case judging an unclaimed
 # feature does not count and is published as unclaimed.
-# DRAFT, PENDING OWNER REVIEW: ids and claims follow the claimed-surface proposal of 30 Nov (W9X-C). Ambiguous and
-# contradicted claims are commented out below, each naming the owner decision it waits on.
+# Ids and claims follow the claimed-surface proposal of 30 Nov (W9X-C) and the owner's rulings that day. A claimed
+# feature no third-party suite exists for stays claimed: busbar-release records it as no_third_party_suite (an absent
+# row stands for it), outside conformance, and our own Rust tests cover it. Features not claimed are listed at the end.
 schema = "busbar.plane.features/1"
 plane = "mcp"
 
@@ -106,7 +107,7 @@ id = "mcp.client.oauth_per_caller"
 description = "Per-caller upstream OAuth connection (PKCE, refresh) (owner ruling F2)"
 claimed_in = ["docs/connections.md:1-12", "docs/mcp.md:658", "marketing:website/src/pages/planes/mcp.astro:523-526"]
 
-# Waiting on owner decision D8 (does a claimed revision claim every scenario it requires?):
+# Not claimed (decision D8):
 # [[feature]] id = "mcp.2026-07-28.caching"      # kit scenario `caching`
 # [[feature]] id = "mcp.progress"                # kit scenario `tools-call-with-progress`
 # [[feature]] id = "mcp.json_schema_2020_12"     # kit scenario `json-schema-2020-12` (not scored)
