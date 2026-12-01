@@ -104,6 +104,20 @@ esbuild.buildSync({entryPoints:[path.join(root,'test/conformance/src/everythingS
 JS
 )
 node -e "$build" "$work/sdk" "$output/everythingServer.cjs"
+# The SDK's own reference client, the kit's client-mode control (the kit's `sdk` runner runs the same
+# file). It ends in a top-level await, so it is bundled as an ES module; its CommonJS dependencies
+# get a require of their own.
+client=$(cat <<'JS'
+const path = require('node:path');
+const root = process.argv[1];
+const tsx = require.resolve('tsx', {paths:[root]});
+const esbuild = require(require.resolve('esbuild', {paths:[tsx]}));
+esbuild.buildSync({entryPoints:[path.join(root,'test/conformance/src/everythingClient.ts')],
+  outfile:process.argv[2], bundle:true, platform:'node', target:'node22', format:'esm',
+  banner:{js:"import { createRequire as __busbarCreateRequire } from 'node:module'; const require = __busbarCreateRequire(import.meta.url);"}});
+JS
+)
+node -e "$client" "$work/sdk" "$output/everythingClient.mjs"
 
 suite="$work/official-suite"
 [ ! -e "$suite" ] || find "$suite" -delete
