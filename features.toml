@@ -1,0 +1,115 @@
+# What this plane supports, as claimed (busbar.plane.features/1; busbar-release docs/CONFORMANCE-FEATURES.md).
+# busbar-conformance runs third-party conformance cases for exactly these features. A case judging an unclaimed
+# feature does not count and is published as unclaimed.
+# Ids and claims follow the claimed-surface proposal of 30 Nov (W9X-C) and the owner's rulings that day. A claimed
+# feature no third-party suite exists for stays claimed: busbar-release records it as no_third_party_suite (an absent
+# row stands for it), outside conformance, and our own Rust tests cover it. Features not claimed are listed at the end.
+schema = "busbar.plane.features/1"
+plane = "mcp"
+
+[[feature]]
+id = "mcp.2026-07-28.server.stateless"
+description = "MCP 2026-07-28 stateless server: no handshake, server/discover and _meta, -32022 for an unsupported version"
+claimed_in = ["docs/mcp.md:17", "docs/mcp.md:472", "docs/mcp.md:477-488"]
+
+[[feature]]
+id = "mcp.2026-07-28.tools"
+description = "MCP 2026-07-28 tools/list and tools/call"
+claimed_in = ["docs/mcp.md:17"]
+
+[[feature]]
+id = "mcp.2026-07-28.prompts_resources_completion"
+description = "MCP 2026-07-28 prompts, resources, templates and completion/complete"
+claimed_in = ["docs/mcp.md:17"]
+
+[[feature]]
+id = "mcp.2026-07-28.input_required"
+description = "MCP 2026-07-28 MRTR: elicitation, sampling and roots relayed to the caller, gated by grants"
+claimed_in = ["docs/mcp.md:142", "docs/mcp.md:164", "docs/mcp.md:711"]
+
+[[feature]]
+id = "mcp.2026-07-28.tasks"
+description = "MCP 2026-07-28 tasks (SEP-2663): tasks/get, tasks/update, tasks/cancel, POST /mcp/tasks/run"
+claimed_in = ["docs/mcp.md:17", "docs/mcp.md:85"]
+
+[[feature]]
+id = "mcp.2026-07-28.subscriptions_listen"
+description = "MCP 2026-07-28 subscriptions/listen server-to-client stream"
+claimed_in = ["docs/mcp.md:17", "docs/mcp.md:482"]
+
+[[feature]]
+id = "mcp.2026-07-28.routing_headers"
+description = "Mcp-Method and Mcp-Name mirror the body; -32020 on mismatch"
+claimed_in = ["docs/mcp.md:483-484"]
+
+[[feature]]
+id = "mcp.origin_dns_rebinding"
+description = "allowed_origins: the Origin check against DNS rebinding"
+claimed_in = ["docs/mcp.md:65", "docs/mcp.md:404"]
+
+[[feature]]
+id = "mcp.2025-11-25.session"
+description = "MCP 2025-11-25 sessions: initialize, the session GET stream and DELETE"
+claimed_in = ["docs/mcp.md:83", "docs/mcp.md:473", "README.md:17"]
+
+[[feature]]
+id = "mcp.2025-11-25.methods"
+description = "MCP 2025-11-25 tools, prompts, resources, completion, ping, subscribe and logging/setLevel"
+claimed_in = ["docs/mcp.md:17"]
+
+[[feature]]
+id = "mcp.2025-11-25.sampling_elicitation_relay"
+description = "MCP 2025-11-25 upstream sampling and elicitation relayed to the caller"
+claimed_in = ["docs/mcp.md:142", "docs/mcp.md:147", "docs/mcp.md:711"]
+
+[[feature]]
+id = "mcp.2025-06-18.session"
+description = "MCP 2025-06-18 sessions, the same surface"
+claimed_in = ["docs/mcp.md:474", "README.md:17"]
+
+[[feature]]
+id = "mcp.2024-11-05.http_sse.server"
+description = "MCP 2024-11-05 inbound HTTP+SSE event stream"
+claimed_in = ["docs/mcp.md:83", "docs/mcp.md:475"]
+
+[[feature]]
+id = "mcp.stdio.server"
+description = "busbar --stdio serves the MCP line route"
+claimed_in = ["docs/mcp.md:490-504"]
+
+[[feature]]
+id = "mcp.client.streamable_http"
+description = "Outbound Streamable HTTP: 2026-07-28 first, then sessions, then 2024-11-05"
+claimed_in = ["docs/mcp.md:506-508"]
+
+[[feature]]
+id = "mcp.client.2024-11-05"
+description = "Outbound MCP 2024-11-05 event stream; refuses a per-caller scope"
+claimed_in = ["docs/mcp.md:506", "docs/mcp.md:721-731"]
+
+[[feature]]
+id = "mcp.client.stdio"
+description = "Outbound stdio child (transport: stdio), supervised"
+claimed_in = ["docs/mcp.md:510-548"]
+
+[[feature]]
+id = "mcp.auth.protected_resource"
+description = "RFC 9728 protected-resource metadata, 401 with resource_metadata, RFC 8707 audience"
+claimed_in = ["docs/mcp.md:17", "docs/mcp.md:82", "docs/mcp.md:87", "docs/mcp.md:379-402"]
+
+[[feature]]
+id = "mcp.apps"
+description = "MCP Apps extension 2026-01-26: ui:// resources"
+claimed_in = ["docs/mcp.md:262-323", "README.md:78", "marketing:website/src/pages/planes/mcp.astro:528-531"]
+
+[[feature]]
+id = "mcp.client.oauth_per_caller"
+description = "Per-caller upstream OAuth connection (PKCE, refresh) (owner ruling F2)"
+claimed_in = ["docs/connections.md:1-12", "docs/mcp.md:658", "marketing:website/src/pages/planes/mcp.astro:523-526"]
+
+# Not claimed (decision D8):
+# [[feature]] id = "mcp.2026-07-28.caching"      # kit scenario `caching`
+# [[feature]] id = "mcp.progress"                # kit scenario `tools-call-with-progress`
+# [[feature]] id = "mcp.json_schema_2020_12"     # kit scenario `json-schema-2020-12` (not scored)
+# [[feature]] id = "mcp.client.elicitation_defaults" # Busbar relays asks, answers none itself (mcp.md:142)
+# Not claimed: MCP 2025-03-26 (not implemented; answered with 2025-11-25, mcp.md:477).
