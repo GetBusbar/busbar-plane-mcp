@@ -10,7 +10,8 @@
 # Writes $MCP_CLIENT_OUT/summary.tsv (suite, scenarios, checks passed/failed/warned, rc) and failures.tsv (suite, scenario, check id, text).
 set -eu
 : "${MCP_OFFICIAL_CLI:?}" "${MCP_CLIENT_COMMAND:?}" "${MCP_SUBJECT_BUSBAR_BIN:?}" "${MCP_CLIENT_OUT:?}"
-evidence="$(dirname "${BASH_SOURCE[0]}")/scripts/official-suite-evidence.py"
+# mcp_harness: the official-suite evidence reader (plane-tools-plugin/examples/mcp_harness).
+source "$(dirname "${BASH_SOURCE[0]}")/scripts/harness.sh"
 rm -rf "$MCP_CLIENT_OUT"
 mkdir -p "$MCP_CLIENT_OUT"
 MCP_CLIENT_OUT="$(cd "$MCP_CLIENT_OUT" && pwd)"
@@ -22,7 +23,7 @@ for suite in core backcompat; do
   rc=0
   node "$MCP_OFFICIAL_CLI" client --command "${MCP_CLIENT_COMMAND:?}" --suite "$suite" --timeout 300000 \
     -o "$R/$suite" > "$R/$suite.log" 2> "$R/$suite.stderr" || rc=$?
-  if ! row="$(python3 "$evidence" summarize-client "$R/$suite" "$R/$suite.log" "$suite" "$R/failures.tsv")"; then
+  if ! row="$(mcp_harness evidence summarize-client "$R/$suite" "$R/$suite.log" "$suite" "$R/failures.tsv")"; then
     bad="$bad $suite/evidence"
   fi
   [ "$rc" -eq 0 ] || bad="$bad $suite/exit-$rc"

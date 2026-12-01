@@ -20,7 +20,8 @@
 set -euo pipefail
 : "${MCP_OFFICIAL_CLI:?}" "${MCP_SDK_FIXTURE:?}" "${MCP_SUBJECT_BUSBAR_BIN:?}" "${MCP_REVISIONS_OUT:?}"
 REVISIONS="${MCP_REVISIONS:-2026-07-28 2025-11-25 2025-06-18 2024-11-05}"
-evidence="$(dirname "${BASH_SOURCE[0]}")/scripts/official-suite-evidence.py"
+# mcp_harness: the official-suite evidence reader (plane-tools-plugin/examples/mcp_harness).
+source "$(dirname "${BASH_SOURCE[0]}")/scripts/harness.sh"
 say() { printf '%s\n' "$*"; }
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 [[ "$REVISIONS" =~ [^[:space:]] ]] || die "no revisions selected"
@@ -98,7 +99,7 @@ for rev in $REVISIONS; do
   expected="$R/list-$rev.scenarios"
   unscored="$R/list-$rev.unscored"
   if ! node "$MCP_OFFICIAL_CLI" list --server "$sel" "$rev" > "$R/list-$rev.txt" 2> "$R/list-$rev.stderr" \
-      || ! python3 "$evidence" list-server "$R/list-$rev.txt" "$rev" "$sel" "$expected" "$unscored"; then
+      || ! mcp_harness evidence list-server "$R/list-$rev.txt" "$rev" "$sel" "$expected" "$unscored"; then
     bad="$bad $rev/list"
     printf '%s\t-\t%s\t-\t-\t-\t-\t-\t-\t-\tlist error\n' "$rev" "$sel $rev" >> "$R/summary.tsv"
     continue
@@ -114,7 +115,7 @@ for rev in $REVISIONS; do
     rc=0
     MCP_REVISION_ERRORS="$R/$rev/$leg-errors.jsonl" node --import "$R/record-errors.mjs" "$MCP_OFFICIAL_CLI" server --url "$url" "$sel" "$rev" -o "$R/$rev/$leg" > "$R/$rev/$leg.log" 2>&1 || rc=$?
     f=""; [ "$leg" = subject ] && f="$R/failures.tsv"
-    if ! row="$(python3 "$evidence" summarize-server "$R/$rev/$leg" "$expected" "$unscored" "$rev" "$f")"; then
+    if ! row="$(mcp_harness evidence summarize-server "$R/$rev/$leg" "$expected" "$unscored" "$rev" "$f")"; then
       bad="$bad $rev/$leg:evidence"
     fi
     [ "$rc" -eq 0 ] || bad="$bad $rev/$leg:exit-$rc"
