@@ -10,7 +10,8 @@
 # that reference server directly (control) and ONCE against Busbar (subject). A revision the pin has no
 # scenarios for is written `no third-party scenarios at this pin`. The judge may run supplemental
 # scenarios alongside required ones. The listing establishes which results contribute to the
-# verdict. This wrapper uses no --expected-failures baseline.
+# verdict. This wrapper uses no --expected-failures baseline. The kit runs bare (`node "$MCP_OFFICIAL_CLI"`, no
+# --import hook in its process); what it found is read from its own -o result directories.
 #
 # Env: MCP_OFFICIAL_CLI, MCP_SDK_FIXTURE (testing/conformance/mcp-tools/runtime.sh), MCP_SUBJECT_BUSBAR_BIN,
 #      MCP_REVISIONS_OUT (evidence directory). Run from the staged harness root (mcp.sh does).
@@ -36,46 +37,6 @@ cleanup() {
 }
 trap cleanup EXIT
 export MCP_SUBJECT_REFERENCE_UPSTREAM="$MCP_SDK_FIXTURE" MCP_SUBJECT_WORKDIR="$R/subject-boot"
-
-# The SDK rejects some envelopes before its scenario can report the server's
-# error. Observe JSON errors before SDK validation, without changing any bytes
-# or assertions. Never persist headers, arguments, or error.data.
-cat > "$R/record-errors.mjs" <<'JS'
-import { appendFileSync } from 'node:fs';
-
-const originalFetch = globalThis.fetch;
-globalThis.fetch = async function (input, init) {
-  let request;
-  try {
-    const body = typeof init?.body === 'string' ? init.body
-      : input instanceof Request ? await input.clone().text() : '';
-    request = JSON.parse(body);
-  } catch { /* Intentionally malformed suite requests still go out unchanged. */ }
-  const response = await originalFetch.call(this, input, init);
-  if (response.headers.get('content-type')?.includes('application/json')) {
-    let reply;
-    try { reply = await response.clone().json(); }
-    catch { /* A non-JSON response is still returned unchanged to the suite. */ }
-    if (reply?.error && typeof reply.error.message === 'string') {
-      const headers = new Headers(input instanceof Request ? input.headers : undefined);
-      new Headers(init?.headers).forEach((value, name) => headers.set(name, value));
-      let message = reply.error.message;
-      const authorization = headers.get('authorization');
-      if (authorization) {
-        message = message.replaceAll(authorization, '[redacted]');
-        const token = authorization.replace(/^Bearer\s+/i, '');
-        if (token) message = message.replaceAll(token, '[redacted]');
-      }
-      appendFileSync(process.env.MCP_REVISION_ERRORS, JSON.stringify({
-        method: request?.method, requestId: request?.id,
-        status: response.status, responseId: reply.id,
-        code: reply.error.code, message,
-      }) + '\n', { mode: 0o600 });
-    }
-  }
-  return response;
-};
-JS
 
 peer_port="$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{const p=s.address().port;s.close(()=>console.log(p))})')"
 [ -n "$peer_port" ] || die "no free loopback port for the control peer"
@@ -113,7 +74,7 @@ for rev in $REVISIONS; do
     url="http://localhost:$peer_port/mcp"; [ "$leg" = subject ] && url="$SUBJECT_URL"
     mkdir -p "$R/$rev/$leg"
     rc=0
-    MCP_REVISION_ERRORS="$R/$rev/$leg-errors.jsonl" node --import "$R/record-errors.mjs" "$MCP_OFFICIAL_CLI" server --url "$url" "$sel" "$rev" -o "$R/$rev/$leg" > "$R/$rev/$leg.log" 2>&1 || rc=$?
+    node "$MCP_OFFICIAL_CLI" server --url "$url" "$sel" "$rev" -o "$R/$rev/$leg" > "$R/$rev/$leg.log" 2>&1 || rc=$?
     f=""; [ "$leg" = subject ] && f="$R/failures.tsv"
     if ! row="$(mcp_harness evidence summarize-server "$R/$rev/$leg" "$expected" "$unscored" "$rev" "$f")"; then
       bad="$bad $rev/$leg:evidence"
