@@ -45,7 +45,9 @@ fn a_streams_place_is_released_when_it_ends() {
 
 #[test]
 fn the_refusal_is_a_429_that_names_the_quota() {
-    let refusal = refusal(Some(crate::raw::Raw::of(&busbar_contract::json::json!(7))));
+    let refusal = refusal(Some(crate::raw::Raw::of(&busbar_plugin_sdk::json::json!(
+        7
+    ))));
     assert_eq!(refusal.status, 429);
     assert_eq!(
         refusal.data.as_ref().unwrap().to_value()["reason"],
@@ -70,7 +72,7 @@ fn the_instance_holds_at_most_its_cap_across_owners() {
     );
     let refused = streams.refusal_for(
         "dave",
-        Some(crate::raw::Raw::of(&busbar_contract::json::json!(1))),
+        Some(crate::raw::Raw::of(&busbar_plugin_sdk::json::json!(1))),
     );
     assert_eq!(refused.status, 503);
     assert_eq!(

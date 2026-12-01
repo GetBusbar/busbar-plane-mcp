@@ -14,7 +14,7 @@
 //! credential, the pin and the dial are core's on every one, the held GET's included. Pure: it reads what each exchange answered and
 //! says what is sent next, or which answer is the call's.
 
-use busbar_contract::json::{JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
 
 use crate::call::OutboundCall;
 use crate::client::compat;
@@ -32,13 +32,16 @@ pub(crate) const CHANNEL_KEY_PREFIX: &str = "busbar-2024-11-05:";
 /// The slot core numbers the one attachment of a link's channel with (its generation's first).
 pub(crate) const CHANNEL_SLOT: u64 = 1;
 
-/// The channel key of one call's link: the prefix, then `nonce` in hex.
-pub(crate) fn channel_key(nonce: &[u8]) -> String {
-    let mut key = String::from(CHANNEL_KEY_PREFIX);
+/// The channel key of one call's link (the prefix, then `nonce` in hex), written into the reused `buf`.
+pub(crate) fn channel_key_into<'b>(buf: &'b mut Vec<u8>, nonce: &[u8]) -> &'b str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf.clear();
+    buf.extend_from_slice(CHANNEL_KEY_PREFIX.as_bytes());
     for byte in nonce {
-        key.push_str(&format!("{byte:02x}"));
+        buf.push(HEX[usize::from(byte >> 4)]);
+        buf.push(HEX[usize::from(byte & 0x0f)]);
     }
-    key
+    std::str::from_utf8(buf).unwrap_or_default()
 }
 
 /// Whether `key` names a link's channel.
@@ -51,13 +54,16 @@ const PLACEHOLDER_ORIGIN: &str = "https://upstream.invalid";
 
 /// What an answer moves the link to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LinkStep {
+pub(crate) enum LinkStep<'a> {
     /// Nothing yet: wait for the next piece.
     Wait,
     /// Carry this exchange.
     Send(Exchange),
     /// This answer is the call's: the stream is cut.
     Settle(Answer),
+    /// The stream carried the call's answer (status 200, not an event stream), as the event the host
+    /// delivered it in: read in place, never copied out of the piece.
+    Answered(&'a [u8]),
     /// The member is not a `2024-11-05` server (or it failed): the stateless answer stands, the stream is cut.
     Abandon,
 }
@@ -79,6 +85,47 @@ enum Stage {
     Over,
 }
 
+/// The member's own messages a held stream carried while the call was out, in order: one buffer of
+/// their bytes end to end and where each ends. Taken to be relayed and handed back, so the link's
+/// buffers are written again in place.
+#[derive(Debug, Default)]
+pub(crate) struct Notices {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Notices {
+    fn push(&mut self, message: &[u8]) {
+        self.bytes.extend_from_slice(message);
+        self.ends.push(self.bytes.len());
+    }
+
+    /// How many there are.
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether there are none.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Each message, in order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let message = self.bytes.get(start..end).unwrap_or_default();
+            start = end;
+            message
+        })
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+}
+
 /// One call's link.
 #[derive(Debug)]
 pub(crate) struct Link {
@@ -95,7 +142,7 @@ pub(crate) struct Link {
     carried: bool,
     /// The member's own messages (not the answer) the stream carried while the call was out, in order,
     /// for the call to relay (a `notifications/progress` naming busbar's token); taken after each chunk.
-    notices: Vec<String>,
+    notices: Notices,
     /// The POST whose acknowledgement may still affect this stage, with its own response head.
     pending_post: Option<(u32, u32)>,
     /// The `endpoint` event named its address as a path (`/messages?...`): a path on the ENDPOINT'S ORIGIN, so
@@ -103,14 +150,6 @@ pub(crate) struct Link {
     /// never under the member's url (which such a server answers 405). Any other address it named (relative)
     /// joins under the member's url, as before.
     origin: bool,
-}
-
-fn request_of(call: &OutboundCall) -> OutboundRequest {
-    OutboundRequest {
-        url: call.target.clone().into_owned(),
-        headers: crate::client::jsonrpc::Headers::from_rows(call.fields.clone()),
-        body: call.body.clone(),
-    }
 }
 
 /// One POST of the link on `exchange`: `origin` = its target is a path on the member's origin (see
@@ -148,7 +187,7 @@ pub(crate) fn open_request(template: &OutboundCall) -> Exchange {
     let mut lowered = OutboundRequest::default();
     compat::session_envelope(
         &mut lowered,
-        &request_of(template),
+        template,
         &template.target,
         Vec::new(),
         Some(Revision::R2024_11_05),
@@ -182,7 +221,7 @@ impl Link {
             call_id,
             keep: false,
             carried: false,
-            notices: Vec::new(),
+            notices: Notices::default(),
             pending_post: None,
             origin: false,
         }
@@ -225,7 +264,7 @@ impl Link {
         let mut request = OutboundRequest::default();
         compat::lower_request(
             &mut request,
-            &request_of(call),
+            call,
             &self.address,
             Revision::R2024_11_05,
             None,
@@ -247,8 +286,14 @@ impl Link {
     }
 
     /// The member's messages the last chunk carried while the call was out, in order (see `notices`).
-    pub(crate) fn take_notices(&mut self) -> Vec<String> {
+    pub(crate) fn take_notices(&mut self) -> Notices {
         std::mem::take(&mut self.notices)
+    }
+
+    /// The notices [`Link::take_notices`] took, relayed: their buffers are the link's again, emptied.
+    pub(crate) fn give_back(&mut self, mut notices: Notices) {
+        notices.clear();
+        self.notices = notices;
     }
 
     /// The listing has finished. Ignore late POST acknowledgements and exhaustion of its cut stream.
@@ -261,14 +306,14 @@ impl Link {
         self.stage == Stage::Over
     }
 
-    fn end(&mut self, step: LinkStep) -> LinkStep {
+    fn end<'a>(&mut self, step: LinkStep<'a>) -> LinkStep<'a> {
         self.stage = Stage::Over;
         step
     }
 
     /// The stream ended, or an exchange failed, before the call was answered. A held stream that ends with no
     /// message in flight loses nothing: the link is over, and a further message cannot ride it.
-    pub(crate) fn broken(&mut self) -> LinkStep {
+    pub(crate) fn broken(&mut self) -> LinkStep<'static> {
         if self.stage == Stage::Held {
             self.stage = Stage::Over;
             return LinkStep::Wait;
@@ -278,7 +323,7 @@ impl Link {
 
     /// One event of the held stream, as core's SSE framing delivers it: an unnamed (or `message`) event as its
     /// data, any other as `event: <name>\ndata: <data>`. One that is not UTF-8 gives the link up.
-    pub(crate) fn message(&mut self, message: &[u8]) -> LinkStep {
+    pub(crate) fn message<'a>(&mut self, message: &'a [u8]) -> LinkStep<'a> {
         if self.stage == Stage::Over {
             return LinkStep::Wait;
         }
@@ -294,17 +339,18 @@ impl Link {
         }
     }
 
-    fn event(&mut self, name: Option<&str>, data: &str) -> LinkStep {
+    fn event<'a>(&mut self, name: Option<&str>, data: &'a str) -> LinkStep<'a> {
         match self.stage {
             Stage::Opening if name == Some("endpoint") => {
-                let base = format!("{PLACEHOLDER_ORIGIN}{}", self.template.target);
-                let Some(path) = compat::message_address(&base, data)
+                // The address field is the working buffer: the base first, then the endpoint's path and query.
+                self.address.clear();
+                let _ = std::fmt::Write::write_fmt(
+                    &mut self.address,
+                    format_args!("{PLACEHOLDER_ORIGIN}{}", self.template.target),
+                );
+                let Some(parsed) = compat::message_address(&self.address, data)
                     .ok()
                     .and_then(|address| url::Url::parse(&address).ok())
-                    .map(|address| match address.query() {
-                        Some(query) => format!("{}?{query}", address.path()),
-                        None => address.path().to_owned(),
-                    })
                 else {
                     return self.end(LinkStep::Abandon);
                 };
@@ -312,17 +358,22 @@ impl Link {
                 // stated origin-relative, so it must be of the one form core sends (`origin_path_ok`); an address
                 // core would refuse is never posted to.
                 let origin = data.trim().starts_with('/');
-                if origin && !busbar_plugin_abi::plane::origin_path_ok(path.as_bytes()) {
+                self.address.clear();
+                self.address.push_str(parsed.path());
+                if let Some(query) = parsed.query() {
+                    self.address.push('?');
+                    self.address.push_str(query);
+                }
+                if origin && !busbar_plugin_sdk::plane::origin_path_ok(self.address.as_bytes()) {
                     return self.end(LinkStep::Abandon);
                 }
-                self.address = path;
                 self.origin = origin;
                 self.stage = Stage::Initializing;
                 self.pending_post = Some((ladder::exchange::INITIALIZE, 0));
                 let mut request = OutboundRequest::default();
                 if let Err(error) = compat::initialize_request(
                     &mut request,
-                    &request_of(&self.template),
+                    &self.template,
                     &self.address,
                     Revision::R2024_11_05,
                     ladder::CLIENT_VERSION,
@@ -342,7 +393,7 @@ impl Link {
                         let mut request = OutboundRequest::default();
                         if let Err(error) = compat::initialized_notification(
                             &mut request,
-                            &request_of(&self.template),
+                            &self.template,
                             &self.address,
                             Revision::R2024_11_05,
                             None,
@@ -363,11 +414,7 @@ impl Link {
                 if (name.is_none() || name == Some("message")) && self.answers_call(data) =>
             {
                 self.pending_post = None;
-                let answer = LinkStep::Settle(Answer {
-                    status: 200,
-                    raw: data.as_bytes().to_vec(),
-                    sse: false,
-                });
+                let answer = LinkStep::Answered(data.as_bytes());
                 if self.keep {
                     self.stage = Stage::Held;
                     return answer;
@@ -382,7 +429,7 @@ impl Link {
                     && u32::try_from(self.notices.len())
                         .is_ok_and(|n| n < crate::call::PROGRESS_MAX) =>
             {
-                self.notices.push(data.to_owned());
+                self.notices.push(data.as_bytes());
                 LinkStep::Wait
             }
             _ => LinkStep::Wait,
@@ -412,13 +459,13 @@ impl Link {
         }
     }
 
-    pub(crate) fn post_end(&mut self, exchange: u32) -> LinkStep {
+    pub(crate) fn post_end(&mut self, exchange: u32) -> LinkStep<'static> {
         let status = self.pending_post.map_or(0, |(_, head)| head);
         self.posted(exchange, status)
     }
 
     /// A POST of the link ended with `status`: the notification's ending sends the call.
-    pub(crate) fn posted(&mut self, exchange: u32, status: u32) -> LinkStep {
+    pub(crate) fn posted(&mut self, exchange: u32, status: u32) -> LinkStep<'static> {
         if matches!(self.stage, Stage::Over | Stage::Held)
             || !self.pending_post.is_some_and(|(id, _)| id == exchange)
         {
@@ -434,7 +481,7 @@ impl Link {
             let mut request = OutboundRequest::default();
             if let Err(error) = compat::lower_request(
                 &mut request,
-                &request_of(&self.template),
+                &self.template,
                 &self.address,
                 Revision::R2024_11_05,
                 None,

@@ -5,7 +5,7 @@
 //! lines, busbar's own asks as live requests with the retry at the end, an ask nobody answers lapsed by the
 //! tick, a subscription stepped by the tick, and everything dropped when the carrier ends.
 
-use busbar_contract::json::{json, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::line::ASK_TIMEOUT_NS;
@@ -52,12 +52,18 @@ fn input_required() -> Value {
     })
 }
 
-fn fallback() -> Vec<u8> {
-    br#"{"jsonrpc":"2.0","id":"call-0","result":{"resultType":"input_required"}}"#.to_vec()
+/// The `input_required` answer a livened round is read from, and handed back when it is not answered.
+fn fallback() -> crate::raw::Raw {
+    fallback_of(&input_required())
+}
+
+/// The answer carrying `result`.
+fn fallback_of(result: &Value) -> crate::raw::Raw {
+    crate::raw::Raw::of(&json!({ "jsonrpc": "2.0", "id": "call-0", "result": result }))
 }
 
 fn line_of(bytes: &[u8]) -> Value {
-    busbar_contract::json::parse(bytes).expect("a line is JSON")
+    busbar_plugin_sdk::json::parse(bytes).expect("a line is JSON")
 }
 
 /// (b) A call answered `input_required`: busbar writes its own request (`busbar:<n>`), the caller's answer
@@ -66,12 +72,7 @@ fn line_of(bytes: &[u8]) -> Value {
 fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     let carriers = Carriers::default();
     let first = carriers
-        .liven(
-            7,
-            (crate::raw::Raw::of(&original()), fallback(), 0),
-            &input_required(),
-            100,
-        )
+        .liven(7, (crate::raw::Raw::of(&original()), fallback(), 0), 100)
         .expect("a round busbar can write");
     let first = line_of(&first);
     assert_eq!(first["method"], "elicitation/create");
@@ -122,12 +123,7 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
 fn a_failed_ask_hands_the_caller_the_result_itself() {
     let carriers = Carriers::default();
     let first = carriers
-        .liven(
-            1,
-            (crate::raw::Raw::of(&original()), fallback(), 0),
-            &input_required(),
-            0,
-        )
+        .liven(1, (crate::raw::Raw::of(&original()), fallback(), 0), 0)
         .expect("a round");
     let n = line_of(&first)["id"].as_str().expect("an id").to_owned();
     let failed = line::reply(
@@ -137,7 +133,10 @@ fn a_failed_ask_hands_the_caller_the_result_itself() {
         }),
     )
     .expect("an answer");
-    assert_eq!(carriers.replied(1, failed, 1), Live::Fallback(fallback()));
+    assert_eq!(
+        carriers.replied(1, failed, 1),
+        Live::Fallback(fallback().into_bytes())
+    );
 }
 
 /// An ask left unanswered past its timeout is lapsed by the tick, and its caller handed the result itself.
@@ -145,19 +144,14 @@ fn a_failed_ask_hands_the_caller_the_result_itself() {
 fn an_ask_left_unanswered_is_lapsed_by_the_tick() {
     let carriers = Carriers::default();
     carriers
-        .liven(
-            2,
-            (crate::raw::Raw::of(&original()), fallback(), 0),
-            &input_required(),
-            1_000,
-        )
+        .liven(2, (crate::raw::Raw::of(&original()), fallback(), 0), 1_000)
         .expect("a round");
     let cat = catalogue(1, SECTION);
     assert!(carriers
         .tick(1_000 + ASK_TIMEOUT_NS - 1, &cat, &|_| false)
         .is_empty());
     let owed = carriers.tick(1_000 + ASK_TIMEOUT_NS, &cat, &|_| false);
-    assert_eq!(owed, vec![(2, fallback())]);
+    assert_eq!(owed, vec![(2, fallback().into_bytes())]);
     assert!(
         carriers.tick(u64::MAX, &cat, &|_| false).is_empty(),
         "lapsed once"
@@ -169,12 +163,7 @@ fn an_answer_at_the_deadline_releases_the_fallback_once() {
     let carriers = Carriers::default();
     let issued = 1_000;
     let first = carriers
-        .liven(
-            2,
-            (crate::raw::Raw::of(&original()), fallback(), 0),
-            &input_required(),
-            issued,
-        )
+        .liven(2, (crate::raw::Raw::of(&original()), fallback(), 0), issued)
         .expect("a round");
     let id = line_of(&first)["id"].clone();
     let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"action": "accept"}});
@@ -186,7 +175,7 @@ fn an_answer_at_the_deadline_releases_the_fallback_once() {
             line::reply(crate::registry::Revision::R2026_07_28, &answer).expect("an answer"),
             deadline,
         ),
-        Live::Fallback(fallback()),
+        Live::Fallback(fallback().into_bytes()),
     );
     assert!(carriers
         .tick(deadline, &catalogue(1, SECTION), &|_| false)
@@ -213,35 +202,23 @@ fn a_carrier_drives_a_bounded_number_of_asks() {
                 fallback(),
                 line::MAX_LIVE_ASK_ROUNDS,
             ),
-            &input_required(),
             0
         )
         .is_none());
     for _ in 0..MAX_LIVE_ASKS {
         assert!(carriers
-            .liven(
-                3,
-                (crate::raw::Raw::of(&original()), fallback(), 0),
-                &input_required(),
-                0
-            )
+            .liven(3, (crate::raw::Raw::of(&original()), fallback(), 0), 0)
             .is_some());
     }
     assert!(carriers
-        .liven(
-            3,
-            (crate::raw::Raw::of(&original()), fallback(), 0),
-            &input_required(),
-            0
-        )
+        .liven(3, (crate::raw::Raw::of(&original()), fallback(), 0), 0)
         .is_none());
     let no_state =
         json!({ "resultType": "input_required", "inputRequests": { "a": { "method": "m" } } });
     assert!(Carriers::default()
         .liven(
             4,
-            (crate::raw::Raw::of(&original()), fallback(), 0),
-            &no_state,
+            (crate::raw::Raw::of(&original()), fallback_of(&no_state), 0),
             0
         )
         .is_none());
@@ -252,22 +229,12 @@ fn a_carrier_drives_a_bounded_number_of_asks() {
 fn a_cancel_drops_the_asks_of_its_request() {
     let carriers = Carriers::default();
     assert!(carriers
-        .liven(
-            5,
-            (crate::raw::Raw::of(&original()), fallback(), 0),
-            &input_required(),
-            0
-        )
+        .liven(5, (crate::raw::Raw::of(&original()), fallback(), 0), 0)
         .is_some());
     let mut other = original();
     other["id"] = json!("call-1");
     assert!(carriers
-        .liven(
-            5,
-            (crate::raw::Raw::of(&other), fallback(), 0),
-            &input_required(),
-            0
-        )
+        .liven(5, (crate::raw::Raw::of(&other), fallback(), 0), 0)
         .is_some());
     assert!(carriers.cancel(5, &json!("call-0")));
     assert!(!carriers.cancel(5, &json!("call-0")), "once");
@@ -435,7 +402,6 @@ fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
         .liven(
             1_000_000,
             (crate::raw::Raw::of(&original()), fallback(), 0),
-            &input_required(),
             0
         )
         .is_none());
@@ -460,7 +426,7 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
             .copied()
             .unwrap_or(false)
     };
-    let hide_stat = |entry: &crate::catalogue::ToolEntry| entry.tool == "stat";
+    let hide_stat = |entry: &crate::catalogue::ToolEntry| &*entry.tool == "stat";
     let params = json!({ "notifications": { "toolsListChanged": true } });
     let open = |hidden: &dyn Fn(&crate::catalogue::ToolEntry) -> bool| {
         let mut listen = Box::new(
@@ -550,7 +516,7 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     );
 
     // The watcher's round: the trust book now quarantines `stat`.
-    let hidden = std::collections::BTreeSet::from([("fs".to_owned(), "stat".to_owned())]);
+    let hidden = quarantined(&cat, "fs", "stat");
     assert!(carriers.regrant(
         1,
         sub,
@@ -567,7 +533,7 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
 
     let mut reduced = everything.clone();
     assert_eq!(reduced.remove("mcp_server:fs"), Some(true));
-    let hidden = std::collections::BTreeSet::from([("fs".to_owned(), "stat".to_owned())]);
+    let hidden = quarantined(&cat, "fs", "stat");
     assert!(carriers.regrant(
         1,
         sub,
@@ -679,4 +645,16 @@ fn by_kind(flat: &std::collections::BTreeMap<String, bool>) -> crate::session::G
             .insert(name.to_owned(), *granted);
     }
     grants
+}
+
+/// The trust book's verdicts holding `server`'s `tool` quarantined.
+fn quarantined(cat: &Catalogue, server: &str, tool: &str) -> crate::catalogue::Verdicts {
+    let entry = cat
+        .all_tools()
+        .find(|entry| entry.key() == (server, tool))
+        .expect("listed");
+    std::sync::Arc::new(std::collections::BTreeMap::from([(
+        crate::catalogue::TrustKey::of(entry),
+        u64::from(busbar_plugin_sdk::plane::DISTRUST_QUARANTINED),
+    )]))
 }

@@ -6,8 +6,8 @@
 //! gateway is off unless a member's `apps.enabled` is set and the caller declared the extension; the old
 //! door's wanted behaviour, over the pure functions the `Plane` impl drives.
 
-use busbar_contract::json::{json, Value};
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
+use busbar_plugin_sdk::json::{json, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
 use crate::apps::{AppsCfg, Profile, ResourcePolicy, EXTENSION, MIME};
 use crate::apps_flow::{
@@ -45,7 +45,7 @@ fn meta() -> Value {
 }
 
 fn listing() -> Vec<u8> {
-    busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+    busbar_plugin_sdk::json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
         {"name": "dash", "_meta": {"ui": {"resourceUri": ORIGINAL, "visibility": ["model", "app"]}, "ui/resourceUri": ORIGINAL}},
         {"name": "plain", "_meta": {"other": 1}},
         {"name": "off", "_meta": {"ui": {"resourceUri": ORIGINAL}}}
@@ -54,7 +54,11 @@ fn listing() -> Vec<u8> {
 }
 
 fn session(id: &str) -> Session {
-    Session::initialized(id.to_owned(), &offered()).expect("negotiated Apps")
+    Session::initialized(
+        crate::sessions::SessionId::new(id).expect("a valid id"),
+        &offered(),
+    )
+    .expect("negotiated Apps")
 }
 
 fn scope(session: Option<&Session>) -> Scope<'_> {
@@ -149,7 +153,7 @@ fn only_a_published_uri_names_a_mapping_record() {
     let session = session("0123456789abcdef0123456789abcdef");
     let uri = dash_uri(scope(Some(&session)), &enabled_cfg());
     let key = record_key(&uri).expect("a record key");
-    assert!(key.starts_with(RECORD_PREFIX));
+    assert!(key.to_string().starts_with(RECORD_PREFIX));
     assert_eq!(record_key("ui://dashboard/index.html"), None);
     assert_eq!(record_key("ui://busbar/short"), None);
     assert_eq!(
@@ -179,7 +183,7 @@ fn a_listing_publishes_session_uris_for_an_enabled_member_and_a_capable_caller()
     let session = session("0123456789abcdef0123456789abcdef");
     let scope = scope(Some(&session));
     let done = project_list(&listing(), scope, tool_of).expect("projected");
-    let doc: Value = busbar_contract::json::parse(&done.body).unwrap();
+    let doc: Value = busbar_plugin_sdk::json::parse(&done.body).unwrap();
     let tools = doc["result"]["tools"].as_array().unwrap();
     let uri = dash_uri(scope, &cfg);
     assert_eq!(tools[0]["_meta"]["ui"]["resourceUri"], uri);
@@ -190,7 +194,7 @@ fn a_listing_publishes_session_uris_for_an_enabled_member_and_a_capable_caller()
     assert_eq!(tools[1], json!({"name": "plain", "_meta": {"other": 1}}));
     assert_eq!(done.mappings.len(), 1);
     let (key, mapping) = &done.mappings[0];
-    assert_eq!(Some(key.as_str()), record_key(&uri).as_deref());
+    assert_eq!(Some(*key), record_key(&uri));
     assert_eq!(
         mapping,
         &Mapping {
@@ -207,7 +211,7 @@ fn two_public_tools_sharing_a_resource_get_independent_current_mappings() {
     use crate::catalogue::Catalogue;
     use crate::tools_config::{McpServerDefCfg, ToolAllowCfg, ToolsCfg};
 
-    let mut def: McpServerDefCfg = busbar_contract::json::parse_str(
+    let mut def: McpServerDefCfg = busbar_plugin_sdk::json::parse_str(
         r#"{"url":"https://mcp.example/files","pin":{"mechanism":"unpinned"}}"#,
     )
     .unwrap();
@@ -275,12 +279,12 @@ fn two_public_tools_sharing_a_resource_get_independent_current_mappings() {
         assert_eq!(actual, expected.body);
         assert_eq!(mappings.into_inner(), expected.mappings);
     }
-    let body: Value = busbar_contract::json::parse(&done.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&done.body).unwrap();
     let tools = body["result"]["tools"].as_array().unwrap();
     let legacy_tuple = crate::codec::json(&("mcp-apps-uri-v2", "bob", 7, "files", ORIGINAL));
     let former_uri = format!(
         "ui://busbar/{}",
-        crate::ask::Hex(busbar_contract::crypto::sha256(&legacy_tuple).as_ref()),
+        crate::ask::Hex(crate::digest::sha256(&legacy_tuple).as_ref()),
     );
     assert_eq!(done.mappings.len(), 2);
     assert_ne!(
@@ -308,7 +312,7 @@ fn two_public_tools_sharing_a_resource_get_independent_current_mappings() {
         assert!(!scope.matches(uri, row, other, cfg));
         assert!(!scope.matches(&former_uri, row, entry, cfg));
     }
-    assert_eq!(catalogue.tool("open_dashboard").unwrap().tool, "show");
+    assert_eq!(&*catalogue.tool("open_dashboard").unwrap().tool, "show");
 }
 
 #[test]
@@ -323,7 +327,7 @@ fn a_caller_without_the_extension_sees_no_ui_metadata_and_no_mapping_is_made() {
         })
     };
     let done = project_list(&listing(), scope(None), tool_of).unwrap();
-    let doc: Value = busbar_contract::json::parse(&done.body).unwrap();
+    let doc: Value = busbar_plugin_sdk::json::parse(&done.body).unwrap();
     let dash = &doc["result"]["tools"][0]["_meta"];
     assert!(dash.get("ui").is_none() && dash.get("ui/resourceUri").is_none());
     assert!(done.mappings.is_empty());
@@ -339,7 +343,7 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
         "uri": ORIGINAL, "mimeType": MIME, "text": html,
         "_meta": {"ui": ui, "upstream": "kept"}
     });
-    let reply = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+    let reply = busbar_plugin_sdk::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
     "_meta": {"ui": {"resourceUri": ORIGINAL}},
     "content": [
         {"type": "text", "text": "ui://dashboard/index.html stays text"},
@@ -351,7 +355,7 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
     let scope = scope(Some(&session));
     let uri = dash_uri(scope, &cfg);
     let done = rewrite_reply(&reply, "files", "dash", &cfg, scope).expect("rewritten");
-    let doc: Value = busbar_contract::json::parse(&done.body).unwrap();
+    let doc: Value = busbar_plugin_sdk::json::parse(&done.body).unwrap();
     assert_eq!(doc["result"]["_meta"]["ui"]["resourceUri"], uri);
     assert_eq!(
         doc["result"]["content"][0]["text"],
@@ -368,11 +372,11 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
     assert_eq!(served["_meta"]["io.busbar/mutable"], true);
     assert_eq!(done.mappings.len(), 1, "one resource, one record");
 
-    let read = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 4,
+    let read = busbar_plugin_sdk::json::to_vec(&json!({"jsonrpc": "2.0", "id": 4,
         "result": {"contents": [resource]}}))
     .unwrap();
     let read = finish_read(&read, false, &4, &mapping(), &uri, &cfg).unwrap();
-    let read: Value = busbar_contract::json::parse(&read).unwrap();
+    let read: Value = busbar_plugin_sdk::json::parse(&read).unwrap();
     assert_eq!(served, &read["result"]["contents"][0]);
 
     cfg.max_resource_bytes = html.len() - 1;
@@ -381,14 +385,14 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
         "UI resource needs exactly one bounded text or blob content"
     );
 
-    let stray = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+    let stray = busbar_plugin_sdk::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
         "content": [{"type": "resource_link", "uri": "ui://other/x"}]}}))
     .unwrap();
     assert_eq!(
         rewrite_reply(&stray, "files", "dash", &cfg, scope).unwrap_err(),
         "Unmapped UI reference in tool reply"
     );
-    let flat = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+    let flat = busbar_plugin_sdk::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
         "_meta": {"ui/resourceUri": ORIGINAL}}}))
     .unwrap();
     assert!(rewrite_reply(&flat, "files", "dash", &cfg, scope).is_err());
@@ -398,14 +402,14 @@ fn a_tool_reply_may_reference_only_an_approved_ui_resource() {
 fn a_caller_without_the_extension_gets_a_reply_with_the_ui_stripped() {
     let cfg = enabled_cfg();
     let ordinary = json!({"type": "text", "text": "Dashboard ready", "uri": ORIGINAL});
-    let reply = busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
+    let reply = busbar_plugin_sdk::json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "result": {
     "_meta": {"ui": {"resourceUri": ORIGINAL}, "ui/resourceUri": ORIGINAL, "keep": 1},
     "content": [ordinary, {"type": "resource_link", "uri": ORIGINAL}, {
         "type": "resource", "resource": {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>Hi</p>"}
     }]}}))
     .unwrap();
     let done = rewrite_reply(&reply, "files", "dash", &cfg, scope(None)).unwrap();
-    let doc: Value = busbar_contract::json::parse(&done.body).unwrap();
+    let doc: Value = busbar_plugin_sdk::json::parse(&done.body).unwrap();
     assert_eq!(doc["result"]["_meta"], json!({"keep": 1}));
     assert_eq!(doc["result"]["content"], json!([ordinary]));
     assert!(done.mappings.is_empty());
@@ -426,7 +430,7 @@ fn the_read_asks_the_member_for_the_original_with_the_effective_capability() {
         &mapping,
         &offered().effective(&cfg),
     );
-    let body: Value = busbar_contract::json::parse(&request.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&request.body).unwrap();
     assert_eq!(body["method"], "resources/read");
     assert_eq!(body["id"], 9);
     assert_eq!(body["params"]["uri"], ORIGINAL);
@@ -448,12 +452,13 @@ fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
     let session = session("0123456789abcdef0123456789abcdef");
     let scope = scope(Some(&session));
     let uri = dash_uri(scope, &cfg);
-    let good =
-        busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
-        {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}))
-        .unwrap();
+    let good = busbar_plugin_sdk::json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
+        {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}),
+    )
+    .unwrap();
     let done = finish_read(&good, false, &json!(9), &mapping, &uri, &cfg).expect("an answer");
-    let doc: Value = busbar_contract::json::parse(&done).unwrap();
+    let doc: Value = busbar_plugin_sdk::json::parse(&done).unwrap();
     assert_eq!(doc["id"], 9);
     assert_eq!(doc["result"]["contents"][0]["uri"], uri);
     assert_eq!(
@@ -461,12 +466,13 @@ fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
         true
     );
 
-    let wrong =
-        busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
-        {"uri": ORIGINAL, "mimeType": "text/html", "text": "<p>hi</p>"}]}}))
-        .unwrap();
+    let wrong = busbar_plugin_sdk::json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
+        {"uri": ORIGINAL, "mimeType": "text/html", "text": "<p>hi</p>"}]}}),
+    )
+    .unwrap();
     assert!(finish_read(&wrong, false, &json!(9), &mapping, &uri, &cfg).is_err());
-    let error = busbar_contract::json::to_vec(
+    let error = busbar_plugin_sdk::json::to_vec(
         &json!({"jsonrpc": "2.0", "id": 9, "error": {"code": -1, "message": "no"}}),
     )
     .unwrap();
@@ -480,7 +486,7 @@ fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
         json!({"jsonrpc":"2.0","id":9,"error":{"code":"-1","message":"no"}}),
         json!({"jsonrpc":"2.0","id":"9","error":{"code":-1,"message":"no"}}),
     ] {
-        let bytes = busbar_contract::json::to_vec(&response).unwrap();
+        let bytes = busbar_plugin_sdk::json::to_vec(&response).unwrap();
         assert_eq!(
             finish_read(&bytes, false, &json!(9), &mapping, &uri, &cfg).unwrap_err(),
             ReadError::Invalid,
@@ -503,10 +509,10 @@ fn a_ui_resource_read_checks_the_upstream_id_and_answers_under_the_callers_id() 
     let scope = scope(Some(&session));
     let uri = dash_uri(scope, &cfg);
     let request = read_request("/mcp", &json!("read-7"), &mapping, &offered());
-    let sent: Value = busbar_contract::json::parse(&request.body).unwrap();
+    let sent: Value = busbar_plugin_sdk::json::parse(&request.body).unwrap();
     assert_eq!(sent["id"], "read-7");
     assert_eq!(sent["method"], "resources/read");
-    let line = busbar_contract::json::to_vec(
+    let line = busbar_plugin_sdk::json::to_vec(
         &json!({"jsonrpc": "2.0", "id": "read-7", "result": {"contents": [
         {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}),
     )
@@ -521,7 +527,7 @@ fn a_ui_resource_read_checks_the_upstream_id_and_answers_under_the_callers_id() 
         &cfg,
     )
     .expect("an answer");
-    let doc: Value = busbar_contract::json::parse(&done).unwrap();
+    let doc: Value = busbar_plugin_sdk::json::parse(&done).unwrap();
     assert_eq!(doc["id"], 9, "the caller's id");
     assert_eq!(doc["result"]["contents"][0]["uri"], uri);
     assert!(
@@ -554,13 +560,14 @@ fn an_approved_ui_resource_is_served_and_an_unapproved_one_is_refused() {
     let session = session("0123456789abcdef0123456789abcdef");
     let scope = scope(Some(&session));
     let uri = dash_uri(scope, &approved);
-    let answer =
-        busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
-        {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}))
-        .unwrap();
+    let answer = busbar_plugin_sdk::json::to_vec(
+        &json!({"jsonrpc": "2.0", "id": 9, "result": {"contents": [
+        {"uri": ORIGINAL, "mimeType": MIME, "text": "<p>hi</p>"}]}}),
+    )
+    .unwrap();
 
     let served = finish_read(&answer, false, &json!(9), &mapping, &uri, &approved).expect("served");
-    let doc: Value = busbar_contract::json::parse(&served).unwrap();
+    let doc: Value = busbar_plugin_sdk::json::parse(&served).unwrap();
     assert_eq!(doc["result"]["contents"][0]["uri"], uri);
     assert_eq!(doc["result"]["contents"][0]["text"], "<p>hi</p>");
 
@@ -598,7 +605,7 @@ fn an_approved_ui_resource_is_served_and_an_unapproved_one_is_refused() {
 mod reference {
     use crate::apps::{self, AppsCfg};
     use crate::apps_flow::{mapping_for, Listed, Rewritten, Scope};
-    use busbar_contract::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
+    use busbar_plugin_sdk::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
 
     fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Value>, String> {
         Ok(apps::tool_meta(meta, legacy)?

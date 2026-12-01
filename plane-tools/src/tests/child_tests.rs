@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_contract::json::JsonValueTrait as _;
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::JsonValueTrait as _;
+use busbar_plugin_sdk::json::{json, Value};
 
 use crate::child::{unowned, Reaction};
 use crate::tools_config::McpServerDefCfg;
@@ -39,7 +39,7 @@ fn sampling(id: Value, messages: usize) -> Value {
 }
 
 fn reply(bytes: &[u8]) -> Value {
-    busbar_contract::json::parse(bytes).expect("a JSON-RPC message")
+    busbar_plugin_sdk::json::parse(bytes).expect("a JSON-RPC message")
 }
 
 #[test]

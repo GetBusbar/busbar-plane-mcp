@@ -146,9 +146,25 @@ normalise_modes "$site"
 find "$site" -type f -exec chmod 644 {} +
 
 mkdir "$output/python/bin"
-printf '#!/bin/sh\nexec "${CONFORMANCE_PYTHON:?the gate supplies the pinned interpreter}" -I "$(dirname "$0")/../launch.py" "$@"\n' > "$output/python/bin/python"
+# The closure's interpreter entry: the gate's pinned interpreter run directly on the unpacked
+# site-packages (no pip, no venv install, no launcher script of ours).
+cat > "$output/python/bin/python" <<'LAUNCH'
+#!/bin/sh
+# As -I, except that PYTHONPATH names the frozen closure: no PYTHON* setting from the caller, no user
+# site (-s), no bytecode (-B), and no current directory on the path outside script mode (-P).
+py="${CONFORMANCE_PYTHON:?the gate supplies the pinned interpreter}"
+case "$("$py" -V 2>&1)" in "Python 3.12."*) ;; *) echo "frozen MCP control requires Python 3.12" >&2; exit 1 ;; esac
+[ "${1:-}" = -I ] && shift
+[ "$#" -gt 0 ] || { echo "frozen control launcher requires a script, -c, -m, or -" >&2; exit 1; }
+for name in $(env | sed -n 's/^\(PYTHON[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$name"; done
+PYTHONPATH="$(cd "$(dirname "$0")/../site-packages" && pwd -P)" || exit 1
+export PYTHONPATH
+case "$1" in
+  -c|-m|-) exec "$py" -s -B -P "$@" ;;
+  *) exec "$py" -s -B "$@" ;;
+esac
+LAUNCH
 chmod 755 "$output/python/bin/python"
-cp "$HERE/python-launch.py" "$output/python/launch.py"
 
 jq -n --slurpfile l "$LOCK" '$l[0] as $k | {schema: $k.schema, platform: $k.platform,
   python: $k.python, node: $k.node, pnpm: $k.pnpm.version, sdk: $k.sdk.revision,

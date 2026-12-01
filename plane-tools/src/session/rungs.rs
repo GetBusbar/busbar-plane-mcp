@@ -4,10 +4,10 @@
 //! THE UPSTREAM SESSION LADDER's exchanges: what each answered, and the next one asked of core (`UP_NEW`).
 //! The rules (which answer moves the ladder, what is sent on each rung) are `ladder`.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{self, tag, ChanRec, UpNew};
-use busbar_plugin_abi::records::{tag as generic, Out, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::plane::{self, tag, ChanRec, UpNew};
+use busbar_plugin_sdk::records::{tag as generic, Out, Records, Reply, U32Rec, Writer};
 
 use super::{read_head, Call, SendGate, ANSWER_MAX};
 use crate::ladder::{self, Answer, Exchange, Ladder, Next, Rung};
@@ -49,7 +49,7 @@ impl Mcp {
                     .bind_member_id(&next_id)
                     .ok_or_else(Fail::unsupported)?;
             }
-            let next = climb.called(Answer { status, raw, sse });
+            let next = climb.called(Answer { status, raw, sse }, &s.texts);
             if climb.rung() == Rung::Initializing {
                 if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
                     cache.update(&mut s.scratch, out, None)?;
@@ -85,7 +85,7 @@ impl Mcp {
         }
         if exchange == ladder::exchange::CALL {
             if let Some(climb) = s.ladder.as_mut() {
-                let next = climb.called(Answer { status, raw, sse });
+                let next = climb.called(Answer { status, raw, sse }, &s.texts);
                 return self.after(h, s, next, out);
             }
         }
@@ -127,7 +127,7 @@ impl Mcp {
                         if let Ok((name, value)) = rec.pair() {
                             let value = String::from_utf8_lossy(value);
                             if name.eq_ignore_ascii_case(crate::registry::H_SESSION_ID) {
-                                s.rung_session = Some(crate::cold::text(&value));
+                                s.rung_session = Some(s.texts.hold(&value));
                             } else if name.eq_ignore_ascii_case("retry-after") {
                                 retry_after = super::retry_delay(value.trim(), s.wall_ns);
                             } else if name.eq_ignore_ascii_case("content-type") {
@@ -169,11 +169,11 @@ impl Mcp {
                 return Ok(());
             };
             let next = match climb.rung() {
-                Rung::Initializing => climb.initialized(&answer, session.as_deref()),
-                Rung::Initialized => match climb.notified(answer.status, &answer.raw) {
+                Rung::Initializing => climb.initialized(&answer, session, &s.texts),
+                Rung::Initialized => match climb.notified(answer.status, &answer.raw, &s.texts) {
                     Some(Ok(exchange)) => Next::Send(exchange),
-                    Some(Err(error)) => climb.refused_operation(error),
-                    None => climb.close(Answer::failure(answer.status)),
+                    Some(Err(error)) => climb.refused_operation(error, &s.texts),
+                    None => climb.close(Answer::failure(answer.status), &s.texts),
                 },
                 Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
                 Rung::Calling | Rung::Failed => return Ok(()),
@@ -198,7 +198,7 @@ impl Mcp {
             Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
             Rung::Initialized => {
                 climb.reject_notification();
-                climb.close(Answer::failure(status))
+                climb.close(Answer::failure(status), &s.texts)
             }
             Rung::Failed => return Ok(()),
             Rung::Initializing => {
@@ -269,16 +269,13 @@ impl Mcp {
                     s.kept_cache.as_ref(),
                     s.ladder.as_ref().and_then(Ladder::kept),
                 ) {
-                    let value = ladder::kept_value(revision, session);
+                    let value = ladder::kept_value(revision, s.texts.get(session));
                     Self::update_kept(s, Some(value), out)?;
                 }
                 if Self::looking(s) {
                     // The look opened (or rode) the member's session: its further pages and the call go in it.
-                    s.kept = s
-                        .ladder
-                        .as_ref()
-                        .and_then(Ladder::kept)
-                        .map(|(revision, session)| (revision, crate::cold::text(session)));
+                    // The call keeps the climb's own held id: the same text, never a second copy.
+                    s.kept = s.ladder.as_ref().and_then(Ladder::kept);
                 }
                 s.status = answer.status;
                 s.sse = answer.sse;
@@ -393,7 +390,10 @@ impl Mcp {
         }
         let nonce = h.random::<16>().map_err(|_| Fail::unsupported())?;
         let mut tail = Reply::new();
-        tail.put_text(generic::TEXT, &link::channel_key(&nonce))?;
+        tail.put_text(
+            generic::TEXT,
+            link::channel_key_into(&mut s.scratch, &nonce),
+        )?;
         tail.put_text(generic::H_METHOD, open.call.verb)?;
         tail.put_text(generic::H_PATH, &open.call.target)?;
         for (name, value) in &open.call.fields {
@@ -512,19 +512,23 @@ impl Mcp {
             .as_mut()
             .map(link::Link::take_notices)
             .unwrap_or_default();
-        if !notices.is_empty() && !Self::looking(s) {
+        let relayed = (!notices.is_empty() && !Self::looking(s)).then(|| {
             let answered = s.responded;
-            for notice in &notices {
-                super::relay_message(s, notice.as_bytes(), out)?;
-            }
+            notices
+                .iter()
+                .try_for_each(|notice| super::relay_message(s, notice, out))
+                .map(|()| !answered && s.responded)
+        });
+        if let Some(link) = s.link.as_mut() {
+            link.give_back(notices);
+        }
+        if relayed.transpose()? == Some(true) {
             // The output gate refused a relayed message: that refusal is the call's answer, and nothing
             // more the link reads is (its stream was cut with the refusal).
-            if !answered && s.responded {
-                if let Some(link) = s.link.as_mut() {
-                    let _abandoned = link.broken();
-                }
-                return Ok(());
+            if let Some(link) = s.link.as_mut() {
+                let _abandoned = link.broken();
             }
+            return Ok(());
         }
         self.link_step(h, s, step, out)
     }
@@ -534,7 +538,7 @@ impl Mcp {
         &self,
         h: &Host,
         s: &mut Call,
-        step: LinkStep,
+        step: LinkStep<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         match step {
@@ -544,6 +548,11 @@ impl Mcp {
                 s.status = answer.status;
                 s.sse = answer.sse;
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
+            }
+            LinkStep::Answered(raw) => {
+                s.status = 200;
+                s.sse = false;
+                self.settle(h, s, 200, raw, false, out)
             }
             LinkStep::Abandon => {
                 // The channel is let go when the session ends, which the call's answer ends.

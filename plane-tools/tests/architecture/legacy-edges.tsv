@@ -9,7 +9,6 @@ ask.rs	codec
 call.rs	adapt
 call.rs	client::jsonrpc
 call.rs	codec
-carrier.rs	codec
 catalogue.rs	codec
 checks.rs	codec
 child.rs	client::peer

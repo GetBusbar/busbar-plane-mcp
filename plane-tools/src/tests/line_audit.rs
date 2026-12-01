@@ -3,7 +3,7 @@
 
 //! Audit regressions for the line carrier's meanings.
 
-use busbar_contract::json::json;
+use busbar_plugin_sdk::json::json;
 
 use super::*;
 

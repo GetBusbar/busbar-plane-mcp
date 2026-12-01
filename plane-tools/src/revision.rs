@@ -105,11 +105,48 @@ pub fn negotiate(requested: Option<&str>) -> Revision {
         .unwrap_or(SESSION_REVISIONS[0])
 }
 
-/// Whether a session request's `MCP-Protocol-Version` header names another revision than its
-/// session's (`400` per the spec). A session knows its revision, so an absent header never does.
-#[must_use]
-pub fn header_disagrees(session: Revision, header: Option<&str>) -> bool {
-    header.is_some_and(|h| h != session.wire())
+/// A session request's `MCP-Protocol-Version` header, as read once on arrival: absent, a revision this
+/// plane speaks, or another spelling. Held by the call's session state across the record lookup
+/// in place of the header's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionHeader {
+    /// No header.
+    Absent,
+    /// The header names this revision.
+    Names(Revision),
+    /// The header names no revision this plane speaks.
+    Other,
+}
+
+impl VersionHeader {
+    /// The header `header` (its value, when the request carried one).
+    #[must_use]
+    pub fn of(header: Option<&str>) -> Self {
+        match header {
+            None => Self::Absent,
+            Some(h) => Revision::parse(h).map_or(Self::Other, Self::Names),
+        }
+    }
+
+    /// Whether the header names another revision than the session's `session` (`400` per the spec).
+    /// A session knows its revision, so an absent header never does.
+    #[must_use]
+    pub fn disagrees(self, session: Revision) -> bool {
+        match self {
+            Self::Absent => false,
+            Self::Names(named) => named != session,
+            Self::Other => true,
+        }
+    }
+
+    /// The revision the header names, when it names one.
+    #[must_use]
+    pub fn revision(self) -> Option<Revision> {
+        match self {
+            Self::Names(named) => Some(named),
+            Self::Absent | Self::Other => None,
+        }
+    }
 }
 
 /// The sessionless GET: whether it opens the `2024-11-05` event

@@ -159,7 +159,7 @@ fn the_scan_sees_what_it_forbids() {
         1
     );
     assert_eq!(
-        violations("f", "use busbar_plugin_abi::abi::auth::X;", true).len(),
+        violations("f", "use busbar_plugin_sdk::abi::auth::X;", true).len(),
         1
     );
     assert_eq!(violations("f", "\"oauth_connection\": {}", false).len(), 1);

@@ -9,8 +9,8 @@
 
 use std::collections::BTreeSet;
 
-use busbar_plugin_abi::plane::{self, tag, TrustAns, TrustItemState};
-use busbar_plugin_abi::records::Records;
+use busbar_plugin_sdk::plane::{self, tag, TrustAns, TrustItemState};
+use busbar_plugin_sdk::records::Records;
 
 use crate::ask::read::{elements, member, text};
 use crate::client::jsonrpc::{parse_response_id, RpcOutcome};
@@ -156,7 +156,7 @@ impl<'a> StateRead<'a> {
         SightedIndex(names)
     }
 
-    /// The last contact: a failure the plane recorded (`failure`, from `contact_key`) is the latest word, since a
+    /// The last contact: a failure the plane recorded (`failure`, from `ContactKey`) is the latest word, since a
     /// successful contact deletes it; otherwise what the trust book remembers.
     pub(crate) fn sighting_after(&self, failure: Option<String>) -> Sighting<SightedIndex<'a>> {
         match failure {
@@ -198,9 +198,20 @@ pub(crate) const CONTACT_TTL_S: u64 = 7 * 24 * 3600;
 /// The most of a failure's reason the record keeps.
 const CONTACT_REASON_MAX: usize = 2_048;
 
-/// The record that holds the last failed contact with server `name`.
-pub(crate) fn contact_key(name: &str) -> String {
-    format!("contact/{name}")
+/// The record (`contact/<name>`) that holds the last failed contact with server `name`, written where it is used.
+pub(crate) struct ContactKey<'a>(pub &'a str);
+
+impl ContactKey<'_> {
+    /// Whether `key` (a record key as read back) is exactly this server's key.
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        key.strip_prefix(b"contact/") == Some(self.0.as_bytes())
+    }
+}
+
+impl std::fmt::Display for ContactKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "contact/{}", self.0)
+    }
 }
 
 /// The record's value for a failure: its reason, bounded.
@@ -219,9 +230,27 @@ pub(crate) fn contact_failure(value: &[u8]) -> Option<&str> {
         .filter(|reason| !reason.is_empty())
 }
 
-/// The failed contact among the records core answered a LOOKUP with: the hit at `key`.
-pub(crate) fn read_contact<'a>(bytes: &'a [u8], key: &str) -> Option<&'a str> {
-    crate::wire::lookup_value(bytes, key).and_then(contact_failure)
+/// The failed contact among the records core answered a LOOKUP with: the hit at server `name`'s record.
+pub(crate) fn read_contact<'a>(bytes: &'a [u8], name: &str) -> Option<&'a str> {
+    let key = ContactKey(name);
+    for rec in Records::new(bytes).flatten() {
+        if rec.tag != tag::LOOKUP_HIT {
+            continue;
+        }
+        let Ok((head, tail)) = rec.pod_tail::<plane::LookupHit>() else {
+            continue;
+        };
+        let Some((hit, value)) = usize::try_from(head.key_len)
+            .ok()
+            .and_then(|n| tail.split_at_checked(n))
+        else {
+            continue;
+        };
+        if key.names(hit) {
+            return contact_failure(value);
+        }
+    }
+    None
 }
 
 /// The `TRUST_ANS` for `check` among the records core answered with: its verdict on the server and its
@@ -294,8 +323,8 @@ pub(crate) const MAX_LISTED_TOOLS: usize = 4_096;
 /// What one page of a listing comes to.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Page {
-    /// The member named a next page: ask for it with this cursor.
-    More(String),
+    /// The member named a next page: ask for it with the cursor [`Pages::cursor`] holds.
+    More,
     /// The listing is whole (every page read), or it failed: the sighting.
     Done(Sighting),
 }
@@ -308,12 +337,30 @@ pub(crate) struct Pages {
     /// The cumulative wire bytes of the tools arrays accepted so far.
     listed_bytes: usize,
     pages: u32,
+    /// The cursor the last page named, written again in place for each page.
+    cursor: String,
 }
 
 impl Pages {
     /// How many pages have been read.
     pub(crate) fn read(&self) -> u32 {
         self.pages
+    }
+
+    /// The cursor the last page named ([`Page::More`]).
+    #[cfg(test)]
+    pub(crate) fn cursor(&self) -> &str {
+        &self.cursor
+    }
+
+    /// The cursor, taken to ask the next page with while the call is borrowed; handed back after.
+    pub(crate) fn take_cursor(&mut self) -> String {
+        std::mem::take(&mut self.cursor)
+    }
+
+    /// The cursor [`Pages::take_cursor`] took, its buffer the listing's again.
+    pub(crate) fn give_back_cursor(&mut self, cursor: String) {
+        self.cursor = cursor;
     }
 
     /// The numeric ID for the next stateless HTTP page (the first is [`LISTING_ID`]).
@@ -397,8 +444,10 @@ impl Pages {
                         "the tool list is paginated past {MAX_LISTING_PAGES} pages; busbar reads at most that many, and a part of a catalogue is not the catalogue"
                     )))
                 } else {
-                    // The cursor the next page is asked with: kept by the call until it is sent.
-                    Page::More(cursor.into_owned())
+                    // The cursor the next page is asked with: kept by the listing until it is sent.
+                    self.cursor.clear();
+                    self.cursor.push_str(&cursor);
+                    Page::More
                 }
             }
             None | Some((None, true)) => {
@@ -421,10 +470,13 @@ mod page_budget_tests {
         let first = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"nextCursor":"last"}}"#;
         let page = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"last"}]}}"#;
         for extra in [0, 1] {
-            let mut pages = Pages::default();
-            pages.listed_bytes = crate::session::ANSWER_MAX - 2 - tools.len() + extra;
+            let mut pages = Pages {
+                listed_bytes: crate::session::ANSWER_MAX - 2 - tools.len() + extra,
+                ..Pages::default()
+            };
             assert!(
-                matches!(pages.take(200, first, false, &LISTING_ID), Page::More(cursor) if cursor == "last")
+                matches!(pages.take(200, first, false, &LISTING_ID), Page::More)
+                    && pages.cursor() == "last"
             );
             let result = pages.take(200, page, false, &(LISTING_ID + 1));
             if extra == 0 {

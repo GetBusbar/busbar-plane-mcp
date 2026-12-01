@@ -8,8 +8,8 @@
 
 use crate::sdk::invoke::InvokeReq;
 use crate::sdk::secret_json::{SecretJson, SecretJsonError};
-use busbar_contract::secure::SecureVec;
-use busbar_plugin_abi::fail::{failed, Fail};
+use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::secure::SecureVec;
 use serde::ser::SerializeSeq as _;
 use serde::{Serialize, Serializer};
 
@@ -18,12 +18,8 @@ use serde::{Serialize, Serializer};
 pub(crate) struct Projection {
     /// `PJ_TOTAL_CHARS`: the screenable characters.
     pub total_chars: u64,
-    /// `PJ_MESSAGE_COUNT`: the turns (one).
-    pub messages: u64,
     /// `tool_count` (a PROJECT_FIELD this plane declares): the tool the call names (one).
     pub tools: u64,
-    /// `PJ_SYSTEM_CHARS`: none, a call has no system prompt.
-    pub system_chars: u64,
 }
 
 /// One turn of the conversation: its text, then its author (key order).
@@ -89,12 +85,10 @@ pub(crate) fn project<R>(
     let shape = invocation.shape();
     let projection = Projection {
         total_chars: u64::try_from(shape.text_chars).unwrap_or(u64::MAX),
-        messages: u64::try_from(shape.turn_count).unwrap_or(u64::MAX),
         tools: u64::try_from(shape.tool_count).unwrap_or(u64::MAX),
-        system_chars: u64::try_from(shape.system_chars).unwrap_or(u64::MAX),
     };
     let mut conversation = SecureVec::default();
-    busbar_contract::json::to_writer(
+    busbar_plugin_sdk::json::to_writer(
         &mut conversation,
         &Conversation {
             messages: Turns(&invocation),

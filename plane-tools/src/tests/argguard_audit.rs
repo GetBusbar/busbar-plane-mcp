@@ -7,7 +7,7 @@
 
 use super::{guard, ArgWhy};
 use super::{DEST_ALLOWED, DEST_METADATA};
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 /// The cloud-metadata address every case plants.
 const METADATA: &str = "169.254.169.254";

@@ -5,10 +5,10 @@
 //! child's answer): `initialize`, then `notifications/initialized`.
 
 use crate::registry::{initialize, initialized};
-use busbar_contract::json::JsonValueTrait as _;
+use busbar_plugin_sdk::json::JsonValueTrait as _;
 
-fn written(value: &[u8]) -> busbar_contract::json::Value {
-    busbar_contract::json::parse(value).expect("the greeting is JSON")
+fn written(value: &[u8]) -> busbar_plugin_sdk::json::Value {
+    busbar_plugin_sdk::json::parse(value).expect("the greeting is JSON")
 }
 
 /// The greeting is a request under the id the channel names it by, at the revision this plane speaks.
@@ -48,7 +48,7 @@ fn the_stdio_greeting_names_busbar_and_offers_no_capability() {
     assert_eq!(init["params"]["clientInfo"]["version"], "1.6.0");
     assert_eq!(
         init["params"]["capabilities"],
-        busbar_contract::json::json!({}),
+        busbar_plugin_sdk::json::json!({}),
         "{init}"
     );
 }
@@ -70,15 +70,15 @@ const TOOLS: Features = Features {
 };
 use crate::raw::Raw;
 use crate::revision::Revision;
-use busbar_contract::json::json;
-use busbar_plugin_abi::plane::{tag, ChanAttach};
-use busbar_plugin_abi::records::{tag as generic, Reply, Writer as _};
+use busbar_plugin_sdk::json::json;
+use busbar_plugin_sdk::plane::{tag, ChanAttach};
+use busbar_plugin_sdk::records::{tag as generic, Reply, Writer as _};
 
-fn reply(id: &str, result: busbar_contract::json::Value) -> Vec<u8> {
+fn reply(id: &str, result: busbar_plugin_sdk::json::Value) -> Vec<u8> {
     crate::codec::json(&json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-fn session_result(revision: Revision) -> busbar_contract::json::Value {
+fn session_result(revision: Revision) -> busbar_plugin_sdk::json::Value {
     json!({"capabilities":{"tools":{}},"protocolVersion":revision.wire(),
         "serverInfo":{"name":"calendar","version":"2"}})
 }

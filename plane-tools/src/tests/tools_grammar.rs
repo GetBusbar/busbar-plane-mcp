@@ -8,8 +8,8 @@
 //! published-name invariant (`validate_published_names`, read off the built `Catalogue`)
 //! and the Statement facts the root side reads the plane's words from.
 
-use busbar_contract::json::{json, Value};
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _};
+use busbar_plugin_sdk::json::{json, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueMutTrait as _};
 
 use super::{namespaced, validate_published_names, ToolsCfg};
 use crate::client::jsonrpc::ServerAsk;
@@ -17,14 +17,14 @@ use crate::client::jsonrpc::ServerAsk;
 /// The section read by the grammar alone, as the door reads its settings (no rule spanning
 /// registrations): what one server's well-formedness is judged by.
 fn grammar(section: Value) -> Result<ToolsCfg, String> {
-    let text = busbar_contract::json::to_vec(&section).map_err(|e| e.to_string())?;
+    let text = busbar_plugin_sdk::json::to_vec(&section).map_err(|e| e.to_string())?;
     ToolsCfg::read(&text)
 }
 
 /// The door's own `validate` over the whole section (what boot runs through the folded row).
 fn door_validate(section: &Value) -> Result<ToolsCfg, String> {
     crate::statement::test_support::read_tools_section(
-        &busbar_contract::json::to_vec(section).expect("a section serialises"),
+        &busbar_plugin_sdk::json::to_vec(section).expect("a section serialises"),
     )
 }
 
@@ -72,7 +72,7 @@ fn the_locked_section_shape_parses_into_the_values_it_declares() {
 
     assert_eq!(
         cfg.effective_upstream_credentials("filesystem"),
-        Some(busbar_contract::config::UpstreamCreds::Own)
+        Some(busbar_plugin_sdk::config::UpstreamCreds::Own)
     );
     door_validate(&locked_example()).expect("the door's validate accepts it");
 }
@@ -178,8 +178,8 @@ fn sampling_bounds_grammar_defaults_round_trips_and_refuses() {
         b.max_prompt_bytes, 65536,
         "an unwritten key keeps its default"
     );
-    let again: super::SamplingBoundsCfg = busbar_contract::json::from_value(
-        &busbar_contract::json::to_value(&b).expect("public bounds serialize"),
+    let again: super::SamplingBoundsCfg = busbar_plugin_sdk::json::from_value(
+        &busbar_plugin_sdk::json::to_value(&b).expect("public bounds serialize"),
     )
     .expect("public bounds round trip");
     assert_eq!(again, b);
@@ -248,7 +248,6 @@ fn published_names(cfg: &ToolsCfg) -> Vec<String> {
     let cat = crate::catalogue::Catalogue::build(1, cfg);
     let mut names: Vec<String> = cat
         .tools_for(&|_, _| true)
-        .into_iter()
         .map(|t| t.namespaced.to_string())
         .collect();
     names.sort();
@@ -289,7 +288,7 @@ fn publish_as_is_the_published_name_and_the_namespaced_default_is_then_gone() {
     validate_published_names(&cfg).expect("one tool cannot collide with itself");
 
     let cat = crate::catalogue::Catalogue::build(1, &cfg);
-    let all = cat.tools_for(&|_, _| true);
+    let all: Vec<_> = cat.tools_for(&|_, _| true).collect();
 
     assert_eq!(
         all.len(),
@@ -298,7 +297,7 @@ fn publish_as_is_the_published_name_and_the_namespaced_default_is_then_gone() {
     );
     assert_eq!(&*all[0].namespaced, "greet");
     assert_eq!(&*all[0].server, "github");
-    assert_eq!(all[0].tool, "greet");
+    assert_eq!(&*all[0].tool, "greet");
 }
 
 /// A core-bound exchanged registration's published name is one RFC 6749 scope token: core asks for it
@@ -882,7 +881,7 @@ fn refusal_of(extra: Value) -> String {
         s.append(&mut extra.clone());
     }
     let def: super::McpServerDefCfg =
-        busbar_contract::json::from_value(&s).expect("the shape reads");
+        busbar_plugin_sdk::json::from_value(&s).expect("the shape reads");
     super::validate_server("canary", &def).expect_err("the registration is refused")
 }
 
@@ -1042,7 +1041,7 @@ fn program_paths_are_validated_with_the_exact_bytes_the_child_will_receive() {
         };
         for padded in [format!(" {value}"), format!("{value} ")] {
             let mut entry = json!({"transport": "stdio", "command": ABS_PROGRAM, "pin": {"mechanism": "unpinned"}});
-            entry[field] = busbar_contract::json::Value::from(padded.as_str());
+            entry[field] = busbar_plugin_sdk::json::Value::from(padded.as_str());
             let error = door_validate(&json!({"fs": entry})).expect_err("padded exec path");
             assert!(error.contains(field), "{error}");
         }
@@ -1170,10 +1169,10 @@ fn audit_prompt_content_refuses_unknown_keys() {
 #[test]
 fn pinned_schema_rejects_invalid_header_annotations_at_configuration_time() {
     for annotation in [
-        busbar_contract::json::json!(true),
-        busbar_contract::json::json!("bad name"),
+        busbar_plugin_sdk::json::json!(true),
+        busbar_plugin_sdk::json::json!("bad name"),
     ] {
-        let section = busbar_contract::json::json!({"s":{"url":"https://example.com/mcp","pin":{"mechanism":"unpinned"},
+        let section = busbar_plugin_sdk::json::json!({"s":{"url":"https://example.com/mcp","pin":{"mechanism":"unpinned"},
             "tools_allow":{"t":{"input_schema":{"properties":{"target":{"x-mcp-header":annotation}}}}}}});
         assert!(
             crate::statement::test_support::read_tools_section(section.to_string().as_bytes())
@@ -1217,7 +1216,7 @@ fn tls_pins_refuse_plaintext_endpoints_with_their_wire_token() {
 /// The bag the plane is OPENED and CHECKED with (format 2, servers under `servers`): the real
 /// boot / validate / apply seam, `migrate::settle`, not the test-only section reader.
 fn bag_of(servers: Value) -> Vec<u8> {
-    busbar_contract::json::to_vec(&json!({ "format": 2, "servers": servers }))
+    busbar_plugin_sdk::json::to_vec(&json!({ "format": 2, "servers": servers }))
         .expect("a bag serialises")
 }
 
@@ -1284,7 +1283,7 @@ fn core_converted_connection_accepts_host_owned_endpoint_and_metadata() {
     let cfg = grammar(section.clone()).expect("core owns the endpoint and consent metadata");
     assert_eq!(
         cfg.effective_upstream_credentials("fs"),
-        Some(busbar_contract::config::UpstreamCreds::Connection)
+        Some(busbar_plugin_sdk::config::UpstreamCreds::Connection)
     );
     assert_eq!(door_validate(&section).unwrap(), cfg);
 }
@@ -1345,13 +1344,13 @@ fn core_converted_apps_settles_with_core_connection_input() {
             }}
         }
     }});
-    let settled = crate::migrate::settle(&busbar_contract::json::to_vec(&bag).unwrap())
+    let settled = crate::migrate::settle(&busbar_plugin_sdk::json::to_vec(&bag).unwrap())
         .expect("core-converted Apps connection settles");
     assert_eq!(
         settled.section.effective_upstream_credentials("fs"),
-        Some(busbar_contract::config::UpstreamCreds::Connection)
+        Some(busbar_plugin_sdk::config::UpstreamCreds::Connection)
     );
-    let written: Value = busbar_contract::json::parse(&settled.config.unwrap()).unwrap();
+    let written: Value = busbar_plugin_sdk::json::parse(&settled.config.unwrap()).unwrap();
     assert_eq!(
         written, bag,
         "core's connection input stays byte-for-byte in the bag"
@@ -1405,7 +1404,7 @@ fn verify_ttl_is_read_with_the_registration_and_an_unreadable_one_is_refused() {
         if let (Some(s), Some(extra)) = (s.as_object_mut(), extra.as_object()) {
             s.append(&mut extra.clone());
         }
-        busbar_contract::json::from_value::<super::McpServerDefCfg>(&s).expect("the shape reads")
+        busbar_plugin_sdk::json::from_value::<super::McpServerDefCfg>(&s).expect("the shape reads")
     };
     assert_eq!(read(json!({})).verify_ttl_ms(), Some(5_000));
     assert_eq!(read(json!({"verify_ttl": "0s"})).verify_ttl_ms(), Some(0));
@@ -1437,7 +1436,7 @@ fn a_registration_without_url_or_command_is_core_upstream_implicitly() {
             obj.insert("core_upstream", json!(flag));
         }
         let def: super::McpServerDefCfg =
-            busbar_contract::json::from_value(&s).expect("the shape reads");
+            busbar_plugin_sdk::json::from_value(&s).expect("the shape reads");
         super::validate_server("files", &def)
             .unwrap_or_else(|e| panic!("core_upstream flag {flag:?}: refused: {e}"));
     }

@@ -5,8 +5,8 @@
 //! published name, the normalised description, the caching hints, and an approval visible from the
 //! generation that carries it and no earlier one.
 
-use busbar_contract::json::{json, Value};
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
+use busbar_plugin_sdk::json::JsonContainerTrait as _;
+use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 use crate::tests::everyone;
@@ -46,7 +46,7 @@ fn holding(grants: &'static [&'static str]) -> impl Fn(&str, &str) -> bool {
 }
 
 fn read(bytes: Vec<u8>) -> Value {
-    busbar_contract::json::parse(&bytes).expect("a document")
+    busbar_plugin_sdk::json::parse(&bytes).expect("a document")
 }
 
 fn names(listing: &Value, member: &str, key: &str) -> Vec<String> {
@@ -78,7 +78,7 @@ fn the_whole_catalogue_is_listed_under_published_names_pending_included() {
 
     assert!(tools["result"]["tools"][3].get("_meta").is_none());
     assert!(tools["result"]["tools"][1].get("_meta").is_none());
-    assert_eq!(c.tool("file_stat").map(|t| t.tool.as_str()), Some("stat"));
+    assert_eq!(c.tool("file_stat").map(|t| &*t.tool), Some("stat"));
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn configured_schemas_are_published_for_the_negotiated_revision() {
         normalized["type"] = json!("object");
         let entry = catalogue.tool("fs_read").unwrap();
         assert_eq!(
-            busbar_contract::json::parse::<Value>(entry.guarded_schema()).unwrap(),
+            busbar_plugin_sdk::json::parse::<Value>(entry.guarded_schema()).unwrap(),
             normalized
         );
         for &revision in crate::revision::ALL {
@@ -207,13 +207,13 @@ fn the_server_grant_and_the_capability_grant_are_both_required() {
     ];
     for half in halves {
         let admit = holding(half);
-        assert!(c.tools_for(&admit).is_empty());
-        assert!(c.prompts_for(&admit).is_empty());
-        assert!(c.resources_for(&admit).is_empty());
-        assert!(c.resource_templates_for(&admit).is_empty());
+        assert_eq!(c.tools_for(&admit).count(), 0);
+        assert_eq!(c.prompts_for(&admit).count(), 0);
+        assert_eq!(c.resources_for(&admit).count(), 0);
+        assert_eq!(c.resource_templates_for(&admit).count(), 0);
     }
     let prompt = holding(&["mcp_server:fs", "mcp_tool:fs_summarise"]);
-    assert_eq!(c.prompts_for(&prompt).len(), 1);
+    assert_eq!(c.prompts_for(&prompt).count(), 1);
 
     let resource = holding(&["mcp_server:fs", "mcp_tool:fs_file:///readme"]);
     let listed = read(c.resources_list(&json!(1), &resource));
@@ -285,7 +285,7 @@ fn an_empty_section_is_an_empty_registry() {
 #[test]
 fn uri_template_backtracks_when_a_binding_contains_the_suffix() {
     let bound = match_uri_template("notes://{id}.md", "notes://v1.md.md").unwrap();
-    assert_eq!(bound.get("id").map(String::as_str), Some("v1.md"));
+    assert_eq!(bound.get("id").copied(), Some("v1.md"));
     assert!(match_uri_template("notes://{id}.md", "notes://a/b.md").is_none());
 }
 
@@ -302,8 +302,8 @@ fn resource_lookup_does_not_probe_grants_for_unrelated_uris() {
 #[test]
 fn uri_template_matches_overlapping_literal_suffixes() {
     let bound = match_uri_template("test:///{x}aa{y}", "test:///aaab").unwrap();
-    assert_eq!(bound.get("x").map(String::as_str), Some("a"));
-    assert_eq!(bound.get("y").map(String::as_str), Some("b"));
+    assert_eq!(bound.get("x").copied(), Some("a"));
+    assert_eq!(bound.get("y").copied(), Some("b"));
 }
 
 /// A tool visible to its app only is not listed to a caller whose host does not render the member's Apps, and
@@ -323,7 +323,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
         }
       }
     }"#;
-    let mut apps: Value = busbar_contract::json::parse(APPS).unwrap();
+    let mut apps: Value = busbar_plugin_sdk::json::parse(APPS).unwrap();
     let hash = crate::apps::digest(
         "dash",
         "",
@@ -333,9 +333,9 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
     )
     .unwrap();
     apps["fs"]["tools_allow"]["dash"]["schema_hash"] =
-        busbar_contract::json::Value::from(hash.as_str());
+        busbar_plugin_sdk::json::Value::from(hash.as_str());
     // The member as core hands it over: its endpoint and consent registration are core's.
-    let cfg = crate::tools_config::ToolsCfg::read(&busbar_contract::json::to_vec(&apps).unwrap())
+    let cfg = crate::tools_config::ToolsCfg::read(&busbar_plugin_sdk::json::to_vec(&apps).unwrap())
         .unwrap();
     let c = Catalogue::build(1, &cfg);
     let listed = |app_sees: bool, hide_dash: bool| {
@@ -344,7 +344,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
                 &json!(1),
                 Revision::R2026_07_28,
                 &everyone,
-                |t: &ToolEntry| hide_dash && t.tool == "dash",
+                |t: &ToolEntry| hide_dash && &*t.tool == "dash",
                 |_: &ToolEntry| app_sees,
             )),
             "tools",
@@ -389,7 +389,7 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
             &everyone,
             &mut |_| {
                 checked = true;
-                crate::call::Trust::Verdict(u64::from(busbar_plugin_abi::plane::DISTRUST_NONE))
+                crate::call::Trust::Verdict(u64::from(busbar_plugin_sdk::plane::DISTRUST_NONE))
             },
             &mut |_, _| crate::ask::AskDecision::Proceed,
         );

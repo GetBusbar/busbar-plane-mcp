@@ -23,7 +23,7 @@ pub(crate) struct ActiveV2 {
 // A full V2 park has at most 15 document chunks. Even a repark with a relay and a
 // roots anchor fits all predicates and mutations.
 const _: () = assert!(
-    kept_bytes().div_ceil(PARK_CHUNK) + 10 <= busbar_plugin_abi::records::commit::MAX_OPS as usize
+    kept_bytes().div_ceil(PARK_CHUNK) + 10 <= busbar_plugin_sdk::records::commit::MAX_OPS as usize
 );
 
 impl ActiveV2 {
@@ -125,7 +125,7 @@ impl RelayPermit {
             return None;
         }
         Some(Self {
-            digest: busbar_contract::redacted::sha256_hex(bytes),
+            digest: crate::digest::sha256_hex(bytes),
             expires_at: ask.issued_at.checked_add(ask.ttl_secs)?,
         })
     }
@@ -216,20 +216,15 @@ fn representable(park: &Park) -> bool {
     !park.requests.is_empty()
         && park.requests.len() <= MAX_TASK_ANSWERS
         && park.requests.iter().all(|(key, ask)| {
-            unique.insert(key)
-                && json_len(&(key, 0)) <= RESULT_CHUNK_BYTES
-                && ask
-                    .text_at("/method")
+            json_len(&(&key, 0)) <= RESULT_CHUNK_BYTES
+                && unique.insert(key)
+                && super::ask_method(ask)
                     .is_some_and(|m| crate::tools_config::ASK_METHODS.contains(&m.as_ref()))
-                && match (park.relay.is_some(), member(ask.as_bytes(), "params")) {
+                && match (park.relay.is_some(), member(ask, "params")) {
                     (false, params) => params.is_some(),
                     (true, params) => params.is_none_or(|p| p.first() == Some(&b'{')),
                 }
         })
-        && park
-            .relay
-            .as_ref()
-            .is_none_or(|r| r.keys.iter().eq(park.requests.iter().map(|(k, _)| k)))
 }
 
 type Answers = BTreeMap<String, Raw>;
@@ -356,10 +351,9 @@ impl ParkRead {
         let permit = json::parse::<Option<RelayPermit>>(member(&bytes, "permit")?).ok()?;
         let bundle = ParkBundle::encode(&park, permit)?;
         if bundle.document != bytes
-            || !task
-                .relayed
-                .keys()
-                .all(|k| park.relay.as_ref().is_some_and(|r| r.keys.contains(k)))
+            || !task.relayed.keys().all(|k| {
+                park.relay.is_some() && park.requests.iter().any(|(key, _)| key == k.as_str())
+            })
         {
             return None;
         }
@@ -434,7 +428,7 @@ impl Task {
                 + park
                     .requests
                     .iter()
-                    .filter(|(k, _)| !task.own.contains_key(k))
+                    .filter(|(k, _)| !task.own.contains_key(k.as_ref()))
                     .count()
                 > MAX_TASK_ANSWERS
         {
@@ -462,7 +456,7 @@ impl Task {
             return Err(Fail::unsupported());
         }
         o.pred_equals(format_args!("task/{}", self.id), expected)?;
-        let ask_key = mint.map(|m| crate::session::ask_key(&m.id));
+        let ask_key = mint.map(|m| crate::session::AskKey(&m.id));
         if let Some(key) = &ask_key {
             o.pred_absent(format_args!("{key}"))?;
         }
@@ -548,7 +542,7 @@ impl Task {
             + park
                 .requests
                 .iter()
-                .filter(|(k, _)| !held.contains_key(k))
+                .filter(|(k, _)| !held.contains_key(k.as_ref()))
                 .count()
             > MAX_TASK_ANSWERS
     }
@@ -563,7 +557,7 @@ impl Task {
         let Some(park) = self.park.as_ref() else {
             return Ok(Progress::Unavailable);
         };
-        let Some(given) = busbar_contract::spans::members(responses.as_bytes(), 0) else {
+        let Some(given) = busbar_plugin_sdk::spans::members(responses.as_bytes(), 0) else {
             return Ok(Progress::Unavailable);
         };
         let mut after = self.clone();
@@ -578,7 +572,8 @@ impl Task {
             if !seen.insert(&item.key) {
                 return Ok(Progress::Refused("Response names must be unique.".into()));
             }
-            if answers.contains_key(&item.key) || !park.requests.iter().any(|(k, _)| k == &item.key)
+            if answers.contains_key(&item.key)
+                || !park.requests.iter().any(|(k, _)| k == item.key.as_str())
             {
                 continue;
             }
@@ -598,7 +593,10 @@ impl Task {
         if answers.len() > MAX_TASK_ANSWERS {
             return Ok(Progress::Unavailable);
         }
-        let complete = park.requests.iter().all(|(k, _)| answers.contains_key(k));
+        let complete = park
+            .requests
+            .iter()
+            .all(|(k, _)| answers.contains_key(k.as_ref()));
         if !changed {
             return Ok(Progress::Ack);
         }
@@ -639,7 +637,7 @@ impl Task {
                 return Ok(Progress::Unavailable);
             };
             o.pred_equals(
-                format_args!("{}", crate::session::ask_key(&relay.state)),
+                format_args!("{}", crate::session::AskKey(&relay.state)),
                 bytes,
             )?;
         }

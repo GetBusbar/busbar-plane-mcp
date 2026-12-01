@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_contract::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{self, json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 /// Publish the member's own registered tools on its verification exchange.
 pub(super) fn listed(config: &[u8], member: &str, request: &[u8]) -> Vec<u8> {

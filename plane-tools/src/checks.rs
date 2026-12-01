@@ -38,7 +38,7 @@ pub struct Refused {
 #[must_use]
 pub(crate) fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
     let mut found = None;
-    busbar_contract::spans::scan(object, 0, |m| {
+    busbar_plugin_sdk::spans::scan(object, 0, |m| {
         if m.is(key) {
             found = Some(m.value());
         }
@@ -52,7 +52,7 @@ pub(crate) fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
 pub(crate) fn text_of(value: &[u8]) -> Option<Cow<'_, str>> {
     let inner = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     if inner.contains(&b'\\') {
-        busbar_contract::json::parse::<String>(value)
+        busbar_plugin_sdk::json::parse::<String>(value)
             .ok()
             .map(Cow::Owned)
     } else {
@@ -81,7 +81,7 @@ pub(crate) fn elements(array: &[u8]) -> Option<Elements<'_>> {
 
 impl Elements<'_> {
     /// The next element's range relative to the array.
-    pub(crate) fn next_span(&mut self) -> Option<busbar_contract::spans::Span> {
+    pub(crate) fn next_span(&mut self) -> Option<busbar_plugin_sdk::spans::Span> {
         let blank = |at: usize| {
             self.array[at.min(self.array.len())..]
                 .iter()
@@ -93,7 +93,7 @@ impl Elements<'_> {
             self.at = self.array.len();
             return None;
         }
-        let end = busbar_contract::spans::value_end(self.array, start)?;
+        let end = busbar_plugin_sdk::spans::value_end(self.array, start)?;
         self.array.get(start..end)?;
         let after = end + blank(end);
         match self.array.get(after) {
@@ -101,7 +101,7 @@ impl Elements<'_> {
             Some(b']') => self.at = after,
             _ => self.at = self.array.len(),
         }
-        Some(busbar_contract::spans::Span::new(start, end))
+        Some(busbar_plugin_sdk::spans::Span::new(start, end))
     }
 }
 

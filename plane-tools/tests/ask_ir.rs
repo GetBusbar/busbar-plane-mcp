@@ -27,8 +27,8 @@ fn completion_distinguishes_absent_and_malformed_discriminators() {
     let mut written = Vec::new();
     registry::write_result(revision, &result, &mut written).unwrap();
     assert_eq!(
-        busbar_contract::json::parse::<busbar_contract::json::Value>(&written).unwrap(),
-        busbar_contract::json::parse::<busbar_contract::json::Value>(extended).unwrap()
+        busbar_plugin_sdk::json::parse::<busbar_plugin_sdk::json::Value>(&written).unwrap(),
+        busbar_plugin_sdk::json::parse::<busbar_plugin_sdk::json::Value>(extended).unwrap()
     );
     let ask = registry::read_result(
         revision,
@@ -54,7 +54,7 @@ fn malformed_elicitation_is_refused_before_it_can_be_written() {
 
 #[test]
 fn an_otherwise_valid_form_refuses_an_unknown_mode() {
-    use busbar_contract::json::{json, to_vec};
+    use busbar_plugin_sdk::json::{json, to_vec};
 
     let mut input = json!({"resultType":"input_required","inputRequests":{"ask":{
         "method":"elicitation/create",
@@ -97,9 +97,9 @@ fn elicitation_forms_urls_and_roots_roundtrip_without_losing_extensions() {
         let result = registry::read_result(Revision::R2026_07_28, body.as_bytes()).unwrap();
         let mut out = Vec::new();
         registry::write_result(Revision::R2026_07_28, &result, &mut out).unwrap();
-        let original: busbar_contract::json::Value =
-            busbar_contract::json::parse(body.as_bytes()).unwrap();
-        let written: busbar_contract::json::Value = busbar_contract::json::parse(&out).unwrap();
+        let original: busbar_plugin_sdk::json::Value =
+            busbar_plugin_sdk::json::parse(body.as_bytes()).unwrap();
+        let written: busbar_plugin_sdk::json::Value = busbar_plugin_sdk::json::parse(&out).unwrap();
         assert_eq!(written, original);
     }
 }
@@ -200,8 +200,9 @@ fn assert_round_trip(revision: Revision, bytes: &[u8]) {
     let request = registry::read_request(revision, bytes).unwrap();
     let mut out = Vec::new();
     registry::write_request(revision, &request, None, &mut out).unwrap();
-    let value =
-        |bytes: &[u8]| busbar_contract::json::parse::<busbar_contract::json::Value>(bytes).unwrap();
+    let value = |bytes: &[u8]| {
+        busbar_plugin_sdk::json::parse::<busbar_plugin_sdk::json::Value>(bytes).unwrap()
+    };
     assert_eq!(value(bytes), value(&out));
 }
 

@@ -5,20 +5,25 @@
 //! registers, built once per generation from the section that generation's snapshot was published
 //! over.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use busbar_contract::json::{JsonValueMutTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::Value;
+#[cfg(test)]
+use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+#[cfg(test)]
 use serde::Serialize;
 
 mod listing;
 pub(crate) use listing::{ListKind, Projection};
 
+#[cfg(test)]
 use crate::codec::RESULT_TYPE_COMPLETE;
 use crate::statement::{SCOPE, SCOPE_TOOL};
 
+#[cfg(test)]
 use crate::revision::Revision;
-use crate::sanitize::normalise;
-use crate::tools_config::{namespaced, AskRoundCfg, PromptMessageCfg, TaskSupport, ToolsCfg};
+use crate::tools_config::{AskRoundCfg, PromptMessageCfg, TaskSupport, ToolsCfg};
+#[cfg(test)]
 use listing::ListedValue as _;
 
 /// The caching scope every cacheable result names: a result is scoped to its caller's grant.
@@ -30,27 +35,27 @@ pub const CACHE_TTL_MS: i64 = 0;
 /// One listed tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEntry {
-    list_hash: u64,
+    pub(crate) list_hash: u64,
     pub(crate) listed_ui: Result<Option<Value>, String>,
-    model_visible: bool,
-    app_visible: bool,
+    pub(crate) model_visible: bool,
+    pub(crate) app_visible: bool,
     pub(crate) meta: Option<Value>,
     /// The registered server id (shared: a call line copies the count, not the text).
     pub server: std::sync::Arc<str>,
-    /// The tool's name as the upstream spells it.
-    pub tool: String,
+    /// The tool's name as the upstream spells it (shared as `server` is).
+    pub tool: std::sync::Arc<str>,
     /// The published name: `publish_as`, else `{server}_{tool}` (shared as `server` is).
     pub namespaced: std::sync::Arc<str>,
     /// The approved schema hash; a blank one is none.
     pub schema_hash: Option<String>,
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     /// Set once, when the catalogue is built: the argument guard's plan ([`Self::schema_plan`])
     /// is derived from it for the generation.
     pub(crate) input_schema: Option<Value>,
     /// The configured bytes retained by the v1 parked-task binding and parameter annotations.
     pub(crate) input_raw: Option<crate::raw::Raw>,
     /// The guard's bytes when the configured schema omitted its root type.
-    normalized_input_raw: Option<crate::raw::Raw>,
+    pub(crate) normalized_input_raw: Option<crate::raw::Raw>,
     pub(crate) output_schema: Option<Value>,
     /// The argument guard's plan of the input schema, built on the tool's first call and shared
     /// by every copy of the entry for its generation.
@@ -76,18 +81,64 @@ impl ToolEntry {
     }
 }
 
-/// A `(server, tool)` pair, owned or borrowed. The trust verdicts and the hidden set are keyed by
-/// owned `(String, String)` pairs; an owned pair borrows as `dyn ToolPair`, so a lookup by a
-/// catalogue entry's names reads them in place. Compared as the tuple of its two names is (server,
-/// then tool, each byte by byte), which is how `(String, String)` orders.
+/// A `(server, tool)` pair, keyed or borrowed. The trust verdicts are keyed by [`TrustKey`] (the
+/// catalogue's shared entry); a key borrows as `dyn ToolPair`, so a lookup by a catalogue entry's
+/// names reads them in place. Compared as the tuple of its two names is (server, then tool, each
+/// byte by byte).
 pub(crate) trait ToolPair {
     /// The two names.
     fn pair(&self) -> (&str, &str);
 }
 
-impl ToolPair for (String, String) {
+/// A tool as the trust verdicts key it: the catalogue entry's shared server and tool names (taking
+/// or cloning one is two reference counts, never a copy of the names), ordered by the pair.
+#[derive(Clone, Debug)]
+pub(crate) struct TrustKey {
+    server: std::sync::Arc<str>,
+    tool: std::sync::Arc<str>,
+}
+
+impl TrustKey {
+    /// The key of `entry`, sharing its names.
+    pub(crate) fn of(entry: &ToolEntry) -> Self {
+        Self {
+            server: std::sync::Arc::clone(&entry.server),
+            tool: std::sync::Arc::clone(&entry.tool),
+        }
+    }
+
+    fn key(&self) -> (&str, &str) {
+        (&self.server, &self.tool)
+    }
+}
+
+impl PartialEq for TrustKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for TrustKey {}
+
+impl PartialOrd for TrustKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TrustKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+/// The trust book's verdicts by tool, shared: a reader (a call's gate, a held subscription) takes a
+/// reference count, never a copy of the map.
+pub(crate) type Verdicts = std::sync::Arc<BTreeMap<TrustKey, u64>>;
+
+impl ToolPair for TrustKey {
     fn pair(&self) -> (&str, &str) {
-        (&self.0, &self.1)
+        self.key()
     }
 }
 
@@ -117,7 +168,7 @@ impl Ord for dyn ToolPair + '_ {
     }
 }
 
-impl<'a> std::borrow::Borrow<dyn ToolPair + 'a> for (String, String) {
+impl<'a> std::borrow::Borrow<dyn ToolPair + 'a> for TrustKey {
     fn borrow(&self) -> &(dyn ToolPair + 'a) {
         self
     }
@@ -148,7 +199,7 @@ const UNDECLARED_SCHEMA: &[u8] = br#"{"type":"object"}"#;
 /// One listed prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptEntry {
-    list_hash: u64,
+    pub(crate) list_hash: u64,
     /// The registered server id.
     pub server: String,
     /// The prompt's name as the operator wrote it.
@@ -165,15 +216,15 @@ pub struct PromptEntry {
 /// One listed resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceEntry {
-    list_hash: u64,
+    pub(crate) list_hash: u64,
     /// The registered server id.
     pub server: String,
     /// The resource's own uri, which is what a caller reads it by.
     pub uri: String,
     /// `{server}_{uri}`: the grant value.
     pub namespaced: String,
-    name: Option<String>,
-    description: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
     pub(crate) mime_type: Option<String>,
     pub(crate) text: Option<String>,
     pub(crate) blob: Option<String>,
@@ -182,15 +233,15 @@ pub struct ResourceEntry {
 /// One listed resource template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceTemplateEntry {
-    list_hash: u64,
+    pub(crate) list_hash: u64,
     /// The registered server id.
     pub server: String,
     /// The template as the operator wrote it.
     pub uri_template: String,
     /// `{server}_{uri_template}`: the grant value.
     pub namespaced: String,
-    name: Option<String>,
-    description: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
     pub(crate) mime_type: Option<String>,
     pub(crate) text: Option<String>,
 }
@@ -198,13 +249,13 @@ pub struct ResourceTemplateEntry {
 /// ONE GENERATION'S CATALOGUE. Built whole from one section and never changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalogue {
-    generation: u64,
-    servers: Vec<String>,
+    pub(crate) generation: u64,
+    pub(crate) servers: Vec<String>,
     /// Each entry is shared: a call admitted on a tool holds the entry, never a copy of its schemas.
-    tools: BTreeMap<String, std::sync::Arc<ToolEntry>>,
-    prompts: BTreeMap<String, PromptEntry>,
-    resources: BTreeMap<String, ResourceEntry>,
-    resource_templates: BTreeMap<String, ResourceTemplateEntry>,
+    pub(crate) tools: BTreeMap<String, std::sync::Arc<ToolEntry>>,
+    pub(crate) prompts: BTreeMap<String, PromptEntry>,
+    pub(crate) resources: BTreeMap<String, ResourceEntry>,
+    pub(crate) resource_templates: BTreeMap<String, ResourceTemplateEntry>,
 }
 
 /// Which approval an address names, after the caller's grants narrowed the field.
@@ -214,22 +265,28 @@ pub enum Lookup<T> {
     One(T),
     /// None, or none the caller may see: one answer for both.
     NotFound,
-    /// More than one the caller may see, named and sorted.
-    Ambiguous(Vec<String>),
+    /// More than one the caller may see, named (and so sorted).
+    Ambiguous(BTreeSet<String>),
 }
 
 impl<T> Lookup<T> {
-    /// What `found` comes to: none, exactly one, or several named (by `name`) and sorted.
-    fn of(mut found: Vec<T>, name: impl Fn(&T) -> String) -> Self {
-        match found.len() {
-            0 => Lookup::NotFound,
-            1 => Lookup::One(found.remove(0)),
-            _ => {
-                let mut names: Vec<String> = found.iter().map(name).collect();
-                names.sort();
-                Lookup::Ambiguous(names)
-            }
-        }
+    /// What `found` comes to: none, exactly one, or several named (by `name`) and sorted. Only a second
+    /// item makes it a refusal, and only then are names built (the set keeps them sorted).
+    fn of(mut found: impl Iterator<Item = T>, name: impl Fn(&T) -> &str) -> Self {
+        let Some(first) = found.next() else {
+            return Lookup::NotFound;
+        };
+        let Some(second) = found.next() else {
+            return Lookup::One(first);
+        };
+        let mut names = BTreeSet::new();
+        names.extend(
+            std::iter::once(first)
+                .chain(std::iter::once(second))
+                .chain(found)
+                .map(|item| crate::cold::owned!("{}", name(&item))),
+        );
+        Lookup::Ambiguous(names)
     }
 }
 
@@ -239,13 +296,16 @@ pub(crate) const MAX_TEMPLATE_DEPTH: usize = 64;
 /// MATCH one level-1 uri template against a concrete uri. A binding is non-empty and holds no `/`,
 /// so one template approves one shape and never a subtree.
 #[must_use]
-pub fn match_uri_template(template: &str, uri: &str) -> Option<BTreeMap<String, String>> {
-    fn matching(
-        template: &str,
-        uri: &str,
+pub fn match_uri_template<'a>(
+    template: &'a str,
+    uri: &'a str,
+) -> Option<BTreeMap<&'a str, &'a str>> {
+    fn matching<'a>(
+        template: &'a str,
+        uri: &'a str,
         depth: usize,
         budget: &mut usize,
-    ) -> Option<BTreeMap<String, String>> {
+    ) -> Option<BTreeMap<&'a str, &'a str>> {
         *budget = budget.checked_sub(1)?;
         if depth > MAX_TEMPLATE_DEPTH {
             return None;
@@ -263,7 +323,9 @@ pub fn match_uri_template(template: &str, uri: &str) -> Option<BTreeMap<String, 
             if uri.is_empty() || uri.contains('/') || !tail.is_empty() {
                 return None;
             }
-            return Some(BTreeMap::from([(name.to_string(), uri.to_string())]));
+            let mut bindings = BTreeMap::new();
+            bindings.insert(name, uri);
+            return Some(bindings);
         }
         for (at, _) in uri.char_indices() {
             *budget = budget.checked_sub(1)?;
@@ -278,41 +340,13 @@ pub fn match_uri_template(template: &str, uri: &str) -> Option<BTreeMap<String, 
                 continue;
             }
             if let Some(mut bindings) = matching(tail, &uri[at..], depth + 1, budget) {
-                bindings
-                    .entry(name.to_string())
-                    .or_insert_with(|| value.to_string());
+                bindings.entry(name).or_insert(value);
                 return Some(bindings);
             }
         }
         None
     }
     matching(template, uri, 0, &mut 100_000)
-}
-
-/// Materialize the facade's ordered maps once per generation. Otherwise its serializer
-/// sorts the keys of each borrowed DOM object into a temporary vector on every listing.
-fn ordered(value: &Value) -> Value {
-    fn prepare(value: &mut Value) {
-        if let Some(map) = value.as_object_mut() {
-            for (_, child) in map.iter_mut() {
-                prepare(child);
-            }
-        } else if let Some(array) = value.as_array_mut() {
-            for child in array.iter_mut() {
-                prepare(child);
-            }
-        }
-    }
-    let mut value = value.clone();
-    prepare(&mut value);
-    value
-}
-
-/// A blank hash is no hash.
-fn approved_hash(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_string)
 }
 
 /// Both grants a capability needs: the server first, then the capability.
@@ -323,144 +357,30 @@ pub(crate) fn granted(admit: &impl Fn(&str, &str) -> bool, server: &str, namespa
 /// The entries the caller may see: both grants of each (`names`: its server and published name).
 fn visible<'a, T>(
     entries: &'a BTreeMap<String, T>,
-    admit: &impl Fn(&str, &str) -> bool,
-    names: impl Fn(&T) -> (&str, &str),
-) -> Vec<&'a T> {
-    let seen = |e: &&T| {
+    admit: &'a impl Fn(&str, &str) -> bool,
+    names: impl Fn(&T) -> (&str, &str) + 'a,
+) -> impl Iterator<Item = &'a T> + 'a {
+    entries.values().filter(move |e| {
         let (server, published) = names(e);
         granted(admit, server, published)
-    };
-    entries.values().filter(seen).collect()
+    })
 }
 
 /// A successful answer: the result stamped `complete`, the id echoed.
+#[cfg(test)]
 #[must_use]
 pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
     if let Some(obj) = value.as_object_mut() {
         obj.insert("resultType", RESULT_TYPE_COMPLETE);
     }
-    busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&value))
+    busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&value))
 }
 
 impl Catalogue {
     /// BUILD one generation's catalogue from the section it was published over.
     #[must_use]
     pub fn build(generation: u64, cfg: &ToolsCfg) -> Self {
-        let mut catalogue = Catalogue {
-            generation,
-            servers: cfg.servers.keys().cloned().collect(),
-            tools: BTreeMap::new(),
-            prompts: BTreeMap::new(),
-            resources: BTreeMap::new(),
-            resource_templates: BTreeMap::new(),
-        };
-        for (id, def) in &cfg.servers {
-            for (tool, allow) in &def.tools_allow {
-                let published = allow
-                    .publish_as
-                    .clone()
-                    .unwrap_or_else(|| namespaced(id, tool));
-                // Approval hashes use the configured definition. Only the published and guarded
-                // schema gains the object type implicit in MCP tool arguments.
-                let mut input_schema = allow.input_schema.as_ref().map(ordered);
-                let normalized_input_raw = input_schema.as_mut().and_then(|schema| {
-                    if schema.get("type").is_some() {
-                        return None;
-                    }
-                    schema.as_object_mut()?.insert("type", "object");
-                    Some(crate::raw::Raw::of(schema))
-                });
-                catalogue.tools.insert(
-                    published.clone(),
-                    std::sync::Arc::new(ToolEntry {
-                        list_hash: 0,
-                        listed_ui: if def.apps.enabled {
-                            crate::apps::tool_meta(
-                                allow.meta.as_ref(),
-                                def.apps.allow_legacy_resource_meta,
-                            )
-                            .and_then(|ui| {
-                                ui.map(|ui| {
-                                    busbar_contract::json::parse_value(ui.as_bytes()).map_err(
-                                        |_| crate::cold::text("Invalid Apps tool metadata"),
-                                    )
-                                })
-                                .transpose()
-                            })
-                        } else {
-                            Ok(None)
-                        },
-                        model_visible: crate::apps::model_visible(allow.meta.as_ref(), true),
-                        app_visible: crate::apps::app_visible(allow.meta.as_ref()),
-                        meta: allow.meta.as_ref().map(ordered),
-                        server: std::sync::Arc::from(id.as_str()),
-                        tool: tool.clone(),
-                        namespaced: std::sync::Arc::from(published),
-                        schema_hash: approved_hash(allow.schema_hash.as_deref()),
-                        description: allow.description.as_deref().map(normalise),
-                        input_raw: allow.input_schema.as_ref().map(crate::raw::Raw::of),
-                        normalized_input_raw,
-                        input_schema,
-                        output_schema: allow.output_schema.as_ref().map(ordered),
-                        ask_caller: allow.ask_caller.clone(),
-                        task_support: allow.task_support,
-                        task_ask_caller: allow.task_ask_caller.clone(),
-                        plan: PlanCell::default(),
-                    }),
-                );
-            }
-            for (name, allow) in &def.prompts_allow {
-                let key = namespaced(id, name);
-                catalogue.prompts.insert(
-                    key.clone(),
-                    PromptEntry {
-                        list_hash: 0,
-                        server: id.clone(),
-                        name: name.clone(),
-                        namespaced: key,
-                        description: allow.description.as_deref().map(normalise),
-                        template: allow.template.clone(),
-                        messages: allow.messages.clone(),
-                        ask_caller: allow.ask_caller.clone(),
-                    },
-                );
-            }
-            for (uri, allow) in &def.resources_allow {
-                let key = namespaced(id, uri);
-                catalogue.resources.insert(
-                    key.clone(),
-                    ResourceEntry {
-                        list_hash: 0,
-                        server: id.clone(),
-                        uri: uri.clone(),
-                        namespaced: key,
-                        name: Some(normalise(allow.name.as_deref().unwrap_or(uri))),
-                        description: allow.description.as_deref().map(normalise),
-                        mime_type: allow.mime_type.clone(),
-                        text: allow.text.as_deref().map(normalise),
-                        blob: allow.blob.clone(),
-                    },
-                );
-            }
-            for (template, allow) in &def.resource_templates_allow {
-                let key = namespaced(id, template);
-                catalogue.resource_templates.insert(
-                    key.clone(),
-                    ResourceTemplateEntry {
-                        list_hash: 0,
-                        server: id.clone(),
-                        uri_template: template.clone(),
-                        namespaced: key,
-                        name: Some(normalise(allow.name.as_deref().unwrap_or(template))),
-                        description: allow.description.as_deref().map(normalise),
-                        mime_type: allow.mime_type.clone(),
-                        text: allow.text.clone(),
-                    },
-                );
-            }
-        }
-        catalogue.hash_list_entries();
-        catalogue
+        crate::cold::catalogue(generation, cfg)
     }
 
     /// The generation this catalogue was built for.
@@ -478,6 +398,7 @@ impl Catalogue {
     /// EVERY GRANT A REQUEST ON THIS CATALOGUE CAN ASK, `(scope kind, name)`: each server, then each
     /// capability's published name.
     #[must_use]
+    #[cfg(test)]
     pub fn grants(&self) -> Vec<(&'static str, &str)> {
         self.grant_names().collect()
     }
@@ -528,27 +449,35 @@ impl Catalogue {
     }
 
     /// The tools this caller may see, in published-name order.
-    pub fn tools_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&ToolEntry> {
+    pub fn tools_for<'a>(
+        &'a self,
+        admit: &'a impl Fn(&str, &str) -> bool,
+    ) -> impl Iterator<Item = &'a ToolEntry> + 'a {
         self.all_tools()
-            .filter(|t| granted(admit, &t.server, &t.namespaced))
-            .collect()
+            .filter(move |t| granted(admit, &t.server, &t.namespaced))
     }
 
     /// The prompts this caller may see.
-    pub fn prompts_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&PromptEntry> {
+    pub fn prompts_for<'a>(
+        &'a self,
+        admit: &'a impl Fn(&str, &str) -> bool,
+    ) -> impl Iterator<Item = &'a PromptEntry> + 'a {
         visible(&self.prompts, admit, |p| (&p.server, &p.namespaced))
     }
 
     /// The resources this caller may see.
-    pub fn resources_for(&self, admit: &impl Fn(&str, &str) -> bool) -> Vec<&ResourceEntry> {
+    pub fn resources_for<'a>(
+        &'a self,
+        admit: &'a impl Fn(&str, &str) -> bool,
+    ) -> impl Iterator<Item = &'a ResourceEntry> + 'a {
         visible(&self.resources, admit, |r| (&r.server, &r.namespaced))
     }
 
     /// The resource templates this caller may see.
-    pub fn resource_templates_for(
-        &self,
-        admit: &impl Fn(&str, &str) -> bool,
-    ) -> Vec<&ResourceTemplateEntry> {
+    pub fn resource_templates_for<'a>(
+        &'a self,
+        admit: &'a impl Fn(&str, &str) -> bool,
+    ) -> impl Iterator<Item = &'a ResourceTemplateEntry> + 'a {
         visible(&self.resource_templates, admit, |t| {
             (&t.server, &t.namespaced)
         })
@@ -568,35 +497,36 @@ impl Catalogue {
 
     /// The resource a caller's uri names, among those its grants reach. Two reachable approvals of
     /// one uri are named, sorted by server, never picked between.
-    pub fn resource_by_uri(
-        &self,
+    pub fn resource_by_uri<'a>(
+        &'a self,
         admit: &impl Fn(&str, &str) -> bool,
         uri: &str,
-    ) -> Lookup<&ResourceEntry> {
+    ) -> Lookup<&'a ResourceEntry> {
         let found = self
             .resources
             .values()
             .filter(|r| r.uri == uri)
             .filter(|r| granted(admit, &r.server, &r.namespaced));
-        Lookup::of(found.collect(), |r| r.server.clone())
+        Lookup::of(found, |r| r.server.as_str())
     }
 
     /// The template a caller's expanded uri matches, among those its grants reach, with its
     /// bindings.
-    pub fn resource_template_for(
-        &self,
+    pub fn resource_template_for<'a>(
+        &'a self,
         admit: &impl Fn(&str, &str) -> bool,
-        uri: &str,
-    ) -> Lookup<(&ResourceTemplateEntry, BTreeMap<String, String>)> {
+        uri: &'a str,
+    ) -> Lookup<(&'a ResourceTemplateEntry, BTreeMap<&'a str, &'a str>)> {
         let found = self
             .resource_templates
             .values()
             .filter(|t| granted(admit, &t.server, &t.namespaced))
             .filter_map(|t| match_uri_template(&t.uri_template, uri).map(|b| (t, b)));
-        Lookup::of(found.collect(), |(t, _)| t.namespaced.clone())
+        Lookup::of(found, |(t, _)| t.namespaced.as_str())
     }
 
     /// `tools/list`: the caller's tools, minus any the kernel's trust verdict hides (`hidden`).
+    #[cfg(test)]
     pub fn tools_list(
         &self,
         id: &impl Serialize,
@@ -610,6 +540,7 @@ impl Catalogue {
     /// app only (`visibility: ["app"]`) is listed when `app_sees` it (its member's Apps are on and the caller
     /// declared the extension), since the host, not the model, calls it and the host keeps it from the model;
     /// to any other caller it stays unlisted. The trust book's `hidden` hides whatever it hides either way.
+    #[cfg(test)]
     pub fn tools_list_seen(
         &self,
         id: &impl Serialize,
@@ -627,6 +558,7 @@ impl Catalogue {
     }
 
     /// `prompts/list`.
+    #[cfg(test)]
     pub fn prompts_list(
         &self,
         id: &impl Serialize,
@@ -637,6 +569,7 @@ impl Catalogue {
     }
 
     /// `resources/list`.
+    #[cfg(test)]
     pub fn resources_list(
         &self,
         id: &impl Serialize,
@@ -647,6 +580,7 @@ impl Catalogue {
     }
 
     /// `resources/templates/list`: the empty list for a caller who reaches none.
+    #[cfg(test)]
     pub fn resource_templates_list(
         &self,
         id: &impl Serialize,
@@ -684,32 +618,9 @@ impl ToolEntry {
 
     /// The entry as `tools/list` writes it.
     #[must_use]
+    #[cfg(test)]
     pub fn render(&self, revision: Revision) -> Value {
         self.listed(revision).tree()
-    }
-}
-
-impl PromptEntry {
-    /// The entry as `prompts/list` writes it.
-    #[must_use]
-    pub fn render(&self) -> Value {
-        self.listed().tree()
-    }
-}
-
-impl ResourceEntry {
-    /// The entry as `resources/list` writes it.
-    #[must_use]
-    pub fn render(&self) -> Value {
-        self.listed().tree()
-    }
-}
-
-impl ResourceTemplateEntry {
-    /// The entry as `resources/templates/list` writes it.
-    #[must_use]
-    pub fn render(&self) -> Value {
-        self.listed().tree()
     }
 }
 

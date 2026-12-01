@@ -4,7 +4,7 @@
 //! What a line is before and after the one dispatch: written as one line, and lowered into the revision its
 //! carrier negotiated (C-LINE-CARRIER (a): the revision is kept across lines).
 
-use busbar_contract::json::json;
+use busbar_plugin_sdk::json::json;
 
 use super::*;
 
@@ -16,7 +16,7 @@ fn a_body_is_one_line() {
     let spread = b"{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"result\": {}\n}\n";
     let compact = one_line(spread);
     assert!(!compact.contains(&b'\n'));
-    let value: Value = busbar_contract::json::parse(&compact).expect("still JSON");
+    let value: Value = busbar_plugin_sdk::json::parse(&compact).expect("still JSON");
     assert_eq!(value["id"], 1);
     assert!(matches!(one_line(b"not json\nat all"), Cow::Borrowed(_)));
     assert!(matches!(one_line(b""), Cow::Borrowed(_)));
@@ -69,12 +69,12 @@ fn an_answer_is_lowered_into_the_carriers_revision() {
         &crate::raw::Raw::of(&json!(3)),
         true,
     );
-    let value: Value = busbar_contract::json::parse(&lowered_to).expect("JSON");
+    let value: Value = busbar_plugin_sdk::json::parse(&lowered_to).expect("JSON");
     assert!(value["result"].get("resultType").is_none());
     assert_eq!(value["result"]["content"], json!([]));
 
     let asking = br#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required"}}"#;
-    let refused: Value = busbar_contract::json::parse(&lowered(
+    let refused: Value = busbar_plugin_sdk::json::parse(&lowered(
         asking,
         Revision::R2025_11_25,
         &crate::raw::Raw::of(&json!(3)),
@@ -117,8 +117,8 @@ fn tool_content_is_lowered_for_the_negotiated_revision_on_both_transports() {
             let line = lowered(&answer, revision, &id, true);
             let (status, http) = crate::sessions::lowered(200, &answer, Some(revision));
             assert_eq!(status, 200);
-            for bytes in [line.as_ref(), http.as_slice()] {
-                let reply: Value = busbar_contract::json::parse(bytes).unwrap();
+            for bytes in [line.as_ref(), &*http] {
+                let reply: Value = busbar_plugin_sdk::json::parse(bytes).unwrap();
                 assert_eq!(reply["id"], 3);
                 if fits {
                     assert_eq!(reply["result"], result);

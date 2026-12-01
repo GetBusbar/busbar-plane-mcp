@@ -17,7 +17,7 @@ use crate::client::peer::ServerRequestVerb;
 use crate::client::peer::{answer, classify, method_not_found, refused, ServerMessage};
 use crate::raw::Raw;
 use crate::revision::Revision;
-use busbar_contract::json::Value;
+use busbar_plugin_sdk::json::Value;
 
 // ---- adapters: the only lines that name a signature ------------------------------------------
 

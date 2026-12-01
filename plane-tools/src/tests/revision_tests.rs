@@ -46,12 +46,17 @@ fn initialize_offers_the_latest_session_revision_otherwise() {
 #[test]
 fn the_version_header_is_judged_against_the_session() {
     let s = Revision::R2025_06_18;
-    assert!(!header_disagrees(s, Some("2025-06-18")));
-    assert!(header_disagrees(s, Some("2025-11-25")));
-    assert!(!header_disagrees(s, None));
+    let disagrees = |session, header| VersionHeader::of(header).disagrees(session);
+    assert!(!disagrees(s, Some("2025-06-18")));
+    assert!(disagrees(s, Some("2025-11-25")));
+    assert!(!disagrees(s, None));
+    assert!(
+        disagrees(s, Some("2099-01-01")),
+        "a spelling no revision has disagrees"
+    );
 
-    assert!(!header_disagrees(Revision::R2024_11_05, None));
-    assert!(header_disagrees(Revision::R2024_11_05, Some("2025-06-18")));
+    assert!(!disagrees(Revision::R2024_11_05, None));
+    assert!(disagrees(Revision::R2024_11_05, Some("2025-06-18")));
 }
 
 #[test]

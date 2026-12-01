@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 /// The tests keep their trees; these adapters hand the functions their bytes.
 fn classify_post(body: &Value, session: Option<&str>, at: Option<&str>) -> PostKind {
@@ -140,7 +140,7 @@ fn red_no_stateless_only_method_reaches_a_session_client() {
 }
 
 /// The fields a body implies, as rows.
-fn fields_of(body: &busbar_contract::json::Value) -> Vec<(String, String)> {
+fn fields_of(body: &busbar_plugin_sdk::json::Value) -> Vec<(String, String)> {
     let mut out = crate::client::jsonrpc::Headers::default();
     crate::codec::mirrored(&crate::codec::json(body), &mut out);
     out.into_rows()
@@ -374,30 +374,30 @@ fn a_bare_cr_in_framed_data_ends_its_data_line() {
 #[test]
 fn invalid_annotations_are_reported_instead_of_ignored() {
     for suffix in [
-        busbar_contract::json::json!(true),
-        busbar_contract::json::json!(""),
-        busbar_contract::json::json!("bad name"),
+        busbar_plugin_sdk::json::json!(true),
+        busbar_plugin_sdk::json::json!(""),
+        busbar_plugin_sdk::json::json!("bad name"),
     ] {
-        let schema = busbar_contract::json::json!({"properties":{"a":{"x-mcp-header":suffix}}});
+        let schema = busbar_plugin_sdk::json::json!({"properties":{"a":{"x-mcp-header":suffix}}});
         assert!(validate_param_annotations(Some(&schema))
             .unwrap_err()
             .contains("field-name token"));
     }
-    let duplicate = busbar_contract::json::json!({"properties":{"a":{"x-mcp-header":"One"},"b":{"x-mcp-header":"one"}}});
+    let duplicate = busbar_plugin_sdk::json::json!({"properties":{"a":{"x-mcp-header":"One"},"b":{"x-mcp-header":"one"}}});
     assert!(validate_param_annotations(Some(&duplicate))
         .unwrap_err()
         .contains("repeat"));
     let mut deep =
-        busbar_contract::json::json!({"properties":{"target":{"x-mcp-header":"Target"}}});
+        busbar_plugin_sdk::json::json!({"properties":{"target":{"x-mcp-header":"Target"}}});
     for _ in 0..MAX_PARAM_DEPTH {
-        deep = busbar_contract::json::json!({"properties":{"nested":deep}});
+        deep = busbar_plugin_sdk::json::json!({"properties":{"nested":deep}});
     }
     assert!(validate_param_annotations(Some(&deep))
         .unwrap_err()
         .contains("depth"));
-    let mut plain = busbar_contract::json::json!({"properties":{"target":{"type":"string"}}});
+    let mut plain = busbar_plugin_sdk::json::json!({"properties":{"target":{"type":"string"}}});
     for _ in 0..=MAX_PARAM_DEPTH {
-        plain = busbar_contract::json::json!({"properties":{"nested":plain}});
+        plain = busbar_plugin_sdk::json::json!({"properties":{"nested":plain}});
     }
     validate_param_annotations(Some(&plain)).expect("ordinary deep properties need no mirror");
 }

@@ -5,20 +5,20 @@
 //! trust state read back, and the hiding of quarantined tools: the old door's wanted behaviour, stated over
 //! the pure functions the `Plane` impl drives.
 
-use busbar_contract::json::JsonValueTrait as _;
-use busbar_contract::json::{json, Value};
-use busbar_plugin_abi::plane::{self, tag, TrustAns, TrustItemState};
-use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_sdk::json::JsonValueTrait as _;
+use busbar_plugin_sdk::json::{json, Value};
+use busbar_plugin_sdk::plane::{self, tag, TrustAns, TrustItemState};
+use busbar_plugin_sdk::records::{Reply, Writer};
 
 use crate::admin::{
-    contact_failure, contact_key, contact_value, digest_bytes, hides, read_contact,
-    sight_catalogue, sight_items, subject, verb_of, view, StateRead, Verb,
+    contact_failure, contact_value, digest_bytes, hides, read_contact, sight_catalogue,
+    sight_items, subject, verb_of, view, ContactKey, StateRead, Verb,
 };
 use crate::describe::id;
 use crate::trust::{observe, Items, Sighting};
 
 fn def() -> crate::tools_config::McpServerDefCfg {
-    busbar_contract::json::from_value(&json!({
+    busbar_plugin_sdk::json::from_value(&json!({
         "url": "https://fs.example/rpc",
         "pin": { "mechanism": "cert_spki", "key": "sha256/47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" },
         "tools_allow": { "read": {}, "write": {} }
@@ -194,7 +194,7 @@ fn an_empty_observed_digest_is_distinct_from_no_contact() {
 fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
     use crate::admin::{Page, Pages};
 
-    let body = busbar_contract::json::to_vec(&json!({
+    let body = busbar_plugin_sdk::json::to_vec(&json!({
         "jsonrpc": "2.0", "id": 1,
         "result": { "tools": [ { "name": "read", "description": "reads" } ] }
     }))
@@ -238,9 +238,19 @@ fn a_listing_becomes_the_observation_or_the_reason_it_is_not() {
     assert!(failed(200, duplicate).contains("repeats"));
     let paged =
         br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a"}],"nextCursor":"page-2"}}"#;
-    assert!(matches!(listing(200, paged, false), Page::More(cursor) if cursor == "page-2"));
+    let mut pages = Pages::default();
+    assert!(matches!(
+        pages.take(200, paged, false, &json!(1)),
+        Page::More
+    ));
+    assert_eq!(pages.cursor(), "page-2");
     let empty = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"nextCursor":""}}"#;
-    assert!(matches!(listing(200, empty, false), Page::More(cursor) if cursor.is_empty()));
+    let mut pages = Pages::default();
+    assert!(matches!(
+        pages.take(200, empty, false, &json!(1)),
+        Page::More
+    ));
+    assert!(pages.cursor().is_empty());
 }
 
 #[test]
@@ -275,12 +285,12 @@ fn the_views_are_the_served_engines() {
     let state = read_state(&bytes, 0).unwrap();
     let sighting = state.sighting();
     let trust: Value =
-        busbar_contract::json::parse(&view(Verb::Changes, "fs", &def(), &sighting, &state))
+        busbar_plugin_sdk::json::parse(&view(Verb::Changes, "fs", &def(), &sighting, &state))
             .unwrap();
     assert_eq!(trust["state"], "approved");
     assert_eq!(trust["observed_tools"], 1);
     assert_eq!(trust["capabilities"][0]["approved_digest"], json!(digest));
-    let health: Value = busbar_contract::json::parse(&view(
+    let health: Value = busbar_plugin_sdk::json::parse(&view(
         Verb::Health,
         "fs",
         &def(),
@@ -335,20 +345,20 @@ fn contact_hit(key: &str, value: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
-    assert_eq!(contact_key("fs"), "contact/fs");
+    assert_eq!(ContactKey("fs").to_string(), "contact/fs");
     let reason = "the upstream answered HTTP 302, a redirect";
     let record = contact_value(reason);
     assert_eq!(contact_failure(record), Some(reason));
     assert_eq!(contact_failure(b""), None, "an empty record is no failure");
 
-    let hit = contact_hit(&contact_key("fs"), &record);
-    assert_eq!(read_contact(&hit, &contact_key("fs")), Some(reason));
+    let hit = contact_hit(&ContactKey("fs").to_string(), record);
+    assert_eq!(read_contact(&hit, "fs"), Some(reason));
     assert_eq!(
-        read_contact(&hit, &contact_key("other")),
+        read_contact(&hit, "other"),
         None,
         "another server's record is not this one's"
     );
-    assert_eq!(read_contact(&[], &contact_key("fs")), None);
+    assert_eq!(read_contact(&[], "fs"), None);
 
     // The trust book saw the server once; the failure since is the latest word.
     let bytes = state_answer(
@@ -367,7 +377,7 @@ fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
         Sighting::Failed(reason.to_owned())
     );
     for verb in [Verb::Changes, Verb::Health] {
-        let body: Value = busbar_contract::json::parse(&view(
+        let body: Value = busbar_plugin_sdk::json::parse(&view(
             verb,
             "fs",
             &def(),
@@ -402,7 +412,7 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
         if let Some(next) = next {
             result["nextCursor"] = json!(next);
         }
-        busbar_contract::json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+        busbar_plugin_sdk::json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
             .unwrap()
     };
     let mut pages = Pages::default();
@@ -414,8 +424,9 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
             false,
             &json!(1)
         ),
-        Page::More("p2".to_owned())
+        Page::More
     );
+    assert_eq!(pages.cursor(), "p2");
     assert_eq!((pages.read(), pages.next_id()), (1, 2));
     assert_eq!(
         pages.take(
@@ -424,8 +435,9 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
             false,
             &json!(2)
         ),
-        Page::More("p3".to_owned())
+        Page::More
     );
+    assert_eq!(pages.cursor(), "p3");
     let Page::Done(Sighting::Seen(obs)) = pages.take(
         200,
         &page(3, json!([{"name": "c"}]), None),
@@ -484,7 +496,7 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
 
     // Past the bound: not sighted, never a part of the catalogue taken for all of it.
     let mut pages = Pages::default();
-    let mut last = Page::More(String::new());
+    let mut last = Page::More;
     for n in 1..=u64::from(MAX_LISTING_PAGES) {
         let name = format!("t{n}");
         last = pages.take(
@@ -504,8 +516,9 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
             false,
             &json!(1)
         ),
-        Page::More(cursor) if cursor.is_empty()
+        Page::More
     ));
+    assert!(pages.cursor().is_empty());
     assert!(matches!(
         pages.take(200, &page(2, json!([{"name":"b"}]), None), false, &json!(2)),
         Page::Done(Sighting::Seen(obs)) if obs.capabilities.contains_key("a") && obs.capabilities.contains_key("b")

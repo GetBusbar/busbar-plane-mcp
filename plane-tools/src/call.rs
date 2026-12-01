@@ -42,10 +42,10 @@ use crate::tool_arrival::Refusal;
 use crate::tools_config::{
     McpServerDefCfg, SamplingBoundsCfg, TaskSupport, ToolsCfg, DEFAULT_MAX_INPUT_REQUIRED_ROUNDS,
 };
-use busbar_contract::vocab;
-use busbar_plugin_abi::fail::{fact, refused};
-use busbar_plugin_abi::plane::{self, RefusalRec};
-use busbar_plugin_abi::records::{tag as generic, FactRec, Records};
+use busbar_plugin_sdk::audit_vocab as vocab;
+use busbar_plugin_sdk::fail::{fact, refused};
+use busbar_plugin_sdk::plane::{self, RefusalRec};
+use busbar_plugin_sdk::records::{tag as generic, FactRec, Records};
 
 /// The `DISTRUST_*` verdicts core's TRUST answers with, in the verdict's width.
 const DISTRUST_CHANGED: u64 = plane::DISTRUST_CHANGED as u64;
@@ -283,7 +283,7 @@ pub struct AdmittedCall {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelayedRetry {
     /// The registration that asked.
-    pub member: String,
+    pub member: std::sync::Arc<str>,
     /// The upstream round it answers.
     pub round: u32,
     /// `{inputResponses, requestState}`, the caller's answers and the upstream's state verbatim, as written.
@@ -857,8 +857,8 @@ pub fn admit_trusted<'a>(
     }
 
     if let Some(responses) = &answered {
-        let responses = busbar_contract::spans::members(responses.as_bytes(), 0);
-        let sealed = busbar_contract::spans::members(arguments.as_bytes(), 0);
+        let responses = busbar_plugin_sdk::spans::members(responses.as_bytes(), 0);
+        let sealed = busbar_plugin_sdk::spans::members(arguments.as_bytes(), 0);
         if let Some(offending) = responses.iter().flat_map(|o| &o.members).find(|m| {
             !entry
                 .ask_caller
@@ -932,8 +932,8 @@ struct Continuation<'a> {
 /// a `base` member of the same name), written once through the facade: both are objects the facade
 /// wrote, the result is one too. `None` when `extra` is not an object.
 fn merged(base: &[u8], extra: &[u8]) -> Option<Raw> {
-    let base_members = busbar_contract::spans::members(base, 0)?;
-    let extra_members = busbar_contract::spans::members(extra, 0)?;
+    let base_members = busbar_plugin_sdk::spans::members(base, 0)?;
+    let extra_members = busbar_plugin_sdk::spans::members(extra, 0)?;
     Some(Raw::of(&Merged {
         base,
         base_members: &base_members,
@@ -945,9 +945,9 @@ fn merged(base: &[u8], extra: &[u8]) -> Option<Raw> {
 /// The members of two objects as one map, the second's winning; the facade writes it in key order.
 struct Merged<'a> {
     base: &'a [u8],
-    base_members: &'a busbar_contract::spans::Object,
+    base_members: &'a busbar_plugin_sdk::spans::Object,
     extra: &'a [u8],
-    extra_members: &'a busbar_contract::spans::Object,
+    extra_members: &'a busbar_plugin_sdk::spans::Object,
 }
 
 impl Serialize for Merged<'_> {
@@ -965,8 +965,8 @@ impl Serialize for Merged<'_> {
                 let value = bytes
                     .get(member.value_start..member.value_end)
                     .ok_or_else(|| S::Error::custom("a member outside its object"))?;
-                let value: busbar_contract::json::LazyValue<'_> =
-                    busbar_contract::json::parse(value).map_err(S::Error::custom)?;
+                let value: busbar_plugin_sdk::json::LazyValue<'_> =
+                    busbar_plugin_sdk::json::parse(value).map_err(S::Error::custom)?;
                 map.serialize_entry(&member.key, &value)?;
             }
         }
@@ -1067,7 +1067,7 @@ pub fn rewritten(params: &Raw, rewrite: &[u8]) -> Option<Raw> {
     struct Reply {
         messages: Vec<Raw>,
     }
-    let reply: Reply = busbar_contract::json::parse(rewrite).ok()?;
+    let reply: Reply = busbar_plugin_sdk::json::parse(rewrite).ok()?;
     let mut arguments: Option<Raw> = None;
     for message in &reply.messages {
         let message = message.as_bytes();
@@ -1082,7 +1082,7 @@ pub fn rewritten(params: &Raw, rewrite: &[u8]) -> Option<Raw> {
         arguments = match candidate.first() {
             Some(b'{') => Some(Raw::from_written(candidate)),
             Some(b'"') => text_of(candidate)
-                .and_then(|text| busbar_contract::json::parse::<Raw>(text.as_bytes()).ok())
+                .and_then(|text| busbar_plugin_sdk::json::parse::<Raw>(text.as_bytes()).ok())
                 .filter(|parsed| parsed.as_bytes().first() == Some(&b'{')),
             _ => None,
         };
@@ -1091,12 +1091,12 @@ pub fn rewritten(params: &Raw, rewrite: &[u8]) -> Option<Raw> {
     if params.as_bytes().first() != Some(&b'{') {
         return None;
     }
-    let edit = [busbar_contract::spans::Edit::Set(
+    let edit = [busbar_plugin_sdk::spans::Edit::Set(
         "arguments",
         Cow::Borrowed(arguments.as_bytes()),
     )];
-    match busbar_contract::spans::apply_top(params.as_bytes(), &edit) {
-        Some(edited) => busbar_contract::json::parse::<Raw>(&edited).ok(),
+    match busbar_plugin_sdk::spans::apply_top(params.as_bytes(), &edit) {
+        Some(edited) => busbar_plugin_sdk::json::parse::<Raw>(&edited).ok(),
         None => Some(params.clone()),
     }
 }
@@ -1115,6 +1115,16 @@ pub struct OutboundCall {
     pub body: Vec<u8>,
 }
 
+impl crate::client::jsonrpc::Template for OutboundCall {
+    fn rows(&self) -> &[(String, String)] {
+        &self.fields
+    }
+
+    fn body(&self) -> &[u8] {
+        &self.body
+    }
+}
+
 impl OutboundCall {
     /// Rebind a locally generated HTTP operation before it enters an upstream session.
     /// Edit only the two correlation fields so application-owned bytes keep their spelling.
@@ -1125,7 +1135,7 @@ impl OutboundCall {
             .and_then(|p| field(&self.body, p.start, "_meta"))
             .and_then(|m| field(&self.body, m.start, "progressToken"))
             .filter(|s| s.of(&self.body) != b"null");
-        let replace = |body: &mut Vec<u8>, span: busbar_contract::spans::Span, bytes: &[u8]| {
+        let replace = |body: &mut Vec<u8>, span: busbar_plugin_sdk::spans::Span, bytes: &[u8]| {
             body.splice(span.start..span.end, bytes.iter().copied());
         };
         if let Some(progress) = progress {
@@ -2175,13 +2185,13 @@ fn judge_ask(
     }
     let grants = def.map(|d| d.grants).unwrap_or_default();
     let requests = member(payload.as_bytes(), "inputRequests")
-        .and_then(|requests| busbar_contract::spans::members(requests, 0).map(|o| (requests, o)))
+        .and_then(|requests| busbar_plugin_sdk::spans::members(requests, 0).map(|o| (requests, o)))
         .ok_or_else(|| AskRefusal::Malformed {
             server: server(),
             reason: Cow::Borrowed("inputRequests is not an object"),
         })?;
     let (bytes, requests) = &requests;
-    let method_of = |at: &busbar_contract::spans::Member| {
+    let method_of = |at: &busbar_plugin_sdk::spans::Member| {
         bytes
             .get(at.value_start..at.value_end)
             .and_then(|request| text_member(request, "method"))
@@ -2347,7 +2357,7 @@ pub fn judge_sampling_bounds<'a>(
         }
         if let Some(t) = params.temperature {
             let t = t.json().bytes();
-            let temperature = busbar_contract::json::parse::<f64>(t)
+            let temperature = busbar_plugin_sdk::json::parse::<f64>(t)
                 .ok()
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| malformed("temperature is not a number"))?;
@@ -2500,8 +2510,8 @@ fn completed(
 /// where it lies, then written once.
 fn result_of(body: &[u8]) -> Option<Raw> {
     match result_bytes(body) {
-        Some(result) => busbar_contract::json::parse::<Raw>(result.as_bytes()).ok(),
-        None => busbar_contract::json::parse::<Raw>(body)
+        Some(result) => busbar_plugin_sdk::json::parse::<Raw>(result.as_bytes()).ok(),
+        None => busbar_plugin_sdk::json::parse::<Raw>(body)
             .ok()
             .and_then(|whole| member(whole.as_bytes(), "result").map(Raw::from_written)),
     }
@@ -2518,14 +2528,14 @@ fn relayed(id: &Raw, body: &[u8]) -> Vec<u8> {
         // The upstream named its `result` twice: the answer is the one the facade reads (the last).
         let result = result_of(body).unwrap_or_default();
         let kind = crate::codec::json(&RESULT_TYPE_COMPLETE);
-        let edit = [busbar_contract::spans::Edit::Set(
+        let edit = [busbar_plugin_sdk::spans::Edit::Set(
             "resultType",
             Cow::Owned(kind),
         )];
-        let typed = busbar_contract::spans::apply_top(result.as_bytes(), &edit)
-            .and_then(|edited| busbar_contract::json::parse::<Raw>(&edited).ok())
+        let typed = busbar_plugin_sdk::spans::apply_top(result.as_bytes(), &edit)
+            .and_then(|edited| busbar_plugin_sdk::json::parse::<Raw>(&edited).ok())
             .unwrap_or(result);
-        return busbar_contract::jsonrpc::result_bytes(id.as_bytes(), typed.as_bytes());
+        return busbar_plugin_sdk::jsonrpc::result_bytes(id.as_bytes(), typed.as_bytes());
     };
     // The result, as `{"resultType":"complete"` ahead of the upstream's own members when it named
     // no `resultType`, else the upstream's bytes alone: written once, straight into the answer.
@@ -2560,7 +2570,7 @@ fn relayed(id: &Raw, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The contract's success envelope (`busbar_contract::jsonrpc::result_bytes`), around the id:
+/// The contract's success envelope (`busbar_plugin_sdk::jsonrpc::result_bytes`), around the id:
 /// `{"id":<id>,"jsonrpc":"2.0","result":<result>}`. A test holds [`relayed`] to the contract's
 /// writer byte for byte.
 const ENVELOPE_ID: &[u8] = b"{\"id\":";
@@ -2574,7 +2584,7 @@ const RESULT_TYPE_OPENING: &[u8] = b"{\"resultType\":\"";
 fn result_bytes(body: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(body).ok()?;
     let (mut found, mut twice) = (None, false);
-    let (_, close) = busbar_contract::spans::scan(body, 0, |m| {
+    let (_, close) = busbar_plugin_sdk::spans::scan(body, 0, |m| {
         if m.is("result") {
             twice |= found.replace(m.value()).is_some();
         }
@@ -2594,9 +2604,3 @@ fn result_bytes(body: &[u8]) -> Option<&str> {
 #[cfg(test)]
 #[path = "tests/call.rs"]
 mod tests;
-
-/// [`relayed`], for the release test.
-#[cfg(test)]
-pub(crate) fn relayed_for_test(id: &Raw, body: &[u8]) -> Vec<u8> {
-    relayed(id, body)
-}

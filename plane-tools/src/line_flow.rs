@@ -19,10 +19,10 @@
 
 use std::borrow::Cow;
 
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::records::Out;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::json::{self, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::records::Out;
 
 use crate::adapt::{self, Lowered};
 use crate::carrier::{Carriers, Live};
@@ -60,7 +60,7 @@ pub(crate) fn lowered<'a>(
     match adapt::lower_answer(body, tool_call.then_some(revision), &mut spliced) {
         Some(Lowered::Unchanged) | None => Cow::Borrowed(body),
         Some(Lowered::Spliced) => Cow::Owned(spliced),
-        Some(Lowered::Inexpressible) => Cow::Owned(busbar_contract::jsonrpc::error_bytes(
+        Some(Lowered::Inexpressible) => Cow::Owned(busbar_plugin_sdk::jsonrpc::error_bytes(
             id.as_bytes(),
             crate::codec::CODE_INTERNAL,
             "this result cannot be expressed in the revision this session negotiated",
@@ -78,7 +78,7 @@ fn line_era_reply(carriers: &Carriers, carrier: u64, message: &Value) -> Option<
             if carriers.set_revision(carrier, revision) {
                 Some(answer)
             } else {
-                Some(busbar_contract::jsonrpc::error_body(
+                Some(busbar_plugin_sdk::jsonrpc::error_body(
                     answer["id"].clone(),
                     crate::codec::CODE_INTERNAL,
                     "The line carrier table is full.",
@@ -141,9 +141,12 @@ impl Mcp {
                     // seam (lane D): the raised line as the tree the session lane still reads.
                     *message = raised.to_value();
                 }
-                Err(error) => match crate::tool_arrival::request(&written) {
-                    Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
-                        let body = busbar_contract::jsonrpc::error_bytes(
+                Err(error) => {
+                    // Notifications and malformed envelopes retain the dispatcher's normal handling.
+                    if let Ok(crate::tool_arrival::Envelope::Request { id, .. }) =
+                        crate::tool_arrival::request(&written)
+                    {
+                        let body = busbar_plugin_sdk::jsonrpc::error_bytes(
                             id.as_bytes(),
                             crate::codec::CODE_INVALID_PARAMS,
                             &crate::cold::owned!(
@@ -154,9 +157,7 @@ impl Mcp {
                         );
                         return self.line_answer(call, out, &body);
                     }
-                    // Notifications and malformed envelopes retain the dispatcher's normal handling.
-                    _ => (),
-                },
+                }
             }
         }
         call.original = Some(crate::raw::Raw::of(message));
@@ -183,12 +184,13 @@ impl Mcp {
             return crate::session::refuse_unscreened(s, out);
         }
         if s.line && s.carrier != 0 {
-            let parsed = crate::codec::wire_json::parse(body).ok();
-            let result = parsed.as_ref().and_then(|v| v.get("result"));
+            let answered = crate::codec::wire_json::valid(body)
+                && crate::codec::wire_json::at(body, "/result").is_some();
             let original = s.original.clone();
-            if let (Some(original), Some(result)) = (original, result) {
-                let held = (original, body.to_vec(), s.live_round);
-                if let Some(first) = self.carriers.liven(s.carrier, held, result, h.mono_ns()) {
+            if let (Some(original), true) = (original, answered) {
+                // The round keeps this one copy of the answer, and reads its asks and state from it.
+                let held = (original, crate::raw::Raw::from_written(body), s.live_round);
+                if let Some(first) = self.carriers.liven(s.carrier, held, h.mono_ns()) {
                     wire::emit(out, s.carrier, &first)?;
                     return s.answer(out, 200, &[]);
                 }

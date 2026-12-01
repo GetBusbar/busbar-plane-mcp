@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::{guard, public, ArgWhy};
-use busbar_contract::json::json;
+use busbar_plugin_sdk::json::json;
 
 #[test]
 fn pattern_declared_hosts_and_network_references_reach_the_destination_judge() {

@@ -84,6 +84,8 @@ REVISION="2026-07-28"
 # that contains no product knowledge by construction loses nothing by being readable, and gains a
 # gate that cannot silently stop running. The A2A workflow settled this the same way first.
 DEFAULT_BATTERY_DIR="testing/mcp-conformance"
+# mcp_harness: the official-suite evidence reader (plane-tools-plugin/examples/mcp_harness).
+source "$DEFAULT_BATTERY_DIR/scripts/harness.sh"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -179,7 +181,7 @@ official_server_roster() {
   node "$MCP_OFFICIAL_CLI" list --server --requirements "$REVISION" \
     > "$dir/required.stdout" 2> "$dir/required.stderr" \
     || die "$label: could not list server scenarios for $REVISION"
-  python3 "$DEFAULT_BATTERY_DIR/scripts/official-suite-evidence.py" list-server \
+  mcp_harness evidence list-server \
     "$dir/required.stdout" "$REVISION" --requirements "$dir/required.scenarios" "$dir/unscored.scenarios" \
     || die "$label: could not read server scenarios for $REVISION"
   [ -s "$dir/required.scenarios" ] || die "$label: the pinned suite listed no required server scenarios for $REVISION"
@@ -188,7 +190,7 @@ official_server_roster() {
 # Require every scored identity and reject any unexplained result identity.
 assert_covered() {
   local dir="$1" label="$2"
-  python3 "$DEFAULT_BATTERY_DIR/scripts/official-suite-evidence.py" cover-server \
+  mcp_harness evidence cover-server \
     "$dir" "$dir/required.scenarios" "$dir/unscored.scenarios" "$label" || exit 1
 }
 
@@ -321,7 +323,7 @@ PY
 # `subject_free_ports` exists in boot.sh. On a fixed port there is no proof that the thing answering
 # is the peer THIS leg started: a fixture left behind by a killed run, or an unrelated dev server on
 # a developer's machine, answers the readiness probe and is then judged as the reference. That is a
-# control leg reporting on somebody else's process, and if it happens to pass it licenses every
+# control leg reporting on somebody else's process, and if it happens to pass it vouches for every
 # subject verdict in the run.
 SDK_REF="cc4b41617ce3601b1290d67216ea0b194a3cd9ac"
 CONTROL_READY_TIMEOUT=240

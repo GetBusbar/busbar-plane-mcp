@@ -7,7 +7,7 @@
 //! (`wire_json::parse` edits every object); a struct is written in declaration order. Each pin states today's bytes, so a
 //! replacement that changes them fails here first.
 
-use busbar_contract::json::{json, JsonValueTrait as _, Map, Value};
+use busbar_plugin_sdk::json::{json, JsonValueTrait as _, Map, Value};
 
 use crate::ask::{AskState, ChildLeg, UpstreamLeg};
 use crate::raw::Raw;
@@ -30,7 +30,7 @@ fn full_state() -> AskState {
         issued: None,
         retained_roots: false,
         upstream: Some(UpstreamLeg {
-            member: "fs".to_string(),
+            member: "fs".into(),
             state: Some(Raw::of(&json!("s1"))),
             round: 1,
             child: Some(ChildLeg {
@@ -59,7 +59,7 @@ const FULL_STATE: &str = concat!(
 
 #[test]
 fn the_ask_state_record_is_written_as_these_bytes() {
-    let written = busbar_contract::json::to_vec(&full_state()).expect("an ask state is written");
+    let written = busbar_plugin_sdk::json::to_vec(&full_state()).expect("an ask state is written");
     assert_eq!(String::from_utf8(written).unwrap(), FULL_STATE);
 }
 
@@ -68,9 +68,9 @@ fn the_ask_state_record_is_written_as_these_bytes() {
 #[test]
 fn the_ask_state_record_reads_back_and_is_written_again_unchanged() {
     let read: AskState =
-        busbar_contract::json::parse(FULL_STATE.as_bytes()).expect("the record reads");
+        busbar_plugin_sdk::json::parse(FULL_STATE.as_bytes()).expect("the record reads");
     assert_eq!(read, full_state());
-    let again = busbar_contract::json::to_vec(&read).expect("written");
+    let again = busbar_plugin_sdk::json::to_vec(&read).expect("written");
     assert_eq!(String::from_utf8(again).unwrap(), FULL_STATE);
     // The minimal state: every optional member absent, none written as null.
     let minimal = AskState {
@@ -80,7 +80,7 @@ fn the_ask_state_record_reads_back_and_is_written_again_unchanged() {
         ..full_state()
     };
     assert_eq!(
-        String::from_utf8(busbar_contract::json::to_vec(&minimal).unwrap()).unwrap(),
+        String::from_utf8(busbar_plugin_sdk::json::to_vec(&minimal).unwrap()).unwrap(),
         r#"{"p":"alice","m":"tools/call","c":"fs_read","d":"sha256:d","g":3,"r":1,"n":"n1","i":1700000000,"t":300}"#
     );
 }
@@ -123,7 +123,7 @@ fn a_refusal_echoes_the_id_and_writes_its_data_in_key_order() {
     ));
     assert_eq!(
         refusal.body(),
-        busbar_contract::jsonrpc::error_bytes(
+        busbar_plugin_sdk::jsonrpc::error_bytes(
             br#""rA""#,
             refusal.code,
             &refusal.message,
@@ -139,8 +139,8 @@ fn a_refusal_echoes_the_id_and_writes_its_data_in_key_order() {
 fn the_session_record_is_written_as_these_bytes_and_reads_back_unchanged() {
     use crate::sessions::SessionRec;
     let mut rec = SessionRec::new(crate::revision::Revision::R2025_11_25, true);
-    rec.log = Some("debug".to_string());
-    rec.subs = vec!["file:///a".to_string()];
+    rec.log = Some("debug".into());
+    rec.subs = crate::sessions::Subs::of(&["file:///a"]);
     rec.caps = Some(Raw::of(
         &json!({"sampling": {}, "elicitation": {"form": {}}}),
     ));

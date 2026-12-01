@@ -4,8 +4,8 @@
 //! The stateless revision's envelope checks answer as the served engine does: the same order, the
 //! same codes and the same sentences.
 
-use busbar_contract::json::JsonValueMutTrait as _;
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::JsonValueMutTrait as _;
+use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 

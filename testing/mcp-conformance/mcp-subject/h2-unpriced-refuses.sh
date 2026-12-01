@@ -55,7 +55,8 @@ arm_on="$(
       -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
       "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/keys/${kid}/usage")" \
       || { echo "usage-transport-failed"; exit 0; }
-    if python3 "$here/judge-unpriced.py" "$usage_status" "$work/usage.json" "$work/busbar.log"; then
+    source "${here}/../scripts/harness.sh"
+    if mcp_harness judge-unpriced "$usage_status" "$work/usage.json" "$work/busbar.log"; then
       echo "served-usage-refused-unpriced"
     else
       echo "incorrect-unpriced-evidence"

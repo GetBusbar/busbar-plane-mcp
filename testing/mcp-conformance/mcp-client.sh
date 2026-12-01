@@ -16,7 +16,8 @@
 # (the subject's: suite, scenario, check id, text).
 set -eu
 : "${MCP_OFFICIAL_CLI:?}" "${MCP_CLIENT_COMMAND:?}" "${MCP_SDK_CLIENT_FIXTURE:?}" "${MCP_SUBJECT_BUSBAR_BIN:?}" "${MCP_CLIENT_OUT:?}"
-evidence="$(dirname "${BASH_SOURCE[0]}")/scripts/official-suite-evidence.py"
+# mcp_harness: the official-suite evidence reader (plane-tools-plugin/examples/mcp_harness).
+source "$(dirname "${BASH_SOURCE[0]}")/scripts/harness.sh"
 rm -rf "$MCP_CLIENT_OUT"
 mkdir -p "$MCP_CLIENT_OUT"
 MCP_CLIENT_OUT="$(cd "$MCP_CLIENT_OUT" && pwd)"
@@ -34,7 +35,7 @@ for suite in core backcompat; do
     rc=0
     node "$MCP_OFFICIAL_CLI" client --command "$command" --suite "$suite" --timeout 300000 \
       -o "$out" > "$out.log" 2> "$out.stderr" || rc=$?
-    if ! row="$(python3 "$evidence" summarize-client "$out" "$out.log" "$suite" "$failures")"; then
+    if ! row="$(mcp_harness evidence summarize-client "$out" "$out.log" "$suite" "$failures")"; then
       bad="$bad $suite/$leg:evidence"
     fi
     [ "$rc" -eq 0 ] || bad="$bad $suite/$leg:exit-$rc"

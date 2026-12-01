@@ -29,12 +29,9 @@ path = "src/lib.rs"
 
 [dependencies]
 # THE MIN-3 SDK (IF §15 rule 1): the one busbar crate a plugin names for its interface.
-busbar-plugin-abi = { workspace = true }
-# The pure helpers the protocol modules still read (the JSON-RPC envelope reader, the URL and host parsers,
-# the redaction digest, the section grammar, the duration reader) and the JSON facade every wire tree is
-# read and written through (`busbar_contract::json`, sonic-rs). Not the old plugin ABI: nothing under
-# `busbar_contract::abi` is named here.
-busbar-contract = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
+# The pure helpers the sdk does not carry yet: spans, the redaction digest, the URL and host parsers, the crypto seam, the section
+# grammar, the secret reference, the duration reader, vocab words.
 # The `Mcp-Name` header's `=?base64?…?=` sentinel for a name a header value cannot carry, and the base64url
 # of a random ask-state id.
 base64 = { workspace = true }
@@ -54,5 +51,3 @@ percent-encoding = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-# The safe test host and the conformance suites (IF §14, rule 1b): no unsafe, no loader.
-busbar-plugin-test = { workspace = true }

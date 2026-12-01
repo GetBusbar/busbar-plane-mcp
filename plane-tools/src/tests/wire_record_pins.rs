@@ -6,7 +6,7 @@
 
 use super::CommitWriter;
 use crate::tool_tasks::Ops as _;
-use busbar_plugin_abi::records::{
+use busbar_plugin_sdk::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
 

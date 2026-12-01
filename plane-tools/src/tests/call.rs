@@ -4,7 +4,7 @@
 //! The relayed call, pure: admission in the engine's order and words, the request the client
 //! dialect builds, and the far end's answer settled.
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::ask::tests::Plain;
@@ -226,7 +226,7 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
             Some((403, "pending")),
         ),
         (
-            Trust::Verdict(u64::from(busbar_plugin_abi::plane::DISTRUST_UNKNOWN)),
+            Trust::Verdict(u64::from(busbar_plugin_sdk::plane::DISTRUST_UNKNOWN)),
             Some((403, "not_serving")),
         ),
     ];
@@ -248,7 +248,7 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
         assert_eq!(
             asked
                 .iter()
-                .map(|(s, t)| (s.to_string(), t.clone()))
+                .map(|(s, t)| (s.to_string(), t.to_string()))
                 .collect::<Vec<_>>(),
             [("fs".to_string(), "draft".to_string())],
             "the verdict is asked once, of the called tool's registration and trust key"
@@ -441,8 +441,8 @@ fn the_hosts_verdict_decides_an_argument_url() {
     let arguments = json!({ "path": "/a", "fetch": "http://public.example/x", "peer": "https://[2001:db8::1]:8443/" });
     let mut asked = Vec::new();
     let a = go(judged(arguments.clone(), &mut |entry, dest| {
-        asked.push((entry.tool.clone(), dest.to_string()));
-        Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
+        asked.push((entry.tool.to_string(), dest.to_string()));
+        Some(u64::from(busbar_plugin_sdk::plane::DEST_ALLOWED))
     }));
     assert_eq!(
         a.arguments.to_value(),
@@ -461,9 +461,9 @@ fn the_hosts_verdict_decides_an_argument_url() {
 
     let (r, line) = refused(judged(arguments, &mut |_, dest| {
         Some(if dest == "public.example" {
-            u64::from(busbar_plugin_abi::plane::DEST_METADATA)
+            u64::from(busbar_plugin_sdk::plane::DEST_METADATA)
         } else {
-            u64::from(busbar_plugin_abi::plane::DEST_ALLOWED)
+            u64::from(busbar_plugin_sdk::plane::DEST_ALLOWED)
         })
     }));
     assert_eq!((r.status, r.code), (403, crate::codec::CODE_REFUSED));
@@ -546,7 +546,7 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
     let def = section.servers.get("fs").expect("registered");
     let o = outbound(&admitted(), "fs", def, &def.url, 0, None).expect("reachable");
     assert_eq!((o.verb, &*o.target), ("POST", "/fs"));
-    let body: Value = busbar_contract::json::parse(&o.body).expect("json");
+    let body: Value = busbar_plugin_sdk::json::parse(&o.body).expect("json");
     assert_eq!(
         body["params"]["name"],
         json!("read_file"),
@@ -562,7 +562,7 @@ fn the_request_is_the_dialect_builders_at_the_members_path() {
     let mut declaring = admitted();
     declaring.capabilities = crate::raw::Raw::of(&json!({ "roots": {}, "sampling": {} }));
     let o = outbound(&declaring, "fs", def, &def.url, 0, None).expect("reachable");
-    let body: Value = busbar_contract::json::parse(&o.body).expect("json");
+    let body: Value = busbar_plugin_sdk::json::parse(&o.body).expect("json");
     assert_eq!(
         body["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         json!({ "roots": {} }),
@@ -596,7 +596,7 @@ fn answer_of(s: Settled) -> (u32, Value, CallLine) {
     match s {
         Settled::Answer { status, body, line } => (
             status,
-            busbar_contract::json::parse(&body).expect("json"),
+            busbar_plugin_sdk::json::parse(&body).expect("json"),
             line,
         ),
         other => panic!("an answer: {other:?}"),
@@ -659,7 +659,7 @@ fn a_result_reaches_its_caller_as_the_upstream_sent_it() {
     assert_eq!(body["id"], json!(7));
     assert_eq!(
         body["result"],
-        busbar_contract::json::parse_str::<Value>(sent).expect("json"),
+        busbar_plugin_sdk::json::parse_str::<Value>(sent).expect("json"),
         "the upstream's result, unchanged"
     );
     assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
@@ -672,7 +672,7 @@ fn structured_output_breaking_the_published_schema_is_relayed_unchanged() {
     assert_eq!(status, 200);
     assert_eq!(
         body["result"],
-        busbar_contract::json::parse_str::<Value>(sent).expect("json"),
+        busbar_plugin_sdk::json::parse_str::<Value>(sent).expect("json"),
         "the upstream's result, as it came"
     );
     assert_eq!((line.outcome, line.reason.as_str()), ("dispatched", ""));
@@ -842,7 +842,7 @@ fn a_granted_roots_ask_is_relayed_to_the_caller_as_it_came() {
     match settle_far(far) {
         Settled::Relay { result, round } => {
             assert_eq!(round, 0);
-            let sent: Value = busbar_contract::json::parse_str(far).expect("json");
+            let sent: Value = busbar_plugin_sdk::json::parse_str(far).expect("json");
             assert_eq!(
                 result.to_value(),
                 sent["result"],
@@ -901,7 +901,7 @@ fn a_granted_sampling_ask_is_relayed_to_the_caller_unchanged() {
     match settle_call(&admitted(), Some(&def), 200, far.as_bytes(), false, 0) {
         Settled::Relay { result, round } => {
             assert_eq!(round, 0);
-            let sent: Value = busbar_contract::json::parse_str(far).expect("json");
+            let sent: Value = busbar_plugin_sdk::json::parse_str(far).expect("json");
             assert_eq!(
                 result.to_value(),
                 sent["result"],
@@ -1015,33 +1015,39 @@ fn a_tasks_verb_is_gated_then_names_no_task_of_this_callers() {
 #[test]
 fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
     let body = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fs_read","arguments":{"path":"/secret"},"_meta":{"k":"v"}}}"#;
-    let request = || busbar_contract::json::parse_value(body).unwrap();
+    let request = || busbar_plugin_sdk::json::parse_value(body).unwrap();
     let params = || Raw::of(&request()["params"]);
-    let args = |rewrite: busbar_contract::json::Value| {
-        rewritten(&params(), &busbar_contract::json::to_vec(&rewrite).unwrap()).map(|p| {
+    let args = |rewrite: busbar_plugin_sdk::json::Value| {
+        rewritten(
+            &params(),
+            &busbar_plugin_sdk::json::to_vec(&rewrite).unwrap(),
+        )
+        .map(|p| {
             let v = p.to_value();
-            assert_eq!(v["_meta"], busbar_contract::json::json!({ "k": "v" }));
+            assert_eq!(v["_meta"], busbar_plugin_sdk::json::json!({ "k": "v" }));
             assert_eq!(v["name"], "fs_read");
             v["arguments"].clone()
         })
     };
-    let object = busbar_contract::json::json!({ "path": "/x" });
-    assert_eq!(
-        args(busbar_contract::json::json!({ "messages": [{ "role": "user", "content": object }] })),
-        Some(object.clone())
-    );
+    let object = busbar_plugin_sdk::json::json!({ "path": "/x" });
     assert_eq!(
         args(
-            busbar_contract::json::json!({ "messages": [{ "role": "user", "content": "{\"path\":\"/x\"}" }] })
+            busbar_plugin_sdk::json::json!({ "messages": [{ "role": "user", "content": object }] })
         ),
         Some(object.clone())
     );
     assert_eq!(
-        args(busbar_contract::json::json!({ "messages": [{ "path": "/x" }] })),
+        args(
+            busbar_plugin_sdk::json::json!({ "messages": [{ "role": "user", "content": "{\"path\":\"/x\"}" }] })
+        ),
         Some(object.clone())
     );
     assert_eq!(
-        args(busbar_contract::json::json!({ "messages": [
+        args(busbar_plugin_sdk::json::json!({ "messages": [{ "path": "/x" }] })),
+        Some(object.clone())
+    );
+    assert_eq!(
+        args(busbar_plugin_sdk::json::json!({ "messages": [
             { "role": "user", "content": { "path": "/first" } },
             { "role": "user", "content": "plain words" },
             { "role": "user", "content": { "path": "/x" } },
@@ -1050,14 +1056,14 @@ fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
     );
 
     assert_eq!(
-        args(busbar_contract::json::json!({ "messages": [{ "role": "user" }] })),
+        args(busbar_plugin_sdk::json::json!({ "messages": [{ "role": "user" }] })),
         None
     );
     assert_eq!(
-        args(busbar_contract::json::json!({ "messages": [{ "role": "user", "content": "7" }] })),
+        args(busbar_plugin_sdk::json::json!({ "messages": [{ "role": "user", "content": "7" }] })),
         None
     );
-    assert_eq!(args(busbar_contract::json::json!({ "tools": [] })), None);
+    assert_eq!(args(busbar_plugin_sdk::json::json!({ "tools": [] })), None);
     assert_eq!(rewritten(&params(), b"not json"), None);
     // A call that named no `arguments` gains them, and `params` is written in key order.
     let bare = Raw::of(&json!({ "name": "fs_read" }));
@@ -1101,7 +1107,7 @@ fn an_ask_of_the_caller_and_a_task_are_audited_in_the_engines_words() {
     );
     let entry = catalogue().tool("fs_batch").expect("registered").clone();
     assert_eq!(
-        task_line(&entry, busbar_contract::vocab::REASON_TASK_CREATED).audit,
+        task_line(&entry, busbar_plugin_sdk::audit_vocab::REASON_TASK_CREATED).audit,
         Some(AuditRow::tool("fs_batch", true))
     );
     assert_eq!(
@@ -1317,7 +1323,7 @@ fn in_band_ask_replies_are_bounded_on_http_and_stdio() {
     let mut section = section();
     let catalogue = Catalogue::build(1, &section);
     let leg = crate::ask::UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: Some(Raw::of(&"upstream state")),
         round: 1,
         child: None,
@@ -1454,7 +1460,7 @@ fn asked_state(a: Admission) -> String {
     let Admission::Asked(body, _) = a else {
         panic!("busbar asks its caller: {a:?}");
     };
-    let body: Value = busbar_contract::json::parse(&body).expect("json");
+    let body: Value = busbar_plugin_sdk::json::parse(&body).expect("json");
     body["result"]["requestState"]
         .as_str()
         .expect("a sealed state")
@@ -1496,7 +1502,7 @@ fn a_two_round_exchange_goes_out_with_every_rounds_answers() {
 /// continuation. The relayed state carries busbar's own answers sealed (`a`).
 #[test]
 fn a_relayed_asks_retry_goes_out_with_busbars_own_answers_merged_again() {
-    let leg: crate::ask::UpstreamLeg = busbar_contract::json::from_value(&json!({
+    let leg: crate::ask::UpstreamLeg = busbar_plugin_sdk::json::from_value(&json!({
         "m": "fs", "s": "theirs", "r": 1, "a": { "ok": true }
     }))
     .expect("a leg reads");
@@ -1585,7 +1591,7 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
         "busbar's own answers, as written"
     );
     let leg = crate::ask::UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: None,
         round: 1,
         child: None,
@@ -1839,8 +1845,6 @@ fn a_temperature_that_is_not_a_number_is_refused_naming_that() {
     );
 }
 
-#[path = "released.rs"]
-mod released;
 #[path = "reported_calls.rs"]
 mod reported;
 
@@ -1865,7 +1869,7 @@ fn incomplete_sse_events_are_discarded_and_bare_data_is_a_field() {
 fn relayed_input_responses_are_destination_judged() {
     let mut call = admitted();
     call.relay = Some(Box::new(RelayedRetry {
-        member: call.entry.server.to_string(),
+        member: std::sync::Arc::clone(&call.entry.server),
         round: 1,
         continuation: crate::raw::Raw::of(
             &json!({"inputResponses":{"answer":"http://169.254.169.254/"}}),
@@ -1875,9 +1879,9 @@ fn relayed_input_responses_are_destination_judged() {
     let checked = judge_arguments(Admission::Go(call), &mut |_, host| {
         if host == "169.254.169.254" {
             seen = true;
-            Some(u64::from(busbar_plugin_abi::plane::DEST_METADATA))
+            Some(u64::from(busbar_plugin_sdk::plane::DEST_METADATA))
         } else {
-            Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
+            Some(u64::from(busbar_plugin_sdk::plane::DEST_ALLOWED))
         }
     });
     let (refusal, line) = refused(checked);
@@ -1889,7 +1893,7 @@ fn relayed_input_responses_are_destination_judged() {
 #[test]
 fn unknown_tool_uses_invalid_params_without_disclosing_existence() {
     let refusal = not_granted(&json!(1), "missing");
-    let body: Value = busbar_contract::json::parse(&refusal.body()).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&refusal.body()).unwrap();
     assert_eq!(body["error"]["code"], CODE_INVALID_PARAMS);
 }
 
@@ -1942,12 +1946,12 @@ fn initial_upstream_input_responses_remain_untrusted_data() {
         let section = section();
         let fs = &section.servers["fs"];
         let wire = outbound(&call, "fs", fs, &fs.url, 0, None).unwrap();
-        let body: Value = busbar_contract::json::parse(&wire.body).unwrap();
+        let body: Value = busbar_plugin_sdk::json::parse(&wire.body).unwrap();
         assert_eq!(body["params"]["inputResponses"], responses);
         assert!(body["params"].get("requestState").is_none());
         let retry = json!({"inputResponses":{"other":true},"requestState":"upstream-state"});
         let wire = outbound(&call, "fs", fs, &fs.url, 1, Some(&Raw::of(&retry))).unwrap();
-        let body: Value = busbar_contract::json::parse(&wire.body).unwrap();
+        let body: Value = busbar_plugin_sdk::json::parse(&wire.body).unwrap();
         assert_eq!(body["params"]["inputResponses"], retry["inputResponses"]);
         assert_eq!(body["params"]["requestState"], retry["requestState"]);
     }
@@ -1981,7 +1985,7 @@ fn initial_upstream_input_responses_refuse_malformed_maps_and_nested_destination
     let mut seen = false;
     let checked = judge_arguments(admission, &mut |_, host| {
         seen |= host == "169.254.169.254";
-        Some(u64::from(busbar_plugin_abi::plane::DEST_METADATA))
+        Some(u64::from(busbar_plugin_sdk::plane::DEST_METADATA))
     });
     assert!(seen);
     assert_eq!(refused(checked).0.status, 403);
@@ -2011,7 +2015,7 @@ fn invalid_initial_upstream_answer_is_reasked_without_a_completed_tool_error() {
 
 /// THE RELAYED ANSWER IS THE CONTRACT'S ENVELOPE. `relayed` writes the caller's answer in one
 /// allocation; the bytes are the ones the earlier build made (`resultType` spliced into a
-/// `String`, then `busbar_contract::jsonrpc::result_bytes`), over results with and without
+/// `String`, then `busbar_plugin_sdk::jsonrpc::result_bytes`), over results with and without
 /// `resultType`, empty and spaced objects, non-object results, escapes, odd ids and a result the
 /// span reader declines (duplicate `result`, trailing bytes).
 #[test]
@@ -2031,7 +2035,7 @@ fn a_relayed_answer_is_the_contracts_envelope_byte_for_byte() {
             }
             _ => std::borrow::Cow::Borrowed(sent),
         };
-        busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), result.as_bytes())
+        busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), result.as_bytes())
     }
     let bodies: &[&[u8]] = &[
         br#"{"jsonrpc":"2.0","id":0,"result":{"content":[{"type":"text","text":"hi"}]}}"#,
@@ -2088,7 +2092,7 @@ fn schema_plan_built_once_per_generation() {
         call.entry = std::sync::Arc::new(entry.clone());
         call.arguments = crate::raw::Raw::of(&json!({"x-a": "v", "y-b": "w"}));
         let judged = judge_arguments(Admission::Go(call), &mut |_, _| {
-            Some(u64::from(busbar_plugin_abi::plane::DEST_ALLOWED))
+            Some(u64::from(busbar_plugin_sdk::plane::DEST_ALLOWED))
         });
         assert!(matches!(judged, Admission::Go(_)), "admitted");
     };
@@ -2164,7 +2168,7 @@ fn progress_metadata_follows_the_direct_calls_revision() {
         let frame = relay.frame(&bytes, &tok(), ProgressTo::Line(1));
         assert_eq!(frame.is_some(), forwarded);
         if let Some(frame) = frame {
-            let emitted: Value = busbar_contract::json::parse(frame).expect("a progress message");
+            let emitted: Value = busbar_plugin_sdk::json::parse(frame).expect("a progress message");
             assert_eq!(emitted["params"]["_meta"], meta);
         }
     }
