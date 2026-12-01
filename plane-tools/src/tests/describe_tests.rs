@@ -5,9 +5,9 @@
 //! routes, PLUGIN-ERROR-CODES r4): what core would refuse at `add` is caught here first.
 
 use crate::describe::{id, Route, ERRORS, METHODS, ROUTES};
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
-use busbar_plugin_abi::plane;
-use busbar_plugin_abi::vocab::route1;
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
+use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::vocab::route1;
 use std::collections::BTreeSet;
 
 /// The repo's catalog, as written.
@@ -26,8 +26,8 @@ fn judged_who(class: u32, flags: u32) -> u32 {
     }
 }
 
-fn catalog() -> Vec<busbar_contract::json::Value> {
-    busbar_contract::json::parse_str(CATALOG).expect("docs/diagnostics.json is a JSON array")
+fn catalog() -> Vec<busbar_plugin_sdk::json::Value> {
+    busbar_plugin_sdk::json::parse_str(CATALOG).expect("docs/diagnostics.json is a JSON array")
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn the_data_routes_serve_the_mount_and_the_task_run_path() {
 /// (the route's class), those three records and no other, in that order. No route states an auth mask.
 #[test]
 fn every_route_is_written_by_the_sdk_in_the_one_legal_shape() {
-    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_sdk::records::Records;
     for route in ROUTES {
         let records = crate::describe::route_records(route)
             .unwrap_or_else(|fault| panic!("{}: the load rules refuse it: {fault:?}", route.path));
@@ -145,8 +145,8 @@ fn the_admin_routes_are_the_trust_verbs_and_operator_only() {
     let verbs: BTreeSet<&str> = crate::statement::ADMIN_VERBS.iter().map(|v| v.1).collect();
     assert_eq!(paths, verbs);
     // D_ADMIN_OPENAPI covers exactly those paths (plus `components`).
-    let doc: busbar_contract::json::Value =
-        busbar_contract::json::parse_str(crate::statement::ADMIN_OPENAPI).unwrap();
+    let doc: busbar_plugin_sdk::json::Value =
+        busbar_plugin_sdk::json::parse_str(crate::statement::ADMIN_OPENAPI).unwrap();
     let keys: BTreeSet<&str> = doc
         .as_object()
         .unwrap()
@@ -226,7 +226,7 @@ fn the_plane_declares_admin_and_its_tick() {
 fn every_route_states_a_record_that_fits_it() {
     use crate::describe::{KIND_SERVER, ROUTES};
     use crate::route_record::{Callers, Money, Scope};
-    use busbar_plugin_abi::plane;
+    use busbar_plugin_sdk::plane;
     for route in ROUTES {
         let admission = route.admission;
         if route.caller == plane::CALLER_HOLDER && route.flags != plane::ROUTE_ADMIN {
@@ -307,10 +307,10 @@ fn the_stored_oauth_bodies_are_the_bytes_the_facade_writes() {
         ),
         (crate::statement::forbidden_origin_body(), "invalid_origin"),
     ] {
-        let words: Words<'_> = busbar_contract::json::parse(stored).expect("a JSON object");
+        let words: Words<'_> = busbar_plugin_sdk::json::parse(stored).expect("a JSON object");
         assert_eq!(words.error, error);
         assert_eq!(
-            busbar_contract::json::to_vec(&crate::statement::OAuthError {
+            busbar_plugin_sdk::json::to_vec(&crate::statement::OAuthError {
                 error: &words.error,
                 error_description: &words.error_description,
             })
@@ -345,13 +345,13 @@ fn the_endpoint_route_alone_serves_an_empty_walk() {
     assert_eq!(plane::tag::D_ROUTE_EMPTY_WALK, 0x01BA);
 }
 
-/// THE PLANE'S UNIT SET (GENERIC UNITS): every usage class it declares is a unit, priced, limited and
-/// budgeted under its own name with no further item. The set is exactly the three classes `usage` reports,
-/// each named once and well formed, `tool_calls` among them.
+/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): the plane declares the things a settled call
+/// counts as generic `D_LEDGER` items, each named once, price-required (flags 0), `tool_calls` among them; the
+/// retired plane classes (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8) are never stated.
 #[test]
 fn the_unit_set_is_the_declared_classes_and_holds_tool_calls() {
-    use crate::describe::USAGE_CLASSES;
-    let units: Vec<&str> = USAGE_CLASSES.iter().map(|(_, class)| *class).collect();
+    use crate::describe::LEDGER_THINGS;
+    let units: Vec<&str> = LEDGER_THINGS.to_vec();
     assert_eq!(units, ["tool_calls", "bytes", "per_request"]);
     assert!(units.contains(&"tool_calls"));
     let unique: BTreeSet<&str> = units.iter().copied().collect();
@@ -364,20 +364,6 @@ fn the_unit_set_is_the_declared_classes_and_holds_tool_calls() {
             "{class}"
         );
     }
-    assert_eq!(
-        USAGE_CLASSES
-            .iter()
-            .find(|(_, c)| *c == "tool_calls")
-            .map(|(u, _)| *u),
-        Some(plane::UNIT_COUNT)
-    );
-    assert_eq!(
-        USAGE_CLASSES
-            .iter()
-            .find(|(_, c)| *c == "bytes")
-            .map(|(u, _)| *u),
-        Some(plane::UNIT_BYTES)
-    );
 }
 
 /// A refusal of a per-caller-scoped call, look or listing on a `2024-11-05`-only member is counted once on the
@@ -385,7 +371,7 @@ fn the_unit_set_is_the_declared_classes_and_holds_tool_calls() {
 /// name and nothing else.
 #[test]
 fn a_legacy_transport_scope_refusal_is_counted_once_under_the_server_name() {
-    use busbar_plugin_abi::records::{metric, tag, Records, Reply};
+    use busbar_plugin_sdk::records::{metric, tag, Records, Reply};
     let word_of =
         |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("a word"));
     let mut answer = Reply::new();

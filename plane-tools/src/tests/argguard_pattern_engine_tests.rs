@@ -3,7 +3,7 @@
 
 use super::super::{matching_key, PatternSlot, Work};
 use super::ArgWhy;
-use busbar_contract::json::{self, json};
+use busbar_plugin_sdk::json::{self, json};
 
 #[test]
 fn a_real_pattern_engine_error_is_refused_while_an_ordinary_nonmatch_is_not() {

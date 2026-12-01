@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use crate::raw::Raw;
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 use crate::tools_config::AskRoundCfg;
@@ -34,13 +34,13 @@ impl Seal for Plain {
     fn mint(&mut self, state: &AskStateRef<'_>) -> Option<String> {
         Some(format!(
             "{MARK}{}",
-            busbar_contract::json::to_string(state).ok()?
+            busbar_plugin_sdk::json::to_string(state).ok()?
         ))
     }
     fn open(&mut self, blob: &str) -> Result<AskState, Rejected> {
         // As the record seal: a state it does not hold is one refusal (unknown, spent or expired).
         let body = blob.strip_prefix(MARK).ok_or(Rejected::AlreadySpent)?;
-        busbar_contract::json::parse_str(body).map_err(|_| Rejected::AlreadySpent)
+        busbar_plugin_sdk::json::parse_str(body).map_err(|_| Rejected::AlreadySpent)
     }
     fn nonce(&mut self) -> Option<String> {
         self.next += 1;
@@ -52,11 +52,11 @@ impl Seal for Plain {
 }
 
 fn round(entries: &[(&str, &str)]) -> AskRoundCfg {
-    let mut map = busbar_contract::json::Map::new();
+    let mut map = busbar_plugin_sdk::json::Map::new();
     for (k, m) in entries {
         map.insert(k, json!({ "method": m, "params": { "message": "sure?" } }));
     }
-    busbar_contract::json::from_value(&Value::from(map)).expect("the operator's round reads")
+    busbar_plugin_sdk::json::from_value(&Value::from(map)).expect("the operator's round reads")
 }
 
 fn confirm() -> Vec<AskRoundCfg> {
@@ -154,7 +154,7 @@ fn the_exchange_asks_then_proceeds_once() {
     };
     let sealed = seal.open(&request_state).expect("the minted state opens");
     assert_eq!((round, sealed.round), (0, 0));
-    let body: Value = busbar_contract::json::parse(&input_required_result(
+    let body: Value = busbar_plugin_sdk::json::parse(&input_required_result(
         &json!(4),
         &confirm()[0],
         &caps(),
@@ -335,7 +335,7 @@ fn a_roots_answer_goes_stale_when_the_caller_moves_its_roots() {
 fn the_digest_is_the_serialisations() {
     assert_eq!(
         digest_arguments(&json!({ "b": 1, "a": 2 })),
-        busbar_contract::redacted::sha256_hex(br#"{"a":2,"b":1}"#)
+        crate::digest::sha256_hex(br#"{"a":2,"b":1}"#)
     );
 }
 
@@ -349,7 +349,7 @@ fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
         "message": "Confirm the transfer",
         "requestedSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } } },
     });
-    let rounds: Vec<AskRoundCfg> = busbar_contract::json::from_value(&json!([
+    let rounds: Vec<AskRoundCfg> = busbar_plugin_sdk::json::from_value(&json!([
         { "confirm": { "method": crate::tools_config::ASK_ELICITATION, "params": params.clone() } }
     ]))
     .expect("the operator's rounds read");
@@ -365,7 +365,7 @@ fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
     ) else {
         panic!("asks");
     };
-    let body: Value = busbar_contract::json::parse(&input_required_result(
+    let body: Value = busbar_plugin_sdk::json::parse(&input_required_result(
         &json!(1),
         &rounds[0],
         &caps(),
@@ -383,7 +383,7 @@ fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
 fn a_relayed_asks_retry_is_pinned_spent_once_and_bound_to_its_caller() {
     let mut seal = Plain::default();
     let leg = UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: Some(crate::raw::Raw::of(&json!("upstream-state"))),
         round: 1,
         child: None,
@@ -450,7 +450,7 @@ fn the_relayed_result_keeps_the_upstreams_requests_verbatim() {
         "requestState": "theirs",
     });
     let body: Value =
-        busbar_contract::json::parse(&relayed_result(&json!(7), &Raw::of(&upstream), "ours"))
+        busbar_plugin_sdk::json::parse(&relayed_result(&json!(7), &Raw::of(&upstream), "ours"))
             .expect("json");
     assert_eq!(body["id"], json!(7));
     assert_eq!(body["result"]["inputRequests"], upstream["inputRequests"]);
@@ -460,13 +460,13 @@ fn the_relayed_result_keeps_the_upstreams_requests_verbatim() {
 /// A stdio child's two requests, relayed: the keys the caller was handed, the child's own ids.
 fn child_leg() -> UpstreamLeg {
     UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: None,
         round: 1,
         child: Some(ChildLeg {
             launch: None,
             generation: 3,
-            wait: crate::raw::Raw::of(&busbar_contract::json::json!(77)),
+            wait: crate::raw::Raw::of(&busbar_plugin_sdk::json::json!(77)),
             asks: vec![
                 ("srv-1".into(), crate::raw::Raw::of(&json!("srv-1"))),
                 ("9".into(), crate::raw::Raw::of(&json!(9))),
@@ -585,9 +585,7 @@ fn the_streamed_digest_is_the_digest_of_the_whole_serialisation() {
     for v in &values {
         assert_eq!(
             digest_arguments(v),
-            busbar_contract::redacted::sha256_hex(
-                &busbar_contract::json::to_vec(v).unwrap_or_default()
-            ),
+            crate::digest::sha256_hex(&busbar_plugin_sdk::json::to_vec(v).unwrap_or_default()),
             "{v}"
         );
     }
@@ -600,7 +598,7 @@ fn a_minted_state_is_the_stored_records_bytes() {
     let mut seal = Plain::default();
     // An HTTP member's leg: a native child leg is never minted (7ad5c472).
     let leg = UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: Some(Raw::of(&json!("upstream-state"))),
         round: 1,
         child: None,
@@ -608,8 +606,8 @@ fn a_minted_state_is_the_stored_records_bytes() {
     };
     let blob = relay_state(bind("k"), "d", leg, &mut seal).expect("sealed");
     let written = blob.strip_prefix(MARK).expect("marked");
-    let state: AskState = busbar_contract::json::parse_str(written).expect("a record");
-    assert_eq!(busbar_contract::json::to_string(&state).unwrap(), written);
+    let state: AskState = busbar_plugin_sdk::json::parse_str(written).expect("a record");
+    assert_eq!(busbar_plugin_sdk::json::to_string(&state).unwrap(), written);
     assert_eq!((state.principal.as_str(), state.round), ("k", 0));
 
     let mut seal = Plain::default();
@@ -628,10 +626,10 @@ fn a_minted_state_is_the_stored_records_bytes() {
         panic!("asks");
     };
     let written = request_state.strip_prefix(MARK).expect("marked");
-    let state: AskState = busbar_contract::json::parse_str(written).expect("a record");
+    let state: AskState = busbar_plugin_sdk::json::parse_str(written).expect("a record");
     assert_eq!(state.roots_epoch, None);
     assert_eq!(state.issued, Some(vec!["a".to_owned()]));
-    assert_eq!(busbar_contract::json::to_string(&state).unwrap(), written);
+    assert_eq!(busbar_plugin_sdk::json::to_string(&state).unwrap(), written);
 }
 
 #[test]
@@ -739,7 +737,7 @@ fn relays_keep_the_epoch_of_the_accepted_operator_roots() {
         ..bind("k")
     };
     let leg = UpstreamLeg {
-        member: "fs".to_owned(),
+        member: "fs".into(),
         state: None,
         round: 1,
         child: None,

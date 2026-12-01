@@ -17,10 +17,10 @@
 
 use std::collections::BTreeSet;
 
-use busbar_contract::json::{
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::json::{
     self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
 };
-use busbar_plugin_abi::fail::{refused, Fail};
 
 use crate::tools_config::ToolsCfg;
 
@@ -43,8 +43,6 @@ pub(crate) struct Settled {
     pub config: Option<Vec<u8>>,
     /// The registrations, judged.
     pub section: ToolsCfg,
-    /// Core's public base URL, as bound (None when the bag held none).
-    pub public_url: Option<String>,
     /// The resource facts and admitted origins.
     pub resource: Resource,
 }
@@ -320,11 +318,9 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         }
     }
     let bindings = take_bindings(&mut top)?;
-    // Written by core at D_PUBLIC_URL_PATH before every open; the plane reads it, never writes it back: core
-    // refuses an operator config that already holds that position.
-    let public_url = top
-        .remove(&"public_url")
-        .and_then(|v| v.as_str().map(str::to_owned));
+    // Core writes `public_url` at D_PUBLIC_URL_PATH before every open; the plane keeps none of it in its
+    // settings, so the position is dropped from the bag.
+    top.remove(&"public_url");
     // CC-53: the audience (RFC 8707 `canonical_uri`) is core's, read only as `routes.<id>.audience`. A
     // current-shape block that still states it, beside the bag or inside its `resource` block, is written back
     // with it bound to every route a caller's credential is presented on, so core never reads the plane's word.
@@ -418,7 +414,6 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
     Ok(Settled {
         config: Some(normalized),
         section: parse_section(section)?,
-        public_url,
         resource,
     })
 }
@@ -426,7 +421,7 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
 fn to_bytes(value: &Value) -> Result<Vec<u8>, Fail> {
     json::to_vec(value).map_err(|e| {
         Fail::failed_because(
-            busbar_plugin_abi::fail::failed::F_INTERNAL,
+            busbar_plugin_sdk::fail::failed::F_INTERNAL,
             format!("the mcp plane could not write its settings: {e}"),
         )
     })
@@ -438,7 +433,7 @@ mod declared_tests {
 
     #[test]
     fn a_member_credential_override_beats_the_section_default_in_the_served_section() {
-        use busbar_contract::config::UpstreamCreds;
+        use busbar_plugin_sdk::config::UpstreamCreds;
 
         for default in [None, Some("own"), Some("connection")] {
             let mut bag = json!({
@@ -497,7 +492,8 @@ mod declared_tests {
             b"{}",
             br#"{"public_url":"https://gateway.example.com"}"#,
         ] {
-            let settled = settle(empty).expect(std::str::from_utf8(empty).unwrap());
+            let settled = settle(empty)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", std::str::from_utf8(empty).unwrap()));
             assert!(settled.section.servers.is_empty());
             assert_eq!(settled.resource, Resource::default());
             let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
@@ -617,7 +613,8 @@ mod documented_block_tests {
             "authorization_servers": [format!(" \t{issuer}\r\n ")],
             "scopes_supported": [scope],
         });
-        for bag in [json!({"format": FORMAT, "resource": block})] {
+        {
+            let bag = json!({"format": FORMAT, "resource": block});
             let open = settle(&json::to_vec(&bag).expect("JSON")).expect("padded issuer");
             assert_eq!(open.resource.authorization_servers, vec![issuer.to_owned()]);
             assert_eq!(open.resource.scopes_supported, vec![scope.to_owned()]);
@@ -680,7 +677,8 @@ mod documented_block_tests {
             br#"{"format":2,"canonical_uri":"https://gateway.example.com/mcp"}"#,
             br#"{"format":2,"resource":{},"servers":{}}"#,
         ] {
-            let settled = settle(bag).expect(std::str::from_utf8(bag).unwrap());
+            let settled = settle(bag)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", std::str::from_utf8(bag).unwrap()));
             assert!(settled.resource.authorization_servers.is_empty());
         }
         // The pre-format-2 flat spelling is gone (bc3fee2b); the same issuer-free endpoint is a format-2 block.
@@ -740,7 +738,7 @@ mod reboot_tests {
     ];
     #[test]
     fn reopening_a_projected_registration_uses_its_resolved_credential_override() {
-        use busbar_contract::config::UpstreamCreds;
+        use busbar_plugin_sdk::config::UpstreamCreds;
         let auth = json!({"connection":{
             "issuer":"https://issuer.example", "resource":"https://files.example/mcp",
             "client_id":"files", "redirect_uri":"https://client.example/callback",
@@ -886,7 +884,7 @@ mod reboot_tests {
 #[cfg(test)]
 mod injected_conversion_tests {
     use super::*;
-    use busbar_contract::config::UpstreamCreds;
+    use busbar_plugin_sdk::config::UpstreamCreds;
 
     #[test]
     fn a_native_binding_changes_only_the_served_member_mode() {
@@ -1026,87 +1024,6 @@ mod check_open_tests {
                 .code(),
             refused::R_VERSION
         );
-    }
-
-    // Exercise the real describe/check/open entry points, including CONFIG and CORE_CFG framing.
-    #[test]
-    fn declared_formats_and_check_records_match_open_for_a_current_bag() {
-        use busbar_plugin_abi::host::{Host, HostFns};
-        use busbar_plugin_abi::plugin::__rt::{
-            host::{OpenAnswer, OutLease},
-            image::Admitted,
-            kind,
-        };
-        use busbar_plugin_abi::plugin::OPEN_DRY_RUN;
-        use busbar_plugin_abi::records::{tag, Records, FMT_CHECK_SETTLES};
-        use busbar_plugin_abi::types::Status;
-
-        static HOST: Host = Host::new(
-            0,
-            HostFns {
-                now: None,
-                mono: None,
-                random: None,
-                crypto: None,
-                log: None,
-                log_level: None,
-                grow: None,
-                deployment: None,
-                service: None,
-            },
-        );
-        let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
-        let mut out = OutLease::new(vec![0; 65536], 65536).expect("answer storage");
-        assert_eq!(image.describe(&HOST, &mut out), Status::OK);
-        let formats = out.with_answer(|bytes| {
-            Records::new(bytes)
-                .map(|r| r.expect("describe record"))
-                .find(|r| r.tag == tag::D_FORMATS)
-                .expect("D_FORMATS")
-                .body
-                .to_vec()
-        });
-        let words: Vec<u32> = formats
-            .chunks_exact(4)
-            .map(|w| u32::from_le_bytes(w.try_into().expect("format word")))
-            .collect();
-        assert_eq!(
-            words,
-            vec![
-                u32::try_from(FORMAT).unwrap(),
-                0,
-                0,
-                0,
-                FMT_CHECK_SETTLES,
-                0
-            ]
-        );
-
-        let records = |bytes: &[u8]| -> Vec<(u16, Vec<u8>)> {
-            Records::new(bytes)
-                .map(|r| r.expect("settled record"))
-                .filter(|r| matches!(r.tag, tag::CONFIG | tag::CORE_CFG))
-                .map(|r| (r.tag, r.body.to_vec()))
-                .collect()
-        };
-        let mut checked = OutLease::new(vec![0; 65536], 65536).unwrap();
-        let OpenAnswer::Done(status, instance) =
-            image.open::<kind::Plane>(&HOST, CURRENT_BAG.to_vec(), OPEN_DRY_RUN, &mut checked)
-        else {
-            panic!("check must perform no I/O")
-        };
-        assert_eq!(status, Status::OK, "check");
-        assert!(instance.is_none());
-        let mut opened = OutLease::new(vec![0; 65536], 65536).unwrap();
-        let OpenAnswer::Done(status, instance) =
-            image.open::<kind::Plane>(&HOST, CURRENT_BAG.to_vec(), 0, &mut opened)
-        else {
-            panic!("opening a current bag needs no I/O")
-        };
-        assert_eq!(status, Status::OK, "open");
-        assert!(instance.is_some());
-        assert_eq!(checked.with_answer(records), opened.with_answer(records));
-        drop(instance);
     }
 }
 

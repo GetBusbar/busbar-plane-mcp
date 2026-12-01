@@ -8,8 +8,8 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
 use serde::Serialize;
 
 use super::*;
@@ -24,7 +24,7 @@ trait Tree {
 
 impl<T: Serialize> Tree for T {
     fn tree(&self) -> Value {
-        busbar_contract::json::parse_value(&crate::codec::json(self)).expect("written JSON")
+        busbar_plugin_sdk::json::parse_value(&crate::codec::json(self)).expect("written JSON")
     }
 }
 
@@ -57,7 +57,7 @@ fn completed(result: Value) -> End {
     End::Completed(raw(result))
 }
 
-fn run_digest(params: &Value) -> String {
+fn run_digest(params: &Value) -> RunDigest {
     super::run_digest(&raw(params.clone()))
 }
 
@@ -114,7 +114,7 @@ impl Ops for Recorder {
     ) -> Result<(), Fail> {
         self.0.push(Op::Put(
             key.to_string(),
-            busbar_contract::json::to_vec(value).expect("JSON"),
+            busbar_plugin_sdk::json::to_vec(value).expect("JSON"),
             ttl_s,
         ));
         Ok(())
@@ -294,7 +294,7 @@ fn elicitation(key: &str) -> CallerAsk {
 
 fn operator_binding() -> Arc<OperatorBinding> {
     Arc::new(OperatorBinding {
-        contract_digest: busbar_contract::redacted::sha256_hex(b"test contract"),
+        contract_digest: crate::digest::sha256_hex(b"test contract"),
         server: "fs".to_owned(),
         tool: "read".to_owned(),
     })
@@ -304,7 +304,7 @@ fn operator_binding() -> Arc<OperatorBinding> {
 fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
     let doc = Park::asks(
         0,
-        asks,
+        &asks,
         raw(json!({ "name": "fs_read" })),
         operator_binding(),
     );
@@ -438,7 +438,7 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
     assert_eq!(task.detailed().tree()["status"], "input_required");
 
     let answered: Map =
-        busbar_contract::json::from_value(&json!({ "first": { "action": "accept" } }))
+        busbar_plugin_sdk::json::from_value(&json!({ "first": { "action": "accept" } }))
             .expect("map");
     let Planned::Commit { ops, next } = plan_update(&task, &answered, T0 + 2) else {
         panic!("an answer to a held ask commits");
@@ -458,8 +458,9 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
         "an unanswered key MUST remain"
     );
 
-    let rest: Map = busbar_contract::json::from_value(&json!({ "second": { "action": "accept" } }))
-        .expect("map");
+    let rest: Map =
+        busbar_plugin_sdk::json::from_value(&json!({ "second": { "action": "accept" } }))
+            .expect("map");
     let Planned::Commit { ops, next } = plan_update(&task, &rest, T0 + 3) else {
         panic!("the last answer commits");
     };
@@ -485,7 +486,7 @@ fn two_updates_that_both_complete_a_park_resume_the_task_once() {
     let mut store = Store::default();
     let task = started(&mut store, true);
     let task = park(&mut store, &task, vec![elicitation("only")]);
-    let answer: Map = busbar_contract::json::from_value(&json!({ "only": 1 })).expect("map");
+    let answer: Map = busbar_plugin_sdk::json::from_value(&json!({ "only": 1 })).expect("map");
     let a = plan_update(&task, &answer, T0 + 2);
     let b = plan_update(&task, &answer, T0 + 2);
     let (Planned::Commit { ops: a, .. }, Planned::Commit { ops: b, .. }) = (a, b) else {
@@ -504,7 +505,7 @@ fn two_updates_that_both_complete_a_park_resume_the_task_once() {
 fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
     let mut store = Store::default();
     let working = started(&mut store, true);
-    let any: Map = busbar_contract::json::from_value(&json!({ "a": 1 })).expect("map");
+    let any: Map = busbar_plugin_sdk::json::from_value(&json!({ "a": 1 })).expect("map");
     assert_eq!(plan_update(&working, &any, T0 + 1), Planned::Ack);
     let parked = park(&mut store, &working, vec![elicitation("held")]);
     assert_eq!(
@@ -512,7 +513,7 @@ fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
         Planned::Ack,
         "keys the task is not waiting on are IGNORED rather than refused"
     );
-    let held: Map = busbar_contract::json::from_value(&json!({ "held": 1 })).expect("map");
+    let held: Map = busbar_plugin_sdk::json::from_value(&json!({ "held": 1 })).expect("map");
     let Planned::Commit { ops, .. } = plan_update(&parked, &held, T0 + 2) else {
         panic!("the answer resumes the parked task");
     };
@@ -532,7 +533,7 @@ fn an_oversized_legacy_operator_park_can_be_read_and_cancelled() {
         .map(|i| elicitation(&format!("k{i}")))
         .collect();
     let task = park(&mut store, &task, asks);
-    let answer = busbar_contract::json::from_value(&json!({"k0":1})).expect("an answer map");
+    let answer = busbar_plugin_sdk::json::from_value(&json!({"k0":1})).expect("an answer map");
     assert_eq!(plan_update(&task, &answer, T0 + 2), Planned::Unanswerable);
     assert_eq!(task.open_asks().count(), MAX_TASK_ANSWERS + 1);
     store
@@ -568,12 +569,12 @@ fn the_largest_update_fits_one_commit() {
     let Planned::Commit { ops, .. } = plan_update(&task, &all, T0 + 2) else {
         panic!("a full set of answers commits");
     };
-    assert!(ops.len() <= busbar_plugin_abi::records::commit::MAX_OPS as usize);
+    assert!(ops.len() <= busbar_plugin_sdk::records::commit::MAX_OPS as usize);
     store
         .records
         .insert(answer_key(ID, false, "k0"), answer_record("k0", &0));
     let partial = store.read(ID).expect("a park at the retained-key limit");
-    let repeated = busbar_contract::json::from_value(&json!({"k0":"again"})).expect("a map");
+    let repeated = busbar_plugin_sdk::json::from_value(&json!({"k0":"again"})).expect("a map");
     assert_eq!(plan_update(&partial, &repeated, T0 + 2), Planned::Ack);
     assert_eq!(partial.answers().get(&"k0"), Some(json!(0)));
 }
@@ -588,18 +589,13 @@ fn versioned_operator_parks_preserve_opaque_configured_parameters() {
                 params: Some(params.clone()),
             },
         );
-        let park = Park::asks(
-            0,
-            vec![ask],
-            raw(json!({"name":"read"})),
-            operator_binding(),
-        );
+        let park = Park::asks(0, &[ask], raw(json!({"name":"read"})), operator_binding());
         let local = Task::new(
-            ID,
+            TaskId::new(ID).expect("well formed"),
             State::new_active(T0, [3; 16]),
             Meta {
                 created_ms: T0,
-                digest: "test".into(),
+                digest: RunDigest::new("test").expect("a digest"),
             },
         );
         let bundle = ParkBundle::encode(&park, None).expect("configured operator document");
@@ -622,16 +618,16 @@ fn versioned_operator_parks_preserve_opaque_configured_parameters() {
 fn versioned_progress_advances_at_equal_wall_time_and_stops_at_the_last_generation() {
     let state = State::new_active(T0, [7; 16]);
     let local = Task::new(
-        ID,
+        TaskId::new(ID).expect("well formed"),
         state,
         Meta {
             created_ms: T0,
-            digest: "test".into(),
+            digest: RunDigest::new("test").expect("a digest"),
         },
     );
     let park = Park::asks(
         0,
-        vec![
+        &[
             elicitation("first"),
             elicitation("second"),
             elicitation("third"),
@@ -724,7 +720,7 @@ fn versioned_task_roots_follow_the_issued_round_and_atomic_claim() {
     );
     let mut park = Park::asks(
         0,
-        vec![elicitation("label"), question],
+        &[elicitation("label"), question],
         raw(json!({"name":"read","arguments":{"label":"original","ordinary":true}})),
         operator_binding(),
     );
@@ -734,11 +730,11 @@ fn versioned_task_roots_follow_the_issued_round_and_atomic_claim() {
         issued_epoch: Some(epoch.epoch),
     });
     let task = Task::new(
-        ID,
+        TaskId::new(ID).expect("well formed"),
         State::new_active(T0, [3; 16]),
         Meta {
             created_ms: T0,
-            digest: "test".into(),
+            digest: RunDigest::new("test").expect("a digest"),
         },
     );
     let bundle = ParkBundle::encode(&park, None).unwrap();
@@ -811,11 +807,11 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
     let permit = RelayPermit::from_ask(ask.as_bytes()).unwrap();
     let bundle = ParkBundle::encode(&park, Some(permit)).unwrap();
     let task = Task::new(
-        ID,
+        TaskId::new(ID).expect("well formed"),
         State::new_active(T0, [5; 16]),
         Meta {
             created_ms: T0,
-            digest: "test".into(),
+            digest: RunDigest::new("test").expect("a digest"),
         },
     );
     let next = task.parked(T0, park, bundle).unwrap();
@@ -917,7 +913,7 @@ fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
         assert!(!obj.contains_key(&legacy), "the v1 `{legacy}` key is gone");
     }
     let envelope: Value =
-        busbar_contract::json::parse(&task_result(&json!(4), created)).expect("JSON");
+        busbar_plugin_sdk::json::parse(&task_result(&json!(4), created)).expect("JSON");
     assert_eq!(envelope["id"], 4);
     assert_eq!(envelope["result"]["resultType"], "task");
     assert_eq!(envelope["result"]["status"], "working");
@@ -1023,7 +1019,7 @@ fn a_result_is_written_in_ordered_chunks_and_read_back_whole() {
 
 #[test]
 fn a_maximum_terminal_document_fits_one_commit() {
-    use busbar_plugin_abi::records::{commit, tag as generic, RecPutRec, Records};
+    use busbar_plugin_sdk::records::{commit, tag as generic, RecPutRec, Records};
 
     let mut store = Store::default();
     let working = started(&mut store, true);
@@ -1087,7 +1083,7 @@ fn a_late_completion_or_cancellation_retains_metadata_for_the_full_terminal_ttl(
         let parked = store.read(ID).expect("parked near metadata expiry");
         let ops = if status == Status::Completed {
             let responses: Map =
-                busbar_contract::json::from_value(&json!({"confirm": 1})).expect("answers");
+                busbar_plugin_sdk::json::from_value(&json!({"confirm": 1})).expect("answers");
             let Planned::Commit { ops, .. } = plan_update(&parked, &responses, terminal_at) else {
                 panic!("the answer resumes the task");
             };
@@ -1155,7 +1151,9 @@ fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration
         0
     );
     let declared: Vec<Vec<CallerAsk>> =
-        task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({ "elicitation": {} }))).collect();
+        task_ask_rounds(&rounds, &crate::raw::Raw::of(&json!({ "elicitation": {} })))
+            .map(|round| round.map(PendingAsk::into_caller_ask).collect())
+            .collect();
     assert_eq!(declared.len(), 1);
     assert_eq!(declared[0][0].key(), "confirm");
 
@@ -1196,7 +1194,7 @@ fn relay_requests() -> Value {
 fn a_legacy_park_with_trailing_chunks_cannot_supply_a_continuation() {
     let short = Park::asks(
         1,
-        vec![elicitation("b")],
+        &[elicitation("b")],
         raw(json!({"name":"fs_x"})),
         operator_binding(),
     );
@@ -1262,7 +1260,9 @@ fn stored_operator_requests_keep_their_opaque_required_params() {
     ] {
         doc["requests"][0][1]["params"] = params.clone();
         let park = Park::read(&crate::codec::json(&doc)).expect("opaque operator params");
-        assert_eq!(park.requests[0].1.tree()["params"], params);
+        let (_, ask) = park.requests.iter().next().expect("one ask");
+        let ask: Value = busbar_plugin_sdk::json::parse(ask).expect("an ask");
+        assert_eq!(ask["params"], params);
     }
 }
 
@@ -1271,12 +1271,7 @@ fn stored_operator_requests_keep_their_opaque_required_params() {
 fn a_park_is_read_only_at_its_own_generation() {
     let mut store = Store::default();
     let task = started(&mut store, true);
-    let stale = Park::asks(
-        0,
-        vec![elicitation("old")],
-        raw(json!({})),
-        operator_binding(),
-    );
+    let stale = Park::asks(0, &[elicitation("old")], raw(json!({})), operator_binding());
     store.put_all(stale.records(ID, 7).expect("kept"));
     let task = park(&mut store, &task, vec![elicitation("now")]);
     let remaining = task.remaining();
@@ -1322,7 +1317,7 @@ fn a_start_claims_its_id_once() {
     let mut store = Store::default();
     let meta = Meta {
         created_ms: T0,
-        digest: String::new(),
+        digest: RunDigest::default(),
     };
     assert!(store.commit(&start_ops(ID, &State::working(1, T0), &meta, true)));
     assert!(!store.commit(&start_ops(ID, &State::working(1, T0), &meta, true)));
@@ -1349,7 +1344,7 @@ fn another_callers_scope_holds_no_such_task() {
 fn only_versioned_active_headers_and_marked_terminal_layouts_are_read() {
     let meta = Meta {
         created_ms: T0,
-        digest: "d".to_owned(),
+        digest: RunDigest::new("d").expect("a digest"),
     }
     .bytes();
     let header = |state: &[u8]| Task::from_header(ID, state.to_vec(), meta.clone());

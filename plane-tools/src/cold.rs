@@ -7,7 +7,7 @@
 //! `#[cold]`, none loops, and none sweeps request data. The hot path calls in, and the allocation (a message,
 //! a JSON tree) is paid on the path that is already leaving the fast lane.
 
-use busbar_contract::json::{self, Map, Value};
+use busbar_plugin_sdk::json::{self, Map, Value};
 use serde::Serialize;
 use std::fmt;
 
@@ -140,4 +140,168 @@ pub(crate) fn channel_initialize(
 #[inline(never)]
 pub(crate) fn channel_initialized(method: &str) -> Value {
     object2("jsonrpc", string("2.0"), "method", string(method))
+}
+
+/// BUILD one generation's catalogue from the section it was published over: run once per configuration
+/// generation (when the section is dealt), never per request. It walks the configuration's entries, not a
+/// request's data.
+#[cold]
+#[inline(never)]
+pub(crate) fn catalogue(
+    generation: u64,
+    cfg: &crate::tools_config::ToolsCfg,
+) -> crate::catalogue::Catalogue {
+    use crate::catalogue::{
+        Catalogue, PlanCell, PromptEntry, ResourceEntry, ResourceTemplateEntry, ToolEntry,
+    };
+    use crate::sanitize::normalise;
+    use crate::tools_config::namespaced;
+    use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+    use std::collections::BTreeMap;
+    let mut catalogue = Catalogue {
+        generation,
+        servers: cfg.servers.keys().cloned().collect(),
+        tools: BTreeMap::new(),
+        prompts: BTreeMap::new(),
+        resources: BTreeMap::new(),
+        resource_templates: BTreeMap::new(),
+    };
+    for (id, def) in &cfg.servers {
+        for (tool, allow) in &def.tools_allow {
+            let published = allow
+                .publish_as
+                .clone()
+                .unwrap_or_else(|| namespaced(id, tool));
+            // Approval hashes use the configured definition. Only the published and guarded
+            // schema gains the object type implicit in MCP tool arguments.
+            let mut input_schema = allow.input_schema.as_ref().map(ordered);
+            let normalized_input_raw = input_schema.as_mut().and_then(|schema| {
+                if schema.get("type").is_some() {
+                    return None;
+                }
+                schema.as_object_mut()?.insert("type", "object");
+                Some(crate::raw::Raw::of(schema))
+            });
+            catalogue.tools.insert(
+                published.clone(),
+                std::sync::Arc::new(ToolEntry {
+                    list_hash: 0,
+                    listed_ui: if def.apps.enabled {
+                        crate::apps::tool_meta(
+                            allow.meta.as_ref(),
+                            def.apps.allow_legacy_resource_meta,
+                        )
+                        .and_then(|ui| {
+                            ui.map(|ui| {
+                                busbar_plugin_sdk::json::parse_value(ui.as_bytes())
+                                    .map_err(|_| crate::cold::text("Invalid Apps tool metadata"))
+                            })
+                            .transpose()
+                        })
+                    } else {
+                        Ok(None)
+                    },
+                    model_visible: crate::apps::model_visible(allow.meta.as_ref(), true),
+                    app_visible: crate::apps::app_visible(allow.meta.as_ref()),
+                    meta: allow.meta.as_ref().map(ordered),
+                    server: std::sync::Arc::from(id.as_str()),
+                    tool: std::sync::Arc::from(tool.as_str()),
+                    namespaced: std::sync::Arc::from(published),
+                    schema_hash: approved_hash(allow.schema_hash.as_deref()),
+                    description: allow.description.as_deref().map(normalise),
+                    input_raw: allow.input_schema.as_ref().map(crate::raw::Raw::of),
+                    normalized_input_raw,
+                    input_schema,
+                    output_schema: allow.output_schema.as_ref().map(ordered),
+                    ask_caller: allow.ask_caller.clone(),
+                    task_support: allow.task_support,
+                    task_ask_caller: allow.task_ask_caller.clone(),
+                    plan: PlanCell::default(),
+                }),
+            );
+        }
+        for (name, allow) in &def.prompts_allow {
+            let key = namespaced(id, name);
+            catalogue.prompts.insert(
+                key.clone(),
+                PromptEntry {
+                    list_hash: 0,
+                    server: id.clone(),
+                    name: name.clone(),
+                    namespaced: key,
+                    description: allow.description.as_deref().map(normalise),
+                    template: allow.template.clone(),
+                    messages: allow.messages.clone(),
+                    ask_caller: allow.ask_caller.clone(),
+                },
+            );
+        }
+        for (uri, allow) in &def.resources_allow {
+            let key = namespaced(id, uri);
+            catalogue.resources.insert(
+                key.clone(),
+                ResourceEntry {
+                    list_hash: 0,
+                    server: id.clone(),
+                    uri: uri.clone(),
+                    namespaced: key,
+                    name: Some(normalise(allow.name.as_deref().unwrap_or(uri))),
+                    description: allow.description.as_deref().map(normalise),
+                    mime_type: allow.mime_type.clone(),
+                    text: allow.text.as_deref().map(normalise),
+                    blob: allow.blob.clone(),
+                },
+            );
+        }
+        for (template, allow) in &def.resource_templates_allow {
+            let key = namespaced(id, template);
+            catalogue.resource_templates.insert(
+                key.clone(),
+                ResourceTemplateEntry {
+                    list_hash: 0,
+                    server: id.clone(),
+                    uri_template: template.clone(),
+                    namespaced: key,
+                    name: Some(normalise(allow.name.as_deref().unwrap_or(template))),
+                    description: allow.description.as_deref().map(normalise),
+                    mime_type: allow.mime_type.clone(),
+                    text: allow.text.clone(),
+                },
+            );
+        }
+    }
+    catalogue.hash_list_entries();
+    catalogue
+}
+
+/// Materialize the facade's ordered maps once per generation. Otherwise its serializer
+/// sorts the keys of each borrowed DOM object into a temporary vector on every listing.
+#[cold]
+#[inline(never)]
+fn ordered(value: &Value) -> Value {
+    use busbar_plugin_sdk::json::JsonValueMutTrait as _;
+    #[inline(never)]
+    fn prepare(value: &mut Value) {
+        if let Some(map) = value.as_object_mut() {
+            for (_, child) in map.iter_mut() {
+                prepare(child);
+            }
+        } else if let Some(array) = value.as_array_mut() {
+            for child in array.iter_mut() {
+                prepare(child);
+            }
+        }
+    }
+    let mut value = value.clone();
+    prepare(&mut value);
+    value
+}
+
+/// A blank hash is no hash.
+#[cold]
+#[inline(never)]
+fn approved_hash(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
 }

@@ -11,7 +11,7 @@
 //!    is admitted (`call::admit_trusted`). A completed ask is redeemed once (`COMMIT` on the record), every
 //!    destination the argument guard extracts is judged (`JUDGE`), and only then `FORWARD` names the member.
 //! 3. `upstream` encodes exchange 0 for core's chosen attempt (HTTP), or attaches the member's channel (stdio);
-//!    `piece(FROM_UPSTREAM)` classifies the answer (`ATTEMPT`), settles it and relays it, reports `USAGE`.
+//!    `piece(FROM_UPSTREAM)` classifies the answer (`ATTEMPT`), settles it and relays it, states its LEDGER totals.
 //! 4. `demux` says which attachment of a member's channel an inbound message belongs to; `render` states a core
 //!    refusal as a JSON-RPC error.
 //! 5. A standalone child ask receives a correlated refusal on the outstanding call's attachment.
@@ -24,16 +24,16 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_contract::json::{self, JsonValueTrait as _, Value};
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::json::{self, Value};
+use busbar_plugin_sdk::plane::{
     self, tag, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq, RefusalRec,
-    Target, UpNew, UsageRec,
+    Target, UpNew,
 };
-use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
-use busbar_plugin_abi::types::{Bytes, Str};
-use busbar_plugin_abi::Plane;
+use busbar_plugin_sdk::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
+use busbar_plugin_sdk::types::{Bytes, Str};
+use busbar_plugin_sdk::Plane;
 
 use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
@@ -190,12 +190,29 @@ pub(crate) fn cleared<K: Ord, V>(map: &mut std::sync::Arc<BTreeMap<K, V>>) {
     }
 }
 
-/// The record key of one ask state.
-pub(crate) fn ask_key(id: &str) -> String {
-    if id.starts_with("v2.") {
-        crate::cold::owned!("ask2/{id}")
-    } else {
-        crate::cold::owned!("ask/{id}")
+/// The record key of one ask state (`ask2/<id>` for a v2 id, `ask/<id>` else), written where it is used:
+/// into the call's reused buffer or a writer, matched against a key read back by its parts.
+#[derive(Clone, Copy)]
+pub(crate) struct AskKey<'a>(pub(crate) &'a str);
+
+impl AskKey<'_> {
+    fn prefix(&self) -> &'static str {
+        if self.0.starts_with("v2.") {
+            "ask2/"
+        } else {
+            "ask/"
+        }
+    }
+
+    /// Whether `key` (a record key as read back) is exactly this one.
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        key.strip_prefix(self.prefix().as_bytes()) == Some(self.0.as_bytes())
+    }
+}
+
+impl std::fmt::Display for AskKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.prefix(), self.0)
     }
 }
 
@@ -354,7 +371,7 @@ struct AdminJob {
 /// A relayed `ui://` read in flight: the published URI asked for, its record key and what the record held.
 #[derive(Debug)]
 struct AppsJob {
-    key: String,
+    key: crate::apps_flow::RecordKey,
     published: String,
     mapping: Option<crate::apps_flow::Mapping>,
     pending: Option<(u32, Vec<u8>)>,
@@ -441,8 +458,8 @@ enum LookStep {
 /// that cannot be sighted, or any other verdict, refuses the call. Either way nothing of the call is sent.
 #[derive(Debug)]
 struct Look {
-    server: String,
-    tool: String,
+    server: std::sync::Arc<str>,
+    tool: std::sync::Arc<str>,
     /// The complete HTTP observation this look may mark verified.
     observation: Option<u64>,
     step: LookStep,
@@ -546,9 +563,9 @@ pub struct Call {
     /// The grant answers, shared (a copy handed to a reader is a reference count, not the map).
     pub(crate) entitled: std::sync::Arc<Grants>,
     /// (Server, tool) in trust check-number order within the current round.
-    pub(crate) trusts: Vec<(String, String)>,
+    pub(crate) trusts: Vec<crate::catalogue::TrustKey>,
     /// (server, tool) -> the trust book's verdict, shared as `entitled` is.
-    pub(crate) trusted: std::sync::Arc<BTreeMap<(String, String), u64>>,
+    pub(crate) trusted: crate::catalogue::Verdicts,
     /// One buffer the call's record writers reuse (a record's key and value joined for the host, a COMMIT's
     /// tail): made with the call, cleared by each writer, kept across its pieces, released with it.
     pub(crate) scratch: Vec<u8>,
@@ -586,7 +603,9 @@ pub struct Call {
     // A verified tool can reuse an idless negotiation after its listing ladder is released.
     idless_revision: Option<crate::revision::Revision>,
     /// The session the caller's last call to this member opened and kept, read back with the first answers.
-    kept: Option<(crate::revision::Revision, String)>,
+    kept: Option<(crate::revision::Revision, crate::ladder::TextId)>,
+    /// The member session ids the call holds across its events (its kept session, a climb's session).
+    pub(crate) texts: crate::ladder::Texts,
     kept_cache: Option<crate::ladder::KeptCache>,
     /// The member's `2024-11-05` event stream, once its `initialize` was refused as one that may speak it.
     link: Option<crate::link::Link>,
@@ -595,7 +614,7 @@ pub struct Call {
     held_link: bool,
     /// What the ladder's current exchange answered in its head.
     rung_status: u32,
-    rung_session: Option<String>,
+    rung_session: Option<crate::ladder::TextId>,
     rung_sse: bool,
     /// A verification handshake's retryable status and delay, held through session cleanup.
     rung_backoff: Option<(u32, u64)>,
@@ -882,6 +901,7 @@ impl Call {
             ladder: None,
             idless_revision: None,
             kept: None,
+            texts: crate::ladder::Texts::default(),
             kept_cache: None,
             link: None,
             held_link: false,
@@ -1041,7 +1061,9 @@ impl Call {
                 return self.refuse(out, &refusal);
             }
         };
-        wire::commit_redeem(out, COMMIT_CHECK, &ask_key(id), roots)?;
+        crate::commit_writer::key_into(&mut self.scratch, format_args!("{}", AskKey(id)))?;
+        let key = std::str::from_utf8(&self.scratch).map_err(|_| Fail::unsupported())?;
+        wire::commit_redeem(out, COMMIT_CHECK, key, roots)?;
         self.waiting |= wait::COMMIT;
         self.stage = Stage::Redeeming {
             prompt,
@@ -1058,7 +1080,7 @@ impl Call {
         }
         if self.task.as_ref().is_some_and(|t| t.runner) {
             let end = crate::tool_tasks::End::Failed(refusal.message.clone());
-            return crate::task_flow::end_task(self, out, end);
+            return crate::task_flow::end_task(self, out, &end);
         }
         self.answer(out, refusal.status, &refusal.body())
     }
@@ -1137,7 +1159,7 @@ fn attach_channel(s: &mut Call, member: &str, out: &mut impl Writer) -> Result<(
         look.step = LookStep::Due;
     }
     s.release_channel(Channel::Attaching);
-    let mut tail = busbar_plugin_abi::records::Reply::new();
+    let mut tail = busbar_plugin_sdk::records::Reply::new();
     tail.put_text(generic::TEXT, member)?;
     out.put_pod_tail(
         tag::CHANNEL,
@@ -1218,13 +1240,13 @@ impl Minted {
     fn transition(
         &self,
         w: &mut crate::commit_writer::CommitWriter<'_>,
-        previous: Option<&str>,
+        previous: Option<AskKey<'_>>,
         predicate: Option<crate::roots::Predicate>,
     ) -> Result<(), Fail> {
         use crate::tool_tasks::Ops as _;
-        let key = ask_key(&self.id);
+        let key = AskKey(&self.id);
         if let Some(old) = previous {
-            w.pred_present(old)?;
+            w.pred_present(format_args!("{old}"))?;
         }
         if let Some(binding) = self.roots {
             binding.check(w)?;
@@ -1317,11 +1339,12 @@ impl Seal for RecordSeal<'_> {
                         if let (Some(bag), Some(original)) =
                             (leg.answers.as_ref(), params.at("/arguments"))
                         {
-                            let mut accepted = crate::ask::read::map_of(bag.as_bytes());
-                            accepted.retain(|key, _| {
-                                !crate::ask::read::has_member(original.as_bytes(), key)
-                            });
-                            leg.answers = (!accepted.is_empty()).then(|| Raw::of(&accepted));
+                            let accepted = crate::ask::read::map_of(bag.as_bytes());
+                            let unclaimed = Unclaimed {
+                                accepted: &accepted,
+                                original: original.as_bytes(),
+                            };
+                            leg.answers = unclaimed.any().then(|| Raw::of(&unclaimed));
                         }
                     }
                 }
@@ -1345,6 +1368,32 @@ impl Seal for RecordSeal<'_> {
             }
             None => false,
         }
+    }
+}
+
+/// The members of an accepted answer bag that the original arguments do not already carry: the operator's
+/// answers that stand, read in place and written as the object they form (no sweep of the bag, no second map).
+struct Unclaimed<'a> {
+    accepted: &'a crate::ask::read::Members<'a>,
+    original: &'a [u8],
+}
+
+impl Unclaimed<'_> {
+    /// Whether any member stands.
+    fn any(&self) -> bool {
+        self.accepted
+            .keys()
+            .any(|key| !crate::ask::read::has_member(self.original, key))
+    }
+}
+
+impl serde::Serialize for Unclaimed<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.accepted
+                .iter()
+                .filter(|(key, _)| !crate::ask::read::has_member(self.original, key)),
+        )
     }
 }
 
@@ -1424,7 +1473,7 @@ impl Plane for Mcp {
         let repeated = origins.next().is_some();
         if repeated
             || origin.is_some_and(|o| {
-                !busbar_contract::jsonrpc::origin_admitted(o, &self.resource.allowed_origins)
+                !busbar_plugin_sdk::jsonrpc::origin_admitted(o, &self.resource.allowed_origins)
             })
         {
             call.stage = Stage::Answered;
@@ -1449,22 +1498,26 @@ impl Plane for Mcp {
             call.refuse(out, &refusal)?;
             return Ok(call);
         }
-        let mut value: Option<Value> = if body.is_empty() {
-            None
-        } else {
-            crate::codec::wire_json::parse(body).ok()
-        };
         call.project = req.flags & plane::RQ_PROJECT != 0;
         if line {
+            let mut value: Option<Value> = if body.is_empty() {
+                None
+            } else {
+                crate::codec::wire_json::parse(body).ok()
+            };
             call.carrier = req.carrier;
             if self.line_arrival(h, &mut call, &mut value, out)? {
                 return Ok(call);
             }
-        // The endpoint's session revisions: `initialize`, a request in a session, DELETE, the legacy stream.
-        } else if self.session_arrival(h, req, &mut call, &value, out)? {
+            self.proceed(h, &mut call, value.as_ref().map(Raw::of).as_ref(), out)?;
             return Ok(call);
         }
-        self.proceed(h, &mut call, value.as_ref().map(Raw::of).as_ref(), out)?;
+        let mut raw = None;
+        // The endpoint's session revisions: `initialize`, a request in a session, DELETE, the legacy stream.
+        if self.session_arrival(h, req, &mut call, body, &mut raw, out)? {
+            return Ok(call);
+        }
+        self.proceed(h, &mut call, raw.as_ref(), out)?;
         Ok(call)
     }
 
@@ -1703,14 +1756,18 @@ impl Plane for Mcp {
         };
         let outcome = probe.outcome.unwrap_or_default();
         match &outcome {
-            Sighting::Failed(reason) => wire::store_shared(
+            Sighting::Failed(reason) => wire::store_shared_at(
                 out,
                 &mut s.scratch,
-                &admin::contact_key(&probe.name),
+                format_args!("{}", admin::ContactKey(&probe.name)),
                 admin::contact_value(reason),
                 admin::CONTACT_TTL_S,
             )?,
-            Sighting::Seen(_) => wire::delete_shared(out, &admin::contact_key(&probe.name))?,
+            Sighting::Seen(_) => wire::delete_shared_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", admin::ContactKey(&probe.name)),
+            )?,
             Sighting::Never => {}
         }
         out.put_fact(plane::F_PROBE_OK, u64::from(outcome.seen().is_some()))?;
@@ -1873,9 +1930,9 @@ impl Plane for Mcp {
         &self,
         h: &'static Host,
         op: u32,
-        arg: busbar_plugin_abi::need::ChainBytes,
-    ) -> Result<busbar_plugin_abi::records::Reply, Fail> {
-        let mut answer = busbar_plugin_abi::records::Reply::new();
+        arg: busbar_plugin_sdk::need::ChainBytes,
+    ) -> Result<busbar_plugin_sdk::records::Reply, Fail> {
+        let mut answer = busbar_plugin_sdk::records::Reply::new();
         match op {
             plane::ADMIN_TICK => self.emit_owed(h, &mut answer)?,
             plane::ADMIN_CARRIER_END => {
@@ -2099,7 +2156,7 @@ fn unscreened_refusal(id: Option<Raw>) -> Refusal {
         code: crate::codec::CODE_REFUSED,
         message: "the output gate cannot screen this server-initiated message".into(),
         data: Some(Raw::of(
-            &busbar_contract::json::json!({"reason": "hook_rejected"}),
+            &busbar_plugin_sdk::json::json!({"reason": "hook_rejected"}),
         )),
     }
 }
@@ -2183,7 +2240,7 @@ fn core_refusal_for(head: &RefusalRec, text: &[u8], id: Option<Raw>) -> Refusal 
         code: crate::codec::CODE_REFUSED,
         message: crate::cold::owned!("{}", String::from_utf8_lossy(text)).into(),
         data: (head.code == refused::R_POLICY)
-            .then(|| Raw::of(&busbar_contract::json::json!({"reason": "hook_rejected"}))),
+            .then(|| Raw::of(&busbar_plugin_sdk::json::json!({"reason": "hook_rejected"}))),
     }
 }
 
@@ -2298,7 +2355,7 @@ impl Mcp {
         };
         if verb == Verb::Connect
             && self.section.effective_upstream_credentials(&name)
-                == Some(busbar_contract::config::UpstreamCreds::Passthrough)
+                == Some(busbar_plugin_sdk::config::UpstreamCreds::Passthrough)
         {
             let text = crate::cold::owned!(
                 "server `{name}` is configured `upstream_credentials: passthrough`, so its \
@@ -2325,7 +2382,11 @@ impl Mcp {
         } else {
             wire::trust_state(out, 0, &name)?;
             // The trust book keeps no failed contact: the plane's own record of it is read beside the state.
-            wire::lookup_shared(out, &admin::contact_key(&name))?;
+            wire::lookup_shared_at(
+                out,
+                &mut call.scratch,
+                format_args!("{}", admin::ContactKey(&name)),
+            )?;
             call.waiting |= wait::TRUST | wait::LOOKUP;
             call.stage = Stage::Viewing;
         }
@@ -2468,7 +2529,7 @@ impl Mcp {
             .as_ref()
             .filter(|climb| climb.rung() == crate::ladder::Rung::Calling);
         if let Some(climb) = climb {
-            page = climb.lower(page).map_err(unrepresentable)?;
+            page = climb.lower(page, &s.texts).map_err(unrepresentable)?;
         }
         // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
         let first = LOOK_PAGES - 1;
@@ -2499,7 +2560,9 @@ impl Mcp {
         } else if climb.is_none() && Self::looking(s) {
             s.kept
                 .as_ref()
-                .map(|(revision, session)| crate::ladder::in_session(&page, *revision, session))
+                .map(|(revision, session)| {
+                    crate::ladder::in_session(&page, *revision, s.texts.get(*session))
+                })
                 .transpose()
                 .map_err(unrepresentable)?
         } else {
@@ -2546,7 +2609,12 @@ impl Mcp {
     ) -> Result<(), Fail> {
         let sent = Self::sent_operation_id(s)?.clone();
         match s.pages.take(status, raw, sse, &sent) {
-            admin::Page::More(cursor) => self.listing_next(h, s, &cursor, out),
+            admin::Page::More => {
+                let cursor = s.pages.take_cursor();
+                let asked = self.listing_next(h, s, &cursor, out);
+                s.pages.give_back_cursor(cursor);
+                asked
+            }
             admin::Page::Done(sighting) => self.listing_finish(h, s, sighting, out),
         }
     }
@@ -2575,11 +2643,14 @@ impl Mcp {
             .filter(|c| !looking && c.rung() == crate::ladder::Rung::Calling)
         {
             s.listing_sighting = Some(sighting);
-            let next = climb.called(crate::ladder::Answer {
-                status: s.status,
-                raw: Vec::new(),
-                sse: false,
-            });
+            let next = climb.called(
+                crate::ladder::Answer {
+                    status: s.status,
+                    raw: Vec::new(),
+                    sse: false,
+                },
+                &s.texts,
+            );
             self.after(h, s, next, out)
         } else {
             self.listing_done(s, sighting, out)
@@ -2777,14 +2848,18 @@ impl Mcp {
         // The trust book keeps a sighting, not a failure: the failed contact is the plane's own record, which
         // `changes` and `health` read, and a contact that succeeded deletes.
         match &sighting {
-            Sighting::Failed(reason) => wire::store_shared(
+            Sighting::Failed(reason) => wire::store_shared_at(
                 out,
                 &mut s.scratch,
-                &admin::contact_key(&job.name),
+                format_args!("{}", admin::ContactKey(&job.name)),
                 admin::contact_value(reason),
                 admin::CONTACT_TTL_S,
             )?,
-            _ => wire::delete_shared(out, &admin::contact_key(&job.name))?,
+            _ => wire::delete_shared_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", admin::ContactKey(&job.name)),
+            )?,
         }
         job.sighting = sighting;
         wire::trust_state(out, 0, &job.name)?;
@@ -2842,7 +2917,7 @@ impl Mcp {
             &lowered
         } else if let Some((revision, session)) = warm {
             let (climb, resumed) =
-                crate::ladder::Ladder::resume(template, *revision, session.clone())
+                crate::ladder::Ladder::resume(template, *revision, *session, &s.texts)
                     .map_err(unrepresentable)?;
             s.ladder = Some(climb);
             lowered = resumed;
@@ -2915,7 +2990,7 @@ impl Mcp {
         let list = match s.kept.as_ref() {
             Some((revision, session)) => {
                 let (climb, resumed) =
-                    crate::ladder::Ladder::resume(template, *revision, session.clone())
+                    crate::ladder::Ladder::resume(template, *revision, *session, &s.texts)
                         .map_err(unrepresentable)?;
                 s.ladder = Some(climb);
                 lowered = resumed;
@@ -2956,7 +3031,7 @@ impl Mcp {
         if let Some(look) = s.look.as_mut() {
             look.observation = self
                 .freshness
-                .get(&look.server)
+                .get(&*look.server)
                 .and_then(super::Freshness::invalidate);
         }
         s.checked_digest = None;
@@ -2988,7 +3063,7 @@ impl Mcp {
                 )?;
                 if let Some(digest) = observation
                     .capabilities
-                    .get(&look.tool)
+                    .get(&*look.tool)
                     .and_then(|text| admin::digest_bytes(text))
                 {
                     s.look_check = s.look_check.checked_add(1).ok_or_else(Fail::unsupported)?;
@@ -3048,8 +3123,8 @@ impl Mcp {
             .map(|look| look.base.clone())
             .unwrap_or_default();
         let member = &*admitted.entry.server;
-        let built = member_def(self, &member, &base)
-            .and_then(|(def, url)| Some((def, self.template(s, &admitted, &member, def, &url)?)));
+        let built = member_def(self, member, &base)
+            .and_then(|(def, url)| Some((def, self.template(s, &admitted, member, def, &url)?)));
         let Some((def, template)) = built else {
             if let Some(look) = s.look.as_mut() {
                 look.step = LookStep::Done;
@@ -3064,7 +3139,7 @@ impl Mcp {
             look.step = LookStep::Passed;
             // Only the latest completed observation may supply the approved digest to later calls.
             if let (Some(fresh), Some(observation), Some(digest)) = (
-                self.freshness.get(&look.server),
+                self.freshness.get(&*look.server),
                 look.observation,
                 s.checked_digest,
             ) {
@@ -3143,14 +3218,15 @@ impl Mcp {
             return Ok(());
         };
         projection::project(params, |p, conversation| -> Result<(), Fail> {
+            use std::io::Write as _;
             out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
-            out.put_fact(fact::PJ_MESSAGE_COUNT, p.messages)?;
-            out.put_pair(
-                tag::PROJECT_FIELD,
-                crate::describe::TOOL_COUNT_KEY,
-                p.tools.to_string().as_bytes(),
-            )?;
-            out.put_fact(fact::PJ_SYSTEM_CHARS, p.system_chars)?;
+            // The count as decimal text, written into the stack (a u64 has at most 20 digits).
+            let mut digits = [0u8; 20];
+            let mut cursor = &mut digits[..];
+            write!(cursor, "{}", p.tools).map_err(|_| Fail::unsupported())?;
+            let left = cursor.len();
+            let written = digits.get(..digits.len() - left).unwrap_or_default();
+            out.put_pair(tag::PROJECT_FIELD, crate::describe::TOOL_COUNT_KEY, written)?;
             out.put_fact(fact::PJ_STREAM, 0)?;
             // The arguments as JSON text read back whole by `call::rewritten`: the conversation is lossless.
             out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
@@ -3212,14 +3288,17 @@ impl Mcp {
                     &entry.tool,
                     call.checked_digest.as_ref(),
                 )?;
-                call.trusts
-                    .push((entry.server.to_string(), entry.tool.clone()));
+                call.trusts.push(crate::catalogue::TrustKey::of(entry));
                 call.waiting |= wait::TRUST;
                 // The session this caller's last call to the member opened and kept, if it kept one.
-                let key = crate::ladder::kept_key(&entry.server);
-                wire::lookup_caller(out, &key)?;
+                let member = std::sync::Arc::clone(&entry.server);
+                wire::lookup_caller_at(
+                    out,
+                    &mut call.scratch,
+                    format_args!("{}", crate::ladder::KeptKey(&member)),
+                )?;
                 call.kept_cache = Some(crate::ladder::KeptCache {
-                    key,
+                    member,
                     previous: None,
                 });
                 call.kept = None;
@@ -3233,7 +3312,7 @@ impl Mcp {
                 .as_ref()
                 .and_then(|p| p.text_at("/requestState"))
             {
-                wire::lookup_caller(out, &ask_key(&state))?;
+                wire::lookup_caller_at(out, &mut call.scratch, format_args!("{}", AskKey(&state)))?;
                 call.loaded = Some(unopened(crate::cold::text(&state)));
                 call.waiting |= wait::LOOKUP;
             }
@@ -3252,7 +3331,11 @@ impl Mcp {
                     .and_then(|p| p.text_at("/requestState"))
                     .map(|state| crate::cold::text(&state))
                 {
-                    wire::lookup_caller(out, &ask_key(&state))?;
+                    wire::lookup_caller_at(
+                        out,
+                        &mut call.scratch,
+                        format_args!("{}", AskKey(&state)),
+                    )?;
                     call.loaded = Some(unopened(state));
                 }
             }
@@ -3450,16 +3533,15 @@ impl Mcp {
                     } else if let Some(cache) = s
                         .kept_cache
                         .as_mut()
-                        .filter(|cache| key == cache.key.as_bytes())
+                        .filter(|cache| crate::ladder::KeptKey(&cache.member).names(key))
                     {
                         let previous = cache.previous.get_or_insert_default();
                         previous.clear();
                         previous.extend_from_slice(value);
-                        s.kept = crate::ladder::kept_of(value);
-                    } else if let Some((id, _)) = s
-                        .loaded
-                        .as_ref()
-                        .filter(|(id, _)| key == ask_key(id).as_bytes())
+                        s.kept = crate::ladder::kept_of(value)
+                            .map(|(revision, session)| (revision, s.texts.hold(session)));
+                    } else if let Some((id, _)) =
+                        s.loaded.as_ref().filter(|(id, _)| AskKey(id).names(key))
                     {
                         if let Ok(state) = json::parse::<AskState>(value) {
                             let id = id.clone();
@@ -3487,7 +3569,7 @@ impl Mcp {
                 job.trust_tail.clear();
                 job.trust_tail.extend_from_slice(tail);
             }
-            if let Some(failure) = admin::read_contact(bytes, &admin::contact_key(&job.name)) {
+            if let Some(failure) = admin::read_contact(bytes, &job.name) {
                 job.failure.clear();
                 job.failure.push_str(failure);
             }
@@ -3573,11 +3655,11 @@ impl Mcp {
         &self,
         call: &mut Call,
         out: &mut Out<'_>,
-        key: String,
+        key: crate::apps_flow::RecordKey,
         published: String,
     ) -> Result<(), Fail> {
         call.stage = Stage::AppsMap;
-        wire::lookup_caller(out, &key)?;
+        wire::lookup_caller_at(out, &mut call.scratch, format_args!("{key}"))?;
         call.waiting |= wait::LOOKUP;
         call.apps = Some(AppsJob {
             key,
@@ -3611,7 +3693,7 @@ impl Mcp {
     }
 
     /// The mapped tool must still be visible in this session and match the published identity.
-    fn apps_entry(&self, s: &Call) -> Option<&ToolEntry> {
+    fn apps_entry(&self, s: &Call) -> Option<&std::sync::Arc<ToolEntry>> {
         let job = s.apps.as_ref()?;
         let mapping = job.mapping.as_ref()?;
         let scope = s.apps_scope(self.catalogue.generation());
@@ -3619,7 +3701,7 @@ impl Mcp {
         let def = self.section.servers.get(&*entry.server)?;
         (entry.visible_to(|entry| self.app_sees(s, entry))
             && scope.matches(&job.published, mapping, entry, &def.apps))
-        .then_some(entry.as_ref())
+        .then_some(entry)
     }
 
     /// Ask core about just the mapped server, public tool, and underlying tool's trust verdict.
@@ -3678,8 +3760,7 @@ impl Mcp {
             s.close_apps();
             return Err(error);
         }
-        s.trusts
-            .push((entry.server.to_string(), entry.tool.clone()));
+        s.trusts.push(crate::catalogue::TrustKey::of(entry));
         s.waiting |= wait::TRUST;
         s.stage = stage;
         Ok(())
@@ -3699,8 +3780,8 @@ impl Mcp {
                 return Ok(());
             }
             if let Some(job) = s.apps.as_mut() {
-                job.mapping =
-                    wire::lookup_value(bytes, &job.key).and_then(|value| json::parse(value).ok());
+                job.mapping = wire::lookup_value_named(bytes, &|name| job.key.names(name))
+                    .and_then(|value| json::parse(value).ok());
             }
             s.waiting &= !wait::LOOKUP;
             return self.apps_check_access(s, out, Stage::AppsGrant);
@@ -3714,7 +3795,8 @@ impl Mcp {
         if flags & plane::P_LOOKUP != 0 && s.waiting & wait::LOOKUP != 0 {
             if let Some(cache) = s.apps.as_mut().and_then(|job| job.cache.as_mut()) {
                 if let Some(value) = wire::lookup_value(bytes, &cache.key) {
-                    s.kept = crate::ladder::kept_of(value);
+                    s.kept = crate::ladder::kept_of(value)
+                        .map(|(revision, session)| (revision, s.texts.hold(session)));
                     if s.kept.is_some() {
                         cache.observed = Some(Vec::from(value));
                     }
@@ -3769,7 +3851,7 @@ impl Mcp {
                 if status != 200 || crate::codec::wire_json::member(&body, 0, "result").is_none() {
                     return s.answer(out, status, &body);
                 }
-                let value = crate::ladder::kept_value(revision, session);
+                let value = crate::ladder::kept_value(revision, s.texts.get(session));
                 if crate::ladder::kept_of(&value).is_some() {
                     cache.update(&mut s.scratch, out, Some(&value))?;
                 }
@@ -3834,8 +3916,9 @@ impl Mcp {
         let template = crate::ladder::posted(request);
         let resumed;
         let call = if let Some((revision, session)) = s.kept.take() {
-            let (ladder, call) = crate::ladder::Ladder::resume(template, revision, session)
-                .map_err(unrepresentable)?;
+            let (ladder, call) =
+                crate::ladder::Ladder::resume(template, revision, session, &s.texts)
+                    .map_err(unrepresentable)?;
             s.ladder = Some(ladder);
             resumed = call;
             &resumed
@@ -3980,11 +4063,17 @@ impl Mcp {
     fn apps_records(
         out: &mut Out<'_>,
         buf: &mut Vec<u8>,
-        mappings: &[(String, crate::apps_flow::Mapping)],
+        mappings: &[(crate::apps_flow::RecordKey, crate::apps_flow::Mapping)],
     ) -> Result<(), Fail> {
         for (key, mapping) in mappings {
             let value = json::to_vec(mapping).map_err(|_| Fail::unsupported())?;
-            wire::store_caller(out, buf, key, &value, crate::apps_flow::RECORD_TTL_S)?;
+            wire::store_caller_at(
+                out,
+                buf,
+                format_args!("{key}"),
+                &value,
+                crate::apps_flow::RECORD_TTL_S,
+            )?;
         }
         Ok(())
     }
@@ -4199,8 +4288,8 @@ impl Mcp {
                 // Dispatch rechecks freshness after this cached digest's serving answer.
                 let cached = served && s.checked_digest.is_some();
                 looked = Some(Look {
-                    server: entry.server.to_string(),
-                    tool: entry.tool.clone(),
+                    server: std::sync::Arc::clone(&entry.server),
+                    tool: std::sync::Arc::clone(&entry.tool),
                     observation: None,
                     step: if cached {
                         LookStep::Passed
@@ -4275,7 +4364,7 @@ impl Mcp {
             Admission::Go(mut go) => {
                 if let Some(t) = s.task.as_ref().filter(|t| t.resume.is_some()) {
                     if let Some(inputs) = &t.inputs {
-                        go.operator_answers = inputs.answers.clone();
+                        go.operator_answers.clone_from(&inputs.answers);
                         go.roots_epoch = inputs.roots_epoch;
                     } else if matches!(t.resume, Some(crate::task_flow::Resume::Relay(_))) {
                         // Legacy relay params already carry their original merged arguments.
@@ -4299,10 +4388,10 @@ impl Mcp {
             if mint.roots.is_some() {
                 return Err(Fail::unsupported());
             }
-            wire::store_caller(
+            wire::store_caller_at(
                 out,
                 &mut s.scratch,
-                &ask_key(&mint.id),
+                format_args!("{}", AskKey(&mint.id)),
                 &mint.value,
                 mint.ttl,
             )?;
@@ -4340,18 +4429,18 @@ impl Mcp {
         };
         let bound = predicate.is_some() || mint.roots.is_some();
         if !needs_issuance_receipt(s.project, previous.is_some(), bound) {
-            wire::store_caller(
+            wire::store_caller_at(
                 out,
                 &mut s.scratch,
-                &ask_key(&mint.id),
+                format_args!("{}", AskKey(&mint.id)),
                 &mint.value,
                 mint.ttl,
             )?;
             return self.published(h, s, out, action);
         }
-        let previous = previous.map(ask_key);
+        let previous = previous.map(AskKey);
         crate::commit_writer::with_writer(&mut s.scratch, |w| {
-            mint.transition(w, previous.as_deref(), predicate)?;
+            mint.transition(w, previous, predicate)?;
             w.finish(out, COMMIT_CHECK)
         })?;
         s.publication = Some(PendingAsk {
@@ -4668,8 +4757,6 @@ impl Mcp {
                 }
                 self.write_minted(s, out)?;
                 wire::forward(out, &admitted.entry.server, false)?;
-                // The call's expected use: one tool call, so a budget on `tool_calls` reserves it.
-                wire::expect(out, crate::describe::CLASS_TOOL_CALLS, 1)?;
                 wire::audit(
                     out,
                     &mut s.scratch,
@@ -4992,7 +5079,7 @@ impl Mcp {
                 "This task requires an upstream connection. Connect and start a new tool call."
                     .into(),
             );
-            return crate::task_flow::end_task_with_reply(s, out, end, refusal);
+            return crate::task_flow::end_task_with_reply(s, out, &end, refusal);
         }
         if let Some(refusal) = refusal {
             let settled = Settled::Answer {
@@ -5153,7 +5240,7 @@ impl Mcp {
             let end = crate::tool_tasks::End::Failed(std::borrow::Cow::Borrowed(
                 "the exchange with the member failed",
             ));
-            return crate::task_flow::end_task(s, out, end);
+            return crate::task_flow::end_task(s, out, &end);
         }
         if flags & plane::P_ERROR != 0 && s.progress.streaming() && !s.responded {
             return self.fail_streaming(h, s, "the exchange with the member failed", out);
@@ -5254,7 +5341,7 @@ impl Mcp {
         s.failed = true;
         const WHY: &str = "the member's channel failed after submission; completion is unknown";
         if s.task.as_ref().is_some_and(|t| t.runner) {
-            return crate::task_flow::end_task(s, out, crate::tool_tasks::End::Failed(WHY.into()));
+            return crate::task_flow::end_task(s, out, &crate::tool_tasks::End::Failed(WHY.into()));
         }
         if !s.responded {
             if let Some(admitted) = s.admitted.clone() {
@@ -5367,7 +5454,7 @@ impl Mcp {
                 // can arrive only after the peer has read the earlier acknowledgement on this slot.
                 let phase = Greeting::Confirm(revision, nonce);
                 let id = Raw::of(&phase.id(s.slot));
-                let ping = busbar_contract::jsonrpc::request_bytes(id.as_bytes(), "ping", None);
+                let ping = busbar_plugin_sdk::jsonrpc::request_bytes(id.as_bytes(), "ping", None);
                 let initialized =
                     crate::cold::channel_initialized(crate::adapt::METHOD_INITIALIZED);
                 self.channel_send(out, &initialized, plane::MSG_TEXT)?;
@@ -5406,7 +5493,7 @@ impl Mcp {
                 "the channel's capability declaration is unavailable",
             );
         };
-        let mut handed = busbar_plugin_abi::records::Reply::new();
+        let mut handed = busbar_plugin_sdk::records::Reply::new();
         let offer = self
             .child_declaration(s, crate::ladder::ASKED)
             .ok_or_else(Fail::unsupported)?;
@@ -5480,7 +5567,7 @@ impl Mcp {
                     return crate::task_flow::end_task(
                         s,
                         out,
-                        crate::tool_tasks::End::Failed(crate::child::NO_OWNER_MESSAGE.into()),
+                        &crate::tool_tasks::End::Failed(crate::child::NO_OWNER_MESSAGE.into()),
                     );
                 }
                 Ok(())
@@ -5652,7 +5739,7 @@ impl Mcp {
             ASK_TTL_S
         };
         let leg = crate::ask::UpstreamLeg {
-            member: admitted.entry.server.to_string(),
+            member: std::sync::Arc::clone(&admitted.entry.server),
             state: result.at("/requestState"),
             round: round.saturating_add(1),
             child: None,
@@ -5696,20 +5783,10 @@ impl Mcp {
         })
     }
 
-    /// The call's billable facts: one call, its bytes and the per-request fee.
+    /// The call's ledger rows: one call, its bytes and the per-request fee (stated once, when the request settles
+    /// the call's answer).
     pub(crate) fn usage(&self, out: &mut Out<'_>, bytes: u64) -> Result<(), Fail> {
-        for (class, amount) in [("tool_calls", 1u64), ("bytes", bytes), ("per_request", 1)] {
-            out.put_pod_tail(
-                tag::USAGE,
-                &UsageRec {
-                    amount,
-                    scale: 0,
-                    source: plane::SRC_REPORTED,
-                },
-                class.as_bytes(),
-            )?;
-        }
-        Ok(())
+        wire::call_ledger(out, bytes)
     }
 }
 
@@ -5729,7 +5806,7 @@ fn ask_refusal_for(s: &Call, why: Rejected) -> Refusal {
 #[cfg(test)]
 mod ask_redemption_tests {
     use super::*;
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
 
     #[test]
     fn duplicate_awaited_commit_records_cannot_authorize_a_transition() {
@@ -5772,7 +5849,7 @@ mod ask_redemption_tests {
     fn a_state_its_lookup_missed_is_refused_as_not_held_not_as_expired() {
         static HOST: Host = Host::new(
             0,
-            busbar_plugin_abi::host::HostFns {
+            busbar_plugin_sdk::host::HostFns {
                 now: None,
                 mono: None,
                 random: None,
@@ -5799,7 +5876,7 @@ mod ask_redemption_tests {
 
     #[test]
     fn intermediate_transition_commits_the_spend_anchor_and_successor_together() {
-        use busbar_plugin_abi::records::{RecDelRec, RecPredRec, RecPutRec};
+        use busbar_plugin_sdk::records::{RecDelRec, RecPredRec, RecPutRec};
         let binding = RootsEpoch::Missing.bind(None, || Some([3; 8])).unwrap();
         let mint = Minted {
             expires_at: ASK_TTL_S,
@@ -5810,7 +5887,7 @@ mod ask_redemption_tests {
         };
         let mut scratch = Vec::new();
         crate::commit_writer::with_writer(&mut scratch, |w| {
-            mint.transition(w, Some("ask2/v2.old"), None).unwrap();
+            mint.transition(w, Some(AskKey("v2.old")), None).unwrap();
             let mut ops = Records::new(w.tail());
             for (flags, key) in [
                 (commit::PRED_PRESENT, "ask2/v2.old"),
@@ -5848,8 +5925,9 @@ mod ask_redemption_tests {
 
     #[test]
     fn versioned_handles_use_an_independent_physical_key() {
-        assert_eq!(ask_key("older"), "ask/older");
-        assert_eq!(ask_key("v2.new"), "ask2/v2.new");
+        assert_eq!(AskKey("older").to_string(), "ask/older");
+        assert_eq!(AskKey("v2.new").to_string(), "ask2/v2.new");
+        assert!(AskKey("v2.new").names(b"ask2/v2.new") && !AskKey("v2.new").names(b"ask/v2.new"));
     }
 
     #[test]
@@ -5942,7 +6020,7 @@ mod ask_redemption_tests {
 #[cfg(test)]
 mod channel_record_tests {
     use super::*;
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
 
     #[test]
     fn ordinary_http_and_line_calls_have_the_model_projection() {
@@ -5982,7 +6060,7 @@ mod channel_record_tests {
             base_path: Str::EMPTY,
             upstream: Str::new("other"),
             provider: Str::EMPTY,
-            params: busbar_plugin_abi::types::Slice::EMPTY,
+            params: busbar_plugin_sdk::types::Slice::EMPTY,
             admission: Bytes::EMPTY,
         };
         let mut answer = Reply::new();
@@ -6117,7 +6195,7 @@ mod core_refusal_tests;
 mod listing_page_transport_tests {
     use super::*;
     use crate::ladder::{Answer, Ladder};
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
 
     #[test]
     fn rebinding_a_session_tool_call_updates_only_its_id_and_existing_progress_token() {
@@ -6173,7 +6251,15 @@ mod listing_page_transport_tests {
     fn receive_first_page(s: &mut Call) {
         let page = json::json!({"jsonrpc":"2.0","id":admin::LISTING_ID,"result":{"tools":[],"nextCursor":"second"}});
         assert!(
-            matches!(s.pages.take(200,&json::to_vec(&page).unwrap(),false,&Raw::of(&admin::LISTING_ID)),admin::Page::More(cursor) if cursor == "second")
+            matches!(
+                s.pages.take(
+                    200,
+                    &json::to_vec(&page).unwrap(),
+                    false,
+                    &Raw::of(&admin::LISTING_ID)
+                ),
+                admin::Page::More
+            ) && s.pages.cursor() == "second"
         );
     }
 
@@ -6194,7 +6280,7 @@ mod listing_page_transport_tests {
         let page = json::json!({"jsonrpc":"2.0","id":admin::LISTING_ID,"result":{"tools":[],"nextCursor":"second"}});
         assert!(matches!(
             link.message(page.to_string().as_bytes()),
-            crate::link::LinkStep::Settle(_)
+            crate::link::LinkStep::Answered(_)
         ));
         assert!(link.held());
         receive_first_page(&mut s);
@@ -6210,13 +6296,12 @@ mod listing_page_transport_tests {
         let sent = crate::codec::wire_json::parse(id.as_bytes()).unwrap();
         let final_page = json::json!({"jsonrpc":"2.0","id":sent,"result":{"tools":[]}});
         let link = s.link.as_mut().unwrap();
-        let crate::link::LinkStep::Settle(answer) = link.message(final_page.to_string().as_bytes())
-        else {
+        let final_page = final_page.to_string();
+        let crate::link::LinkStep::Answered(raw) = link.message(final_page.as_bytes()) else {
             panic!("second page")
         };
         assert!(matches!(
-            s.pages
-                .take(answer.status, &answer.raw, answer.sse, &Raw::of(&id)),
+            s.pages.take(200, raw, false, &Raw::of(&id)),
             admin::Page::Done(Sighting::Seen(_))
         ));
         link.release();
@@ -6245,8 +6330,8 @@ mod listing_page_transport_tests {
             raw: json::to_vec(&offer).unwrap(),
             sse: false,
         };
-        climb.initialized(&answer, None);
-        assert!(climb.notified(202, &[]).is_some());
+        climb.initialized(&answer, None, &s.texts);
+        assert!(climb.notified(202, &[], &s.texts).is_some());
         receive_first_page(&mut s);
         let mut out = Reply::new();
         Mcp::listing_http_page(&mut s, "second", || Some([9; 16]), &mut out).unwrap();
@@ -6267,7 +6352,7 @@ mod listing_page_transport_tests {
 #[cfg(test)]
 mod attempt_head_tests {
     use super::*;
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
 
     #[test]
     fn retry_after_accepts_a_delay_or_a_member_date() {

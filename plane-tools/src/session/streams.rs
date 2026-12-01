@@ -9,10 +9,10 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{self, tag, LookupHit};
-use busbar_plugin_abi::records::{commit, Out, Records, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::plane::{self, tag, LookupHit};
+use busbar_plugin_sdk::records::{commit, Out, Records, Writer};
 
 use super::{wait, Call, Stage};
 use crate::held::{self, Held};
@@ -199,7 +199,7 @@ fn retention_applied(bytes: &[u8], check: u32) -> bool {
 struct Round {
     /// Exact bytes of the second lookup, for the opening response's conditional idle renewal.
     renewal: Option<Vec<u8>>,
-    subs: Option<Vec<String>>,
+    subs: Option<sessions::Subs>,
     update: Option<Update>,
 }
 
@@ -287,8 +287,7 @@ impl Mcp {
         for entry in self.catalogue.all_tools() {
             let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
             wire::trust_serves(out, check, &entry.server, &entry.tool, None)?;
-            s.trusts
-                .push((entry.server.to_string(), entry.tool.clone()));
+            s.trusts.push(crate::catalogue::TrustKey::of(entry));
             s.waiting |= wait::TRUST;
         }
         Ok(())
@@ -372,9 +371,13 @@ impl Mcp {
         };
         let subs = if hc.revision.is_none() {
             // The sole registration is its mailbox. This stream has no attributable resource input.
-            Some(Vec::new())
+            Some(sessions::Subs::default())
         } else {
-            wire::lookup_caller(out, &sessions::session_key(&hc.id))?;
+            wire::lookup_caller_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", sessions::SessionKey(&hc.id)),
+            )?;
             None
         };
         hc.round = Some(Round {
@@ -453,9 +456,9 @@ impl Mcp {
                 return self.stream_refresh(s, out, None);
             }
             if let Some(round) = hc.round.as_mut().filter(|r| r.subs.is_none()) {
-                let key = sessions::session_key(&hc.id);
+                let key = sessions::SessionKey(&hc.id);
                 let Some((rec, value)) = lookup_rows(bytes)
-                    .find(|(name, _)| *name == key.as_bytes())
+                    .find(|(name, _)| key.names(name))
                     .and_then(|(_, value)| SessionRec::decode(value).map(|rec| (rec, value)))
                     .filter(|(rec, _)| !rec.legacy && rec.revision() == hc.revision)
                 else {
@@ -497,7 +500,11 @@ impl Mcp {
         if hc.held.standing(&s.principal, &s.entitled) != crate::subscribe::Standing::Live {
             hc.closed = true;
             if hc.revision.is_none() {
-                wire::delete_caller(out, &sessions::session_key(&hc.id))?;
+                wire::delete_caller_at(
+                    out,
+                    &mut s.scratch,
+                    format_args!("{}", sessions::SessionKey(&hc.id)),
+                )?;
             }
             return end(out);
         }
@@ -564,7 +571,7 @@ mod retention_tests {
 
     #[test]
     fn a_grant_reply_changes_only_its_pending_check() {
-        use busbar_plugin_abi::records::Reply;
+        use busbar_plugin_sdk::records::Reply;
         let mut call = Call::new(false, String::new());
         let scope = crate::statement::SCOPE_TOOL;
         let mut pending = Reply::new();
@@ -586,8 +593,8 @@ mod retention_tests {
     }
 
     fn awaiting() -> Retention {
-        let subs = ["file:///a".to_owned()];
-        let grants = BTreeMap::from([(subs[0].clone(), Some("fs".to_owned()))]);
+        let subs = sessions::Subs::of(&["file:///a"]);
+        let grants = BTreeMap::from([("file:///a".to_owned(), Some("fs".to_owned()))]);
         Retention::Awaiting {
             resource: held::Resource::first(&subs, &grants).unwrap(),
             stamp: Stamp {
@@ -600,7 +607,7 @@ mod retention_tests {
 
     #[test]
     fn a_timeout_ambiguous_ack_or_stale_check_cannot_publish_an_id() {
-        let mut ack = busbar_plugin_abi::records::Reply::new();
+        let mut ack = busbar_plugin_sdk::records::Reply::new();
         let applied = plane::CommittedRec {
             check: RESERVED_CHECKS + 1,
             outcome: commit::APPLIED,

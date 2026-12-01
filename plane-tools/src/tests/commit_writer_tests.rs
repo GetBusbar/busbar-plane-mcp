@@ -6,8 +6,8 @@
 //! `wire::commit_ops` cannot be run here (it writes into the host's `Out`, which a test cannot make),
 //! so `oracle` is its body, copied as it stands in `wire.rs`, over the same `Reply`.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::records::{
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
 

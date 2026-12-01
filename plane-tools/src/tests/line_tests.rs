@@ -4,7 +4,7 @@
 //! The line carrier's meanings: the fields a body implies, the stdio-era verbs, busbar's
 //! own asks issued in order and their retry, and what a line that answers busbar is.
 
-use busbar_contract::json::json;
+use busbar_plugin_sdk::json::json;
 
 use super::*;
 
@@ -79,7 +79,9 @@ fn a_line_answers_busbar_only_under_an_id_busbar_minted() {
         cancelled(crate::registry::Revision::R2026_07_28, &cancel),
         Some(json!(3))
     );
-    assert_ne!(id_key(&json!("1")), id_key(&json!(1)));
+    assert!(id_is(b"1", &json!(1)) && id_is(b"\"1\"", &json!("1")));
+    assert!(!id_is(b"\"1\"", &json!(1)) && !id_is(b"1", &json!("1")));
+    assert!(!id_is(b"12", &json!(1)) && !id_is(b"1", &json!(12)));
 }
 
 #[test]
@@ -135,14 +137,14 @@ fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_t
         "requestState": "sealed"
     });
     let mut ask =
-        LiveAsk::of(crate::raw::Raw::of(&original), b"{}".to_vec(), &result, 0).expect("a round");
+        LiveAsk::of(crate::raw::Raw::of(&original), answer_of(&result), 0).expect("a round");
     let first: Value =
-        busbar_contract::json::parse(&ask.issue(10).expect("the first ask")).unwrap();
+        busbar_plugin_sdk::json::parse(&ask.issue(10).expect("the first ask")).unwrap();
     assert_eq!(first["id"], "busbar:10");
     assert_eq!(first["method"], "elicitation/create");
     ask.answered(json!({ "action": "accept" }));
     let second: Value =
-        busbar_contract::json::parse(&ask.issue(11).expect("the second ask")).unwrap();
+        busbar_plugin_sdk::json::parse(&ask.issue(11).expect("the second ask")).unwrap();
     assert_eq!(second["method"], "roots/list");
     ask.answered(json!({ "roots": [] }));
     assert!(ask.issue(12).is_none(), "the round is spent");
@@ -157,7 +159,7 @@ fn a_live_round_issues_its_asks_in_order_and_its_retry_carries_the_answers_and_t
 
     let no_state =
         json!({ "resultType": "input_required", "inputRequests": { "a": { "method": "m" } } });
-    assert!(LiveAsk::of(crate::raw::Raw::of(&json!({})), Vec::new(), &no_state, 0).is_none());
+    assert!(LiveAsk::of(crate::raw::Raw::of(&json!({})), answer_of(&no_state), 0).is_none());
 }
 
 #[test]
@@ -176,7 +178,7 @@ fn a_live_ask_lapses_at_its_timeout() {
         "requestState": "sealed"
     });
     let mut ask =
-        LiveAsk::of(crate::raw::Raw::of(&json!({})), b"{}".to_vec(), &result, 0).expect("a round");
+        LiveAsk::of(crate::raw::Raw::of(&json!({})), answer_of(&result), 0).expect("a round");
     ask.issue(1).expect("the ask");
     assert!(!ask.lapsed(u64::MAX), "an ask never armed has no deadline");
     ask.arm(1_000);
@@ -204,12 +206,11 @@ fn an_upstream_ask_without_params_remains_without_params() {
     let result = json!({"inputRequests":{"a":{"method":"roots/list"}},"requestState":"sealed"});
     let mut live = LiveAsk::of(
         crate::raw::Raw::of(&json!({"params":{}})),
-        b"{}".to_vec(),
-        &result,
+        answer_of(&result),
         0,
     )
     .unwrap();
-    let request: Value = busbar_contract::json::parse(&live.issue(1).unwrap()).unwrap();
+    let request: Value = busbar_plugin_sdk::json::parse(&live.issue(1).unwrap()).unwrap();
     assert_eq!(request["method"], "roots/list");
     assert!(
         request.get("params").is_none(),
@@ -218,12 +219,11 @@ fn an_upstream_ask_without_params_remains_without_params() {
     let explicit = json!({"inputRequests":{"a":{"method":"roots/list","params":null}},"requestState":"sealed"});
     let mut live = LiveAsk::of(
         crate::raw::Raw::of(&json!({"params":{}})),
-        Vec::new(),
-        &explicit,
+        answer_of(&explicit),
         0,
     )
     .unwrap();
-    let request: Value = busbar_contract::json::parse(&live.issue(2).unwrap()).unwrap();
+    let request: Value = busbar_plugin_sdk::json::parse(&live.issue(2).unwrap()).unwrap();
     assert_eq!(request.get("params"), Some(&Value::new()));
 }
 
@@ -245,4 +245,9 @@ fn an_unknown_requested_line_revision_uses_the_shared_session_negotiation() {
     };
     assert_eq!(revision, crate::revision::negotiate(Some("2025-03-26")));
     assert_eq!(answer["result"]["protocolVersion"], revision.wire());
+}
+
+/// The `input_required` answer carrying `result`, as a line's caller is answered it.
+fn answer_of(result: &Value) -> crate::raw::Raw {
+    crate::raw::Raw::of(&json!({ "jsonrpc": "2.0", "id": "call-0", "result": result }))
 }

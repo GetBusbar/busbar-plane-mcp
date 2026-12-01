@@ -3,7 +3,7 @@
 
 //! `prompts/get` and `resources/read` answer from the section as the served engine does.
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::*;
 use crate::tests::everyone;
@@ -85,7 +85,7 @@ fn substitute_arguments<'t>(template: &'t str, params: Option<&Value>) -> Result
 }
 
 fn read(bytes: Vec<u8>) -> Value {
-    busbar_contract::json::parse(&bytes).expect("a document")
+    busbar_plugin_sdk::json::parse(&bytes).expect("a document")
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn nothing_reachable_is_not_found_and_a_missing_uri_is_invalid() {
 fn a_template_binds_one_segment_and_never_a_subtree() {
     let t = "file:///t/{id}/data";
     assert_eq!(
-        crate::catalogue::match_uri_template(t, "file:///t/7/data").map(|b| b["id"].clone()),
+        crate::catalogue::match_uri_template(t, "file:///t/7/data").map(|b| b["id"].to_string()),
         Some("7".to_string())
     );
     assert_eq!(

@@ -12,7 +12,7 @@ mod report;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use busbar_contract::json::{JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mcp-report-{name}"));
@@ -178,7 +178,7 @@ fn the_report_is_the_gates_schema() {
             cases,
         )),
     );
-    let v: Value = busbar_contract::json::parse(&bytes).expect("report is JSON");
+    let v: Value = busbar_plugin_sdk::json::parse(&bytes).expect("report is JSON");
     assert_eq!(
         v.get("schema").as_str(),
         Some("busbar.conformance.report/1")
@@ -209,6 +209,6 @@ fn the_report_is_the_gates_schema() {
     assert!(controls.get("baseline").get("sha256").as_str().is_some());
 
     let none = report::render(&suite, &tally, &legs, None);
-    let v: Value = busbar_contract::json::parse(&none).expect("report is JSON");
+    let v: Value = busbar_plugin_sdk::json::parse(&none).expect("report is JSON");
     assert!(v.get("controls").get("baseline").is_null());
 }

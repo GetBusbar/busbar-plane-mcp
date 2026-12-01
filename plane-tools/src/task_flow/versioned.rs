@@ -293,8 +293,8 @@ impl Mcp {
                 let then = Then::Update {
                     next: Next::Continue {
                         gen: state.gen,
-                        park,
-                        state,
+                        park: Box::new(park),
+                        state: Box::new(state),
                     },
                     answers: local.answers(),
                     relayed: relay,
@@ -310,7 +310,7 @@ impl Mcp {
 /// Historical asks used a bare nonce. The newer serializer prefixes the same nonce.
 fn relay_ask_key(handle: &str) -> Option<String> {
     let nonce = handle.strip_prefix("v2.").unwrap_or(handle);
-    well_formed(nonce).then(|| crate::session::ask_key(handle))
+    well_formed(nonce).then(|| crate::cold::fmt(format_args!("{}", crate::session::AskKey(handle))))
 }
 
 /// Check the live caller-scoped seal independently of the park. Admission and one-time
@@ -320,7 +320,7 @@ impl Mcp {
         let Some(park) = task.park.as_ref() else {
             return false;
         };
-        let Ok(ask) = busbar_contract::json::parse::<crate::ask::AskState>(bytes) else {
+        let Ok(ask) = busbar_plugin_sdk::json::parse::<crate::ask::AskState>(bytes) else {
             return false;
         };
         ask.principal == s.principal
@@ -331,7 +331,7 @@ impl Mcp {
             && ask.upstream.as_ref().is_some_and(|leg| {
                 park.operator
                     .as_ref()
-                    .is_none_or(|b| b.server() == leg.member)
+                    .is_none_or(|b| b.server() == &*leg.member)
                     && match &park.inputs {
                         Some(inputs) => {
                             ask.issued.as_ref().is_some_and(Vec::is_empty)

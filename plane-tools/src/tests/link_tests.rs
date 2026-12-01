@@ -7,7 +7,7 @@
 //! another origin, a channel that fails or ends early and a POST that is refused leave the stateless answer
 //! standing.
 
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 use crate::client::compat::INITIALIZE_ID;
@@ -32,7 +32,7 @@ fn template() -> OutboundCall {
             ("mcp-protocol-version".to_owned(), "2026-07-28".to_owned()),
             ("mcp-method".to_owned(), "tools/call".to_owned()),
         ],
-        body: busbar_contract::json::to_vec(&body).expect("a request"),
+        body: busbar_plugin_sdk::json::to_vec(&body).expect("a request"),
     }
 }
 
@@ -58,7 +58,7 @@ fn message(value: &Value) -> Vec<u8> {
     value.to_string().into_bytes()
 }
 
-fn sent(step: LinkStep) -> Exchange {
+fn sent(step: LinkStep<'_>) -> Exchange {
     match step {
         LinkStep::Send(exchange) => exchange,
         other => panic!("an exchange was due: {other:?}"),
@@ -109,7 +109,7 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     assert_eq!(init.call.verb, "POST");
     assert_eq!(init.call.target, "/messages?sessionId=abc");
     assert_eq!(field(&init.call, "authorization"), Some("Bearer t"));
-    let body: Value = busbar_contract::json::parse(&init.call.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&init.call.body).unwrap();
     assert_eq!(body["method"], "initialize");
     assert_eq!(body["params"]["protocolVersion"], "2024-11-05");
     // The POST's own answer is not the member's: it says nothing until the stream does.
@@ -118,13 +118,13 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     let initialized = sent(link.message(&message(&offer())));
     assert_eq!(initialized.exchange, ladder::exchange::INITIALIZED);
     assert_eq!(initialized.call.target, "/messages?sessionId=abc");
-    let body: Value = busbar_contract::json::parse(&initialized.call.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&initialized.call.body).unwrap();
     assert_eq!(body["method"], "notifications/initialized");
 
     let call = sent(link.posted(initialized.exchange, 202));
     assert_eq!(call.exchange, ladder::exchange::CALL);
     assert_eq!(call.call.target, "/messages?sessionId=abc");
-    let body: Value = busbar_contract::json::parse(&call.call.body).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&call.call.body).unwrap();
     assert_eq!(body["method"], "tools/call");
     assert_eq!(body["id"], 4_000_000_001u64);
     assert!(
@@ -135,15 +135,11 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     assert_eq!(link.posted(call.exchange, 202), LinkStep::Wait);
 
     let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
-    let LinkStep::Settle(answer) = link.message(&message(&result)) else {
+    let answered = message(&result);
+    let LinkStep::Answered(raw) = link.message(&answered) else {
         panic!("the call's answer settles the link");
     };
-    assert_eq!(answer.status, 200);
-    assert!(!answer.sse);
-    assert_eq!(
-        busbar_contract::json::parse_value(&answer.raw).unwrap(),
-        result
-    );
+    assert_eq!(busbar_plugin_sdk::json::parse_value(raw).unwrap(), result);
     assert!(link.over());
     assert_eq!(
         link.message(&message(&result)),
@@ -177,7 +173,7 @@ fn a_path_the_stream_names_is_posted_to_on_the_members_origin() {
     let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
     assert!(matches!(
         kept.message(&message(&result)),
-        LinkStep::Settle(_)
+        LinkStep::Answered(_)
     ));
     assert!(first.origin && kept.held());
     let carried = kept
@@ -281,12 +277,12 @@ fn a_members_message_ahead_of_the_calls_answer_is_kept_for_the_call_to_relay() {
         "params": {"progressToken": "busbar-1", "progress": 1, "total": 2}});
     let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
     assert_eq!(link.message(&message(&progress)), LinkStep::Wait);
-    let LinkStep::Settle(_) = link.message(&message(&result)) else {
+    let LinkStep::Answered(_) = link.message(&message(&result)) else {
         panic!("the call's answer settles the link");
     };
     let notices = link.take_notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
-    let kept: Value = busbar_contract::json::parse(notices[0].as_bytes()).unwrap();
+    let kept: Value = busbar_plugin_sdk::json::parse(notices.iter().next().unwrap()).unwrap();
     assert_eq!(kept, progress);
     assert!(link.take_notices().is_empty(), "taken once");
 }

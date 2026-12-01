@@ -11,18 +11,18 @@ use super::super::peer::{
     ServerRequestVerb,
 };
 use crate::client::jsonrpc::ServerRequestGrants;
-use busbar_contract::json::JsonValueTrait as _;
+use busbar_plugin_sdk::json::JsonValueTrait as _;
 
 fn line(raw: &str) -> Vec<u8> {
     raw.as_bytes().to_vec()
 }
 
 /// The tree of bytes the plane wrote to a child, for the assertions.
-fn tree(bytes: &[u8]) -> busbar_contract::json::Value {
-    busbar_contract::json::parse(bytes).expect("what is written is JSON")
+fn tree(bytes: &[u8]) -> busbar_plugin_sdk::json::Value {
+    busbar_plugin_sdk::json::parse(bytes).expect("what is written is JSON")
 }
 
-fn raw_id(id: busbar_contract::json::Value) -> crate::raw::Raw {
+fn raw_id(id: busbar_plugin_sdk::json::Value) -> crate::raw::Raw {
     crate::raw::Raw::of(&id)
 }
 
@@ -104,7 +104,7 @@ fn an_unknown_request_is_answered_and_an_unknown_notification_is_not() {
 /// `ping` IS ANSWERED UNCONDITIONALLY, and it is the ONLY request that is.
 #[test]
 fn ping_is_answered_with_an_empty_result_under_no_grants() {
-    let id = raw_id(busbar_contract::json::json!(9));
+    let id = raw_id(busbar_plugin_sdk::json::json!(9));
     let reply = tree(
         &answer(
             &id,
@@ -115,7 +115,7 @@ fn ping_is_answered_with_an_empty_result_under_no_grants() {
         .expect("busbar answers a ping itself: it is keepalive, not an ask"),
     );
     assert_eq!(reply["id"], 9);
-    assert_eq!(reply["result"], busbar_contract::json::json!({}));
+    assert_eq!(reply["result"], busbar_plugin_sdk::json::json!({}));
     assert!(
         reply.get("error").is_none(),
         "a ping is never refused: {reply}"
@@ -143,8 +143,13 @@ fn the_three_authority_asks_are_denied_by_default_and_name_their_grant() {
             "{kind} must be denied when the operator granted nothing"
         );
         let reply = tree(
-            &answer(&raw_id(busbar_contract::json::json!(3)), verb, &none, "fs")
-                .expect("an ungranted ask is refused on the child's input"),
+            &answer(
+                &raw_id(busbar_plugin_sdk::json::json!(3)),
+                verb,
+                &none,
+                "fs",
+            )
+            .expect("an ungranted ask is refused on the child's input"),
         );
         let message = reply["error"]["message"].as_str().unwrap_or_default();
         assert!(
@@ -179,14 +184,14 @@ fn granted_asks_need_a_separate_transport_decision() {
         assert!(all.allows(ask), "{}", ask.key());
         assert!(!ServerRequestGrants::default().allows(ask));
         assert_eq!(
-            answer(&raw_id(busbar_contract::json::json!(1)), verb, &all, "fs"),
+            answer(&raw_id(busbar_plugin_sdk::json::json!(1)), verb, &all, "fs"),
             None,
             "the grant check defers `{}` to its transport",
             ask.key()
         );
         assert!(
             answer(
-                &raw_id(busbar_contract::json::json!(1)),
+                &raw_id(busbar_plugin_sdk::json::json!(1)),
                 verb,
                 &ServerRequestGrants::default(),
                 "fs"

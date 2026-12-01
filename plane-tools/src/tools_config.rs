@@ -6,8 +6,8 @@
 //! `upstream_credentials` are reserved at the section level as on every plane. A published wire
 //! name resolves to exactly one `(server, tool)`, enforced by [`validate_published_names`].
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
-use busbar_contract::{config::UpstreamCreds, section::read_section};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::{config::UpstreamCreds, section::read_section};
 
 use serde::{Deserialize, Serialize};
 
@@ -149,8 +149,8 @@ pub struct McpTlsCfg {
     pub trust: Option<String>,
     /// busbar's client certificate (PEM chain and key, one secret reference; core's
     /// `tls.client_identity`).
-    #[serde(default)]
-    pub client_identity: Option<busbar_contract::secret_ref::SecretRef>,
+    #[serde(default, deserialize_with = "optional_reference")]
+    pub client_identity: Option<Value>,
 }
 
 impl McpTlsCfg {
@@ -163,9 +163,11 @@ impl McpTlsCfg {
     /// Whether busbar presents a client certificate from this block.
     #[must_use]
     pub fn presents_identity(&self) -> bool {
+        // Core's generic secret pass walks this subtree and resolves every reference position; the plane keeps it
+        // verbatim and never reads the reference's shape. Present = configured.
         self.client_identity
             .as_ref()
-            .is_some_and(|r| !matches!(r, busbar_contract::secret_ref::SecretRef::None))
+            .is_some_and(|reference| !is_none_reference(reference))
     }
 }
 
@@ -558,7 +560,7 @@ pub struct McpServerDefCfg {
     pub sampling_bounds: SamplingBoundsCfg,
     /// The outbound credential mode; overrides the section-level default (SCALAR = OVERRIDE).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_credentials: Option<busbar_contract::config::UpstreamCreds>,
+    pub upstream_credentials: Option<busbar_plugin_sdk::config::UpstreamCreds>,
     /// Hooks attached to this server by bare name; adds to the section-level `tools.hooks:`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<String>,
@@ -596,50 +598,61 @@ impl ServerTransport {
 /// A literal, read only until `open` hands the child environment to core upstream config.
 ///
 /// Consumer configuration retains opaque secret custody and cannot be serialized.
-#[derive(Clone, PartialEq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum ChildEnvValue {
     /// A literal value; first, so a scalar is never read as a reference.
     Plain(String),
-    /// A secret reference (`{ env: K }` / `{ file: P }`), resolved by the built-in resolver at spawn.
-    Secret(busbar_contract::secret_ref::SecretRef),
+    /// A secret reference (`{ env: K }` / `{ file: P }`): an opaque subtree kept verbatim. Core's generic secret pass
+    /// resolves every reference position in the plugin's settings; the plane never matches on its shape.
+    Secret(#[serde(deserialize_with = "reference")] Value),
 }
 
-/// `Eq` asserted: `SecretRef` derives only `PartialEq`, and no field is a float.
-impl Eq for ChildEnvValue {}
+/// A secret reference is an object or a string; a number, a bool or an array is no reference.
+fn reference<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    use serde::de::Error as _;
+    let value = <Value as serde::Deserialize>::deserialize(d)?;
+    if value.is_object() || value.is_str() {
+        Ok(value)
+    } else {
+        Err(D::Error::custom(
+            "a secret reference is an object or a string",
+        ))
+    }
+}
+
+/// [`reference`] where the key may be absent or null.
+fn optional_reference<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    use serde::de::Error as _;
+    let value = <Option<Value> as serde::Deserialize>::deserialize(d)?;
+    match value {
+        Some(v) if !(v.is_null() || v.is_object() || v.is_str()) => Err(D::Error::custom(
+            "a secret reference is an object or a string",
+        )),
+        // One reference names the one module that resolves it; a map of several (`cert:` and `key:`
+        // apart) is not core's `tls.client_identity` spelling.
+        Some(v) if v.is_object() && v.get("module").is_none() => Err(D::Error::custom(
+            "a secret reference object names its `module`",
+        )),
+        other => Ok(other),
+    }
+}
+
+/// Whether a reference names no secret at all (null, `"none"`, `{ module: none }`): the old `SecretRef::None`.
+/// Nothing else of the reference is read; core's secret pass owns the rest.
+fn is_none_reference(reference: &Value) -> bool {
+    reference.is_null()
+        || reference.as_str() == Some("none")
+        || reference.get("module").and_then(|m| m.as_str()) == Some("none")
+}
 
 /// `Debug` by hand: a literal has no bytes to show; a reference names where the value lives.
 impl std::fmt::Debug for ChildEnvValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ChildEnvValue::Plain(_) => f.write_str("Plain(<redacted>)"),
-            ChildEnvValue::Secret(r) => f.debug_tuple("Secret").field(r).finish(),
+            ChildEnvValue::Secret(_) => f.write_str("Secret(<reference>)"),
         }
-    }
-}
-
-/// Whether `url` is plaintext `http://` to a LOOPBACK host (`localhost`, `*.localhost`, `127/8`,
-/// `::1`): the one plaintext a registration's own URL may use at 1.6.0. Every other host needs
-/// https; a per-destination plaintext opt-in in core's `advanced.allow_destinations` arrives later.
-pub(crate) fn http_to_loopback(url: &str) -> bool {
-    let Ok(parts) = busbar_contract::net::parse_url(url) else {
-        return false;
-    };
-    if !parts.scheme.eq_ignore_ascii_case("http") {
-        return false;
-    }
-    let host = parts
-        .host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    match busbar_contract::net::host_ip(&host) {
-        Some(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Some(std::net::IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        None => host == "localhost" || host.ends_with(".localhost"),
     }
 }
 
@@ -650,13 +663,47 @@ pub struct ToolsCfg {
     /// The ALL-MCP attach list (the reserved `tools.hooks:` key). LIST ⇒ ADDITIVE.
     pub all_server_hooks: Vec<String>,
     /// The ALL-MCP `upstream_credentials:` default. SCALAR ⇒ OVERRIDE.
-    pub all_server_upstream_credentials: Option<busbar_contract::config::UpstreamCreds>,
+    pub all_server_upstream_credentials: Option<busbar_plugin_sdk::config::UpstreamCreds>,
     /// The registrations. Insertion-ordered, so catalogue construction and every operator-facing
     /// listing are deterministic rather than hash-ordered.
     pub servers: indexmap::IndexMap<String, McpServerDefCfg>,
 }
 
 impl ToolsCfg {
+    /// The Apps approval digests: every approved tool whose metadata carries UI must hold the versioned definition and
+    /// metadata digest. This hashes, so it is NOT part of `read` or the offline check (core runs CHECK on a host that
+    /// denies crypto, often before open); `open` runs it after the host table is installed.
+    ///
+    /// # Errors
+    /// The first approval whose digest is not the versioned one, in the plane's own words.
+    pub fn validate_apps_digests(&self) -> Result<(), String> {
+        for (name, def) in &self.servers {
+            let at = format!("`tools.{name}`");
+            for (tool, allow) in &def.tools_allow {
+                if crate::apps::tool_meta(allow.meta.as_ref(), def.apps.allow_legacy_resource_meta)?
+                    .is_none()
+                {
+                    continue;
+                }
+                let expected = crate::apps::digest(
+                    tool,
+                    allow.description.as_deref().unwrap_or(""),
+                    allow.input_schema.as_ref().unwrap_or(&json!({})),
+                    allow.meta.as_ref(),
+                    def.apps.allow_legacy_resource_meta,
+                )?;
+                if allow
+                    .schema_hash
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty() && h.trim() != expected)
+                {
+                    return Err(format!("{at}: Apps approval requires the versioned definition and metadata digest {expected}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The effective upstream-credential mode for one server (SCALAR ⇒ OVERRIDE).
     pub fn effective_upstream_credentials(&self, server: &str) -> Option<UpstreamCreds> {
         self.servers
@@ -895,7 +942,7 @@ fn spki_digest(text: &str) -> bool {
     if hex.len() == 64 {
         return hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
-    busbar_contract::transport::trust::canonical_key_pin(text).is_ok()
+    busbar_plugin_sdk::net::canonical_key_pin(text).is_ok()
 }
 
 /// THE CLIENT IDENTITY, matched against the pin's mechanism.
@@ -951,13 +998,13 @@ impl McpServerDefCfg {
     }
 
     /// The budget of one fetch this door makes of the server, milliseconds: its `timeout:` as the
-    /// kernel judged it (the one reading, `busbar_contract::section::entry_timeout_ms`), else
+    /// kernel judged it (the one reading, `busbar_plugin_sdk::section::entry_timeout_ms`), else
     /// [`DEFAULT_UPSTREAM_TIMEOUT_MS`].
     #[must_use]
     pub fn timeout_ms(&self) -> u64 {
         self.timeout
             .as_deref()
-            .and_then(|t| busbar_contract::section::entry_timeout_ms(t).ok())
+            .and_then(|t| busbar_plugin_sdk::section::entry_timeout_ms(t).ok())
             .unwrap_or(DEFAULT_UPSTREAM_TIMEOUT_MS)
     }
 
@@ -969,7 +1016,7 @@ impl McpServerDefCfg {
     pub fn verify_ttl_ms(&self) -> Option<u64> {
         match self.verify_ttl.as_deref() {
             None => Some(DEFAULT_VERIFY_TTL_MS),
-            Some(written) => busbar_contract::duration::parse_duration_secs(written)
+            Some(written) => busbar_plugin_sdk::duration::parse_duration_secs(written)
                 .ok()
                 .map(|secs| secs.saturating_mul(1_000)),
         }
@@ -1113,7 +1160,7 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
         validate_local_program(&at, def)?;
     }
     if let Some(timeout) = &def.timeout {
-        busbar_contract::section::entry_timeout_ms(timeout)
+        busbar_plugin_sdk::section::entry_timeout_ms(timeout)
             .map_err(|_| format!("{at}: invalid `timeout:` duration"))?;
     }
     if def.verify_ttl_ms().is_none() {
@@ -1152,20 +1199,6 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
         {
             if !def.apps.enabled {
                 return Err(format!("{at}: UI metadata requires apps.enabled"));
-            }
-            let expected = crate::apps::digest(
-                tool,
-                allow.description.as_deref().unwrap_or(""),
-                allow.input_schema.as_ref().unwrap_or(&json!({})),
-                allow.meta.as_ref(),
-                def.apps.allow_legacy_resource_meta,
-            )?;
-            if allow
-                .schema_hash
-                .as_deref()
-                .is_some_and(|h| !h.trim().is_empty() && h.trim() != expected)
-            {
-                return Err(format!("{at}: Apps approval requires the versioned definition and metadata digest {expected}"));
             }
             if let Some(uri) = crate::apps::resource_uri(&ui) {
                 if !def.apps.resources.contains_key(&*uri) {

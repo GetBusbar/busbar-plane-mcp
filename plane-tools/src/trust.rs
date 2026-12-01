@@ -47,7 +47,7 @@ use crate::tools_config::McpServerDefCfg;
 pub fn tool_digest(
     name: &str,
     description: &str,
-    input_schema: &busbar_contract::json::Value,
+    input_schema: &busbar_plugin_sdk::json::Value,
 ) -> String {
     let mut framed = Vec::new();
 
@@ -55,22 +55,22 @@ pub fn tool_digest(
         framed.extend_from_slice(&(part.len() as u64).to_be_bytes());
         framed.extend_from_slice(part.as_bytes());
     }
-    format!("sha256:{}", busbar_contract::redacted::sha256_hex(&framed))
+    format!("sha256:{}", crate::digest::sha256_hex(&framed))
 }
 
 /// `value` with every object's keys sorted, recursively: key ORDER is not drift, any change of key,
 /// value or shape is.
 #[cfg(test)]
 #[must_use]
-pub fn canonical_json(value: &busbar_contract::json::Value) -> String {
+pub fn canonical_json(value: &busbar_plugin_sdk::json::Value) -> String {
     let mut out = String::new();
     write_canonical(value, &mut out);
     out
 }
 
 #[cfg(test)]
-fn write_canonical(value: &busbar_contract::json::Value, out: &mut String) {
-    use busbar_contract::json::{self, JsonContainerTrait as _};
+fn write_canonical(value: &busbar_plugin_sdk::json::Value, out: &mut String) {
+    use busbar_plugin_sdk::json::{self, JsonContainerTrait as _};
     if let Some(map) = value.as_object() {
         let mut sorted: Vec<_> = map.iter().collect();
         sorted.sort_by_key(|(a, _)| *a);
@@ -216,7 +216,7 @@ pub fn catalogue_hash(observation: &Observation) -> String {
 /// The 32 bytes [`catalogue_hash`] writes as hex.
 #[must_use]
 pub fn catalogue_digest(observation: &Observation) -> [u8; 32] {
-    let mut context = busbar_contract::crypto::Sha256::new();
+    let mut context = crate::digest::Sha256::new();
     for (name, digest) in &observation.capabilities {
         context.update(name.as_bytes());
         context.update(&[0]);

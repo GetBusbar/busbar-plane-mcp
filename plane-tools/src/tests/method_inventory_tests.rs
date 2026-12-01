@@ -5,7 +5,7 @@
 //! (generated from rmcp's own model; it moved here from busbar's `qa/`).
 
 use crate::client::peer::{classify, ServerMessage};
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
 /// The MCP method inventory.
 fn inventory() -> String {
@@ -13,7 +13,7 @@ fn inventory() -> String {
 }
 
 fn line(raw: &str) -> Vec<u8> {
-    busbar_contract::json::parse_str::<busbar_contract::json::Value>(raw)
+    busbar_plugin_sdk::json::parse_str::<busbar_plugin_sdk::json::Value>(raw)
         .expect("the fixture is JSON");
     raw.as_bytes().to_vec()
 }
@@ -22,8 +22,8 @@ fn line(raw: &str) -> Vec<u8> {
 /// both transports: the methods a client may originate.
 fn inventory_methods() -> std::collections::BTreeSet<String> {
     let raw = inventory();
-    let doc: busbar_contract::json::Value =
-        busbar_contract::json::parse_str(&raw).expect("method-inventory.json parses");
+    let doc: busbar_plugin_sdk::json::Value =
+        busbar_plugin_sdk::json::parse_str(&raw).expect("method-inventory.json parses");
     doc["cells"]
         .as_array()
         .expect("a `cells` array")
@@ -92,8 +92,8 @@ fn the_issued_method_set_accounts_for_the_inventory() {
         crate::apps_flow::read_request("https://fs.example/mcp", &1, &mapping, &Default::default());
     let discover = crate::client::jsonrpc::channel_discover(&crate::raw::Raw::of(&1));
     for bytes in [resource.body, discover] {
-        let message: busbar_contract::json::Value =
-            busbar_contract::json::parse(&bytes).expect("upstream request");
+        let message: busbar_plugin_sdk::json::Value =
+            busbar_plugin_sdk::json::parse(&bytes).expect("upstream request");
         issued.insert(message["method"].as_str().expect("method").to_owned());
     }
     let invented: Vec<&String> = issued.difference(&owed).collect();
@@ -117,7 +117,8 @@ fn the_issued_method_set_accounts_for_the_inventory() {
 #[test]
 fn every_server_originated_method_in_the_inventory_is_classified() {
     let raw = inventory();
-    let doc: busbar_contract::json::Value = busbar_contract::json::parse_str(&raw).expect("parses");
+    let doc: busbar_plugin_sdk::json::Value =
+        busbar_plugin_sdk::json::parse_str(&raw).expect("parses");
     let owed: Vec<String> = doc["cells"]
         .as_array()
         .expect("cells")

@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use busbar_contract::json;
-use busbar_contract::jsonrpc::result_bytes;
+use busbar_plugin_sdk::json;
+use busbar_plugin_sdk::jsonrpc::result_bytes;
 
 use crate::codec::json;
 use crate::raw::Raw;
@@ -45,8 +45,8 @@ pub(crate) mod read {
     use std::borrow::Cow;
     use std::collections::BTreeMap;
 
-    use busbar_contract::json::{self, LazyValue};
-    use busbar_contract::spans;
+    use busbar_plugin_sdk::json::{self, LazyValue};
+    use busbar_plugin_sdk::spans;
     /// One member's value, as its written bytes, in a map the facade writes in key order.
     pub(crate) struct Verbatim<'a>(pub(crate) &'a [u8]);
 
@@ -249,11 +249,16 @@ mod authored {
             &self.key
         }
 
-        /// The ask taken apart, its key, method and `params` moved out: what a parked task
-        /// keeps of it.
+        /// The ask's method.
         #[must_use]
-        pub fn into_parts(self) -> (String, String, Raw) {
-            (self.key, self.method, self.params)
+        pub fn method(&self) -> &str {
+            &self.method
+        }
+
+        /// The ask's `params`, as written.
+        #[must_use]
+        pub fn params(&self) -> &Raw {
+            &self.params
         }
     }
 }
@@ -338,7 +343,7 @@ pub struct AskState {
 pub struct UpstreamLeg {
     /// The registration that asked.
     #[serde(rename = "m")]
-    pub member: String,
+    pub member: std::sync::Arc<str>,
     /// The upstream's own `requestState`, verbatim.
     #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
     pub state: Option<crate::raw::Raw>,
@@ -759,14 +764,14 @@ pub struct Bind<'a> {
 #[must_use]
 pub fn digest_arguments(arguments: &(impl serde::Serialize + ?Sized)) -> String {
     let mut hashing = Hashing {
-        context: busbar_contract::crypto::Sha256::new(),
+        context: crate::digest::Sha256::new(),
         buf: [0; HASHING_CHUNK],
         len: 0,
     };
     let digest = match json::to_writer(&mut hashing, arguments) {
         Ok(()) => hashing.finish(),
         // As `to_vec(..).unwrap_or_default()`: a serialisation that fails hashes nothing.
-        Err(_) => busbar_contract::crypto::sha256(b""),
+        Err(_) => crate::digest::sha256(b""),
     };
     hex_text(digest.as_ref())
 }
@@ -775,7 +780,7 @@ pub fn digest_arguments(arguments: &(impl serde::Serialize + ?Sized)) -> String 
 /// taken straight over those bytes.
 #[must_use]
 pub fn digest_written(arguments: &crate::raw::Raw) -> String {
-    hex_text(busbar_contract::crypto::sha256(arguments.as_bytes()).as_ref())
+    hex_text(crate::digest::sha256(arguments.as_bytes()).as_ref())
 }
 
 /// `bytes` as lowercase hex text: the digest the call keeps.
@@ -792,7 +797,7 @@ const HASHING_CHUNK: usize = 512;
 /// A writer hashing what is written, in [`HASHING_CHUNK`] pieces (the facade writes a value in
 /// many small pieces; one hash update each would cost more than the copy).
 struct Hashing {
-    context: busbar_contract::crypto::Sha256,
+    context: crate::digest::Sha256,
     buf: [u8; HASHING_CHUNK],
     len: usize,
 }
@@ -854,17 +859,39 @@ fn declared_asks<'a>(
 /// THE ASKS OF ONE ROUND busbar makes of its caller from inside a task, filtered to the capabilities
 /// the caller declared (the served engine's `asks_for_round`): an ask whose capability the caller
 /// did not declare is not made.
-#[must_use]
-pub fn asks_for_round(round: &AskRoundCfg, capabilities: &Raw) -> Vec<CallerAsk> {
-    let mut asks = Vec::with_capacity(round.len());
-    for (key, cfg) in round {
-        if capability_of(&cfg.method)
-            .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
-        {
-            asks.push(CallerAsk::from_config(key, cfg));
-        }
+/// Read lazily: an ask is made a [`CallerAsk`] only when it is kept ([`RoundAsk::into_caller_ask`]).
+pub fn asks_for_round<'a>(
+    round: &'a AskRoundCfg,
+    capabilities: &'a Raw,
+) -> impl Iterator<Item = RoundAsk<'a>> + Clone + 'a {
+    round
+        .iter()
+        .filter(move |(_, cfg)| {
+            capability_of(&cfg.method)
+                .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
+        })
+        .map(|(key, cfg)| RoundAsk { key, cfg })
+}
+
+/// One configured ask of a round, not yet made: its key is read first, and only a kept ask is built.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundAsk<'a> {
+    key: &'a str,
+    cfg: &'a crate::tools_config::AskEntryCfg,
+}
+
+impl RoundAsk<'_> {
+    /// The ask's key.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        self.key
     }
-    asks
+
+    /// The ask, made.
+    #[must_use]
+    pub fn into_caller_ask(self) -> CallerAsk {
+        CallerAsk::from_config(self.key, self.cfg)
+    }
 }
 
 /// The decision, in order: no rounds; the presented state opened and matched; the

@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use busbar_contract::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 pub const SCHEMA: &str = "busbar.conformance.report/1";
 
@@ -49,7 +49,7 @@ fn unstamped(rest: &str) -> Option<&str> {
 
 fn read_json(path: &Path) -> Result<Value, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    busbar_contract::json::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    busbar_plugin_sdk::json::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The counts over the required scenarios of `required`, read from the kit's directories in `results`.
@@ -192,7 +192,7 @@ pub fn render(
         "skipped": skipped,
         "controls": {"control": control, "negative_control": negative, "baseline": baseline},
     });
-    busbar_contract::json::to_vec(&report).unwrap_or_default()
+    busbar_plugin_sdk::json::to_vec(&report).unwrap_or_default()
 }
 
 /// The driver: `--out DIR --results DIR --required FILE --legs FILE --name N --version V --commit C

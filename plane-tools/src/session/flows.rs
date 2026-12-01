@@ -5,13 +5,12 @@
 //! session, the session's DELETE, the legacy `2024-11-05` event stream (a detached response that collects
 //! its answers from a mailbox of records). The rules and words are `sessions`; this writes the records.
 
-use busbar_contract::json::{JsonValueTrait as _, Value};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{
-    self, tag, DetachRec, LookupHit, LookupRec, PlaneReq, Respond, SignalRec, WakeAt,
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::plane::{
+    self, tag, DetachRec, LookupHit, PlaneReq, Respond, SignalRec, WakeAt,
 };
-use busbar_plugin_abi::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
+use busbar_plugin_sdk::records::{commit, tag as generic, Out, Records, U32Rec, Writer};
 
 use super::{wait, Call, Stage};
 use crate::answer::STATUS_ACCEPTED;
@@ -53,9 +52,9 @@ struct Stream {
 /// What a call knows of its session.
 #[derive(Debug)]
 pub(super) struct Ses {
-    id: String,
+    id: sessions::SessionId,
     carriage: Carriage,
-    header: Option<String>,
+    header: crate::revision::VersionHeader,
     then: Then,
     /// The message the session record is being read for, as written.
     message: Option<Raw>,
@@ -79,9 +78,9 @@ impl Ses {
     #[cfg(test)]
     pub(super) fn in_session() -> Self {
         Ses {
-            id: String::new(),
+            id: sessions::SessionId::default(),
             carriage: Carriage::Endpoint,
-            header: None,
+            header: crate::revision::VersionHeader::Absent,
             then: Then::Message,
             message: None,
             opening: None,
@@ -108,9 +107,9 @@ impl Ses {
 
     fn new(h: &Host, now_ns: u64) -> Self {
         Ses {
-            id: String::new(),
+            id: sessions::SessionId::default(),
             carriage: Carriage::Endpoint,
-            header: None,
+            header: crate::revision::VersionHeader::Absent,
             then: Then::Message,
             message: None,
             opening: None,
@@ -171,10 +170,21 @@ impl Ses {
         buf: &mut Vec<u8>,
         message: &[u8],
     ) -> Result<(), Fail> {
-        let key = sessions::mailbox_key(&self.id, self.now_ns, &self.salt, self.seq);
+        let key = sessions::MailboxKey {
+            id: &self.id,
+            now_ns: self.now_ns,
+            salt: &self.salt,
+            seq: self.seq,
+        };
         self.seq = self.seq.saturating_add(1);
         sessions::message_event(message, |event| {
-            wire::store_caller(out, buf, &key, event, sessions::MAILBOX_TTL_S)
+            wire::store_caller_at(
+                out,
+                buf,
+                format_args!("{key}"),
+                event,
+                sessions::MAILBOX_TTL_S,
+            )
         })?;
         out.put_pod_tail(
             tag::SIGNAL,
@@ -270,10 +280,11 @@ impl Mcp {
         h: &Host,
         req: &PlaneReq<'_>,
         call: &mut Call,
-        value: &Option<Value>,
+        body: &[u8],
+        raw: &mut Option<Raw>,
         out: &mut Out<'_>,
     ) -> Result<bool, Fail> {
-        let arrival = sessions::arrive(
+        let (arrival, written) = sessions::arrive_body(
             req.method.get(),
             req.query.get().trim_start_matches('?'),
             call.fields
@@ -285,8 +296,10 @@ impl Mcp {
                 .iter()
                 .filter(|(name, _)| name == crate::codec::H_PROTOCOL_VERSION)
                 .map(|(_, value)| value.as_str()),
-            value.as_ref(),
+            body,
         );
+        *raw = written;
+        let value = &*raw;
         match arrival {
             Arrival::Stateless => return Ok(false),
             Arrival::NotAllowed => {
@@ -299,9 +312,8 @@ impl Mcp {
             Arrival::Unknown => {
                 let id = value
                     .as_ref()
-                    .and_then(|v| v.get("id"))
-                    .filter(|id| !id.is_null())
-                    .map(Raw::of);
+                    .and_then(|v| v.at("/id"))
+                    .filter(|id| id.as_bytes() != b"null");
                 call.direct(
                     out,
                     sessions::STATUS_NOT_FOUND,
@@ -322,7 +334,7 @@ impl Mcp {
                     id: Raw::of(&id),
                     revision,
                     legacy: None,
-                    caps: value.as_ref().and_then(sessions::initialize_caps),
+                    caps: value.as_ref().and_then(sessions::initialize_caps_written),
                 });
                 call.ses = Some(ses);
                 self.gather_open(h, call, out)?;
@@ -334,31 +346,30 @@ impl Mcp {
                 header,
                 then,
             } => {
-                let mut ses = Ses::new(h, call.wall_ns);
-                ses.id = id;
-                ses.carriage = carriage;
-                ses.header = header;
-                ses.then = then;
-                ses.message = value.as_ref().map(Raw::of);
+                let ses = Ses {
+                    id,
+                    carriage,
+                    header,
+                    then,
+                    message: value.clone(),
+                    ..Ses::new(h, call.wall_ns)
+                };
                 // The session id is the anonymous caller's caller reference: its records are
                 // looked up under it (a foreign or guessed id finds nothing: 404).
                 wire::handle(out, &ses.id)?;
-                wire::lookup_caller(out, &sessions::session_key(&ses.id))?;
+                wire::lookup_caller_at(
+                    out,
+                    &mut call.scratch,
+                    format_args!("{}", sessions::SessionKey(&ses.id)),
+                )?;
                 if call.project
                     && then == Then::Message
-                    && value
-                        .as_ref()
-                        .and_then(|v| v.get("method"))
-                        .and_then(Value::as_str)
+                    && value.as_ref().and_then(|v| v.text_at("/method")).as_deref()
                         == Some(crate::codec::METHOD_TOOLS_CALL)
                 {
                     // Core accepts the conversation only here, before it answers the session lookup.
                     // The message is read in the revision its header names (none: `2024-11-05`).
-                    let revision = ses
-                        .header
-                        .as_deref()
-                        .and_then(Revision::parse)
-                        .unwrap_or(Revision::R2024_11_05);
+                    let revision = ses.header.revision().unwrap_or(Revision::R2024_11_05);
                     let params = ses
                         .message
                         .as_ref()
@@ -440,10 +451,10 @@ impl Mcp {
         };
         let id = sessions::hex(&raw);
         wire::handle(out, &id)?;
-        wire::store_caller(
+        wire::store_caller_at(
             out,
             &mut s.scratch,
-            &sessions::session_key(&id),
+            format_args!("{}", sessions::SessionKey(&id)),
             &rec.encode(),
             sessions::SESSION_TTL_S,
         )?;
@@ -496,7 +507,7 @@ impl Mcp {
                 .swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             h.log_error(
-                busbar_plugin_abi::host::level::WARN,
+                busbar_plugin_sdk::host::level::WARN,
                 sessions::UNGOVERNED_STREAM,
                 "an MCP 2024-11-05 event stream opened on the ungoverned chain: every caller is one owner, so a session id isolates nothing between callers",
             );
@@ -508,10 +519,10 @@ impl Mcp {
         let id = sessions::hex(&raw);
         let rec = SessionRec::new(Revision::R2024_11_05, true);
         wire::handle(out, &id)?;
-        wire::store_caller(
+        wire::store_caller_at(
             out,
             &mut call.scratch,
-            &sessions::session_key(&id),
+            format_args!("{}", sessions::SessionKey(&id)),
             &rec.encode(),
             sessions::SESSION_TTL_S,
         )?;
@@ -541,9 +552,9 @@ impl Mcp {
                 mono_ns: h.mono_ns().saturating_add(sessions::POLL_NS),
             },
         )?;
-        self.stream_adopt(call, slot, id.clone(), h.mono_ns());
         let mut ses = Ses::new(h, call.wall_ns);
-        ses.id = id;
+        ses.id = sessions::SessionId::new(&id).ok_or_else(Fail::unsupported)?;
+        self.stream_adopt(call, slot, id, h.mono_ns());
         ses.stream = Some(Stream { armed: true });
         call.ses = Some(ses);
         call.stage = Stage::Answered;
@@ -562,7 +573,6 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let id = ses_id(s);
-        let key = sessions::session_key(&id);
         let mut found = None;
         for rec in Records::new(bytes).flatten() {
             if rec.tag != tag::LOOKUP_HIT {
@@ -573,7 +583,7 @@ impl Mcp {
                     .ok()
                     .and_then(|n| tail.split_at_checked(n))
                 {
-                    if name == key.as_bytes() {
+                    if sessions::SessionKey(&id).names(name) {
                         found = SessionRec::decode(value).map(|rec| (rec, value));
                     }
                 }
@@ -585,7 +595,7 @@ impl Mcp {
                 match committed {
                     Some(commit::APPLIED) => {
                         return match next {
-                            SessionNext::Message(step) => self.session_step(h, s, step, rec, out),
+                            SessionNext::Message(step) => self.session_step(h, s, step, &rec, out),
                             SessionNext::Answer(Ok(body)) => s.answer(out, 200, &body),
                             SessionNext::Answer(Err(refusal)) => s.refuse(out, &refusal),
                         };
@@ -595,7 +605,11 @@ impl Mcp {
                         if let Some(ses) = s.ses.as_mut().filter(|ses| ses.write_retries < 3) {
                             ses.write_retries += 1;
                             s.waiting |= wait::SESSION;
-                            return wire::lookup_caller(out, &key);
+                            return wire::lookup_caller_at(
+                                out,
+                                &mut s.scratch,
+                                format_args!("{}", sessions::SessionKey(&id)),
+                            );
                         }
                     }
                     _ => {}
@@ -627,10 +641,7 @@ impl Mcp {
         let Some((rec, expected)) = found else {
             return self.session_refused(s, sessions::STATUS_NOT_FOUND, out);
         };
-        let Some((carriage, header, then)) = s
-            .ses
-            .as_ref()
-            .map(|x| (x.carriage, x.header.as_deref(), x.then))
+        let Some((carriage, header, then)) = s.ses.as_ref().map(|x| (x.carriage, x.header, x.then))
         else {
             return Ok(());
         };
@@ -640,7 +651,12 @@ impl Mcp {
         };
         match then {
             Then::Delete => {
-                wire::commit_redeem(out, super::COMMIT_CHECK, &key, None)?;
+                crate::commit_writer::key_into(
+                    &mut s.scratch,
+                    format_args!("{}", sessions::SessionKey(&id)),
+                )?;
+                let key = std::str::from_utf8(&s.scratch).map_err(|_| Fail::unsupported())?;
+                wire::commit_redeem(out, super::COMMIT_CHECK, key, None)?;
                 s.waiting |= wait::COMMIT;
                 Ok(())
             }
@@ -726,7 +742,7 @@ impl Mcp {
             Step::State { id, method, params } => {
                 s.serve(rec.legacy);
                 let (fields, answer) =
-                    match sessions::state_verb(&mut rec, &id, &method, params.as_ref()) {
+                    match sessions::state_verb(&mut rec, &id, method, params.as_ref()) {
                         Ok([]) if !rec.legacy => {
                             if let Some(ses) = s.ses.as_mut() {
                                 ses.session_touch = Some(Vec::from(expected));
@@ -746,7 +762,7 @@ impl Mcp {
                 if let Some(ses) = s.ses.as_mut() {
                     ses.session_touch = Some(Vec::from(expected));
                 }
-                self.session_step(h, s, step, rec, out)
+                self.session_step(h, s, step, &rec, out)
             }
         }
     }
@@ -756,7 +772,7 @@ impl Mcp {
         h: &Host,
         s: &mut Call,
         step: Step,
-        rec: SessionRec,
+        rec: &SessionRec,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let legacy = rec.legacy;
@@ -842,13 +858,10 @@ impl Mcp {
             return Ok(());
         };
         if flags & plane::P_CLIENT_GONE != 0 {
-            out.put_pod_tail(
-                tag::DELETE,
-                &U32Rec {
-                    value: plane::LK_CALLER,
-                    _r: 0,
-                },
-                sessions::session_key(&id).as_bytes(),
+            wire::delete_caller_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", sessions::SessionKey(&id)),
             )?;
             out.put(tag::FINISH, &[])?;
             return Ok(());
@@ -868,7 +881,7 @@ impl Mcp {
                 else {
                     continue;
                 };
-                if !key.starts_with(sessions::mailbox_prefix(&id).as_bytes()) {
+                if !sessions::MailboxPrefix(&id).holds(key) {
                     continue;
                 }
                 taken += 1;
@@ -903,13 +916,11 @@ impl Mcp {
             *armed = false;
         }
         if flags & (plane::P_SIGNAL | plane::P_TIMER) != 0 {
-            out.put_pod_tail(
-                tag::LOOKUP,
-                &LookupRec {
-                    flags: plane::LK_CALLER | plane::LK_PREFIX,
-                    limit: sessions::POLL_LIMIT,
-                },
-                sessions::mailbox_prefix(&id).as_bytes(),
+            wire::lookup_prefix_caller_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", sessions::MailboxPrefix(&id)),
+                sessions::POLL_LIMIT,
             )?;
         }
         Ok(())
@@ -917,6 +928,6 @@ impl Mcp {
 }
 
 /// The id of the session a call is in (empty when it is in none).
-fn ses_id(s: &Call) -> String {
-    s.ses.as_ref().map(|x| x.id.clone()).unwrap_or_default()
+fn ses_id(s: &Call) -> sessions::SessionId {
+    s.ses.as_ref().map(|x| x.id).unwrap_or_default()
 }

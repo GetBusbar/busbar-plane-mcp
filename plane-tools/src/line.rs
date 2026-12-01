@@ -26,7 +26,7 @@
 //! - A SUBSCRIPTION is answered with its acknowledgement and kept on the session: what changes, a
 //!   keepalive and its end are emitted on the session, until the carrier ends.
 
-use busbar_contract::json::{
+use busbar_plugin_sdk::json::{
     self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
 };
 
@@ -54,7 +54,7 @@ pub fn result(id: &Value, result: Value) -> Value {
 
 /// One method-not-found envelope.
 fn unsupported(id: Value, message: &str) -> Value {
-    busbar_contract::jsonrpc::error_body(id, crate::codec::CODE_METHOD_NOT_FOUND, message, None)
+    busbar_plugin_sdk::jsonrpc::error_body(id, crate::codec::CODE_METHOD_NOT_FOUND, message, None)
 }
 
 /// What the stateless revision tells a client in its `initialize` answer, written out once (the
@@ -219,9 +219,11 @@ pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
                 return None;
             }
             let n = ask_of(obj.get(&"id")?)?;
-            match busbar_contract::jsonrpc::read_response(value, obj.get(&"id")?).ok()? {
-                busbar_contract::jsonrpc::Reply::Result(result) => Some(Reply::Answered(n, result)),
-                busbar_contract::jsonrpc::Reply::Error { .. } => Some(Reply::Failed(n)),
+            match busbar_plugin_sdk::jsonrpc::read_response(value, obj.get(&"id")?).ok()? {
+                busbar_plugin_sdk::jsonrpc::Reply::Result(result) => {
+                    Some(Reply::Answered(n, result))
+                }
+                busbar_plugin_sdk::jsonrpc::Reply::Error { .. } => Some(Reply::Failed(n)),
             }
         }
         Some("notifications/elicitation/response") => {
@@ -273,34 +275,59 @@ fn notification(revision: Revision, body: &crate::raw::Raw) -> Option<crate::ir:
     }
 }
 
-/// A stable key for a JSON-RPC id: type-tagged, so the string `"1"` and the number `1` (which never
-/// correlate on the wire) never collide.
-#[must_use]
-pub fn id_key(id: &Value) -> String {
-    match id.as_str() {
-        Some(s) => format!("s:{s}"),
-        None => format!("n:{id}"),
+/// A sink that only checks the bytes written to it are `expected`, in order: it compares without building them.
+struct Same<'a> {
+    expected: &'a [u8],
+    equal: bool,
+}
+
+impl std::io::Write for Same<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.expected.strip_prefix(buf) {
+            Some(rest) => self.expected = rest,
+            None => self.equal = false,
+        }
+        Ok(buf.len())
     }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether `written`, a JSON-RPC id as the carrier wrote it, is `id`. The text is type-tagged by its quotes, so
+/// the string `"1"` and the number `1` (which never correlate on the wire) never match; `id` is written
+/// against `written` as it goes, and nothing is built.
+#[must_use]
+pub fn id_is(written: &[u8], id: &Value) -> bool {
+    let mut same = Same {
+        expected: written,
+        equal: true,
+    };
+    json::to_writer(&mut same, id).is_ok() && same.equal && same.expected.is_empty()
 }
 
 /// ONE LIVE ASK ROUND for one request: the request it continues, the round's asks in order, the
 /// answers so far, the sealed state the retry echoes, and the unit holding the caller's answer.
+/// The asks and the state are read where they lie in the round's own copy of the answer (`fallback`):
+/// the ask keeps that one copy, never a copy of each piece.
 #[derive(Debug, Clone)]
 pub struct LiveAsk {
     /// The request as the caller sent it (its id is the caller's), as written.
     pub original: crate::raw::Raw,
-    /// The request's id as [`id_key`] names it, `None` when it has none: what a cancel names it by.
-    pub request: Option<String>,
-    /// The `input_required` result itself: what the caller is handed when it does not answer.
-    pub fallback: Vec<u8>,
-    /// The asks not yet issued, in order: `(key, method, params)`.
-    pub queued: Vec<(String, String, Option<Value>)>,
-    /// The key of the ask in flight.
-    pub current: String,
+    /// The `input_required` answer itself: what the caller is handed when it does not answer, and what
+    /// the asks and the state are read from.
+    pub fallback: crate::raw::Raw,
+    /// Where the round's `inputRequests` object lies in `fallback`.
+    requests: busbar_plugin_sdk::spans::Span,
+    /// How many of its asks were issued, in order.
+    issued: usize,
+    /// Where the key of the ask in flight lies in `fallback`.
+    current: Option<busbar_plugin_sdk::spans::Span>,
     /// The answers so far, by key.
     pub responses: Map,
-    /// The sealed state the retry echoes.
-    pub state: String,
+    /// Where the sealed state the retry echoes lies in `fallback`.
+    state: busbar_plugin_sdk::spans::Span,
     /// The live round this is (`0` = the request's first).
     pub round: u32,
     /// When the ask in flight lapses, on the host's monotonic clock.
@@ -308,51 +335,44 @@ pub struct LiveAsk {
 }
 
 impl LiveAsk {
-    /// The round an `input_required` `result` asks of `original`; `None` when the result names no
-    /// asks or no state (it is then handed to the caller as it is).
+    /// The round the `input_required` answer `fallback` asks of `original`; `None` when its result names
+    /// no asks or no state (it is then handed to the caller as it is).
     #[must_use]
-    pub fn of(
-        original: crate::raw::Raw,
-        fallback: Vec<u8>,
-        result: &Value,
-        round: u32,
-    ) -> Option<Self> {
-        let requests = result.get("inputRequests")?.as_object()?;
-        let state = result.get("requestState")?.as_str()?.to_string();
-        let mut queued: Vec<(String, String, Option<Value>)> = requests
-            .iter()
-            .filter_map(|(key, ask)| {
-                Some((
-                    key.to_owned(),
-                    ask.get("method")?.as_str()?.to_string(),
-                    ask.get("params").cloned(),
-                ))
-            })
-            .collect();
-        if queued.is_empty() || queued.len() != requests.len() {
-            return None;
-        }
-        queued.reverse();
-        // The id alone is read out of the written request: the rest stays bytes until a retry.
-        let request = match busbar_contract::spans::resolve_pointer(original.as_bytes(), "/id") {
-            busbar_contract::spans::Resolved::Found(span) => {
-                crate::codec::wire_json::parse(span.of(original.as_bytes()))
-                    .ok()
-                    .map(|id| id_key(&id))
-            }
-            _ => None,
-        };
-        Some(LiveAsk {
+    pub fn of(original: crate::raw::Raw, fallback: crate::raw::Raw, round: u32) -> Option<Self> {
+        use crate::codec::wire_json::{at, each_member, member, text};
+        let doc = fallback.as_bytes();
+        let requests = at(doc, "/result/inputRequests")?;
+        let state = at(doc, "/result/requestState")?;
+        text(doc, state)?;
+        let mut count = 0usize;
+        let mut askable = true;
+        each_member(doc, requests, |_, ask| {
+            count += 1;
+            askable &= member(doc, ask.start, "method").is_some_and(|m| text(doc, m).is_some());
+        })?;
+        (count > 0 && askable).then_some(LiveAsk {
             original,
-            request,
             fallback,
-            queued,
-            current: String::new(),
+            requests,
+            issued: 0,
+            current: None,
             responses: Map::new(),
             state,
             round,
             deadline_ns: 0,
         })
+    }
+
+    /// Whether this round continues the request whose id is `id`: the id alone is read out of the written
+    /// request (the rest stays bytes until a retry), and a request with no id is never named.
+    #[must_use]
+    pub fn continues(&self, id: &Value) -> bool {
+        match busbar_plugin_sdk::spans::resolve_pointer(self.original.as_bytes(), "/id") {
+            busbar_plugin_sdk::spans::Resolved::Found(span) => {
+                id_is(span.of(self.original.as_bytes()), id)
+            }
+            _ => false,
+        }
     }
 
     /// Starts the clock on the ask in flight: it lapses [`ASK_TIMEOUT_NS`] after `now_ns`.
@@ -369,9 +389,26 @@ impl LiveAsk {
     /// The next ask as the request line busbar writes, under ask number `n`; `None` once every ask
     /// was issued.
     pub fn issue(&mut self, n: u64) -> Option<Vec<u8>> {
-        let (key, method, params) = self.queued.pop()?;
-        self.current = key;
-        let params = params.as_ref().map(crate::codec::json);
+        use crate::codec::wire_json::{member, parse, text};
+        let doc = self.fallback.as_bytes();
+        let mut index = 0usize;
+        let mut next = None;
+        busbar_plugin_sdk::spans::scan(doc, self.requests.start, |m| {
+            if index == self.issued {
+                let key =
+                    busbar_plugin_sdk::spans::Span::new(m.key_start, m.key_start + m.raw_key.len());
+                next = Some((key, m.value()));
+            }
+            index += 1;
+        })?;
+        let (key, ask) = next?;
+        self.issued += 1;
+        self.current = Some(key);
+        let method = text(doc, member(doc, ask.start, "method")?)?;
+        // The ask's params as busbar writes a value (the same bytes a parsed copy of them wrote).
+        let params = member(doc, ask.start, "params")
+            .and_then(|span| parse(span.of(doc)).ok())
+            .map(|params| crate::codec::json(&params));
         // The id's JSON string, `"busbar:<n>"`, written on the stack: the prefix needs no escape.
         let mut id = [0u8; ASK_ID_PREFIX.len() + 22];
         let free = {
@@ -380,7 +417,7 @@ impl LiveAsk {
             cursor.len()
         };
         // No terminator: EMIT writes the tail and one `\n`.
-        Some(busbar_contract::jsonrpc::request_bytes(
+        Some(busbar_plugin_sdk::jsonrpc::request_bytes(
             &id[..id.len() - free],
             &method,
             params.as_deref(),
@@ -389,8 +426,13 @@ impl LiveAsk {
 
     /// The caller's answer to the ask in flight.
     pub fn answered(&mut self, response: Value) {
-        self.responses
-            .insert(&std::mem::take(&mut self.current), response);
+        let doc = self.fallback.as_bytes();
+        let key = self
+            .current
+            .take()
+            .and_then(|key| crate::codec::wire_json::text(doc, key))
+            .unwrap_or_default();
+        self.responses.insert(&*key, response);
     }
 
     /// THE RETRY: the request as the caller sent it, carrying the round's answers and the sealed
@@ -400,7 +442,8 @@ impl LiveAsk {
         let mut retry = crate::codec::wire_json::parse(self.original.as_bytes()).ok()?;
         let params = retry.get_mut("params")?.as_object_mut()?;
         params.insert("inputResponses", Value::from(self.responses.clone()));
-        params.insert("requestState", self.state.as_str());
+        let state = crate::codec::wire_json::text(self.fallback.as_bytes(), self.state)?;
+        params.insert("requestState", &*state);
         Some(retry)
     }
 }

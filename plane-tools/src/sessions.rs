@@ -11,15 +11,13 @@
 //! (`lg/<id>/<order>`) that the stream session collects on its signal and on its poll tick. Pure:
 //! the flows that write the records are `session.rs`.
 
-use busbar_contract::json::{
-    self, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
-};
+use busbar_plugin_sdk::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::adapt::{self, PostKind, SessionMethod};
 use crate::apps::{AppsCfg, Profile};
 use crate::raw::Raw;
-use crate::revision::{self, Revision};
+use crate::revision::{self, Revision, VersionHeader};
 use crate::tool_arrival::Refusal;
 
 /// How long a session lives without a message, in seconds (the record's TTL, renewed per message).
@@ -30,6 +28,17 @@ pub(crate) const MAILBOX_TTL_S: u64 = 300;
 pub(crate) const POLL_NS: u64 = 1_000_000_000;
 /// The most mailbox answers one poll collects (a full poll polls again at once).
 pub(crate) const POLL_LIMIT: u32 = 16;
+/// The MCP logging levels `logging/setLevel` accepts.
+const LOG_LEVELS: &[&str] = &[
+    "debug",
+    "info",
+    "notice",
+    "warning",
+    "error",
+    "critical",
+    "alert",
+    "emergency",
+];
 /// The most resources one session subscribes to.
 pub(crate) const MAX_SUBSCRIPTIONS: usize = 256;
 /// The ceiling on one subscribed uri, in bytes.
@@ -45,19 +54,60 @@ pub(crate) const STATUS_BAD_REQUEST: u32 = 400;
 /// The status of a verb a session's endpoint does not serve as it came.
 pub(crate) const STATUS_METHOD_NOT_ALLOWED: u32 = crate::statement::STATUS_METHOD_NOT_ALLOWED;
 
-/// The record key of one session.
-pub(crate) fn session_key(id: &str) -> String {
-    format!("ses/{id}")
+/// The record key of one session (`ses/<id>`), written where it is used.
+pub(crate) struct SessionKey<'a>(pub &'a str);
+
+impl SessionKey<'_> {
+    /// Whether `key` (a record key as read back) is exactly this session's key.
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        key.strip_prefix(b"ses/") == Some(self.0.as_bytes())
+    }
 }
 
-/// The key prefix of one legacy stream's mailbox.
-pub(crate) fn mailbox_prefix(id: &str) -> String {
-    format!("lg/{id}/")
+impl std::fmt::Display for SessionKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ses/{}", self.0)
+    }
+}
+
+/// The key prefix of one legacy stream's mailbox (`lg/<id>/`), written where it is used.
+pub(crate) struct MailboxPrefix<'a>(pub &'a str);
+
+impl MailboxPrefix<'_> {
+    /// Whether `key` (a record key as read back) lies under this mailbox.
+    pub(crate) fn holds(&self, key: &[u8]) -> bool {
+        key.strip_prefix(b"lg/")
+            .and_then(|rest| rest.strip_prefix(self.0.as_bytes()))
+            .is_some_and(|rest| rest.starts_with(b"/"))
+    }
+}
+
+impl std::fmt::Display for MailboxPrefix<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "lg/{}/", self.0)
+    }
 }
 
 /// The key of one mailbox answer: ordered by the clock, then by a per-call salt and sequence.
-pub(crate) fn mailbox_key(id: &str, now_ns: u64, salt: &str, seq: u32) -> String {
-    format!("lg/{id}/{now_ns:020}-{salt}-{seq:04}")
+pub(crate) struct MailboxKey<'a> {
+    /// The stream session's id.
+    pub id: &'a str,
+    /// The clock reading that orders the answer.
+    pub now_ns: u64,
+    /// The per-call salt.
+    pub salt: &'a str,
+    /// The answer's sequence in its call.
+    pub seq: u32,
+}
+
+impl std::fmt::Display for MailboxKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "lg/{}/{:020}-{}-{:04}",
+            self.id, self.now_ns, self.salt, self.seq
+        )
+    }
 }
 
 /// 128 bits as 32 lower-case hex digits: a session id.
@@ -74,6 +124,59 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// Whether `id` is the shape [`hex`] of 16 bytes writes (anything else is no session, and never a key).
 pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A session's id, held inline: 32 lowercase hex digits ([`valid_id`]), so taking or copying one is
+/// never a heap allocation. The default is no id (empty).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionId {
+    bytes: [u8; 32],
+    set: bool,
+}
+
+impl SessionId {
+    /// `id`, when it is a well-formed session id.
+    #[must_use]
+    pub fn new(id: &str) -> Option<Self> {
+        let bytes: [u8; 32] = id.as_bytes().try_into().ok()?;
+        valid_id(id).then_some(Self { bytes, set: true })
+    }
+
+    /// The id.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        if self.set {
+            std::str::from_utf8(&self.bytes).unwrap_or_default()
+        } else {
+            ""
+        }
+    }
+}
+
+impl std::ops::Deref for SessionId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl Serialize for SessionId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 /// A message of a session, raised for the one dispatch, decided under the capabilities its client declared in
@@ -97,20 +200,175 @@ pub(crate) fn with_session_caps(message: &mut Value, caps: &crate::raw::Raw) {
     }
 }
 
+/// The resources a session subscribed, kept as the array its record writes (`["uri",...]`): a new
+/// subscription is written into those bytes (the ones the record's commit carries), never held as a
+/// String of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Subs(Vec<u8>);
+
+impl Default for Subs {
+    fn default() -> Self {
+        Self(vec![b'[', b']'])
+    }
+}
+
+impl Subs {
+    fn whole(&self) -> busbar_plugin_sdk::spans::Span {
+        busbar_plugin_sdk::spans::Span::new(0, self.0.len())
+    }
+
+    /// Where the first uri `wanted` accepts (by its place and text) lies, and how many there are.
+    fn find(
+        &self,
+        mut wanted: impl FnMut(usize, &str) -> bool,
+    ) -> (Option<busbar_plugin_sdk::spans::Span>, usize) {
+        let mut found = None;
+        let mut count = 0;
+        let doc = self.0.as_slice();
+        let _ = crate::codec::wire_json::each_element(doc, self.whole(), |span| {
+            if found.is_none()
+                && crate::codec::wire_json::text(doc, span).is_some_and(|uri| wanted(count, &uri))
+            {
+                found = Some(span);
+            }
+            count += 1;
+        });
+        (found, count)
+    }
+
+    /// How many there are.
+    pub(crate) fn len(&self) -> usize {
+        self.find(|_, _| false).1
+    }
+
+    /// Whether there are none.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether `uri` is one of them.
+    pub(crate) fn contains(&self, uri: &str) -> bool {
+        self.find(|_, held| held == uri).0.is_some()
+    }
+
+    /// `uri` added at the end, written into the array.
+    pub(crate) fn push(&mut self, uri: &str) {
+        if self.0.pop() != Some(b']') {
+            return;
+        }
+        if self.0.len() > 1 {
+            self.0.push(b',');
+        }
+        let _ = json::to_writer(&mut self.0, uri);
+        self.0.push(b']');
+    }
+
+    /// `uri` taken out, the last uri moved into its place (as a vector's `swap_remove` orders them);
+    /// `false` when it is not one of them.
+    pub(crate) fn swap_remove(&mut self, uri: &str) -> bool {
+        let (Some(target), count) = self.find(|_, held| held == uri) else {
+            return false;
+        };
+        let (Some(last), _) = self.find(|n, _| n + 1 == count) else {
+            return false;
+        };
+        // The array is compact (the record's canonical bytes, or written here): elements are separated by
+        // one comma, so the edit is made in place, with no second buffer.
+        if target.start == last.start {
+            // The last uri goes with the comma before it (or alone, when it is the only one).
+            self.0.truncate(if target.start > 1 {
+                target.start - 1
+            } else {
+                target.start
+            });
+        } else {
+            // `T mid , L` becomes `L mid`: the last uri rotated over the removed one, the tail cut.
+            let (t, l) = (target.end - target.start, last.end - last.start);
+            let mid = (last.start - 1) - target.end;
+            let Some(span) = self.0.get_mut(target.start..last.end) else {
+                return false;
+            };
+            span.rotate_right(l);
+            if let Some(rest) = span.get_mut(l..) {
+                rest.rotate_left(t);
+            }
+            self.0.truncate(target.start + l + mid);
+        }
+        self.0.push(b']');
+        true
+    }
+
+    /// The first of `found` over the uris in order.
+    pub(crate) fn first_where<T>(&self, mut found: impl FnMut(&str) -> Option<T>) -> Option<T> {
+        let doc = self.0.as_slice();
+        let mut first = None;
+        let _ = crate::codec::wire_json::each_element(doc, self.whole(), |span| {
+            if first.is_none() {
+                first = crate::codec::wire_json::text(doc, span).and_then(|uri| found(&uri));
+            }
+        });
+        first
+    }
+
+    /// The uris `uris`, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn of(uris: &[&str]) -> Self {
+        let mut subs = Self::default();
+        for uri in uris {
+            subs.push(uri);
+        }
+        subs
+    }
+
+    /// The uris, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn uris(&self) -> Vec<String> {
+        let doc = self.0.as_slice();
+        let mut uris = Vec::new();
+        let _ = crate::codec::wire_json::each_element(doc, self.whole(), |span| {
+            uris.extend(crate::codec::wire_json::text(doc, span).map(std::borrow::Cow::into_owned));
+        });
+        uris
+    }
+}
+
+impl Serialize for Subs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let lazy: json::LazyValue<'_> = json::parse(&self.0).map_err(serde::ser::Error::custom)?;
+        lazy.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Subs {
+    /// The array as the record holds it, written once more as the facade writes a value; anything but an
+    /// array of strings is no record.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let subs = Self(crate::raw::Raw::deserialize(deserializer)?.into_bytes());
+        let doc = subs.0.as_slice();
+        let mut strings = true;
+        crate::codec::wire_json::each_element(doc, subs.whole(), |span| {
+            strings &= crate::codec::wire_json::text(doc, span).is_some();
+        })
+        .filter(|()| strings)
+        .ok_or_else(|| serde::de::Error::custom("subs: an array of strings"))?;
+        Ok(subs)
+    }
+}
+
 /// What a session is: its revision, how it is carried, and the two things its own verbs keep.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionRec {
     /// The revision's wire string.
-    pub v: String,
+    pub v: std::borrow::Cow<'static, str>,
     /// Carried on the `2024-11-05` event stream (its messages arrive at the message address).
     #[serde(default)]
     pub legacy: bool,
     /// The log level `logging/setLevel` set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log: Option<String>,
+    pub log: Option<std::borrow::Cow<'static, str>>,
     /// The resources `resources/subscribe` named.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Subs::is_empty")]
+    pub subs: Subs,
     /// The client's initialize declaration for the generic session request adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Raw>,
@@ -124,10 +382,10 @@ impl SessionRec {
     /// A new session at `revision`.
     pub(crate) fn new(revision: Revision, legacy: bool) -> Self {
         SessionRec {
-            v: revision.wire().to_owned(),
+            v: std::borrow::Cow::Borrowed(revision.wire()),
             legacy,
             log: None,
-            subs: Vec::new(),
+            subs: Subs::default(),
             caps: None,
             apps_mime_types: None,
         }
@@ -153,7 +411,7 @@ impl SessionRec {
     }
 
     /// The Apps state for a call after its HTTP session record is admitted.
-    pub(crate) fn apps_session(&self, id: String) -> Option<crate::apps_flow::Session> {
+    pub(crate) fn apps_session(&self, id: SessionId) -> Option<crate::apps_flow::Session> {
         crate::apps_flow::Session::initialized(id, self.apps_mime_types.as_ref()?)
     }
 
@@ -234,12 +492,12 @@ pub(crate) enum Arrival {
     Notice,
     /// A request in a session: read the record first.
     Session {
-        /// The session id (a well-formed one).
-        id: String,
+        /// The session id (a well-formed one), held inline.
+        id: SessionId,
         /// How it arrived.
         carriage: Carriage,
-        /// The `MCP-Protocol-Version` the request carried.
-        header: Option<String>,
+        /// The `MCP-Protocol-Version` the request carried, as read.
+        header: VersionHeader,
         /// What it asks.
         then: Then,
     },
@@ -332,31 +590,75 @@ fn initialize_version<'a>(value: &'a Value, id: &impl Serialize) -> Result<&'a s
         .ok_or_else(|| missing("protocolVersion"))
 }
 
+/// [`initialize_version`] over the message as `Raw` holds it.
+fn initialize_version_written<'m>(
+    message: &'m Raw,
+    id: &impl Serialize,
+) -> Result<std::borrow::Cow<'m, str>, Refusal> {
+    let missing = |name| Refusal {
+        status: STATUS_BAD_REQUEST,
+        id: Some(Raw::of(id)),
+        code: crate::codec::CODE_INVALID_PARAMS,
+        message: crate::cold::owned!("HTTP initialize requires `params.{name}`.").into(),
+        data: None,
+    };
+    for (path, name) in [
+        ("/params/capabilities", "capabilities"),
+        ("/params/clientInfo/name", "clientInfo.name"),
+        ("/params/clientInfo/version", "clientInfo.version"),
+    ] {
+        if !message.has(path) {
+            return Err(missing(name));
+        }
+    }
+    message
+        .text_at("/params/protocolVersion")
+        .ok_or_else(|| missing("protocolVersion"))
+}
+
 /// READ ONE ARRIVAL on the endpoint. The session and version are their corresponding MCP headers,
-/// `accept` holds the Accept field values, and `query` is the request's query string.
+/// `accept` holds the Accept field values, and `query` is the request's query string. The message is
+/// held as a tree (the unit tests build one); the endpoint reads [`arrive_written`].
+#[cfg(test)]
 pub(crate) fn arrive<'a>(
     verb: &str,
-    query: &str,
+    query: &'a str,
     accept: impl IntoIterator<Item = &'a str>,
-    session: Option<&str>,
+    session: Option<&'a str>,
     versions: impl IntoIterator<Item = &'a str>,
     body: Option<&Value>,
+) -> Arrival {
+    arrive_written(
+        verb,
+        query,
+        accept,
+        session,
+        versions,
+        body.map(Raw::of).as_ref(),
+    )
+}
+
+/// [`arrive`] over the message as `Raw` holds it: read in place, no tree.
+pub(crate) fn arrive_written<'a>(
+    verb: &str,
+    query: &'a str,
+    accept: impl IntoIterator<Item = &'a str>,
+    session: Option<&'a str>,
+    versions: impl IntoIterator<Item = &'a str>,
+    body: Option<&Raw>,
 ) -> Arrival {
     let mut versions = versions.into_iter();
     let version = versions.next();
     let repeated_version = versions.next().is_some();
     let session = session.filter(|s| !s.is_empty());
-    let known = |id: &str, carriage: Carriage, then: Then| {
-        if valid_id(id) {
-            Arrival::Session {
-                id: id.to_owned(),
-                carriage,
-                header: version.map(str::to_owned),
-                then,
-            }
-        } else {
-            Arrival::Unknown
-        }
+    let known = |id: &str, carriage: Carriage, then: Then| match SessionId::new(id) {
+        Some(id) => Arrival::Session {
+            id,
+            carriage,
+            header: VersionHeader::of(version),
+            then,
+        },
+        None => Arrival::Unknown,
     };
     match verb {
         "GET" => {
@@ -377,15 +679,14 @@ pub(crate) fn arrive<'a>(
         "POST" => {
             let at = adapt::message_session_of(Some(query));
             let kind = match body {
-                Some(value) => adapt::classify_post(&crate::codec::json(value), session, at),
+                Some(written) => adapt::classify_post(written.as_bytes(), session, at),
                 None if at.is_some() => PostKind::EventStreamMessage,
                 None if session.is_some() => PostKind::InSession,
                 None => PostKind::Stateless,
             };
             match (kind, body) {
-                (PostKind::Initialize, Some(value)) => {
-                    let written = Raw::of(value);
-                    let request = crate::tool_arrival::request(&written);
+                (PostKind::Initialize, Some(written)) => {
+                    let request = crate::tool_arrival::request(written);
                     if repeated_version
                         || version.is_some_and(|header| Revision::parse(header).is_none())
                     {
@@ -405,9 +706,9 @@ pub(crate) fn arrive<'a>(
                     }
                     match request {
                         Ok(crate::tool_arrival::Envelope::Request { id, .. }) => {
-                            match initialize_version(value, &id) {
+                            match initialize_version_written(written, &id) {
                                 Ok(asked)
-                                    if Revision::parse(asked) == Some(Revision::R2024_11_05) =>
+                                    if Revision::parse(&asked) == Some(Revision::R2024_11_05) =>
                                 {
                                     // The pinned client fallback opens the legacy GET after a 400.
                                     Arrival::Rejected(Refusal {
@@ -420,7 +721,7 @@ pub(crate) fn arrive<'a>(
                                 }
                                 Ok(asked) => Arrival::Open {
                                     id: id.to_value(),
-                                    revision: revision::negotiate(Some(asked)),
+                                    revision: revision::negotiate(Some(&asked)),
                                 },
                                 Err(refusal) => Arrival::Rejected(refusal),
                             }
@@ -444,13 +745,37 @@ pub(crate) fn arrive<'a>(
     }
 }
 
+/// [`arrive`] for a POSTed body as it lies on the wire: the arrival, and the message as `Raw` holds it
+/// (`None` for an empty or unreadable body).
+pub(crate) fn arrive_body<'a>(
+    verb: &str,
+    query: &'a str,
+    accept: impl IntoIterator<Item = &'a str>,
+    session: Option<&'a str>,
+    versions: impl IntoIterator<Item = &'a str>,
+    body: &[u8],
+) -> (Arrival, Option<Raw>) {
+    // Validated once and written once, into a buffer sized for the body: no tree between the two.
+    let written = if body.is_empty() {
+        None
+    } else {
+        Raw::built(|out| {
+            out.reserve(body.len());
+            crate::codec::wire_json::canonical(body, out)
+        })
+        .ok()
+    };
+    let arrival = arrive_written(verb, query, accept, session, versions, written.as_ref());
+    (arrival, written)
+}
+
 /// Whether the session record may be served on this carriage and header: the address carries exactly
 /// the legacy sessions, the endpoint carries the rest, and a version header that names another
 /// revision than the session's is a `400` (an absent one never is).
 pub(crate) fn admits(
     rec: &SessionRec,
     carriage: Carriage,
-    header: Option<&str>,
+    header: VersionHeader,
 ) -> Result<Revision, u32> {
     let Some(revision) = rec.revision() else {
         return Err(STATUS_NOT_FOUND);
@@ -458,7 +783,7 @@ pub(crate) fn admits(
     if rec.legacy != (carriage == Carriage::Address) {
         return Err(STATUS_NOT_FOUND);
     }
-    if carriage == Carriage::Endpoint && revision::header_disagrees(revision, header) {
+    if carriage == Carriage::Endpoint && header.disagrees(revision) {
         return Err(STATUS_BAD_REQUEST);
     }
     Ok(revision)
@@ -487,12 +812,23 @@ pub(crate) enum Step {
         /// The request id.
         id: Value,
         /// The method.
-        method: String,
+        method: &'static str,
         /// The request's `params`.
         params: Option<Value>,
     },
     /// Refused: the session revisions do not define it, or it is malformed.
     Refuse(Refusal),
+}
+
+/// The session state verb a method names, as its own text (the verbs `adapt::session_method` routes to the
+/// session): the empty string for none, which `state_verb` refuses as unknown.
+fn state_method(method: &str) -> &'static str {
+    match method {
+        "resources/subscribe" => "resources/subscribe",
+        "resources/unsubscribe" => "resources/unsubscribe",
+        "logging/setLevel" => "logging/setLevel",
+        _ => "",
+    }
 }
 
 /// Reads one message in its negotiated revision. `legacy` = it arrived at the message address.
@@ -503,7 +839,7 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
         return Step::Refuse(Refusal {
             status: STATUS_BAD_REQUEST,
             id: None,
-            code: busbar_contract::jsonrpc::PARSE_ERROR,
+            code: busbar_plugin_sdk::jsonrpc::PARSE_ERROR,
             message: "The body is not JSON.".into(),
             data: None,
         });
@@ -570,7 +906,7 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
             let params = value.get_mut("params").map(Value::take);
             Step::State {
                 id,
-                method: method.into_owned(),
+                method: state_method(&method),
                 params,
             }
         }
@@ -578,7 +914,8 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
             status: 200,
             id: Some(crate::raw::Raw::of(&id)),
             code: crate::codec::CODE_METHOD_NOT_FOUND,
-            message: format!("Method `{method}` is not implemented by this server.").into(),
+            message: crate::cold::owned!("Method `{method}` is not implemented by this server.")
+                .into(),
             data: None,
         }),
     }
@@ -591,11 +928,11 @@ pub(crate) fn state_verb(
     method: &str,
     params: Option<&Value>,
 ) -> Result<&'static [&'static str], Refusal> {
-    let invalid = |message: &str| Refusal {
+    let invalid = |message: &'static str| Refusal {
         status: 200,
         id: Some(crate::raw::Raw::of(&id)),
         code: crate::codec::CODE_INVALID_PARAMS,
-        message: message.to_owned().into(),
+        message: message.into(),
         data: None,
     };
     match method {
@@ -608,35 +945,32 @@ pub(crate) fn state_verb(
             if uri.len() > MAX_URI_BYTES {
                 return Err(invalid("`params.uri` is longer than this server keeps."));
             }
-            let present = rec.subs.iter().any(|s| s == uri);
+            let present = rec.subs.contains(uri);
             if present == (method == "resources/subscribe") {
                 return Ok(&[]);
             }
-            if present {
-                rec.subs.retain(|s| s != uri);
-            } else {
+            if !rec.subs.swap_remove(uri) {
                 if rec.subs.len() >= MAX_SUBSCRIPTIONS {
                     return Err(invalid(
                         "This session already holds the most subscriptions.",
                     ));
                 }
-                rec.subs.push(uri.to_owned());
+                rec.subs.push(uri);
             }
             Ok(&["subs"])
         }
         "logging/setLevel" => {
-            let level = params.and_then(|p| p.get("level")).and_then(Value::as_str);
-            let Some(
-                level @ ("debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert"
-                | "emergency"),
-            ) = level
-            else {
+            let level = params
+                .and_then(|p| p.get("level"))
+                .and_then(Value::as_str)
+                .and_then(|asked| LOG_LEVELS.iter().copied().find(|level| *level == asked));
+            let Some(level) = level else {
                 return Err(invalid("`params.level` must name an MCP logging level."));
             };
             if rec.log.as_deref() == Some(level) {
                 return Ok(&[]);
             }
-            rec.log = Some(level.to_owned());
+            rec.log = Some(std::borrow::Cow::Borrowed(level));
             Ok(&["log"])
         }
         _ => Err(invalid("Unknown session state method.")),
@@ -645,7 +979,7 @@ pub(crate) fn state_verb(
 
 /// A JSON-RPC answer whose result is the empty object.
 pub(crate) fn empty_result(id: &Value) -> Vec<u8> {
-    busbar_contract::jsonrpc::result_bytes(&crate::codec::json(id), b"{}")
+    busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), b"{}")
 }
 
 /// A client's initialize capabilities as written, when supplied as an object.
@@ -653,6 +987,13 @@ pub(crate) fn initialize_caps(value: &Value) -> Option<Raw> {
     json::pointer(value, "/params/capabilities")
         .filter(|caps| caps.is_object())
         .map(Raw::of)
+}
+
+/// [`initialize_caps`] for a message held as written bytes.
+pub(crate) fn initialize_caps_written(message: &Raw) -> Option<Raw> {
+    message
+        .at("/params/capabilities")
+        .filter(|caps| caps.as_bytes().first() == Some(&b'{'))
 }
 
 /// The `initialize` answer for `id`, at `revision`, from the discovery answer's bytes: `None` when
@@ -668,7 +1009,7 @@ pub(crate) fn initialize_answer(
     }
     let result = crate::codec::wire_json::at(discovery, "/result")?;
     let result = adapt::initialize_result(result.of(discovery), revision, apps);
-    Some(busbar_contract::jsonrpc::result_bytes(
+    Some(busbar_plugin_sdk::jsonrpc::result_bytes(
         id.as_bytes(),
         result.as_bytes(),
     ))
@@ -701,30 +1042,35 @@ pub(crate) fn unidentified_error(refusal: &Refusal) -> Vec<u8> {
 /// The status and body a session's client receives for one dispatch answer: the result in the session
 /// revision's shape (one it cannot carry becomes an error), every JSON-RPC answer at `200` but a
 /// malformed message, which keeps its refusal status.
-pub(crate) fn lowered(status: u32, body: &[u8], tool_revision: Option<Revision>) -> (u32, Vec<u8>) {
+pub(crate) fn lowered(
+    status: u32,
+    body: &[u8],
+    tool_revision: Option<Revision>,
+) -> (u32, std::borrow::Cow<'_, [u8]>) {
     use crate::codec::wire_json::{at, int, member, valid};
+    use std::borrow::Cow;
     if !valid(body) || member(body, 0, "jsonrpc").is_none() {
-        return (status, body.to_vec());
+        return (status, Cow::Borrowed(body));
     }
     let malformed = at(body, "/error/code")
         .and_then(|code| int(body, code))
         .is_some_and(|code| {
-            code == busbar_contract::jsonrpc::PARSE_ERROR
+            code == busbar_plugin_sdk::jsonrpc::PARSE_ERROR
                 || code == crate::codec::CODE_INVALID_REQUEST
         });
     let kept = if malformed { status } else { 200 };
     let mut spliced = Vec::new();
     match adapt::lower_answer(body, tool_revision, &mut spliced) {
-        None | Some(adapt::Lowered::Unchanged) => (kept, body.to_vec()),
-        Some(adapt::Lowered::Spliced) => (kept, spliced),
+        None | Some(adapt::Lowered::Unchanged) => (kept, Cow::Borrowed(body)),
+        Some(adapt::Lowered::Spliced) => (kept, Cow::Owned(spliced)),
         Some(adapt::Lowered::Inexpressible) => (
             200,
-            busbar_contract::jsonrpc::error_bytes(
+            Cow::Owned(busbar_plugin_sdk::jsonrpc::error_bytes(
                 member(body, 0, "id").map_or(b"null", |id| id.of(body)),
                 crate::codec::CODE_INTERNAL,
                 "This answer needs a revision that this session's revision does not define.",
                 None,
-            ),
+            )),
         ),
     }
 }
@@ -747,3 +1093,7 @@ pub(crate) fn opening_event<R>(mount_path: &str, session: &str, f: impl FnOnce(&
 #[cfg(test)]
 #[path = "tests/sessions.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/arrive_body.rs"]
+mod arrive_body_tests;

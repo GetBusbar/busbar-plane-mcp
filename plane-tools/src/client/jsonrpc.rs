@@ -21,7 +21,7 @@ use crate::codec::{H_MCP_METHOD, H_MCP_NAME, H_PROTOCOL_VERSION, PROTOCOL_VERSIO
 use crate::identity::ToolKey;
 use crate::ir::{self, Json, Operation};
 use crate::raw::Raw;
-use busbar_contract::spans::{self, Span};
+use busbar_plugin_sdk::spans::{self, Span};
 use serde::{Serialize, Serializer};
 
 /// The header rows of a request, name and value, in the order they are written. Rows keep their
@@ -34,13 +34,6 @@ pub struct Headers {
 }
 
 impl Headers {
-    /// Header rows holding `rows`.
-    #[must_use]
-    pub fn from_rows(rows: Vec<(String, String)>) -> Self {
-        let live = rows.len();
-        Self { rows, live }
-    }
-
     /// The rows, moved out.
     #[must_use]
     pub fn into_rows(mut self) -> Vec<(String, String)> {
@@ -142,6 +135,28 @@ impl<'a> IntoIterator for &'a Headers {
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+/// What a lowering reads from the request it re-envelopes: its head rows and its body, borrowed
+/// from an [`OutboundRequest`] or from the call as built (never copied into a request first).
+pub trait Template {
+    /// The head rows, in order.
+    fn rows(&self) -> &[(String, String)];
+    /// The body.
+    fn body(&self) -> &[u8];
+}
+
+impl Template for OutboundRequest {
+    fn rows(&self) -> &[(String, String)] {
+        self.headers
+            .rows
+            .get(..self.headers.live)
+            .unwrap_or_default()
+    }
+
+    fn body(&self) -> &[u8] {
+        &self.body
     }
 }
 
@@ -462,7 +477,7 @@ pub const fn dispatch_request_id(round: u32) -> u64 {
 
 /// Parse an upstream response body AS THE ANSWER TO THE REQUEST `sent_id` NAMES. The envelope rules
 /// (the `jsonrpc` member, the `id` cases, exactly one of `result`/`error`) are
-/// [`busbar_contract::jsonrpc::read_response`]'s, read over the bytes.
+/// [`busbar_plugin_sdk::jsonrpc::read_response`]'s, read over the bytes.
 #[cfg(test)]
 pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome<'_> {
     parse_response_id(body, &sent_id)
@@ -479,7 +494,7 @@ pub(crate) enum Answer {
 }
 
 /// Read `body` as the JSON-RPC 2.0 response to the request whose id was `sent_id`, without
-/// building a tree: [`busbar_contract::jsonrpc::read_response`]'s judgement, its reasons in its
+/// building a tree: [`busbar_plugin_sdk::jsonrpc::read_response`]'s judgement, its reasons in its
 /// words. `Err` is the outcome of a body that is no answer.
 pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutcome<'static>> {
     use crate::cold::fmt;

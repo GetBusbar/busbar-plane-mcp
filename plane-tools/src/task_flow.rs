@@ -34,10 +34,10 @@ use versioned::DependencyRead;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::plane::{self, LookupHit};
-use busbar_plugin_abi::records::{commit as outcome, Out};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::plane::{self, LookupHit};
+use busbar_plugin_sdk::records::{commit as outcome, Out};
 
 use crate::call::{self, AdmittedCall};
 use crate::raw::Raw;
@@ -45,7 +45,7 @@ use crate::session::{wait, Call, Channel, Stage};
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{method_row_for, OP_TASK_GET, OP_TASK_UPDATE};
 use crate::tool_tasks::{
-    self as tasks, End, Meta, Next, OperatorBinding, Park, Settle, State, Status, Task,
+    self as tasks, End, Meta, Next, OperatorBinding, Park, Settle, State, Status, Task, TaskId,
     TerminalLayout, TerminalRecord, RUNNER_TICK_NS,
 };
 use crate::wire;
@@ -138,7 +138,7 @@ struct Continue {
 #[derive(Debug)]
 pub(crate) struct TaskCall {
     /// The `taskId`.
-    pub id: String,
+    pub id: TaskId,
     /// The verb, when this session started as one.
     pub verb: Option<Verb>,
     /// The JSON-RPC id of the request that began this session.
@@ -179,7 +179,7 @@ pub(crate) struct TaskCall {
 }
 
 impl TaskCall {
-    fn new(id: String, verb: Option<Verb>, rpc_id: Raw, ack: Ack) -> Self {
+    fn new(id: TaskId, verb: Option<Verb>, rpc_id: Raw, ack: Ack) -> Self {
         TaskCall {
             id,
             verb,
@@ -236,7 +236,12 @@ impl TaskCall {
     /// A runner whose call went out at `sent_ns`, its lease taken then (the session gate's tests).
     #[cfg(test)]
     pub(crate) fn live_for_test(sent_ns: u64) -> Self {
-        let mut t = TaskCall::new(String::from("test"), None, Raw::null(), Ack::Created);
+        let mut t = TaskCall::new(
+            TaskId::new("test").expect("well formed"),
+            None,
+            Raw::null(),
+            Ack::Created,
+        );
         t.lease_from(sent_ns);
         t.runner = true;
         t.live = true;
@@ -316,7 +321,7 @@ fn done(id: &impl serde::Serialize) -> Vec<u8> {
 }
 
 /// Whether `id` is shaped like a task id this plane minted.
-fn well_formed(id: &str) -> bool {
+pub(crate) fn well_formed(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
             .bytes()
@@ -427,7 +432,7 @@ fn commit(
 
 /// SETTLE the task this session runs. Acknowledge the already committed start or update while the
 /// terminal commit is in flight.
-pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), Fail> {
+pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: &End) -> Result<(), Fail> {
     end_task_with_reply(s, out, end, None)
 }
 
@@ -435,7 +440,7 @@ pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: End) -> Result<(), 
 pub(crate) fn end_task_with_reply(
     s: &mut Call,
     out: &mut Out<'_>,
-    end: End,
+    end: &End,
     on_applied: Option<Refusal>,
 ) -> Result<(), Fail> {
     let at = wall_ms(s);
@@ -448,7 +453,7 @@ pub(crate) fn end_task_with_reply(
     let Some(local) = t.local.as_ref() else {
         return Ok(());
     };
-    let terminal = TerminalRecord::new(local, at, &end)?;
+    let terminal = TerminalRecord::new(local, at, end)?;
     commit(out, &mut s.scratch, |w| {
         tasks::terminal_ops(w, local, &t.own, &terminal, Settle::Runner)
     })?;
@@ -466,7 +471,7 @@ pub(crate) fn reject_changed_operator_task(s: &mut Call, out: &mut Out<'_>) -> R
     end_task(
         s,
         out,
-        End::Failed("This task can no longer continue. Start a new tool call.".into()),
+        &End::Failed("This task can no longer continue. Start a new tool call.".into()),
     )
 }
 
@@ -564,7 +569,7 @@ impl Mcp {
         &self,
         call: &mut Call,
         out: &mut Out<'_>,
-        op: busbar_contract::ids::OpClassId,
+        op: crate::tool_ops::OpClassId,
         id: &Raw,
     ) -> Result<(), Fail> {
         if !call::client_declares_tasks(&call::client_capabilities(call.params.as_ref())) {
@@ -574,8 +579,7 @@ impl Mcp {
             .params
             .as_ref()
             .and_then(|p| crate::checks::text_member(p.as_bytes(), "taskId"))
-            .filter(|t| well_formed(t))
-            .map(std::borrow::Cow::into_owned);
+            .and_then(|t| TaskId::new(&t));
         let Some(task_id) = task_id else {
             return call.refuse(out, &call::task_verb(id, call.params.as_ref()));
         };
@@ -597,11 +601,11 @@ impl Mcp {
         };
         t.hits.clear();
         t.read_bad = false;
-        let key = tasks::key_prefix(&mut call.scratch, &t.id);
-        wire::lookup_caller(out, key)?;
-        wire::lookup_caller(out, &format!("{key}/meta"))?;
+        let buf = &mut call.scratch;
+        wire::lookup_caller_at(out, buf, format_args!("task/{}", t.id))?;
+        wire::lookup_caller_at(out, buf, format_args!("task/{}/meta", t.id))?;
         if t.verb == Some(Verb::Get) {
-            wire::lookup_caller(out, &format!("{key}/layout"))?;
+            wire::lookup_caller_at(out, buf, format_args!("task/{}/layout", t.id))?;
         }
         t.read = TaskRead::Header;
         call.stage = Stage::TaskRead;
@@ -623,7 +627,7 @@ impl Mcp {
         }
         let mut hits = std::mem::take(&mut t.hits);
         let bad = std::mem::take(&mut t.read_bad);
-        let (id, rpc_id) = (t.id.clone(), t.rpc_id.clone());
+        let (id, rpc_id) = (t.id, t.rpc_id.clone());
         match std::mem::replace(&mut t.read, TaskRead::Header) {
             TaskRead::Versioned(_) if bad => s.refuse(out, &unreadable_task(&rpc_id)),
             TaskRead::Versioned(read) => self.versioned_read_done(s, out, read),
@@ -715,7 +719,12 @@ impl Mcp {
                 let refusal = unreadable_result(&t.rpc_id);
                 return s.refuse(out, &refusal);
             };
-            wire::lookup_prefix_caller(out, &layout.lookup_prefix(id), limit)?;
+            wire::lookup_prefix_caller_at(
+                out,
+                &mut s.scratch,
+                format_args!("{}", layout.lookup_prefix(id)),
+                limit,
+            )?;
             wire::lookup_caller(out, tasks::key_prefix(&mut s.scratch, id))?;
             t.read = TaskRead::Terminal {
                 task: Box::new(task),
@@ -803,7 +812,7 @@ impl Mcp {
         let Some(t) = s.task.as_ref() else {
             return Ok(());
         };
-        let (id, rpc_id) = (t.id.clone(), t.rpc_id.clone());
+        let (id, rpc_id) = (t.id, t.rpc_id.clone());
         if cancelled {
             let row = call::AuditRow::task_cancel(&id);
             wire::audit(
@@ -896,6 +905,7 @@ impl Mcp {
                 relayed,
                 local,
             } => match next {
+                #[cfg(test)]
                 Next::Parked => self.task_ack(s, out, false),
                 Next::Continue {
                     gen: _,
@@ -903,8 +913,8 @@ impl Mcp {
                     state,
                 } => {
                     let parts = Continue {
-                        park,
-                        state,
+                        park: *park,
+                        state: *state,
                         local: *local,
                         answers,
                         relayed,
@@ -939,7 +949,7 @@ impl Mcp {
         t.own = state.bytes();
         t.local = Some(local.moved(state, None));
 
-        use busbar_contract::spans::Edit;
+        use busbar_plugin_sdk::spans::Edit;
         use std::borrow::Cow;
         let Some(inputs) = park.continued_inputs(&answers) else {
             return reject_changed_operator_task(s, out);
@@ -1017,7 +1027,17 @@ impl Mcp {
         let Ok(random) = h.random::<16>() else {
             return s.refuse(out, &start_unavailable(admitted.id));
         };
-        let id = URL_SAFE_NO_PAD.encode(random);
+        // 16 random bytes are 22 url-safe base64 digits, encoded on the stack.
+        let mut minted = [0u8; 22];
+        let id = URL_SAFE_NO_PAD
+            .encode_slice(random, &mut minted)
+            .ok()
+            .and_then(|n| minted.get(..n))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(TaskId::new);
+        let Some(id) = id else {
+            return s.refuse(out, &start_unavailable(admitted.id));
+        };
         let now = wall_ms(s);
         let run = run_params(&admitted, s.params.as_ref());
         let first = tasks::next_round(
@@ -1042,7 +1062,7 @@ impl Mcp {
             return s.refuse(out, &start_unavailable(admitted.id));
         };
         let state = State::new_active(now, incarnation);
-        let mut local = Task::new(&id, state, meta);
+        let mut local = Task::new(id, state, meta);
         // A member can park even when this task starts without operator questions.
         let Some(binding) =
             OperatorBinding::capture(&admitted.entry, self.caller_ask_cap(&admitted.entry.server))
@@ -1052,7 +1072,7 @@ impl Mcp {
         let operator = Some(Arc::new(binding));
         let roots;
         if let (Some((round, asks)), Some(binding)) = (first, operator.as_ref()) {
-            let mut park = Park::asks(round, asks, run, Arc::clone(binding));
+            let mut park = Park::asks(round, &asks, run, Arc::clone(binding));
             let Ok(bound) = park.bind_inputs(&admitted, s.roots_epoch, || h.random::<8>().ok())
             else {
                 return s.refuse(out, &start_unavailable(admitted.id));
@@ -1076,13 +1096,14 @@ impl Mcp {
         }
         let sent_ns = h.mono_ns();
         commit(out, &mut s.scratch, |w| local.publish_start(w, roots))?;
-        let mut t = TaskCall::new(id.clone(), None, admitted.id.clone(), Ack::Created);
+        let mut t = TaskCall::new(id, None, admitted.id.clone(), Ack::Created);
         t.lease_from(sent_ns);
         t.runner = !parked;
         t.inputs = Some(tasks::OperatorInputs::admitted(&admitted));
         t.operator = operator;
-        t.own = local.raw.clone();
-        t.initial_inputs = admitted.initial_input_responses.clone();
+        t.own.clone_from(&local.raw);
+        t.initial_inputs
+            .clone_from(&admitted.initial_input_responses);
         t.local = Some(local);
         t.then = Some(Then::Start { parked });
         s.task = Some(t);
@@ -1106,7 +1127,10 @@ impl Mcp {
         self.record_line(
             out,
             &mut s.scratch,
-            &call::task_line(&admitted.entry, busbar_contract::vocab::REASON_TASK_CREATED),
+            &call::task_line(
+                &admitted.entry,
+                busbar_plugin_sdk::audit_vocab::REASON_TASK_CREATED,
+            ),
         )?;
         if parked {
             return respond_and_finish(s, out);
@@ -1129,7 +1153,7 @@ impl Mcp {
             return end_task(
                 s,
                 out,
-                End::Failed("This task's run lease expired before dispatch.".into()),
+                &End::Failed("This task's run lease expired before dispatch.".into()),
             );
         }
         if let Some(relay) = &admitted.relay {
@@ -1138,7 +1162,7 @@ impl Mcp {
                 .as_ref()
                 .and_then(|t| t.operator.as_ref())
                 .is_some_and(|binding| {
-                    binding.matches_identity(&admitted.entry) && binding.server() == relay.member
+                    binding.matches_identity(&admitted.entry) && binding.server() == &*relay.member
                 });
             if !matches {
                 return reject_changed_operator_task(s, out);
@@ -1149,8 +1173,6 @@ impl Mcp {
         }
         self.write_minted(s, out)?;
         wire::forward(out, &admitted.entry.server, false)?;
-        // The task's call is one tool call, as a direct call is: a budget on `tool_calls` reserves it.
-        wire::expect(out, crate::describe::CLASS_TOOL_CALLS, 1)?;
         wire::audit(
             out,
             &mut s.scratch,
@@ -1223,7 +1245,7 @@ impl Mcp {
                 }
                 let mut park = Park::asks(
                     round,
-                    asks,
+                    &asks,
                     run_params(&admitted, s.params.as_ref()),
                     Arc::clone(binding),
                 );
@@ -1296,7 +1318,7 @@ impl Mcp {
                         End::Failed("the member asked for input this task cannot relay".into())
                     }
                 };
-                end_task(s, out, end)
+                end_task(s, out, &end)
             }
             call::Settled::Relay { result, round } => match self
                 .relay_state(h, s, admitted, &result, round)
@@ -1307,7 +1329,7 @@ impl Mcp {
                     if let Some(initial) = s.task.as_ref().and_then(|t| t.initial_inputs.as_ref()) {
                         params = edited(
                             &params,
-                            &[busbar_contract::spans::Edit::Set(
+                            &[busbar_plugin_sdk::spans::Edit::Set(
                                 "inputResponses",
                                 std::borrow::Cow::Borrowed(initial.as_bytes()),
                             )],
@@ -1324,9 +1346,11 @@ impl Mcp {
                     let roots = s.minted.first().and_then(|m| m.roots);
                     park_task(s, out, &park, roots)
                 }
-                Err(refusal) => {
-                    end_task(s, out, End::Failed(crate::cold::owned!("{refusal}").into()))
-                }
+                Err(refusal) => end_task(
+                    s,
+                    out,
+                    &End::Failed(crate::cold::owned!("{refusal}").into()),
+                ),
             },
         }
     }
@@ -1480,7 +1504,7 @@ fn finish_park(s: &mut Call, out: &mut Out<'_>, committed: Option<u32>) -> Resul
     end_task(
         s,
         out,
-        End::Failed("This task's input request could not be retained.".into()),
+        &End::Failed("This task's input request could not be retained.".into()),
     )
 }
 
@@ -1586,7 +1610,7 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
             0 if *chunks_left > 0
                 && value.len() <= layout.chunk_bytes()
                 && value.len() <= *bytes_left
-                && key.starts_with(layout.lookup_prefix(&t.id).as_bytes()) =>
+                && layout.lookup_prefix(&t.id).suffix_of(key).is_some() =>
             {
                 *chunks_left -= 1;
                 *bytes_left -= value.len();
@@ -1606,9 +1630,9 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
 /// `params` (an object as written) with `edits` made, written once by the facade (an edit inserts at the
 /// front, the facade puts every member in byte order); `params` as it is where nothing changes or it is not
 /// an object.
-fn edited(params: &Raw, edits: &[busbar_contract::spans::Edit<'_>]) -> Raw {
-    busbar_contract::spans::apply_top(params.as_bytes(), edits)
-        .and_then(|bytes| busbar_contract::json::parse::<Raw>(&bytes).ok())
+fn edited(params: &Raw, edits: &[busbar_plugin_sdk::spans::Edit<'_>]) -> Raw {
+    busbar_plugin_sdk::spans::apply_top(params.as_bytes(), edits)
+        .and_then(|bytes| busbar_plugin_sdk::json::parse::<Raw>(&bytes).ok())
         .unwrap_or_else(|| params.clone())
 }
 
@@ -1630,8 +1654,8 @@ pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Raw>) -> Raw {
     let meta = params
         .and_then(|p| crate::checks::member(p.as_bytes(), "_meta"))
         .map(|meta| {
-            let cut = [busbar_contract::spans::Edit::Remove("progressToken")];
-            busbar_contract::spans::apply_top(meta, &cut).map_or_else(
+            let cut = [busbar_plugin_sdk::spans::Edit::Remove("progressToken")];
+            busbar_plugin_sdk::spans::apply_top(meta, &cut).map_or_else(
                 || Raw::from_written(meta),
                 |edited| Raw::from_written(&edited),
             )
@@ -1647,12 +1671,12 @@ pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Raw>) -> Raw {
 #[cfg(test)]
 mod update_tests {
     use super::*;
-    use busbar_contract::json::json;
+    use busbar_plugin_sdk::json::json;
 
     #[test]
     fn only_the_confirmed_run_window_allows_member_sends() {
         let mut call = TaskCall::new(
-            String::from("test"),
+            TaskId::new("test").expect("well formed"),
             Some(Verb::Update),
             Raw::null(),
             Ack::Updated,
@@ -1710,9 +1734,13 @@ mod runner_clock_tests {
         let created_ms = 1_250;
         let meta = Meta {
             created_ms,
-            digest: String::new(),
+            digest: tasks::RunDigest::default(),
         };
-        let running = Task::new("t", State::working(2, 1_600), meta.clone());
+        let running = Task::new(
+            TaskId::new("t").expect("well formed"),
+            State::working(2, 1_600),
+            meta.clone(),
+        );
         for status in [Status::InputRequired, Status::Completed, Status::Failed] {
             let moved = runner_transition(&running, status, 2_345);
             assert_eq!(moved.status, status);
@@ -1722,7 +1750,11 @@ mod runner_clock_tests {
             let clock_went_back = runner_transition(&running, status, 1_500);
             assert_eq!(clock_went_back.at_ms, 1_600);
 
-            let older_state = Task::new("t", State::working(2, 1_000), meta.clone());
+            let older_state = Task::new(
+                TaskId::new("t").expect("well formed"),
+                State::working(2, 1_000),
+                meta.clone(),
+            );
             let moved = runner_transition(&older_state, status, 1_100);
             assert_eq!(moved.at_ms, created_ms);
         }

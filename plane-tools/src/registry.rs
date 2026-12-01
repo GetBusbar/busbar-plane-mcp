@@ -66,16 +66,6 @@ fn check_complete(revision: Revision, body: &[u8], destination: bool) -> Result<
     }
 }
 
-/// The supported revision named in a channel greeting or its saved initialization answer.
-pub(crate) fn initialized_revision(answer: &[u8]) -> Option<Revision> {
-    let version = Json::read(answer)
-        .ok()?
-        .member("result")?
-        .member("protocolVersion")?
-        .text()?;
-    Revision::parse(&version)
-}
-
 /// Read tool invocation parameters through the source revision's codec.
 pub fn read_tool_call(revision: Revision, body: &[u8]) -> Result<crate::ir::ToolCall<'_>, Error> {
     match revision {

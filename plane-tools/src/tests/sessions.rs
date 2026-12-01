@@ -5,7 +5,7 @@
 //! `a_session_presented_by_another_owner_is_unknown`, `a_sessionless_get_is_the_legacy_stream_or_405`),
 //! restated over the pure arrival rules, the record and the lowering.
 
-use busbar_contract::json::{json, JsonValueMutTrait as _, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 
@@ -130,9 +130,9 @@ fn a_post_naming_a_session_is_read_in_it_and_one_naming_none_is_stateless() {
     assert_eq!(
         arrive("POST", "", None, Some(ID), Some("2025-06-18"), Some(&body)),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Endpoint,
-            header: Some("2025-06-18".to_owned()),
+            header: VersionHeader::Names(Revision::R2025_06_18),
             then: Then::Message,
         }
     );
@@ -168,9 +168,9 @@ fn a_message_posted_to_the_address_is_read_in_the_session_its_query_names() {
             Some(&body)
         ),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Address,
-            header: None,
+            header: VersionHeader::Absent,
             then: Then::Message,
         }
     );
@@ -181,9 +181,9 @@ fn delete_names_a_session_or_is_405() {
     assert_eq!(
         arrive("DELETE", "", None, Some(ID), None, None),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Endpoint,
-            header: None,
+            header: VersionHeader::Absent,
             then: Then::Delete,
         }
     );
@@ -226,9 +226,9 @@ fn a_get_is_the_legacy_stream_a_sessions_held_stream_or_405() {
             None
         ),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Endpoint,
-            header: Some("2025-06-18".to_owned()),
+            header: VersionHeader::Names(Revision::R2025_06_18),
             then: Then::Stream,
         }
     );
@@ -291,9 +291,9 @@ fn a_get_requires_an_explicit_acceptable_event_stream_media_range() {
             None
         ),
         Arrival::Session {
-            id: ID.to_owned(),
+            id: SessionId::new(ID).expect("a valid id"),
             carriage: Carriage::Endpoint,
-            header: None,
+            header: VersionHeader::Absent,
             then: Then::Stream,
         }
     );
@@ -303,30 +303,38 @@ fn a_get_requires_an_explicit_acceptable_event_stream_media_range() {
 fn a_session_is_served_on_its_own_carriage_and_revision() {
     let rec = SessionRec::new(Revision::R2025_06_18, false);
     assert_eq!(
-        admits(&rec, Carriage::Endpoint, Some("2025-06-18")),
+        admits(
+            &rec,
+            Carriage::Endpoint,
+            VersionHeader::of(Some("2025-06-18"))
+        ),
         Ok(Revision::R2025_06_18)
     );
     assert_eq!(
-        admits(&rec, Carriage::Endpoint, None),
+        admits(&rec, Carriage::Endpoint, VersionHeader::Absent),
         Ok(Revision::R2025_06_18),
         "an absent header never disagrees"
     );
     assert_eq!(
-        admits(&rec, Carriage::Endpoint, Some("2025-11-25")),
+        admits(
+            &rec,
+            Carriage::Endpoint,
+            VersionHeader::of(Some("2025-11-25"))
+        ),
         Err(STATUS_BAD_REQUEST)
     );
     assert_eq!(
-        admits(&rec, Carriage::Address, None),
+        admits(&rec, Carriage::Address, VersionHeader::Absent),
         Err(STATUS_NOT_FOUND),
         "an endpoint session is not at the address"
     );
     let legacy = SessionRec::new(Revision::R2024_11_05, true);
     assert_eq!(
-        admits(&legacy, Carriage::Address, None),
+        admits(&legacy, Carriage::Address, VersionHeader::Absent),
         Ok(Revision::R2024_11_05)
     );
     assert_eq!(
-        admits(&legacy, Carriage::Endpoint, None),
+        admits(&legacy, Carriage::Endpoint, VersionHeader::Absent),
         Err(STATUS_NOT_FOUND)
     );
 }
@@ -334,8 +342,8 @@ fn a_session_is_served_on_its_own_carriage_and_revision() {
 #[test]
 fn a_record_round_trips_and_a_foreign_one_is_nothing() {
     let mut rec = SessionRec::new(Revision::R2025_11_25, false);
-    rec.subs.push("file:///a".to_owned());
-    rec.log = Some("debug".to_owned());
+    rec.subs.push("file:///a");
+    rec.log = Some("debug".into());
     assert_eq!(SessionRec::decode(&rec.encode()), Some(rec));
     assert_eq!(SessionRec::decode(b"not json"), None);
     assert_eq!(SessionRec::decode(br#"["2025-11-25",false]"#), None);
@@ -344,16 +352,16 @@ fn a_record_round_trips_and_a_foreign_one_is_nothing() {
         None
     );
     let odd = SessionRec {
-        v: "1999-01-01".to_owned(),
+        v: "1999-01-01".into(),
         legacy: false,
         log: None,
-        subs: Vec::new(),
+        subs: Subs::default(),
         caps: None,
         apps_mime_types: None,
     };
     assert_eq!(odd.revision(), None);
     assert_eq!(
-        admits(&odd, Carriage::Endpoint, None),
+        admits(&odd, Carriage::Endpoint, VersionHeader::Absent),
         Err(STATUS_NOT_FOUND)
     );
 }
@@ -517,14 +525,14 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
         panic!("tools/list is dispatched");
     };
     assert_eq!(
-        busbar_contract::json::pointer(
+        busbar_plugin_sdk::json::pointer(
             &raised,
             "/params/_meta/io.modelcontextprotocol~1protocolVersion"
         ),
         Some(&json!("2026-07-28"))
     );
     assert_eq!(
-        busbar_contract::json::pointer(
+        busbar_plugin_sdk::json::pointer(
             &raised,
             "/params/_meta/io.modelcontextprotocol~1clientCapabilities"
         ),
@@ -606,7 +614,7 @@ fn a_sessions_own_verbs_keep_its_state() {
         Some(&json!({"uri": "file:///a"})),
     )
     .expect("again");
-    assert_eq!(rec.subs, vec!["file:///a".to_owned()]);
+    assert_eq!(rec.subs.uris(), vec!["file:///a".to_owned()]);
     state_verb(
         &mut rec,
         &id,
@@ -715,7 +723,7 @@ fn initialize_answers_the_revision_asked_for_in_the_session_shape() {
         &Default::default(),
     )
     .expect("a result");
-    let body: Value = busbar_contract::json::parse(&answer).expect("json");
+    let body: Value = busbar_plugin_sdk::json::parse(&answer).expect("json");
     assert_eq!(body["id"], json!(1));
     assert_eq!(body["result"]["protocolVersion"], json!("2025-06-18"));
     assert!(body["result"]["capabilities"]["tools"].is_object());
@@ -766,18 +774,20 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         };
         assert_eq!(caps.as_ref(), Some(&Raw::of(&offered)));
         let mut rec = SessionRec::new(revision, legacy);
-        assert!(rec.apps_session(ID.to_owned()).is_none());
+        assert!(rec
+            .apps_session(SessionId::new(ID).expect("a valid id"))
+            .is_none());
         let accepted = rec.initialize(caps, [&cfg].into_iter()).clone();
         let answer = initialize_answer(&Raw::of(&1), &discovery, revision, &accepted).unwrap();
-        let answer: Value = busbar_contract::json::parse(&answer).unwrap();
+        let answer: Value = busbar_plugin_sdk::json::parse(&answer).unwrap();
         assert_eq!(
             answer["result"]["capabilities"]["extensions"],
             json!({EXTENSION: {"mimeTypes": [MIME]}})
         );
 
         let rec = SessionRec::decode(&rec.encode()).unwrap();
-        assert_eq!(admits(&rec, carriage, None), Ok(revision));
-        let session = rec.apps_session(ID.to_owned());
+        assert_eq!(admits(&rec, carriage, VersionHeader::Absent), Ok(revision));
+        let session = rec.apps_session(SessionId::new(ID).expect("a valid id"));
         let scope = Scope {
             session: session.as_ref(),
             principal: "caller",
@@ -802,7 +812,7 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         let profile = Profile::negotiate(caps, [&cfg].into_iter());
         let answer =
             initialize_answer(&Raw::of(&1), &discovery, Revision::R2025_11_25, &profile).unwrap();
-        let answer: Value = busbar_contract::json::parse(&answer).unwrap();
+        let answer: Value = busbar_plugin_sdk::json::parse(&answer).unwrap();
         assert!(answer["result"]["capabilities"].get("extensions").is_none());
     }
 }
@@ -831,7 +841,9 @@ fn a_session_keeps_its_accepted_apps_mime_set_through_configuration_changes() {
         let mut old = SessionRec::decode(&rec.encode()).unwrap();
         assert_eq!(old.apps_mime_types, None);
         assert_eq!(old.caps.as_ref(), Some(&offer));
-        assert!(old.apps_session(ID.to_owned()).is_none());
+        assert!(old
+            .apps_session(SessionId::new(ID).expect("a valid id"))
+            .is_none());
         if legacy {
             assert!(old
                 .initialize(Some(offer.clone()), [&enabled].into_iter())
@@ -846,7 +858,7 @@ fn a_session_keeps_its_accepted_apps_mime_set_through_configuration_changes() {
         let mut rec = SessionRec::decode(&rec.encode()).unwrap();
         assert_eq!(rec.apps_mime_types, Some(Profile::default()));
         assert_eq!(rec.caps.as_ref(), Some(&offer));
-        let session = rec.apps_session(ID.to_owned());
+        let session = rec.apps_session(SessionId::new(ID).expect("a valid id"));
         let scope = Scope {
             session: session.as_ref(),
             principal: "caller",
@@ -866,7 +878,7 @@ fn a_result_is_lowered_and_answered_at_200() {
         br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[],"resultType":"complete","ttlMs":0}}"#;
     let (status, lowered) = lowered(202, body, None);
     assert_eq!(status, 200);
-    let value: Value = busbar_contract::json::parse(&lowered).expect("json");
+    let value: Value = busbar_plugin_sdk::json::parse(&lowered).expect("json");
     assert!(value["result"].get("resultType").is_none() && value["result"].get("ttlMs").is_none());
     assert_eq!(value["result"]["tools"], json!([]));
 }
@@ -876,7 +888,7 @@ fn a_result_no_session_revision_can_carry_becomes_an_error() {
     let body = br#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"input_required"}}"#;
     let (status, lowered) = lowered(200, body, None);
     assert_eq!(status, 200);
-    let value: Value = busbar_contract::json::parse(&lowered).expect("json");
+    let value: Value = busbar_plugin_sdk::json::parse(&lowered).expect("json");
     assert_eq!(value["id"], json!(2));
     assert_eq!(value["error"]["code"], json!(crate::codec::CODE_INTERNAL));
 }
@@ -913,32 +925,44 @@ fn the_legacy_stream_opens_with_the_endpoint_event_and_carries_answers_as_messag
 
 #[test]
 fn mailbox_keys_order_by_the_clock_then_the_sequence() {
-    let early = mailbox_key(ID, 5, "aa", 0);
-    let later = mailbox_key(ID, 10, "aa", 0);
-    let second = mailbox_key(ID, 10, "aa", 1);
+    let key = |now_ns, seq| {
+        MailboxKey {
+            id: ID,
+            now_ns,
+            salt: "aa",
+            seq,
+        }
+        .to_string()
+    };
+    let early = key(5, 0);
+    let later = key(10, 0);
+    let second = key(10, 1);
     assert!(early < later && later < second);
-    assert!(early.starts_with(&mailbox_prefix(ID)));
+    assert!(
+        early.starts_with(&MailboxPrefix(ID).to_string())
+            && MailboxPrefix(ID).holds(early.as_bytes())
+    );
 }
 
 /// The generic capability fallback preserves an existing request declaration. Apps have their
 /// own session-bound profile.
 #[test]
 fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declared() {
-    let caps = busbar_contract::json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
+    let caps = busbar_plugin_sdk::json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
     let mut rec = SessionRec::new(Revision::R2025_11_25, false);
     rec.caps = Some(crate::raw::Raw::of(&caps));
     assert_eq!(SessionRec::decode(&rec.encode()), Some(rec.clone()));
     let older = br#"{"v":"2025-11-25"}"#;
     assert_eq!(SessionRec::decode(older).and_then(|r| r.caps), None);
 
-    let mut call = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
+    let mut call = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
     with_session_caps(&mut call, &crate::raw::Raw::of(&caps));
     assert_eq!(
         call["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         caps
     );
     let mut bare =
-        busbar_contract::json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
+        busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
     with_session_caps(&mut bare, &crate::raw::Raw::of(&caps));
     assert_eq!(
         bare["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
@@ -946,8 +970,8 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
     );
 
     // A message's own declaration wins.
-    let own = busbar_contract::json::json!({"sampling": {}});
-    let mut declared = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+    let own = busbar_plugin_sdk::json::json!({"sampling": {}});
+    let mut declared = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": {"name": "fs_read", "_meta": {}}});
     declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES] = own.clone();
     with_session_caps(&mut declared, &crate::raw::Raw::of(&caps));
@@ -956,7 +980,7 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
         own
     );
     // A response from the client carries no method and is left as it is.
-    let mut reply = busbar_contract::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
+    let mut reply = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
     with_session_caps(&mut reply, &crate::raw::Raw::of(&caps));
     assert!(reply.get("params").is_none());
 }
@@ -977,4 +1001,23 @@ fn completion_context_is_checked_against_the_negotiated_session_revision() {
         step(Some(&message), false, Revision::R2025_06_18),
         Step::Dispatch(_)
     ));
+}
+
+/// Unsubscribing moves the last uri into the removed one's place, as a vector's `swap_remove` does, and the
+/// array the record writes stays compact.
+#[test]
+fn an_unsubscribe_swaps_the_last_uri_into_place() {
+    let mut subs = Subs::of(&["file:///a", "file:///bb", "file:///ccc"]);
+    assert!(subs.swap_remove("file:///a"));
+    assert_eq!(subs.uris(), ["file:///ccc", "file:///bb"]);
+    assert_eq!(
+        busbar_plugin_sdk::json::to_string(&subs).unwrap(),
+        r#"["file:///ccc","file:///bb"]"#
+    );
+    assert!(subs.swap_remove("file:///bb"));
+    assert_eq!(subs.uris(), ["file:///ccc"]);
+    assert!(!subs.swap_remove("file:///zz"));
+    assert!(subs.swap_remove("file:///ccc"));
+    assert!(subs.is_empty());
+    assert_eq!(busbar_plugin_sdk::json::to_string(&subs).unwrap(), "[]");
 }

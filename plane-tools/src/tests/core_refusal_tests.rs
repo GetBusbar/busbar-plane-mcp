@@ -7,7 +7,7 @@
 //! only where it could not be read.
 
 use super::*;
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::records::Reply;
 
 /// RENDER_REFUSAL's arg as core writes it: one REFUSAL (502, the request failed), then the request
 /// body core lends, when it lends one.
@@ -17,7 +17,7 @@ fn arg(body: Option<&[u8]>) -> Vec<u8> {
         tag::REFUSAL,
         &RefusalRec {
             status: 502,
-            code: busbar_plugin_abi::fail::failed::F_INTERNAL,
+            code: busbar_plugin_sdk::fail::failed::F_INTERNAL,
         },
         b"the request failed",
     )

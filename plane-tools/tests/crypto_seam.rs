@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 use std::path::Path;
 
 fn check_sources(dir: &Path) {
@@ -44,7 +44,7 @@ fn request_digests_use_the_swappable_crypto_facade() {
         String::from_utf8_lossy(&output.stderr)
     );
     let metadata: Value =
-        busbar_contract::json::parse(&output.stdout).expect("Cargo package metadata");
+        busbar_plugin_sdk::json::parse(&output.stdout).expect("Cargo package metadata");
     let plane = metadata["packages"]
         .as_array()
         .expect("workspace packages")

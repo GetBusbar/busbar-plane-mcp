@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_contract::json::{self, json, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{self, json, JsonValueTrait as _, Value};
 
 /// jsonschema reads only its own tree: a document enters it through the facade's foreign door.
 fn schema_at(reference: &str) -> jsonschema::Validator {

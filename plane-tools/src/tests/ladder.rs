@@ -5,7 +5,7 @@
 //! and `a_stateless_upstream_sees_the_stateless_request_unchanged` assert it: a refused stateless attempt
 //! opens a session (`initialize`, `initialized`), the call rides it lowered, and the session is closed.
 
-use busbar_contract::json::{json, Value};
+use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 
@@ -31,7 +31,7 @@ fn template() -> OutboundCall {
             ("mcp-method".to_owned(), "tools/call".to_owned()),
             ("mcp-name".to_owned(), "read_file".to_owned()),
         ],
-        body: busbar_contract::json::to_vec(&body).expect("a request"),
+        body: busbar_plugin_sdk::json::to_vec(&body).expect("a request"),
     }
 }
 
@@ -48,7 +48,7 @@ fn offer(version: &str) -> Answer {
         "result": {"protocolVersion": version, "capabilities": {}, "serverInfo": {"name": "up", "version": "1"}}});
     Answer {
         status: 200,
-        raw: busbar_contract::json::to_vec(&body).expect("an answer"),
+        raw: busbar_plugin_sdk::json::to_vec(&body).expect("an answer"),
         sse: false,
     }
 }
@@ -61,7 +61,7 @@ fn field<'a>(call: &'a OutboundCall, name: &str) -> Option<&'a str> {
 }
 
 fn body(call: &OutboundCall) -> Value {
-    busbar_contract::json::parse(&call.body).expect("a JSON-RPC message")
+    busbar_plugin_sdk::json::parse(&call.body).expect("a JSON-RPC message")
 }
 
 #[test]
@@ -97,6 +97,7 @@ fn a_correlated_modern_refusal_is_terminal_in_both_http_encodings() {
 
 #[test]
 fn a_successful_listing_is_preserved_when_session_discovery_is_refused() {
+    let texts = crate::ladder::Texts::default();
     for tools in [
         json!([]),
         json!([{"name":"read_file","inputSchema":{"type":"object"}}]),
@@ -116,7 +117,10 @@ fn a_successful_listing_is_preserved_when_session_discovery_is_refused() {
         };
         let (mut ladder, init) = Ladder::start(template, first.clone()).unwrap();
         assert_eq!(body(&init.call)["method"], json!("initialize"));
-        assert_eq!(ladder.initialized(&refused(), None), Next::Settle(first));
+        assert_eq!(
+            ladder.initialized(&refused(), None, &texts),
+            Next::Settle(first)
+        );
     }
 }
 
@@ -139,8 +143,11 @@ fn the_ladder_opens_with_initialize_without_the_stateless_mirror() {
 
 #[test]
 fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
+    let mut texts = crate::ladder::Texts::default();
     let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
-    let Next::Send(note) = ladder.initialized(&offer("2025-06-18"), Some(SESSION)) else {
+    let Next::Send(note) =
+        ladder.initialized(&offer("2025-06-18"), Some(texts.hold(SESSION)), &texts)
+    else {
         panic!("a session revision continues");
     };
     assert_eq!(ladder.rung(), Rung::Initialized);
@@ -156,7 +163,7 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
     );
 
     let call = ladder
-        .notified(202, &[])
+        .notified(202, &[], &texts)
         .expect("the call is next")
         .expect("the call lowers");
     assert_eq!(ladder.rung(), Rung::Calling);
@@ -165,7 +172,7 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
     assert_eq!(sent["method"], json!("tools/call"));
     assert_eq!(sent["id"], json!(0), "the round's own id");
     assert!(
-        busbar_contract::json::pointer(
+        busbar_plugin_sdk::json::pointer(
             &sent,
             "/params/_meta/io.modelcontextprotocol~1protocolVersion"
         )
@@ -178,6 +185,7 @@ fn a_member_that_counters_with_a_session_revision_is_spoken_to_in_it() {
 
 #[test]
 fn an_initialize_event_is_used_when_a_notification_follows_it() {
+    let mut texts = crate::ladder::Texts::default();
     let mut raw = b"data: ".to_vec();
     raw.extend_from_slice(&offer("2025-06-18").raw);
     raw.extend_from_slice(b"\n\ndata: ");
@@ -191,7 +199,7 @@ fn an_initialize_event_is_used_when_a_notification_follows_it() {
         sse: true,
     };
     let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
-    let Next::Send(note) = ladder.initialized(&answer, Some(SESSION)) else {
+    let Next::Send(note) = ladder.initialized(&answer, Some(texts.hold(SESSION)), &texts) else {
         panic!("the initialize response carries a supported revision");
     };
     assert_eq!(note.exchange, exchange::INITIALIZED);
@@ -204,10 +212,11 @@ fn an_initialize_event_is_used_when_a_notification_follows_it() {
 
 #[test]
 fn the_session_is_closed_before_the_answer_is_the_calls() {
+    let mut texts = crate::ladder::Texts::default();
     let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
-    ladder.initialized(&offer("2025-11-25"), Some(SESSION));
+    ladder.initialized(&offer("2025-11-25"), Some(texts.hold(SESSION)), &texts);
     ladder
-        .notified(202, &[])
+        .notified(202, &[], &texts)
         .expect("the call")
         .expect("the call lowers");
     let answer = Answer {
@@ -215,7 +224,7 @@ fn the_session_is_closed_before_the_answer_is_the_calls() {
         raw: br#"{"jsonrpc":"2.0","id":0,"result":{"content":[]}}"#.to_vec(),
         sse: false,
     };
-    let Next::Send(close) = ladder.called(answer.clone()) else {
+    let Next::Send(close) = ladder.called(answer.clone(), &texts) else {
         panic!("the session is closed first");
     };
     assert_eq!(ladder.rung(), Rung::Closing);
@@ -228,6 +237,7 @@ fn the_session_is_closed_before_the_answer_is_the_calls() {
 
 #[test]
 fn refused_or_missing_notification_acknowledgements_never_send_the_call_or_keep_the_session() {
+    let mut texts = crate::ladder::Texts::default();
     for (status, body) in [
         (0, &[][..]),
         (200, &[]),
@@ -240,18 +250,21 @@ fn refused_or_missing_notification_acknowledgements_never_send_the_call_or_keep_
         let (ladder, _) = Ladder::start(template(), refused()).unwrap();
         let mut ladder = ladder.keeping();
         assert!(matches!(
-            ladder.initialized(&offer("2025-11-25"), Some(SESSION)),
+            ladder.initialized(&offer("2025-11-25"), Some(texts.hold(SESSION)), &texts),
             Next::Send(_)
         ));
-        assert!(ladder.notified(status, body).is_none());
-        assert!(ladder.kept().is_none());
+        assert!(ladder.notified(status, body, &texts).is_none());
+        assert!(ladder
+            .kept()
+            .map(|(revision, id)| (revision, texts.get(id)))
+            .is_none());
         assert_eq!(ladder.rung(), Rung::Failed);
         assert!(
-            ladder.notified(202, &[]).is_none(),
+            ladder.notified(202, &[], &texts).is_none(),
             "a later end cannot send a call"
         );
         let failure = Answer::failure(status);
-        let Next::Send(close) = ladder.close(failure.clone()) else {
+        let Next::Send(close) = ladder.close(failure.clone(), &texts) else {
             panic!("an issued session must be closed");
         };
         assert_eq!(close.exchange, exchange::CLOSE);
@@ -264,10 +277,11 @@ fn refused_or_missing_notification_acknowledgements_never_send_the_call_or_keep_
 
 #[test]
 fn a_member_that_issues_no_session_needs_no_delete() {
+    let texts = crate::ladder::Texts::default();
     let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
-    ladder.initialized(&offer("2025-11-25"), None);
+    ladder.initialized(&offer("2025-11-25"), None, &texts);
     let call = ladder
-        .notified(202, &[])
+        .notified(202, &[], &texts)
         .expect("the call")
         .expect("the call lowers");
     assert_eq!(field(&call.call, "mcp-session-id"), None);
@@ -278,11 +292,12 @@ fn a_member_that_issues_no_session_needs_no_delete() {
     assert_eq!(field(&followup, "mcp-protocol-version"), Some("2025-11-25"));
     assert_eq!(field(&followup, "mcp-method"), None);
     let answer = offer("2025-11-25");
-    assert_eq!(ladder.called(answer.clone()), Next::Settle(answer));
+    assert_eq!(ladder.called(answer.clone(), &texts), Next::Settle(answer));
 }
 
 #[test]
 fn a_member_that_cannot_be_spoken_to_leaves_the_stateless_answer_the_calls() {
+    let mut texts = crate::ladder::Texts::default();
     for answer in [
         offer("1999-01-01"),
         // The stateless revision has no handshake: offering it is not a session.
@@ -290,7 +305,7 @@ fn a_member_that_cannot_be_spoken_to_leaves_the_stateless_answer_the_calls() {
     ] {
         let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
         assert_eq!(
-            ladder.initialized(&answer, Some(SESSION)),
+            ladder.initialized(&answer, Some(texts.hold(SESSION)), &texts),
             Next::Settle(refused()),
             "{answer:?}"
         );
@@ -300,6 +315,7 @@ fn a_member_that_cannot_be_spoken_to_leaves_the_stateless_answer_the_calls() {
 
 #[test]
 fn a_terminal_initialize_http_failure_keeps_its_status() {
+    let texts = crate::ladder::Texts::default();
     for status in [401, 429, 503] {
         let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
         let answer = Answer {
@@ -307,7 +323,7 @@ fn a_terminal_initialize_http_failure_keeps_its_status() {
             ..offer("2025-11-25")
         };
         assert_eq!(
-            ladder.initialized(&answer, None),
+            ladder.initialized(&answer, None, &texts),
             Next::Settle(Answer::failure(status))
         );
     }
@@ -315,6 +331,7 @@ fn a_terminal_initialize_http_failure_keeps_its_status() {
 
 #[test]
 fn an_initialize_answered_as_an_event_stream_is_read() {
+    let mut texts = crate::ladder::Texts::default();
     let framed = format!(
         "event: message\ndata: {}\n\n",
         String::from_utf8(offer("2025-06-18").raw).expect("utf8")
@@ -326,13 +343,14 @@ fn an_initialize_answered_as_an_event_stream_is_read() {
         sse: true,
     };
     assert!(matches!(
-        ladder.initialized(&answer, Some(SESSION)),
+        ladder.initialized(&answer, Some(texts.hold(SESSION)), &texts),
         Next::Send(_)
     ));
 }
 
 #[test]
 fn an_initialize_the_member_refuses_as_not_found_tries_its_older_event_stream() {
+    let texts = crate::ladder::Texts::default();
     for status in [400, 404, 405] {
         let (mut ladder, _) = Ladder::start(template(), refused()).unwrap();
         let answer = Answer {
@@ -340,7 +358,7 @@ fn an_initialize_the_member_refuses_as_not_found_tries_its_older_event_stream() 
             raw: b"{}".to_vec(),
             sse: false,
         };
-        let Next::Link(open) = ladder.initialized(&answer, None) else {
+        let Next::Link(open) = ladder.initialized(&answer, None, &texts) else {
             panic!("a refusal of {status} may be an HTTP+SSE server");
         };
         assert_eq!(open.exchange, crate::link::LINK);
@@ -361,42 +379,54 @@ fn answered() -> Answer {
 /// the session (its revision and id) is what the caller's next call to the member goes out in.
 #[test]
 fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
+    let mut texts = crate::ladder::Texts::default();
     let (ladder, _) = Ladder::start(template(), refused()).unwrap();
     let mut ladder = ladder.keeping();
     assert_eq!(
-        ladder.kept(),
+        ladder
+            .kept()
+            .map(|(revision, id)| (revision, texts.get(id))),
         None,
         "nothing is kept before the member offered a session"
     );
-    ladder.initialized(&offer("2025-11-25"), Some(SESSION));
+    ladder.initialized(&offer("2025-11-25"), Some(texts.hold(SESSION)), &texts);
     ladder
-        .notified(202, &[])
+        .notified(202, &[], &texts)
         .expect("the call")
         .expect("the call lowers");
-    assert_eq!(ladder.called(answered()), Next::Settle(answered()));
-    assert_eq!(ladder.kept(), Some((Revision::R2025_11_25, SESSION)));
+    assert_eq!(ladder.called(answered(), &texts), Next::Settle(answered()));
+    assert_eq!(
+        ladder
+            .kept()
+            .map(|(revision, id)| (revision, texts.get(id))),
+        Some((Revision::R2025_11_25, SESSION))
+    );
 
     let value = kept_value(Revision::R2025_11_25, SESSION);
-    assert_eq!(
-        kept_of(&value),
-        Some((Revision::R2025_11_25, SESSION.to_owned()))
-    );
-    assert_eq!(kept_key("fs"), "ups/fs");
+    assert_eq!(kept_of(&value), Some((Revision::R2025_11_25, SESSION)));
+    assert_eq!(KeptKey("fs").to_string(), "ups/fs");
+    assert!(KeptKey("fs").names(b"ups/fs") && !KeptKey("fs").names(b"ups/fsx"));
     // A member that issued no session has nothing to keep.
     let (ladder, _) = Ladder::start(template(), refused()).unwrap();
     let mut ladder = ladder.keeping();
-    ladder.initialized(&offer("2025-11-25"), None);
+    ladder.initialized(&offer("2025-11-25"), None, &texts);
     ladder
-        .notified(202, &[])
+        .notified(202, &[], &texts)
         .expect("the call")
         .expect("the call lowers");
-    ladder.called(answered());
-    assert_eq!(ladder.kept(), None);
+    ladder.called(answered(), &texts);
+    assert_eq!(
+        ladder
+            .kept()
+            .map(|(revision, id)| (revision, texts.get(id))),
+        None
+    );
 }
 
 /// Only a record this plane wrote is a session to ride.
 #[test]
 fn a_kept_record_reads_back_only_as_written() {
+    let mut texts = crate::ladder::Texts::default();
     for foreign in [
         &b""[..],
         b"2025-11-25",
@@ -415,21 +445,28 @@ fn a_kept_record_reads_back_only_as_written() {
         let (ladder, _) = Ladder::start(template(), refused()).unwrap();
         let mut ladder = ladder.keeping();
         assert!(matches!(
-            ladder.initialized(&offer(revision.wire()), Some(&session)),
+            ladder.initialized(&offer(revision.wire()), Some(texts.hold(&session)), &texts),
             Next::Send(_)
         ));
-        ladder.notified(202, &[]).unwrap().unwrap();
-        assert_eq!(ladder.kept(), Some((revision, session.as_str())));
+        ladder.notified(202, &[], &texts).unwrap().unwrap();
+        assert_eq!(
+            ladder
+                .kept()
+                .map(|(revision, id)| (revision, texts.get(id))),
+            Some((revision, session.as_str()))
+        );
         assert_eq!(
             kept_of(&kept_value(revision, &session)),
-            Some((revision, session))
+            Some((revision, session.as_str()))
         );
     }
     let large = "s".repeat(max + 1);
     assert!(kept_of(&kept_value(revision, &large)).is_none());
     let (ladder, _) = Ladder::start(template(), refused()).unwrap();
     let mut ladder = ladder.keeping();
-    let Next::Send(close) = ladder.initialized(&offer(revision.wire()), Some(&large)) else {
+    let Next::Send(close) =
+        ladder.initialized(&offer(revision.wire()), Some(texts.hold(&large)), &texts)
+    else {
         panic!("close the session whose record exceeds the host bound");
     };
     assert_eq!(close.call.verb, "DELETE");
@@ -439,11 +476,11 @@ fn a_kept_record_reads_back_only_as_written() {
 
 #[test]
 fn cache_mutations_compare_the_exact_selected_row_or_absence() {
-    use busbar_plugin_abi::records::{commit, tag, RecPredRec, Records};
+    use busbar_plugin_sdk::records::{commit, tag, RecPredRec, Records};
     for previous in [None, Some(b"2025-11-25 old".to_vec())] {
         for next in [Some(&b"2025-11-25 new"[..]), None] {
             let cache = KeptCache {
-                key: kept_key("fs"),
+                member: std::sync::Arc::from("fs"),
                 previous: previous.clone(),
             };
             crate::commit_writer::with_writer(&mut Vec::new(), |w| {
@@ -482,57 +519,107 @@ fn cache_mutations_compare_the_exact_selected_row_or_absence() {
 /// cannot be made the 404 is the call's answer.
 #[test]
 fn a_resumed_call_rides_the_kept_session_or_climbs_afresh_when_it_is_gone() {
-    let (mut ladder, call) =
-        Ladder::resume(template(), Revision::R2025_06_18, SESSION.to_owned()).unwrap();
+    let mut texts = crate::ladder::Texts::default();
+    let (mut ladder, call) = Ladder::resume(
+        template(),
+        Revision::R2025_06_18,
+        texts.hold(SESSION),
+        &texts,
+    )
+    .unwrap();
     assert!(ladder.resumed());
     assert_eq!(ladder.rung(), Rung::Calling);
     assert_eq!(field(&call, "mcp-session-id"), Some(SESSION));
     assert_eq!(field(&call, "mcp-protocol-version"), Some("2025-06-18"));
     assert_eq!(body(&call)["method"], json!("tools/call"));
-    assert_eq!(ladder.called(answered()), Next::Settle(answered()));
+    assert_eq!(ladder.called(answered(), &texts), Next::Settle(answered()));
     assert!(!ladder.resumed());
-    assert_eq!(ladder.kept(), Some((Revision::R2025_06_18, SESSION)));
+    assert_eq!(
+        ladder
+            .kept()
+            .map(|(revision, id)| (revision, texts.get(id))),
+        Some((Revision::R2025_06_18, SESSION))
+    );
 
     let gone = Answer {
         status: 404,
         raw: b"no such session".to_vec(),
         sse: false,
     };
-    let (mut ladder, _) =
-        Ladder::resume(template(), Revision::R2025_06_18, SESSION.to_owned()).unwrap();
-    let Next::Send(init) = ladder.called(gone.clone()) else {
+    let (mut ladder, _) = Ladder::resume(
+        template(),
+        Revision::R2025_06_18,
+        texts.hold(SESSION),
+        &texts,
+    )
+    .unwrap();
+    let Next::Send(init) = ladder.called(gone.clone(), &texts) else {
         panic!("a gone session is climbed to afresh");
     };
     assert_eq!(init.exchange, exchange::INITIALIZE);
     assert_eq!(body(&init.call)["method"], json!("initialize"));
     assert_eq!(ladder.rung(), Rung::Initializing);
-    assert_eq!(ladder.kept(), None, "the stale session is not kept");
+    assert_eq!(
+        ladder
+            .kept()
+            .map(|(revision, id)| (revision, texts.get(id))),
+        None,
+        "the stale session is not kept"
+    );
     // The member now counters with no revision this plane speaks: the 404 is the call's answer.
     assert_eq!(
-        ladder.initialized(&offer("1999-01-01"), None),
+        ladder.initialized(&offer("1999-01-01"), None, &texts),
         Next::Settle(gone)
     );
 }
 
 #[test]
 fn an_unrepresentable_call_closes_the_new_session_and_returns_its_own_error() {
+    let mut texts = crate::ladder::Texts::default();
     let mut call = template();
     call.body = br#"{"jsonrpc":"2.0","id":"caller","method":"tools/call","params":{"name":"read_file","requestState":"s"}}"#.to_vec();
     let (ladder, _) = Ladder::start(call, refused()).unwrap();
     let mut ladder = ladder.keeping();
-    ladder.initialized(&offer("2025-11-25"), Some(SESSION));
-    let error = ladder.notified(202, &[]).unwrap().unwrap_err();
-    let Next::Send(close) = ladder.refused_operation(error) else {
+    ladder.initialized(&offer("2025-11-25"), Some(texts.hold(SESSION)), &texts);
+    let error = ladder.notified(202, &[], &texts).unwrap().unwrap_err();
+    let Next::Send(close) = ladder.refused_operation(error, &texts) else {
         panic!("the new session must close");
     };
     assert_eq!(close.call.verb, "DELETE");
     assert_eq!(field(&close.call, "mcp-session-id"), Some(SESSION));
-    assert!(ladder.kept().is_none());
+    assert!(ladder
+        .kept()
+        .map(|(revision, id)| (revision, texts.get(id)))
+        .is_none());
     let answer = ladder.closed().unwrap();
-    let body: Value = busbar_contract::json::parse(&answer.raw).unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&answer.raw).unwrap();
     assert_eq!(body["id"], json!("caller"));
     assert_eq!(
         body["error"]["code"],
         json!(crate::codec::CODE_INVALID_PARAMS)
+    );
+}
+
+/// THE CLEAR/RESUME ORDER: a kept session read back is held in the call's texts, so it outlives the climb
+/// that is cleared before the resume, and the resume rides exactly that id; another id the call holds
+/// later (a new climb's) leaves it as it was.
+#[test]
+fn a_kept_session_survives_its_climb_being_cleared_and_is_what_the_resume_rides() {
+    let mut texts = crate::ladder::Texts::default();
+    let value = kept_value(Revision::R2025_06_18, SESSION);
+    let (revision, session) = kept_of(&value).expect("a record this plane wrote");
+    let kept = (revision, texts.hold(session));
+    let climb = Ladder::resume(template(), revision, kept.1, &texts).expect("the call lowers");
+    drop(climb);
+    let other = texts.hold("a-later-climb");
+    assert_eq!(texts.get(other), "a-later-climb");
+    let (ladder, call) =
+        Ladder::resume(template(), kept.0, kept.1, &texts).expect("the call lowers");
+    assert_eq!(field(&call, "mcp-session-id"), Some(SESSION));
+    assert_eq!(
+        ladder
+            .kept()
+            .map(|(revision, id)| (revision, texts.get(id))),
+        Some((Revision::R2025_06_18, SESSION))
     );
 }

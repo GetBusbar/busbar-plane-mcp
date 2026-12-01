@@ -47,26 +47,19 @@ impl ContentItem<'_> {
 /// content grant, so nothing in it may be derived from what the text SAYS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Shape {
-    /// Conversation turns, as the wire counts them.
-    pub(crate) turn_count: usize,
     /// How many tool definitions the caller declared.
     pub(crate) tool_count: usize,
-    /// Total chars of everything a content-granted hook would be shown, system slot included.
+    /// Total chars of everything a content-granted hook would be shown.
     pub(crate) text_chars: usize,
-    /// Chars of the SYSTEM slot alone. A subset of [`Shape::text_chars`].
-    pub(crate) system_chars: usize,
 }
 
 /// THE INVOCATION FAMILY'S WALK.
 impl InvokeReq {
-    /// An invocation is one turn and one tool; its text is its arguments, all of it in the
-    /// tool-arguments slot of turn 0, none in a system slot.
+    /// An invocation names one tool; its text is its arguments.
     pub(crate) fn shape(&self) -> Shape {
         Shape {
-            turn_count: 1,
             tool_count: 1,
             text_chars: self.arguments.as_json().chars().count(),
-            system_chars: 0,
         }
     }
 

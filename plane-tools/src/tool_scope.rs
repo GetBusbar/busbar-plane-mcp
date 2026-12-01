@@ -38,17 +38,18 @@ pub fn caller_downscope(
     granted: &impl Fn(&str) -> bool,
     out: &mut String,
 ) {
+    let admit = |kind: &str, name: &str| {
+        if kind == crate::statement::SCOPE {
+            name == server
+        } else {
+            granted(name)
+        }
+    };
     let mut scopes: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     if wildcard {
         scopes.insert(called);
     } else {
-        for tool in catalogue.tools_for(&|kind: &str, name: &str| {
-            if kind == crate::statement::SCOPE {
-                name == server
-            } else {
-                granted(name)
-            }
-        }) {
+        for tool in catalogue.tools_for(&admit) {
             scopes.insert(&*tool.namespaced);
         }
     }

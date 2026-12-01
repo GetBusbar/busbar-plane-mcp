@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use busbar_contract::json::LazyValue;
+use busbar_plugin_sdk::json::LazyValue;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// One JSON value, as its written bytes.
@@ -38,7 +38,7 @@ impl Raw {
     }
 
     /// A value held as bytes the caller knows the facade wrote: a member's span copied out of
-    /// another `Raw`'s own bytes (read in place with `busbar_contract::spans`). Nothing is parsed or
+    /// another `Raw`'s own bytes (read in place with `busbar_plugin_sdk::spans`). Nothing is parsed or
     /// written again; bytes that are not facade-written do not belong here ([`Raw::of`] writes them).
     #[must_use]
     pub fn from_written(bytes: &[u8]) -> Self {
@@ -100,7 +100,7 @@ impl Raw {
     /// TRANSITIONAL (the swap's lanes remove every caller): the tree of these bytes, for code not
     /// yet converted. Reads what [`crate::codec::wire_json::parse`] reads.
     #[must_use]
-    pub fn to_value(&self) -> busbar_contract::json::Value {
+    pub fn to_value(&self) -> busbar_plugin_sdk::json::Value {
         crate::codec::wire_json::parse(&self.0).unwrap_or_default()
     }
 }
@@ -128,7 +128,7 @@ impl Serialize for Raw {
     /// The bytes verbatim, through sonic's raw-value token (`LazyValue`'s own serializer).
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let lazy: LazyValue<'_> =
-            busbar_contract::json::parse(&self.0).map_err(serde::ser::Error::custom)?;
+            busbar_plugin_sdk::json::parse(&self.0).map_err(serde::ser::Error::custom)?;
         lazy.serialize(serializer)
     }
 }

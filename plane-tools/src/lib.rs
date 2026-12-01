@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE MCP PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_abi`,
+//! THE MCP PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_sdk`,
 //! IF section 8.6): the Model Context Protocol's JSON-RPC dialect, revisions 2024-11-05 through 2026-07-28.
 //!
 //! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
@@ -288,6 +288,9 @@ mod codec;
 mod connect;
 /// What the plane declares at describe: routes, methods, error numbers (IF 8.6).
 mod describe;
+mod digest;
+/// The sdk's generic ledger words and the `put` that states one row; the test row readers.
+mod ledger;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -764,11 +767,11 @@ mod commit_writer;
 )]
 mod wire;
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::Host;
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Endpoints, Open};
+use busbar_plugin_sdk::records::{settled, Full, Out};
 
 #[cfg(test)]
 mod tests;
@@ -782,8 +785,6 @@ pub struct Mcp {
     pub(crate) section: tools_config::ToolsCfg,
     pub(crate) catalogue: catalogue::Catalogue,
     pub(crate) resource: migrate::Resource,
-    /// Core's public base URL, written at `D_PUBLIC_URL_PATH`.
-    pub(crate) public_url: Option<String>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
     /// The ungoverned-stream diagnostic was raised (once per instance).
@@ -848,7 +849,7 @@ struct Converted {
 /// The catalogue generation of one settings bag: the first eight bytes of its SHA-256, so an ask state
 /// minted under one catalogue is refused under another and survives a reload that changed nothing.
 fn generation_of(bag: &[u8]) -> u64 {
-    let digest = busbar_contract::crypto::sha256(bag);
+    let digest = crate::digest::sha256(bag);
     let mut word = [0u8; 8];
     word.copy_from_slice(&digest[..8]);
     u64::from_be_bytes(word)
@@ -856,9 +857,14 @@ fn generation_of(bag: &[u8]) -> u64 {
 
 impl Open for Mcp {
     /// The bag is judged on every load path (boot, reload, admin install).
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        digest::install(h);
         let (settled, generation) =
             config.with(|bag| migrate::settle(bag).map(|s| (s, generation_of(bag))))?;
+        // The Apps approval digests hash, so they are judged here (the host table is installed), never in CHECK.
+        settled.section.validate_apps_digests().map_err(|text| {
+            Fail::refused_because(busbar_plugin_sdk::fail::refused::R_CONFIG, text)
+        })?;
         let catalogue = catalogue::Catalogue::build(generation, &settled.section);
         let converted = settled.config.map(|config| Converted { config });
         let freshness = settled
@@ -872,7 +878,7 @@ impl Open for Mcp {
                         .section
                         .effective_upstream_credentials(name)
                         .unwrap_or_default()
-                        == busbar_contract::config::UpstreamCreds::Own
+                        == busbar_plugin_sdk::config::UpstreamCreds::Own
             })
             .map(|(name, def)| (name.clone(), Freshness::of(def)))
             .collect();
@@ -880,7 +886,6 @@ impl Open for Mcp {
             section: settled.section,
             catalogue,
             resource: settled.resource,
-            public_url: settled.public_url,
             carriers: carrier::Carriers::default(),
             converted,
             ungoverned_stream_noted: std::sync::atomic::AtomicBool::new(false),
@@ -914,11 +919,45 @@ impl Open for Mcp {
         migrate::settle(config).map(|_| ())
     }
 
-    fn describe(d: &mut busbar_plugin_abi::plugin::Describe<'_>) {
+    fn describe(d: &mut busbar_plugin_sdk::plugin::Describe<'_>) {
         describe::describe(d);
     }
 }
 
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
-busbar_plugin_abi::plugin!(Plane, Mcp, former_names: "tools,mcp,busbar-plane-mcp");
+busbar_plugin_sdk::plugin!(Plane, Mcp, former_names: "tools,mcp,busbar-plane-mcp");
+
+#[cfg(test)]
+#[path = "tests/head_read.rs"]
+mod head_read;
+
+/// One POSTed body read as the endpoint reads it (the arrival and the message's bytes); the allocation
+/// guard in `tests/arrival_allocs.rs` measures it. Not part of the plane's surface.
+#[doc(hidden)]
+pub struct PostRead {
+    /// The message as `Raw` holds it; `None` for an empty or unreadable body.
+    pub raw: Option<Vec<u8>>,
+    arrival: sessions::Arrival,
+}
+
+impl PostRead {
+    /// The arrival's debug text.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn arrival_text(&self) -> String {
+        format!("{:?}", self.arrival)
+    }
+}
+
+/// See [`PostRead`].
+#[doc(hidden)]
+#[must_use]
+pub fn read_post(body: &[u8], session: Option<&str>, version: Option<&str>) -> PostRead {
+    let (arrival, raw) =
+        sessions::arrive_body("POST", "", ["application/json"], session, version, body);
+    PostRead {
+        raw: raw.map(raw::Raw::into_bytes),
+        arrival,
+    }
+}

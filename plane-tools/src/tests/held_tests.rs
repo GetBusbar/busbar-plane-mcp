@@ -25,7 +25,7 @@ fn visible(server: Option<&str>) -> BTreeMap<String, Option<String>> {
 #[test]
 fn only_the_immutable_route_can_supply_a_pending_update() {
     let mut stream = stream();
-    let subs = ["file:///a".into(), "file:///b".into()];
+    let subs = crate::sessions::Subs::of(&["file:///a", "file:///b"]);
     let grants = visible(Some("fs"));
     stream.hear("file:///a");
     assert_eq!(stream.pending(), None);
@@ -40,7 +40,7 @@ fn only_the_immutable_route_can_supply_a_pending_update() {
     let update = stream.pending().unwrap();
     assert_eq!(stream.pending(), None);
     assert!(update.allowed(&subs, &grants));
-    assert!(!update.allowed(&[], &grants));
+    assert!(!update.allowed(&crate::sessions::Subs::default(), &grants));
     assert!(!update.allowed(&subs, &visible(Some("other"))));
     assert!(!update.allowed(&subs, &visible(None)));
     assert!(!update.allowed(&subs, &BTreeMap::new()));

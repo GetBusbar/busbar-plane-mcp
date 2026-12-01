@@ -254,7 +254,7 @@ fn resource_csp_drift_and_unsafe_security_metadata_are_refused() {
 #[test]
 fn immutable_resources_pin_decoded_bytes_and_override_mutability_claims() {
     let text = "<html>approved</html>";
-    let hex = busbar_contract::redacted::sha256_hex(text.as_bytes());
+    let hex = crate::digest::sha256_hex(text.as_bytes());
     let (first_half, second_half) = hex.split_at(32);
     let mixed_case = format!("{}{second_half}", first_half.to_ascii_uppercase());
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
@@ -293,8 +293,11 @@ fn scalar_ui_with_legacy_alias_is_refused_without_indexing_it() {
 #[test]
 fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy() {
     fn plane(cfg: &Value) -> Result<crate::tools_config::ToolsCfg, String> {
-        let text = busbar_contract::json::to_vec(cfg).map_err(|e| e.to_string())?;
-        crate::tools_config::ToolsCfg::read(&text)
+        let text = busbar_plugin_sdk::json::to_vec(cfg).map_err(|e| e.to_string())?;
+        let read = crate::tools_config::ToolsCfg::read(&text)?;
+        // The digest comparison hashes, so it is `open`'s, not CHECK's.
+        read.validate_apps_digests()?;
+        Ok(read)
     }
     let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
     // Existing approvals cover the original properties-only spelling.
@@ -308,9 +311,10 @@ fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy(
     let read = plane(&cfg);
     assert!(read.is_ok(), "{read:?}");
     let mut legacy_hash = cfg.clone();
-    legacy_hash["s"]["tools_allow"]["refresh"]["schema_hash"] = busbar_contract::json::Value::from(
-        crate::trust::tool_digest("refresh", "", &schema).as_str(),
-    );
+    legacy_hash["s"]["tools_allow"]["refresh"]["schema_hash"] =
+        busbar_plugin_sdk::json::Value::from(
+            crate::trust::tool_digest("refresh", "", &schema).as_str(),
+        );
     let refused = plane(&legacy_hash).expect_err("a pre-Apps digest is no Apps approval");
     assert!(
         refused.contains("Apps approval requires the versioned definition and metadata digest"),
@@ -370,7 +374,7 @@ mod reference {
         ui: &Value,
         meta: &Value,
     ) -> Value {
-        let mut map = busbar_contract::json::Map::new();
+        let mut map = busbar_plugin_sdk::json::Map::new();
         map.insert("version", Value::from("busbar-mcp-apps-v1"));
         map.insert("name", Value::from(name));
         map.insert("description", Value::from(description));
@@ -609,7 +613,7 @@ mod reference {
         let body = apps_digest_body(name, description, schema, &ui, &normalized);
         Ok(crate::cold::fmt(format_args!(
             "sha256:{}",
-            busbar_contract::redacted::sha256_hex(crate::trust::canonical_json(&body).as_bytes())
+            crate::digest::sha256_hex(crate::trust::canonical_json(&body).as_bytes())
         )))
     }
 }
@@ -739,7 +743,7 @@ fn the_byte_judges_answer_as_the_tree_judges_did() {
     }
     let html = "<h1>hi</h1>";
     let digest_of = |bytes: &[u8]| {
-        let digest = busbar_contract::crypto::sha256(bytes);
+        let digest = crate::digest::sha256(bytes);
         let hex: String = digest
             .as_slice()
             .iter()
@@ -805,4 +809,35 @@ fn the_byte_judges_answer_as_the_tree_judges_did() {
             );
         }
     }
+}
+
+/// CHECK never hashes: core runs it on a host that denies crypto, often before `open` has installed one. A valid
+/// Apps configuration settles (the check's whole judgement) without a single digest; the digest comparison is
+/// `validate_apps_digests`, run by `open`, and it does hash (the counter would catch the old `read` doing it).
+#[test]
+fn check_and_settle_never_digest_and_the_apps_digest_is_open_only() {
+    let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
+    let schema = json!({"properties":{"path":{"type":"string"}}});
+    let hash = digest("refresh", "", &schema, Some(&meta), false).unwrap();
+    let bag = json!({"format": 2, "servers": {"s": {
+        "core_upstream": true, "pin":{"mechanism":"unpinned"}, "upstream_credentials":"connection",
+        "apps":{"enabled":true,"resources":{ORIGINAL:{"ui":{}}}},
+        "tools_allow":{"refresh":{"schema_hash":hash,"input_schema":schema,"meta":meta}}
+    }}});
+    let text = busbar_plugin_sdk::json::to_vec(&bag).unwrap();
+    let before = crate::digest::calls();
+    let settled = crate::migrate::settle(&text).expect("a valid Apps configuration settles");
+    assert_eq!(
+        crate::digest::calls(),
+        before,
+        "CHECK (settle) must not hash: it runs on a crypto-denied host, often before open"
+    );
+    settled
+        .section
+        .validate_apps_digests()
+        .expect("the approved digest matches");
+    assert!(
+        crate::digest::calls() > before,
+        "the Apps digest comparison is open's, and it hashes"
+    );
 }

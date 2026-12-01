@@ -213,7 +213,7 @@ pub(crate) fn write_request(
     if let Some(Metadata::Fields(metadata)) = &request.metadata {
         metadata_fits(metadata)?;
     }
-    busbar_contract::json::to_writer(
+    busbar_plugin_sdk::json::to_writer(
         out,
         &RequestWire {
             request,

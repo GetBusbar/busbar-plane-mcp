@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
-# markers in [patch.crates-io], and core's git rows. That block is core's root [patch.crates-io]
-# at the selected immutable core revision, the rows this Cargo.lock reaches. Core's crates use
-# that revision; the canonical crypto backend keeps its adopted immutable revision.
-# Heal rewrites these rows on repin. Everything else in this file is this repository's own.
+# RENDERED by `busbar-release plugin heal`, in part: the busbar-plugin-sdk row and the block between the BEGIN
+# and END RENDERED markers in [patch.crates-io]. The row names the engine on the forge by the sdk tag of the
+# `.busbar-ref` revision (git, tag, and version = the tag's version). The block is core's root
+# [patch.crates-io] at that revision, the rows this Cargo.lock reaches, only while the sdk's json or memio
+# feature is on (a patch applies only at the consuming root). Heal rewrites both, so a hand edit is overwritten.
+# Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
-# (crate `busbar-plane-tools-plugin`). Its runtime busbar dependencies are busbar-plugin-abi and
-# busbar-contract; busbar-plugin-test and busbar-ports are dev-only for ordinary linked and dropped-in
-# tests. All Git dependencies on
-# GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
+# (crate `busbar-plane-tools-plugin`). Its one busbar dependency is busbar-plugin-sdk (git, the engine on the forge; the pin is in `.busbar-ref`); there is no test
+# kit: plain unit tests only, conformance runs in CI from testing/conformance/cases.toml. No sibling-checkout path
+# dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below holds only the rows this
 # workspace's members name, each exactly as busbar's own root `[workspace.dependencies]` (third-party
@@ -62,34 +62,24 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "c8da345e8d48978263c26c274c2f6a23bf729f78" }
-# The host-side plane port vocabulary and its codecs (dev-only): the flows drive the plane's port as
-# core's session task does.
-busbar-ports = { git = "https://github.com/GetBusbar/busbar", rev = "c8da345e8d48978263c26c274c2f6a23bf729f78" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "c8da345e8d48978263c26c274c2f6a23bf729f78" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "c8da345e8d48978263c26c274c2f6a23bf729f78" }
+# THE ONE busbar crate a plugin names: the plugin SDK, from the engine on the forge (heal renders this row by tag `sdk-v1.6.0-rc.2`).
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "d329b994962b962dee9b107020902841f4bbeaab", version = "=1.6.0-rc.2", features = ["json", "net", "codec", "config", "date"] }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
+ring = "0.17"
 foldhash = "0.2"
 httpdate = "1.0"
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.49", default-features = false }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 tracing = "0.1.44"
 url = "2"
 zeroize = "1"
 # busbar fleet/deps.toml [plugin-deps], at 767e236d8b98e04805366b11dac31446d7723dba
 percent-encoding = "2"
 
-# The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
-[patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "c8da345e8d48978263c26c274c2f6a23bf729f78", version = "=1.6.0" }
-
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 893bb16f0fda091d7b29e14fdf3e25b8b03c2f77 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
-# Adopted funded TLS output/ticket storage and actual wire provenance.
-rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
-# Dependency patches are effective only at the consuming workspace root.
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar cf519db360d3c706c9ca966e43b2c809e639f739 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
 http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
 # YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options
@@ -101,9 +91,3 @@ granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
 # END RENDERED by `busbar-release plugin heal`
-# DTLS (core #288, DIMPL-PLUGIN-BUILDS): core patches dimpl 0.7.6 in-tree (third_party/dimpl: every random byte
-# drawn through the crypto provider's SecureRandom, the cookie secret at the first ClientHello, no rand) by a path
-# row heal does not render, so this workspace takes that crate from core's tree at the core commit (plugin-checks
-# check 3: a path patch resolves from core at the pin's tree). No published dimpl carries the change (0.9.0 newest).
-# Drop when heal renders core's dimpl row in the block above (a second key fails the manifest) or a release has it.
-dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "c8da345e8d48978263c26c274c2f6a23bf729f78" }

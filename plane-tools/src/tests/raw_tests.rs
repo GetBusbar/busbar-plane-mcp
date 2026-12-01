@@ -4,7 +4,7 @@
 //! A kept value is written as the `Value` it replaces was written.
 
 use super::Raw;
-use busbar_contract::json::json;
+use busbar_plugin_sdk::json::json;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Holder {
@@ -18,12 +18,12 @@ struct Holder {
 #[test]
 fn a_raw_member_is_written_as_the_value_member_was() {
     let as_value =
-        busbar_contract::json::to_vec(&json!({"w": {"b": 1, "a": [2]}, "s": "x"})).unwrap();
+        busbar_plugin_sdk::json::to_vec(&json!({"w": {"b": 1, "a": [2]}, "s": "x"})).unwrap();
     let held = Holder {
         wait: Raw::of(&json!({"b": 1, "a": [2]})),
         state: Some(Raw::of(&json!("x"))),
     };
-    let as_raw = busbar_contract::json::to_vec(&held).unwrap();
+    let as_raw = busbar_plugin_sdk::json::to_vec(&held).unwrap();
     assert_eq!(
         String::from_utf8(as_raw).unwrap(),
         r#"{"w":{"a":[2],"b":1},"s":"x"}"#
@@ -39,12 +39,12 @@ fn a_raw_member_is_written_as_the_value_member_was() {
 #[test]
 fn a_raw_member_reads_back_as_the_facade_writes_it() {
     let read: Holder =
-        busbar_contract::json::parse(br#"{"w": { "z" : 1, "a" : "A" }, "s": 7}"#).unwrap();
+        busbar_plugin_sdk::json::parse(br#"{"w": { "z" : 1, "a" : "A" }, "s": 7}"#).unwrap();
     assert_eq!(read.wait.as_bytes(), br#"{"a":"A","z":1}"#);
     assert_eq!(read.state.as_ref().map(Raw::as_bytes), Some(&b"7"[..]));
-    let again = busbar_contract::json::to_vec(&read).unwrap();
+    let again = busbar_plugin_sdk::json::to_vec(&read).unwrap();
     assert_eq!(again, br#"{"w":{"a":"A","z":1},"s":7}"#.to_vec());
-    let absent: Holder = busbar_contract::json::parse(br#"{"w":null}"#).unwrap();
+    let absent: Holder = busbar_plugin_sdk::json::parse(br#"{"w":null}"#).unwrap();
     assert!(absent.wait.as_bytes() == b"null" && absent.state.is_none());
 }
 
@@ -52,8 +52,8 @@ fn a_raw_member_reads_back_as_the_facade_writes_it() {
 fn the_byte_writer_matches_the_facade_for_escaped_duplicates_and_numbers() {
     let document =
         br#"{"w":{"z":1e+02,"\u0061":0,"a":"last","n":[123456789012345678901234567890]}}"#;
-    let typed: Holder = busbar_contract::json::parse(document).unwrap();
-    let tree = busbar_contract::json::parse_value(document).unwrap();
+    let typed: Holder = busbar_plugin_sdk::json::parse(document).unwrap();
+    let tree = busbar_plugin_sdk::json::parse_value(document).unwrap();
     assert_eq!(typed.wait, Raw::of(&tree["w"]));
     assert_eq!(
         typed.wait.as_bytes(),

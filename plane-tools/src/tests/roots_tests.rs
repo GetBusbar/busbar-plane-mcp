@@ -5,8 +5,8 @@
 //! own scope; every ask state is sealed under the epoch read when it was minted, so a roots answer sealed
 //! under an older epoch is refused as stale (`ask`'s rule, `state_stale_roots`).
 
-use busbar_plugin_abi::plane::{tag, CommitRec};
-use busbar_plugin_abi::records::{commit, tag as generic, RecDelRec, RecPredRec, Records, Reply};
+use busbar_plugin_sdk::plane::{tag, CommitRec};
+use busbar_plugin_sdk::records::{commit, tag as generic, RecDelRec, RecPredRec, Records, Reply};
 
 use crate::ask::Rejected;
 use crate::roots::{announces, moved, Observed, Predicate, KEY, TTL_S};
@@ -116,7 +116,7 @@ fn only_the_roots_list_changed_notification_moves_the_epoch() {
         ("notifications/initialized", false),
         ("roots/list", false),
     ] {
-        let message = crate::raw::Raw::of(&busbar_contract::json::json!({
+        let message = crate::raw::Raw::of(&busbar_plugin_sdk::json::json!({
             "jsonrpc":"2.0", "method":method
         }));
         assert_eq!(announces(method, &message), expected);

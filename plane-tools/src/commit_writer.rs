@@ -8,9 +8,9 @@
 
 use std::fmt::{self, Write as _};
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane::{tag, CommitRec};
-use busbar_plugin_abi::records::{
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::plane::{tag, CommitRec};
+use busbar_plugin_sdk::records::{
     commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
 
@@ -31,8 +31,9 @@ impl fmt::Write for Bytes<'_> {
     }
 }
 
-/// `key` formatted into `body` (cleared first); the key's length.
-fn key_into(body: &mut Vec<u8>, key: fmt::Arguments<'_>) -> Result<u32, Fail> {
+/// `key` formatted into `body` (cleared first); the key's length. The one key formatter: every record key
+/// built from parts is written by it into the caller's reused buffer.
+pub(crate) fn key_into(body: &mut Vec<u8>, key: fmt::Arguments<'_>) -> Result<u32, Fail> {
     body.clear();
     Bytes(body)
         .write_fmt(key)
@@ -78,14 +79,15 @@ impl<'b> CommitWriter<'b> {
     }
 
     /// An intermediate ask must still be live when its successor is minted.
-    pub(crate) fn pred_present(&mut self, key: &str) -> Result<(), Fail> {
+    pub(crate) fn pred_present(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail> {
+        let key_len = body_of(self.body, key, &[])?;
         self.tail.put_pod_tail(
             generic::REC_PRED,
             &RecPredRec {
                 flags: commit::PRED_PRESENT | commit::REC_CALLER,
-                key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
+                key_len,
             },
-            key.as_bytes(),
+            self.body,
         )?;
         Ok(())
     }
@@ -171,6 +173,7 @@ impl Ops for CommitWriter<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn put_json<T: serde::Serialize + ?Sized>(
         &mut self,
         key: fmt::Arguments<'_>,
@@ -178,7 +181,7 @@ impl Ops for CommitWriter<'_> {
         ttl_s: u64,
     ) -> Result<(), Fail> {
         let key_len = key_into(self.body, key)?;
-        busbar_contract::json::to_writer(&mut *self.body, value)
+        busbar_plugin_sdk::json::to_writer(&mut *self.body, value)
             .map_err(|_| Fail::unsupported())?;
         self.tail.put_pod_tail(
             generic::REC_PUT,

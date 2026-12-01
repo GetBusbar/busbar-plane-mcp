@@ -6,7 +6,7 @@
 
 use std::io::Write;
 
-use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
+use busbar_plugin_sdk::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 
@@ -133,7 +133,7 @@ impl Catalogue {
         )
     }
 
-    pub(super) fn hash_list_entries(&mut self) {
+    pub(crate) fn hash_list_entries(&mut self) {
         // All entries belong exclusively to the catalogue being built.
         for tool in self.tools.values_mut().filter_map(std::sync::Arc::get_mut) {
             tool.list_hash = fingerprint(&tool.listed(Revision::R2026_07_28));
@@ -236,11 +236,13 @@ fn hash_rows(rows: impl IntoIterator<Item = u64>) -> u64 {
     key.0
 }
 
+#[cfg(test)]
 pub(super) trait ListedValue: Serialize {
     fn tree(&self) -> Value {
         json::to_value(self).unwrap_or_default()
     }
 }
+#[cfg(test)]
 impl<T: Serialize> ListedValue for T {}
 
 #[derive(Serialize)]
