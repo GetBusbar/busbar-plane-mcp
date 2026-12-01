@@ -74,6 +74,7 @@ leg() { # <name> <command...>: run, tee to $out/<name>.log, record the outcome i
 }
 
 leg wire-baseline-format node --test "$here/testing/mcp-conformance/wire-baseline/baseline.test.mjs"
+leg harness-subject-control node --test "$here/testing/mcp-conformance/scripts/conformance-subject.test.mjs"
 
 # Inputs are offline artifacts supplied by the controller. The original pin is
 # reviewed source, never an environment-selected replacement or a freshly blessed
