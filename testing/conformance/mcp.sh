@@ -49,14 +49,15 @@ work="$(bash "$here/testing/conformance/mcp-workdir.sh" "$here" "$out")" || exit
 cd "$work" || exit 1
 
 # The row's report.json (busbar.conformance.report/1) is written on EVERY exit, from what the kit actually
-# wrote and the legs that actually ran: counts are the official kit's own (the subject leg's checks.json over
-# the scenarios it requires), a leg that did not run is not-run, never a pass. No report is a not-run row.
+# wrote and the legs that actually ran: counts are the official kit's own (the checks.json of the 2026-07-28 subject run
+# of mcp-revisions.sh, Busbar fronting the kit's own reference server, over the scenarios the kit requires;
+# never the in-house official-subject leg, whose upstream is our diagnostic fixture), a leg that did not run is not-run, never a pass. No report is a not-run row.
 write_report() {
   local rc=$?
   local base=testing/mcp-conformance/control/control-baseline.json
   ( cd "$here" && cargo run --locked -q -p busbar-plane-tools-plugin --example mcp_report -- \
-      --out "$out" --results "$work/.mcp-conformance/subject" \
-      --required "$work/.mcp-conformance/subject/required.scenarios" \
+      --out "$out" --results "$out/mcp-revisions/2026-07-28/subject" \
+      --required "$out/mcp-revisions/list-2026-07-28.scenarios" \
       --legs "$out/legs.tsv" --name "$KIT_NAME" --version "${SPEC_VERSION##*@}" --commit "$KIT_ARCHIVE_SHA256" \
       --baseline "$here/$base" --baseline-path "$base" ) \
     || say "report.json was not written: the row is not-run"

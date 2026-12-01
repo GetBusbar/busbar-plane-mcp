@@ -23,8 +23,9 @@ then
 fi
 export MCP_OFFICIAL_CLI="$_mcp_tools/official-suite/node_modules/@modelcontextprotocol/conformance/dist/index.js"
 export MCP_SDK_FIXTURE="$_mcp_tools/everythingServer.cjs"
+export MCP_SDK_CLIENT_FIXTURE="$_mcp_tools/everythingClient.mjs"
 export MCP_CONTROL_VENV="$_mcp_tools/python"
-for _mcp_file in "$MCP_OFFICIAL_CLI" "$MCP_SDK_FIXTURE" "$MCP_CONTROL_VENV/bin/python"; do
+for _mcp_file in "$MCP_OFFICIAL_CLI" "$MCP_SDK_FIXTURE" "$MCP_SDK_CLIENT_FIXTURE" "$MCP_CONTROL_VENV/bin/python"; do
   [ -f "$_mcp_file" ] || { echo "frozen MCP tool missing: $_mcp_file" >&2; return 1; }
 done
 unset _mcp_file _mcp_tools
