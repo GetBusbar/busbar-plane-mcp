@@ -130,7 +130,6 @@ name = "busbar-plane-tools-plugin"
 version = "1.6.0"
 dependencies = [
  "busbar-plane-tools",
- "busbar-plane-tools-plugin",
  "busbar-plugin-sdk",
  "jsonschema",
 ]
