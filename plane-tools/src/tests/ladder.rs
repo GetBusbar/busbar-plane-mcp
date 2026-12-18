@@ -623,3 +623,69 @@ fn a_kept_session_survives_its_climb_being_cleared_and_is_what_the_resume_rides(
         Some((Revision::R2025_06_18, SESSION))
     );
 }
+
+#[test]
+fn start_asked_negotiates_caller_revision_and_falls_back_on_stateless_400() {
+    let texts = crate::ladder::Texts::default();
+    let (mut ladder, init) = Ladder::start_asked(template(), Revision::R2025_06_18).unwrap();
+    assert!(ladder.zero_init());
+    assert_eq!(body(&init.call)["method"], json!("initialize"));
+    assert_eq!(
+        body(&init.call)["params"]["protocolVersion"],
+        json!("2025-06-18")
+    );
+    let Next::Send(call) = ladder.initialized(
+        &Answer {
+            status: 400,
+            raw: br#"{"error":{"code":-32600,"message":"stateless"}}"#.to_vec(),
+            sse: false,
+        },
+        None,
+        &texts,
+    ) else {
+        panic!("stateless 400 should fall back to original call template");
+    };
+    assert_eq!(call.exchange, crate::ladder::exchange::CALL);
+    assert!(!ladder.zero_init());
+    assert!(ladder.kept().is_none());
+}
+
+#[test]
+fn start_asked_sends_logging_set_level_when_upstream_declares_logging() {
+    let mut texts = crate::ladder::Texts::default();
+    let (climb, _init) = Ladder::start_asked(template(), Revision::R2025_11_25).unwrap();
+    let mut climb = climb.with_log_level(Some(crate::ir::Severity::Debug));
+    let init_ok = json!({
+        "jsonrpc": "2.0",
+        "id": compat::INITIALIZE_ID,
+        "result": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "logging": {} },
+            "serverInfo": { "name": "up", "version": "1" }
+        }
+    });
+    let session = texts.hold(SESSION);
+    let Next::Send(notified) = climb.initialized(
+        &Answer {
+            status: 200,
+            raw: busbar_plugin_sdk::json::to_vec(&init_ok).unwrap(),
+            sse: false,
+        },
+        Some(session),
+        &texts,
+    ) else {
+        panic!("expected initialized notification");
+    };
+    assert_eq!(notified.exchange, crate::ladder::exchange::INITIALIZED);
+    let Some(Ok(log_ex)) = climb.notified(202, &[], &texts) else {
+        panic!("expected logging/setLevel exchange");
+    };
+    assert_eq!(log_ex.exchange, crate::ladder::exchange::LOG_LEVEL);
+    assert_eq!(body(&log_ex.call)["method"], json!("logging/setLevel"));
+    assert_eq!(body(&log_ex.call)["params"]["level"], json!("debug"));
+    let Some(Ok(call_ex)) = climb.log_level_set(&texts) else {
+        panic!("expected lowered tools/call exchange");
+    };
+    assert_eq!(call_ex.exchange, crate::ladder::exchange::CALL);
+    assert_eq!(body(&call_ex.call)["method"], json!("tools/call"));
+}

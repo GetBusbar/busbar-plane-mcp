@@ -2529,3 +2529,15 @@ fn log_notifications_are_relayed_when_log_level_is_set() {
     assert!(text.starts_with("event: message\ndata: "));
     assert!(text.contains("\"notifications/message\""));
 }
+
+#[test]
+fn match_caller_session_parses_and_defaults_false() {
+    assert!(!crate::tools_config::server_match_caller_session(
+        section().servers.get("fs").expect("fs")
+    ));
+    let json = br#"{"test":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"},"match_caller_session":true,"tools_allow":{}}}"#;
+    let parsed = crate::statement::test_support::read_tools_section(json).expect("reads");
+    assert!(crate::tools_config::server_match_caller_session(
+        parsed.servers.get("test").expect("test")
+    ));
+}
