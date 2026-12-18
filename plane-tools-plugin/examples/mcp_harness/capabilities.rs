@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
 
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 pub const SCHEMA: &str = "busbar.conformance.capabilities/1";
 const FIELDS: [&str; 5] = ["schema", "repo", "source", "toolchain_ready", "suites"];
@@ -95,7 +95,7 @@ fn judge(path: &Path, repo: &str, source: &str, suite: &str) -> Result<Option<St
     if payload.len() as u64 > LIMIT {
         return Err(String::from("manifest exceeds its byte limit"));
     }
-    let record = busbar_contract::json::parse_value(&payload)
+    let record = busbar_plugin_sdk::json::parse_value(&payload)
         .map_err(|_| String::from("JSONDecodeError"))?;
     let complete = record
         .as_object()
@@ -151,7 +151,7 @@ pub fn unavailable(path: &Path, repo: &str, source: &str, suite: &str) -> Option
 }
 
 fn quote(value: &str) -> String {
-    busbar_contract::json::to_string(value).unwrap_or_default()
+    busbar_plugin_sdk::json::to_string(value).unwrap_or_default()
 }
 
 /// The suite's `busbar.conformance.verdict/1`: a required failure, armed, with the limitation.
