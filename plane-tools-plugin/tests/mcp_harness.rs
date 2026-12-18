@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use busbar_contract::json::Value;
+use busbar_plugin_sdk::json::Value;
 
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mcp-harness-{name}"));
@@ -26,11 +26,11 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn json(text: &str) -> Value {
-    busbar_contract::json::parse_value(text.as_bytes()).expect("fixture JSON")
+    busbar_plugin_sdk::json::parse_value(text.as_bytes()).expect("fixture JSON")
 }
 
 fn quoted(text: &str) -> String {
-    busbar_contract::json::to_string(text).expect("JSON string")
+    busbar_plugin_sdk::json::to_string(text).expect("JSON string")
 }
 
 // ---- the pricing witness (was testing/conformance/test_mcp_unpriced.py) ----
