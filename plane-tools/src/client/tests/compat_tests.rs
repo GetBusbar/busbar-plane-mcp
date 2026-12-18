@@ -484,3 +484,52 @@ fn the_handshake_carries_a_credential_only_when_one_was_planned() {
         assert_eq!(header(&done, "authorization").map(str::to_string), planned);
     }
 }
+
+#[test]
+fn initialize_request_preserves_granted_interactive_capabilities_with_apps() {
+    let template = envelope(
+        "https://up.example/rpc",
+        "tools/call",
+        Some("echo"),
+        crate::codec::json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "echo",
+                "arguments": {},
+                "_meta": {
+                    META_PROTOCOL_VERSION: "2026-07-28",
+                    META_CLIENT_CAPABILITIES: {
+                        "elicitation": {},
+                        "sampling": {},
+                        "roots": {"listChanged": true},
+                        "experimental": {"ignored": true},
+                        "extensions": {
+                            "io.modelcontextprotocol/ui": {
+                                "mimeTypes": ["text/html;profile=mcp-app"]
+                            }
+                        }
+                    }
+                }
+            }
+        })),
+        None,
+    );
+    let mut init = super::OutboundRequest::default();
+    super::initialize_session_request(
+        &mut init,
+        &template,
+        "https://up.example/rpc",
+        Revision::R2025_11_25,
+        "1.6.0",
+    )
+    .unwrap();
+    let body: Value = busbar_plugin_sdk::json::parse(&init.body).unwrap();
+    let caps = &body["params"]["capabilities"];
+    assert_eq!(caps["elicitation"], json!({}));
+    assert_eq!(caps["sampling"], json!({}));
+    assert_eq!(caps["roots"], json!({"listChanged": true}));
+    assert!(caps.get("experimental").is_none());
+    assert!(caps["extensions"]["io.modelcontextprotocol/ui"].is_object());
+}
