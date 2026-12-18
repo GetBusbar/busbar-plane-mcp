@@ -315,7 +315,12 @@ pub fn lower_request(
     id: Option<u64>,
 ) -> Result<(), crate::ir::Error> {
     let body = match crate::registry::read_request(Revision::R2026_07_28, req.body()) {
-        Ok(request) => {
+        Ok(mut request) => {
+            if revision.has_sessions() {
+                if let Some(crate::ir::Metadata::Fields(meta)) = &mut request.metadata {
+                    meta.log_level = None;
+                }
+            }
             let mut bytes = Vec::new();
             crate::registry::write_request(revision, &request, id, &mut bytes)?;
             raw_of(&bytes).ok_or(crate::ir::Error("request"))?
