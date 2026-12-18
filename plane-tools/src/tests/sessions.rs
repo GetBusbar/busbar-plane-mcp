@@ -1021,3 +1021,26 @@ fn an_unsubscribe_swaps_the_last_uri_into_place() {
     assert!(subs.is_empty());
     assert_eq!(busbar_plugin_sdk::json::to_string(&subs).unwrap(), "[]");
 }
+
+#[test]
+fn session_log_level_populates_meta_unless_already_declared() {
+    let mut call =
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
+    with_session_log_level(&mut call, "warning");
+    assert_eq!(
+        call["params"]["_meta"][crate::codec::META_LOG_LEVEL],
+        json!("warning")
+    );
+
+    let mut declared = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "fs_read", "_meta": {"io.modelcontextprotocol/logLevel": "error"}}
+    });
+    with_session_log_level(&mut declared, "debug");
+    assert_eq!(
+        declared["params"]["_meta"][crate::codec::META_LOG_LEVEL],
+        json!("error")
+    );
+}
