@@ -57,7 +57,10 @@ done
 [ -n "$WORK_ARG" ] && [ -n "$OUTPUT_ARG" ] || die "usage: stage.sh --work <scratch> --output <bundle>"
 work=$(abspath "$WORK_ARG"); output=$(abspath "$OUTPUT_ARG")
 for p in "$work" "$output"; do
-  case "$p/" in "$REPO"/*) die "public tool staging must be outside the candidate checkout" ;; esac
+  case "$p/" in
+    "$REPO"/target/*) [ "$p" = "$work" ] || die "public tool staging must be outside the candidate checkout" ;;
+    "$REPO"/*) die "public tool staging must be outside the candidate checkout" ;;
+  esac
 done
 [ ! -e "$output" ] || die "output already exists; use a new output directory"
 case "$(node --version)" in v22.*) ;; *) die "stage with Node 22.x" ;; esac
