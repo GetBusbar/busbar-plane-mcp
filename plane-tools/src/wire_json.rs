@@ -235,8 +235,8 @@ fn write_object<'s>(
     members: &mut Members<'s>,
 ) -> Result<(), json::Error> {
     // By decoded key, a later member of one name replacing an earlier: the order the facade writes
-    // an object in, and the member a last-wins reader reads. The stable sort keeps a duplicate key's
-    // members in the order written, so the last of a run is the one kept.
+    // an object in, and the member a last-wins reader reads. Binary-search insertion keeps the
+    // slice sorted by key, and an equal key overwrites the earlier member's value span in place.
     let base = members.len();
     if members.capacity() == 0 {
         members.reserve(16);
@@ -244,20 +244,21 @@ fn write_object<'s>(
     let mut readable = true;
     spans::scan(src, at, |m| {
         match text(src, Span::new(m.key_start, m.key_start + m.raw_key.len())) {
-            Some(key) => members.push((key, m.value())),
+            Some(key) => {
+                match members[base..].binary_search_by(|(k, _)| k.as_ref().cmp(key.as_ref())) {
+                    Ok(pos) => members[base + pos].1 = m.value(),
+                    Err(pos) => members.insert(base + pos, (key, m.value())),
+                }
+            }
             None => readable = false,
         }
     })
     .filter(|_| readable)
     .ok_or_else(refused)?;
     let end = members.len();
-    members[base..end].sort_by(|a, b| a.0.cmp(&b.0));
     out.push(b'{');
     let mut first = true;
     for i in base..end {
-        if i + 1 < end && members[i].0 == members[i + 1].0 {
-            continue;
-        }
         if !first {
             out.push(b',');
         }
