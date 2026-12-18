@@ -3232,6 +3232,9 @@ impl Mcp {
             let (verdict, class) = head_verdict(status);
             if looking && verdict != plane::ATT_OK {
                 s.failed = true;
+                if class == plane::FC_AUTH {
+                    wire::member_refusal(out, bytes)?;
+                }
                 return wire::attempt(
                     out,
                     verdict,
@@ -5802,6 +5805,9 @@ impl Mcp {
             let (verdict, class) = head_verdict(status);
             if verdict != plane::ATT_OK {
                 s.failed = true;
+                if class == plane::FC_AUTH {
+                    wire::member_refusal(out, bytes)?;
+                }
                 return wire::attempt(
                     out,
                     verdict,

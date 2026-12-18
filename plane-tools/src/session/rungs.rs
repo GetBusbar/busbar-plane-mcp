@@ -157,6 +157,22 @@ impl Mcp {
                     _ => {}
                 }
             }
+            if exchange != ladder::exchange::CLOSE
+                && matches!(s.rung_status, 401 | 403)
+                && !s.operation_sent
+                && !s.responded
+            {
+                let status = s.rung_status;
+                s.failed = true;
+                crate::wire::member_refusal(out, bytes)?;
+                return crate::wire::attempt(
+                    out,
+                    plane::ATT_HARD,
+                    plane::FC_AUTH,
+                    retry_after,
+                    &crate::cold::owned!("the member handshake answered {status}"),
+                );
+            }
             if exchange != ladder::exchange::CLOSE {
                 s.rung_backoff =
                     matches!(s.rung_status, 429 | 503).then_some((s.rung_status, retry_after));

@@ -3,4 +3,5 @@
 busbar-secret-file
 busbar-store-memory
 busbar-auth-admin-tokens
+busbar-auth-oauth
 busbar-transport-http

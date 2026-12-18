@@ -64,12 +64,14 @@ listen: "127.0.0.1:$data_port"
 listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance subject; the official MCP suite speaks plain HTTP" }
 admin_listen: "127.0.0.1:$admin_port"
 admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance subject; the harness is the operator" }
-${plugins_block:+$plugins_block
+${SUBJECT_OUTBOUND_BLOCK:+$SUBJECT_OUTBOUND_BLOCK
+}${plugins_block:+$plugins_block
 }# A config names its store (Q-STORE = (B), THE DESIGN §4): the compiled-in RAM store.
 store: { module: memory }
 identity-providers:
   admin-tokens: { module: admin-tokens, settings: { sha256: "$SUBJECT_ADMIN_SHA256" } }
-auth:
+${SUBJECT_OAUTH_PROVIDER_BLOCK:+$SUBJECT_OAUTH_PROVIDER_BLOCK
+}auth:
   chain: [keys]
   admin_auth: [admin-tokens]
   signing_key: { file: $dir/signing.key }
@@ -148,7 +150,14 @@ subject_write_trust() {
     while read -r server tool; do
       digest="$(dg "$server" "$tool")"
       [ -n "$digest" ] || { missing="$missing $server/$tool"; continue; }
-      if [ "$server" != "$last" ]; then printf '    %s:\n      items:\n' "$server"; last="$server"; fi
+      if [ "$server" != "$last" ]; then
+        printf '    %s:\n' "$server"
+        if [ "$server" = "test" ] && [ -n "${SUBJECT_TRUST_ROOT_YAML:-}" ]; then
+          printf '      %s\n' "$SUBJECT_TRUST_ROOT_YAML"
+        fi
+        printf '      items:\n'
+        last="$server"
+      fi
       printf '        "%s": "%s"\n' "$tool" "$digest"
     done <<<"$pairs"
   } >> "$dir/config.yaml"

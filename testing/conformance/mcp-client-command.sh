@@ -18,14 +18,14 @@ case "$scenario" in
   http-standard-headers) tool=test_headers ;;
   json-schema-2020-12-preservation) operation=schema_echo; tool=json_schema_echo ;;
   elicitation-sep1034-client-defaults) tool=test_client_elicitation_defaults ;;
-  auth/*) tool=test-tool ;;
+  auth/*) operation=auth; tool=test-tool ;;
   *) die "no operation defined for pinned-kit scenario $scenario" ;;
 esac
 slug="$(printf '%s' "$scenario" | tr -c 'A-Za-z0-9\n' '_')-$$"
 export MCP_SUBJECT_UPSTREAM_URL="$url" MCP_SUBJECT_WORKDIR="$MCP_CLIENT_OUT/boot-$slug"
 export MCP_DIGEST_SESSION_REVISION="${MCP_CONFORMANCE_PROTOCOL_VERSION:-2025-11-25}" MCP_SUBJECT_CLIENT_OPERATION="$operation"
 SUBJECT_PIDS=""; log="$MCP_CLIENT_OUT/boot-$slug.log"
-reap() { rc=$?; for p in $SUBJECT_PIDS; do kill "$p" 2>/dev/null; done; rm -f "$MCP_SUBJECT_WORKDIR/signing.key" "$MCP_SUBJECT_WORKDIR/seam-bearer" "$MCP_SUBJECT_WORKDIR"/tls/*.key; [ "$rc" -eq 0 ] || tail -30 "$log" >&2; }; trap reap EXIT
+reap() { rc=$?; for p in $SUBJECT_PIDS; do kill "$p" 2>/dev/null; done; rm -f "$MCP_SUBJECT_WORKDIR/signing.key" "$MCP_SUBJECT_WORKDIR/seam-bearer" "$MCP_SUBJECT_WORKDIR/oauth-client-secret" "$MCP_SUBJECT_WORKDIR"/tls/*.key; [ "$rc" -eq 0 ] || tail -30 "$log" >&2; }; trap reap EXIT
 . testing/mcp-conformance/mcp-subject/boot.sh
 boot_busbar_subject >"$log" 2>&1 || die "Busbar subject boot failed for $url"
 set +e
@@ -80,11 +80,137 @@ else
       process.stdout.write(JSON.stringify({ schema: focal.inputSchema }));
     ' "$listed")" || die "Busbar did not publish json_schema_2020_12_tool inputSchema"
   fi
-  called="$(post "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args,$env_json}}" tools/call "$tool")" \
-    || die "Busbar tools/call failed for $scenario: $called"
-  say "tools/call: $called"
-  completed="$(printf '%s' "$called" | result 2)" || die "invalid tools/call response for $scenario"
-  node -e 'const r=JSON.parse(process.argv[1]); if(r.isError===true || !Array.isArray(r.content) || r.content.length===0 || r.resultType==="input_required") process.exit(1)' "$completed" \
-    || die "$scenario did not complete its required tool operation: $completed"
+  if [ "$operation" = auth ]; then
+    node -e '
+      const http = require("node:http");
+      const https = require("node:https");
+      const [subjectUrl, tool, argsJson, scenario] = process.argv.slice(1);
+      const envMeta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+      };
+      function request(urlStr, opts = {}) {
+        return new Promise((resolve, reject) => {
+          const u = new URL(urlStr);
+          const lib = u.protocol === "https:" ? https : http;
+          const req = lib.request(u, { method: opts.method || "GET", headers: opts.headers || {}, timeout: 30000 }, (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString("utf8"),
+            }));
+          });
+          req.on("timeout", () => req.destroy(new Error(`timeout calling ${urlStr}`)));
+          req.on("error", reject);
+          if (opts.body) req.write(opts.body);
+          req.end();
+        });
+      }
+      function parseReply(text, id) {
+        let messages;
+        try { messages = [JSON.parse(text)]; }
+        catch {
+          messages = text.replace(/\r\n/g, "\n").split("\n\n").map((event) =>
+            event.split("\n").filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).replace(/^ /, "")).join("\n")
+          ).filter(Boolean).map((data) => JSON.parse(data));
+        }
+        const replies = messages.filter((m) => m && m.id === id);
+        if (replies.length !== 1 || replies[0].jsonrpc !== "2.0") {
+          throw new Error(`unexpected JSON-RPC payload: ${text.slice(0, 400)}`);
+        }
+        return replies[0];
+      }
+      async function followConsent(startUrl) {
+        const homeOrigin = new URL(startUrl).origin;
+        const jar = new Map();
+        let current = startUrl;
+        for (let hop = 0; hop < 10; hop++) {
+          const curUrl = new URL(current);
+          const headers = {};
+          if (curUrl.origin === homeOrigin && jar.size > 0) {
+            headers.cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+          }
+          const res = await request(current, { method: "GET", headers });
+          const setCookies = res.headers["set-cookie"] || [];
+          if (curUrl.origin === homeOrigin) {
+            for (const line of Array.isArray(setCookies) ? setCookies : [setCookies]) {
+              const pair = String(line).split(";")[0];
+              const eq = pair.indexOf("=");
+              if (eq > 0) {
+                const k = pair.slice(0, eq).trim();
+                const v = pair.slice(eq + 1).trim();
+                if (v === "") jar.delete(k); else jar.set(k, v);
+              }
+            }
+          }
+          if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.location) {
+            current = new URL(res.headers.location, curUrl).toString();
+            continue;
+          }
+          if (res.status >= 200 && res.status < 300) return;
+          throw new Error(`consent hop ${hop} (${current}) returned HTTP ${res.status}: ${res.body.slice(0, 300)}`);
+        }
+        throw new Error(`consent redirect loop exceeded 10 hops from ${startUrl}`);
+      }
+      (async () => {
+        const args = JSON.parse(argsJson);
+        for (let round = 1; round <= 6; round++) {
+          const id = round + 1;
+          const payload = JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name: tool, arguments: args, _meta: envMeta },
+          });
+          const res = await request(subjectUrl, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "accept": "application/json, text/event-stream",
+              "mcp-method": "tools/call",
+              "mcp-name": tool,
+              "mcp-protocol-version": "2026-07-28",
+            },
+            body: payload,
+          });
+          if (res.status < 200 || res.status >= 300) {
+            throw new Error(`Busbar tools/call returned HTTP ${res.status} for ${scenario}: ${res.body.slice(0, 400)}`);
+          }
+          const reply = parseReply(res.body, id);
+          if (reply.error) {
+            const url = reply.error.code === -32042
+              ? reply.error.data?.elicitations?.find((e) => e && e.mode === "url" && typeof e.url === "string")?.url
+              : null;
+            if (url) {
+              console.error(`auth round ${round}: following connect URL`);
+              await followConsent(url);
+              continue;
+            }
+            throw new Error(`Busbar tools/call refused (${reply.error.code}): ${reply.error.message}`);
+          }
+          const r = reply.result;
+          if (!r || typeof r !== "object" || r.isError === true || !Array.isArray(r.content) || r.content.length === 0) {
+            throw new Error(`${scenario} did not complete its required tool operation: ${JSON.stringify(r)}`);
+          }
+          console.error(`tools/call: ${JSON.stringify(r)}`);
+          return;
+        }
+        throw new Error(`${scenario} did not complete within 6 auth rounds`);
+      })().catch((err) => {
+        console.error(`mcp-client-command: ${err.message}`);
+        process.exit(1);
+      });
+    ' "$SUBJECT_URL" "$tool" "$args" "$scenario" || exit 1
+  else
+    called="$(post "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args,$env_json}}" tools/call "$tool")" \
+      || die "Busbar tools/call failed for $scenario: $called"
+    say "tools/call: $called"
+    completed="$(printf '%s' "$called" | result 2)" || die "invalid tools/call response for $scenario"
+    node -e 'const r=JSON.parse(process.argv[1]); if(r.isError===true || !Array.isArray(r.content) || r.content.length===0 || r.resultType==="input_required") process.exit(1)' "$completed" \
+      || die "$scenario did not complete its required tool operation: $completed"
+  fi
 fi
 say "completed $scenario through Busbar ($operation); the official kit judges the upstream wire"

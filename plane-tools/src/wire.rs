@@ -553,6 +553,57 @@ pub(crate) fn watch_listen(out: &mut impl Writer, exchange: u32, member: &str) -
     Ok(())
 }
 
+/// Emit `F_MEMBER_REFUSAL` (plane revision 4) from an upstream HTTP head's `WWW-Authenticate`
+/// header(s), comma-joined per RFC 9110. A missing, empty, non-UTF-8, or oversized challenge is
+/// omitted.
+pub(crate) fn member_refusal(out: &mut impl Writer, head: &[u8]) -> Result<(), Fail> {
+    let mut joined = [0u8; plane::MEMBER_REFUSAL_MAX];
+    let mut len = 0usize;
+    for rec in busbar_plugin_sdk::records::Records::new(head).flatten() {
+        if rec.tag != generic::PAIR {
+            continue;
+        }
+        let Ok((name, value)) = rec.pair() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("www-authenticate") {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(value) else {
+            continue;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let sep = if len > 0 { 2 } else { 0 };
+        let Some(with_sep) = len.checked_add(sep) else {
+            return Ok(());
+        };
+        let Some(next) = with_sep.checked_add(text.len()) else {
+            return Ok(());
+        };
+        if next > joined.len() {
+            return Ok(());
+        }
+        if sep > 0 {
+            joined[len] = b',';
+            joined[len + 1] = b' ';
+            len += 2;
+        }
+        joined[len..next].copy_from_slice(text.as_bytes());
+        len = next;
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    let Ok(challenge) = std::str::from_utf8(&joined[..len]) else {
+        return Ok(());
+    };
+    out.put_fact_text(plane::F_MEMBER_REFUSAL, challenge)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use busbar_plugin_sdk::records::{Records, Reply};
