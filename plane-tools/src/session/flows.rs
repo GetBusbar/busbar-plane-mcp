@@ -196,6 +196,10 @@ impl Ses {
         )?;
         Ok(())
     }
+
+    pub(super) fn id_val(&self) -> sessions::SessionId {
+        self.id
+    }
 }
 
 /// Extend the lifetime of an admitted session only while its exact row still exists.
@@ -798,11 +802,32 @@ impl Mcp {
                 s.revision = rec.revision();
                 s.serve(legacy);
                 s.apps_session = rec.apps_session(ses_id(s));
+                s.session_caps.clone_from(&rec.caps);
                 let mut value = *value;
                 if let Some(caps) = rec.caps.as_ref() {
                     sessions::with_session_caps(&mut value, caps);
                 }
+                if let Some(level) = rec.log.as_deref() {
+                    sessions::with_session_log_level(&mut value, level);
+                }
                 self.dispatch_in_session(h, s, &Raw::of(&value), out)
+            }
+            Step::AskReply { id, body } => {
+                s.revision = rec.revision();
+                s.serve(legacy);
+                let ses_key = ses_id(s);
+                s.sse_ask_reply = Some(super::SseAskReply {
+                    id,
+                    body,
+                    pending: None,
+                });
+                s.stage = Stage::AskReply;
+                s.waiting |= wait::LOOKUP;
+                wire::lookup_caller_at(
+                    out,
+                    &mut s.scratch,
+                    format_args!("{}", sessions::AskReplyKey(&ses_key, &id)),
+                )
             }
             Step::Initialize { .. } => Err(Fail::unsupported()),
         }
@@ -928,6 +953,6 @@ impl Mcp {
 }
 
 /// The id of the session a call is in (empty when it is in none).
-fn ses_id(s: &Call) -> sessions::SessionId {
+pub(super) fn ses_id(s: &Call) -> sessions::SessionId {
     s.ses.as_ref().map(|x| x.id).unwrap_or_default()
 }

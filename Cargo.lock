@@ -102,7 +102,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=d329b994962b962dee9b107020902841f4bbeaab#d329b994962b962dee9b107020902841f4bbeaab"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=9de303219907311a6c8d74ba7381f19b1735ff37#9de303219907311a6c8d74ba7381f19b1735ff37"
 dependencies = [
  "loom",
  "zerocopy",
@@ -120,6 +120,7 @@ dependencies = [
  "jsonschema",
  "percent-encoding",
  "serde",
+ "stats_alloc",
  "tracing",
  "url",
  "zeroize",
@@ -130,7 +131,6 @@ name = "busbar-plane-tools-plugin"
 version = "1.6.0"
 dependencies = [
  "busbar-plane-tools",
- "busbar-plane-tools-plugin",
  "busbar-plugin-sdk",
  "jsonschema",
 ]
@@ -138,7 +138,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=d329b994962b962dee9b107020902841f4bbeaab#d329b994962b962dee9b107020902841f4bbeaab"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=9de303219907311a6c8d74ba7381f19b1735ff37#9de303219907311a6c8d74ba7381f19b1735ff37"
 dependencies = [
  "base64",
  "busbar-ffi",
@@ -1096,6 +1096,12 @@ source = "git+https://github.com/MattJackson/sonic-rs?rev=1241c129cef83686109f82
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "stats_alloc"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec"
 
 [[package]]
 name = "strum"

@@ -18,23 +18,96 @@ plane="$(cd "$plane" && pwd)"
 rm -rf "$stage"; mkdir -p "$stage"
 tar -C "$checkout" --exclude=./target --exclude=./dist/default/target --exclude=./.git -cf - . | tar -C "$stage" -xf -
 if grep -Eq '^plane-mcp-door[[:space:]]*=[[:space:]]*"min3-images"' "$stage/dist/default/Cargo.toml"; then
-  node "$(dirname "$0")/compose-native.mjs" "$stage/dist/default" "$plane"
+  if command -v node >/dev/null 2>&1; then
+    node "$(dirname "$0")/compose-native.mjs" "$stage/dist/default" "$plane"
+  else
+    "${PYTHON:-python3}" -I - "$stage/dist/default" "$plane" "$(dirname "$0")/output-hook" >&2 <<'PY'
+import json, os, re, shutil, sys
+
+dist, plane, hook_src = sys.argv[1:4]
+manifest = os.path.join(dist, "Cargo.toml")
+text = open(manifest).read()
+sections = re.split(r"(?m)(?=^\[)", text)
+
+def section(name):
+    header = f"[{name}]\n"
+    for i, part in enumerate(sections):
+        if part.startswith(header):
+            return i
+    sys.exit(f"missing [{name}] in {manifest}")
+
+def add(name, row):
+    i = section(name)
+    sections[i] = sections[i].replace("\n", f"\n{row}\n", 1)
+
+deps = section("workspace.dependencies")
+candidate = re.compile(r"^(busbar-plane-(?:mcp|tools))\s*=\s*\{[^\n]+$", re.M)
+m = candidate.search(sections[deps])
+if not m:
+    sys.exit("missing native MCP dependency")
+alias = m.group(1)
+sections[deps] = candidate.sub(
+    lambda _: f'{alias} = {{ package = "busbar-plane-tools", path = {json.dumps(plane)} }}',
+    sections[deps],
+    count=1,
+)
+entry = section("package.metadata.busbar.linked-entry")
+entry_row = re.compile(r"^plane-mcp-door\s*=.*$", re.M)
+if not entry_row.search(sections[entry]):
+    sys.exit("missing MCP entry")
+sections[entry] = entry_row.sub(
+    lambda _: f'plane-mcp-door = "{alias.replace("-", "_")}"',
+    sections[entry],
+    count=1,
+)
+shutil.copytree(hook_src, os.path.join(dist, "output-hook"), dirs_exist_ok=True)
+add("dependencies", 'mcp-output-witness = { path = "output-hook" }')
+for name in ("always-on", "linked", "linked-name"):
+    add(f"package.metadata.busbar.{name}", 'mcp-output-witness = "mcp-output-witness"')
+add("package.metadata.busbar.linked-axes", 'mcp-output-witness = "min3-images"')
+open(manifest, "w").write("".join(sections))
+PY
+  fi
   printf '%s\n' "$stage/dist/default/Cargo.toml"
   exit 0
 fi
 "${PYTHON:-python3}" -I - "$stage/dist/default/Cargo.toml" "$plane" >&2 <<'PY'
-import json, os, re, sys, tomllib
+import json, os, re, sys
 manifest, plane = sys.argv[1:3]
 text = open(manifest).read()
 lib = open(os.path.join(plane, "src", "lib.rs")).read()
-document = tomllib.loads(text)
-metadata = document["package"]["metadata"]["busbar"]
-package = tomllib.loads(open(os.path.join(plane, "Cargo.toml")).read())["package"]["name"]
-dependency = metadata.get("linked", {}).get("plane-mcp-door", package)
-source = document["workspace"]["dependencies"].get(dependency, {}).get("git")
+plane_cargo = open(os.path.join(plane, "Cargo.toml")).read()
+
+def section_body(doc, table):
+    sec = re.search(r"^\[" + re.escape(table) + r"\]\s*$(.*?)(?=^\[|\Z)", doc, re.M | re.S)
+    return sec.group(1) if sec else None
+
+def extract_str(body, key):
+    if not body:
+        return None
+    m = re.search(r'^' + re.escape(key) + r'[ \t]*=[ \t]*(?:"([^"]*)"|\'([^\']*)\')', body, re.M)
+    return (m.group(1) if m.group(1) is not None else m.group(2)) if m else None
+
+pkg_body = section_body(plane_cargo, "package")
+package = extract_str(pkg_body, "name")
+if not package:
+    sys.exit(f"compose: {plane}/Cargo.toml has no [package] name")
+
+linked_body = section_body(text, "package.metadata.busbar.linked")
+dependency = extract_str(linked_body, "plane-mcp-door") or package
+
+ws_body = section_body(text, "workspace.dependencies")
+source = None
+if ws_body:
+    dep_m = re.search(r'^' + re.escape(dependency) + r'[ \t]*=[ \t]*(\{[^\n]*\})', ws_body, re.M)
+    if dep_m:
+        git_m = re.search(r'\bgit[ \t]*=[ \t]*(?:"([^"]*)"|\'([^\']*)\')', dep_m.group(1))
+        if git_m:
+            source = git_m.group(1) if git_m.group(1) is not None else git_m.group(2)
 if not source:
     sys.exit(f"compose: the staged distribution names no git source for {dependency}")
-if source in document.get("patch", {}):
+
+if re.search(r'^\[patch\.(?:"' + re.escape(source) + r'"|\'' + re.escape(source) + r'\')\]', text, re.M):
     sys.exit(f"compose: the staged distribution already patches {source}")
 
 def set_row(table, key, value):
@@ -53,7 +126,7 @@ def set_row(table, key, value):
 if not re.search(r"^pub mod plane_door\b", lib, re.M):
     set_row("package.metadata.busbar.linked-entry", "plane-mcp-door",
             json.dumps(dependency.replace("-", "_")))
-if "linked-declares" in metadata and not re.search(r"^pub (const|static) DECLARES\b", lib, re.M):
+if section_body(text, "package.metadata.busbar.linked-declares") is not None and not re.search(r"^pub (const|static) DECLARES\b", lib, re.M):
     declares = os.path.join(plane, "declares.json")
     if not os.path.isfile(declares):
         sys.exit(f"compose: {declares} is missing")

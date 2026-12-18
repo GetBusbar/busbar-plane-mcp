@@ -3,46 +3,24 @@
 
 //! The allocation guard of the request path's body read: a POSTed `tools/call` is validated once and
 //! written once, with no document tree built and written again.
+//!
+//! Counts allocations via `stats_alloc` (`#![forbid(unsafe_code)]`, R131) on the main thread
+//! (`harness = false`) so no test-harness thread allocates concurrently inside the measured window.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#![forbid(unsafe_code)]
 
-struct Counting;
+use std::alloc::System;
 
-thread_local! {
-    static COUNT: Cell<usize> = const { Cell::new(0) };
-}
-
-fn bump() {
-    let _ = COUNT.try_with(|c| c.set(c.get() + 1));
-}
-
-// SAFETY: every call is `System`'s own; the counter is a thread-local cell.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+use stats_alloc::{Region, StatsAlloc};
 
 #[global_allocator]
-static ALLOC: Counting = Counting;
+static ALLOC: StatsAlloc<System> = StatsAlloc::new(System);
 
 fn allocations(f: impl FnOnce()) -> usize {
-    let before = COUNT.with(Cell::get);
+    let region = Region::new(&ALLOC);
     f();
-    COUNT.with(Cell::get) - before
+    let change = region.change();
+    change.allocations + change.reallocations
 }
 
 const TOOLS_CALL: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello \u00e9","n":1.0,"list":[1,2,3],"nested":{"a":true,"b":null}}}}"#;
@@ -51,7 +29,6 @@ const TOOLS_CALL: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","par
 /// it once. BEFORE (a tree built, then written for the arrival and again for the message): see the log.
 const BUDGET: usize = 4;
 
-#[test]
 fn a_tools_call_body_is_read_once_and_written_once() {
     // A first read settles any lazily built state.
     let _ = busbar_plane_tools::read_post(TOOLS_CALL, None, None);
@@ -65,4 +42,44 @@ fn a_tools_call_body_is_read_once_and_written_once() {
         count <= BUDGET,
         "a tools/call body read made {count} allocations, budget {BUDGET}"
     );
+}
+
+fn main() {
+    const NAME: &str = "a_tools_call_body_is_read_once_and_written_once";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().any(|arg| arg == name);
+    let exact = flag("--exact");
+    let mut filters: Vec<&str> = Vec::new();
+    let mut skips: Vec<&str> = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--skip" => skips.extend(rest.next().map(String::as_str)),
+            "--format" | "--test-threads" | "--logfile" | "--color" | "-Z" => {
+                rest.next();
+            }
+            option if option.starts_with('-') => {}
+            filter => filters.push(filter),
+        }
+    }
+    let matches = |pattern: &str| {
+        if exact {
+            NAME == pattern
+        } else {
+            NAME.contains(pattern)
+        }
+    };
+    let selected = !flag("--ignored")
+        && (filters.is_empty() || filters.iter().any(|f| matches(f)))
+        && !skips.iter().any(|s| matches(s));
+    if flag("--list") {
+        if selected {
+            println!("{NAME}: test");
+        }
+        return;
+    }
+    if selected {
+        a_tools_call_body_is_read_once_and_written_once();
+        println!("test {NAME} ... ok");
+    }
 }

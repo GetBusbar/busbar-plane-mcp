@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::Path;
 
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 pub const WARNING: &str =
     "tools.rate_card has no configured rate for lane 'mcp_server:probe' billable class(es) bytes";
@@ -77,7 +77,7 @@ fn judged(args: &[String]) -> Result<(), String> {
         ));
     };
     let bytes = fs::read(Path::new(body)).map_err(|e| format!("{body}: {e}"))?;
-    let body = busbar_contract::json::parse_value(&bytes).map_err(|e| format!("{body}: {e}"))?;
+    let body = busbar_plugin_sdk::json::parse_value(&bytes).map_err(|e| format!("{body}: {e}"))?;
     let log = fs::read_to_string(Path::new(log)).map_err(|e| format!("{log}: {e}"))?;
     judge(status, &body, &log)
 }

@@ -32,8 +32,18 @@ fn the_official_kit_runs_bare_with_no_code_injected_into_its_process() {
         for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
             if line.contains("MCP_OFFICIAL_CLI") && line.contains("node ") {
                 for hook in ["--import", "--require", "--loader", "NODE_OPTIONS"] {
+                    let triggered = if hook == "NODE_OPTIONS" {
+                        line.contains(hook)
+                    } else {
+                        line.split_whitespace().any(|tok| {
+                            tok == hook
+                                || tok
+                                    .strip_prefix(hook)
+                                    .is_some_and(|rest| rest.starts_with('='))
+                        })
+                    };
                     assert!(
-                        !line.contains(hook),
+                        !triggered,
                         "{path}: the judge is run with `{hook}`, code of ours inside the kit's process: {line}"
                     );
                 }

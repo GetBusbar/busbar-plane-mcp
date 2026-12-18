@@ -73,12 +73,41 @@ subject_free_ports() {
     return
   fi
   node -e '
-    const net = require("net");
-    const grab = () => new Promise((ok) => {
+    const net = require("net"), fs = require("fs"), path = require("path"), crypto = require("crypto");
+    const lockRoot = process.env.MCP_CLIENT_OUT ? path.join(process.env.MCP_CLIENT_OUT, ".ports") : "";
+    if (lockRoot) fs.mkdirSync(lockRoot, { recursive: true });
+    const tryBind = (port) => new Promise((resolve) => {
       const s = net.createServer();
-      s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => ok(p)); });
+      s.once("error", () => resolve(null));
+      s.listen(port, "127.0.0.1", () => resolve(s));
     });
-    Promise.all([grab(), grab(), grab(), grab()]).then((ps) => console.log(ps.join(" ")));
+    const claim = (port) => {
+      if (!lockRoot) return true;
+      try { fs.mkdirSync(path.join(lockRoot, String(port))); return true; }
+      catch { return false; }
+    };
+    (async () => {
+      const held = [];
+      const chosen = new Set();
+      while (held.length < 4) {
+        let s = null;
+        for (let i = 0; i < 64 && !s; i++) {
+          const p = crypto.randomInt(20000, 32000);
+          if (chosen.has(p)) continue;
+          const sock = await tryBind(p);
+          if (!sock) continue;
+          if (!claim(p)) { await new Promise((ok) => sock.close(ok)); continue; }
+          s = sock;
+        }
+        if (!s) s = await tryBind(0);
+        if (!s) process.exit(1);
+        chosen.add(s.address().port);
+        held.push(s);
+      }
+      const ports = held.map((s) => s.address().port);
+      await Promise.all(held.map((s) => new Promise((ok) => s.close(ok))));
+      console.log(ports.join(" "));
+    })();
   '
 }
 
@@ -186,11 +215,75 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
     grants: { sampling: true, elicitation: true, roots: true }
+    match_caller_session: true
 YAML
     if [ -s "$dir/reference-registration.yaml" ]; then echo "    tools_allow:"; cat "$dir/reference-registration.yaml"; else echo "    tools_allow: {}"; fi
     subject_operator_content
   } >> "$dir/servers.yaml"
   subject_finish_config "$dir" "$mcp_port" "$admin_port" || die "could not write the subject configuration and its approvals"
+}
+
+# An OAuth-protected MCP client-conformance upstream (`auth/*`): registered directly at the kit's
+# loopback URL with a real `busbar-auth-oauth` `caller-connection` binding (RFC 9728 PRM, RFC 8414
+# / OIDC AS metadata, RFC 7591 DCR, CIMD, pre-registration, PKCE S256, RFC 8707 resource, step-up).
+subject_write_auth_kit_config() {
+  local dir="$1" mcp_port="$2" data_port="$3" admin_port="$4" upstream_url="$5"
+  local callback_url="http://127.0.0.1:$mcp_port/auth/callback"
+  SUBJECT_OUTBOUND_BLOCK=$'outbound:\n  block_private_addresses: false'
+  SUBJECT_TRUST_ROOT_YAML="$(node -e '
+    const { generateKeyPairSync } = require("crypto");
+    const { publicKey } = generateKeyPairSync("ed25519");
+    const spki = publicKey.export({ type: "spki", format: "der" }).toString("base64");
+    process.stdout.write(`root: { mechanism: "ed25519", key: "${spki}" }`);
+  ')" || die "could not generate Ed25519 trust root"
+  SUBJECT_OAUTH_PROVIDER_BLOCK="$(node -e '
+    const fs = require("fs");
+    const [dir, resource, redirectUri] = process.argv.slice(1);
+    let ctx = {};
+    if (process.env.MCP_CONFORMANCE_CONTEXT) {
+      try { ctx = JSON.parse(process.env.MCP_CONFORMANCE_CONTEXT); } catch {}
+    }
+    const inner = { resource, redirect_uri: redirectUri };
+    const bag = { style: "caller-connection", settings: inner };
+    if (ctx.client_id) {
+      inner.client_id = ctx.client_id;
+      if (ctx.issuer) inner.issuer = ctx.issuer;
+      if (ctx.client_secret) {
+        const secretPath = `${dir}/oauth-client-secret`;
+        fs.writeFileSync(secretPath, ctx.client_secret, { mode: 0o600 });
+        bag.credential = { file: secretPath };
+        inner.token_endpoint_auth_method = "client_secret_basic";
+      }
+    } else {
+      inner.client_id_metadata_document = "https://conformance-test.local/client-metadata.json";
+    }
+    const provider = {
+      module: "oauth",
+      insecure_transport: {
+        accept: ["plaintext"],
+        reason: "loopback MCP OAuth conformance server",
+      },
+      settings: bag,
+    };
+    process.stdout.write(`  test-oauth: ${JSON.stringify(provider)}`);
+  ' "$dir" "$upstream_url" "$callback_url")" || die "could not render OAuth provider configuration"
+  subject_write_header "$dir" "$mcp_port" "$data_port" "$admin_port"
+  {
+    cat <<YAML
+  test:
+    url: "$upstream_url"
+    allow_private: true
+    pin:
+      mechanism: unpinned
+    auth: test-oauth
+    tools_allow:
+YAML
+    cat "$dir/reference-registration.yaml"
+    subject_operator_content
+  } >> "$dir/servers.yaml"
+  subject_finish_config "$dir" "$mcp_port" "$admin_port" \
+    '  insecure_transport: { accept: [plaintext], reason: "loopback MCP OAuth conformance server" }' \
+    || die "could not write the OAuth subject configuration and its approvals"
 }
 
 
@@ -1160,11 +1253,17 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   # The reference arrangement has no fixture operator: the shim only holds and attaches the credential.
   local kit="${MCP_SUBJECT_REFERENCE_UPSTREAM:-}" shim_listen=0 live="${MCP_SUBJECT_UPSTREAM_URL:-}"
   [ -z "$live" ] || kit="$live"
-  local client_initialize=0
+  local client_initialize=0 client_auth=0
   if [ "${MCP_SUBJECT_CLIENT_OPERATION:-}" = initialize ]; then
     [ -n "$live" ] && [ "${MCP_CONFORMANCE_SCENARIO:-}" = initialize ] \
       || die "initialization-only boot requires the official initialize scenario's live upstream"
     client_initialize=1
+  elif [ "${MCP_SUBJECT_CLIENT_OPERATION:-}" = auth ]; then
+    case "${MCP_CONFORMANCE_SCENARIO:-}" in
+      auth/*) [ -n "$live" ] || die "auth boot requires the official auth scenario's live upstream" ;;
+      *) die "auth boot requires an auth/* conformance scenario" ;;
+    esac
+    client_auth=1
   fi
   [ -n "${MCP_SUBJECT_PORT_BASE:-}" ] && shim_listen="$mcp_port"
   local -a operator=(MCP_OPERATOR_CONFIG="$dir/config.yaml" MCP_OPERATOR_ADMIN_PORT="$admin_port"
@@ -1205,27 +1304,34 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
     # MCP_SDK_FIXTURE); a directory is a checkout of the suite's examples/servers/typescript with
     # its locked dependencies, started the way its README starts it (`tsx everything-server.ts`).
     local kit_port kit_path=/mcp
-    if [ -n "$live" ]; then
-      # A server that is already running (CM-6: the official suite's client mode starts a scenario
-      # server of its own and hands its URL to the client command): not started here, only fronted.
-      kit_port="${live#*://}"; kit_path=/; case "$kit_port" in */*) kit_path="/${kit_port#*/}" ;; esac
-      kit_port="${kit_port%%/*}"; kit_port="${kit_port##*:}"
+    if [ "$client_auth" = 1 ]; then
+      # OAuth conformance scenarios bind RFC 9728 resource_metadata / resource to the kit's exact
+      # loopback origin, so Busbar registers the live scenario URL directly (no TLS front).
+      kit_url="$live"
+      say "   OAuth conformance upstream direct at $kit_url"
     else
-      if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then kit_port=$((MCP_SUBJECT_PORT_BASE+4))
-      else read -r kit_port _ _ _ <<<"$(subject_free_ports)"; fi
-      if [ -f "$kit" ]; then
-        PORT="$kit_port" node "$kit" >"$dir/reference-upstream.log" 2>&1 &
-      elif [ -f "$kit/everything-server.ts" ] && [ -f "$kit/node_modules/tsx/dist/cli.mjs" ]; then
-        ( cd "$kit" && PORT="$kit_port" exec node node_modules/tsx/dist/cli.mjs everything-server.ts ) >"$dir/reference-upstream.log" 2>&1 &
+      if [ -n "$live" ]; then
+        # A server that is already running (CM-6: the official suite's client mode starts a scenario
+        # server of its own and hands its URL to the client command): not started here, only fronted.
+        kit_port="${live#*://}"; kit_path=/; case "$kit_port" in */*) kit_path="/${kit_port#*/}" ;; esac
+        kit_port="${kit_port%%/*}"; kit_port="${kit_port##*:}"
       else
-        die "MCP_SUBJECT_REFERENCE_UPSTREAM=$kit is neither a staged server file nor an examples/servers/typescript checkout with its dependencies."
+        if [ -n "${MCP_SUBJECT_PORT_BASE:-}" ]; then kit_port=$((MCP_SUBJECT_PORT_BASE+4))
+        else read -r kit_port _ _ _ <<<"$(subject_free_ports)"; fi
+        if [ -f "$kit" ]; then
+          PORT="$kit_port" node "$kit" >"$dir/reference-upstream.log" 2>&1 &
+        elif [ -f "$kit/everything-server.ts" ] && [ -f "$kit/node_modules/tsx/dist/cli.mjs" ]; then
+          ( cd "$kit" && PORT="$kit_port" exec node node_modules/tsx/dist/cli.mjs everything-server.ts ) >"$dir/reference-upstream.log" 2>&1 &
+        else
+          die "MCP_SUBJECT_REFERENCE_UPSTREAM=$kit is neither a staged server file nor an examples/servers/typescript checkout with its dependencies."
+        fi
+        SUBJECT_PIDS="$SUBJECT_PIDS $!"
       fi
+      node testing/mcp-conformance/mcp-subject/tls-front.mjs "$upstream_port" "$kit_port" >"$dir/tls-front.log" 2>&1 &
       SUBJECT_PIDS="$SUBJECT_PIDS $!"
+      kit_url="https://127.0.0.1:$upstream_port$kit_path"
+      say "   reference upstream $kit on $kit_port, TLS front on $upstream_port"
     fi
-    node testing/mcp-conformance/mcp-subject/tls-front.mjs "$upstream_port" "$kit_port" >"$dir/tls-front.log" 2>&1 &
-    SUBJECT_PIDS="$SUBJECT_PIDS $!"
-    kit_url="https://127.0.0.1:$upstream_port$kit_path"
-    say "   reference upstream $kit on $kit_port, TLS front on $upstream_port"
   else
     node testing/mcp-conformance/mcp-subject/diagnostic-upstream.mjs "$upstream_port" >"$dir/upstream.log" 2>&1 &
     SUBJECT_PIDS="$SUBJECT_PIDS $!"
@@ -1260,7 +1366,10 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   # front, and its readiness is observed on the front's own line, so nothing reaches the judged server
   # before Busbar does except the operator's one look at what it serves (tool-digest.mjs below).
   local upstream_started=$SECONDS upstream_waited=0
-  if [ -n "$live" ]; then
+  if [ "$client_auth" = 1 ]; then
+    # Live OAuth scenario server is already started by the kit before invoking the client command.
+    :
+  elif [ -n "$live" ]; then
     until grep -q "^tls front 127.0.0.1:$upstream_port " "$dir/tls-front.log" 2>/dev/null; do
       upstream_waited=$((SECONDS-upstream_started))
       [ "$upstream_waited" -lt 90 ] || { tail -20 "$dir/tls-front.log" >&2 2>/dev/null; die "the TLS front before the kit's server did not come up."; }
@@ -1285,6 +1394,13 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
       # tools:[] by contract. Approve nothing, and leave ALL upstream traffic to Busbar:
       # the operator helper's initialize must not satisfy the kit's client handshake check.
       : > "$dir/reference-registration.yaml"
+    elif [ "$client_auth" = 1 ]; then
+      # The OAuth scenarios protect `/mcp` with per-caller bearer tokens, so an unauthenticated
+      # boot-time listing cannot read it. Every auth scenario serves `test-tool` with
+      # `inputSchema: { type: "object" }`; compute its real Busbar digest locally so verify-on-call
+      # confirms it once the caller connects.
+      printf '      "test-tool": {"publish_as":"test-tool","input_schema":{"type":"object"}}\n' \
+        > "$dir/reference-registration.yaml"
     else
       node testing/mcp-conformance/mcp-subject/tool-digest.mjs --registration "$kit_url" > "$dir/reference-registration.yaml" \
         || { [ -n "$live" ] || die "could not read the reference server's served tool list."; : > "$dir/reference-registration.yaml"; }
@@ -1292,12 +1408,28 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
     # The approvals of what it serves, as `test <tool> <digest>` (core's trust, `subject_write_trust`).
     SUBJECT_DIGESTS="$dir/digests.txt"
     : > "$SUBJECT_DIGESTS"
-    if [ -s "$dir/reference-registration.yaml" ]; then
+    if [ "$client_auth" = 1 ]; then
+      node -e '
+        const { createHash } = require("crypto");
+        const h = createHash("sha256");
+        for (const part of ["test-tool", "", "{\"type\":\"object\"}"]) {
+          const b = Buffer.from(part, "utf8");
+          const len = Buffer.alloc(8);
+          len.writeBigUInt64BE(BigInt(b.length));
+          h.update(len); h.update(b);
+        }
+        process.stdout.write(`test test-tool sha256:${h.digest("hex")}\n`);
+      ' > "$SUBJECT_DIGESTS"
+    elif [ -s "$dir/reference-registration.yaml" ]; then
       node testing/mcp-conformance/mcp-subject/tool-digest.mjs "$kit_url" | sed 's/^/test /' > "$SUBJECT_DIGESTS" \
         || die "could not digest the reference server's served tool list."
     fi
     say "   reference tools approved as served: $(wc -l < "$SUBJECT_DIGESTS" | tr -d ' ') in $SUBJECT_DIGESTS"
-    subject_write_kit_config "$dir" "$mcp_port" "$data_port" "$admin_port" "$kit_url"
+    if [ "$client_auth" = 1 ]; then
+      subject_write_auth_kit_config "$dir" "$mcp_port" "$data_port" "$admin_port" "$kit_url"
+    else
+      subject_write_kit_config "$dir" "$mcp_port" "$data_port" "$admin_port" "$kit_url"
+    fi
     subject_grant_names "$dir/servers.yaml" > "$dir/grant-names.txt"
     SUBJECT_GRANT_NAMES="$dir/grant-names.txt"
   else
@@ -1316,12 +1448,15 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   # `401`, which is a perfectly good proof that a resource server is listening. Waiting for a `200`
   # would make readiness depend on the very credential path this function has not built yet.
   local direct="http://127.0.0.1:$data_port/mcp" started=$SECONDS waited=0
-  until [ "$(subject_probe_status "$direct")" != "000" ]; do
+  until kill -0 "$busbar_pid" 2>/dev/null \
+        && [ "$(subject_probe_status "$direct")" != "000" ] \
+        && [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$admin_port/api/v1/admin/keys" || :)" != "000" ]; do
     kill -0 "$busbar_pid" 2>/dev/null || { tail -40 "$dir/busbar.log" >&2; die "busbar exited during boot."; }
     waited=$((SECONDS-started))
     [ "$waited" -lt 60 ] || { tail -40 "$dir/busbar.log" >&2; die "busbar did not become ready within 60s."; }
     sleep 1
   done
+  kill -0 "$busbar_pid" 2>/dev/null || { tail -40 "$dir/busbar.log" >&2; die "busbar exited during boot."; }
   say "   busbar ready after ${waited}s"
 
   # REAL KEYS, minted the ordinary way through the admin API (`POST /api/v1/admin/keys`): the
@@ -1393,6 +1528,7 @@ token to, and a made-up one would be refused."
   #      deployment quarantines exactly as before.
   local connect_subjects="test json slow failing protocol confirm multi greeter"
   [ -n "$kit" ] && connect_subjects="test"
+  [ "$client_auth" = 1 ] && connect_subjects=""
   [ -n "${MCP_SEAM_UPSTREAM_URL:-}" ] && connect_subjects="$connect_subjects seam seamright probe"
   local s view
   # In the kit arrangement the approvals were read off the kit's own served list a moment ago, and

@@ -33,6 +33,10 @@ pub(crate) mod exchange {
     pub(crate) const CALL: u32 = 3;
     /// The session's DELETE.
     pub(crate) const CLOSE: u32 = 4;
+    /// Upstream `logging/setLevel` before dispatching the call.
+    pub(crate) const LOG_LEVEL: u32 = 5;
+    /// Base exchange id for SEP-1699 `GET` SSE reconnects (`6..=8`).
+    pub(crate) const SSE_RESUME_BASE: u32 = 6;
 }
 
 /// How long a session the ladder opened is kept for the caller's next call to the same member.
@@ -43,8 +47,10 @@ const KEPT_RECORD_MAX: usize = 64 * 1024;
 
 /// The record (in the caller's scope, `ups/<member>`) that keeps the session the ladder opened with `member`,
 /// written where it is used.
+#[cfg(test)]
 pub(crate) struct KeptKey<'a>(pub &'a str);
 
+#[cfg(test)]
 impl KeptKey<'_> {
     /// Whether `key` (a record key as read back) is exactly this member's key.
     pub(crate) fn names(&self, key: &[u8]) -> bool {
@@ -52,9 +58,51 @@ impl KeptKey<'_> {
     }
 }
 
+#[cfg(test)]
 impl std::fmt::Display for KeptKey<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ups/{}", self.0)
+    }
+}
+
+/// Optional per-caller-session suffix key for kept upstream sessions (`ups/<member>@<rev>#<ses>`).
+pub(crate) struct KeptScopedKey<'a>(
+    pub &'a str,
+    pub Option<(Revision, crate::sessions::SessionId)>,
+);
+
+impl KeptScopedKey<'_> {
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        let Some(rest) = key.strip_prefix(b"ups/") else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(self.0.as_bytes()) else {
+            return false;
+        };
+        match self.1 {
+            None => rest.is_empty(),
+            Some((rev, ses)) => {
+                let Some(rest) = rest.strip_prefix(b"@") else {
+                    return false;
+                };
+                let Some(rest) = rest.strip_prefix(rev.wire().as_bytes()) else {
+                    return false;
+                };
+                let Some(rest) = rest.strip_prefix(b"#") else {
+                    return false;
+                };
+                rest == ses.as_bytes()
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for KeptScopedKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.1 {
+            None => write!(f, "ups/{}", self.0),
+            Some((rev, ses)) => write!(f, "ups/{}@{}#{}", self.0, rev.wire(), ses),
+        }
     }
 }
 
@@ -67,12 +115,22 @@ pub(crate) struct KeptCache {
 }
 
 impl KeptCache {
+    #[cfg(test)]
     pub(crate) fn change(
         &self,
         w: &mut impl crate::tool_tasks::Ops,
         next: Option<&[u8]>,
     ) -> Result<(), busbar_plugin_sdk::fail::Fail> {
-        let key = KeptKey(&self.member);
+        self.change_scoped(w, None, next)
+    }
+
+    pub(crate) fn change_scoped(
+        &self,
+        w: &mut impl crate::tool_tasks::Ops,
+        scope: Option<(Revision, crate::sessions::SessionId)>,
+        next: Option<&[u8]>,
+    ) -> Result<(), busbar_plugin_sdk::fail::Fail> {
+        let key = KeptScopedKey(&self.member, scope);
         if let Some(bytes) = &self.previous {
             w.pred_equals(format_args!("{key}"), bytes)?;
         } else {
@@ -204,6 +262,8 @@ pub(crate) enum Rung {
     Initializing,
     /// `notifications/initialized` is out.
     Initialized,
+    /// `logging/setLevel` is out before dispatching the call.
+    SettingLogLevel,
     /// The lowered call is out: its head and body are the call's own (classified as any attempt is).
     Calling,
     /// The DELETE is out.
@@ -229,6 +289,14 @@ pub(crate) struct Ladder {
     keep: bool,
     /// This climb began on a kept session: the call was sent in it as the first exchange.
     resumed: bool,
+    /// `initialize` was sent directly on exchange 0 (`match_caller_session`).
+    zero_init: bool,
+    /// Revision `initialize` asks for on this climb.
+    asked: Revision,
+    /// Minimum log level requested for this call, if any.
+    log_level: Option<crate::ir::Severity>,
+    /// Whether the upstream `initialize` answer declared `capabilities.logging`.
+    upstream_logging: bool,
 }
 
 /// Whether the stateless attempt's answer says the member needs a session.
@@ -319,16 +387,26 @@ pub(crate) fn in_session(
 
 impl Ladder {
     /// Begin the climb from the stateless attempt `first` of `template`: the `initialize` to send.
+    #[cfg(test)]
     pub(crate) fn start(
         template: OutboundCall,
         first: Answer,
     ) -> Result<(Self, Exchange), crate::ir::Error> {
+        Self::start_with_asked(template, first, ASKED)
+    }
+
+    /// Begin the climb from `first`, asking for `asked` in `initialize`.
+    pub(crate) fn start_with_asked(
+        template: OutboundCall,
+        first: Answer,
+        asked: Revision,
+    ) -> Result<(Self, Exchange), crate::ir::Error> {
         let mut request = OutboundRequest::default();
-        compat::initialize_request(
+        compat::initialize_session_request(
             &mut request,
             &template,
             &template.target,
-            ASKED,
+            asked,
             CLIENT_VERSION,
         )?;
         let send = Exchange {
@@ -345,8 +423,57 @@ impl Ladder {
             held: None,
             keep: false,
             resumed: false,
+            zero_init: false,
+            asked,
+            log_level: None,
+            upstream_logging: false,
         };
         Ok((ladder, send))
+    }
+
+    /// Open a session upfront on exchange 0 matching the caller's session revision (`asked`),
+    /// falling back to the stateless `template` if the upstream rejects `initialize`.
+    pub(crate) fn start_asked(
+        template: OutboundCall,
+        asked: Revision,
+    ) -> Result<(Self, Exchange), crate::ir::Error> {
+        let mut request = OutboundRequest::default();
+        compat::initialize_session_request(
+            &mut request,
+            &template,
+            &template.target,
+            asked,
+            CLIENT_VERSION,
+        )?;
+        let send = Exchange {
+            exchange: 0,
+            call: call_of("POST", request),
+            origin: false,
+        };
+        let ladder = Ladder {
+            rung: Rung::Initializing,
+            template,
+            revision: None,
+            session: None,
+            first: Answer {
+                status: 0,
+                raw: Vec::new(),
+                sse: false,
+            },
+            held: None,
+            keep: true,
+            resumed: false,
+            zero_init: true,
+            asked,
+            log_level: None,
+            upstream_logging: false,
+        };
+        Ok((ladder, send))
+    }
+
+    pub(crate) fn with_log_level(mut self, level: Option<crate::ir::Severity>) -> Self {
+        self.log_level = level;
+        self
     }
 
     /// The climb keeps the session it opens for the caller's next call instead of closing it after this one.
@@ -363,6 +490,46 @@ impl Ladder {
         session: TextId,
         texts: &Texts,
     ) -> Result<(Self, OutboundCall), crate::ir::Error> {
+        Self::resume_with_log(template, revision, session, texts, None)
+    }
+
+    pub(crate) fn resume_with_log(
+        template: OutboundCall,
+        revision: Revision,
+        session: TextId,
+        texts: &Texts,
+        log_level: Option<crate::ir::Severity>,
+    ) -> Result<(Self, OutboundCall), crate::ir::Error> {
+        if let Some(level) = log_level.filter(|_| revision.has_sessions()) {
+            let mut request = OutboundRequest::default();
+            compat::logging_set_level_request(
+                &mut request,
+                &template,
+                &template.target,
+                revision,
+                Some(texts.get(session)),
+                level,
+            );
+            let ladder = Ladder {
+                rung: Rung::SettingLogLevel,
+                template,
+                revision: Some(revision),
+                session: Some(session),
+                first: Answer {
+                    status: 0,
+                    raw: Vec::new(),
+                    sse: false,
+                },
+                held: None,
+                keep: true,
+                resumed: true,
+                zero_init: false,
+                asked: revision,
+                log_level: Some(level),
+                upstream_logging: true,
+            };
+            return Ok((ladder, call_of("POST", request)));
+        }
         let lowered = in_session(&template, revision, texts.get(session))?;
         let ladder = Ladder {
             rung: Rung::Calling,
@@ -377,8 +544,22 @@ impl Ladder {
             held: None,
             keep: true,
             resumed: true,
+            zero_init: false,
+            asked: revision,
+            log_level,
+            upstream_logging: false,
         };
         Ok((ladder, lowered))
+    }
+
+    /// Whether `initialize` was sent directly on exchange 0.
+    pub(crate) fn zero_init(&self) -> bool {
+        self.zero_init
+    }
+
+    /// The member session ID opened by this ladder, if any.
+    pub(crate) fn session_id(&self) -> Option<TextId> {
+        self.session
     }
 
     /// Rebind the next operation after a cached session expires. Its original 404 still
@@ -459,6 +640,16 @@ impl Ladder {
             .then(|| compat::offered_revision(&body))
             .flatten();
         let Some(revision) = offered else {
+            if std::mem::take(&mut self.zero_init) && matches!(answer.status, 400 | 404 | 405) {
+                self.keep = false;
+                self.rung = Rung::Calling;
+                self.revision = None;
+                return Next::Send(Exchange {
+                    exchange: exchange::CALL,
+                    call: self.template.clone(),
+                    origin: false,
+                });
+            }
             // A successful listing already established this HTTP endpoint. A peer that does
             // not offer a session keeps that answer; it is not a reason to open a legacy stream.
             if listed(self.first.status, &self.first.raw, self.first.sse) {
@@ -473,6 +664,13 @@ impl Ladder {
                 self.first.clone()
             });
         };
+        self.zero_init = false;
+        self.upstream_logging = crate::ir::Json::read(&body)
+            .ok()
+            .and_then(|d| d.member("result"))
+            .and_then(|r| r.member("capabilities"))
+            .and_then(|c| c.member("logging"))
+            .is_some_and(|v| v.bytes() != b"null");
         self.revision = Some(revision);
         let text = session.map(|id| texts.get(id));
         if text.is_some_and(|id| !valid_session(id)) {
@@ -527,6 +725,43 @@ impl Ladder {
         let Some(revision) = self.revision else {
             return Some(Err(crate::ir::Error("protocolVersion")));
         };
+        if self.upstream_logging && revision.has_sessions() {
+            if let Some(level) = self.log_level {
+                let mut request = OutboundRequest::default();
+                compat::logging_set_level_request(
+                    &mut request,
+                    &self.template,
+                    &self.template.target,
+                    revision,
+                    self.session.map(|id| texts.get(id)),
+                    level,
+                );
+                self.rung = Rung::SettingLogLevel;
+                return Some(Ok(Exchange {
+                    exchange: exchange::LOG_LEVEL,
+                    call: call_of("POST", request),
+                    origin: false,
+                }));
+            }
+        }
+        self.send_lowered(texts)
+    }
+
+    pub(crate) fn log_level_set(
+        &mut self,
+        texts: &Texts,
+    ) -> Option<Result<Exchange, crate::ir::Error>> {
+        if self.rung != Rung::SettingLogLevel {
+            return None;
+        }
+        self.resumed = false;
+        self.send_lowered(texts)
+    }
+
+    fn send_lowered(&mut self, texts: &Texts) -> Option<Result<Exchange, crate::ir::Error>> {
+        let Some(revision) = self.revision else {
+            return Some(Err(crate::ir::Error("protocolVersion")));
+        };
         let mut request = OutboundRequest::default();
         if let Err(error) = compat::lower_request(
             &mut request,
@@ -563,11 +798,11 @@ impl Ladder {
             // The member no longer knows the kept session: climb afresh, and if the climb fails this answer
             // is the call's.
             let mut request = OutboundRequest::default();
-            if let Err(error) = compat::initialize_request(
+            if let Err(error) = compat::initialize_session_request(
                 &mut request,
                 &self.template,
                 &self.template.target,
-                ASKED,
+                self.asked,
                 CLIENT_VERSION,
             ) {
                 return self.refused_operation(error, texts);

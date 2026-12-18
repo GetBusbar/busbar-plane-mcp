@@ -39,8 +39,9 @@ use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
 use crate::ask::{AskDecision, AskState, AskStateRef, Bind, Rejected, Retry, Seal};
 use crate::call::{
-    admit_trusted, judge_arguments, judge_continuation, outbound, outbound_program, settle_call_as,
-    Admission, AdmittedCall, CallLine, MemberReply, Settled, Trust,
+    admit_trusted, judge_arguments, judge_continuation, judge_input_response,
+    judge_sampling_bounds, outbound_program, outbound_with_session, requested_log_level,
+    settle_call_as, Admission, AdmittedCall, AskRefusal, CallLine, MemberReply, Settled, Trust,
 };
 use crate::catalogue::ToolEntry;
 use crate::child::{react, unowned, Reaction};
@@ -327,6 +328,8 @@ pub(crate) enum Stage {
     Forwarded,
     /// Waiting on a session record lookup or commit.
     Session,
+    /// Waiting on the pending SSE ask record for a client's JSON-RPC response.
+    AskReply,
     /// A task verb waits on its read of the task.
     TaskRead,
     /// A task start, verb or settle waits on its commit.
@@ -516,6 +519,25 @@ fn emitted_id(body: &[u8]) -> Result<Raw, Fail> {
         .ok_or_else(Fail::unsupported)
 }
 
+#[derive(Debug)]
+pub(super) struct SseAskReply {
+    pub(super) id: crate::sessions::SessionId,
+    pub(super) body: Raw,
+    pub(super) pending: Option<crate::sessions::PendingSseAsk>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SseResume {
+    last_event_id: crate::ladder::TextId,
+    target: crate::ladder::TextId,
+    revision: crate::revision::Revision,
+    session: Option<crate::ladder::TextId>,
+    origin_exchange: u32,
+    exchange: u32,
+    attempts: u8,
+    waiting_timer: bool,
+}
+
 /// What [`Call::send_gate`] lets the call's next upstream send do.
 pub(crate) enum SendGate<'a> {
     /// The call's task may no longer send: nothing goes out.
@@ -586,14 +608,30 @@ pub struct Call {
     /// count, never a copy of its arguments.
     pub(crate) admitted: Option<std::sync::Arc<AdmittedCall>>,
     pub(crate) round: u32,
+    /// Number of HTTP-session SSE server asks relayed during this attempt.
+    ask_rounds: u32,
+    /// Pending or resolved HTTP-session SSE ask reply in flight.
+    pub(super) sse_ask_reply: Option<SseAskReply>,
+    /// Reused buffer holding one incoming SSE server-request JSON payload.
+    sse_ask_buf: Vec<u8>,
+    /// Reused buffer formatting outgoing SSE ask frames and correlation records.
+    sse_frame_buf: Vec<u8>,
     // The upstream answer.
     /// The session this request is in, or opens.
     ses: Option<flows::Ses>,
+    /// Client capabilities declared on this session's `initialize` request, if any.
+    pub(super) session_caps: Option<Raw>,
     /// The request sent to the member, as built for the stateless revision.
     template: Option<crate::call::OutboundCall>,
     http_ids: HttpOperationIds,
     /// Exact ID on the last HTTP business or listing POST, independent of handshake traffic.
     http_sent: Option<Raw>,
+    /// Target path of the last HTTP business POST (for SEP-1699 SSE reconnect).
+    pub(super) http_target: Option<crate::ladder::TextId>,
+    /// `Mcp-Session-Id` returned on an HTTP response head (for SEP-1699 SSE reconnect).
+    http_session: Option<crate::ladder::TextId>,
+    /// Pending or active SEP-1699 `GET` SSE reconnect state.
+    sse_resume: Option<SseResume>,
     /// ID of the original answer the legacy link may return if negotiation fails.
     link_fallback_id: Option<Raw>,
     /// The scope the member's token is asked for (every exchange of the call carries it).
@@ -607,6 +645,7 @@ pub struct Call {
     /// The member session ids the call holds across its events (its kept session, a climb's session).
     pub(crate) texts: crate::ladder::Texts,
     kept_cache: Option<crate::ladder::KeptCache>,
+    kept_scope: Option<(crate::revision::Revision, crate::sessions::SessionId)>,
     /// The member's `2024-11-05` event stream, once its `initialize` was refused as one that may speak it.
     link: Option<crate::link::Link>,
     /// The session holds a `2024-11-05` link's GET as its channel: core keeps the session (and the channel) until
@@ -872,6 +911,10 @@ impl Call {
             judged: BTreeMap::new(),
             admitted: None,
             round: 1,
+            ask_rounds: 0,
+            sse_ask_reply: None,
+            sse_ask_buf: Vec::new(),
+            sse_frame_buf: Vec::new(),
             status: 0,
             sse: false,
             raw: Vec::new(),
@@ -893,9 +936,13 @@ impl Call {
             wall_ns: 0,
             callback_mono_ns: 0,
             ses: None,
+            session_caps: None,
             template: None,
             http_ids: HttpOperationIds::default(),
             http_sent: None,
+            http_target: None,
+            http_session: None,
+            sse_resume: None,
             link_fallback_id: None,
             up_scope: None,
             ladder: None,
@@ -903,6 +950,7 @@ impl Call {
             kept: None,
             texts: crate::ladder::Texts::default(),
             kept_cache: None,
+            kept_scope: None,
             link: None,
             held_link: false,
             rung_status: 0,
@@ -930,6 +978,14 @@ impl Call {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
+    }
+
+    fn upstream_session_id(&self) -> Option<&str> {
+        self.ladder
+            .as_ref()
+            .and_then(crate::ladder::Ladder::session_id)
+            .or_else(|| self.kept.map(|(_, id)| id))
+            .map(|id| self.texts.get(id))
     }
 
     /// Write `body` to the client as this request's one answer.
@@ -1547,6 +1603,7 @@ impl Plane for Mcp {
             return self.apps_upstream(s, target, out);
         }
         s.failed = false;
+        s.ask_rounds = 0;
         s.raw.clear();
         s.status = 0;
         s.rung_backoff = None;
@@ -1556,9 +1613,15 @@ impl Plane for Mcp {
         s.idless_revision = None;
         s.up_scope = None;
         s.http_sent = None;
+        s.http_target = None;
+        s.http_session = None;
+        s.sse_resume = None;
         s.link_fallback_id = None;
         if let Some(member) = s.listing_member().map(crate::cold::text) {
             return self.listing_upstream(s, &member, target, out);
+        }
+        if s.sse_ask_reply.is_some() {
+            return self.sse_ask_reply_upstream(s, target, out);
         }
         let Some(admitted) = s.admitted.clone() else {
             return wire::attempt(
@@ -2030,14 +2093,13 @@ impl Plane for Mcp {
                 }
             }
             (Some("notifications/tools/list_changed"), None) => {
-                out.put_pod(
-                    tag::DEMUX,
-                    &DemuxRec {
-                        slot: 0,
-                        flags: plane::DX_RESIGHT,
-                        _r: 0,
-                    },
-                )?;
+                demux_list_changed("notifications/tools/list_changed", out)?;
+            }
+            (Some("notifications/prompts/list_changed"), None) => {
+                demux_list_changed("notifications/prompts/list_changed", out)?;
+            }
+            (Some("notifications/resources/list_changed"), None) => {
+                demux_list_changed("notifications/resources/list_changed", out)?;
             }
             // A reply: its id is `<slot>.<n>`, the slot core numbered this attachment with.
             (None, Some(id)) => {
@@ -2061,6 +2123,28 @@ impl Plane for Mcp {
         }
         Ok(())
     }
+}
+
+/// Route an upstream `*/list_changed` notification to `LIST_CHANGED_SIGNAL_KEY` (preserving
+/// `DX_RESIGHT` on `tools/list_changed`), returning `true` if `method` was handled.
+pub(crate) fn demux_list_changed(method: &str, out: &mut impl Writer) -> Result<bool, Fail> {
+    let flags = match method {
+        "notifications/tools/list_changed" => plane::DX_RESIGHT | plane::DX_BROADCAST,
+        "notifications/prompts/list_changed" | "notifications/resources/list_changed" => {
+            plane::DX_BROADCAST
+        }
+        _ => return Ok(false),
+    };
+    out.put_pod_tail(
+        tag::DEMUX,
+        &DemuxRec {
+            slot: 0,
+            flags,
+            _r: 0,
+        },
+        crate::held::LIST_CHANGED_SIGNAL_KEY.as_bytes(),
+    )?;
+    Ok(true)
 }
 
 fn is_notification(message: &Raw) -> bool {
@@ -2161,40 +2245,461 @@ fn unscreened_refusal(id: Option<Raw>) -> Refusal {
     }
 }
 
-/// The progress messages the member's event-stream answer has completed so far, relayed in order.
-fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-    let Some(to) = progress_to(s) else {
-        return Ok(());
-    };
-    let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
-        return Ok(());
-    };
-    s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
-    let mut begun = s.progress.streaming();
-    crate::call::progress_frames_bounded(&s.raw, &mut s.progress, caller, to, &mut |frame| {
-        write_progress(out, to, &mut begun, s.ses.as_mut(), &mut s.scratch, frame)
-    })?;
-    if begun {
-        s.progress.begin_stream();
+/// The progress, log, and HTTP-session ask messages the member's event-stream answer has completed so far, relayed in order.
+impl Mcp {
+    fn relay_stream(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let to = progress_to(s);
+        let caller = s
+            .admitted
+            .as_ref()
+            .and_then(|a| a.progress_token.as_ref())
+            .cloned();
+        let log_level = requested_log_level(s.params.as_ref());
+        let sse_asks = !s.line
+            && !s.output
+            && s.ses
+                .as_ref()
+                .is_some_and(|ses| ses.serving() && !ses.delivers_to_mailbox())
+            && s.admitted.is_some();
+        if !sse_asks && (to.is_none() || (caller.is_none() && log_level.is_none())) {
+            return Ok(());
+        }
+        s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
+        let mut begun = s.progress.streaming();
+        while sse_asks || s.progress.relayed() < crate::call::PROGRESS_MAX {
+            let Some(block) = s.progress.next_event(&s.raw) else {
+                break;
+            };
+            let Some(data) = crate::call::first_sse_data(block) else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            let bytes = data.as_bytes();
+            let is_server_request = crate::codec::wire_json::at(bytes, "/method").is_some()
+                && crate::codec::wire_json::at(bytes, "/id")
+                    .is_some_and(|id| id.of(bytes) != b"null");
+            if is_server_request {
+                if !sse_asks {
+                    continue;
+                }
+                s.sse_ask_buf.clear();
+                s.sse_ask_buf.extend_from_slice(bytes);
+                let msg = std::mem::take(&mut s.sse_ask_buf);
+                let res = self.relay_sse_ask(h, s, &mut begun, &msg, out);
+                s.sse_ask_buf = msg;
+                if !res? {
+                    break;
+                }
+                continue;
+            }
+            if let Some(to) = to.filter(|_| caller.is_some() || log_level.is_some()) {
+                if s.progress.relayed() < crate::call::PROGRESS_MAX {
+                    if let Some(frame) =
+                        s.progress
+                            .stream_frame(bytes, caller.as_ref(), log_level, to)
+                    {
+                        write_progress(out, to, &mut begun, s.ses.as_mut(), &mut s.scratch, frame)?;
+                    }
+                }
+            }
+        }
+        if begun {
+            s.progress.begin_stream();
+        }
+        Ok(())
     }
+
+    fn fail_sse_ask(
+        admitted: &AdmittedCall,
+        s: &mut Call,
+        begun: bool,
+        refusal: &AskRefusal,
+        out: &mut Out<'_>,
+    ) -> Result<bool, Fail> {
+        let (refusal, _) = refusal.for_call(admitted);
+        if begun {
+            s.progress.begin_stream();
+        }
+        s.failed = true;
+        s.refuse(out, &refusal)?;
+        wire::up_cut(out)?;
+        Ok(false)
+    }
+
+    fn relay_sse_ask(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        begun: &mut bool,
+        message: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<bool, Fail> {
+        let Some(admitted) = s.admitted.clone() else {
+            return Ok(true);
+        };
+        let method = crate::checks::text_member(message, "method");
+        let Some(up_id) = crate::checks::member(message, "id").map(Raw::from_written) else {
+            return Self::fail_sse_ask(
+                &admitted,
+                s,
+                *begun,
+                &AskRefusal::Malformed {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    reason: std::borrow::Cow::Borrowed("SSE server request carries no id"),
+                },
+                out,
+            );
+        };
+        if !matches!(
+            method.as_deref(),
+            Some(
+                crate::tools_config::ASK_ELICITATION
+                    | crate::tools_config::ASK_SAMPLING
+                    | crate::tools_config::ASK_ROOTS
+            )
+        ) {
+            return Self::fail_sse_ask(
+                &admitted,
+                s,
+                *begun,
+                &AskRefusal::Malformed {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    reason: std::borrow::Cow::Borrowed(
+                        "SSE server request names an unrecognized method",
+                    ),
+                },
+                out,
+            );
+        }
+        let ask = crate::client::jsonrpc::ServerAsk::of_method(method.as_deref());
+        let def = self.section.servers.get(&*admitted.entry.server);
+        let cap = def
+            .and_then(|d| d.max_input_required_rounds)
+            .unwrap_or(crate::tools_config::DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);
+        if s.ask_rounds >= cap {
+            return Self::fail_sse_ask(
+                &admitted,
+                s,
+                *begun,
+                &AskRefusal::RoundCapExceeded {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    cap,
+                },
+                out,
+            );
+        }
+        s.ask_rounds += 1;
+        if !def.is_some_and(|d| d.grants.allows(ask)) {
+            return Self::fail_sse_ask(
+                &admitted,
+                s,
+                *begun,
+                &AskRefusal::Ungranted {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    kind: crate::cold::owned!("{}", ask.key()),
+                },
+                out,
+            );
+        }
+        let caller_declares =
+            crate::call::session_declares_ask(&admitted, s.session_caps.as_ref(), ask);
+        if !caller_declares {
+            return Self::fail_sse_ask(
+                &admitted,
+                s,
+                *begun,
+                &AskRefusal::Malformed {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    reason: std::borrow::Cow::Borrowed(
+                        "caller did not declare the required client capability",
+                    ),
+                },
+                out,
+            );
+        }
+        let bounds = def.map(|d| d.sampling_bounds).unwrap_or_default();
+        if ask == crate::client::jsonrpc::ServerAsk::Sampling {
+            if let Err(refusal) = judge_sampling_bounds(
+                s.member_revision(),
+                &admitted.entry.server,
+                &bounds,
+                std::iter::once(message),
+            ) {
+                return Self::fail_sse_ask(&admitted, s, *begun, &refusal, out);
+            }
+        }
+        let req = match crate::registry::read_request(s.member_revision(), message) {
+            Ok(req) => req,
+            Err(err) => {
+                return Self::fail_sse_ask(
+                    &admitted,
+                    s,
+                    *begun,
+                    &AskRefusal::Malformed {
+                        server: crate::cold::owned!("{}", admitted.entry.server),
+                        reason: std::borrow::Cow::Borrowed(err.0),
+                    },
+                    out,
+                );
+            }
+        };
+        if let Err(err) = crate::registry::check_operation(s.caller_revision(), &req.operation) {
+            return Self::fail_sse_ask(
+                &admitted,
+                s,
+                *begun,
+                &AskRefusal::Malformed {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    reason: std::borrow::Cow::Borrowed(err.0),
+                },
+                out,
+            );
+        }
+        let raw_rand = h.random::<16>().map_err(|_| Fail::unsupported())?;
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut quoted = [0u8; 45];
+        quoted[0] = b'"';
+        quoted[1..12].copy_from_slice(crate::sessions::ASK_REPLY_PREFIX.as_bytes());
+        for (i, byte) in raw_rand.iter().enumerate() {
+            quoted[12 + i * 2] = DIGITS[usize::from(byte >> 4)];
+            quoted[12 + i * 2 + 1] = DIGITS[usize::from(byte & 0x0f)];
+        }
+        quoted[44] = b'"';
+        let suffix = std::str::from_utf8(&quoted[12..44]).map_err(|_| Fail::unsupported())?;
+        let relay_id_json = crate::ir::Json::read(&quoted).map_err(|_| Fail::unsupported())?;
+        s.scratch.clear();
+        if crate::registry::write_request_id(
+            s.caller_revision(),
+            &req,
+            relay_id_json,
+            &mut s.scratch,
+        )
+        .is_err()
+        {
+            return Self::fail_sse_ask(
+                &admitted,
+                s,
+                *begun,
+                &AskRefusal::Malformed {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    reason: std::borrow::Cow::Borrowed("cannot lower SSE server request"),
+                },
+                out,
+            );
+        }
+        s.sse_frame_buf.clear();
+        s.sse_frame_buf.extend_from_slice(b"event: message\ndata: ");
+        if crate::codec::wire_json::canonical(&s.scratch, &mut s.sse_frame_buf).is_err() {
+            return Self::fail_sse_ask(
+                &admitted,
+                s,
+                *begun,
+                &AskRefusal::Malformed {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    reason: std::borrow::Cow::Borrowed("cannot canonicalize SSE server request"),
+                },
+                out,
+            );
+        }
+        s.sse_frame_buf.extend_from_slice(b"\n\n");
+        if s.sse_frame_buf.len() > crate::call::PROGRESS_FRAME_MAX {
+            return Self::fail_sse_ask(
+                &admitted,
+                s,
+                *begun,
+                &AskRefusal::Malformed {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    reason: std::borrow::Cow::Borrowed("SSE server request exceeds frame limit"),
+                },
+                out,
+            );
+        }
+        if !*begun {
+            wire::respond_stream(out)?;
+            *begun = true;
+        }
+        wire::body(out, &s.sse_frame_buf)?;
+        out.put_fact(plane::F_ASK_PENDING, 1)?;
+        let ses_key = flows::ses_id(s);
+        let member_rev = s.member_revision();
+        s.sse_frame_buf.clear();
+        let mut encoded = std::mem::take(&mut s.sse_frame_buf);
+        let ok = crate::sessions::PendingSseAsk::encode_borrowed_into(
+            &admitted.entry.server,
+            s.upstream_session_id(),
+            member_rev,
+            &up_id,
+            &mut encoded,
+        );
+        if !ok {
+            s.sse_frame_buf = encoded;
+            return Err(Fail::unsupported());
+        }
+        let stored = wire::store_caller_at(
+            out,
+            &mut s.scratch,
+            format_args!("{}", crate::sessions::AskReplyKey(&ses_key, suffix)),
+            &encoded,
+            600,
+        );
+        s.sse_frame_buf = encoded;
+        stored?;
+        Ok(true)
+    }
+
+    fn sse_ask_reply_loaded(&self, _h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(reply) = s.sse_ask_reply.as_ref() else {
+            return Ok(());
+        };
+        let Some(pending) = reply.pending.as_ref() else {
+            s.touch_session(out);
+            return s.direct(out, STATUS_ACCEPTED, &[]);
+        };
+        let Some(def) = self.section.servers.get(&*pending.member) else {
+            s.touch_session(out);
+            return s.direct(out, STATUS_ACCEPTED, &[]);
+        };
+        if let Err(refusal) = judge_input_response(
+            &pending.member,
+            &def.sampling_bounds,
+            reply.body.as_bytes().len(),
+        ) {
+            let reason = match refusal {
+                AskRefusal::SamplingBound {
+                    server,
+                    key,
+                    limit,
+                    got,
+                } => crate::cold::owned!(
+                    "MCP server `{server}`: ask response {got} exceeds {key} ({limit})"
+                ),
+                _ => crate::cold::owned!("ask response exceeds configured bounds"),
+            };
+            let id = reply.body.at("/id");
+            let refusal = Refusal {
+                status: crate::sessions::STATUS_BAD_REQUEST,
+                id,
+                code: crate::codec::CODE_INVALID_PARAMS,
+                message: std::borrow::Cow::Owned(reason),
+                data: None,
+            };
+            return s.direct(out, refusal.status, &refusal.body());
+        }
+        let ses_key = flows::ses_id(s);
+        wire::delete_caller_at(
+            out,
+            &mut s.scratch,
+            format_args!("{}", crate::sessions::AskReplyKey(&ses_key, &reply.id)),
+        )?;
+        wire::forward(out, &pending.member, false)?;
+        s.stage = Stage::Forwarded;
+        s.touch_session(out);
+        Ok(())
+    }
+
+    fn sse_ask_reply_upstream(
+        &self,
+        s: &mut Call,
+        target: &Target<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(reply) = s.sse_ask_reply.as_ref() else {
+            return Ok(());
+        };
+        let Some(pending) = reply.pending.as_ref() else {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "this reply names no pending ask",
+            );
+        };
+        let member = target.upstream.get();
+        if *pending.member != *member {
+            return wire::attempt(
+                out,
+                plane::ATT_DECLINE,
+                plane::FC_NONE,
+                0,
+                "not the member this ask is for",
+            );
+        }
+        let Some((def, url)) = member_def(self, member, target.base_path.get()) else {
+            return wire::attempt(out, plane::ATT_DECLINE, plane::FC_NONE, 0, "no such member");
+        };
+        if def.transport == Some(ServerTransport::Stdio) {
+            return Err(Fail::unsupported());
+        }
+        let Some(rewritten) = busbar_plugin_sdk::spans::apply_top(
+            reply.body.as_bytes(),
+            &[busbar_plugin_sdk::spans::Edit::Set(
+                "id",
+                std::borrow::Cow::Borrowed(pending.up_id.as_bytes()),
+            )],
+        ) else {
+            return wire::attempt(
+                out,
+                plane::ATT_HARD,
+                plane::FC_PROTOCOL,
+                0,
+                "could not restore upstream JSON-RPC id on ask reply",
+            );
+        };
+        write_sse_ask_reply_request(url, pending, &rewritten, out)
+    }
+}
+
+fn write_sse_ask_reply_request(
+    url: String,
+    pending: &crate::sessions::PendingSseAsk,
+    rewritten: &[u8],
+    out: &mut impl Writer,
+) -> Result<(), Fail> {
+    let path = crate::call::into_path(url);
+    out.put_text(generic::H_METHOD, "POST")?;
+    out.put_text(generic::H_PATH, &path)?;
+    out.put_pair(generic::PAIR, "content-type", b"application/json")?;
+    out.put_pair(
+        generic::PAIR,
+        "accept",
+        b"application/json, text/event-stream",
+    )?;
+    out.put_pair(
+        generic::PAIR,
+        crate::codec::H_PROTOCOL_VERSION,
+        pending.revision.wire().as_bytes(),
+    )?;
+    if let Some(up_ses) = pending.session.as_deref() {
+        out.put_pair(
+            generic::PAIR,
+            crate::registry::H_SESSION_ID,
+            up_ses.as_bytes(),
+        )?;
+    }
+    out.put(tag::UP_BODY, rewritten)?;
     Ok(())
 }
 
-/// One message of a stdio member (or of a `2024-11-05` member's stream) that is a progress notification,
+/// One message of a stdio member (or of a `2024-11-05` member's stream) that is a progress or log notification,
 /// relayed when it is this call's.
 fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(to) = progress_to(s) else {
         return Ok(());
     };
-    let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
+    let caller = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref());
+    let log_level = requested_log_level(s.params.as_ref());
+    if caller.is_none() && log_level.is_none() {
         return Ok(());
-    };
+    }
     s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
     let mut begun = s.progress.streaming();
     if s.output {
         return refuse_unscreened(s, out);
     }
-    if let Some(frame) = s.progress.frame(message, caller, to) {
+    if let Some(frame) = s.progress.stream_frame(message, caller, log_level, to) {
         write_progress(out, to, &mut begun, s.ses.as_mut(), &mut s.scratch, frame)?;
     }
     if begun {
@@ -2727,6 +3232,9 @@ impl Mcp {
             let (verdict, class) = head_verdict(status);
             if looking && verdict != plane::ATT_OK {
                 s.failed = true;
+                if class == plane::FC_AUTH {
+                    wire::member_refusal(out, bytes)?;
+                }
                 return wire::attempt(
                     out,
                     verdict,
@@ -2797,9 +3305,17 @@ impl Mcp {
                 if let Some(mut template) = s.template.take() {
                     let id = s.http_ids.next("list", || h.random::<16>().ok())?;
                     template.bind_member_id(&id).ok_or_else(Fail::unsupported)?;
-                    let (climb, initialize) = crate::ladder::Ladder::start(
+                    let asked = s
+                        .listing_member()
+                        .and_then(|member| self.section.servers.get(member))
+                        .filter(|def| crate::tools_config::server_match_caller_session(def))
+                        .and(s.revision)
+                        .filter(|r| r.has_sessions())
+                        .unwrap_or(crate::ladder::ASKED);
+                    let (climb, initialize) = crate::ladder::Ladder::start_with_asked(
                         template,
                         crate::ladder::Answer { status, raw, sse },
+                        asked,
                     )
                     .map_err(unrepresentable)?;
                     s.ladder = Some(climb);
@@ -2878,7 +3394,17 @@ impl Mcp {
         url: &str,
     ) -> Option<crate::call::OutboundCall> {
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
-        outbound(admitted, member, def, url, s.round, continuation)
+        let log_level = requested_log_level(s.params.as_ref());
+        outbound_with_session(
+            admitted,
+            member,
+            def,
+            url,
+            s.round,
+            continuation,
+            log_level,
+            s.session_caps.as_ref(),
+        )
     }
 
     /// The call itself, built (`template`): on the attempt's exchange 0, or (after a look) on [`LOOK_CALL`],
@@ -2895,7 +3421,12 @@ impl Mcp {
         let member = &*admitted.entry.server;
         let warm = s.kept.as_ref().filter(|_| admitted.relay.is_none());
         let held = s.link.as_ref().is_some_and(crate::link::Link::held);
-        if held || warm.is_some() || s.idless_revision.is_some() {
+        let start_session = !held
+            && warm.is_none()
+            && crate::tools_config::server_match_caller_session(def)
+            && s.revision
+                .is_some_and(crate::revision::Revision::has_sessions);
+        if held || warm.is_some() || s.idless_revision.is_some() || start_session {
             let id = s.http_ids.next("call", || h.random::<16>().ok())?;
             template.bind_member_id(&id).ok_or_else(Fail::unsupported)?;
         }
@@ -2912,20 +3443,31 @@ impl Mcp {
                 .as_ref()
                 .is_some_and(crate::link::Link::origin_relative);
         let lowered;
+        let log_level = requested_log_level(s.params.as_ref());
         let call = if let Some(carried) = carried {
             lowered = carried;
             &lowered
         } else if let Some((revision, session)) = warm {
-            let (climb, resumed) =
-                crate::ladder::Ladder::resume(template, *revision, *session, &s.texts)
-                    .map_err(unrepresentable)?;
+            let (climb, resumed) = crate::ladder::Ladder::resume_with_log(
+                template, *revision, *session, &s.texts, log_level,
+            )
+            .map_err(unrepresentable)?;
             s.ladder = Some(climb);
             lowered = resumed;
+            &lowered
+        } else if start_session {
+            let asked_rev = s.revision.ok_or_else(Fail::unsupported)?;
+            let (climb, init) =
+                crate::ladder::Ladder::start_asked(template, asked_rev).map_err(unrepresentable)?;
+            s.ladder = Some(climb.with_log_level(log_level));
+            lowered = init.call;
             &lowered
         } else {
             s.template.insert(template)
         };
         s.http_sent = Some(emitted_id(&call.body)?);
+        s.http_target = Some(s.texts.hold(&call.target));
+        s.http_session = None;
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
         if origin {
@@ -3292,10 +3834,19 @@ impl Mcp {
                 call.waiting |= wait::TRUST;
                 // The session this caller's last call to the member opened and kept, if it kept one.
                 let member = std::sync::Arc::clone(&entry.server);
+                let scope = match (
+                    def.is_some_and(crate::tools_config::server_match_caller_session),
+                    call.revision.filter(|r| r.has_sessions()),
+                    call.ses.as_ref().map(flows::Ses::id_val),
+                ) {
+                    (true, Some(rev), Some(ses_id)) if !ses_id.is_empty() => Some((rev, ses_id)),
+                    _ => None,
+                };
+                call.kept_scope = scope;
                 wire::lookup_caller_at(
                     out,
                     &mut call.scratch,
-                    format_args!("{}", crate::ladder::KeptKey(&member)),
+                    format_args!("{}", crate::ladder::KeptScopedKey(&member, scope)),
                 )?;
                 call.kept_cache = Some(crate::ladder::KeptCache {
                     member,
@@ -3530,16 +4081,23 @@ impl Mcp {
                     };
                     if key == crate::roots::KEY.as_bytes() {
                         s.roots_epoch = RootsEpoch::read(value);
-                    } else if let Some(cache) = s
-                        .kept_cache
-                        .as_mut()
-                        .filter(|cache| crate::ladder::KeptKey(&cache.member).names(key))
-                    {
+                    } else if let Some(cache) = s.kept_cache.as_mut().filter(|cache| {
+                        crate::ladder::KeptScopedKey(&cache.member, s.kept_scope).names(key)
+                    }) {
                         let previous = cache.previous.get_or_insert_default();
                         previous.clear();
                         previous.extend_from_slice(value);
                         s.kept = crate::ladder::kept_of(value)
                             .map(|(revision, session)| (revision, s.texts.hold(session)));
+                    } else if let Some(reply) = s.sse_ask_reply.as_mut().filter(|r| {
+                        s.ses.as_ref().is_some_and(|ses| {
+                            crate::sessions::AskReplyKey(&ses.id_val(), &r.id).names(key)
+                        })
+                    }) {
+                        if let Some(pending) = crate::sessions::PendingSseAsk::decode(value) {
+                            reply.pending = Some(pending);
+                            miss_lookup = false;
+                        }
                     } else if let Some((id, _)) =
                         s.loaded.as_ref().filter(|(id, _)| AskKey(id).names(key))
                     {
@@ -3602,6 +4160,12 @@ impl Mcp {
             }
             return Ok(());
         }
+        if flags & plane::P_TIMER != 0 {
+            if let Some(resume) = s.sse_resume.as_mut().filter(|r| r.waiting_timer) {
+                resume.waiting_timer = false;
+                return self.send_sse_resume(h, s, out);
+            }
+        }
         if s.waiting != 0 {
             return Ok(());
         }
@@ -3623,6 +4187,7 @@ impl Mcp {
                 }
             },
             Stage::Judging => self.after_judge(h, s, out),
+            Stage::AskReply => self.sse_ask_reply_loaded(h, s, out),
             Stage::Viewing => self.render_view(s, out),
             _ => Ok(()),
         }
@@ -3957,8 +4522,9 @@ impl Mcp {
             .as_ref()
             .map(|ladder| (ladder.rung(), ladder.resumed()))
         {
-            None | Some((Rung::Calling, true)) => 0,
+            None | Some((Rung::Calling | Rung::SettingLogLevel, true)) => 0,
             Some((Rung::Calling, false)) => rung::CALL,
+            Some((Rung::SettingLogLevel, false)) => rung::LOG_LEVEL,
             Some((Rung::Initializing, _)) => rung::INITIALIZE,
             Some((Rung::Initialized, _)) => rung::INITIALIZED,
             Some((Rung::Closing, _)) => rung::CLOSE,
@@ -3972,7 +4538,10 @@ impl Mcp {
                 return self.connection_required(h, s, refusal.url, out);
             }
         }
-        if matches!(exchange, rung::INITIALIZE | rung::INITIALIZED | rung::CLOSE) {
+        if matches!(
+            exchange,
+            rung::INITIALIZE | rung::INITIALIZED | rung::LOG_LEVEL | rung::CLOSE
+        ) {
             return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
@@ -5187,7 +5756,23 @@ impl Mcp {
         if s.link.is_some() {
             return self.piece_from_link(h, s, exchange, flags, bytes, out);
         }
-        if s.ladder.is_some() && exchange != 0 && exchange != crate::ladder::exchange::CALL {
+        let is_sse_resume = s
+            .sse_resume
+            .as_ref()
+            .is_some_and(|r| r.exchange == exchange);
+        if s.ladder.is_some()
+            && exchange != 0
+            && exchange != crate::ladder::exchange::CALL
+            && !is_sse_resume
+        {
+            return self.piece_from_rung(h, s, exchange, flags, bytes, out);
+        }
+        if exchange == 0
+            && s.ladder.as_ref().is_some_and(|climb| {
+                (climb.zero_init() && climb.rung() == crate::ladder::Rung::Initializing)
+                    || (climb.resumed() && climb.rung() == crate::ladder::Rung::SettingLogLevel)
+            })
+        {
             return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
@@ -5202,11 +5787,27 @@ impl Mcp {
                     "the upstream head carried no status",
                 );
             };
+            for rec in Records::new(bytes).flatten() {
+                if rec.tag == generic::PAIR {
+                    if let Ok((name, value)) = rec.pair() {
+                        if name.eq_ignore_ascii_case(crate::registry::H_SESSION_ID) {
+                            if let Ok(text) = std::str::from_utf8(value) {
+                                if !text.is_empty() {
+                                    s.http_session = Some(s.texts.hold(text));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             s.status = status;
             s.sse = content_type.starts_with("text/event-stream");
             let (verdict, class) = head_verdict(status);
             if verdict != plane::ATT_OK {
                 s.failed = true;
+                if class == plane::FC_AUTH {
+                    wire::member_refusal(out, bytes)?;
+                }
                 return wire::attempt(
                     out,
                     verdict,
@@ -5246,6 +5847,7 @@ impl Mcp {
             return self.fail_streaming(h, s, "the exchange with the member failed", out);
         }
         if flags & plane::P_ERROR != 0 && !s.responded {
+            s.sse_resume = None;
             s.failed = true;
             return wire::attempt(
                 out,
@@ -5296,14 +5898,148 @@ impl Mcp {
                         _ => {}
                     }
                 } else {
-                    relay_stream(s, out)?;
+                    self.relay_stream(h, s, out)?;
+                    if is_sse_resume && !s.failed && !s.responded {
+                        if let Some(sent) = s.http_sent.as_ref() {
+                            let body = crate::call::answer_body(&s.raw, true, sent);
+                            if crate::client::jsonrpc::read_answer(&body, sent).is_ok() {
+                                let origin =
+                                    s.sse_resume.take().map_or(exchange, |r| r.origin_exchange);
+                                let raw = std::mem::take(&mut s.raw);
+                                if flags & plane::P_END == 0 {
+                                    wire::up_cut(out)?;
+                                }
+                                return self.answered(h, s, origin, raw, out);
+                            }
+                        }
+                    }
                 }
             }
         }
-        if flags & plane::P_END != 0 {
+        if flags & plane::P_END != 0 && !s.failed && !s.responded {
             let raw = std::mem::take(&mut s.raw);
-            return self.answered(h, s, exchange, raw, out);
+            if Self::maybe_resume_sse(h, s, exchange, &raw, out)? {
+                return Ok(());
+            }
+            let origin = s.sse_resume.take().map_or(exchange, |r| r.origin_exchange);
+            return self.answered(h, s, origin, raw, out);
         }
+        Ok(())
+    }
+
+    fn maybe_resume_sse(
+        h: &Host,
+        s: &mut Call,
+        exchange: u32,
+        raw: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<bool, Fail> {
+        if s.status != 200
+            || !s.sse
+            || s.output
+            || s.admitted.is_none()
+            || s.sse_ask_reply.is_some()
+            || s.apps.is_some()
+            || s.link.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(target) = s.http_target else {
+            return Ok(false);
+        };
+        let Some(sent) = s.http_sent.as_ref() else {
+            return Ok(false);
+        };
+        let body = crate::call::answer_body(raw, true, sent);
+        if crate::client::jsonrpc::read_answer(&body, sent).is_ok() {
+            return Ok(false);
+        }
+        let meta = crate::call::sse_resume_meta(raw);
+        let prev_attempts = s.sse_resume.map_or(0, |r| r.attempts);
+        if prev_attempts >= 3 {
+            return Ok(false);
+        }
+        let last_event_id = match meta.last_event_id {
+            Some(id) => s.texts.hold(id),
+            None => match s.sse_resume {
+                Some(prev) => prev.last_event_id,
+                None => return Ok(false),
+            },
+        };
+        let origin_exchange = s.sse_resume.map_or(exchange, |r| r.origin_exchange);
+        let next_exchange = crate::ladder::exchange::SSE_RESUME_BASE + u32::from(prev_attempts);
+        let revision = s.member_revision();
+        let session = s
+            .ladder
+            .as_ref()
+            .and_then(crate::ladder::Ladder::session_id)
+            .or_else(|| s.kept.map(|(_, id)| id))
+            .or(s.http_session);
+        let delay_ms = meta.retry_ms.unwrap_or(0).min(10_000);
+        s.sse_resume = Some(SseResume {
+            last_event_id,
+            target,
+            revision,
+            session,
+            origin_exchange,
+            exchange: next_exchange,
+            attempts: prev_attempts + 1,
+            waiting_timer: true,
+        });
+        let wake = h
+            .mono_ns()
+            .saturating_add(delay_ms.saturating_mul(1_000_000));
+        wire::wake_at(out, wake)?;
+        Ok(true)
+    }
+
+    fn send_sse_resume(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let scope = match s.send_gate(h.mono_ns()) {
+            SendGate::Stopped => {
+                s.sse_resume = None;
+                return self.task_send_stopped(s, out);
+            }
+            SendGate::Open(scope) => scope,
+        };
+        let Some(resume) = s.sse_resume else {
+            return Ok(());
+        };
+        out.put_pod(
+            tag::UP_NEW,
+            &UpNew {
+                exchange: resume.exchange,
+                carrier: plane::CARRIER_DEFAULT,
+                outbound: plane::OUTBOUND_DEFAULT,
+                _r: 0,
+            },
+        )?;
+        out.put_text(generic::H_METHOD, "GET")?;
+        out.put_text(generic::H_PATH, s.texts.get(resume.target))?;
+        if let Some(scope) = scope {
+            out.put_text(tag::UP_SCOPE, scope)?;
+        }
+        out.put_pair(generic::PAIR, "accept", b"text/event-stream")?;
+        out.put_pair(
+            generic::PAIR,
+            crate::codec::H_PROTOCOL_VERSION,
+            resume.revision.wire().as_bytes(),
+        )?;
+        out.put_pair(
+            generic::PAIR,
+            "last-event-id",
+            s.texts.get(resume.last_event_id).as_bytes(),
+        )?;
+        if let Some(session) = resume.session {
+            out.put_pair(
+                generic::PAIR,
+                crate::registry::H_SESSION_ID,
+                s.texts.get(session).as_bytes(),
+            )?;
+        }
+        s.raw.clear();
+        s.status = 0;
+        s.sse = false;
+        s.progress.reset_sse_cursor(resume.revision, s.revision);
         Ok(())
     }
 
@@ -5585,6 +6321,14 @@ impl Mcp {
         sse: bool,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if s.sse_ask_reply.take().is_some() {
+            let out_status = if (200..300).contains(&status) {
+                status
+            } else {
+                502
+            };
+            return s.direct(out, out_status, &[]);
+        }
         let revision = s.member_revision();
         self.settle_member(
             h,
@@ -6370,5 +7114,130 @@ mod attempt_head_tests {
                 .unwrap();
             assert_eq!(read_head(records.as_bytes(), clock).2, seconds);
         }
+    }
+
+    #[test]
+    fn sse_ask_reply_request_uses_member_path_not_full_url() {
+        let pending = crate::sessions::PendingSseAsk {
+            member: String::from("test"),
+            session: Some(String::from("up-ses-1")),
+            revision: crate::revision::Revision::R2025_06_18,
+            up_id: Raw::of(&busbar_plugin_sdk::json::json!(7)),
+        };
+        let mut out = Reply::new();
+        write_sse_ask_reply_request(
+            String::from("https://upstream.invalid/mcp"),
+            &pending,
+            br#"{"id":7,"jsonrpc":"2.0","result":{}}"#,
+            &mut out,
+        )
+        .unwrap();
+        let path = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == generic::H_PATH)
+            .expect("H_PATH");
+        assert_eq!(path.text().unwrap(), "/mcp");
+    }
+
+    #[test]
+    fn demux_list_changed_broadcasts_on_shared_key_and_preserves_resight() {
+        for (method, expected_flags) in [
+            (
+                "notifications/tools/list_changed",
+                plane::DX_RESIGHT | plane::DX_BROADCAST,
+            ),
+            ("notifications/prompts/list_changed", plane::DX_BROADCAST),
+            ("notifications/resources/list_changed", plane::DX_BROADCAST),
+        ] {
+            let mut out = Reply::new();
+            assert!(demux_list_changed(method, &mut out).unwrap());
+            let mut recs = Records::new(out.as_bytes()).flatten();
+            let rec = recs.next().expect("DEMUX");
+            assert_eq!(rec.tag, tag::DEMUX);
+            let (head, tail) = rec.pod_tail::<DemuxRec>().unwrap();
+            assert_eq!(head.slot, 0);
+            assert_eq!(head.flags, expected_flags);
+            assert_eq!(tail, crate::held::LIST_CHANGED_SIGNAL_KEY.as_bytes());
+            assert!(recs.next().is_none());
+        }
+        let mut out = Reply::new();
+        assert!(!demux_list_changed("notifications/other", &mut out).unwrap());
+        assert!(out.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn watch_listen_emits_valid_ch_watch_sse_hold_channel() {
+        use busbar_plugin_sdk::records::FactTextRec;
+
+        let mut out = Reply::new();
+        wire::watch_listen(&mut out, 1, "test").unwrap();
+        let mut recs = Records::new(out.as_bytes()).flatten();
+        let rec = recs.next().expect("CHANNEL");
+        assert_eq!(rec.tag, tag::CHANNEL);
+        let (head, tail) = rec.pod_tail::<ChanRec>().unwrap();
+        assert_eq!(head.exchange, 1);
+        assert_eq!(head.carrier, plane::CARRIER_DEFAULT);
+        assert_eq!(head.flags, plane::CH_WATCH);
+        assert_eq!(head.framing, plane::CH_FRAME_SSE);
+        let mut nested = Records::new(tail).flatten();
+        let key = nested.next().expect("key");
+        assert_eq!(key.tag, generic::TEXT);
+        assert_eq!(key.text().unwrap(), "test");
+        let up = nested.next().expect("W_UPSTREAM");
+        assert_eq!(up.tag, generic::FACT_TEXT);
+        let (fact, name) = up.pod_tail::<FactTextRec>().unwrap();
+        assert_eq!(fact.key, plane::W_UPSTREAM);
+        assert_eq!(name, b"test");
+        let method = nested.next().expect("H_METHOD");
+        assert_eq!(method.tag, generic::H_METHOD);
+        assert_eq!(method.text().unwrap(), "POST");
+        let path = nested.next().expect("H_PATH");
+        assert_eq!(path.tag, generic::H_PATH);
+        assert_eq!(path.text().unwrap(), "/");
+        let body = nested.find(|r| r.tag == tag::UP_BODY).expect("UP_BODY");
+        let body_text = std::str::from_utf8(body.body).unwrap();
+        assert!(body_text.contains("subscriptions/listen"));
+    }
+
+    #[test]
+    fn member_refusal_joins_www_authenticate_and_skips_oversized() {
+        use busbar_plugin_sdk::records::FactTextRec;
+
+        let mut head = Reply::new();
+        head.put_pair(generic::PAIR, "content-type", b"application/json")
+            .unwrap();
+        head.put_pair(
+            generic::PAIR,
+            "WWW-Authenticate",
+            br#"Bearer resource_metadata="http://localhost:9/.well-known/prm/mcp""#,
+        )
+        .unwrap();
+        head.put_pair(
+            generic::PAIR,
+            "www-authenticate",
+            br#"Bearer scope="mcp:write""#,
+        )
+        .unwrap();
+        let mut out = Reply::new();
+        wire::member_refusal(&mut out, head.as_bytes()).unwrap();
+        let mut recs = Records::new(out.as_bytes()).flatten();
+        let rec = recs.next().expect("F_MEMBER_REFUSAL");
+        assert_eq!(rec.tag, generic::FACT_TEXT);
+        let (fact, text) = rec.pod_tail::<FactTextRec>().unwrap();
+        assert_eq!(fact.key, plane::F_MEMBER_REFUSAL);
+        assert_eq!(
+            text,
+            br#"Bearer resource_metadata="http://localhost:9/.well-known/prm/mcp", Bearer scope="mcp:write""#
+        );
+        assert!(recs.next().is_none());
+
+        let mut oversized = Reply::new();
+        let big = vec![b'a'; plane::MEMBER_REFUSAL_MAX + 1];
+        oversized
+            .put_pair(generic::PAIR, "www-authenticate", &big)
+            .unwrap();
+        let mut empty = Reply::new();
+        wire::member_refusal(&mut empty, oversized.as_bytes()).unwrap();
+        assert!(empty.as_bytes().is_empty());
     }
 }

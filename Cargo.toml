@@ -62,8 +62,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-# THE ONE busbar crate a plugin names: the plugin SDK, from the engine on the forge (heal renders this row by tag `sdk-v1.6.0-rc.2`).
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "d329b994962b962dee9b107020902841f4bbeaab", version = "=1.6.0-rc.2", features = ["json", "net", "codec", "config", "date"] }
+# THE ONE busbar crate a plugin names: the plugin SDK, from the engine on the forge (heal renders this row by tag `engine-green`).
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9de303219907311a6c8d74ba7381f19b1735ff37", version = "=1.6.0-rc.2", features = ["json", "net", "codec", "config", "date"] }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
 ring = "0.17"
@@ -72,6 +72,7 @@ httpdate = "1.0"
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.49", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
+stats_alloc = { version = "0.1.10", features = ["nightly"] }
 tracing = "0.1.44"
 url = "2"
 zeroize = "1"

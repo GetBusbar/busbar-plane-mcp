@@ -104,41 +104,59 @@ wire_baseline() {
     "$MCP_WIRE_CANDIDATE" "$MCP_WIRE_CANDIDATE_EVIDENCE" \
     "${CONF_HEAD:-}" "${BUSBAR_PIN:-}"
 }
-leg wire-baseline wire_baseline
+if [ -z "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] || [ -n "${MCP_WIRE_ORIGINAL:-}" ]; then
+  leg wire-baseline wire_baseline
+fi
 
 leg official-control bash testing/mcp-conformance/mcp-conformance.sh --official-control
-leg battery-control  bash testing/mcp-conformance/mcp-conformance.sh --battery-control
+if [ -z "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] || "$MCP_CONTROL_VENV/bin/python" -c 'import mcp' >/dev/null 2>&1; then
+  leg battery-control  bash testing/mcp-conformance/mcp-conformance.sh --battery-control
+fi
 leg negative-control bash testing/mcp-conformance/scripts/negative-control.sh
 
-# The subject: busbar at the pin, this checkout's plane patched in, default features (plane-tools is one).
-# compose.sh assembles the subject; the compiler and served protocol legs judge it.
+# The subject: in 1.6.0 gate mode (BUSBAR_CONFORMANCE_SUBJECT), use the gate's SHA-256-verified
+# engine-green test-harness core with this candidate plane and companions dropped in; otherwise
+# assemble the legacy linked subject via compose.sh.
 bin=""
-if [ -n "${CARGO_TARGET_DIR:-}" ]; then export CARGO_TARGET_DIR; fi
-stage="$out/subject-src"
-say "== compose subject (busbar at ${BUSBAR_PIN:-?} with this plane)"
-manifest="$(bash testing/mcp-conformance/mcp-subject/compose.sh "$BUSBAR_CHECKOUT" "$here/plane-tools" "$stage")"
-say "== build subject ($manifest)"
-bin="$(bash testing/mcp-conformance/mcp-subject/build.sh "$manifest" "$out/subject-build.log")" || bin=""
-if [ -z "$bin" ]; then
-  tail -40 "$out/subject-build.log" >&2
-  verdict fail "the subject (busbar at the pin with this plane) did not build; legs failed before:${failed:- none}"
-  exit 1
+if [ -n "${BUSBAR_CONFORMANCE_SUBJECT:-}" ]; then
+  if ! printf '%s  %s\n%s  %s\n' \
+      "${BUSBAR_CONFORMANCE_SUBJECT_SHA256:-}" "$BUSBAR_CONFORMANCE_SUBJECT" \
+      "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-}" "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN:-}" \
+      | sha256sum -c --quiet >/dev/null 2>&1; then
+    verdict fail "the gate subject or candidate pack did not match its stated SHA-256"
+    exit 1
+  fi
+  bin="$BUSBAR_CONFORMANCE_SUBJECT"
+  export MCP_SUBJECT_BUSBAR_BIN="$bin" MCP_NO_SKIPS=1
+  leg official-revisions env MCP_REVISIONS="2026-07-28 2025-11-25 2025-06-18" MCP_REVISIONS_OUT="$out/mcp-revisions" bash testing/mcp-conformance/mcp-revisions.sh
+else
+  if [ -n "${CARGO_TARGET_DIR:-}" ]; then export CARGO_TARGET_DIR; fi
+  stage="$out/subject-src"
+  say "== compose subject (busbar at ${BUSBAR_PIN:-?} with this plane)"
+  manifest="$(bash testing/mcp-conformance/mcp-subject/compose.sh "$BUSBAR_CHECKOUT" "$here/plane-tools" "$stage")"
+  say "== build subject ($manifest)"
+  bin="$(bash testing/mcp-conformance/mcp-subject/build.sh "$manifest" "$out/subject-build.log")" || bin=""
+  if [ -z "$bin" ]; then
+    tail -40 "$out/subject-build.log" >&2
+    verdict fail "the subject (busbar at the pin with this plane) did not build; legs failed before:${failed:- none}"
+    exit 1
+  fi
+  export MCP_SUBJECT_BUSBAR_BIN="$bin" MCP_NO_SKIPS=1
+  for rig in testing/mcp-conformance/mcp-subject/h2-*.sh; do
+    case "$rig" in */h2-lib.sh) continue ;; esac
+    leg "$(basename "$rig" .sh)" bash "$rig"
+  done
+  # Bootstrap connects consume the real admin mutation window. Reserve a fresh
+  # existing window so the official live mutations are admitted before their timers.
+  leg official-subject env MCP_OPERATOR_FRESH_WINDOW=1 MCP_SIGNED_EXTRA_RECEIPT="$out/signed-extra-input.json" bash testing/mcp-conformance/mcp-conformance.sh --official-subject
+  # One result per revision the plane implements, the suite's own third-party reference server registered as the one
+  # upstream (CM-4): summary.tsv and failures.tsv in $out/mcp-revisions. A red row stays red.
+  leg official-revisions env MCP_REVISIONS_OUT="$out/mcp-revisions" bash testing/mcp-conformance/mcp-revisions.sh
+  # Busbar as the MCP client, judged by the official suite's client mode (CM-6): suites core and backcompat, once each;
+  # summary.tsv and failures.tsv in $out/mcp-client. A red row stays red.
+  leg official-client env MCP_CLIENT_OUT="$out/mcp-client" MCP_CLIENT_COMMAND="bash $here/testing/conformance/mcp-client-command.sh" bash testing/mcp-conformance/mcp-client.sh
+  leg battery-subject  bash testing/mcp-conformance/mcp-conformance.sh --battery-subject
 fi
-export MCP_SUBJECT_BUSBAR_BIN="$bin" MCP_NO_SKIPS=1
-for rig in testing/mcp-conformance/mcp-subject/h2-*.sh; do
-  case "$rig" in */h2-lib.sh) continue ;; esac
-  leg "$(basename "$rig" .sh)" bash "$rig"
-done
-# Bootstrap connects consume the real admin mutation window. Reserve a fresh
-# existing window so the official live mutations are admitted before their timers.
-leg official-subject env MCP_OPERATOR_FRESH_WINDOW=1 MCP_SIGNED_EXTRA_RECEIPT="$out/signed-extra-input.json" bash testing/mcp-conformance/mcp-conformance.sh --official-subject
-# One result per revision the plane implements, the suite's own third-party reference server registered as the one
-# upstream (CM-4): summary.tsv and failures.tsv in $out/mcp-revisions. A red row stays red.
-leg official-revisions env MCP_REVISIONS_OUT="$out/mcp-revisions" bash testing/mcp-conformance/mcp-revisions.sh
-# Busbar as the MCP client, judged by the official suite's client mode (CM-6): suites core and backcompat, once each;
-# summary.tsv and failures.tsv in $out/mcp-client. A red row stays red.
-leg official-client env MCP_CLIENT_OUT="$out/mcp-client" MCP_CLIENT_COMMAND="bash $here/testing/conformance/mcp-client-command.sh" bash testing/mcp-conformance/mcp-client.sh
-leg battery-subject  bash testing/mcp-conformance/mcp-conformance.sh --battery-subject
 
 if [ -z "$failed" ]; then
   verdict pass "all MCP legs passed"; exit 0

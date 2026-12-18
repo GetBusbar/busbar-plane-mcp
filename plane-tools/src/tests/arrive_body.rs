@@ -6,6 +6,8 @@
 
 use super::*;
 
+const ID: &str = "0123456789abcdef0123456789abcdef";
+
 /// The path before: a tree parsed from the body, the arrival over it, the message written from it.
 fn oracle(
     session: Option<&str>,

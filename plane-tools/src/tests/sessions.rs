@@ -1021,3 +1021,52 @@ fn an_unsubscribe_swaps_the_last_uri_into_place() {
     assert!(subs.is_empty());
     assert_eq!(busbar_plugin_sdk::json::to_string(&subs).unwrap(), "[]");
 }
+
+#[test]
+fn session_log_level_populates_meta_unless_already_declared() {
+    let mut call =
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
+    with_session_log_level(&mut call, "warning");
+    assert_eq!(
+        call["params"]["_meta"][crate::codec::META_LOG_LEVEL],
+        json!("warning")
+    );
+
+    let mut declared = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "fs_read", "_meta": {"io.modelcontextprotocol/logLevel": "error"}}
+    });
+    with_session_log_level(&mut declared, "debug");
+    assert_eq!(
+        declared["params"]["_meta"][crate::codec::META_LOG_LEVEL],
+        json!("error")
+    );
+}
+
+#[test]
+fn step_routes_busbar_ask_reply_and_round_trips_pending_sse_ask() {
+    let reply = Raw::of(&json!({
+        "jsonrpc": "2.0",
+        "id": "busbar-ask-0123456789abcdef0123456789abcdef",
+        "result": {"action": "accept", "content": {"name": "Alice"}}
+    }));
+    let Step::AskReply { id, body } = step(Some(&reply), false, Revision::R2025_06_18) else {
+        panic!("expected Step::AskReply");
+    };
+    assert_eq!(id, "0123456789abcdef0123456789abcdef");
+    assert_eq!(body.text_at("/result/action").as_deref(), Some("accept"));
+
+    let pending = PendingSseAsk {
+        member: String::from("test"),
+        session: Some(String::from("up-ses-1")),
+        revision: Revision::R2025_06_18,
+        up_id: Raw::of(&json!(7)),
+    };
+    let encoded = pending.encode();
+    let decoded = PendingSseAsk::decode(&encoded).expect("decode");
+    assert_eq!(decoded, pending);
+    assert!(AskReplyKey("ses1", &id).names(format!("sse_ask/ses1/{id}").as_bytes()));
+    assert!(!AskReplyKey("ses2", &id).names(format!("sse_ask/ses1/{id}").as_bytes()));
+}

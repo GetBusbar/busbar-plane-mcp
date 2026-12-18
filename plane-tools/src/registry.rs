@@ -123,6 +123,16 @@ pub fn write_request(
     render_request(revision, request, request.id.map(|id| id.json()), id, out)
 }
 
+/// Write a request's operation facts in the destination revision under an explicit JSON-RPC `id`.
+pub(crate) fn write_request_id(
+    revision: Revision,
+    request: &crate::ir::Request<'_>,
+    id: Json<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    render_request(revision, request, Some(id), None, out)
+}
+
 /// Write a locally originated JSON-RPC message. The facade supplies the correlation value
 /// as already-written JSON, including the historical byte contract for caller-supplied ids.
 pub(crate) fn originate(

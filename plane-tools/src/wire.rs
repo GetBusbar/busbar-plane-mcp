@@ -514,6 +514,96 @@ pub(crate) fn delete_shared_at(
     Ok(())
 }
 
+/// CHANNEL(CH_WATCH): attach a held HTTP `subscriptions/listen` SSE stream to `member`.
+///
+/// Core dials `member` using its configured URL/prefix/TLS/credentials and feeds every SSE
+/// message to `demux` under channel key `member`.
+pub(crate) fn watch_listen(out: &mut impl Writer, exchange: u32, member: &str) -> Result<(), Fail> {
+    const UPSTREAM_LISTEN_BODY: &[u8] = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"_meta":{"#,
+        r#""io.modelcontextprotocol/protocolVersion":"2026-07-28","#,
+        r#""io.modelcontextprotocol/clientCapabilities":{}},"notifications":{"#,
+        r#""toolsListChanged":true,"promptsListChanged":true,"resourcesListChanged":true}}}"#,
+    )
+    .as_bytes();
+    let mut tail = Reply::new();
+    tail.put_text(generic::TEXT, member)?;
+    tail.put_fact_text(plane::W_UPSTREAM, member)?;
+    tail.put_text(generic::H_METHOD, "POST")?;
+    tail.put_text(generic::H_PATH, "/")?;
+    tail.put_pair(generic::PAIR, "content-type", b"application/json")?;
+    tail.put_pair(
+        generic::PAIR,
+        "accept",
+        b"application/json, text/event-stream",
+    )?;
+    tail.put_pair(generic::PAIR, "mcp-protocol-version", b"2026-07-28")?;
+    tail.put_pair(generic::PAIR, "mcp-method", b"subscriptions/listen")?;
+    tail.put(tag::UP_BODY, UPSTREAM_LISTEN_BODY)?;
+    out.put_pod_tail(
+        tag::CHANNEL,
+        &plane::ChanRec {
+            exchange,
+            carrier: plane::CARRIER_DEFAULT,
+            flags: plane::CH_WATCH,
+            framing: plane::CH_FRAME_SSE,
+        },
+        tail.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Emit `F_MEMBER_REFUSAL` (plane revision 4) from an upstream HTTP head's `WWW-Authenticate`
+/// header(s), comma-joined per RFC 9110. A missing, empty, non-UTF-8, or oversized challenge is
+/// omitted.
+pub(crate) fn member_refusal(out: &mut impl Writer, head: &[u8]) -> Result<(), Fail> {
+    let mut joined = [0u8; plane::MEMBER_REFUSAL_MAX];
+    let mut len = 0usize;
+    for rec in busbar_plugin_sdk::records::Records::new(head).flatten() {
+        if rec.tag != generic::PAIR {
+            continue;
+        }
+        let Ok((name, value)) = rec.pair() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("www-authenticate") {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(value) else {
+            continue;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let sep = if len > 0 { 2 } else { 0 };
+        let Some(with_sep) = len.checked_add(sep) else {
+            return Ok(());
+        };
+        let Some(next) = with_sep.checked_add(text.len()) else {
+            return Ok(());
+        };
+        if next > joined.len() {
+            return Ok(());
+        }
+        if sep > 0 {
+            joined[len] = b',';
+            joined[len + 1] = b' ';
+            len += 2;
+        }
+        joined[len..next].copy_from_slice(text.as_bytes());
+        len = next;
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    let Ok(challenge) = std::str::from_utf8(&joined[..len]) else {
+        return Ok(());
+    };
+    out.put_fact_text(plane::F_MEMBER_REFUSAL, challenge)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use busbar_plugin_sdk::records::{Records, Reply};

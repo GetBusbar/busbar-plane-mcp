@@ -161,6 +161,12 @@ impl std::ops::Deref for SessionId {
     }
 }
 
+impl PartialEq<&str> for SessionId {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
 impl std::fmt::Display for SessionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
@@ -197,6 +203,119 @@ pub(crate) fn with_session_caps(message: &mut Value, caps: &crate::raw::Raw) {
     if let Some(meta) = meta.as_object_mut() {
         meta.entry(crate::codec::META_CLIENT_CAPABILITIES)
             .or_insert_with(|| crate::codec::wire_json::parse(caps.as_bytes()).unwrap_or_default());
+    }
+}
+
+/// Inject the session's `logging/setLevel` threshold into a raised request's `_meta` unless the
+/// request already declared its own `io.modelcontextprotocol/logLevel`.
+pub(crate) fn with_session_log_level(message: &mut Value, level: &str) {
+    let Some(object) = message.as_object_mut() else {
+        return;
+    };
+    if !object.contains_key(&"method") {
+        return;
+    }
+    let params = object.entry("params").or_insert_with(Value::new_object);
+    let Some(params) = params.as_object_mut() else {
+        return;
+    };
+    let meta = params.entry("_meta").or_insert_with(Value::new_object);
+    if let Some(meta) = meta.as_object_mut() {
+        meta.entry(crate::codec::META_LOG_LEVEL)
+            .or_insert_with(|| Value::from(level));
+    }
+}
+
+/// Prefix minted on JSON-RPC request IDs for HTTP-session server asks relayed over SSE.
+pub(crate) const ASK_REPLY_PREFIX: &str = "busbar-ask-";
+
+/// Caller-scoped store key holding one pending SSE server ask (`sse_ask/<session>/<relay_id>`).
+pub(crate) struct AskReplyKey<'a>(pub &'a str, pub &'a str);
+
+impl AskReplyKey<'_> {
+    pub(crate) fn names(&self, key: &[u8]) -> bool {
+        let Some(rest) = key.strip_prefix(b"sse_ask/") else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(self.0.as_bytes()) else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(b"/") else {
+            return false;
+        };
+        rest == self.1.as_bytes()
+    }
+}
+
+impl std::fmt::Display for AskReplyKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sse_ask/{}/{}", self.0, self.1)
+    }
+}
+
+/// Upstream correlation record for one HTTP-session server ask relayed over SSE.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingSseAsk {
+    pub member: String,
+    pub session: Option<String>,
+    pub revision: Revision,
+    pub up_id: crate::raw::Raw,
+}
+
+#[derive(serde::Serialize)]
+struct PendingSseAskWire<'a> {
+    member: &'a str,
+    session: Option<&'a str>,
+    revision: &'a str,
+    up_id: &'a crate::raw::Raw,
+}
+
+#[derive(serde::Deserialize)]
+struct PendingSseAskWireOwned {
+    member: String,
+    session: Option<String>,
+    revision: String,
+    up_id: crate::raw::Raw,
+}
+
+impl PendingSseAsk {
+    #[cfg(test)]
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let wire = PendingSseAskWire {
+            member: &self.member,
+            session: self.session.as_deref(),
+            revision: self.revision.wire(),
+            up_id: &self.up_id,
+        };
+        crate::raw::Raw::of(&wire).into_bytes()
+    }
+
+    pub(crate) fn encode_borrowed_into(
+        member: &str,
+        session: Option<&str>,
+        revision: Revision,
+        up_id: &crate::raw::Raw,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let wire = PendingSseAskWire {
+            member,
+            session,
+            revision: revision.wire(),
+            up_id,
+        };
+        out.clear();
+        busbar_plugin_sdk::json::to_writer(out, &wire).is_ok()
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let wire: PendingSseAskWireOwned = busbar_plugin_sdk::json::parse(bytes).ok()?;
+        let revision = Revision::parse(&wire.revision)?;
+        Some(Self {
+            member: wire.member,
+            session: wire.session,
+            revision,
+            up_id: wire.up_id,
+        })
     }
 }
 
@@ -816,6 +935,13 @@ pub(crate) enum Step {
         /// The request's `params`.
         params: Option<Value>,
     },
+    /// A client's JSON-RPC response answering a pending HTTP-session SSE server ask.
+    AskReply {
+        /// The relay suffix after [`ASK_REPLY_PREFIX`].
+        id: SessionId,
+        /// The JSON-RPC response body, as received.
+        body: Raw,
+    },
     /// Refused: the session revisions do not define it, or it is malformed.
     Refuse(Refusal),
 }
@@ -847,7 +973,19 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
     let written = Raw::of(&value);
     if value.get("method").is_none() {
         return match crate::tool_arrival::response(&written, revision) {
-            Ok(()) => Step::Accepted,
+            Ok(()) => {
+                if !legacy {
+                    if let Some(id) = value
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.strip_prefix(ASK_REPLY_PREFIX))
+                        .and_then(SessionId::new)
+                    {
+                        return Step::AskReply { id, body: written };
+                    }
+                }
+                Step::Accepted
+            }
             Err(refusal) => Step::Refuse(refusal),
         };
     }

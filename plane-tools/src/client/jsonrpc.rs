@@ -222,6 +222,15 @@ fn request_body(
     advertise: AdvertisedCaps,
     id: &Raw,
 ) -> Result<Vec<u8>, ir::Error> {
+    request_body_with_log(operation, advertise, id, None)
+}
+
+fn request_body_with_log(
+    operation: Operation<'_>,
+    advertise: AdvertisedCaps,
+    id: &Raw,
+    log_level: Option<ir::Severity>,
+) -> Result<Vec<u8>, ir::Error> {
     let declared = |on: bool| on.then_some(Declared {});
     let caps = Raw::of(&Capabilities {
         elicitation: declared(advertise.elicitation),
@@ -235,7 +244,7 @@ fn request_body(
             Json::read(caps.as_bytes()).map_err(|_| ir::Error("clientCapabilities"))?,
         ),
         client: None,
-        log_level: None,
+        log_level,
         progress: progress
             .as_ref()
             .map(|token| Json::read(token.as_bytes()))
@@ -277,7 +286,17 @@ pub struct ToolsCall<'a> {
 
 /// Build the `tools/call` of `call` into `out`. A call whose complete stdio identity may be a
 /// JSON-RPC string instead of a legacy number.
+#[cfg(test)]
 pub fn tools_call_id(out: &mut OutboundRequest, call: &ToolsCall<'_>) -> Result<(), ir::Error> {
+    tools_call_id_with_log(out, call, None)
+}
+
+/// Build the `tools/call` of `call` into `out`, forwarding an optional minimum log threshold.
+pub fn tools_call_id_with_log(
+    out: &mut OutboundRequest,
+    call: &ToolsCall<'_>,
+    log_level: Option<ir::Severity>,
+) -> Result<(), ir::Error> {
     let name = call.key.tool();
     let held = call
         .continuation
@@ -307,7 +326,12 @@ pub fn tools_call_id(out: &mut OutboundRequest, call: &ToolsCall<'_>) -> Result<
         task: None,
         extensions: Vec::new(),
     };
-    let body = request_body(Operation::CallTool(params), call.advertise, call.request_id)?;
+    let body = request_body_with_log(
+        Operation::CallTool(params),
+        call.advertise,
+        call.request_id,
+        log_level,
+    )?;
     envelope(
         out,
         call.url,

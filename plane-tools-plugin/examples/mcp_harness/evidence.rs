@@ -21,7 +21,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 pub const STATUSES: [&str; 5] = ["SUCCESS", "FAILURE", "WARNING", "SKIPPED", "INFO"];
 const SUCCESS: usize = 0;
@@ -310,7 +310,7 @@ fn truthy(value: &Value) -> bool {
     if let Some(members) = value.as_object() {
         return !members.is_empty();
     }
-    busbar_contract::json::to_string(value)
+    busbar_plugin_sdk::json::to_string(value)
         .ok()
         .and_then(|text| text.parse::<f64>().ok())
         .is_none_or(|number| number != 0.0)
@@ -323,7 +323,7 @@ fn text_of(value: &Value) -> String {
     if value.as_bool() == Some(true) {
         return String::from("True");
     }
-    busbar_contract::json::to_string(value).unwrap_or_default()
+    busbar_plugin_sdk::json::to_string(value).unwrap_or_default()
 }
 
 fn repr(value: Option<&Value>) -> String {
@@ -348,7 +348,7 @@ fn scenario_checks(
     rows: bool,
 ) -> Result<([u64; 5], Vec<String>), String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let checks = busbar_contract::json::parse_value(&bytes).map_err(|e| e.to_string())?;
+    let checks = busbar_plugin_sdk::json::parse_value(&bytes).map_err(|e| e.to_string())?;
     let list = checks
         .as_array()
         .filter(|list| !list.is_empty())

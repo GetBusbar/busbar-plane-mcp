@@ -729,6 +729,9 @@
         },
         "apps": {
           "$ref": "#/$defs/apps"
+        },
+        "match_caller_session": {
+          "type": "boolean"
         }
       },
       "required": [

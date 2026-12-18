@@ -2466,3 +2466,91 @@ fn stateless_admission_refuses_session_task_control_before_asking() {
     assert!(refusal.message.contains("params.task"));
     assert!(!asked);
 }
+
+#[test]
+fn upstream_missing_client_capability_is_relayed_as_400_minus_32021() {
+    let (status, body, line) = answer_of(settle_far(
+        r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32021,"message":"Cannot request input","data":{"missing":["sampling"]}}}"#,
+    ));
+    assert_eq!(status, 400);
+    assert_eq!(
+        body["error"]["code"],
+        json!(crate::codec::CODE_MISSING_CLIENT_CAPABILITY)
+    );
+    assert_eq!(body["error"]["message"], json!("Cannot request input"));
+    assert_eq!(body["error"]["data"], json!({"missing": ["sampling"]}));
+    assert_eq!(line.outcome, "dispatched");
+}
+
+#[test]
+fn log_notifications_are_relayed_when_log_level_is_set() {
+    let def = section().servers.get("fs").expect("fs").clone();
+    let call = outbound_with_log(
+        &admitted(),
+        "fs",
+        &def,
+        "https://mcp.example/mcp",
+        0,
+        None,
+        Some(crate::ir::Severity::Info),
+    )
+    .expect("outbound call");
+    let sent: Value = busbar_plugin_sdk::json::parse(&call.body).expect("json");
+    assert_eq!(
+        sent["params"]["_meta"][crate::codec::META_LOG_LEVEL],
+        json!("info")
+    );
+
+    let mut relay = ProgressRelay::default();
+    relay.sent(
+        &call.body,
+        Revision::R2026_07_28,
+        Some(Revision::R2025_06_18),
+    );
+    let info_msg = br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"hello"}}"#;
+    let debug_msg = br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"debug","data":"noise"}}"#;
+    assert!(relay
+        .stream_frame(
+            debug_msg,
+            None,
+            Some(crate::ir::Severity::Info),
+            ProgressTo::Stream
+        )
+        .is_none());
+    let relayed = relay
+        .stream_frame(
+            info_msg,
+            None,
+            Some(crate::ir::Severity::Info),
+            ProgressTo::Stream,
+        )
+        .expect("info log notification relayed");
+    let text = std::str::from_utf8(relayed).expect("utf8");
+    assert!(text.starts_with("event: message\ndata: "));
+    assert!(text.contains("\"notifications/message\""));
+}
+
+#[test]
+fn match_caller_session_parses_and_defaults_false() {
+    assert!(!crate::tools_config::server_match_caller_session(
+        section().servers.get("fs").expect("fs")
+    ));
+    let json = br#"{"test":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"},"match_caller_session":true,"tools_allow":{}}}"#;
+    let parsed = crate::statement::test_support::read_tools_section(json).expect("reads");
+    assert!(crate::tools_config::server_match_caller_session(
+        parsed.servers.get("test").expect("test")
+    ));
+}
+
+#[test]
+fn sse_resume_meta_parses_last_event_id_and_retry_ms() {
+    let meta = crate::call::sse_resume_meta(
+        b"id: event-1\nretry: 500\ndata: \n\nid: event-2\nretry: not-a-number\ndata: \n\n",
+    );
+    assert_eq!(meta.last_event_id, Some("event-2"));
+    assert_eq!(meta.retry_ms, Some(500));
+
+    let nul = crate::call::sse_resume_meta(b"id: bad\0id\nretry: 250\ndata: \n\n");
+    assert_eq!(nul.last_event_id, None);
+    assert_eq!(nul.retry_ms, Some(250));
+}

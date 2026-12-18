@@ -34,6 +34,27 @@ subject_write_header() {
 # about a provider.
 {}
 YAML
+  local plugins_block=""
+  if [ -n "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN:-}" ]; then
+    local pd="$dir/plugins" pf sum
+    mkdir -p "$pd"
+    cp "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN" "$pd/"
+    for pf in "${BUSBAR_CONFORMANCE_PLUGINS_DIR:?gate names a subject plugin without companion packs}"/*.tar.gz; do
+      [ -f "$pf" ] && cp "$pf" "$pd/"
+    done
+    plugins_block="plugins:
+  enabled: true
+  dir: \"$pd\"
+  fetch:"
+    for pf in "$pd"/*.tar.gz; do
+      sum=$(sha256sum "$pf" | cut -c1-64)
+      plugins_block="$plugins_block
+    - { url: \"https://conformance.forge.example/plugins/${pf##*/}\", sha256: \"$sum\" }"
+    done
+    plugins_block="$plugins_block
+secrets:
+  file: { module: file }"
+  fi
   cat > "$dir/config.yaml" <<YAML
 config_version: 1
 # The address clients reach this deployment at (the suite-facing listener): the same origin as the
@@ -43,11 +64,14 @@ listen: "127.0.0.1:$data_port"
 listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance subject; the official MCP suite speaks plain HTTP" }
 admin_listen: "127.0.0.1:$admin_port"
 admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance subject; the harness is the operator" }
-# A config names its store (Q-STORE = (B), THE DESIGN §4): the compiled-in RAM store.
+${SUBJECT_OUTBOUND_BLOCK:+$SUBJECT_OUTBOUND_BLOCK
+}${plugins_block:+$plugins_block
+}# A config names its store (Q-STORE = (B), THE DESIGN §4): the compiled-in RAM store.
 store: { module: memory }
 identity-providers:
   admin-tokens: { module: admin-tokens, settings: { sha256: "$SUBJECT_ADMIN_SHA256" } }
-auth:
+${SUBJECT_OAUTH_PROVIDER_BLOCK:+$SUBJECT_OAUTH_PROVIDER_BLOCK
+}auth:
   chain: [keys]
   admin_auth: [admin-tokens]
   signing_key: { file: $dir/signing.key }
@@ -126,7 +150,14 @@ subject_write_trust() {
     while read -r server tool; do
       digest="$(dg "$server" "$tool")"
       [ -n "$digest" ] || { missing="$missing $server/$tool"; continue; }
-      if [ "$server" != "$last" ]; then printf '    %s:\n      items:\n' "$server"; last="$server"; fi
+      if [ "$server" != "$last" ]; then
+        printf '    %s:\n' "$server"
+        if [ "$server" = "test" ] && [ -n "${SUBJECT_TRUST_ROOT_YAML:-}" ]; then
+          printf '      %s\n' "$SUBJECT_TRUST_ROOT_YAML"
+        fi
+        printf '      items:\n'
+        last="$server"
+      fi
       printf '        "%s": "%s"\n' "$tool" "$digest"
     done <<<"$pairs"
   } >> "$dir/config.yaml"

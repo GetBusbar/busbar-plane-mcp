@@ -154,6 +154,43 @@ pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
 
 /// The `initialize` request (id [`INITIALIZE_ID`]), sent to `url` with the credential `template`
 /// carries. `client_version` is the caller's own version string.
+fn advertised_capabilities(capabilities: Option<&[u8]>, buf: &mut Vec<u8>) {
+    let profile = crate::apps::Profile::parse(capabilities).unwrap_or_default();
+    let extensions = profile.extensions();
+    let caps_doc = capabilities.and_then(|raw| crate::ir::Json::read(raw).ok());
+    buf.clear();
+    buf.push(b'{');
+    let mut first = true;
+    for key in ["elicitation", "roots", "sampling"] {
+        if let Some(val) = caps_doc
+            .and_then(|doc| doc.member(key))
+            .filter(|val| val.bytes() != b"null")
+        {
+            if !first {
+                buf.push(b',');
+            }
+            first = false;
+            buf.push(b'"');
+            buf.extend_from_slice(key.as_bytes());
+            buf.extend_from_slice(b"\":");
+            buf.extend_from_slice(val.bytes());
+        }
+    }
+    if let Some(ext) = extensions {
+        if !first {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(b"\"extensions\":");
+        buf.extend_from_slice(ext.as_bytes());
+    }
+    buf.push(b'}');
+    if crate::ir::Json::read(buf).is_err() {
+        buf.clear();
+        buf.extend_from_slice(profile.capabilities().as_bytes());
+    }
+}
+
+#[cfg(test)]
 pub fn initialize_request(
     out: &mut OutboundRequest,
     template: &impl Template,
@@ -184,6 +221,57 @@ pub fn initialize_request(
     )?;
     session_envelope(out, template, url, body, None, None);
     Ok(())
+}
+
+pub(crate) fn initialize_session_request(
+    out: &mut OutboundRequest,
+    template: &impl Template,
+    url: &str,
+    asked: Revision,
+    client_version: &str,
+) -> Result<(), crate::ir::Error> {
+    let body = template.body();
+    let capabilities = valid(body)
+        .then(|| {
+            at(
+                body,
+                "/params/_meta/io.modelcontextprotocol~1clientCapabilities",
+            )
+        })
+        .flatten()
+        .map(|span| span.of(body));
+    advertised_capabilities(capabilities, &mut out.body);
+    let body = {
+        let capabilities =
+            crate::ir::Json::read(&out.body).map_err(|_| crate::ir::Error("capabilities"))?;
+        crate::registry::initialize(
+            asked,
+            Raw::of(&INITIALIZE_ID).as_bytes(),
+            capabilities,
+            client_version,
+        )?
+    };
+    out.body.clear();
+    session_envelope(out, template, url, body, None, None);
+    Ok(())
+}
+
+pub(crate) fn logging_set_level_request(
+    out: &mut OutboundRequest,
+    template: &impl Template,
+    url: &str,
+    revision: Revision,
+    session: Option<&str>,
+    level: crate::ir::Severity,
+) {
+    out.body.clear();
+    out.body.extend_from_slice(
+        br#"{"jsonrpc":"2.0","id":"busbar-log-0","method":"logging/setLevel","params":{"level":""#,
+    );
+    out.body.extend_from_slice(level.wire().as_bytes());
+    out.body.extend_from_slice(br#""}}"#);
+    let body = std::mem::take(&mut out.body);
+    session_envelope(out, template, url, body, Some(revision), session);
 }
 
 /// `notifications/initialized`, completing the opening of `revision`'s session.
@@ -227,7 +315,12 @@ pub fn lower_request(
     id: Option<u64>,
 ) -> Result<(), crate::ir::Error> {
     let body = match crate::registry::read_request(Revision::R2026_07_28, req.body()) {
-        Ok(request) => {
+        Ok(mut request) => {
+            if revision.has_sessions() {
+                if let Some(crate::ir::Metadata::Fields(meta)) = &mut request.metadata {
+                    meta.log_level = None;
+                }
+            }
             let mut bytes = Vec::new();
             crate::registry::write_request(revision, &request, id, &mut bytes)?;
             raw_of(&bytes).ok_or(crate::ir::Error("request"))?
