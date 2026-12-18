@@ -2093,14 +2093,13 @@ impl Plane for Mcp {
                 }
             }
             (Some("notifications/tools/list_changed"), None) => {
-                out.put_pod(
-                    tag::DEMUX,
-                    &DemuxRec {
-                        slot: 0,
-                        flags: plane::DX_RESIGHT,
-                        _r: 0,
-                    },
-                )?;
+                demux_list_changed("notifications/tools/list_changed", out)?;
+            }
+            (Some("notifications/prompts/list_changed"), None) => {
+                demux_list_changed("notifications/prompts/list_changed", out)?;
+            }
+            (Some("notifications/resources/list_changed"), None) => {
+                demux_list_changed("notifications/resources/list_changed", out)?;
             }
             // A reply: its id is `<slot>.<n>`, the slot core numbered this attachment with.
             (None, Some(id)) => {
@@ -2124,6 +2123,28 @@ impl Plane for Mcp {
         }
         Ok(())
     }
+}
+
+/// Route an upstream `*/list_changed` notification to `LIST_CHANGED_SIGNAL_KEY` (preserving
+/// `DX_RESIGHT` on `tools/list_changed`), returning `true` if `method` was handled.
+pub(crate) fn demux_list_changed(method: &str, out: &mut impl Writer) -> Result<bool, Fail> {
+    let flags = match method {
+        "notifications/tools/list_changed" => plane::DX_RESIGHT | plane::DX_BROADCAST,
+        "notifications/prompts/list_changed" | "notifications/resources/list_changed" => {
+            plane::DX_BROADCAST
+        }
+        _ => return Ok(false),
+    };
+    out.put_pod_tail(
+        tag::DEMUX,
+        &DemuxRec {
+            slot: 0,
+            flags,
+            _r: 0,
+        },
+        crate::held::LIST_CHANGED_SIGNAL_KEY.as_bytes(),
+    )?;
+    Ok(true)
 }
 
 fn is_notification(message: &Raw) -> bool {

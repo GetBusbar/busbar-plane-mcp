@@ -14,6 +14,11 @@ pub(crate) fn signal_key(server: &str, uri: &str) -> String {
     crate::cold::fmt(format_args!("{server}\n{uri}"))
 }
 
+/// The shared signal key `demux` broadcasts upstream `*/list_changed` notifications under.
+/// Begins with NUL and carries no newline, so it cannot alias a `<server>\n<uri>` resource key
+/// or a hex session ID.
+pub(crate) const LIST_CHANGED_SIGNAL_KEY: &str = "\0mcp-list-changed";
+
 pub(crate) const REPLAY_MAX: usize = 64;
 pub(crate) const REPLAY_TTL_S: u64 = 300;
 const MAX_SIGNAL_KEY: usize = 128;

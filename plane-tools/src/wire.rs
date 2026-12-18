@@ -514,6 +514,45 @@ pub(crate) fn delete_shared_at(
     Ok(())
 }
 
+/// CHANNEL(CH_WATCH): attach a held HTTP `subscriptions/listen` SSE stream to `member`.
+///
+/// Core dials `member` using its configured URL/prefix/TLS/credentials and feeds every SSE
+/// message to `demux` under channel key `member`.
+pub(crate) fn watch_listen(out: &mut impl Writer, exchange: u32, member: &str) -> Result<(), Fail> {
+    const UPSTREAM_LISTEN_BODY: &[u8] = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"_meta":{"#,
+        r#""io.modelcontextprotocol/protocolVersion":"2026-07-28","#,
+        r#""io.modelcontextprotocol/clientCapabilities":{}},"notifications":{"#,
+        r#""toolsListChanged":true,"promptsListChanged":true,"resourcesListChanged":true}}}"#,
+    )
+    .as_bytes();
+    let mut tail = Reply::new();
+    tail.put_text(generic::TEXT, member)?;
+    tail.put_fact_text(plane::W_UPSTREAM, member)?;
+    tail.put_text(generic::H_METHOD, "POST")?;
+    tail.put_text(generic::H_PATH, "/")?;
+    tail.put_pair(generic::PAIR, "content-type", b"application/json")?;
+    tail.put_pair(
+        generic::PAIR,
+        "accept",
+        b"application/json, text/event-stream",
+    )?;
+    tail.put_pair(generic::PAIR, "mcp-protocol-version", b"2026-07-28")?;
+    tail.put_pair(generic::PAIR, "mcp-method", b"subscriptions/listen")?;
+    tail.put(tag::UP_BODY, UPSTREAM_LISTEN_BODY)?;
+    out.put_pod_tail(
+        tag::CHANNEL,
+        &plane::ChanRec {
+            exchange,
+            carrier: plane::CARRIER_DEFAULT,
+            flags: plane::CH_WATCH,
+            framing: plane::CH_FRAME_SSE,
+        },
+        tail.as_bytes(),
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use busbar_plugin_sdk::records::{Records, Reply};

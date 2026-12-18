@@ -233,6 +233,9 @@ pub struct Listen {
     accepted: Filter,
     /// Whether any list-changed category was accepted (read once, at open).
     watches_lists: bool,
+    /// Upstream `*/list_changed` announcements (`[tools, prompts, resources]`) heard since the
+    /// last step.
+    pending_list_changes: [bool; 3],
     phase: Phase,
     opened_ns: u64,
     last_write_ns: u64,
@@ -307,6 +310,30 @@ impl Listen {
         self.watches_lists && self.accepted.lists[0]
     }
 
+    /// Whether this subscription accepted list-changed category `slot`
+    /// (`0` = tools, `1` = prompts, `2` = resources).
+    pub(crate) fn watches_list(&self, slot: usize) -> bool {
+        self.watches_lists && self.accepted.lists.get(slot).copied().unwrap_or(false)
+    }
+
+    /// Whether this subscription accepted any list-changed category.
+    pub(crate) fn watches_any_list(&self) -> bool {
+        self.watches_lists
+    }
+
+    /// Record an upstream `*/list_changed` announcement (`0` = tools, `1` = prompts,
+    /// `2` = resources) to be emitted on the next step if this subscription watches that category.
+    pub fn hear_list_changed(&mut self, slot: usize) {
+        if self.watches_list(slot) {
+            self.pending_list_changes[slot] = true;
+        }
+    }
+
+    /// Whether any upstream `*/list_changed` announcement is waiting for the next step.
+    pub(crate) fn has_pending_list_changes(&self) -> bool {
+        self.pending_list_changes.iter().any(|on| *on)
+    }
+
     /// Whether this subscription accepted this resource URI.
     pub(crate) fn watches_resource(&self, uri: &str) -> bool {
         self.accepted
@@ -366,6 +393,7 @@ impl Listen {
             frames: Vec::new(),
             accepted,
             watches_lists,
+            pending_list_changes: [false; 3],
             phase: Phase::Acknowledge,
             opened_ns: now_ns,
             last_write_ns: now_ns,
@@ -512,6 +540,10 @@ impl Listen {
                         *slot = fresh[i] != seen[i] && self.accepted.lists[i];
                     }
                     *seen = fresh;
+                }
+                let pending = std::mem::take(&mut self.pending_list_changes);
+                for (i, slot) in changed.iter_mut().enumerate() {
+                    *slot |= pending[i] && self.accepted.lists[i];
                 }
                 for (on, (_, method)) in changed.into_iter().zip(KINDS) {
                     if on {

@@ -34,6 +34,7 @@ use crate::session::{wait, Call};
 use crate::stream_quota::Slot;
 use crate::subscribe::{Listen, Standing, Step, MAX_LIFETIME_NS};
 use crate::tool_arrival::{Disposition, Refusal};
+use crate::tools_config::ServerTransport;
 use crate::wire;
 use crate::Mcp;
 
@@ -175,10 +176,28 @@ impl Mcp {
             .filter(|key| (1..=128).contains(&key.len()))
             .peekable();
         if keys.peek().is_none() {
-            wire::detach(out, ttl_s, "")?;
+            let key = if listen.watches_any_list() {
+                crate::held::LIST_CHANGED_SIGNAL_KEY
+            } else {
+                ""
+            };
+            wire::detach(out, ttl_s, key)?;
         }
         for key in keys {
             wire::detach(out, ttl_s, &key)?;
+        }
+        if listen.watches_any_list() {
+            let mut exchange = 1u32;
+            for (server, def) in &self.section.servers {
+                if def.transport.is_some_and(ServerTransport::spawns_child) {
+                    continue;
+                }
+                if !admit(crate::statement::SCOPE, server) {
+                    continue;
+                }
+                wire::watch_listen(out, exchange, server)?;
+                exchange = exchange.saturating_add(1);
+            }
         }
         wire::wake_at(out, now.saturating_add(POLL_NS))?;
         s.listen = Some(ListenCall {
@@ -208,27 +227,41 @@ impl Mcp {
             return wire::finish(out);
         }
         if flags & plane::P_SIGNAL != 0 && flags & plane::P_TEXT != 0 {
-            let uri = crate::codec::wire_json::read_raw(bytes, "/params/uri")
+            let method = crate::codec::wire_json::read_raw(bytes, "/method")
                 .and_then(crate::checks::text_of);
-            if let Some((uri, server)) = uri.and_then(|u| {
-                let server = l.servers.get(&*u)?;
-                Some((u, server))
-            }) {
-                let heard = (crate::cold::text(server), crate::cold::text(&uri));
-                if l.updates.len() >= MAX_HELD_UPDATES {
-                    l.updates.rotate_left(1);
-                    if let Some(oldest) = l.updates.last_mut() {
-                        *oldest = heard;
+            match method.as_deref() {
+                Some("notifications/tools/list_changed") => l.listen.hear_list_changed(0),
+                Some("notifications/prompts/list_changed") => l.listen.hear_list_changed(1),
+                Some("notifications/resources/list_changed") => l.listen.hear_list_changed(2),
+                _ => {
+                    let uri = crate::codec::wire_json::read_raw(bytes, "/params/uri")
+                        .and_then(crate::checks::text_of);
+                    if let Some((uri, server)) = uri.and_then(|u| {
+                        let server = l.servers.get(&*u)?;
+                        Some((u, server))
+                    }) {
+                        let heard = (crate::cold::text(server), crate::cold::text(&uri));
+                        if l.updates.len() >= MAX_HELD_UPDATES {
+                            l.updates.rotate_left(1);
+                            if let Some(oldest) = l.updates.last_mut() {
+                                *oldest = heard;
+                            }
+                        } else {
+                            l.updates.push(heard);
+                        }
                     }
-                } else {
-                    l.updates.push(heard);
                 }
             }
         }
+        let now = h.mono_ns();
         if flags & plane::P_TIMER == 0 {
+            if s.waiting & (wait::ENTITLE | wait::TRUST) == 0
+                && (l.listen.has_pending_list_changes() || !l.updates.is_empty())
+            {
+                return wire::wake_at(out, now);
+            }
             return Ok(());
         }
-        let now = h.mono_ns();
         // The last round is still out: its answers are not in, so there is nothing to step on yet.
         if s.waiting & (wait::ENTITLE | wait::TRUST) != 0 {
             return wire::wake_at(out, now.saturating_add(POLL_NS));
