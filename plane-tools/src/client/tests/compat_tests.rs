@@ -533,3 +533,45 @@ fn initialize_request_preserves_granted_interactive_capabilities_with_apps() {
     assert!(caps.get("experimental").is_none());
     assert!(caps["extensions"]["io.modelcontextprotocol/ui"].is_object());
 }
+
+#[test]
+fn lower_request_strips_log_level_meta_for_session_revisions() {
+    let template = envelope(
+        "https://up.example/mcp",
+        "tools/call",
+        Some("test_tool_with_logging"),
+        crate::codec::json(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "test_tool_with_logging",
+                "arguments": {},
+                "_meta": {
+                    META_PROTOCOL_VERSION: "2026-07-28",
+                    META_CLIENT_CAPABILITIES: {},
+                    crate::codec::META_LOG_LEVEL: "debug"
+                }
+            }
+        })),
+        None,
+    );
+    for revision in [Revision::R2025_06_18, Revision::R2025_11_25] {
+        let mut lowered = super::OutboundRequest::default();
+        super::lower_request(
+            &mut lowered,
+            &template,
+            "https://up.example/mcp",
+            revision,
+            Some("sid-1"),
+            None,
+        )
+        .expect("lowering session call strips modern logLevel meta");
+        let body: Value = busbar_plugin_sdk::json::parse(&lowered.body).unwrap();
+        assert_eq!(body["method"], json!("tools/call"));
+        assert!(body["params"]
+            .get("_meta")
+            .and_then(|m| m.get(crate::codec::META_LOG_LEVEL))
+            .is_none());
+    }
+}
