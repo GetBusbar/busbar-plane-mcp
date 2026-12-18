@@ -147,7 +147,16 @@ else
             }
           }
           if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.location) {
-            current = new URL(res.headers.location, curUrl).toString();
+            const next = new URL(res.headers.location, curUrl);
+            if (
+              curUrl.origin === homeOrigin
+              && curUrl.pathname === "/auth/callback"
+              && next.origin === homeOrigin
+              && next.pathname === "/"
+            ) {
+              return;
+            }
+            current = next.toString();
             continue;
           }
           if (res.status >= 200 && res.status < 300) return;

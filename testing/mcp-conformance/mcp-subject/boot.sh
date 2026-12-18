@@ -73,12 +73,41 @@ subject_free_ports() {
     return
   fi
   node -e '
-    const net = require("net");
-    const grab = () => new Promise((ok) => {
+    const net = require("net"), fs = require("fs"), path = require("path"), crypto = require("crypto");
+    const lockRoot = process.env.MCP_CLIENT_OUT ? path.join(process.env.MCP_CLIENT_OUT, ".ports") : "";
+    if (lockRoot) fs.mkdirSync(lockRoot, { recursive: true });
+    const tryBind = (port) => new Promise((resolve) => {
       const s = net.createServer();
-      s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => ok(p)); });
+      s.once("error", () => resolve(null));
+      s.listen(port, "127.0.0.1", () => resolve(s));
     });
-    Promise.all([grab(), grab(), grab(), grab()]).then((ps) => console.log(ps.join(" ")));
+    const claim = (port) => {
+      if (!lockRoot) return true;
+      try { fs.mkdirSync(path.join(lockRoot, String(port))); return true; }
+      catch { return false; }
+    };
+    (async () => {
+      const held = [];
+      const chosen = new Set();
+      while (held.length < 4) {
+        let s = null;
+        for (let i = 0; i < 64 && !s; i++) {
+          const p = crypto.randomInt(20000, 32000);
+          if (chosen.has(p)) continue;
+          const sock = await tryBind(p);
+          if (!sock) continue;
+          if (!claim(p)) { await new Promise((ok) => sock.close(ok)); continue; }
+          s = sock;
+        }
+        if (!s) s = await tryBind(0);
+        if (!s) process.exit(1);
+        chosen.add(s.address().port);
+        held.push(s);
+      }
+      const ports = held.map((s) => s.address().port);
+      await Promise.all(held.map((s) => new Promise((ok) => s.close(ok))));
+      console.log(ports.join(" "));
+    })();
   '
 }
 
@@ -1419,12 +1448,15 @@ busbar built FROM THIS COMMIT; if the build step did not produce one, that is th
   # `401`, which is a perfectly good proof that a resource server is listening. Waiting for a `200`
   # would make readiness depend on the very credential path this function has not built yet.
   local direct="http://127.0.0.1:$data_port/mcp" started=$SECONDS waited=0
-  until [ "$(subject_probe_status "$direct")" != "000" ]; do
+  until kill -0 "$busbar_pid" 2>/dev/null \
+        && [ "$(subject_probe_status "$direct")" != "000" ] \
+        && [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$admin_port/api/v1/admin/keys" || :)" != "000" ]; do
     kill -0 "$busbar_pid" 2>/dev/null || { tail -40 "$dir/busbar.log" >&2; die "busbar exited during boot."; }
     waited=$((SECONDS-started))
     [ "$waited" -lt 60 ] || { tail -40 "$dir/busbar.log" >&2; die "busbar did not become ready within 60s."; }
     sleep 1
   done
+  kill -0 "$busbar_pid" 2>/dev/null || { tail -40 "$dir/busbar.log" >&2; die "busbar exited during boot."; }
   say "   busbar ready after ${waited}s"
 
   # REAL KEYS, minted the ordinary way through the admin API (`POST /api/v1/admin/keys`): the
