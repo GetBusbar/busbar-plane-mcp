@@ -157,12 +157,12 @@ pub(crate) fn member(doc: &[u8], at: usize, key: &str) -> Option<Span> {
 pub(crate) fn canonical(src: &[u8], out: &mut Vec<u8>) -> Result<(), json::Error> {
     json::parse::<Anything>(src)?;
     let start = skip_ws(src, 0);
-    write_value(src, start, out, &mut Vec::new())
+    write_value(src, start, out, &mut Members::new())
 }
 
 /// [`canonical`] for the value at `span` of a document that was already accepted.
 pub(crate) fn canonical_at(doc: &[u8], span: Span, out: &mut Vec<u8>) -> Result<(), json::Error> {
-    write_value(doc, span.start, out, &mut Vec::new())
+    write_value(doc, span.start, out, &mut Members::new())
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
@@ -176,9 +176,82 @@ fn refused() -> json::Error {
     <json::Error as serde::de::Error>::custom("JSON document is not well formed")
 }
 
-/// The members of the objects being written, kept on one stack across the nesting (one allocation
-/// for a document, not one map per object).
-type Members<'s> = Vec<(Cow<'s, str>, Span)>;
+const INLINE_MEMBERS: usize = 16;
+
+/// The members of the objects being written, kept on one stack across the nesting: inline on
+/// the stack for up to `INLINE_MEMBERS` total stacked entries (zero heap allocations for normal
+/// requests), spilling to `overflow` only when deeper or wider objects exceed `INLINE_MEMBERS`.
+struct Members<'s> {
+    inline: [(Cow<'s, str>, Span); INLINE_MEMBERS],
+    inline_len: usize,
+    overflow: Vec<(Cow<'s, str>, Span)>,
+}
+
+impl<'s> Members<'s> {
+    fn new() -> Self {
+        Self {
+            inline: [const { (Cow::Borrowed(""), Span::new(0, 0)) }; INLINE_MEMBERS],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        if self.overflow.is_empty() {
+            self.inline_len
+        } else {
+            self.overflow.len()
+        }
+    }
+
+    fn insert_sorted(&mut self, base: usize, key: Cow<'s, str>, value: Span) {
+        if !self.overflow.is_empty() {
+            match self.overflow[base..].binary_search_by(|(k, _)| k.as_ref().cmp(key.as_ref())) {
+                Ok(pos) => self.overflow[base + pos].1 = value,
+                Err(pos) => self.overflow.insert(base + pos, (key, value)),
+            }
+            return;
+        }
+        match self.inline[base..self.inline_len]
+            .binary_search_by(|(k, _)| k.as_ref().cmp(key.as_ref()))
+        {
+            Ok(pos) => self.inline[base + pos].1 = value,
+            Err(pos) if self.inline_len < INLINE_MEMBERS => {
+                let at = base + pos;
+                self.inline[self.inline_len] = (key, value);
+                self.inline[at..=self.inline_len].rotate_right(1);
+                self.inline_len += 1;
+            }
+            Err(pos) => {
+                self.overflow.reserve(INLINE_MEMBERS + 1);
+                for slot in &mut self.inline[..self.inline_len] {
+                    self.overflow.push(std::mem::take(slot));
+                }
+                self.inline_len = 0;
+                self.overflow.insert(base + pos, (key, value));
+            }
+        }
+    }
+
+    fn take_entry(&mut self, index: usize) -> (Cow<'s, str>, Span) {
+        if !self.overflow.is_empty() {
+            std::mem::take(&mut self.overflow[index])
+        } else {
+            std::mem::take(&mut self.inline[index])
+        }
+    }
+
+    fn truncate(&mut self, base: usize) {
+        if !self.overflow.is_empty() {
+            self.overflow.truncate(base);
+        } else {
+            for slot in &mut self.inline[base..self.inline_len] {
+                *slot = (Cow::Borrowed(""), Span::new(0, 0));
+            }
+            self.inline_len = base;
+        }
+    }
+}
 
 fn write_value<'s>(
     src: &'s [u8],
@@ -377,18 +450,10 @@ fn write_object<'s>(
     // an object in, and the member a last-wins reader reads. Binary-search insertion keeps the
     // slice sorted by key, and an equal key overwrites the earlier member's value span in place.
     let base = members.len();
-    if members.capacity() == 0 {
-        members.reserve(16);
-    }
     let mut readable = true;
     spans::scan(src, at, |m| {
         match text(src, Span::new(m.key_start, m.key_start + m.raw_key.len())) {
-            Some(key) => {
-                match members[base..].binary_search_by(|(k, _)| k.as_ref().cmp(key.as_ref())) {
-                    Ok(pos) => members[base + pos].1 = m.value(),
-                    Err(pos) => members.insert(base + pos, (key, m.value())),
-                }
-            }
+            Some(key) => members.insert_sorted(base, key, m.value()),
             None => readable = false,
         }
     })
@@ -402,11 +467,10 @@ fn write_object<'s>(
             out.push(b',');
         }
         first = false;
-        let key = std::mem::take(&mut members[i].0);
-        let value_at = members[i].1.start;
+        let (key, value_span) = members.take_entry(i);
         write_json_str(&key, out);
         out.push(b':');
-        write_value(src, value_at, out, members)?;
+        write_value(src, value_span.start, out, members)?;
     }
     members.truncate(base);
     out.push(b'}');
