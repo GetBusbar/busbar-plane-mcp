@@ -571,6 +571,14 @@ pub struct McpServerDefCfg {
     /// Core requests derived scopes for this upstream; the plane states them on each call.
     #[serde(default)]
     pub exchanges_token: bool,
+    /// Negotiate and keep an upstream session matching each caller session's MCP revision when
+    /// the caller uses a session revision (`2025-06-18` or `2025-11-25`).
+    #[serde(default)]
+    pub match_caller_session: bool,
+}
+
+pub(crate) fn server_match_caller_session(def: &McpServerDefCfg) -> bool {
+    def.match_caller_session
 }
 
 /// `tools.<server>.transport` — the MCP transport generation.

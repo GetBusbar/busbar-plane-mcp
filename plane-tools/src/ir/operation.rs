@@ -149,6 +149,19 @@ impl Severity {
             _ => None,
         }
     }
+
+    pub(crate) const fn wire(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Notice => "notice",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Critical => "critical",
+            Self::Alert => "alert",
+            Self::Emergency => "emergency",
+        }
+    }
 }
 /// Current state of a task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

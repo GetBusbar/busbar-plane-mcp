@@ -256,6 +256,24 @@ pub(crate) fn initialize_session_request(
     Ok(())
 }
 
+pub(crate) fn logging_set_level_request(
+    out: &mut OutboundRequest,
+    template: &impl Template,
+    url: &str,
+    revision: Revision,
+    session: Option<&str>,
+    level: crate::ir::Severity,
+) {
+    out.body.clear();
+    out.body.extend_from_slice(
+        br#"{"jsonrpc":"2.0","id":"busbar-log-0","method":"logging/setLevel","params":{"level":""#,
+    );
+    out.body.extend_from_slice(level.wire().as_bytes());
+    out.body.extend_from_slice(br#""}}"#);
+    let body = std::mem::take(&mut out.body);
+    session_envelope(out, template, url, body, Some(revision), session);
+}
+
 /// `notifications/initialized`, completing the opening of `revision`'s session.
 pub fn initialized_notification(
     out: &mut OutboundRequest,

@@ -76,9 +76,20 @@ impl Mcp {
                             .ok_or_else(Fail::unsupported)?;
                     }
                     let first = Answer { status, raw, sse };
-                    let (climb, initialize) =
-                        Ladder::start(template, first).map_err(super::unrepresentable)?;
-                    s.ladder = Some(climb.keeping());
+                    let asked = s
+                        .admitted
+                        .as_ref()
+                        .and_then(|a| self.section.servers.get(&*a.entry.server))
+                        .filter(|d| crate::tools_config::server_match_caller_session(d))
+                        .and(s.revision)
+                        .filter(|r| r.has_sessions())
+                        .unwrap_or(crate::ladder::ASKED);
+                    let (climb, initialize) = Ladder::start_with_asked(template, first, asked)
+                        .map_err(super::unrepresentable)?;
+                    let climb = climb
+                        .keeping()
+                        .with_log_level(crate::call::requested_log_level(s.params.as_ref()));
+                    s.ladder = Some(climb);
                     return self.send_rung(h, s, &initialize, out);
                 }
             }
@@ -107,8 +118,10 @@ impl Mcp {
                 (climb.rung(), exchange),
                 (Rung::Initializing, ladder::exchange::INITIALIZE)
                     | (Rung::Initialized, ladder::exchange::INITIALIZED)
+                    | (Rung::SettingLogLevel, ladder::exchange::LOG_LEVEL)
                     | (Rung::Closing, ladder::exchange::CLOSE)
-            )
+            ) || (climb.rung() == Rung::Initializing && climb.zero_init() && exchange == 0)
+                || (climb.rung() == Rung::SettingLogLevel && climb.resumed() && exchange == 0)
         }) {
             return Ok(());
         }
@@ -165,19 +178,50 @@ impl Mcp {
                 sse: s.rung_sse,
             };
             let session = s.rung_session.take();
-            let Some(climb) = s.ladder.as_mut() else {
-                return Ok(());
+            let kind = if Self::looking(s) || s.listing_member().is_some() {
+                "list"
+            } else {
+                "call"
             };
-            let next = match climb.rung() {
-                Rung::Initializing => climb.initialized(&answer, session, &s.texts),
-                Rung::Initialized => match climb.notified(answer.status, &answer.raw, &s.texts) {
-                    Some(Ok(exchange)) => Next::Send(exchange),
-                    Some(Err(error)) => climb.refused_operation(error, &s.texts),
-                    None => climb.close(Answer::failure(answer.status), &s.texts),
-                },
-                Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
-                Rung::Calling | Rung::Failed => return Ok(()),
+            let no_apps = s.apps.is_none();
+            let mut reset_kept = false;
+            let next = {
+                let Some(climb) = s.ladder.as_mut() else {
+                    return Ok(());
+                };
+                match climb.rung() {
+                    Rung::Initializing => climb.initialized(&answer, session, &s.texts),
+                    Rung::Initialized => match climb.notified(answer.status, &answer.raw, &s.texts)
+                    {
+                        Some(Ok(exchange)) => Next::Send(exchange),
+                        Some(Err(error)) => climb.refused_operation(error, &s.texts),
+                        None => climb.close(Answer::failure(answer.status), &s.texts),
+                    },
+                    Rung::SettingLogLevel => {
+                        if exchange == 0 && climb.resumed() && answer.status == 404 && no_apps {
+                            let next_id = s.http_ids.next(kind, || h.random::<16>().ok())?;
+                            climb
+                                .bind_member_id(&next_id)
+                                .ok_or_else(Fail::unsupported)?;
+                            let next = climb.called(answer, &s.texts);
+                            reset_kept = climb.rung() == Rung::Initializing;
+                            next
+                        } else {
+                            match climb.log_level_set(&s.texts) {
+                                Some(Ok(exchange)) => Next::Send(exchange),
+                                Some(Err(error)) => climb.refused_operation(error, &s.texts),
+                                None => climb.close(Answer::failure(answer.status), &s.texts),
+                            }
+                        }
+                    }
+                    Rung::Closing => Next::Settle(climb.closed().unwrap_or_else(|| climb.first())),
+                    Rung::Calling | Rung::Failed => return Ok(()),
+                }
             };
+            if reset_kept {
+                Self::update_kept(s, None, out)?;
+                s.kept = None;
+            }
             return self.after(h, s, next, out);
         }
         Ok(())
@@ -200,6 +244,11 @@ impl Mcp {
                 climb.reject_notification();
                 climb.close(Answer::failure(status), &s.texts)
             }
+            Rung::SettingLogLevel => match climb.log_level_set(&s.texts) {
+                Some(Ok(exchange)) => Next::Send(exchange),
+                Some(Err(error)) => climb.refused_operation(error, &s.texts),
+                None => climb.close(Answer::failure(status), &s.texts),
+            },
             Rung::Failed => return Ok(()),
             Rung::Initializing => {
                 let first = climb.first();
@@ -306,7 +355,7 @@ impl Mcp {
             return Ok(());
         };
         crate::commit_writer::with_writer(&mut s.scratch, |w| {
-            cache.change(w, next.as_deref())?;
+            cache.change_scoped(w, s.kept_scope, next.as_deref())?;
             w.finish(out, KEPT_CHECK)
         })?;
         cache.previous = next;

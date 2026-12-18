@@ -186,6 +186,7 @@ $(sed 's/^/        /' "$MCP_FIXTURE_CA_FILE")
     pin:
       mechanism: cert_spki
     grants: { sampling: true, elicitation: true, roots: true }
+    match_caller_session: true
 YAML
     if [ -s "$dir/reference-registration.yaml" ]; then echo "    tools_allow:"; cat "$dir/reference-registration.yaml"; else echo "    tools_allow: {}"; fi
     subject_operator_content

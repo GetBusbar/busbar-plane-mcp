@@ -1048,7 +1048,15 @@ pub fn judge_arguments(
 /// What busbar declares to `def`'s server for `admitted`'s call: each ask kind the operator lets the
 /// server put to callers AND the caller declared it can answer (the ask is relayed, Law 11).
 pub(crate) fn advertised(admitted: &AdmittedCall, def: &McpServerDefCfg) -> AdvertisedCaps {
-    let capabilities = admitted.capabilities.as_bytes();
+    advertised_with_caps(admitted, def, None)
+}
+
+pub(crate) fn advertised_with_caps(
+    admitted: &AdmittedCall,
+    def: &McpServerDefCfg,
+    session_caps: Option<&Raw>,
+) -> AdvertisedCaps {
+    let capabilities = session_caps.unwrap_or(&admitted.capabilities).as_bytes();
     let declares = |k: &str| member(capabilities, k).is_some_and(|v| v != b"null");
     AdvertisedCaps {
         roots: def.grants.roots && declares("roots"),
@@ -1200,6 +1208,7 @@ pub fn outbound(
 
 /// THE REQUEST FOR ONE ROUND to `member`'s registration `def` at `url`, with the continuation that
 /// answers the previous round's ask and an optional minimum log level.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn outbound_with_log(
     admitted: &AdmittedCall,
@@ -1209,6 +1218,33 @@ pub(crate) fn outbound_with_log(
     round: u32,
     continuation: Option<&Raw>,
     log_level: Option<crate::ir::Severity>,
+) -> Option<OutboundCall> {
+    outbound_with_session(
+        admitted,
+        member,
+        def,
+        url,
+        round,
+        continuation,
+        log_level,
+        None,
+    )
+}
+
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passes caller session capabilities without changing call builder call sites"
+)]
+pub(crate) fn outbound_with_session(
+    admitted: &AdmittedCall,
+    member: &str,
+    def: &McpServerDefCfg,
+    url: &str,
+    round: u32,
+    continuation: Option<&Raw>,
+    log_level: Option<crate::ir::Severity>,
+    session_caps: Option<&Raw>,
 ) -> Option<OutboundCall> {
     if url.is_empty() {
         return None;
@@ -1221,6 +1257,7 @@ pub(crate) fn outbound_with_log(
         &wire::dispatch_request_id(round),
         continuation,
         log_level,
+        session_caps,
     )?;
 
     crate::adapt::param_mirror(
@@ -1257,7 +1294,7 @@ pub fn outbound_program(
         verb: "POST",
         target: Cow::Borrowed("/"),
         fields: Vec::new(),
-        body: call_request(admitted, member, def, "", id, continuation, None)?.body,
+        body: call_request(admitted, member, def, "", id, continuation, None, None)?.body,
     })
 }
 
@@ -1269,6 +1306,10 @@ struct InitialInput<'a> {
 }
 
 /// The `tools/call` request of `admitted` to `member` at `url`, under `id`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passes caller session capabilities without changing call builder call sites"
+)]
 fn call_request(
     admitted: &AdmittedCall,
     member: &str,
@@ -1277,6 +1318,7 @@ fn call_request(
     id: &impl Serialize,
     continuation: Option<&Raw>,
     log_level: Option<crate::ir::Severity>,
+    session_caps: Option<&Raw>,
 ) -> Option<wire::OutboundRequest> {
     let key = ToolKey::new(ServerId::new(member).ok()?, &admitted.entry.tool).ok()?;
     let initial = admitted.initial_input_responses.as_ref().map(|responses| {
@@ -1293,7 +1335,7 @@ fn call_request(
             arguments: &admitted.arguments,
             request_id: &Raw::of(id),
             authorization: None,
-            advertise: advertised(admitted, def),
+            advertise: advertised_with_caps(admitted, def, session_caps),
             continuation: continuation.or(initial.as_ref()),
         },
         log_level,
@@ -1620,7 +1662,7 @@ impl ProgressRelay {
     }
 
     /// Consume one complete SSE block, preserving offsets across body pieces (including split CRLF).
-    fn next_event<'a>(&mut self, raw: &'a [u8]) -> Option<&'a [u8]> {
+    pub(crate) fn next_event<'a>(&mut self, raw: &'a [u8]) -> Option<&'a [u8]> {
         if self.seen > raw.len() {
             (self.event, self.line, self.seen) = (0, 0, 0);
         }
@@ -1673,6 +1715,11 @@ impl ProgressRelay {
     /// Whether the caller's response was begun as an event stream.
     pub(crate) fn streaming(&self) -> bool {
         self.streaming
+    }
+
+    /// Number of notification frames relayed so far.
+    pub(crate) fn relayed(&self) -> u32 {
+        self.relayed
     }
 
     /// The first message was written to an HTTP caller: its response is an event stream from here on.
@@ -1824,6 +1871,25 @@ pub(crate) fn progress_frames_bounded<E>(
     stream_frames_bounded(raw, relay, Some(caller), None, to, each)
 }
 
+pub(crate) fn first_sse_data(block: &[u8]) -> Option<Cow<'_, str>> {
+    (block.len() <= PROGRESS_FRAME_MAX)
+        .then(|| std::str::from_utf8(block).ok())
+        .flatten()
+        .and_then(|text| event_stream_events(text).next())
+}
+
+/// Whether `admitted` (or the caller session's initialize capabilities) declared the capability needed to answer `ask`.
+pub(crate) fn session_declares_ask(
+    admitted: &AdmittedCall,
+    session_caps: Option<&Raw>,
+    ask: wire::ServerAsk,
+) -> bool {
+    let caps = session_caps.unwrap_or(&admitted.capabilities);
+    member(caps.as_bytes(), ask.key()).is_some_and(|v| v != b"null")
+        || member(admitted.capabilities.as_bytes(), ask.key()).is_some_and(|v| v != b"null")
+}
+
+#[cfg(test)]
 pub(crate) fn stream_frames_bounded<E>(
     raw: &[u8],
     relay: &mut ProgressRelay,
@@ -2027,7 +2093,7 @@ impl AskRefusal {
         }
     }
 
-    fn for_call(&self, admitted: &AdmittedCall) -> (Refusal, CallLine) {
+    pub(crate) fn for_call(&self, admitted: &AdmittedCall) -> (Refusal, CallLine) {
         let message: String = crate::cold::owned!("{}", self);
         let reason = self.audit_reason();
         (
@@ -2134,7 +2200,7 @@ pub(crate) fn settle_call_as(
                     status: STATUS_BAD_REQUEST,
                     id: Some(admitted.id.clone()),
                     code: CODE_MISSING_CLIENT_CAPABILITY,
-                    message: Cow::Owned(crate::cold::text(&message)),
+                    message: Cow::Owned(crate::cold::owned!("{message}")),
                     data,
                 };
                 let mut line = CallLine::resolved(

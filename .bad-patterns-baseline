@@ -36,7 +36,6 @@ plane-tools/src/call.rs: BP02 into_alloc: `Arc::from` allocates an owned value p
 plane-tools/src/call.rs: BP14 unwired_pub: pub `REASON_UPSTREAM_UNAVAILABLE` is named in no other file: make it private (rustc's dead_code then judges it) or delete it
 plane-tools/src/call.rs: BP03 fresh_buffer: `joined` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/call.rs: BP03 fresh_buffer: `bytes` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
-plane-tools/src/call.rs: BP14 unwired_pub: pub `judge_input_response` is named in no other file: make it private (rustc's dead_code then judges it) or delete it
 plane-tools/src/call.rs: BP03 fresh_buffer: `out` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/carrier.rs: BP03 fresh_buffer: `owed` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/carrier.rs: BP04 state_scan: O(n) loop over shared state under its lock in a request-path op; index it, or sweep it in the tick
