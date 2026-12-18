@@ -51,3 +51,8 @@ percent-encoding = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+stats_alloc = { workspace = true }
+
+[[test]]
+name = "arrival_allocs"
+harness = false

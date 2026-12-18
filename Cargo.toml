@@ -72,6 +72,7 @@ httpdate = "1.0"
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.49", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
+stats_alloc = { version = "0.1.10", features = ["nightly"] }
 tracing = "0.1.44"
 url = "2"
 zeroize = "1"
