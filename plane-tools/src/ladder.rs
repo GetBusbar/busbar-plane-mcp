@@ -35,6 +35,8 @@ pub(crate) mod exchange {
     pub(crate) const CLOSE: u32 = 4;
     /// Upstream `logging/setLevel` before dispatching the call.
     pub(crate) const LOG_LEVEL: u32 = 5;
+    /// Base exchange id for SEP-1699 `GET` SSE reconnects (`6..=8`).
+    pub(crate) const SSE_RESUME_BASE: u32 = 6;
 }
 
 /// How long a session the ladder opened is kept for the caller's next call to the same member.

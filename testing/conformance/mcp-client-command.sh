@@ -15,6 +15,8 @@ case "$scenario" in
   initialize) operation=initialize ;;
   tools_call) tool=add_numbers; args='{"a":2,"b":2}' ;;
   sse-retry) tool=test_reconnection ;;
+  http-standard-headers) tool=test_headers ;;
+  json-schema-2020-12-preservation) operation=schema_echo; tool=json_schema_echo ;;
   elicitation-sep1034-client-defaults) tool=test_client_elicitation_defaults ;;
   auth/*) tool=test-tool ;;
   *) die "no operation defined for pinned-kit scenario $scenario" ;;
@@ -70,6 +72,14 @@ if [ "$operation" = initialize ]; then
 else
   node -e 'const r=JSON.parse(process.argv[1]), name=process.argv[2]; if(!Array.isArray(r.tools) || r.tools.filter(t=>t.name===name).length!==1) process.exit(1)' "$listed" "$tool" \
     || die "Busbar did not publish the required $scenario tool: $tool"
+  if [ "$operation" = schema_echo ]; then
+    args="$(node -e '
+      const r = JSON.parse(process.argv[1]);
+      const focal = Array.isArray(r.tools) ? r.tools.find(t => t.name === "json_schema_2020_12_tool") : null;
+      if (!focal || !focal.inputSchema || typeof focal.inputSchema !== "object") process.exit(1);
+      process.stdout.write(JSON.stringify({ schema: focal.inputSchema }));
+    ' "$listed")" || die "Busbar did not publish json_schema_2020_12_tool inputSchema"
+  fi
   called="$(post "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args,$env_json}}" tools/call "$tool")" \
     || die "Busbar tools/call failed for $scenario: $called"
   say "tools/call: $called"

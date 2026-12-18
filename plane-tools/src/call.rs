@@ -1661,6 +1661,13 @@ impl ProgressRelay {
             .map(|token| (token, source, target));
     }
 
+    /// Reset SSE framing offsets for a SEP-1699 `GET` reconnect while keeping stream state.
+    pub(crate) fn reset_sse_cursor(&mut self, source: Revision, caller: Option<Revision>) {
+        (self.event, self.line, self.seen) = (0, 0, 0);
+        let target = caller.unwrap_or(Revision::R2026_07_28);
+        self.revisions = Some((source, target));
+    }
+
     /// Consume one complete SSE block, preserving offsets across body pieces (including split CRLF).
     pub(crate) fn next_event<'a>(&mut self, raw: &'a [u8]) -> Option<&'a [u8]> {
         if self.seen > raw.len() {
@@ -1876,6 +1883,41 @@ pub(crate) fn first_sse_data(block: &[u8]) -> Option<Cow<'_, str>> {
         .then(|| std::str::from_utf8(block).ok())
         .flatten()
         .and_then(|text| event_stream_events(text).next())
+}
+
+/// Last SSE event ID and retry interval observed on an upstream `text/event-stream` response.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SseResumeMeta<'a> {
+    pub(crate) last_event_id: Option<&'a str>,
+    pub(crate) retry_ms: Option<u64>,
+}
+
+/// Extract the last valid `id:` and `retry:` fields from raw SSE bytes (WHATWG EventSource rules).
+#[must_use]
+pub(crate) fn sse_resume_meta(raw: &[u8]) -> SseResumeMeta<'_> {
+    const MAX_ID_BYTES: usize = 1024;
+    let mut meta = SseResumeMeta::default();
+    for line in raw.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(rest) = line.strip_prefix(b"id:") {
+            let val = rest.strip_prefix(b" ").unwrap_or(rest);
+            if !val.is_empty() && val.len() <= MAX_ID_BYTES && !val.contains(&0) {
+                if let Ok(text) = std::str::from_utf8(val) {
+                    meta.last_event_id = Some(text);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix(b"retry:") {
+            let val = rest.strip_prefix(b" ").unwrap_or(rest);
+            if !val.is_empty() && val.iter().all(u8::is_ascii_digit) {
+                if let Ok(text) = std::str::from_utf8(val) {
+                    if let Ok(ms) = text.parse::<u64>() {
+                        meta.retry_ms = Some(ms);
+                    }
+                }
+            }
+        }
+    }
+    meta
 }
 
 /// Whether `admitted` (or the caller session's initialize capabilities) declared the capability needed to answer `ask`.

@@ -32,6 +32,9 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let (status, sse) = (s.status, s.sse);
+        if s.sse_ask_reply.is_some() {
+            return self.settle(h, s, status, &raw, sse, out);
+        }
         // The call went out in the session kept from the caller's last call: its answer, or (the member no
         // longer knows the session) a fresh climb, the stale record dropped.
         let kind = if Self::looking(s) || s.listing_member().is_some() {
@@ -398,6 +401,7 @@ impl Mcp {
         }
         if exchange.exchange == ladder::exchange::CALL && s.apps.is_none() {
             s.http_sent = Some(super::emitted_id(&exchange.call.body)?);
+            s.http_target = Some(s.texts.hold(&exchange.call.target));
         }
         out.put(tag::UP_BODY, &exchange.call.body)?;
         s.progress.sent_http(&exchange.call, s.revision);

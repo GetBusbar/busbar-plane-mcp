@@ -526,6 +526,18 @@ pub(super) struct SseAskReply {
     pub(super) pending: Option<crate::sessions::PendingSseAsk>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SseResume {
+    last_event_id: crate::ladder::TextId,
+    target: crate::ladder::TextId,
+    revision: crate::revision::Revision,
+    session: Option<crate::ladder::TextId>,
+    origin_exchange: u32,
+    exchange: u32,
+    attempts: u8,
+    waiting_timer: bool,
+}
+
 /// What [`Call::send_gate`] lets the call's next upstream send do.
 pub(crate) enum SendGate<'a> {
     /// The call's task may no longer send: nothing goes out.
@@ -614,6 +626,12 @@ pub struct Call {
     http_ids: HttpOperationIds,
     /// Exact ID on the last HTTP business or listing POST, independent of handshake traffic.
     http_sent: Option<Raw>,
+    /// Target path of the last HTTP business POST (for SEP-1699 SSE reconnect).
+    pub(super) http_target: Option<crate::ladder::TextId>,
+    /// `Mcp-Session-Id` returned on an HTTP response head (for SEP-1699 SSE reconnect).
+    http_session: Option<crate::ladder::TextId>,
+    /// Pending or active SEP-1699 `GET` SSE reconnect state.
+    sse_resume: Option<SseResume>,
     /// ID of the original answer the legacy link may return if negotiation fails.
     link_fallback_id: Option<Raw>,
     /// The scope the member's token is asked for (every exchange of the call carries it).
@@ -922,6 +940,9 @@ impl Call {
             template: None,
             http_ids: HttpOperationIds::default(),
             http_sent: None,
+            http_target: None,
+            http_session: None,
+            sse_resume: None,
             link_fallback_id: None,
             up_scope: None,
             ladder: None,
@@ -1592,6 +1613,9 @@ impl Plane for Mcp {
         s.idless_revision = None;
         s.up_scope = None;
         s.http_sent = None;
+        s.http_target = None;
+        s.http_session = None;
+        s.sse_resume = None;
         s.link_fallback_id = None;
         if let Some(member) = s.listing_member().map(crate::cold::text) {
             return self.listing_upstream(s, &member, target, out);
@@ -2603,29 +2627,39 @@ impl Mcp {
                 "could not restore upstream JSON-RPC id on ask reply",
             );
         };
-        out.put_text(generic::H_METHOD, "POST")?;
-        out.put_text(generic::H_PATH, &url)?;
-        out.put_pair(generic::PAIR, "content-type", b"application/json")?;
-        out.put_pair(
-            generic::PAIR,
-            "accept",
-            b"application/json, text/event-stream",
-        )?;
-        out.put_pair(
-            generic::PAIR,
-            crate::codec::H_PROTOCOL_VERSION,
-            pending.revision.wire().as_bytes(),
-        )?;
-        if let Some(up_ses) = pending.session.as_deref() {
-            out.put_pair(
-                generic::PAIR,
-                crate::registry::H_SESSION_ID,
-                up_ses.as_bytes(),
-            )?;
-        }
-        out.put(tag::UP_BODY, &rewritten)?;
-        Ok(())
+        write_sse_ask_reply_request(url, pending, &rewritten, out)
     }
+}
+
+fn write_sse_ask_reply_request(
+    url: String,
+    pending: &crate::sessions::PendingSseAsk,
+    rewritten: &[u8],
+    out: &mut impl Writer,
+) -> Result<(), Fail> {
+    let path = crate::call::into_path(url);
+    out.put_text(generic::H_METHOD, "POST")?;
+    out.put_text(generic::H_PATH, &path)?;
+    out.put_pair(generic::PAIR, "content-type", b"application/json")?;
+    out.put_pair(
+        generic::PAIR,
+        "accept",
+        b"application/json, text/event-stream",
+    )?;
+    out.put_pair(
+        generic::PAIR,
+        crate::codec::H_PROTOCOL_VERSION,
+        pending.revision.wire().as_bytes(),
+    )?;
+    if let Some(up_ses) = pending.session.as_deref() {
+        out.put_pair(
+            generic::PAIR,
+            crate::registry::H_SESSION_ID,
+            up_ses.as_bytes(),
+        )?;
+    }
+    out.put(tag::UP_BODY, rewritten)?;
+    Ok(())
 }
 
 /// One message of a stdio member (or of a `2024-11-05` member's stream) that is a progress or log notification,
@@ -3408,6 +3442,8 @@ impl Mcp {
             s.template.insert(template)
         };
         s.http_sent = Some(emitted_id(&call.body)?);
+        s.http_target = Some(s.texts.hold(&call.target));
+        s.http_session = None;
         out.put_text(generic::H_METHOD, call.verb)?;
         out.put_text(generic::H_PATH, &call.target)?;
         if origin {
@@ -4099,6 +4135,12 @@ impl Mcp {
                 return self.task_tick_read(h, s, out);
             }
             return Ok(());
+        }
+        if flags & plane::P_TIMER != 0 {
+            if let Some(resume) = s.sse_resume.as_mut().filter(|r| r.waiting_timer) {
+                resume.waiting_timer = false;
+                return self.send_sse_resume(h, s, out);
+            }
         }
         if s.waiting != 0 {
             return Ok(());
@@ -5690,7 +5732,15 @@ impl Mcp {
         if s.link.is_some() {
             return self.piece_from_link(h, s, exchange, flags, bytes, out);
         }
-        if s.ladder.is_some() && exchange != 0 && exchange != crate::ladder::exchange::CALL {
+        let is_sse_resume = s
+            .sse_resume
+            .as_ref()
+            .is_some_and(|r| r.exchange == exchange);
+        if s.ladder.is_some()
+            && exchange != 0
+            && exchange != crate::ladder::exchange::CALL
+            && !is_sse_resume
+        {
             return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
         if exchange == 0
@@ -5713,6 +5763,19 @@ impl Mcp {
                     "the upstream head carried no status",
                 );
             };
+            for rec in Records::new(bytes).flatten() {
+                if rec.tag == generic::PAIR {
+                    if let Ok((name, value)) = rec.pair() {
+                        if name.eq_ignore_ascii_case(crate::registry::H_SESSION_ID) {
+                            if let Ok(text) = std::str::from_utf8(value) {
+                                if !text.is_empty() {
+                                    s.http_session = Some(s.texts.hold(text));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             s.status = status;
             s.sse = content_type.starts_with("text/event-stream");
             let (verdict, class) = head_verdict(status);
@@ -5757,6 +5820,7 @@ impl Mcp {
             return self.fail_streaming(h, s, "the exchange with the member failed", out);
         }
         if flags & plane::P_ERROR != 0 && !s.responded {
+            s.sse_resume = None;
             s.failed = true;
             return wire::attempt(
                 out,
@@ -5808,13 +5872,147 @@ impl Mcp {
                     }
                 } else {
                     self.relay_stream(h, s, out)?;
+                    if is_sse_resume && !s.failed && !s.responded {
+                        if let Some(sent) = s.http_sent.as_ref() {
+                            let body = crate::call::answer_body(&s.raw, true, sent);
+                            if crate::client::jsonrpc::read_answer(&body, sent).is_ok() {
+                                let origin =
+                                    s.sse_resume.take().map_or(exchange, |r| r.origin_exchange);
+                                let raw = std::mem::take(&mut s.raw);
+                                if flags & plane::P_END == 0 {
+                                    wire::up_cut(out)?;
+                                }
+                                return self.answered(h, s, origin, raw, out);
+                            }
+                        }
+                    }
                 }
             }
         }
         if flags & plane::P_END != 0 && !s.failed && !s.responded {
             let raw = std::mem::take(&mut s.raw);
-            return self.answered(h, s, exchange, raw, out);
+            if Self::maybe_resume_sse(h, s, exchange, &raw, out)? {
+                return Ok(());
+            }
+            let origin = s.sse_resume.take().map_or(exchange, |r| r.origin_exchange);
+            return self.answered(h, s, origin, raw, out);
         }
+        Ok(())
+    }
+
+    fn maybe_resume_sse(
+        h: &Host,
+        s: &mut Call,
+        exchange: u32,
+        raw: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<bool, Fail> {
+        if s.status != 200
+            || !s.sse
+            || s.output
+            || s.admitted.is_none()
+            || s.sse_ask_reply.is_some()
+            || s.apps.is_some()
+            || s.link.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(target) = s.http_target else {
+            return Ok(false);
+        };
+        let Some(sent) = s.http_sent.as_ref() else {
+            return Ok(false);
+        };
+        let body = crate::call::answer_body(raw, true, sent);
+        if crate::client::jsonrpc::read_answer(&body, sent).is_ok() {
+            return Ok(false);
+        }
+        let meta = crate::call::sse_resume_meta(raw);
+        let prev_attempts = s.sse_resume.map_or(0, |r| r.attempts);
+        if prev_attempts >= 3 {
+            return Ok(false);
+        }
+        let last_event_id = match meta.last_event_id {
+            Some(id) => s.texts.hold(id),
+            None => match s.sse_resume {
+                Some(prev) => prev.last_event_id,
+                None => return Ok(false),
+            },
+        };
+        let origin_exchange = s.sse_resume.map_or(exchange, |r| r.origin_exchange);
+        let next_exchange = crate::ladder::exchange::SSE_RESUME_BASE + u32::from(prev_attempts);
+        let revision = s.member_revision();
+        let session = s
+            .ladder
+            .as_ref()
+            .and_then(crate::ladder::Ladder::session_id)
+            .or_else(|| s.kept.map(|(_, id)| id))
+            .or(s.http_session);
+        let delay_ms = meta.retry_ms.unwrap_or(0).min(10_000);
+        s.sse_resume = Some(SseResume {
+            last_event_id,
+            target,
+            revision,
+            session,
+            origin_exchange,
+            exchange: next_exchange,
+            attempts: prev_attempts + 1,
+            waiting_timer: true,
+        });
+        let wake = h
+            .mono_ns()
+            .saturating_add(delay_ms.saturating_mul(1_000_000));
+        wire::wake_at(out, wake)?;
+        Ok(true)
+    }
+
+    fn send_sse_resume(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let scope = match s.send_gate(h.mono_ns()) {
+            SendGate::Stopped => {
+                s.sse_resume = None;
+                return self.task_send_stopped(s, out);
+            }
+            SendGate::Open(scope) => scope,
+        };
+        let Some(resume) = s.sse_resume else {
+            return Ok(());
+        };
+        out.put_pod(
+            tag::UP_NEW,
+            &UpNew {
+                exchange: resume.exchange,
+                carrier: plane::CARRIER_DEFAULT,
+                outbound: plane::OUTBOUND_DEFAULT,
+                _r: 0,
+            },
+        )?;
+        out.put_text(generic::H_METHOD, "GET")?;
+        out.put_text(generic::H_PATH, s.texts.get(resume.target))?;
+        if let Some(scope) = scope {
+            out.put_text(tag::UP_SCOPE, scope)?;
+        }
+        out.put_pair(generic::PAIR, "accept", b"text/event-stream")?;
+        out.put_pair(
+            generic::PAIR,
+            crate::codec::H_PROTOCOL_VERSION,
+            resume.revision.wire().as_bytes(),
+        )?;
+        out.put_pair(
+            generic::PAIR,
+            "last-event-id",
+            s.texts.get(resume.last_event_id).as_bytes(),
+        )?;
+        if let Some(session) = resume.session {
+            out.put_pair(
+                generic::PAIR,
+                crate::registry::H_SESSION_ID,
+                s.texts.get(session).as_bytes(),
+            )?;
+        }
+        s.raw.clear();
+        s.status = 0;
+        s.sse = false;
+        s.progress.reset_sse_cursor(resume.revision, s.revision);
         Ok(())
     }
 
