@@ -198,9 +198,148 @@ fn write_value<'s>(
     }
 }
 
+fn write_json_escape_byte(b: u8, out: &mut Vec<u8>) {
+    match b {
+        b'"' => out.extend_from_slice(br#"\""#),
+        b'\\' => out.extend_from_slice(br"\\"),
+        0x08 => out.extend_from_slice(br"\b"),
+        0x0c => out.extend_from_slice(br"\f"),
+        b'\n' => out.extend_from_slice(br"\n"),
+        b'\r' => out.extend_from_slice(br"\r"),
+        b'\t' => out.extend_from_slice(br"\t"),
+        _ => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[(b >> 4) as usize],
+                HEX[(b & 0x0f) as usize],
+            ]);
+        }
+    }
+}
+
+fn write_json_str(s: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if start < i {
+                out.extend_from_slice(&bytes[start..i]);
+            }
+            write_json_escape_byte(b, out);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    out.push(b'"');
+}
+
+fn hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        val = (val << 4) | u16::from(d);
+    }
+    Some(val)
+}
+
 fn write_string(src: &[u8], span: Span, out: &mut Vec<u8>) -> Result<(), json::Error> {
-    let decoded = text(src, span).ok_or_else(refused)?;
-    json::to_writer(&mut *out, &*decoded)
+    let raw = span.of(src);
+    let inner = raw
+        .strip_prefix(b"\"")
+        .and_then(|s| s.strip_suffix(b"\""))
+        .ok_or_else(refused)?;
+    if !inner.contains(&b'\\')
+        && std::str::from_utf8(inner).is_ok_and(|s| !s.bytes().any(|b| b < 0x20))
+    {
+        out.extend_from_slice(raw);
+        return Ok(());
+    }
+    let inner_str = std::str::from_utf8(inner).map_err(|_| refused())?;
+    let bytes = inner_str.as_bytes();
+    out.push(b'"');
+    let mut i = 0;
+    let mut plain_start = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 {
+            return Err(refused());
+        }
+        if b != b'\\' {
+            i += 1;
+            continue;
+        }
+        if plain_start < i {
+            out.extend_from_slice(&bytes[plain_start..i]);
+        }
+        i += 1;
+        let esc = *bytes.get(i).ok_or_else(refused)?;
+        match esc {
+            b'"' => write_json_escape_byte(b'"', out),
+            b'\\' => write_json_escape_byte(b'\\', out),
+            b'/' => out.push(b'/'),
+            b'b' => write_json_escape_byte(0x08, out),
+            b'f' => write_json_escape_byte(0x0c, out),
+            b'n' => write_json_escape_byte(b'\n', out),
+            b'r' => write_json_escape_byte(b'\r', out),
+            b't' => write_json_escape_byte(b'\t', out),
+            b'u' => {
+                let code = hex4(bytes.get(i + 1..).ok_or_else(refused)?).ok_or_else(refused)?;
+                i += 5;
+                let ch = if (0xD800..=0xDBFF).contains(&code) {
+                    if bytes.get(i..i + 2) != Some(b"\\u") {
+                        return Err(refused());
+                    }
+                    let low = hex4(bytes.get(i + 2..).ok_or_else(refused)?).ok_or_else(refused)?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(refused());
+                    }
+                    i += 6;
+                    let cp =
+                        0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                    char::from_u32(cp).ok_or_else(refused)?
+                } else {
+                    if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err(refused());
+                    }
+                    char::from_u32(u32::from(code)).ok_or_else(refused)?
+                };
+                let mut buf = [0_u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                if s.len() == 1
+                    && (s.as_bytes()[0] < 0x20 || matches!(s.as_bytes()[0], b'"' | b'\\'))
+                {
+                    write_json_escape_byte(s.as_bytes()[0], out);
+                } else {
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            _ => return Err(refused()),
+        }
+        if esc != b'u' {
+            i += 1;
+        }
+        plain_start = i;
+    }
+    if plain_start < bytes.len() {
+        out.extend_from_slice(&bytes[plain_start..]);
+    }
+    out.push(b'"');
+    Ok(())
 }
 
 fn write_array<'s>(
@@ -265,7 +404,7 @@ fn write_object<'s>(
         first = false;
         let key = std::mem::take(&mut members[i].0);
         let value_at = members[i].1.start;
-        json::to_writer(&mut *out, &*key)?;
+        write_json_str(&key, out);
         out.push(b':');
         write_value(src, value_at, out, members)?;
     }
