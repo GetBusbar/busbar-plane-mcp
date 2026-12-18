@@ -599,3 +599,45 @@ fn the_frames_are_written_as_these_bytes() {
         r#"{"error":{"code":-32602,"message":"`params.notifications` opts in to no category this server delivers for you. busbar delivers `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, and `resourceSubscriptions` for uris your grant reaches — a subscription naming only resources you cannot read is a stream with nothing to say."},"id":7,"jsonrpc":"2.0"}"#
     );
 }
+
+#[test]
+fn upstream_list_changed_honors_subscription_filter_and_standing() {
+    let cat = catalogue(1, SECTION);
+    let params = crate::raw::Raw::of(&json!({"notifications":{"promptsListChanged":true}}));
+    let id = crate::raw::Raw::of(&json!(9));
+    let mut l = Listen::open(Some(&params), &id, 0, |_| true).expect("opened");
+    assert!(matches!(
+        l.step(&cat, &everything, &Standing::Live, &[], 0),
+        Stepped::Frames(_)
+    ));
+    // Tools change must not leak onto a prompts-only stream.
+    l.hear_list_changed(0);
+    assert_eq!(
+        l.step(&cat, &everything, &Standing::Live, &[], 1),
+        Stepped::Quiet
+    );
+    // Prompts change arrives tagged with this subscription's id.
+    l.hear_list_changed(1);
+    let Stepped::Frames(frames) = l.step(&cat, &everything, &Standing::Live, &[], 2) else {
+        panic!("expected prompts list_changed frame");
+    };
+    assert_eq!(
+        frames
+            .iter()
+            .map(crate::raw::Raw::as_text)
+            .collect::<Vec<_>>(),
+        [
+            r#"{"jsonrpc":"2.0","method":"notifications/prompts/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":9}}}"#
+        ]
+    );
+    // Lapsed standing ends the stream instead of delivering another list_changed frame.
+    l.hear_list_changed(1);
+    let lapsed = Standing::Lapsed {
+        message: "gone".to_string(),
+        reason: "identity_not_live".to_string(),
+    };
+    assert!(matches!(
+        l.step(&cat, &everything, &lapsed, &[], 3),
+        Stepped::End(_)
+    ));
+}

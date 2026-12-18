@@ -7111,4 +7111,64 @@ mod attempt_head_tests {
             .expect("H_PATH");
         assert_eq!(path.text().unwrap(), "/mcp");
     }
+
+    #[test]
+    fn demux_list_changed_broadcasts_on_shared_key_and_preserves_resight() {
+        for (method, expected_flags) in [
+            (
+                "notifications/tools/list_changed",
+                plane::DX_RESIGHT | plane::DX_BROADCAST,
+            ),
+            ("notifications/prompts/list_changed", plane::DX_BROADCAST),
+            ("notifications/resources/list_changed", plane::DX_BROADCAST),
+        ] {
+            let mut out = Reply::new();
+            assert!(demux_list_changed(method, &mut out).unwrap());
+            let mut recs = Records::new(out.as_bytes()).flatten();
+            let rec = recs.next().expect("DEMUX");
+            assert_eq!(rec.tag, tag::DEMUX);
+            let (head, tail) = rec.pod_tail::<DemuxRec>().unwrap();
+            assert_eq!(head.slot, 0);
+            assert_eq!(head.flags, expected_flags);
+            assert_eq!(tail, crate::held::LIST_CHANGED_SIGNAL_KEY.as_bytes());
+            assert!(recs.next().is_none());
+        }
+        let mut out = Reply::new();
+        assert!(!demux_list_changed("notifications/other", &mut out).unwrap());
+        assert!(out.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn watch_listen_emits_valid_ch_watch_sse_hold_channel() {
+        use busbar_plugin_sdk::records::FactTextRec;
+
+        let mut out = Reply::new();
+        wire::watch_listen(&mut out, 1, "test").unwrap();
+        let mut recs = Records::new(out.as_bytes()).flatten();
+        let rec = recs.next().expect("CHANNEL");
+        assert_eq!(rec.tag, tag::CHANNEL);
+        let (head, tail) = rec.pod_tail::<ChanRec>().unwrap();
+        assert_eq!(head.exchange, 1);
+        assert_eq!(head.carrier, plane::CARRIER_DEFAULT);
+        assert_eq!(head.flags, plane::CH_WATCH);
+        assert_eq!(head.framing, plane::CH_FRAME_SSE);
+        let mut nested = Records::new(tail).flatten();
+        let key = nested.next().expect("key");
+        assert_eq!(key.tag, generic::TEXT);
+        assert_eq!(key.text().unwrap(), "test");
+        let up = nested.next().expect("W_UPSTREAM");
+        assert_eq!(up.tag, generic::FACT_TEXT);
+        let (fact, name) = up.pod_tail::<FactTextRec>().unwrap();
+        assert_eq!(fact.key, plane::W_UPSTREAM);
+        assert_eq!(name, b"test");
+        let method = nested.next().expect("H_METHOD");
+        assert_eq!(method.tag, generic::H_METHOD);
+        assert_eq!(method.text().unwrap(), "POST");
+        let path = nested.next().expect("H_PATH");
+        assert_eq!(path.tag, generic::H_PATH);
+        assert_eq!(path.text().unwrap(), "/");
+        let body = nested.find(|r| r.tag == tag::UP_BODY).expect("UP_BODY");
+        let body_text = std::str::from_utf8(body.body).unwrap();
+        assert!(body_text.contains("subscriptions/listen"));
+    }
 }
