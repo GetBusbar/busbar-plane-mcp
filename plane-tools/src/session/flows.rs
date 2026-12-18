@@ -802,6 +802,9 @@ impl Mcp {
                 if let Some(caps) = rec.caps.as_ref() {
                     sessions::with_session_caps(&mut value, caps);
                 }
+                if let Some(level) = rec.log.as_deref() {
+                    sessions::with_session_log_level(&mut value, level);
+                }
                 self.dispatch_in_session(h, s, &Raw::of(&value), out)
             }
             Step::Initialize { .. } => Err(Fail::unsupported()),

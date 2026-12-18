@@ -113,7 +113,7 @@ pub enum NullableInteger<'a> {
     Milliseconds(Integer<'a>),
 }
 /// Severity of a log record or threshold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     /// Debug level or state.
     Debug,
@@ -131,6 +131,24 @@ pub enum Severity {
     Alert,
     /// Emergency level or state.
     Emergency,
+}
+
+impl Severity {
+    /// Parse an MCP syslog severity level name.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "debug" => Some(Self::Debug),
+            "info" => Some(Self::Info),
+            "notice" => Some(Self::Notice),
+            "warning" => Some(Self::Warning),
+            "error" => Some(Self::Error),
+            "critical" => Some(Self::Critical),
+            "alert" => Some(Self::Alert),
+            "emergency" => Some(Self::Emergency),
+            _ => None,
+        }
+    }
 }
 /// Current state of a task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -42,6 +42,8 @@ pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabi
 
 /// The `_meta` member a request names a log level in (the frames only a stream carries).
 const META_LOGGING_LEVEL: &str = "io.busbar/loggingLevel";
+/// The standard `_meta` key carrying the client's requested minimum log level (`2026-07-28`).
+pub const META_LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
 
 /// The header mirroring the body's `method`. REQUIRED on every request.
 pub const H_MCP_METHOD: &str = "mcp-method";
@@ -123,6 +125,7 @@ pub fn mirrored(body: &[u8], out: &mut Headers) {
     let meta = params.and_then(|p| member(body, p.start, "_meta"));
     let wants_stream = meta.is_some_and(|m| {
         member(body, m.start, META_LOGGING_LEVEL).is_some()
+            || member(body, m.start, META_LOG_LEVEL).is_some()
             || member(body, m.start, "progressToken").is_some_and(|t| !is_null(body, t))
     });
     out.push(

@@ -39,8 +39,9 @@ use crate::admin::{self, Verb};
 use crate::answer::{answer, Answer, STATUS_ACCEPTED};
 use crate::ask::{AskDecision, AskState, AskStateRef, Bind, Rejected, Retry, Seal};
 use crate::call::{
-    admit_trusted, judge_arguments, judge_continuation, outbound, outbound_program, settle_call_as,
-    Admission, AdmittedCall, CallLine, MemberReply, Settled, Trust,
+    admit_trusted, judge_arguments, judge_continuation, outbound_program, outbound_with_log,
+    requested_log_level, settle_call_as, Admission, AdmittedCall, CallLine, MemberReply, Settled,
+    Trust,
 };
 use crate::catalogue::ToolEntry;
 use crate::child::{react, unowned, Reaction};
@@ -2161,40 +2162,49 @@ fn unscreened_refusal(id: Option<Raw>) -> Refusal {
     }
 }
 
-/// The progress messages the member's event-stream answer has completed so far, relayed in order.
+/// The progress and log messages the member's event-stream answer has completed so far, relayed in order.
 fn relay_stream(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(to) = progress_to(s) else {
         return Ok(());
     };
-    let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
+    let caller = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref());
+    let log_level = requested_log_level(s.params.as_ref());
+    if caller.is_none() && log_level.is_none() {
         return Ok(());
-    };
+    }
     s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
     let mut begun = s.progress.streaming();
-    crate::call::progress_frames_bounded(&s.raw, &mut s.progress, caller, to, &mut |frame| {
-        write_progress(out, to, &mut begun, s.ses.as_mut(), &mut s.scratch, frame)
-    })?;
+    crate::call::stream_frames_bounded(
+        &s.raw,
+        &mut s.progress,
+        caller,
+        log_level,
+        to,
+        &mut |frame| write_progress(out, to, &mut begun, s.ses.as_mut(), &mut s.scratch, frame),
+    )?;
     if begun {
         s.progress.begin_stream();
     }
     Ok(())
 }
 
-/// One message of a stdio member (or of a `2024-11-05` member's stream) that is a progress notification,
+/// One message of a stdio member (or of a `2024-11-05` member's stream) that is a progress or log notification,
 /// relayed when it is this call's.
 fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(to) = progress_to(s) else {
         return Ok(());
     };
-    let Some(caller) = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref()) else {
+    let caller = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref());
+    let log_level = requested_log_level(s.params.as_ref());
+    if caller.is_none() && log_level.is_none() {
         return Ok(());
-    };
+    }
     s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
     let mut begun = s.progress.streaming();
     if s.output {
         return refuse_unscreened(s, out);
     }
-    if let Some(frame) = s.progress.frame(message, caller, to) {
+    if let Some(frame) = s.progress.stream_frame(message, caller, log_level, to) {
         write_progress(out, to, &mut begun, s.ses.as_mut(), &mut s.scratch, frame)?;
     }
     if begun {
@@ -2878,7 +2888,8 @@ impl Mcp {
         url: &str,
     ) -> Option<crate::call::OutboundCall> {
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
-        outbound(admitted, member, def, url, s.round, continuation)
+        let log_level = requested_log_level(s.params.as_ref());
+        outbound_with_log(admitted, member, def, url, s.round, continuation, log_level)
     }
 
     /// The call itself, built (`template`): on the attempt's exchange 0, or (after a look) on [`LOOK_CALL`],

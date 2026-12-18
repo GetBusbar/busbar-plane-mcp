@@ -1174,8 +1174,18 @@ pub(crate) fn into_path(mut url: String) -> String {
     url
 }
 
+/// Parse `params._meta["io.modelcontextprotocol/logLevel"]` when present and valid.
+#[must_use]
+pub(crate) fn requested_log_level(params: Option<&Raw>) -> Option<crate::ir::Severity> {
+    let meta = params.and_then(|p| member(p.as_bytes(), "_meta"))?;
+    let raw = member(meta, crate::codec::META_LOG_LEVEL)?;
+    let text = text_of(raw)?;
+    crate::ir::Severity::parse(&text)
+}
+
 /// THE REQUEST FOR ONE ROUND to `member`'s registration `def` at `url`, with the continuation that
 /// answers the previous round's ask.
+#[cfg(test)]
 #[must_use]
 pub fn outbound(
     admitted: &AdmittedCall,
@@ -1184,6 +1194,21 @@ pub fn outbound(
     url: &str,
     round: u32,
     continuation: Option<&Raw>,
+) -> Option<OutboundCall> {
+    outbound_with_log(admitted, member, def, url, round, continuation, None)
+}
+
+/// THE REQUEST FOR ONE ROUND to `member`'s registration `def` at `url`, with the continuation that
+/// answers the previous round's ask and an optional minimum log level.
+#[must_use]
+pub(crate) fn outbound_with_log(
+    admitted: &AdmittedCall,
+    member: &str,
+    def: &McpServerDefCfg,
+    url: &str,
+    round: u32,
+    continuation: Option<&Raw>,
+    log_level: Option<crate::ir::Severity>,
 ) -> Option<OutboundCall> {
     if url.is_empty() {
         return None;
@@ -1195,6 +1220,7 @@ pub fn outbound(
         url,
         &wire::dispatch_request_id(round),
         continuation,
+        log_level,
     )?;
 
     crate::adapt::param_mirror(
@@ -1231,7 +1257,7 @@ pub fn outbound_program(
         verb: "POST",
         target: Cow::Borrowed("/"),
         fields: Vec::new(),
-        body: call_request(admitted, member, def, "", id, continuation)?.body,
+        body: call_request(admitted, member, def, "", id, continuation, None)?.body,
     })
 }
 
@@ -1250,6 +1276,7 @@ fn call_request(
     url: &str,
     id: &impl Serialize,
     continuation: Option<&Raw>,
+    log_level: Option<crate::ir::Severity>,
 ) -> Option<wire::OutboundRequest> {
     let key = ToolKey::new(ServerId::new(member).ok()?, &admitted.entry.tool).ok()?;
     let initial = admitted.initial_input_responses.as_ref().map(|responses| {
@@ -1258,7 +1285,7 @@ fn call_request(
         })
     });
     let mut request = wire::OutboundRequest::default();
-    wire::tools_call_id(
+    wire::tools_call_id_with_log(
         &mut request,
         &wire::ToolsCall {
             url,
@@ -1269,6 +1296,7 @@ fn call_request(
             advertise: advertised(admitted, def),
             continuation: continuation.or(initial.as_ref()),
         },
+        log_level,
     )
     .ok()?;
     Some(request)
@@ -1537,6 +1565,8 @@ pub(crate) enum ProgressTo {
 pub(crate) struct ProgressRelay {
     /// Latest of the two endpoints' progress schemas. Each later revision adds optional fields.
     pub(crate) schema_revision: Option<crate::revision::Revision>,
+    /// Upstream and caller revisions for translating in-flight notifications.
+    revisions: Option<(Revision, Revision)>,
     /// `params._meta.progressToken` of the request now out to the member, as written.
     correlation: Option<(Raw, Revision, Revision)>,
     /// Messages relayed so far (never more than [`PROGRESS_MAX`]).
@@ -1575,6 +1605,8 @@ impl ProgressRelay {
 
     pub(crate) fn sent(&mut self, body: &[u8], source: Revision, caller: Option<Revision>) {
         (self.event, self.line, self.seen) = (0, 0, 0);
+        let target = caller.unwrap_or(Revision::R2026_07_28);
+        self.revisions = Some((source, target));
         self.correlation = None;
         if body.first() != Some(&b'{') {
             return;
@@ -1584,7 +1616,7 @@ impl ProgressRelay {
             .and_then(|meta| member(meta, "progressToken"))
             .filter(|token| *token != b"null")
             .and_then(crate::codec::wire_json::raw_of)
-            .map(|token| (token, source, caller.unwrap_or(Revision::R2026_07_28)));
+            .map(|token| (token, source, target));
     }
 
     /// Consume one complete SSE block, preserving offsets across body pieces (including split CRLF).
@@ -1656,42 +1688,69 @@ impl ProgressRelay {
     /// `notifications/progress`, not carrying the token busbar sent, over the size limit, or past the
     /// bound. `caller` is the caller's own token, as written. For a line the bytes are the JSON
     /// document; for a stream they are one `message` event.
+    #[cfg(test)]
     pub(crate) fn frame(&mut self, message: &[u8], caller: &Raw, to: ProgressTo) -> Option<&[u8]> {
+        self.stream_frame(message, Some(caller), None, to)
+    }
+
+    pub(crate) fn stream_frame(
+        &mut self,
+        message: &[u8],
+        caller: Option<&Raw>,
+        log_level: Option<crate::ir::Severity>,
+        to: ProgressTo,
+    ) -> Option<&[u8]> {
         use crate::codec::wire_json::{canonical, same_id};
         use crate::ir::{Identifier, Json, Metadata, Notification, Operation};
         // The size limit is the member's message as it arrived: padding does not make an oversized
         // message fit.
         if self.relayed >= PROGRESS_MAX
             || message.len() > PROGRESS_FRAME_MAX
-            || caller.as_bytes().len() > PROGRESS_FRAME_MAX
+            || caller.is_some_and(|c| c.as_bytes().len() > PROGRESS_FRAME_MAX)
         {
             return None;
         }
         let message = message.trim_ascii();
-        let (sent, source, target) = self.correlation.as_ref()?;
-        let mut request = crate::registry::read_request(*source, message).ok()?;
-        let Operation::Notification(Notification::Progress(progress)) = &mut request.operation
-        else {
-            return None;
+        let (source, target) = match (&self.correlation, self.revisions) {
+            (Some((_, s, t)), _) => (*s, *t),
+            (None, Some((s, t))) => (s, t),
+            (None, None) => return None,
         };
-        if !same_id(progress.token.json().bytes(), sent.as_bytes()) {
-            return None;
-        }
-        if self.schema_revision.unwrap_or(Revision::R2026_07_28) == Revision::R2026_07_28 {
-            if let Some(params) = member(message, "params") {
-                let meta = Json::read(params).ok()?.single_member("_meta").ok()?;
-                // This notification belongs to the in-flight call. Only subscriptions/listen
-                // delivers notifications under the modern subscription identifier.
-                if meta.is_some_and(|meta| meta.member(crate::subscribe::SUBSCRIPTION_ID).is_some())
-                {
+        let mut request = crate::registry::read_request(source, message).ok()?;
+        match &mut request.operation {
+            Operation::Notification(Notification::Progress(progress)) => {
+                let caller = caller?;
+                let (sent, _, _) = self.correlation.as_ref()?;
+                if !same_id(progress.token.json().bytes(), sent.as_bytes()) {
                     return None;
                 }
+                if self.schema_revision.unwrap_or(Revision::R2026_07_28) == Revision::R2026_07_28 {
+                    if let Some(params) = member(message, "params") {
+                        let meta = Json::read(params).ok()?.single_member("_meta").ok()?;
+                        // This notification belongs to the in-flight call. Only subscriptions/listen
+                        // delivers notifications under the modern subscription identifier.
+                        if meta.is_some_and(|meta| {
+                            meta.member(crate::subscribe::SUBSCRIPTION_ID).is_some()
+                        }) {
+                            return None;
+                        }
+                    }
+                }
+                // The caller owns the token. Only progress facts and metadata cross the relay.
+                progress.token = Identifier::from_json(Json::read(caller.as_bytes()).ok()?)?;
+                progress.extensions.clear();
             }
+            Operation::Notification(Notification::Message(log_msg)) => {
+                let threshold = log_level?;
+                if log_msg.level < threshold {
+                    return None;
+                }
+                log_msg.extensions.clear();
+                request.metadata = None;
+            }
+            _ => return None,
         }
 
-        // The caller owns the token. Only progress facts and metadata cross the relay.
-        progress.token = Identifier::from_json(Json::read(caller.as_bytes()).ok()?)?;
-        progress.extensions.clear();
         request.id = None;
         request.has_jsonrpc = true;
         request.extensions.clear();
@@ -1699,7 +1758,7 @@ impl ProgressRelay {
             request.metadata = None;
         }
         let mut bytes = Vec::new();
-        crate::registry::write_request(*target, &request, None, &mut bytes).ok()?;
+        crate::registry::write_request(target, &request, None, &mut bytes).ok()?;
         self.out.clear();
         if to == ProgressTo::Stream {
             self.out.extend_from_slice(b"event: message\ndata: ");
@@ -1754,10 +1813,22 @@ pub(crate) fn progress_slot(token: &str) -> Option<u64> {
 /// in arrival order, handed to `each` as the caller is written it; at most the relay's bound.
 /// `raw` is the whole answer held so far (`session::Call::raw`); only the bytes not yet looked at
 /// are read, and an event is read once, when its blank line arrives.
+#[cfg(test)]
 pub(crate) fn progress_frames_bounded<E>(
     raw: &[u8],
     relay: &mut ProgressRelay,
     caller: &Raw,
+    to: ProgressTo,
+    each: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    stream_frames_bounded(raw, relay, Some(caller), None, to, each)
+}
+
+pub(crate) fn stream_frames_bounded<E>(
+    raw: &[u8],
+    relay: &mut ProgressRelay,
+    caller: Option<&Raw>,
+    log_level: Option<crate::ir::Severity>,
     to: ProgressTo,
     each: &mut dyn FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -1769,7 +1840,9 @@ pub(crate) fn progress_frames_bounded<E>(
             .then(|| std::str::from_utf8(block).ok())
             .flatten()
             .and_then(|text| event_stream_events(text).next());
-        if let Some(frame) = data.and_then(|data| relay.frame(data.as_bytes(), caller, to)) {
+        if let Some(frame) =
+            data.and_then(|data| relay.stream_frame(data.as_bytes(), caller, log_level, to))
+        {
             each(frame)?;
         }
     }

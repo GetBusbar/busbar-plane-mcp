@@ -200,6 +200,26 @@ pub(crate) fn with_session_caps(message: &mut Value, caps: &crate::raw::Raw) {
     }
 }
 
+/// Inject the session's `logging/setLevel` threshold into a raised request's `_meta` unless the
+/// request already declared its own `io.modelcontextprotocol/logLevel`.
+pub(crate) fn with_session_log_level(message: &mut Value, level: &str) {
+    let Some(object) = message.as_object_mut() else {
+        return;
+    };
+    if !object.contains_key(&"method") {
+        return;
+    }
+    let params = object.entry("params").or_insert_with(Value::new_object);
+    let Some(params) = params.as_object_mut() else {
+        return;
+    };
+    let meta = params.entry("_meta").or_insert_with(Value::new_object);
+    if let Some(meta) = meta.as_object_mut() {
+        meta.entry(crate::codec::META_LOG_LEVEL)
+            .or_insert_with(|| Value::from(level));
+    }
+}
+
 /// The resources a session subscribed, kept as the array its record writes (`["uri",...]`): a new
 /// subscription is written into those bytes (the ones the record's commit carries), never held as a
 /// String of its own.
