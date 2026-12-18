@@ -7192,4 +7192,46 @@ mod attempt_head_tests {
         let body_text = std::str::from_utf8(body.body).unwrap();
         assert!(body_text.contains("subscriptions/listen"));
     }
+
+    #[test]
+    fn member_refusal_joins_www_authenticate_and_skips_oversized() {
+        use busbar_plugin_sdk::records::FactTextRec;
+
+        let mut head = Reply::new();
+        head.put_pair(generic::PAIR, "content-type", b"application/json")
+            .unwrap();
+        head.put_pair(
+            generic::PAIR,
+            "WWW-Authenticate",
+            br#"Bearer resource_metadata="http://localhost:9/.well-known/prm/mcp""#,
+        )
+        .unwrap();
+        head.put_pair(
+            generic::PAIR,
+            "www-authenticate",
+            br#"Bearer scope="mcp:write""#,
+        )
+        .unwrap();
+        let mut out = Reply::new();
+        wire::member_refusal(&mut out, head.as_bytes()).unwrap();
+        let mut recs = Records::new(out.as_bytes()).flatten();
+        let rec = recs.next().expect("F_MEMBER_REFUSAL");
+        assert_eq!(rec.tag, generic::FACT_TEXT);
+        let (fact, text) = rec.pod_tail::<FactTextRec>().unwrap();
+        assert_eq!(fact.key, plane::F_MEMBER_REFUSAL);
+        assert_eq!(
+            text,
+            br#"Bearer resource_metadata="http://localhost:9/.well-known/prm/mcp", Bearer scope="mcp:write""#
+        );
+        assert!(recs.next().is_none());
+
+        let mut oversized = Reply::new();
+        let big = vec![b'a'; plane::MEMBER_REFUSAL_MAX + 1];
+        oversized
+            .put_pair(generic::PAIR, "www-authenticate", &big)
+            .unwrap();
+        let mut empty = Reply::new();
+        wire::member_refusal(&mut empty, oversized.as_bytes()).unwrap();
+        assert!(empty.as_bytes().is_empty());
+    }
 }
