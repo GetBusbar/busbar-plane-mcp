@@ -371,7 +371,7 @@ impl Link {
                 self.stage = Stage::Initializing;
                 self.pending_post = Some((ladder::exchange::INITIALIZE, 0));
                 let mut request = OutboundRequest::default();
-                if let Err(error) = compat::initialize_request(
+                if let Err(error) = compat::initialize_session_request(
                     &mut request,
                     &self.template,
                     &self.address,

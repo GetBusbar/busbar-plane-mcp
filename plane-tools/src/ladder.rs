@@ -324,7 +324,7 @@ impl Ladder {
         first: Answer,
     ) -> Result<(Self, Exchange), crate::ir::Error> {
         let mut request = OutboundRequest::default();
-        compat::initialize_request(
+        compat::initialize_session_request(
             &mut request,
             &template,
             &template.target,
@@ -563,7 +563,7 @@ impl Ladder {
             // The member no longer knows the kept session: climb afresh, and if the climb fails this answer
             // is the call's.
             let mut request = OutboundRequest::default();
-            if let Err(error) = compat::initialize_request(
+            if let Err(error) = compat::initialize_session_request(
                 &mut request,
                 &self.template,
                 &self.template.target,
