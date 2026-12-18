@@ -2048,7 +2048,36 @@ pub(crate) fn settle_call_as(
                 Err(refusal) => ask_refused(admitted, &refusal),
             };
         }
-        Ok(wire::Answer::Error(error)) => wire::response_error(&body, error),
+        Ok(wire::Answer::Error(error)) => {
+            let outcome = wire::response_error(&body, error);
+            if let RpcOutcome::Error {
+                code: CODE_MISSING_CLIENT_CAPABILITY,
+                message,
+            } = outcome
+            {
+                let data = crate::codec::wire_json::member(&body, error.start, "data")
+                    .and_then(|span| crate::codec::wire_json::raw_at(&body, span));
+                let refusal = crate::tool_arrival::Refusal {
+                    status: STATUS_BAD_REQUEST,
+                    id: Some(admitted.id.clone()),
+                    code: CODE_MISSING_CLIENT_CAPABILITY,
+                    message: Cow::Owned(crate::cold::text(&message)),
+                    data,
+                };
+                let mut line = CallLine::resolved(
+                    &admitted.entry,
+                    vocab::OUTCOME_DISPATCHED,
+                    "missing_client_capability",
+                );
+                line.audit = Some(AuditRow::tool(&admitted.entry.namespaced, false));
+                return Settled::Answer {
+                    status: STATUS_BAD_REQUEST,
+                    body: refusal.body(),
+                    line,
+                };
+            }
+            outcome
+        }
         Err(failure) => failure,
     };
     upstream_failed(

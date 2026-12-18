@@ -53,8 +53,7 @@ YAML
     done
     plugins_block="$plugins_block
 secrets:
-  file: { module: file }
-  env: { module: env }"
+  file: { module: file }"
   fi
   cat > "$dir/config.yaml" <<YAML
 config_version: 1
