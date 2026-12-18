@@ -2466,3 +2466,18 @@ fn stateless_admission_refuses_session_task_control_before_asking() {
     assert!(refusal.message.contains("params.task"));
     assert!(!asked);
 }
+
+#[test]
+fn upstream_missing_client_capability_is_relayed_as_400_minus_32021() {
+    let (status, body, line) = answer_of(settle_far(
+        r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32021,"message":"Cannot request input","data":{"missing":["sampling"]}}}"#,
+    ));
+    assert_eq!(status, 400);
+    assert_eq!(
+        body["error"]["code"],
+        json!(crate::codec::CODE_MISSING_CLIENT_CAPABILITY)
+    );
+    assert_eq!(body["error"]["message"], json!("Cannot request input"));
+    assert_eq!(body["error"]["data"], json!({"missing": ["sampling"]}));
+    assert_eq!(line.outcome, "dispatched");
+}
