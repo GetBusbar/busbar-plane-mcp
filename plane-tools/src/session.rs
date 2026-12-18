@@ -6890,4 +6890,27 @@ mod attempt_head_tests {
             assert_eq!(read_head(records.as_bytes(), clock).2, seconds);
         }
     }
+
+    #[test]
+    fn sse_ask_reply_request_uses_member_path_not_full_url() {
+        let pending = crate::sessions::PendingSseAsk {
+            member: String::from("test"),
+            session: Some(String::from("up-ses-1")),
+            revision: crate::revision::Revision::R2025_06_18,
+            up_id: Raw::of(&busbar_plugin_sdk::json::json!(7)),
+        };
+        let mut out = Reply::new();
+        write_sse_ask_reply_request(
+            String::from("https://upstream.invalid/mcp"),
+            &pending,
+            br#"{"id":7,"jsonrpc":"2.0","result":{}}"#,
+            &mut out,
+        )
+        .unwrap();
+        let path = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == generic::H_PATH)
+            .expect("H_PATH");
+        assert_eq!(path.text().unwrap(), "/mcp");
+    }
 }

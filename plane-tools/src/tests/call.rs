@@ -2541,3 +2541,16 @@ fn match_caller_session_parses_and_defaults_false() {
         parsed.servers.get("test").expect("test")
     ));
 }
+
+#[test]
+fn sse_resume_meta_parses_last_event_id_and_retry_ms() {
+    let meta = crate::call::sse_resume_meta(
+        b"id: event-1\nretry: 500\ndata: \n\nid: event-2\nretry: not-a-number\ndata: \n\n",
+    );
+    assert_eq!(meta.last_event_id, Some("event-2"));
+    assert_eq!(meta.retry_ms, Some(500));
+
+    let nul = crate::call::sse_resume_meta(b"id: bad\0id\nretry: 250\ndata: \n\n");
+    assert_eq!(nul.last_event_id, None);
+    assert_eq!(nul.retry_ms, Some(250));
+}
