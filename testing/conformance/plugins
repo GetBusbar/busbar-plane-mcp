@@ -1,0 +1,7 @@
+# Companion plugins staged by plugin conformance CI beside busbar-plane-tools (core's test-harness
+# binary links no store, secret source, admin-token provider, or HTTP carrier).
+busbar-secret-file
+busbar-store-memory
+busbar-auth-admin-tokens
+busbar-auth-oauth
+busbar-transport-http
