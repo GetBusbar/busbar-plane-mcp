@@ -49,6 +49,45 @@ fn property_patterns_use_unanchored_ecma_matching_with_lookaround_and_backrefere
 }
 
 #[test]
+fn lookaround_and_backreference_patterns_fail_closed() {
+    for (pattern, key) in [
+        (r"target(?=_)", "target_host"),
+        (r"(?<=target_)host$", "target_host"),
+        (r"^(target)_\1$", "target_target"),
+    ] {
+        let schema = json!({"patternProperties": {pattern: {"format": "hostname"}}});
+        let error = guard(&schema, &json!({key: "169.254.169.254"}), public())
+            .expect_err("backtracking ECMA constructs fail closed on the linear-time engine");
+        assert_eq!(error.pointer, format!("/{key}"));
+        assert_eq!(error.why, ArgWhy::SchemaPattern);
+    }
+}
+
+#[test]
+fn unicode_brace_escapes_fail_closed_while_escaped_backslashes_compile() {
+    for (pattern, key) in [(r"\u{61}", "a"), (r"^[\u{61}]$", "a"), (r"\\\u{61}", r"\a")] {
+        let schema = json!({"patternProperties": {pattern: {"format": "hostname"}}});
+        let error = guard(&schema, &json!({key: "169.254.169.254"}), public())
+            .expect_err("Unicode code-point brace escapes fail closed instead of silently missing");
+        assert_eq!(error.pointer, format!("/{key}"));
+        assert_eq!(error.why, ArgWhy::SchemaPattern);
+    }
+
+    let escaped_pattern = r"\\u{61}";
+    let escaped_schema = json!({"patternProperties": {escaped_pattern: {"format": "hostname"}}});
+    let scan = guard(&escaped_schema, &json!({"a": "169.254.169.254"}), public())
+        .expect("an escaped backslash before u{61} is a literal backslash, not a Unicode escape");
+    assert_eq!(scan.declared_judged, 0);
+    assert_eq!(scan.strings_seen, 1);
+
+    let repeated_u = format!("\\{}", "u".repeat(61));
+    let key = repeated_u.as_str();
+    let error = guard(&escaped_schema, &json!({key: "169.254.169.254"}), public())
+        .expect_err("a literal backslash plus 61 u's still matches the escaped-backslash pattern");
+    assert_eq!(error.why, ArgWhy::CloudMetadata("169.254.169.254".into()));
+}
+
+#[test]
 fn ecma_character_classes_do_not_turn_nonmatching_names_into_host_fields() {
     for (pattern, key) in [(r"^\d+$", "١"), (r"^\w+$", "café")] {
         let schema = json!({"patternProperties": {pattern: {"format": "hostname"}}});
