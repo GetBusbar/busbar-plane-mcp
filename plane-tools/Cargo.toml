@@ -39,8 +39,6 @@ indexmap = { workspace = true }
 # The shared fast hasher behind every hash map on the request path.
 foldhash = { workspace = true }
 httpdate = { workspace = true }
-# The fleet's ECMA-262 property-pattern matcher; no schema/format validation of tool arguments.
-jsonschema = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
 # The WHATWG host parser (`url::Host::parse`) the argument guard reads a host with.
@@ -51,6 +49,7 @@ percent-encoding = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+jsonschema = { workspace = true }
 stats_alloc = { workspace = true }
 
 [[test]]

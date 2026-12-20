@@ -297,7 +297,7 @@ impl SchemaPlan {
 struct Patterns(std::sync::Mutex<BTreeMap<String, PatternSlot>>);
 
 /// Shared by every occurrence of the same expression, including a failed compilation.
-type PatternSlot = std::sync::Arc<std::sync::OnceLock<Option<jsonschema::Validator>>>;
+type PatternSlot = std::sync::Arc<std::sync::OnceLock<Option<json::SchemaCheck>>>;
 
 /// [`guard`] with the schema half already planned: `plan` is [`SchemaPlan::new`] of `schema`.
 ///
@@ -375,6 +375,8 @@ fn guard_written(
 struct Work {
     /// The schema-node lists, one per nesting level in use.
     lists: std::cell::RefCell<Vec<Vec<Span>>>,
+    /// The bytes a `patternProperties` expression is written into while compiling.
+    pattern: std::cell::RefCell<Vec<u8>>,
     /// The bytes a property name is written into before the pattern engine reads it.
     key: std::cell::RefCell<Vec<u8>>,
 }
@@ -1639,7 +1641,7 @@ fn matching_key<'a>(
     work: &'a Work,
     key: &'a str,
 ) -> impl Fn(&str, &PatternSlot) -> Result<bool, ArgWhy> + 'a {
-    let instance = std::cell::OnceCell::new();
+    let encoded = std::cell::OnceCell::new();
     move |pattern, slot| {
         let matcher = slot
             .get_or_init(|| {
@@ -1649,43 +1651,54 @@ fn matching_key<'a>(
                 }
                 #[cfg(test)]
                 counts::bump(&counts::PATTERN_COMPILES);
-                let schema = pattern_input(work, &PatternSchema { pattern })?;
-                jsonschema::validator_for(&schema).ok()
+                if has_unicode_brace_escape(pattern) {
+                    return None;
+                }
+                let mut bytes = work.pattern.try_borrow_mut().ok()?;
+                bytes.clear();
+                json::to_writer(&mut *bytes, &PatternSchema { pattern }).ok()?;
+                json::SchemaCheck::new(&bytes).ok()
             })
             .as_ref()
             .ok_or(ArgWhy::SchemaPattern)?;
-        let instance = instance
-            .get_or_init(|| {
-                #[cfg(test)]
-                counts::bump(&counts::PATTERN_KEYS);
-                pattern_input(work, key)
-            })
-            .as_ref()
-            .ok_or(ArgWhy::SchemaPattern)?;
-        match matcher.validate(instance) {
+        let ready = *encoded.get_or_init(|| {
+            #[cfg(test)]
+            counts::bump(&counts::PATTERN_KEYS);
+            let Ok(mut bytes) = work.key.try_borrow_mut() else {
+                return false;
+            };
+            bytes.clear();
+            json::to_writer(&mut *bytes, key).is_ok()
+        });
+        if !ready {
+            return Err(ArgWhy::SchemaPattern);
+        }
+        let bytes = work.key.try_borrow().map_err(|_| ArgWhy::SchemaPattern)?;
+        match matcher.validation_paths(&bytes) {
             Ok(()) => Ok(true),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    jsonschema::error::ValidationErrorKind::Pattern { .. }
-                ) =>
-            {
-                Ok(false)
-            }
+            Err((_, schema_path)) if schema_path == "/pattern" => Ok(false),
             Err(_) => Err(ArgWhy::SchemaPattern),
         }
     }
 }
 
-/// jsonschema consumes its own JSON tree. Reuse the call's byte buffer for that conversion.
-fn pattern_input<T: serde::de::DeserializeOwned>(
-    work: &Work,
-    value: &(impl serde::Serialize + ?Sized),
-) -> Option<T> {
-    let mut bytes = work.key.try_borrow_mut().ok()?;
-    bytes.clear();
-    json::to_writer(&mut *bytes, value).ok()?;
-    json::parse_foreign(&bytes[..]).ok()
+/// Detect an unescaped `\u{...}` Unicode code-point escape.
+///
+/// The SDK ECMA-262 translator rewrites any `\u` not followed by four hex digits to a literal `u`
+/// (Annex B non-Unicode mode), which would silently turn `\u{...}` into an ordinary nonmatch
+/// instead of matching the code point or failing closed.
+fn has_unicode_brace_escape(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('u') if chars.as_str().starts_with('{') => return true,
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+    false
 }
 
 struct Tuple<'a> {

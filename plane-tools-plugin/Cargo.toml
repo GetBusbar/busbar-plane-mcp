@@ -27,7 +27,7 @@ busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
 # The vendor-specification tests (tests/vendor_spec.rs): every message checked against the pinned MCP
-# schema of its revision by the fleet's JSON Schema validator, the one the plane's argument guard uses.
+# schema of its revision by the dev-only JSON Schema validator.
 jsonschema = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
