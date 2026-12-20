@@ -64,6 +64,14 @@ KEYS = {"schema", "suite", "status", "armed", "commit", "run_id", "evidence", "g
 class VerdictInputError(ValueError):
     pass
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise VerdictInputError("duplicate object member in verdict.json")
+        result[key] = value
+    return result
+
 def read_verdict(path):
     with open(path, "rb") as stream:
         before = os.fstat(stream.fileno())
@@ -81,7 +89,7 @@ def read_verdict(path):
                     or after.st_mtime_ns != before.st_mtime_ns
                     or after.st_ctime_ns != before.st_ctime_ns):
                 raise VerdictInputError("verdict.json changed while being read")
-    return json.loads(payload)
+    return json.loads(payload, object_pairs_hook=unique_object)
 
 def refuse(why):
     return {"suite": suite, "status": "fail", "armed": True,
@@ -303,6 +311,7 @@ selftest() (
   expect 1 "a verdict filed under another suite is red" '{"suite":"s2","status":"pass","armed":true}' 0
   expect 1 "an unarmed pass is red" '{"suite":"s1","status":"pass","armed":false}' 0
   expect 1 "a pass whose command failed is red" '{"suite":"s1","status":"pass","armed":true}' 1
+  expect 1 "a duplicated status is ambiguous" '{"suite":"s1","status":"fail","status":"pass","armed":true}' 0
   expect 1 "an unknown field is red" '{"suite":"s1","status":"pass","armed":true,"x":1}' 0
   expect 1 "another schema is red" '{"schema":"busbar.conformance.verdict/2","suite":"s1","status":"pass","armed":true}' 0
   expect 1 "a fail is red" '{"suite":"s1","status":"fail","armed":true}' 1

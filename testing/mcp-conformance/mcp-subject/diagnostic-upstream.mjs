@@ -497,6 +497,7 @@ const server = createServer((req, res) => {
     res.end();
     return;
   }
+  req.setEncoding("utf8");
   let raw = "";
   req.on("data", (c) => (raw += c));
   req.on("end", () => {
