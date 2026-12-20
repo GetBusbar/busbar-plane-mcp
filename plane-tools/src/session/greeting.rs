@@ -173,6 +173,22 @@ thread_local! {
     static CAPABILITIES_STAGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
+/// Wipes and clears [`CAPABILITIES_STAGE`] on every exit path (normal return, error, or unwind)
+/// and drops oversized allocations above [`CAPABILITIES_STAGE_KEEP`].
+struct CapabilitiesStageGuard(Vec<u8>);
+
+impl Drop for CapabilitiesStageGuard {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        buf.fill(0);
+        std::hint::black_box(buf.as_mut_slice());
+        buf.clear();
+        if buf.capacity() <= CAPABILITIES_STAGE_KEEP {
+            CAPABILITIES_STAGE.set(buf);
+        }
+    }
+}
+
 /// Enforce the `2026-07-28` `JSONObject` / `JSONValue` leaf contract (`string`, `integer`,
 /// `boolean`, nested `JSONObject`, or array of `JSONValue` — rejecting `null` and fractional
 /// numbers) over the canonicalized (last-key-wins) capability objects.
@@ -180,14 +196,15 @@ fn valid_modern_capabilities(body: &[u8], capabilities: spans::Span) -> bool {
     if !is_object(body, capabilities) {
         return false;
     }
-    let mut canonical = CAPABILITIES_STAGE.take();
-    canonical.clear();
-    let ok = canonical_at(body, capabilities, &mut canonical).is_ok()
-        && valid_canonical_capabilities(&canonical);
-    if canonical.capacity() <= CAPABILITIES_STAGE_KEEP {
-        CAPABILITIES_STAGE.set(canonical);
+    let mut canonical = CapabilitiesStageGuard(CAPABILITIES_STAGE.take());
+    canonical.0.clear();
+    // Reserve while empty so `canonical_at` does not reallocate and free an unwiped prefix.
+    let needed = capabilities.end.saturating_sub(capabilities.start);
+    if canonical.0.capacity() < needed {
+        canonical.0.reserve(needed);
     }
-    ok
+    canonical_at(body, capabilities, &mut canonical.0).is_ok()
+        && valid_canonical_capabilities(&canonical.0)
 }
 
 fn valid_canonical_capabilities(canonical: &[u8]) -> bool {
@@ -518,4 +535,21 @@ pub(super) fn request_body(revision: Revision, body: Vec<u8>, caps: &Raw) -> Opt
     let mut lowered = Vec::new();
     crate::registry::write_request(revision, &request, None, &mut lowered).ok()?;
     Some(lowered)
+}
+
+#[cfg(test)]
+mod capabilities_stage_tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_stage_is_wiped_and_cleared_after_validation() {
+        let body = br#"{"extensions":{"org.example/cap":{"token":"canary-secret-capability"}}}"#;
+        let span = spans::Span::new(0, body.len());
+        assert!(valid_modern_capabilities(body, span));
+        let retained = CAPABILITIES_STAGE.take();
+        assert!(
+            retained.is_empty(),
+            "CAPABILITIES_STAGE must not retain unwiped capability bytes after validation"
+        );
+    }
 }
