@@ -146,6 +146,121 @@ fn discovery_requires_the_modern_revision_and_its_cache_hints() {
     }
 }
 
+#[test]
+fn discovery_accepts_deeply_nested_capability_values_and_refuses_non_object_capabilities() {
+    let id = Greeting::Discover.id(2);
+    let mut nested = json!(true);
+    for _ in 0..40 {
+        nested = json!({"a": nested});
+    }
+    let body = reply(
+        &id,
+        json!({
+            "cacheScope": "private",
+            "capabilities": {"experimental": {"deep": nested}},
+            "resultType": "complete",
+            "supportedVersions": ["2026-07-28"],
+            "ttlMs": 0
+        }),
+    );
+    assert_eq!(
+        Greeting::Discover.answer(&body, &Raw::of(&id)),
+        Some(Next::Ready(Revision::R2026_07_28, Features::default()))
+    );
+
+    let bad = reply(
+        &id,
+        json!({
+            "cacheScope": "private",
+            "capabilities": {"experimental": {"bad": 1}},
+            "resultType": "complete",
+            "supportedVersions": ["2026-07-28"],
+            "ttlMs": 0
+        }),
+    );
+    assert_eq!(Greeting::Discover.answer(&bad, &Raw::of(&id)), None);
+}
+
+#[test]
+fn discovery_enforces_json_value_leaf_types_inside_modern_capabilities() {
+    let id = Greeting::Discover.id(2);
+    let discover = |capabilities: busbar_plugin_sdk::json::Value| {
+        reply(
+            &id,
+            json!({
+                "cacheScope": "private",
+                "capabilities": capabilities,
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "ttlMs": 0
+            }),
+        )
+    };
+    let mut deep = json!([1, -7, "null", "1.5", true, false, {"k": [0, "ok"]}]);
+    for _ in 0..40 {
+        deep = json!({"a": deep});
+    }
+    let valid = discover(json!({
+        "completions": {"items": [1, "a", true, false, {"nested": -42}]},
+        "logging": {"enabled": true, "levels": ["info", "warn"]},
+        "experimental": {"deep": deep},
+        "extensions": {"io.example/ext": {"count": 3, "tags": ["v1"]}}
+    }));
+    assert_eq!(
+        Greeting::Discover.answer(&valid, &Raw::of(&id)),
+        Some(Next::Ready(Revision::R2026_07_28, Features::default()))
+    );
+
+    for rejected in [
+        json!({"experimental": {"a": {"nested": null}}}),
+        json!({"experimental": {"a": {"nested": [1, null]}}}),
+        json!({"experimental": {"a": {"nested": 1.5}}}),
+        json!({"extensions": {"io.example/ext": {"items": [1, 1.5]}}}),
+        json!({"logging": {"level": null}}),
+        json!({"completions": {"ratio": 1.5}}),
+    ] {
+        let body = discover(rejected);
+        assert_eq!(Greeting::Discover.answer(&body, &Raw::of(&id)), None);
+    }
+}
+
+#[test]
+fn discovery_applies_last_key_wins_to_modern_capability_values() {
+    let id = Greeting::Discover.id(2);
+    let discover_raw = |capabilities: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":"{id}","result":{{"cacheScope":"private","capabilities":{capabilities},"resultType":"complete","supportedVersions":["2026-07-28"],"ttlMs":0}}}}"#
+        )
+        .into_bytes()
+    };
+    for accepted in [
+        r#"{"logging":{"level":null,"level":1}}"#,
+        r#"{"logging":{"\u006cevel":null,"level":1}}"#,
+        r#"{"experimental":{"a":1,"a":{"ok":true}}}"#,
+        r#"{"experimental":{"a":{"nested":1.5,"nested":2}}}"#,
+    ] {
+        let body = discover_raw(accepted);
+        assert_eq!(
+            Greeting::Discover.answer(&body, &Raw::of(&id)),
+            Some(Next::Ready(Revision::R2026_07_28, Features::default())),
+            "expected {accepted} to pass"
+        );
+    }
+    for rejected in [
+        r#"{"logging":{"level":1,"level":null}}"#,
+        r#"{"logging":{"level":1,"\u006cevel":null}}"#,
+        r#"{"experimental":{"a":{"ok":true},"a":1}}"#,
+        r#"{"experimental":{"a":{"nested":2,"nested":1.5}}}"#,
+    ] {
+        let body = discover_raw(rejected);
+        assert_eq!(
+            Greeting::Discover.answer(&body, &Raw::of(&id)),
+            None,
+            "expected {rejected} to fail"
+        );
+    }
+}
+
 fn attach(greet: u32, nested: &[u8]) -> Reply {
     let mut attached = Reply::new();
     attached

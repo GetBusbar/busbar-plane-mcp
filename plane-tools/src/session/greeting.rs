@@ -11,7 +11,9 @@ use busbar_plugin_sdk::records::{tag as generic, Records};
 use busbar_plugin_sdk::spans;
 
 use crate::client::jsonrpc::{read_answer, Answer};
-use crate::codec::wire_json::{int, is_object, member, text};
+use crate::codec::wire_json::{
+    canonical_at, each_element, int, is_integer, is_object, member, text,
+};
 use crate::raw::Raw;
 use crate::revision::{accept_offered, Revision};
 
@@ -63,24 +65,42 @@ impl Greeting {
                     }
                 };
                 let validator = result_schema(revision)?;
-                let value = json::parse_foreign(result.of(body)).ok()?;
-                if !validator.is_valid(&value) {
+                if !validator.is_valid(result.of(body)) {
                     return None;
                 }
-                if self == Self::Discover
-                    && (value["resultType"].as_str() != Some(crate::codec::RESULT_TYPE_COMPLETE)
-                        || !value["supportedVersions"]
-                            .as_array()?
-                            .iter()
-                            .any(|v| v.as_str() == Some(MODERN.wire())))
-                {
-                    return None;
+                let capabilities = member(body, result.start, "capabilities");
+                if self == Self::Discover {
+                    if !capabilities.is_some_and(|c| valid_modern_capabilities(body, c)) {
+                        return None;
+                    }
+                    let complete = member(body, result.start, "resultType")
+                        .and_then(|m| text(body, m))
+                        .as_deref()
+                        == Some(crate::codec::RESULT_TYPE_COMPLETE);
+                    let mut supports_modern = false;
+                    each_element(
+                        body,
+                        member(body, result.start, "supportedVersions")?,
+                        |v| {
+                            if text(body, v).as_deref() == Some(MODERN.wire()) {
+                                supports_modern = true;
+                            }
+                        },
+                    )?;
+                    if !complete || !supports_modern {
+                        return None;
+                    }
                 }
+                let has_capability = |name| {
+                    capabilities
+                        .and_then(|c| member(body, c.start, name))
+                        .is_some_and(|m| is_object(body, m))
+                };
                 Some(Next::Ready(
                     revision,
                     Features {
-                        tools: value["capabilities"]["tools"].is_object(),
-                        resources: value["capabilities"]["resources"].is_object(),
+                        tools: has_capability("tools"),
+                        resources: has_capability("resources"),
                     },
                 ))
             }
@@ -127,18 +147,128 @@ pub(super) struct Features {
 
 // The four documents contain the InitializeResult or DiscoverResult definition and its transitive
 // references from plane-tools-plugin/tests/vendor_spec/schema-<revision>.json, minus descriptive
-// annotations. The source license is plane-tools-plugin/tests/vendor_spec/MCP-LICENSE.txt.
-fn result_schema(revision: Revision) -> Option<&'static jsonschema::Validator> {
-    type Validator = OnceLock<Option<jsonschema::Validator>>;
+// and format annotations, normalized to JSON Schema 2020-12 for `json::SchemaCheck` (with
+// `2026-07-28`'s `JSONObject` using non-recursive `additionalProperties: true` so nested
+// capability payloads validate in O(1) evaluation depth, paired with `valid_modern_capabilities`
+// to enforce `JSONValue`'s no-null and integer-only leaf contract). The source license is
+// plane-tools-plugin/tests/vendor_spec/MCP-LICENSE.txt.
+fn result_schema(revision: Revision) -> Option<&'static json::SchemaCheck> {
+    type Validator = OnceLock<Option<json::SchemaCheck>>;
     static SCHEMAS: [Validator; crate::revision::ALL.len()] =
         [const { OnceLock::new() }; crate::revision::ALL.len()];
     SCHEMAS[revision as usize]
         .get_or_init(|| {
             let schemas = include_bytes!("child-greeting.schema.json");
             let part = member(schemas, 0, revision.wire())?;
-            jsonschema::validator_for(&json::parse_foreign(part.of(schemas)).ok()?).ok()
+            json::SchemaCheck::new(part.of(schemas)).ok()
         })
         .as_ref()
+}
+
+/// The largest canonicalized capabilities buffer kept on the thread between greetings.
+const CAPABILITIES_STAGE_KEEP: usize = 64 * 1024;
+
+thread_local! {
+    /// Reused per-thread buffer for canonicalizing `2026-07-28` capability objects.
+    static CAPABILITIES_STAGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Enforce the `2026-07-28` `JSONObject` / `JSONValue` leaf contract (`string`, `integer`,
+/// `boolean`, nested `JSONObject`, or array of `JSONValue` — rejecting `null` and fractional
+/// numbers) over the canonicalized (last-key-wins) capability objects.
+fn valid_modern_capabilities(body: &[u8], capabilities: spans::Span) -> bool {
+    if !is_object(body, capabilities) {
+        return false;
+    }
+    let mut canonical = CAPABILITIES_STAGE.take();
+    canonical.clear();
+    let ok = canonical_at(body, capabilities, &mut canonical).is_ok()
+        && valid_canonical_capabilities(&canonical);
+    if canonical.capacity() <= CAPABILITIES_STAGE_KEEP {
+        CAPABILITIES_STAGE.set(canonical);
+    }
+    ok
+}
+
+fn valid_canonical_capabilities(canonical: &[u8]) -> bool {
+    for name in ["completions", "logging"] {
+        if member(canonical, 0, name).is_some_and(|span| !is_json_object_values(span.of(canonical)))
+        {
+            return false;
+        }
+    }
+    for name in ["experimental", "extensions"] {
+        let Some(group) = member(canonical, 0, name) else {
+            continue;
+        };
+        let mut valid = true;
+        if !is_object(canonical, group)
+            || spans::scan(canonical, group.start, |m| {
+                valid &= is_json_object_values(m.value().of(canonical));
+            })
+            .is_none()
+            || !valid
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_json_object_values(raw: &[u8]) -> bool {
+    if raw.first() != Some(&b'{') {
+        return false;
+    }
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            b'{' | b'}' | b'[' | b']' | b':' | b',' | b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'"' => {
+                i += 1;
+                let mut closed = false;
+                while i < raw.len() {
+                    match raw[i] {
+                        b'\\' => i = i.saturating_add(2),
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b't' => {
+                if !raw[i..].starts_with(b"true") {
+                    return false;
+                }
+                i += 4;
+            }
+            b'f' => {
+                if !raw[i..].starts_with(b"false") {
+                    return false;
+                }
+                i += 5;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < raw.len()
+                    && matches!(raw[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                if !is_integer(&raw[start..i]) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// A session can be reused only with precisely its original client capability declaration.
