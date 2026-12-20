@@ -73,6 +73,7 @@ const EXTRA_FRAME_WINDOW_MS = 120;
 let child = null;          // the running fake-server, or null
 let childKey = null;       // the `mode\0transcript` it was started with
 let pending = [];          // requests awaiting frames, oldest first
+let queued = [];           // requests sharing an active requestId, waiting for its window to close
 let lineBuf = Buffer.alloc(0);
 
 function readControl() {
@@ -147,6 +148,7 @@ function ensureChild(want) {
       && !child.stdin.writableEnded && !child.stdin.destroyed) return;
   if (child) {
     for (const p of pending.splice(0)) p.abandon();
+    for (const q of queued.splice(0)) q.abandon();
     const retiring = child;
     child = null;                                // retired FIRST, so its late events are ignored
     try { retiring.kill('SIGKILL'); } catch { /* already gone */ }
@@ -190,6 +192,7 @@ function ensureChild(want) {
     const p = pending.shift();
     if (p) p.die(partial);
     for (const q of pending.splice(0)) q.die(Buffer.alloc(0));
+    for (const q of queued.splice(0)) q.die(Buffer.alloc(0));
   });
   // `close` follows stdout's final data/end; `exit` may precede their delivery.
   spawned.on('close', () => {
@@ -198,6 +201,7 @@ function ensureChild(want) {
     childKey = null;
     lineBuf = Buffer.alloc(0);
     for (const q of pending.splice(0)) q.die(Buffer.alloc(0));
+    for (const q of queued.splice(0)) q.die(Buffer.alloc(0));
   });
 }
 
@@ -276,6 +280,35 @@ function respond(res, frames) {
   res.end();
 }
 
+function dispatchEntry(entry) {
+  if (entry.done) return;
+  pending.push(entry);
+  process.stderr.write(`http-fake-server: ${new Date().toISOString()} -> child mode=${entry.mode} pending=${pending.length} queued=${queued.length}\n`);
+  try {
+    child.stdin.write(Buffer.concat([entry.body, Buffer.from('\n')]));
+  } catch {
+    entry.die(Buffer.alloc(0));                  // stdin already closed: the peer is dead
+  }
+}
+
+function promoteQueued(requestId) {
+  if (requestId === undefined) return;
+  if (pending.some((q) => q.requestId === requestId)) return;
+  const idx = queued.findIndex((q) => q.requestId === requestId);
+  if (idx < 0) return;
+  const [next] = queued.splice(idx, 1);
+  if (next.done) {
+    promoteQueued(requestId);
+    return;
+  }
+  if (!child || child.killed || child.exitCode !== null
+      || child.stdin.writableEnded || child.stdin.destroyed) {
+    next.die(Buffer.alloc(0));
+    return;
+  }
+  dispatchEntry(next);
+}
+
 const server = createServer((req, res) => {
   // EVERY REQUEST IS LOGGED, on stderr, before anything else. A seam verdict is read off the
   // TRANSCRIPT the fake server's child writes, and a transcript can be empty for two completely
@@ -323,6 +356,8 @@ const server = createServer((req, res) => {
       // id nobody can know.
       requestId: parsed && typeof parsed === 'object' && !Array.isArray(parsed)
         ? parsed.id : undefined,
+      body,
+      mode: control.mode,
       frames: [],
       closing: false,
       done: false,
@@ -331,6 +366,7 @@ const server = createServer((req, res) => {
         this.done = true;
         pending = pending.filter((x) => x !== this);
         respond(res, this.frames);
+        promoteQueued(this.requestId);
       },
       // The child died mid-frame. Write whatever bytes it managed and TEAR THE SOCKET DOWN: the
       // client must see a broken response, because that is what happened.
@@ -338,6 +374,7 @@ const server = createServer((req, res) => {
         if (this.done) return;
         this.done = true;
         pending = pending.filter((x) => x !== this);
+        queued = queued.filter((x) => x !== this);
         try {
           res.writeHead(200, { 'content-type': 'application/json' });
           for (const f of this.frames) res.write(f);
@@ -349,19 +386,26 @@ const server = createServer((req, res) => {
       abandon() {
         if (this.done) return;
         this.done = true;
+        pending = pending.filter((x) => x !== this);
+        queued = queued.filter((x) => x !== this);
         try { res.socket.destroy(); } catch { /* already gone */ }
       },
     };
-    pending.push(entry);
-    process.stderr.write(`http-fake-server: ${new Date().toISOString()} -> child mode=${control.mode} pending=${pending.length}\n`);
     // NO TIMEOUT HERE, and that is the `stall` mode contract: an upstream that never answers is
     // answered by nothing. busbar's own per-upstream deadline is what ends this, and making that
     // deadline observable is the whole of SEAM.UPSTREAM-FAILURE-IS-TOOL-ERROR.
-    res.on('close', () => { entry.done = true; pending = pending.filter((x) => x !== entry); });
-    try {
-      child.stdin.write(Buffer.concat([body, Buffer.from('\n')]));
-    } catch {
-      entry.die(Buffer.alloc(0));                  // stdin already closed: the peer is dead
+    res.on('close', () => {
+      const wasPending = pending.includes(entry);
+      entry.done = true;
+      pending = pending.filter((x) => x !== entry);
+      queued = queued.filter((x) => x !== entry);
+      if (wasPending) promoteQueued(entry.requestId);
+    });
+    if (entry.requestId !== undefined && pending.some((q) => q.requestId === entry.requestId)) {
+      queued.push(entry);
+      process.stderr.write(`http-fake-server: ${new Date().toISOString()} queued id=${JSON.stringify(entry.requestId)} mode=${control.mode} pending=${pending.length} queued=${queued.length}\n`);
+    } else {
+      dispatchEntry(entry);
     }
   });
 });

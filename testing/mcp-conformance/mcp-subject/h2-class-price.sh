@@ -79,7 +79,11 @@ export H2_RATE_CARD_YAML="  rate_card:
 
 # ── (1) THE CARD MUST BE ABLE TO NAME THE CLASSES ─────────────────────────────────────────────────
 h2_boot "$WORK" "$H2_GROUPS_YAML" || {
-  echo "FAIL	(1) a node whose tools.rate_card prices this plane's declared classes 'tool_calls' and 'bytes' did not boot: $(grep -v '^\s*$' "$WORK/busbar.log" 2>/dev/null | tail -1 | cut -c1-300)"
+  if [ "${H2_BOOT_PHASE:-}" = "approve" ]; then
+    echo "FAIL	(1) the node booted with tools.rate_card, but post-start server approval failed: $(grep -v '^\s*$' "$WORK/busbar.log" 2>/dev/null | tail -1 | cut -c1-300)"
+  else
+    echo "FAIL	(1) a node whose tools.rate_card prices this plane's declared classes 'tool_calls' and 'bytes' did not boot (phase=${H2_BOOT_PHASE:-unknown}): $(grep -v '^\s*$' "$WORK/busbar.log" 2>/dev/null | tail -1 | cut -c1-300)"
+  fi
   exit 1
 }
 
@@ -89,8 +93,7 @@ detail=""
 read -r kid bound <<<"$(h2_mint h2-oracle)"
 [ -n "$bound" ] || { h2_verdict FAIL "mint failed"; exit 1; }
 
-read -r call_status _ <<<"$(h2_call "$bound" "price")"
-[ "$call_status" = "200" ] || { failures=$((failures+1)); detail="${detail}call_status=${call_status}(want 200); "; }
+h2_served "$bound" "price" || { failures=$((failures+1)); detail="${detail}h2_served(price) failed; "; }
 sleep 2
 
 # ── THE CONTROL: billing is ON and the row is there ───────────────────────────────────────────────

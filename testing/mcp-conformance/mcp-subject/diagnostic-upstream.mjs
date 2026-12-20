@@ -162,6 +162,8 @@ TOOLS.streaming_elicitation = {
 TOOLS.logging_tool = {
   description:
     "SEP-2575: logs through the request-scoped, logLevel-gated channel so the no-log-without-logLevel rule is exercised",
+  streams: true,
+  logs: true,
   result: () => ({
     content: [
       { type: "text", text: "logged through the request-scoped, logLevel-gated channel" },
@@ -479,6 +481,18 @@ const sendStream = (res, id, tool, progressToken) => {
       res.write(`data: ${JSON.stringify(frame)}\n\n`);
     }
   }
+  if (tool.logs) {
+    const logFrame = {
+      jsonrpc: "2.0",
+      method: "notifications/message",
+      params: {
+        level: "info",
+        logger: "diagnostic-upstream",
+        data: "logged through the request-scoped, logLevel-gated channel",
+      },
+    };
+    res.write(`data: ${JSON.stringify(logFrame)}\n\n`);
+  }
   const result = {
     jsonrpc: "2.0",
     id,
@@ -571,25 +585,34 @@ const server = createServer((req, res) => {
       if (tool.rpcError) {
         return rpcError(res, 200, id, tool.rpcError.code, tool.rpcError.message);
       }
-      const answer = () =>
-        send(res, 200, {
-          jsonrpc: "2.0",
-          id,
-          result: { resultType: "complete", ...tool.result(undefined, args) },
-        });
+      const payload = {
+        jsonrpc: "2.0",
+        id,
+        result: { resultType: "complete", ...tool.result(undefined, args) },
+      };
       // A REAL delay when the tool declares one. The SEP-2663 scenarios assert on WHEN a task
       // settles — still working at the first poll, still cancellable sixty seconds later — so a
       // fixture that returned instantly would make every cancel check pass with nothing to cancel.
       const seconds = tool.sleepSeconds ? tool.sleepSeconds(args) : 0;
       if (seconds > 0) {
-        const timer = setTimeout(answer, seconds * 1000);
+        const body = JSON.stringify(payload);
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+        });
+        res.flushHeaders();
+        const timer = setTimeout(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.end(body);
+          }
+        }, seconds * 1000);
         // busbar ABORTS the in-flight upstream request when a task is cancelled, which drops the
         // connection. Clearing the timer on close stops this process holding a pending write to a
         // socket nobody is reading for the rest of the run.
         res.on("close", () => clearTimeout(timer));
         return undefined;
       }
-      return answer();
+      return send(res, 200, payload);
     }
     return rpcError(res, 404, id, -32601, `method ${msg.method} is not implemented`);
   });

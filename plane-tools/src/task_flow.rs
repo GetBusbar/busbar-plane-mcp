@@ -1297,7 +1297,7 @@ impl Mcp {
                 self.record_line(out, &mut s.scratch, &line)?;
                 let end = match leg {
                     call::Leg::Done(result) => {
-                        self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
+                        self.usage(out, bytes_in)?;
                         // Task retrieval is stateless. Apply the producing member's Apps policy while its
                         // admitted identity is available, before retaining the result for retrieval.
                         let result = if self

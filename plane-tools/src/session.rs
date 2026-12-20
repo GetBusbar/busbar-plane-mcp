@@ -668,7 +668,6 @@ pub struct Call {
     /// Revision agreed with the attached stdio member.
     channel_revision: crate::registry::Revision,
     pub(crate) slot: u64,
-    pub(crate) sent_bytes: u64,
     /// The host's wall clock (Unix ns), read once at the entry of the op in progress (request, probe,
     /// piece; the ops that read the wall clock): every later reading in the op is this value.
     pub(crate) wall_ns: u64,
@@ -932,7 +931,6 @@ impl Call {
             child_joining: false,
             runner_due: None,
             child_deadline: None,
-            sent_bytes: 0,
             wall_ns: 0,
             callback_mono_ns: 0,
             ses: None,
@@ -3493,7 +3491,6 @@ impl Mcp {
         out.put(tag::UP_BODY, &call.body)?;
         s.operation_sent = true;
         s.progress.sent_http(call, s.revision);
-        s.sent_bytes = s.sent_bytes.saturating_add(call.body.len() as u64);
         Ok(())
     }
 
@@ -5326,13 +5323,6 @@ impl Mcp {
                 }
                 self.write_minted(s, out)?;
                 wire::forward(out, &admitted.entry.server, false)?;
-                wire::audit(
-                    out,
-                    &mut s.scratch,
-                    plane::AUDIT_APPLIED,
-                    "mcp_tool.call",
-                    format_args!("mcp_tool:{}", admitted.entry.namespaced),
-                )?;
                 // A retry of a relayed ask is the next round of its exchange.
                 if let Some(relay) = &admitted.relay {
                     s.round = relay.round;
@@ -5593,7 +5583,6 @@ impl Mcp {
         self.channel_write(out, &body, plane::MSG_TEXT | plane::MSG_ASK)?;
         s.operation_sent = true;
         s.progress.sent(&body, s.channel_revision, s.revision);
-        s.sent_bytes = s.sent_bytes.saturating_add(body.len() as u64);
         // A task can acknowledge dispatch once the plane has emitted its write intent.
         self.task_respond(h, s, out)
     }
@@ -5656,7 +5645,7 @@ impl Mcp {
                 body: refusal.body(),
                 line: CallLine::connect_required(&admitted.entry),
             };
-            return self.conclude(h, s, &admitted, settled, 0, out);
+            return self.conclude(h, s, &admitted, settled, None, out);
         }
         Ok(())
     }
@@ -5884,7 +5873,16 @@ impl Mcp {
             if s.sse && s.status == 200 {
                 if s.output {
                     use crate::call::GatedEvents;
-                    match s.progress.gated_events(&s.raw, s.round) {
+                    let fallback_id;
+                    let sent_id = match s.http_sent.as_ref() {
+                        Some(id) => id,
+                        None => {
+                            fallback_id =
+                                Raw::of(&crate::client::jsonrpc::dispatch_request_id(s.round));
+                            &fallback_id
+                        }
+                    };
+                    match s.progress.gated_events(&s.raw, sent_id) {
                         GatedEvents::Refuse => return refuse_unscreened(s, out),
                         GatedEvents::Answered if s.ladder.is_none() && s.task.is_none() => {
                             let raw = std::mem::take(&mut s.raw);
@@ -6086,7 +6084,7 @@ impl Mcp {
         if !s.responded {
             if let Some(admitted) = s.admitted.clone() {
                 let settled = crate::call::upstream_failed(&admitted, WHY);
-                self.conclude(h, s, &admitted, settled, 0, out)?;
+                self.conclude(h, s, &admitted, settled, None, out)?;
             }
         }
         s.finish(out)
@@ -6409,7 +6407,7 @@ impl Mcp {
             let leg = crate::call::leg_of(&settled, raw, sse, &sent_id);
             return self.task_settle(h, s, &admitted, (settled, leg), bytes_in, out);
         }
-        self.conclude(h, s, &admitted, settled, bytes_in, out)
+        self.conclude(h, s, &admitted, settled, Some(bytes_in), out)
     }
 
     /// The member failed after this call's answer began as an event stream: the failure is the
@@ -6426,7 +6424,7 @@ impl Mcp {
             return Ok(());
         };
         let settled = crate::call::upstream_failed(&admitted, reason);
-        self.conclude(h, s, &admitted, settled, 0, out)
+        self.conclude(h, s, &admitted, settled, None, out)
     }
 
     fn conclude(
@@ -6435,7 +6433,7 @@ impl Mcp {
         s: &mut Call,
         admitted: &AdmittedCall,
         settled: Settled,
-        bytes_in: u64,
+        bytes_in: Option<u64>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         match settled {
@@ -6446,7 +6444,9 @@ impl Mcp {
                 }
                 let (status, body) = self.apps_reply(s, admitted, out, status, body)?;
                 s.answer(out, status, &body)?;
-                self.usage(out, s.sent_bytes.saturating_add(bytes_in))?;
+                if let Some(bytes_in) = bytes_in {
+                    self.usage(out, bytes_in)?;
+                }
                 Ok(())
             }
             Settled::Relay { result, round } => {

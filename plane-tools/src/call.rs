@@ -1695,7 +1695,7 @@ impl ProgressRelay {
 
     /// A gated POST cannot wait for transport EOF: the member may hold the connection open
     /// after a result, notification or server request. Inspect completed messages in wire order.
-    pub(crate) fn gated_events(&mut self, raw: &[u8], round: u32) -> GatedEvents {
+    pub(crate) fn gated_events(&mut self, raw: &[u8], sent_id: &Raw) -> GatedEvents {
         let mut result = GatedEvents::Pending;
         while let Some(block) = self.next_event(raw) {
             let Ok(text) = std::str::from_utf8(block) else {
@@ -1711,7 +1711,7 @@ impl ProgressRelay {
             if crate::codec::wire_json::at(bytes, "/method").is_some() {
                 return GatedEvents::Refuse;
             }
-            match wire::parse_response_id(bytes, &wire::dispatch_request_id(round)) {
+            match wire::parse_response_id(bytes, sent_id) {
                 RpcOutcome::Result(_) | RpcOutcome::Error { .. } => result = GatedEvents::Answered,
                 _ => return GatedEvents::Refuse,
             }

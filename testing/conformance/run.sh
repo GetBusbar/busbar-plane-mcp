@@ -454,11 +454,37 @@ else
   || { say "busbar $pin could not be fetched"; exit 2; }
 fi
 if [ -f .busbar-ref ]; then
-  python3 -I - "$BUSBAR_CHECKOUT/scripts/ci-product-pins.json" "$sdk_pin" <<'PYSDK' || exit 2
-import json, sys
+  python3 -I - "$BUSBAR_CHECKOUT/scripts/ci-product-pins.json" "$sdk_pin" "$here/Cargo.lock" <<'PYSDK' || exit 2
+import json, re, sys, tomllib
+
+def resolve_sdk_pin(pin, lock_path):
+    if re.fullmatch(r'[0-9a-f]{40}', pin):
+        return pin
+    if pin != 'engine-green':
+        raise SystemExit(f'unsupported SDK pin: {pin}')
+    try:
+        with open(lock_path, 'rb') as stream:
+            lock = tomllib.load(stream)
+    except OSError as exc:
+        raise SystemExit(f'cannot read {lock_path} to resolve {pin}: {exc}')
+    revs = set()
+    for pkg in lock.get('package', ()):
+        if pkg.get('name') == 'busbar-plugin-sdk':
+            m = re.search(r'#([0-9a-f]{40})$', pkg.get('source', ''))
+            if m:
+                revs.add(m.group(1))
+    if len(revs) != 1:
+        raise SystemExit(f'could not resolve unique busbar-plugin-sdk commit from {lock_path}')
+    return next(iter(revs))
+
 with open(sys.argv[1]) as stream:
     actual = json.load(stream)['sdk']
-if actual != sys.argv[2]:
+plugin_raw = sys.argv[2]
+if re.fullmatch(r'[0-9a-f]{40}', actual):
+    expected = resolve_sdk_pin(plugin_raw, sys.argv[3])
+    if actual != expected:
+        raise SystemExit('assembled host and plugin SDK differ; qualify a coherent cohort')
+elif actual != plugin_raw:
     raise SystemExit('assembled host and plugin SDK differ; qualify a coherent cohort')
 PYSDK
 fi
