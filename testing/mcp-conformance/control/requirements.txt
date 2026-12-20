@@ -9,3 +9,5 @@
 # stateless revision 2026-07-28 (server/discover, per-request _meta, MRTR,
 # subscriptions/listen). See the battery document, section "Control".
 mcp==2.2.0
+# Pin transitive starlette dependency for CVE-2026-156195 and CVE-2026-152758.
+starlette==1.11.2
