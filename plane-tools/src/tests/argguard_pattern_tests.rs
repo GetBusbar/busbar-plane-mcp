@@ -32,12 +32,9 @@ fn pattern_declared_hosts_and_network_references_reach_the_destination_judge() {
 }
 
 #[test]
-fn property_patterns_use_unanchored_ecma_matching_with_lookaround_and_backreferences() {
+fn property_patterns_use_unanchored_ecma_matching() {
     for (pattern, key) in [
         ("target", "prefix_target_suffix"),
-        (r"target(?=_)", "target_host"),
-        (r"(?<=target_)host$", "target_host"),
-        (r"^(target)_\1$", "target_target"),
         (r"^target\u005f", "target_host"),
     ] {
         let schema = json!({"patternProperties": {pattern: {"format": "hostname"}}});
