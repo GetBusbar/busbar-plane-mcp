@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { request } from 'node:http';
 import assert from 'node:assert/strict';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -36,6 +37,26 @@ test('ordinary upstream MRTR accepts known and extra answers equivalently and re
           'mcp-protocol-version': '2026-07-28' }, body: JSON.stringify(body), signal: AbortSignal.timeout(3000) });
       return response.json();
     }
+    // Two HTTP chunks split the first UTF-8 scalar in the correlation id.
+    const unicodeId = '測試';
+    const bytes = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: unicodeId, method: 'tools/list',
+      params: { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } } }));
+    const split = bytes.indexOf(unicodeId) + 1;
+    const req = request({ hostname: '127.0.0.1', port, path: '/mcp/test', method: 'POST',
+      headers: { 'content-type': 'application/json', 'mcp-method': 'tools/list',
+        'mcp-protocol-version': '2026-07-28', 'transfer-encoding': 'chunked' },
+      signal: AbortSignal.timeout(3000) });
+    const received = once(req, 'response');
+    await new Promise((resolve, reject) => {
+      req.write(bytes.subarray(0, split), (error) => error ? reject(error) : resolve());
+    });
+    // Let the loopback reader consume the prefix before sending the continuation.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    req.end(bytes.subarray(split));
+    const [response] = await received;
+    const chunks = [];
+    for await (const chunk of response) chunks.push(chunk);
+    assert.equal(JSON.parse(Buffer.concat(chunks).toString('utf8')).id, unicodeId);
     const known = { user_name: { action: 'accept', content: { name: 'Alice' } } };
     const baseline = await call(known);
     const extras = await call({ ...known, unknown_extra_key: { action: 'accept', content: { foo: 'bar' } },
