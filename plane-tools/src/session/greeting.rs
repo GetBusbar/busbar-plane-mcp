@@ -519,3 +519,20 @@ pub(super) fn request_body(revision: Revision, body: Vec<u8>, caps: &Raw) -> Opt
     crate::registry::write_request(revision, &request, None, &mut lowered).ok()?;
     Some(lowered)
 }
+
+#[cfg(test)]
+mod capabilities_stage_tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_stage_is_wiped_and_cleared_after_validation() {
+        let body = br#"{"extensions":{"org.example/cap":{"token":"canary-secret-capability"}}}"#;
+        let span = spans::Span::new(0, body.len());
+        assert!(valid_modern_capabilities(body, span));
+        let retained = CAPABILITIES_STAGE.take();
+        assert!(
+            retained.is_empty(),
+            "CAPABILITIES_STAGE must not retain unwiped capability bytes after validation"
+        );
+    }
+}
