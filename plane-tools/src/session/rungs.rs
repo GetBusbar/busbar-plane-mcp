@@ -421,7 +421,6 @@ impl Mcp {
         }
         out.put(tag::UP_BODY, &exchange.call.body)?;
         s.progress.sent_http(&exchange.call, s.revision);
-        s.sent_bytes = s.sent_bytes.saturating_add(exchange.call.body.len() as u64);
         s.raw.clear();
         s.rung_status = 0;
         s.rung_sse = false;

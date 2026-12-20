@@ -73,10 +73,10 @@ h2_boot() {
   local dir="$1" groups_yaml="$2"
   mkdir -p "$dir"
   dir="$(cd "$dir" && pwd)"
+  H2_BOOT_PHASE="setup"
   H2_WORKDIR="$dir"
   mcp_fixture_prepare_tls "$dir/tls" || return 1
-  H2_EGRESS_DIR="$dir/egress"
-  mkdir -p "$H2_EGRESS_DIR"
+  H2_EGRESS_DIR="$(mktemp -d "$dir/egress.XXXXXX")" || return 1
 
   read -r H2_DATA_PORT H2_ADMIN_PORT H2_UPSTREAM_PORT <<<"$(h2_free_ports)"
   H2_CANON="$(subject_canonical_uri "$H2_DATA_PORT")"
@@ -120,6 +120,7 @@ YAML
 }  fees: { per_request: 1 }
 ${H2_RATE_CARD_YAML:-$H2_RATE_CARD_DEFAULT}" || return 1
 
+  H2_BOOT_PHASE="start"
   RUST_LOG=warn "$H2_BIN" -c "$dir/config.yaml" --providers "$dir/providers.yaml" >"$dir/busbar.log" 2>&1 &
   H2_BUSBAR_PID=$!
 
@@ -134,7 +135,9 @@ ${H2_RATE_CARD_YAML:-$H2_RATE_CARD_DEFAULT}" || return 1
     sleep 1
   done
 
-  h2_approve_server
+  H2_BOOT_PHASE="approve"
+  h2_approve_server || return 1
+  H2_BOOT_PHASE="ready"
 }
 
 # THE OPERATOR'S APPROVAL CEREMONY — connect re-contacts the registered server, re-pins it and

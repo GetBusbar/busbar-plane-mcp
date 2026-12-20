@@ -109,9 +109,14 @@ if [ -z "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] || [ -n "${MCP_WIRE_ORIGINAL:-}" ]; 
 fi
 
 leg official-control bash testing/mcp-conformance/mcp-conformance.sh --official-control
-if [ -z "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] || "$MCP_CONTROL_VENV/bin/python" -c 'import mcp' >/dev/null 2>&1; then
+_bundle_platform="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("platform",""))' "$(dirname "$MCP_CONTROL_VENV")/identity.json" 2>/dev/null || true)"
+_host_platform="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+if [ -n "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] && [ -n "$_bundle_platform" ] && [ "$_host_platform" != "$_bundle_platform" ]; then
+  say "battery-control: skipped in gate mode on ${_host_platform} (pinned python wheels target ${_bundle_platform})"
+else
   leg battery-control  bash testing/mcp-conformance/mcp-conformance.sh --battery-control
 fi
+unset _bundle_platform _host_platform
 leg negative-control bash testing/mcp-conformance/scripts/negative-control.sh
 
 # The subject: in 1.6.0 gate mode (BUSBAR_CONFORMANCE_SUBJECT), use the gate's SHA-256-verified
