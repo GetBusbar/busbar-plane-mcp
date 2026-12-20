@@ -5916,7 +5916,11 @@ impl Mcp {
                 }
             }
         }
-        if flags & plane::P_END != 0 && !s.failed && !s.responded {
+        let task_awaiting_end = s
+            .task
+            .as_ref()
+            .is_some_and(|t| t.runner && t.live && !t.settling);
+        if flags & plane::P_END != 0 && !s.failed && (!s.responded || task_awaiting_end) {
             let raw = std::mem::take(&mut s.raw);
             if Self::maybe_resume_sse(h, s, exchange, &raw, out)? {
                 return Ok(());
