@@ -69,9 +69,21 @@ pub(crate) fn deserialize_canonical<'de, D: serde::Deserializer<'de>>(
     Ok(out)
 }
 
+/// `left` frames of zeroed 4 KiB stack bytes, one below the other, so spilled secret loads are
+/// overwritten before returning to the caller.
+#[inline(never)]
+pub(crate) fn wipe_chunks(left: usize) {
+    let area = [0_u8; 4 * 1024];
+    std::hint::black_box(&area);
+    if left > 1 {
+        wipe_chunks(left - 1);
+    }
+    std::hint::black_box(&area);
+}
+
 #[cold]
 #[inline(never)]
-pub(crate) fn object1(key: &str, value: Value) -> Value {
+fn object1(key: &str, value: Value) -> Value {
     let mut map = Map::new();
     map.insert(String::from(key), value);
     Value::from(map)

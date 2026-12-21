@@ -102,19 +102,7 @@ const WIPE_CHUNK: usize = 4 * 1024;
 /// A plain zero fill, as every hot wipe here is (`secure` rule 5).
 fn wipe_stack(depth: usize) {
     let bytes = WIPE_BASE + depth.min(json::MAX_JSON_DEPTH) * WIPE_PER_LEVEL;
-    wipe_chunks(bytes.div_ceil(WIPE_CHUNK));
-}
-
-/// `left` frames of zeroed [`WIPE_CHUNK`] bytes, one below the other. The array is observed after
-/// the inner call too, so each frame stays live (no tail call reuses it) and its zeros are stored.
-#[inline(never)]
-fn wipe_chunks(left: usize) {
-    let area = [0_u8; WIPE_CHUNK];
-    std::hint::black_box(&area);
-    if left > 1 {
-        wipe_chunks(left - 1);
-    }
-    std::hint::black_box(&area);
+    crate::cold::wipe_chunks(bytes.div_ceil(WIPE_CHUNK));
 }
 
 impl fmt::Debug for SecretJson<'_> {

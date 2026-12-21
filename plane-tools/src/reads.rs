@@ -440,16 +440,19 @@ pub fn resources_read(
             }
             Lookup::Ambiguous(candidates) => return Err(ambiguous(id, &uri, &candidates)),
             Lookup::NotFound => {
+                #[derive(Serialize)]
+                struct NotFoundUri<'a> {
+                    uri: &'a str,
+                }
                 let message = crate::cold::fmt(format_args!(
                     "`{uri}` is not a resource this server exposes."
                 ));
-                let data = crate::cold::object1("uri", crate::cold::string(&uri));
                 return Err(error(
                     STATUS_NOT_FOUND,
                     id,
                     CODE_INVALID_PARAMS,
                     message,
-                    Some(crate::raw::Raw::of(&data)),
+                    Some(crate::raw::Raw::of(&NotFoundUri { uri: &uri })),
                 ));
             }
         },
