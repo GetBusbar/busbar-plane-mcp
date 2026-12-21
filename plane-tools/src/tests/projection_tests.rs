@@ -77,3 +77,21 @@ fn the_projection_is_what_a_rewrite_is_read_back_from() {
         .expect("the projection reads back");
     assert_eq!(rewritten.to_value()["arguments"], arguments);
 }
+
+#[test]
+fn secret_json_debug_never_exposes_argument_text_and_depth_limit_fails_closed() {
+    let secret = br#"{"token":"super-secret-value"}"#;
+    let held = crate::sdk::secret_json::SecretJson::from_canonical(secret).expect("valid");
+    let rendered = format!("{held:?}");
+    assert!(!rendered.contains("super-secret-value"));
+    assert!(rendered.contains(&secret.len().to_string()));
+
+    let mut deep = Vec::new();
+    let depth = busbar_plugin_sdk::json::MAX_JSON_DEPTH + 1;
+    deep.resize(depth, b'[');
+    deep.resize(depth * 2, b']');
+    assert!(matches!(
+        crate::sdk::secret_json::SecretJson::from_canonical(&deep),
+        Err(crate::sdk::secret_json::SecretJsonError::TooDeep)
+    ));
+}
