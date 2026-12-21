@@ -6,7 +6,8 @@
 
 use std::io::Write;
 
-use busbar_plugin_sdk::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
+use busbar_plugin_sdk::json::{self, Map, Value};
+crate::use_json_traits!(JsonContainerTrait, JsonValueTrait);
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 
@@ -301,6 +302,7 @@ impl Serialize for Meta<'_> {
         const HASH: &str = "io.busbar/schemaHash";
         if let Some(obj) = self.original.and_then(Value::as_object) {
             for (key, value) in obj.iter() {
+                let key: &str = AsRef::<str>::as_ref(key);
                 if key >= HASH {
                     if let Some(hash) = hash.take() {
                         map.serialize_entry(HASH, hash)?;

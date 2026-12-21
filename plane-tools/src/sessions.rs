@@ -4,7 +4,8 @@
 //! Record-backed MCP session state (`2024-11-05`, `2025-06-18`, `2025-11-25`): caller-scoped
 //! `ses/<id>` records with per-message TTL renewal and `lg/<id>/<order>` legacy stream mailboxes.
 
-use busbar_plugin_sdk::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{self, Value};
+crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
 use serde::{Deserialize, Serialize};
 
 use crate::adapt::{self, PostKind, SessionMethod};
@@ -160,14 +161,18 @@ pub(crate) fn with_session_caps(message: &mut Value, caps: &crate::raw::Raw) {
     let Some(object) = message.as_object_mut() else {
         return;
     };
-    if !object.contains_key(&"method") {
+    if !object.contains_key("method") {
         return;
     }
-    let params = object.entry("params").or_insert_with(Value::new_object);
+    let params = object
+        .entry("params")
+        .or_insert_with(crate::cold::empty_object);
     let Some(params) = params.as_object_mut() else {
         return;
     };
-    let meta = params.entry("_meta").or_insert_with(Value::new_object);
+    let meta = params
+        .entry("_meta")
+        .or_insert_with(crate::cold::empty_object);
     if let Some(meta) = meta.as_object_mut() {
         meta.entry(crate::codec::META_CLIENT_CAPABILITIES)
             .or_insert_with(|| crate::codec::wire_json::parse(caps.as_bytes()).unwrap_or_default());
@@ -179,14 +184,18 @@ pub(crate) fn with_session_log_level(message: &mut Value, level: &str) {
     let Some(object) = message.as_object_mut() else {
         return;
     };
-    if !object.contains_key(&"method") {
+    if !object.contains_key("method") {
         return;
     }
-    let params = object.entry("params").or_insert_with(Value::new_object);
+    let params = object
+        .entry("params")
+        .or_insert_with(crate::cold::empty_object);
     let Some(params) = params.as_object_mut() else {
         return;
     };
-    let meta = params.entry("_meta").or_insert_with(Value::new_object);
+    let meta = params
+        .entry("_meta")
+        .or_insert_with(crate::cold::empty_object);
     if let Some(meta) = meta.as_object_mut() {
         meta.entry(crate::codec::META_LOG_LEVEL)
             .or_insert_with(|| Value::from(level));
@@ -403,8 +412,7 @@ impl Subs {
 
 impl Serialize for Subs {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let lazy: json::LazyValue<'_> = json::parse(&self.0).map_err(serde::ser::Error::custom)?;
-        lazy.serialize(serializer)
+        crate::raw::RawJson(&self.0).serialize(serializer)
     }
 }
 

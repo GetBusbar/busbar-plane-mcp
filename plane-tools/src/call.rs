@@ -965,9 +965,7 @@ impl Serialize for Merged<'_> {
                 let value = bytes
                     .get(member.value_start..member.value_end)
                     .ok_or_else(|| S::Error::custom("a member outside its object"))?;
-                let value: busbar_plugin_sdk::json::LazyValue<'_> =
-                    busbar_plugin_sdk::json::parse(value).map_err(S::Error::custom)?;
-                map.serialize_entry(&member.key, &value)?;
+                map.serialize_entry(&member.key, &crate::raw::RawJson(value))?;
             }
         }
         map.end()

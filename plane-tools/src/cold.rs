@@ -32,18 +32,39 @@ pub(crate) fn value_of<T: Serialize + ?Sized>(x: &T) -> Value {
     json::to_value(x).unwrap_or_default()
 }
 
-#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn empty_object() -> Value {
-    Value::new_object()
+    Value::from(Map::new())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn serialize_number<S: serde::Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let value = json::parse_value(bytes).map_err(serde::ser::Error::custom)?;
+    value.serialize(serializer)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn deserialize_canonical<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u8>, D::Error> {
+    let value = <Value as serde::Deserialize>::deserialize(deserializer)?;
+    let bytes = json::to_vec(&value).map_err(serde::de::Error::custom)?;
+    let mut out = Vec::with_capacity(bytes.len());
+    crate::codec::wire_json::canonical(&bytes, &mut out).map_err(serde::de::Error::custom)?;
+    Ok(out)
 }
 
 #[cold]
 #[inline(never)]
 pub(crate) fn object1(key: &str, value: Value) -> Value {
     let mut map = Map::new();
-    map.insert(key, value);
+    map.insert(String::from(key), value);
     Value::from(map)
 }
 
@@ -51,8 +72,8 @@ pub(crate) fn object1(key: &str, value: Value) -> Value {
 #[inline(never)]
 pub(crate) fn object2(k1: &str, v1: Value, k2: &str, v2: Value) -> Value {
     let mut map = Map::new();
-    map.insert(k1, v1);
-    map.insert(k2, v2);
+    map.insert(String::from(k1), v1);
+    map.insert(String::from(k2), v2);
     Value::from(map)
 }
 
@@ -60,9 +81,12 @@ pub(crate) fn object2(k1: &str, v1: Value, k2: &str, v2: Value) -> Value {
 #[inline(never)]
 pub(crate) fn resource_updated(uri: &str) -> Value {
     let mut map = Map::new();
-    map.insert("jsonrpc", string("2.0"));
-    map.insert("method", string("notifications/resources/updated"));
-    map.insert("params", object1("uri", string(uri)));
+    map.insert(String::from("jsonrpc"), string("2.0"));
+    map.insert(
+        String::from("method"),
+        string("notifications/resources/updated"),
+    );
+    map.insert(String::from("params"), object1("uri", string(uri)));
     Value::from(map)
 }
 
@@ -106,17 +130,17 @@ pub(crate) fn channel_initialize(
     capabilities: &crate::raw::Raw,
 ) -> Value {
     let mut info = Map::new();
-    info.insert("name", string("busbar"));
-    info.insert("version", string(version));
+    info.insert(String::from("name"), string("busbar"));
+    info.insert(String::from("version"), string(version));
     let mut params = Map::new();
-    params.insert("protocolVersion", string(protocol_version));
-    params.insert("capabilities", capabilities.to_value());
-    params.insert("clientInfo", Value::from(info));
+    params.insert(String::from("protocolVersion"), string(protocol_version));
+    params.insert(String::from("capabilities"), capabilities.to_value());
+    params.insert(String::from("clientInfo"), Value::from(info));
     let mut map = Map::new();
-    map.insert("jsonrpc", string("2.0"));
-    map.insert("id", id.as_str());
-    map.insert("method", string("initialize"));
-    map.insert("params", Value::from(params));
+    map.insert(String::from("jsonrpc"), string("2.0"));
+    map.insert(String::from("id"), string(id.as_str()));
+    map.insert(String::from("method"), string("initialize"));
+    map.insert(String::from("params"), Value::from(params));
     Value::from(map)
 }
 
@@ -138,7 +162,7 @@ pub(crate) fn catalogue(
     };
     use crate::sanitize::normalise;
     use crate::tools_config::namespaced;
-    use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+    crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
     use std::collections::BTreeMap;
     let mut catalogue = Catalogue {
         generation,
@@ -161,7 +185,9 @@ pub(crate) fn catalogue(
                 if schema.get("type").is_some() {
                     return None;
                 }
-                schema.as_object_mut()?.insert("type", "object");
+                schema
+                    .as_object_mut()?
+                    .insert(String::from("type"), string("object"));
                 Some(crate::raw::Raw::of(schema))
             });
             catalogue.tools.insert(
@@ -261,7 +287,7 @@ pub(crate) fn catalogue(
 #[cold]
 #[inline(never)]
 fn ordered(value: &Value) -> Value {
-    use busbar_plugin_sdk::json::JsonValueMutTrait as _;
+    crate::use_json_traits!(JsonValueMutTrait);
     #[inline(never)]
     fn prepare(value: &mut Value) {
         if let Some(map) = value.as_object_mut() {

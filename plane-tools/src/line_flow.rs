@@ -7,7 +7,8 @@ use std::borrow::Cow;
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Host, HostExt};
-use busbar_plugin_sdk::json::{self, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{self, Value};
+crate::use_json_traits!(JsonValueTrait);
 use busbar_plugin_sdk::records::Out;
 
 use crate::adapt::{self, Lowered};

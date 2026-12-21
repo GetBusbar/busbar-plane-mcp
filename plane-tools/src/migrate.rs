@@ -7,9 +7,12 @@
 use std::collections::BTreeSet;
 
 use busbar_plugin_sdk::fail::{refused, Fail};
-use busbar_plugin_sdk::json::{
-    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
+use busbar_plugin_sdk::json::{self, json, Map, Value};
+crate::use_json_traits!(JsonContainerTrait, JsonValueMutTrait, JsonValueTrait);
+
+fn into_object(mut value: Value) -> Option<Map> {
+    value.as_object_mut().map(std::mem::take)
+}
 
 use crate::tools_config::ToolsCfg;
 
@@ -82,7 +85,7 @@ fn audience_of(block: &mut Value) -> Result<Option<String>, Fail> {
 }
 
 fn audience_in(map: &mut Map) -> Result<Option<String>, Fail> {
-    match map.remove(&"canonical_uri") {
+    match map.remove("canonical_uri") {
         None => Ok(None),
         Some(uri) if uri.is_null() => Ok(None),
         Some(uri) => uri
@@ -96,15 +99,15 @@ fn audience_in(map: &mut Map) -> Result<Option<String>, Fail> {
 fn bind_audience(routes: &mut Map, audience: &str) -> Result<(), Fail> {
     for id in crate::describe::AUDIENCE_ROUTES {
         let key = id.to_string();
-        if routes.get(&key.as_str()).is_none() {
-            routes.insert(key.as_str(), json!({}));
+        if routes.get(key.as_str()).is_none() {
+            routes.insert(key.clone(), json!({}));
         }
-        let Some(route) = routes.get_mut(&key.as_str()).and_then(Value::as_object_mut) else {
+        let Some(route) = routes.get_mut(key.as_str()).and_then(Value::as_object_mut) else {
             return Err(config_error(format!("routes.{key} must be a mapping")));
         };
-        match route.get(&"audience").map(Value::as_str) {
+        match route.get("audience").map(Value::as_str) {
             None => {
-                route.insert("audience", audience);
+                route.insert(String::from("audience"), Value::from(audience));
             }
             Some(Some(same)) if same == audience => {}
             Some(_) => {
@@ -118,12 +121,12 @@ fn bind_audience(routes: &mut Map, audience: &str) -> Result<(), Fail> {
 }
 
 fn routes_of(top: &mut Map) -> Result<Map, Fail> {
-    match top.remove(&ROUTES_KEY) {
+    match top.remove(ROUTES_KEY) {
         None => Ok(Map::new()),
         Some(routes) if routes.is_null() => Ok(Map::new()),
-        Some(routes) => routes
-            .into_object()
-            .ok_or_else(|| config_error("routes: must be a mapping")),
+        Some(routes) => {
+            into_object(routes).ok_or_else(|| config_error("routes: must be a mapping"))
+        }
     }
 }
 
@@ -148,12 +151,13 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
         return Err(config_error("mcp: must be a mapping"));
     };
     for (key, _) in map {
+        let key: &str = AsRef::<str>::as_ref(key);
         if !BLOCK_KEYS.contains(&key) {
             return Err(config_error(format!("mcp: unknown key `{key}`")));
         }
     }
     let mut authorization_servers = string_list(
-        map.get(&"authorization_servers"),
+        map.get("authorization_servers"),
         "mcp.authorization_servers",
     )?;
     for (index, entry) in authorization_servers.iter_mut().enumerate() {
@@ -167,8 +171,8 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
             *entry = trimmed.to_owned();
         }
     }
-    let scopes_supported = string_list(map.get(&"scopes_supported"), "mcp.scopes_supported")?;
-    let allowed_origins = string_list(map.get(&"allowed_origins"), "mcp.allowed_origins")?;
+    let scopes_supported = string_list(map.get("scopes_supported"), "mcp.scopes_supported")?;
+    let allowed_origins = string_list(map.get("allowed_origins"), "mcp.allowed_origins")?;
     // RFC 9728 makes `authorization_servers` optional; omitting it is valid for unauthenticated deployments.
     Ok(Resource {
         authorization_servers,
@@ -182,7 +186,7 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     let mut top = if trimmed.is_empty() || trimmed == b"null" {
         Map::new()
     } else {
-        match json::parse_value(trimmed).map(Value::into_object) {
+        match json::parse_value(trimmed).map(into_object) {
             Ok(Some(map)) => map,
             Ok(None) => {
                 return Err(config_error(
@@ -196,12 +200,12 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
             }
         }
     };
-    match top.get(&"format").map(Value::as_u64) {
+    match top.get("format").map(Value::as_u64) {
         Some(format) => current(top, format),
         // Empty bag (core may inject `public_url` before open) initializes an empty format-2 section.
-        None if top.iter().all(|(key, _)| key == "public_url") => {
-            top.insert("format", FORMAT);
-            top.insert("servers", json!({}));
+        None if top.iter().all(|(key, _)| AsRef::<str>::as_ref(key) == "public_url") => {
+            top.insert(String::from("format"), Value::from(FORMAT));
+            top.insert(String::from("servers"), json!({}));
             current(top, Some(FORMAT))
         }
         None => Err(Fail::refused_because(
@@ -216,11 +220,12 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
 fn parse_section(mut section: Map) -> Result<ToolsCfg, Fail> {
     // Core owns `auth`; keep it in CONFIG, strip it before plane policy parsing.
     for (name, value) in &mut section {
+        let name: &str = AsRef::<str>::as_ref(name);
         if matches!(name, "hooks" | "upstream_credentials") {
             continue;
         }
         if let Some(def) = value.as_object_mut() {
-            def.remove(&"auth");
+            def.remove("auth");
         }
     }
     let text = json::to_vec(&Value::from(section)).map_err(|e| config_error(e.to_string()))?;
@@ -254,7 +259,7 @@ impl UpstreamBindings {
 }
 
 fn take_bindings(top: &mut Map) -> Result<Option<UpstreamBindings>, Fail> {
-    top.remove(&"caller_upstreams")
+    top.remove("caller_upstreams")
         .as_ref()
         .map(json::from_value::<UpstreamBindings>)
         .transpose()
@@ -281,13 +286,13 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
     }
     let bindings = take_bindings(&mut top)?;
     // Core injects `public_url` before open; strip it so it is not persisted in plane CONFIG.
-    top.remove(&"public_url");
+    top.remove("public_url");
     // Lift RFC 8707 `canonical_uri` into core's `routes.<id>.audience` on all credentialed routes.
     let mut audiences = Vec::new();
     if let Some(audience) = audience_in(&mut top)? {
         audiences.push(audience);
     }
-    if let Some(resource) = top.get_mut(&"resource").filter(|r| r.is_object()) {
+    if let Some(resource) = top.get_mut("resource").filter(|r| r.is_object()) {
         if let Some(audience) = audience_of(resource)? {
             audiences.push(audience);
         }
@@ -297,30 +302,30 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         for audience in &audiences {
             bind_audience(&mut routes, audience)?;
         }
-        top.insert(ROUTES_KEY, Value::from(routes));
+        top.insert(String::from(ROUTES_KEY), Value::from(routes));
     }
-    let resource = resource_of(top.get(&"resource"))?;
+    let resource = resource_of(top.get("resource"))?;
     if let Some(issuers) = top
-        .get_mut(&"resource")
+        .get_mut("resource")
         .and_then(|block| block.get_mut("authorization_servers"))
         .filter(|issuers| issuers.is_array())
     {
         *issuers = json!(resource.authorization_servers);
     }
     let normalized = to_bytes(&Value::from(top.clone()))?;
-    top.remove(&"format");
-    top.remove(&ROUTES_KEY);
-    top.remove(&"resource");
-    let servers = match top.remove(&"servers") {
+    top.remove("format");
+    top.remove(ROUTES_KEY);
+    top.remove("resource");
+    let servers = match top.remove("servers") {
         None => Map::new(),
         Some(servers) if servers.is_null() => Map::new(),
-        Some(servers) => servers
-            .into_object()
-            .ok_or_else(|| config_error("servers: must be a mapping"))?,
+        Some(servers) => {
+            into_object(servers).ok_or_else(|| config_error("servers: must be a mapping"))?
+        }
     };
     if let Some(unknown) = top
         .iter()
-        .map(|(k, _)| k)
+        .map(|(k, _)| AsRef::<str>::as_ref(k))
         .find(|k| !matches!(*k, "hooks" | "upstream_credentials"))
     {
         return Err(config_error(format!(
@@ -328,9 +333,10 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         )));
     }
     let connection_default =
-        top.get(&"upstream_credentials").and_then(Value::as_str) == Some("connection");
+        top.get("upstream_credentials").and_then(Value::as_str) == Some("connection");
     let mut section = top;
     for (name, def) in &servers {
+        let name: &str = AsRef::<str>::as_ref(name);
         check_name(name)?;
         // Project the native binding only onto the typed policy copy. CONFIG must leave the
         // consumed registration fields absent so core can reattach the original values.
@@ -340,8 +346,11 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         {
             // A resolved list supersedes a saved boolean, including after a binding changes.
             // Preserve malformed authored values for the ordinary typed diagnostic.
-            if fields.get(&"exchanges_token").is_none_or(Value::is_boolean) {
-                fields.insert("exchanges_token", scoped.contains(name));
+            if fields.get("exchanges_token").is_none_or(Value::is_boolean) {
+                fields.insert(
+                    String::from("exchanges_token"),
+                    Value::from(scoped.contains(name)),
+                );
             }
         }
         if let (Some(bindings), Some(fields)) = (&bindings, def.as_object_mut()) {
@@ -349,21 +358,24 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
                 // The binding supplies ownership for an unmarked provider reference. Leave a
                 // malformed authored marker in place for the ordinary typed validation.
                 if fields
-                    .get(&"core_upstream")
+                    .get("core_upstream")
                     .is_none_or(|value| value.as_bool().is_some())
                 {
-                    fields.insert("core_upstream", true);
+                    fields.insert(String::from("core_upstream"), Value::from(true));
                 }
-                fields.insert("upstream_credentials", "connection");
+                fields.insert(
+                    String::from("upstream_credentials"),
+                    Value::from("connection"),
+                );
             } else if fields
-                .get(&"upstream_credentials")
+                .get("upstream_credentials")
                 .and_then(Value::as_str)
                 .map_or(connection_default, |mode| mode == "connection")
             {
-                fields.insert("upstream_credentials", "own");
+                fields.insert(String::from("upstream_credentials"), Value::from("own"));
             }
         }
-        if name == ROUTES_KEY || section.insert(name, def).is_some() {
+        if name == ROUTES_KEY || section.insert(String::from(name), def).is_some() {
             return Err(config_error(format!(
                 "servers.{name}: the name is reserved for a section key"
             )));
@@ -405,7 +417,7 @@ mod declared_tests {
             if let Some(default) = default {
                 bag.as_object_mut()
                     .expect("bag")
-                    .insert("upstream_credentials", Value::from(default));
+                    .insert(String::from("upstream_credentials"), Value::from(default));
             }
             let first = settle(&json::to_vec(&bag).expect("JSON"))
                 .expect("the member overrides the section default");
@@ -704,10 +716,10 @@ mod reboot_tests {
             visible
                 .as_object_mut()
                 .unwrap()
-                .remove(&"upstream_credentials");
+                .remove("upstream_credentials");
             let fields = visible["servers"]["files"].as_object_mut().unwrap();
             for key in CORE_REGISTRATION_KEYS {
-                fields.remove(&key);
+                fields.remove(key);
             }
             // Native binding names are a separate input accompanying the plane-visible bag.
             visible["caller_upstreams"] = if mode == "connection" {
@@ -753,17 +765,18 @@ mod reboot_tests {
         for id in crate::describe::AUDIENCE_ROUTES {
             let key = id.to_string();
             let route = routes
-                .get(&key.as_str())
+                .get(key.as_str())
                 .and_then(Value::as_object)
                 .unwrap_or_else(|| panic!("route {id} is bound"));
             for (word, _) in route {
+                let word: &str = AsRef::<str>::as_ref(word);
                 assert!(
                     CORE_ROUTE_KEYS.contains(&word),
                     "routes.{id}.{word} is not a word core reads"
                 );
             }
             assert_eq!(
-                route.get(&"audience").and_then(Value::as_str),
+                route.get("audience").and_then(Value::as_str),
                 Some(AUDIENCE),
                 "route {id}"
             );
@@ -777,19 +790,22 @@ mod reboot_tests {
         // Simulate next boot after core strips `routes` and core-owned registration keys.
         let mut visible = doc.clone();
         let top = visible.as_object_mut().expect("the written block");
-        top.remove(&ROUTES_KEY);
+        top.remove(ROUTES_KEY);
         let servers = top
-            .get_mut(&"servers")
+            .get_mut("servers")
             .and_then(Value::as_object_mut)
             .expect("servers");
-        let names: Vec<String> = servers.iter().map(|(name, _)| name.to_owned()).collect();
+        let names: Vec<String> = servers
+            .iter()
+            .map(|(name, _)| AsRef::<str>::as_ref(name).to_owned())
+            .collect();
         for name in &names {
             let server = servers
-                .get_mut(&name.as_str())
+                .get_mut(name.as_str())
                 .and_then(Value::as_object_mut)
                 .expect("a registration");
             for key in CORE_REGISTRATION_KEYS {
-                server.remove(&key);
+                server.remove(key);
             }
         }
         let next_boot = json::to_vec(&visible).expect("JSON");

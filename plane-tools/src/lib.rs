@@ -7,6 +7,19 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
+
+/// Imports `busbar_plugin_sdk::json` traits for `sonic_rs` compatibility without triggering
+/// `-D unused-imports` on `serde_json` where inherent methods shadow the traits.
+macro_rules! use_json_traits {
+    ($($trait:ident),+ $(,)?) => {
+        use busbar_plugin_sdk::json::{$($trait),+};
+        const _: () = {
+            fn check<T: $($trait +)+ ?Sized>() {}
+            let _ = check::<busbar_plugin_sdk::json::Value>;
+        };
+    };
+}
+pub(crate) use use_json_traits;
 // busbar:request-path
 #[cfg_attr(
     not(test),

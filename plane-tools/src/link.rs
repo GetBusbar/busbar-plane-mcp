@@ -14,7 +14,8 @@
 //! credential, the pin and the dial are core's on every one, the held GET's included. Pure: it reads what each exchange answered and
 //! says what is sent next, or which answer is the call's.
 
-use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::Value;
+crate::use_json_traits!(JsonValueTrait);
 
 use crate::call::OutboundCall;
 use crate::client::compat;

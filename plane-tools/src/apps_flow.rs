@@ -165,7 +165,7 @@ pub(crate) fn list_projection(
     mappings: &mut Vec<(RecordKey, Mapping)>,
 ) -> Result<crate::catalogue::Projection, String> {
     use crate::catalogue::Projection;
-    use busbar_plugin_sdk::json::JsonValueTrait as _;
+    crate::use_json_traits!(JsonValueTrait);
     if !cfg.enabled || !tool.meta.as_ref().is_some_and(Value::is_object) {
         return Ok(Projection::Original);
     }

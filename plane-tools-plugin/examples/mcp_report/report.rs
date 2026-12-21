@@ -9,7 +9,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueTrait, Value};
+const _: () = {
+    fn check<T: JsonContainerTrait + JsonValueTrait + ?Sized>() {}
+    let _ = check::<Value>;
+};
 
 pub const SCHEMA: &str = "busbar.conformance.report/1";
 
@@ -90,10 +94,10 @@ pub fn tally(results: &Path, required: &Path) -> Result<Tally, String> {
         for check in list.iter() {
             let id_value = check.get("id");
             let id = id_value
-                .as_str()
+                .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("{scenario}: a check has no id"))?;
-            match check.get("status").as_str() {
+            match check.get("status").and_then(|v| v.as_str()) {
                 Some("SUCCESS") => {
                     evaluated = true;
                     t.passed += 1;
@@ -148,7 +152,7 @@ pub fn baseline_cases(path: &Path) -> Result<u64, String> {
     let v = read_json(path)?;
     let failures = v.get("expectedFailures");
     let list = failures
-        .as_array()
+        .and_then(|v| v.as_array())
         .ok_or_else(|| format!("{}: no expectedFailures array", path.display()))?;
     Ok(list.iter().count() as u64)
 }

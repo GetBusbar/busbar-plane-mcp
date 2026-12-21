@@ -543,9 +543,7 @@ impl serde::Serialize for Part<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Part::Written(bytes) => {
-                let lazy: json::LazyValue<'_> =
-                    json::parse(bytes).map_err(serde::ser::Error::custom)?;
-                serde::Serialize::serialize(&lazy, serializer)
+                serde::Serialize::serialize(&crate::raw::RawJson(bytes), serializer)
             }
             Part::Object(members) => serializer.collect_map(members),
         }

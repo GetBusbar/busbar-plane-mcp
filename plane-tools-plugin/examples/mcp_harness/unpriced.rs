@@ -8,7 +8,11 @@
 use std::fs;
 use std::path::Path;
 
-use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait, JsonValueTrait, Value};
+const _: () = {
+    fn check<T: JsonContainerTrait + JsonValueTrait + ?Sized>() {}
+    let _ = check::<Value>;
+};
 
 pub const WARNING: &str =
     "tools.rate_card has no configured rate for lane 'mcp_server:probe' billable class(es) bytes";

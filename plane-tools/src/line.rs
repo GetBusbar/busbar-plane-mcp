@@ -3,9 +3,8 @@
 
 //! Line-delimited JSON-RPC carrier: stdio-era verbs, live ask rounds, and carrier subscriptions.
 
-use busbar_plugin_sdk::json::{
-    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
+use busbar_plugin_sdk::json::{self, json, Map, Value};
+crate::use_json_traits!(JsonContainerTrait, JsonValueMutTrait, JsonValueTrait);
 
 use crate::codec::PROTOCOL_VERSION;
 use crate::revision::Revision;
@@ -56,7 +55,7 @@ pub fn session_initialize_result(id: &Value, revision: Revision) -> Value {
     if revision == Revision::R2024_11_05 {
         caps.as_object_mut()
             .expect("capabilities is an object")
-            .remove(&"completions");
+            .remove("completions");
     }
     result(
         id,
@@ -157,16 +156,16 @@ fn ask_of(id: &Value) -> Option<u64> {
 #[must_use]
 pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
     let obj = value.as_object()?;
-    if obj.get(&"jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return None;
     }
-    match obj.get(&"method").and_then(Value::as_str) {
+    match obj.get("method").and_then(Value::as_str) {
         None => {
-            if obj.contains_key(&"method") {
+            if obj.contains_key("method") {
                 return None;
             }
-            let n = ask_of(obj.get(&"id")?)?;
-            match busbar_plugin_sdk::jsonrpc::read_response(value, obj.get(&"id")?).ok()? {
+            let n = ask_of(obj.get("id")?)?;
+            match busbar_plugin_sdk::jsonrpc::read_response(value, obj.get("id")?).ok()? {
                 busbar_plugin_sdk::jsonrpc::Reply::Result(result) => {
                     Some(Reply::Answered(n, result))
                 }
@@ -196,8 +195,8 @@ pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
 #[must_use]
 pub fn cancelled(revision: Revision, value: &Value) -> Option<Value> {
     let obj = value.as_object()?;
-    if obj.get(&"method").and_then(Value::as_str) != Some("notifications/cancelled")
-        || obj.contains_key(&"id")
+    if obj.get("method").and_then(Value::as_str) != Some("notifications/cancelled")
+        || obj.contains_key("id")
     {
         return None;
     }
@@ -351,16 +350,23 @@ impl LiveAsk {
             .take()
             .and_then(|key| crate::codec::wire_json::text(doc, key))
             .unwrap_or_default();
-        self.responses.insert(&*key, response);
+        self.responses
+            .insert(crate::cold::owned!("{key}"), response);
     }
 
     #[must_use]
     pub fn retry(&self) -> Option<Value> {
         let mut retry = crate::codec::wire_json::parse(self.original.as_bytes()).ok()?;
         let params = retry.get_mut("params")?.as_object_mut()?;
-        params.insert("inputResponses", Value::from(self.responses.clone()));
+        params.insert(
+            crate::cold::owned!("inputResponses"),
+            Value::from(self.responses.clone()),
+        );
         let state = crate::codec::wire_json::text(self.fallback.as_bytes(), self.state)?;
-        params.insert("requestState", &*state);
+        params.insert(
+            crate::cold::owned!("requestState"),
+            Value::from(state.as_ref()),
+        );
         Some(retry)
     }
 }

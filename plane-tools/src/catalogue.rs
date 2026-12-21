@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use busbar_plugin_sdk::json::Value;
 #[cfg(test)]
-use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
 #[cfg(test)]
 use serde::Serialize;
 
@@ -316,7 +316,10 @@ fn visible<'a, T>(
 #[must_use]
 pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("resultType", RESULT_TYPE_COMPLETE);
+        obj.insert(
+            String::from("resultType"),
+            Value::from(RESULT_TYPE_COMPLETE),
+        );
     }
     busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&value))
 }
