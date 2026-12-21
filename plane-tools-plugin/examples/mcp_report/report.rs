@@ -154,7 +154,7 @@ pub fn baseline_cases(path: &Path) -> Result<u64, String> {
     let list = failures
         .and_then(|v| v.as_array())
         .ok_or_else(|| format!("{}: no expectedFailures array", path.display()))?;
-    Ok(list.iter().count() as u64)
+    Ok(list.len() as u64)
 }
 
 /// Leaves `baseline.sha256` empty for the gate, which re-hashes the file itself.
