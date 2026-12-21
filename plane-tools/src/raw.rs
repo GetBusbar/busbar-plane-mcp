@@ -274,12 +274,7 @@ impl Serialize for Raw {
 impl<'de> Deserialize<'de> for Raw {
     /// Re-canonicalizes the raw token so deserialized bytes match `Raw::of`.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = crate::cold::deserialize_value_bytes(deserializer)?;
-        Self::built(|out| {
-            out.reserve(bytes.len());
-            crate::codec::wire_json::canonical(&bytes, out)
-        })
-        .map_err(serde::de::Error::custom)
+        Self::built(|out| crate::cold::deserialize_value_into(deserializer, out))
     }
 }
 

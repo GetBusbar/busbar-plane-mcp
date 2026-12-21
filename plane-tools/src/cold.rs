@@ -59,11 +59,12 @@ pub(crate) fn serialize_number<S: serde::Serializer>(
 
 #[cold]
 #[inline(never)]
-pub(crate) fn deserialize_value_bytes<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_value_into<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Vec<u8>, D::Error> {
+    out: &mut Vec<u8>,
+) -> Result<(), D::Error> {
     let value = <Value as serde::Deserialize>::deserialize(deserializer)?;
-    json::to_vec(&value).map_err(serde::de::Error::custom)
+    json::to_writer(out, &value).map_err(serde::de::Error::custom)
 }
 
 /// `left` frames of zeroed 4 KiB stack bytes, one below the other, so spilled secret loads are
