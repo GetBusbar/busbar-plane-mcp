@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `open` judges the plane's settings bag (IF 7.2, round 31; MIGRATE-ON-BOOT r41): every load path (boot,
-//! reload, admin install) reads the bag here and hands back its normalized form through `Open::settled`.
-//!
-//! - a server's `url`, `tls` (CA, SPKI pin, client identity), stdio program (`command: {argv, env?, cwd?,
-//!   pin?}`), `auth` and `allow_private` are core-owned fields inside `servers.<server>` (IF 12.18 round 21):
-//!   core consumes them at the declared `/servers/*` path, and core keeps credential custody;
-//! - the plane keeps what is protocol policy: the allow-lists (tools, prompts, resources, templates), asks,
-//!   sampling bounds, the pin mechanism word, timeouts, transport word, hooks and the `resource` block's facts.
-//!
-//! The marker is `format`: `2` is current (normalized CONFIG is returned); anything newer is refused R_VERSION,
-//! text starting NEWER, and nothing is written. A bag that carries settings but no `format` is refused
-//! R_VERSION: there is no earlier shape to convert. A bag with no settings at all (empty, `null`, or only the
-//! core-written `public_url`) is the empty current section.
+//! Validates and normalizes the plane's `format: 2` settings bag across boot, reload, and install.
+//! Core owns transport/TLS/stdio/auth fields under `servers.*`; the plane owns protocol policy and `resource`.
 
 use std::collections::BTreeSet;
 
@@ -24,11 +13,8 @@ use busbar_plugin_sdk::json::{
 
 use crate::tools_config::ToolsCfg;
 
-/// The settings format this plugin writes and reads as current.
 pub(crate) const FORMAT: u64 = 2;
 
-/// The `resource` block, as the plane keeps it (the audience is core's `public_url`; the facts the discovery
-/// document states and the browser origins admitted beyond loopback stay).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Resource {
     pub authorization_servers: Vec<String>,
@@ -36,14 +22,10 @@ pub(crate) struct Resource {
     pub allowed_origins: Vec<String>,
 }
 
-/// What judging a bag produced.
 #[derive(Debug)]
 pub(crate) struct Settled {
-    /// Normalized CONFIG, including an unchanged canonical bag.
     pub config: Option<Vec<u8>>,
-    /// The registrations, judged.
     pub section: ToolsCfg,
-    /// The resource facts and admitted origins.
     pub resource: Resource,
 }
 
@@ -82,8 +64,7 @@ fn string_list(value: Option<&Value>, at: &str) -> Result<Vec<String>, Fail> {
         .collect()
 }
 
-/// The keys of the documented `resource` block (docs/mcp.md). `canonical_uri` is the audience, which is core's:
-/// one still written is accepted and settled into core's `routes.<id>.audience` (CC-53), never kept in the bag.
+/// Documented `resource` keys; `canonical_uri` is normalized into `routes.<id>.audience` for core.
 const BLOCK_KEYS: [&str; 4] = [
     "canonical_uri",
     "authorization_servers",
@@ -91,10 +72,8 @@ const BLOCK_KEYS: [&str; 4] = [
     "allowed_origins",
 ];
 
-/// The route bindings key inside `tools:`: core's (D6), never read by the plane.
 const ROUTES_KEY: &str = "routes";
 
-/// Take the block's `canonical_uri` off it: it is core's route audience, never the plane's.
 fn audience_of(block: &mut Value) -> Result<Option<String>, Fail> {
     let Some(map) = block.as_object_mut() else {
         return Err(config_error("mcp: must be a mapping"));
@@ -102,7 +81,6 @@ fn audience_of(block: &mut Value) -> Result<Option<String>, Fail> {
     audience_in(map)
 }
 
-/// Take `canonical_uri` off `map`: the audience as written (trimmed), `None` when absent or null.
 fn audience_in(map: &mut Map) -> Result<Option<String>, Fail> {
     match map.remove(&"canonical_uri") {
         None => Ok(None),
@@ -114,9 +92,7 @@ fn audience_in(map: &mut Map) -> Result<Option<String>, Fail> {
     }
 }
 
-/// Bind `audience` to every route a caller's credential is presented on, as core's
-/// `routes.<id>.audience` (D6). A route that already names a different audience is refused: the
-/// audience would be written twice.
+/// Bind `audience` onto each credentialed route, refusing conflicting existing values.
 fn bind_audience(routes: &mut Map, audience: &str) -> Result<(), Fail> {
     for id in crate::describe::AUDIENCE_ROUTES {
         let key = id.to_string();
@@ -141,7 +117,6 @@ fn bind_audience(routes: &mut Map, audience: &str) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The `routes` mapping of `top`, created when absent.
 fn routes_of(top: &mut Map) -> Result<Map, Fail> {
     match top.remove(&ROUTES_KEY) {
         None => Ok(Map::new()),
@@ -152,7 +127,7 @@ fn routes_of(top: &mut Map) -> Result<Map, Fail> {
     }
 }
 
-/// An RFC 9728 issuer identifier as docs/mcp.md admits one: an absolute http(s) URI naming an authority.
+/// RFC 9728 issuer identifier: absolute http(s) URI with explicit authority.
 fn issuer(uri: &str) -> bool {
     // Check the written authority before URL parsing, which can repair missing authority separators.
     uri.strip_prefix("https://")
@@ -194,9 +169,7 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
     }
     let scopes_supported = string_list(map.get(&"scopes_supported"), "mcp.scopes_supported")?;
     let allowed_origins = string_list(map.get(&"allowed_origins"), "mcp.allowed_origins")?;
-    // No issuer is no refusal: the plane carries no auth policy (auth is core's, plane-agnostic).
-    // RFC 9728 makes `authorization_servers` OPTIONAL; the document omits it when none is listed,
-    // which is the deployment whose core chain admits callers presenting no credential.
+    // RFC 9728 makes `authorization_servers` optional; omitting it is valid for unauthenticated deployments.
     Ok(Resource {
         authorization_servers,
         scopes_supported,
@@ -204,11 +177,6 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
     })
 }
 
-/// Judge `bag` and normalize it.
-///
-/// # Errors
-/// R_CONFIG naming the field; R_VERSION (NEWER...) for a `format` above [`FORMAT`], R_VERSION for a marker this
-/// plugin does not know or for settings that carry none.
 pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     let trimmed = bag.trim_ascii();
     let mut top = if trimmed.is_empty() || trimmed == b"null" {
@@ -230,7 +198,7 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     };
     match top.get(&"format").map(Value::as_u64) {
         Some(format) => current(top, format),
-        // No settings at all (core writes `public_url` before every open): the empty current section.
+        // Empty bag (core may inject `public_url` before open) initializes an empty format-2 section.
         None if top.iter().all(|(key, _)| key == "public_url") => {
             top.insert("format", FORMAT);
             top.insert("servers", json!({}));
@@ -245,10 +213,8 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     }
 }
 
-/// The section's text for `ToolsCfg`: reserved keys and the servers, one object.
 fn parse_section(mut section: Map) -> Result<ToolsCfg, Fail> {
-    // Core owns this opaque member of a registration. Keep it in CONFIG, but never deserialize it as plane
-    // policy.
+    // Core owns `auth`; keep it in CONFIG, strip it before plane policy parsing.
     for (name, value) in &mut section {
         if matches!(name, "hooks" | "upstream_credentials") {
             continue;
@@ -257,18 +223,14 @@ fn parse_section(mut section: Map) -> Result<ToolsCfg, Fail> {
             def.remove(&"auth");
         }
     }
-    // ToolsCfg reads each registration through the section split (a foreign YAML value): numbers reach
-    // it through `parse_foreign`, in binary64, never as the facade's exact-number token map.
     let text = json::to_vec(&Value::from(section)).map_err(|e| config_error(e.to_string()))?;
-    // The shape, then the plane's own rules outside serde (RULING E8): a refusal reaches the operator in the
-    // plane's words, not the facade's fixed text.
+    // Validate outside serde so refusals report plane diagnostics rather than generic serde errors.
     let cfg = ToolsCfg::read(&text).map_err(config_error)?;
     crate::tools_config::validate_published_names(&cfg).map_err(config_error)?;
     Ok(cfg)
 }
 
-/// Both loader versions protect the same position before check and open. The earlier
-/// array identifies only caller bindings; its contents say nothing about scoped bindings.
+/// Loader-injected binding list (legacy array covers caller bindings only; object adds scoped bindings).
 #[derive(serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum UpstreamBindings {
@@ -318,12 +280,9 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
         }
     }
     let bindings = take_bindings(&mut top)?;
-    // Core writes `public_url` at D_PUBLIC_URL_PATH before every open; the plane keeps none of it in its
-    // settings, so the position is dropped from the bag.
+    // Core injects `public_url` before open; strip it so it is not persisted in plane CONFIG.
     top.remove(&"public_url");
-    // CC-53: the audience (RFC 8707 `canonical_uri`) is core's, read only as `routes.<id>.audience`. A
-    // current-shape block that still states it, beside the bag or inside its `resource` block, is written back
-    // with it bound to every route a caller's credential is presented on, so core never reads the plane's word.
+    // Lift RFC 8707 `canonical_uri` into core's `routes.<id>.audience` on all credentialed routes.
     let mut audiences = Vec::new();
     if let Some(audience) = audience_in(&mut top)? {
         audiences.push(audience);
@@ -350,7 +309,6 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
     }
     let normalized = to_bytes(&Value::from(top.clone()))?;
     top.remove(&"format");
-    // Core's route bindings (D6, incl. the audience): read by core, never by the plane.
     top.remove(&ROUTES_KEY);
     top.remove(&"resource");
     let servers = match top.remove(&"servers") {
@@ -474,8 +432,6 @@ mod declared_tests {
         assert!(settled.config.is_some());
     }
 
-    /// There is no earlier shape: settings that carry no `format` are refused by version, and nothing is
-    /// written. A bag with no settings at all is the empty current section.
     #[test]
     fn settings_without_a_format_are_refused_and_no_settings_is_the_empty_section() {
         for bag in [
@@ -501,8 +457,6 @@ mod declared_tests {
         }
     }
 
-    /// MCP-CORE-TLS: a registration written in core's TLS grammar is kept in the bag exactly as written: every
-    /// pin, the operator CA and the client certificate. None is dropped, re-spelled or widened.
     #[test]
     fn cores_tls_grammar_reaches_core_exactly_as_written() {
         const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
@@ -534,7 +488,6 @@ mod declared_tests {
     }
 }
 
-/// The documented `resource` block (docs/mcp.md): the facts the discovery document states.
 #[cfg(test)]
 mod documented_block_tests {
     use super::*;
@@ -565,7 +518,6 @@ mod documented_block_tests {
             s.resource.allowed_origins,
             vec!["https://app.example.com".to_owned()]
         );
-        // `canonical_uri` is core's audience: a block that still carries it is read, the word left to core.
         let s = settle(br#"{"format":2,"resource":{"canonical_uri":"https://gateway.example.com/mcp","authorization_servers":["https://login.example.com"]}}"#)
             .expect("canonical_uri");
         assert!(s.section.servers.is_empty());
@@ -624,8 +576,6 @@ mod documented_block_tests {
         }
     }
 
-    /// NEEDS MIN3-REDS (196): a format-2 bag carrying core's `canonical_uri` beside the plane's keys is read (the
-    /// word left to core), so such a config restarts.
     #[test]
     fn a_format_2_bag_with_cores_audience_settles() {
         let s = settle(br#"{"format":2,"canonical_uri":"https://gateway.example.com/mcp","resource":{"authorization_servers":["https://login.example.com"]},"servers":{}}"#)
@@ -642,8 +592,6 @@ mod documented_block_tests {
         assert!(s.section.servers.contains_key("files"));
     }
 
-    /// The two places a format-2 bag may still state the audience (beside the bag, inside its `resource`
-    /// block) must agree. The legacy `tools:`/`mcp:` roots this test once used are refused by `format` since bc3fee2b.
     #[test]
     fn the_bag_and_block_audiences_must_agree() {
         let conflict = settle(br#"{"format":2,"canonical_uri":"https://gateway.example.com/tools","resource":{"canonical_uri":"https://gateway.example.com/mcp"}}"#)
@@ -663,10 +611,6 @@ mod documented_block_tests {
         }
     }
 
-    /// The plane carries no auth policy (owner directive: auth is core's, plane-agnostic): a block that
-    /// names no issuer settles with none, as `auth.chain: [anonymous]` needs (RFC 9728
-    /// `authorization_servers` is OPTIONAL). A malformed issuer is still refused (below). A bag with no
-    /// block at all is the closed door.
     #[test]
     fn a_block_that_names_no_issuer_settles_with_none() {
         for bag in [
@@ -681,7 +625,6 @@ mod documented_block_tests {
                 .unwrap_or_else(|e| panic!("{}: {e:?}", std::str::from_utf8(bag).unwrap()));
             assert!(settled.resource.authorization_servers.is_empty());
         }
-        // The pre-format-2 flat spelling is gone (bc3fee2b); the same issuer-free endpoint is a format-2 block.
         let flat = settle(br#"{"format":2,"resource":{"scopes_supported":["mcp.tools.read"],"allowed_origins":["https://client.example"]}}"#)
             .expect("an issuer-free endpoint block");
         assert!(flat.resource.authorization_servers.is_empty());
@@ -715,17 +658,11 @@ mod documented_block_tests {
     }
 }
 
-/// CF8-MCP-MIGRATE-REBOOT: the document a format-2 block stating `canonical_uri` is written back as is the one
-/// the next boot reads. Its route bindings are written only in core's route words (`config::min3` RouteKeys:
-/// `audience`, `auth_instances`; D6, DESIGN-REFINE §17), the audience on every route a caller's credential is
-/// presented on, and settling the written document again writes nothing new.
 #[cfg(test)]
 mod reboot_tests {
     use super::*;
 
-    /// Core's per-route words: all a written `routes.<id>` may hold.
     const CORE_ROUTE_KEYS: [&str; 2] = ["audience", "auth_instances"];
-    /// The registration keys core keeps and never hands the plane (core `upstreams::declared` CORE_KEYS).
     const CORE_REGISTRATION_KEYS: [&str; 8] = [
         "provider",
         "url",
@@ -748,8 +685,6 @@ mod reboot_tests {
             ("own", "connection", UpstreamCreds::Connection),
             ("connection", "own", UpstreamCreds::Own),
         ] {
-            // Format 2 (the pre-format-2 flat section is refused since bc3fee2b): a per-user connection is a
-            // core-owned registration.
             let mut source = json!({"format":2,"upstream_credentials":default,"servers":{"files":{
                 "url":"https://files.example/mcp","pin":{"mechanism":"unpinned"},"upstream_credentials":mode
             }}});
@@ -781,9 +716,6 @@ mod reboot_tests {
                 json!([])
             };
             let second = settle(&json::to_vec(&visible).unwrap()).expect("reopened member");
-            // Core consumed every `upstream_credentials` word; the binding list is all the plane reads. A
-            // member it names is a connection; one it does not name is no connection (core holds which
-            // mode), and an unmarked member is the default, `own`.
             assert_eq!(
                 second
                     .section
@@ -799,7 +731,6 @@ mod reboot_tests {
     }
 
     const AUDIENCE: &str = "http://127.0.0.1:20100/mcp";
-    /// A `tls.pin_spki` entry, carried to core as written.
     const PIN: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";
 
     #[test]
@@ -843,9 +774,7 @@ mod reboot_tests {
             "the pin reaches core's tls.pin_spki exactly as the operator wrote it"
         );
 
-        // The next boot hands the plane its block as core does: `routes` lifted off (core's
-        // prepass) and each registration's connection fields kept by core (`upstreams::declared`
-        // CORE_KEYS). That bag settles, and its normalized form is that bag: nothing new is written.
+        // Simulate next boot after core strips `routes` and core-owned registration keys.
         let mut visible = doc.clone();
         let top = visible.as_object_mut().expect("the written block");
         top.remove(&ROUTES_KEY);
@@ -878,9 +807,6 @@ mod reboot_tests {
     }
 }
 
-/// The current format through the real describe/check/open entry points (DESIGN-REFINE M3, M6; MG-5): the
-/// formats describe declares, a marker above current or one never shipped refused by version, and `check`
-/// (the dry run) writing the same CONFIG and CORE_CFG records `open` writes for a current bag.
 #[cfg(test)]
 mod injected_conversion_tests {
     use super::*;
@@ -1000,7 +926,6 @@ mod injected_conversion_tests {
 mod check_open_tests {
     use super::*;
 
-    /// A current bag: the resource facts, the audience on core's routes and one registration.
     const CURRENT_BAG: &[u8] = br#"{"format":2,"resource":{"allowed_origins":["https://app.example.com"],"authorization_servers":["https://auth.example.com"],"scopes_supported":["tools.read"]},"routes":{"2":{"audience":"https://gateway.example.com/mcp"},"3":{"audience":"https://gateway.example.com/mcp"},"4":{"audience":"https://gateway.example.com/mcp"}},"servers":{"files":{"core_upstream":true,"pin":{"mechanism":"unpinned"}}}}"#;
 
     #[test]

@@ -22,9 +22,8 @@ use crate::tool_tasks::Ops as _;
 use crate::wire;
 use crate::Mcp;
 
-/// How often a held stream takes a step, in nanoseconds.
 const TICK_NS: u64 = 1_000_000_000;
-/// Retention checks begin above ordinary commits, idle renewals, heartbeats and Apps cache maintenance.
+/// Retention checks start above ordinary commits, idle renewals, heartbeats, and Apps cache maintenance.
 const RESERVED_CHECKS: u32 = super::APPS_CACHE_CHECK;
 
 #[derive(Debug)]
@@ -52,16 +51,14 @@ struct Update {
     saved: Option<Stamp>,
 }
 
-/// What a call that is a held session stream keeps.
 #[derive(Debug)]
 pub(super) struct HeldCall {
     held: Held,
-    /// The session's id.
     id: String,
     closed: bool,
-    /// The admitted modern session revision. The legacy mailbox stream keeps its sole registration.
+    /// Admitted modern session revision; `None` for the legacy 2024 mailbox stream.
     revision: Option<Revision>,
-    /// A prefix lookup runs alone before the opening session and grant refresh.
+    /// Prefix lookup runs alone before the opening session and grant refresh.
     replay_from: Option<(String, u64)>,
     replay: Option<(String, BTreeMap<u64, held::Resource>)>,
     round: Option<Round>,
@@ -213,12 +210,10 @@ fn lookup_rows(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-/// Take the grant answers and trust verdicts a piece carries.
 pub(super) fn absorb(s: &mut Call, bytes: &[u8]) {
     absorb_access(s, bytes, 0, wait::ENTITLE | wait::TRUST);
 }
 
-/// Take the requested answer classes using the current round's first check number.
 pub(super) fn absorb_access(s: &mut Call, bytes: &[u8], start: u32, classes: u8) {
     let index = |check: u32| usize::try_from(check.checked_sub(start)?).ok();
     for rec in Records::new(bytes).flatten() {
@@ -255,8 +250,7 @@ pub(super) fn absorb_access(s: &mut Call, bytes: &[u8], start: u32, classes: u8)
 }
 
 impl Mcp {
-    /// The uris `entitled` lets a caller read, each with the one server that publishes it (`None` = two
-    /// servers publish it, so it is watched under neither).
+    /// Watchable URIs for `entitled`; `None` marks URIs published by multiple servers (ambiguous, not watched).
     pub(crate) fn watchable(&self, entitled: &super::Grants) -> BTreeMap<String, Option<String>> {
         let admit = |kind: &str, name: &str| super::granted(entitled, kind, name);
         let mut servers: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -269,8 +263,6 @@ impl Mcp {
         servers
     }
 
-    /// Begin a round: forget the last round's answers and ask core for the caller's grants again (the live
-    /// resolution of its principal) and, with `trust`, the trust book's verdict on every tool.
     pub(crate) fn reask(&self, s: &mut Call, out: &mut Out<'_>, trust: bool) -> Result<(), Fail> {
         s.clear_access_checks();
         for (kind, name) in self.catalogue.grant_names() {
@@ -282,7 +274,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// Ask the trust book about every tool: a listing hides the ones it holds quarantined or changed.
     pub(crate) fn ask_all_trust(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         for entry in self.catalogue.all_tools() {
             let check = u32::try_from(s.trusts.len()).map_err(|_| Fail::unsupported())?;
@@ -293,8 +284,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// The session's record was found and admitted on a `GET`: open its held stream, or refuse it past the
-    /// owner's quota. The record's idle clock is renewed (a stream is the session being used).
     pub(super) fn stream_open(
         &self,
         h: &Host,
@@ -549,8 +538,6 @@ impl Mcp {
     }
 }
 
-/// The uri an upstream's `notifications/resources/updated` names (`params.uri`), when the message is one
-/// document the contract's reader accepts and that member is a string.
 pub(super) fn heard_uri(bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
     if !crate::codec::wire_json::valid(bytes) {
         return None;
@@ -559,7 +546,6 @@ pub(super) fn heard_uri(bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
     crate::codec::wire_json::text(bytes, uri)
 }
 
-/// The stream is over: its response ends and its session with it.
 fn end(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(tag::END, &[])?;
     wire::finish(out)

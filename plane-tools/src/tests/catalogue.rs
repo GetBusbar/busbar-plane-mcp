@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The catalogue answers as the served engine does: both grants for every capability, the
-//! published name, the normalised description, the caching hints, and an approval visible from the
-//! generation that carries it and no earlier one.
-
 use busbar_plugin_sdk::json::JsonContainerTrait as _;
 use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 use crate::tests::everyone;
 
-/// Two servers: `fs` with an approved tool, a pending tool, a renamed tool, a prompt, a resource
-/// and a template; `db` with one approved tool.
 const SECTION: &[u8] = br#"{
   "fs": {
     "url": "https://mcp.example/fs",
@@ -40,7 +34,6 @@ fn catalogue(generation: u64, section: &[u8]) -> Catalogue {
     )
 }
 
-/// A caller holding exactly `grants`, each `kind:name`.
 fn holding(grants: &'static [&'static str]) -> impl Fn(&str, &str) -> bool {
     move |kind, name| grants.contains(&format!("{kind}:{name}").as_str())
 }
@@ -58,8 +51,6 @@ fn names(listing: &Value, member: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every capability is listed under its published name, in published-name order, pending ones
-/// included, and each is rendered as the served engine renders it.
 #[test]
 fn the_whole_catalogue_is_listed_under_published_names_pending_included() {
     let c = catalogue(1, SECTION);
@@ -153,7 +144,6 @@ fn a_stored_operator_park_still_matches_its_configured_schema() {
     assert!(!binding.matches(explicit, 1));
 }
 
-/// Every listing is a complete, cacheable result: the id echoed, `resultType`, and both hints.
 #[test]
 fn every_listing_is_a_complete_cacheable_result() {
     let c = catalogue(1, SECTION);
@@ -172,7 +162,6 @@ fn every_listing_is_a_complete_cacheable_result() {
     }
 }
 
-/// Two grants see two different catalogues and a third sees none.
 #[test]
 fn two_grants_see_two_catalogues_and_a_third_sees_none() {
     let c = catalogue(1, SECTION);
@@ -191,8 +180,6 @@ fn two_grants_see_two_catalogues_and_a_third_sees_none() {
     assert!(list(&none).is_empty());
 }
 
-/// The server grant alone reaches nothing, and the capability grant alone reaches nothing: both
-/// are asked for every kind of capability.
 #[test]
 fn the_server_grant_and_the_capability_grant_are_both_required() {
     let c = catalogue(1, SECTION);
@@ -221,7 +208,6 @@ fn the_server_grant_and_the_capability_grant_are_both_required() {
     assert_eq!(listed["result"]["resources"][0]["mimeType"], "text/plain");
 }
 
-/// A caller reaching no template gets the empty list, never a refusal.
 #[test]
 fn a_caller_reaching_no_template_gets_an_empty_list() {
     let c = catalogue(1, SECTION);
@@ -234,7 +220,6 @@ fn a_caller_reaching_no_template_gets_an_empty_list() {
     );
 }
 
-/// A quarantined tool is hidden; the verdict is asked only of what the grants admitted.
 #[test]
 fn a_quarantined_tool_is_hidden_and_only_granted_tools_are_asked() {
     let c = catalogue(1, SECTION);
@@ -249,9 +234,6 @@ fn a_quarantined_tool_is_hidden_and_only_granted_tools_are_asked() {
     assert_eq!(v["result"]["tools"], json!([]));
 }
 
-/// An APPROVAL IS VISIBLE FROM THE GENERATION THAT CARRIES IT, AND NOT BEFORE: the hash an
-/// operator approves appears in the listing built over the section that holds it, while the
-/// catalogue built before it still lists the tool as pending.
 #[test]
 fn an_approval_is_visible_from_its_generation_and_not_before() {
     let before = catalogue(1, SECTION);
@@ -306,9 +288,6 @@ fn uri_template_matches_overlapping_literal_suffixes() {
     assert_eq!(bound.get("y").copied(), Some("b"));
 }
 
-/// A tool visible to its app only is not listed to a caller whose host does not render the member's Apps, and
-/// is listed to one that does (the host keeps it from the model); a model-visible tool is listed to both, and
-/// the trust book's hiding wins over either.
 #[test]
 fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
     const APPS: &[u8] = br#"{
@@ -334,7 +313,6 @@ fn an_app_only_tool_is_listed_to_the_host_that_renders_it_and_to_no_one_else() {
     .unwrap();
     apps["fs"]["tools_allow"]["dash"]["schema_hash"] =
         busbar_plugin_sdk::json::Value::from(hash.as_str());
-    // The member as core hands it over: its endpoint and consent registration are core's.
     let cfg = crate::tools_config::ToolsCfg::read(&busbar_plugin_sdk::json::to_vec(&apps).unwrap())
         .unwrap();
     let c = Catalogue::build(1, &cfg);

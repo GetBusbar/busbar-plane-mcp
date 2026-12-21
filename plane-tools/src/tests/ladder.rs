@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The upstream session ladder, as the old `an_upstream_that_requires_a_session_is_reached_by_negotiation`
-//! and `a_stateless_upstream_sees_the_stateless_request_unchanged` assert it: a refused stateless attempt
-//! opens a session (`initialize`, `initialized`), the call rides it lowered, and the session is closed.
-
 use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
@@ -375,8 +371,6 @@ fn answered() -> Answer {
     }
 }
 
-/// A KEPT SESSION: the climb that keeps its session does not close it; the answer is the call's at once and
-/// the session (its revision and id) is what the caller's next call to the member goes out in.
 #[test]
 fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
     let mut texts = crate::ladder::Texts::default();
@@ -423,7 +417,6 @@ fn a_kept_session_is_not_closed_and_is_what_the_next_call_rides() {
     );
 }
 
-/// Only a record this plane wrote is a session to ride.
 #[test]
 fn a_kept_record_reads_back_only_as_written() {
     let mut texts = crate::ladder::Texts::default();
@@ -514,9 +507,6 @@ fn cache_mutations_compare_the_exact_selected_row_or_absence() {
     }
 }
 
-/// The next call goes out in the kept session at once (lowered, carrying its id); its answer is the call's
-/// and the session stays kept. A member that no longer knows it (404) is climbed to afresh, and if the climb
-/// cannot be made the 404 is the call's answer.
 #[test]
 fn a_resumed_call_rides_the_kept_session_or_climbs_afresh_when_it_is_gone() {
     let mut texts = crate::ladder::Texts::default();
@@ -600,9 +590,6 @@ fn an_unrepresentable_call_closes_the_new_session_and_returns_its_own_error() {
     );
 }
 
-/// THE CLEAR/RESUME ORDER: a kept session read back is held in the call's texts, so it outlives the climb
-/// that is cleared before the resume, and the resume rides exactly that id; another id the call holds
-/// later (a new climb's) leaves it as it was.
 #[test]
 fn a_kept_session_survives_its_climb_being_cleared_and_is_what_the_resume_rides() {
     let mut texts = crate::ladder::Texts::default();

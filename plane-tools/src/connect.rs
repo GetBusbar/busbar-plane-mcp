@@ -1,22 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A CALLER'S UPSTREAM CONNECTION IS CORE'S, PURE (E01 D7, CONNECT-URL). Core keeps the grant (consent, PKCE,
-//! the token exchange, refresh, revocation) and serves the consent itself at its own `/auth/connect`. When a
-//! caller-mode binding holds no connection for the verified caller, core fails the exchange with `P_ERROR`
-//! carrying `REFUSAL R_CONNECT_REQUIRED`, and, when core mints an address, `RF_CONNECT_URL` where that caller consents.
-//! The plane states no `CONNECT` and serves no `connections/*` verb; it reads the address here
-//! and hands it to the caller as is (MCP 2025-11-25 URL-mode elicitation, `-32042`). It never parses, rewrites,
-//! stores or logs it.
+//! Extracts core-minted consent URLs from `R_CONNECT_REQUIRED` refusals for MCP 2025-11-25
+//! URL-mode elicitation (`-32042`). Passed through verbatim without parsing, storing, or logging.
 
 use busbar_plugin_sdk::fail::refused::R_CONNECT_REQUIRED;
 use busbar_plugin_sdk::plane::{tag, RefusalRec};
 use busbar_plugin_sdk::records::Records;
 
-/// The longest `RF_CONNECT_URL` (ABI E01-NAMES: a TEXT absolute URL of at most 2,048 bytes).
 pub(crate) const CONNECT_URL_MAX: usize = 2048;
 
-/// A recognized core refusal. Core may be unable to mint an address for this caller.
 pub(crate) struct Required<'a> {
     pub url: Option<&'a str>,
 }

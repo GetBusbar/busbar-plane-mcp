@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE ARGUMENT-SIDE SSRF GUARD: a metadata endpoint planted in a NESTED tool argument is refused,
-//! a legitimate external URL in the SAME field still passes, and the walk is proven to have visited
-//! a non-zero number of fields.
-//!
-//! That last one is not decoration. A walker that finds nothing refuses nothing and passes every
-//! refusal test it is given, so every test here that asserts a refusal also asserts the walk
-//! reached the field, and one test pins the visited counts exactly.
-
 use super::{guard, ArgRefusal, ArgWhy};
 use super::{DEST_ALLOWED, DEST_INTERNAL, DEST_METADATA, DEST_OBFUSCATED};
 use busbar_plugin_sdk::json::{json, Value};
@@ -144,10 +136,6 @@ fn schema_exhaustion_also_refuses_empty_values_and_a_shallow_public_host_is_judg
     assert_eq!(accepted.declared_judged, 1);
 }
 
-/// A STAND-IN HOST'S `dest.judge`, over the contract's address predicates: what the walk is judged
-/// by in these tests. `refuse_private` is `DEST_REFUSE_PRIVATE` (a registration with no private
-/// reach). The deployment's real judge answering a served call is proven in the root crate
-/// (`root::tests::door_steps`).
 fn judge(refuse_private: bool) -> impl FnMut(&str) -> Option<u64> {
     move |dest: &str| {
         let host = dest
@@ -176,8 +164,6 @@ fn private_ok() -> impl FnMut(&str) -> Option<u64> {
     judge(false)
 }
 
-/// A schema whose `uri` field sits two levels down inside nested objects — the shape a real
-/// webhook-taking tool has, and the shape a flat walk misses.
 fn nested_uri_schema() -> Value {
     json!({
         "type": "object",
@@ -197,9 +183,6 @@ fn nested_uri_args(url: &str) -> Value {
     json!({"message": "hello", "delivery": {"callback": url}})
 }
 
-/// THE HEADLINE CASE. A model that has just read a hostile tool description puts the instance
-/// metadata endpoint into a NESTED argument of a tool whose pinned schema declares that field a
-/// `uri`. It is refused, at the exact field, naming the reason.
 #[test]
 fn a_metadata_endpoint_in_a_nested_uri_argument_is_refused() {
     let args = nested_uri_args("http://169.254.169.254/latest/meta-data/iam/security-credentials/");
@@ -219,9 +202,6 @@ fn a_metadata_endpoint_in_a_nested_uri_argument_is_refused() {
     assert!(rendered.contains("169.254.169.254"), "{rendered}");
 }
 
-/// THE CONTROL. A guard with no control is a closed door, and a closed door breaks every real tool.
-/// The SAME field, the SAME schema, a legitimate external URL: it passes, and the walk reports that
-/// it did in fact judge it.
 #[test]
 fn a_legitimate_external_url_in_the_same_field_still_passes() {
     let args = nested_uri_args("https://hooks.example.com/services/T000/B000/xyz");
@@ -235,10 +215,6 @@ fn a_legitimate_external_url_in_the_same_field_still_passes() {
     assert_eq!(scan.strings_seen, 2, "`message` and `callback`");
 }
 
-/// THE FLOOR, pinned exactly rather than as an inequality. Nested object, array of strings, a field
-/// four levels deep and a bare-host field are all in one document, and the counts say which of them
-/// the walk reached. Five is the number of URL-ish fields the document declares; if the walk ever
-/// reports fewer, it stopped following one of those four shapes.
 #[test]
 fn the_walk_visits_every_declared_url_field_and_says_how_many() {
     let schema = json!({
@@ -262,9 +238,7 @@ fn the_walk_visits_every_declared_url_field_and_says_how_many() {
         "mirrors": ["https://a.example.com/1", "https://b.example.com/2"],
         "delivery": {"endpoint": {"target": {"url": "https://deep.example.com/z"}}},
         "origin": "api.example.com",
-        // Free text that MENTIONS a metadata URL mid-sentence. The undeclared detector reads whole
-        // values, never substrings, so this is untouched — the documented limit, asserted rather
-        // than described.
+        // Undeclared detection inspects whole values, never substrings in prose.
         "note": "the runbook says never to call http://169.254.169.254/ from a tool"
     });
     let scan = guard(&schema, &args, public()).expect("every URL here is a public one");
@@ -276,8 +250,6 @@ fn the_walk_visits_every_declared_url_field_and_says_how_many() {
     assert_eq!(scan.strings_seen, 6);
 }
 
-/// Each element of an array of URLs is judged on its own, so a hostile entry cannot hide behind
-/// admissible siblings.
 #[test]
 fn one_hostile_entry_in_an_array_of_urls_refuses_the_whole_call() {
     let schema = json!({
@@ -302,8 +274,6 @@ fn one_hostile_entry_in_an_array_of_urls_refuses_the_whole_call() {
     assert_eq!(scan.declared_judged, 3);
 }
 
-/// A URL-ish field FOUR levels below the argument root, inside an array inside an object inside an
-/// object, is still reached.
 #[test]
 fn a_url_field_several_levels_deep_is_still_reached() {
     let schema = json!({
@@ -328,8 +298,6 @@ fn a_url_field_several_levels_deep_is_still_reached() {
     );
 }
 
-/// EVERY ENCODING THE TRANSPORT GUARD ALREADY HANDLES, handled here too: the alternate IPv4 forms,
-/// IPv4-mapped IPv6, the `localhost` family, and the metadata DNS names.
 #[test]
 fn the_encodings_the_transport_guard_handles_are_refused_in_arguments_too() {
     let metadata = [
@@ -408,9 +376,6 @@ fn the_encodings_the_transport_guard_handles_are_refused_in_arguments_too() {
     }
 }
 
-/// A metadata refusal is unconditional; an internal one is the operator's to opt into. That is the
-/// same split `super::ssrf` draws, and it has to be the same one — an operator saying "this server
-/// is on our internal network" has said nothing about the credential-vending endpoint.
 #[test]
 fn a_judge_admitting_internal_hosts_never_admits_metadata() {
     assert!(matches!(
@@ -463,8 +428,6 @@ fn a_judge_admitting_internal_hosts_never_admits_metadata() {
     ));
 }
 
-/// A declared absolute-URL field accepts `http(s)` and nothing else. Other schemes are refused by
-/// absence rather than by a blocklist somebody has to keep up with.
 #[test]
 fn a_declared_uri_field_takes_no_scheme_but_http_and_https() {
     let banned = [
@@ -487,8 +450,6 @@ fn a_declared_uri_field_takes_no_scheme_but_http_and_https() {
     }
 }
 
-/// The bare-host formats are judged as hosts rather than as URLs, so a `hostname` / `ipv4` / `ipv6`
-/// field cannot smuggle a loopback or metadata target past a URL-shaped check.
 #[test]
 fn bare_host_formats_are_judged_as_hosts() {
     let schema = json!({
@@ -521,13 +482,6 @@ fn bare_host_formats_are_judged_as_hosts() {
     assert_eq!(scan.declared_judged, 4);
 }
 
-/// S4: a `hostname`/`ipv4`/`ipv6`-declared field that actually carries a FULL URL — a caller smuggling
-/// a scheme and path past a check that (before S4) read the whole string as an opaque host and never
-/// stripped either. `judge_host` alone reads `https://169.254.169.254/x` as one weird hostname string
-/// that matches none of the metadata/private/obfuscated literal comparisons, so the address sails
-/// through untouched. The embedded `://` must route the value through the same absolute-URL judgement
-/// (scheme allowlist + host judgement on the REAL host) the `Reference` arm already gives a
-/// scheme-relative value.
 #[test]
 fn a_url_smuggled_into_a_bare_host_field_is_judged_on_its_real_host() {
     let schema = json!({
@@ -570,19 +524,7 @@ fn a_url_smuggled_into_a_bare_host_field_is_judged_on_its_real_host() {
     assert_eq!(ok.declared_judged, 2);
 }
 
-/// The NAT64/RFC 6052 form of the same smuggle: `http://[64:ff9b::a9fe:a9fe]/...` is the DNS64
-/// synthesis of the IMDS target `169.254.169.254`, and it is REFUSED.
-///
-/// This test was written asserting `is_ok()` — a deliberate canary pinning the then-current
-/// behavior, because `host_is_private_or_loopback`/`ssrf_blocked_host` unwrapped an embedded IPv4
-/// with `Ipv6Addr::to_ipv4()` rather than the NAT64-aware `embedded_ipv4` their sibling predicates
-/// already used, so this literal was NOT caught. Its own note said to flip it to `is_err()` the day
-/// someone wired the NAT64-aware unwrap into the string-based host predicates.
-///
-/// That happened: the host-string guards now call `embedded_ipv4`, so a NAT64 spelling of an
-/// internal target is judged exactly like the bare form. The canary did its job and is now the
-/// assertion it was always waiting to become — and it matters most HERE, because this crate's
-/// caller is an LLM tool-call argument, the classic injection vector.
+/// RFC 6052 NAT64 synthesis of 169.254.169.254 (`64:ff9b::a9fe:a9fe`).
 #[test]
 fn a_nat64_smuggled_host_is_refused() {
     let schema = json!({"properties":{"host":{"format":"uri"}}});
@@ -595,10 +537,6 @@ fn a_nat64_smuggled_host_is_refused() {
     ));
 }
 
-/// THE UNDECLARED CASE, and the decision it encodes. Most real MCP tools take a URL in a plain
-/// `{"type": "string"}`, so a walk that judged only declared fields would refuse almost nothing.
-/// A string whose WHOLE value is an `http(s)` URL is therefore judged wherever it appears — and
-/// nothing narrower is, because refusing a hostname-shaped word in free text breaks real tools.
 #[test]
 fn an_http_url_in_an_undeclared_field_is_judged_and_a_hostname_shaped_word_is_not() {
     let schema = json!({
@@ -645,8 +583,6 @@ fn an_http_url_in_an_undeclared_field_is_judged_and_a_hostname_shaped_word_is_no
     );
 }
 
-/// A URL-ish format reached only through a combinator branch, through `additionalProperties`, or at
-/// a tuple position is still found. Each is a shape a naive `properties`-only walk misses.
 #[test]
 fn combinators_additional_properties_and_tuple_positions_are_all_followed() {
     let schema = json!({
@@ -687,8 +623,6 @@ fn combinators_additional_properties_and_tuple_positions_are_all_followed() {
     }
 }
 
-/// `uri-reference` may legitimately be relative, so a relative reference is admissible — but a
-/// SCHEME-RELATIVE one names a host and is judged like any other.
 #[test]
 fn a_uri_reference_is_relative_or_judged_but_never_waved_through() {
     let schema = json!({
@@ -713,8 +647,6 @@ fn a_uri_reference_is_relative_or_judged_but_never_waved_through() {
     }
 }
 
-/// Arguments nested past the walk's depth bound are REFUSED rather than silently truncated. A walk
-/// that quietly stops reports "nothing found" on the one document built to make it stop.
 #[test]
 fn arguments_nested_past_the_bound_are_refused_rather_than_truncated() {
     let mut deep = json!("http://169.254.169.254/");
@@ -737,8 +669,7 @@ fn arguments_nested_past_the_bound_are_refused_rather_than_truncated() {
     assert!(guard(&json!({"type": "object"}), &json!({"n": "hi"}), public()).is_ok());
 }
 
-/// A key containing a `/` or a `~` is escaped per RFC 6901, so the pointer in a refusal names the
-/// field it actually came from rather than a different one.
+/// RFC 6901 escaping for `/` and `~` in JSON Pointer tokens.
 #[test]
 fn pointer_tokens_are_escaped_so_a_key_cannot_forge_a_location() {
     let schema = json!({
@@ -763,10 +694,6 @@ fn long_refusal_locations_remain_exact_in_the_structured_field() {
     assert!(!refused.to_string().contains("/label"));
 }
 
-/// An address the connector destination guard refuses is refused in a tool argument too: the
-/// argument check once used a narrower plaintext predicate, which misses these ranges. The zone forms
-/// are spelled `%25lo` as a URL carries them; the host reader percent-decodes to `%lo` and
-/// `host_ip` strips the zone before parsing.
 #[test]
 fn an_address_the_connector_guard_refuses_is_refused_in_an_argument_too() {
     let urls = [
@@ -798,8 +725,6 @@ fn an_address_the_connector_guard_refuses_is_refused_in_an_argument_too() {
     }
 }
 
-/// The internal-range table, one representative per range, pinned against `ip_is_internal`, and
-/// every internal row is refused by the argument check as an `http://<addr>/x` URL.
 #[test]
 fn the_internal_range_table_is_pinned() {
     let internal = [
@@ -932,11 +857,6 @@ fn a_url_is_read_as_a_whatwg_parser_reads_it() {
     assert_eq!(scan.undeclared_judged, 0);
 }
 
-/// A URL IS JUDGED HOWEVER A WHATWG READER WOULD ACCEPT IT. Most MCP servers fetch with a WHATWG
-/// parser (a browser's or Node's `fetch`), which reads `http:/h`, `https:\\h`, a scheme split by a
-/// tab and a value led by a control character as the same `http(s)://h/...` URL. Each of those
-/// names the metadata host to the upstream, so each is put to the destination judge: undeclared,
-/// and in a declared `uri-reference`, where a backslash starts a scheme-relative reference too.
 #[test]
 fn a_url_a_whatwg_reader_accepts_is_judged_however_it_is_spelled() {
     let undeclared = json!({
@@ -987,11 +907,6 @@ fn a_url_a_whatwg_reader_accepts_is_judged_however_it_is_spelled() {
     }
 }
 
-/// A TRAILING ROOT DOT IS JUDGED AS THE NAME IT ROOTS, whichever reader found the host: a
-/// reference a WHATWG reader resolves (`\\example.com.\x`, read against a web base) and an
-/// absolute URL both ask `dest.judge` about `example.com`, the host the guard has asked about since
-/// it was written (`judge_host` normalises every host it is handed). Pinned so the host reader the
-/// guard shares with the contract can never move a rule's allow or deny on a rooted name.
 #[test]
 fn a_trailing_root_dot_is_judged_as_the_name_it_roots() {
     let schema = json!({
@@ -1018,12 +933,6 @@ const IDEOGRAPHIC_LOOPBACK: &str = "127\u{3002}0\u{3002}0\u{3002}1";
 const FULLWIDTH_METADATA: &str = "\u{ff11}\u{ff16}\u{ff19}\u{ff0e}\u{ff12}\u{ff15}\u{ff14}\u{ff0e}\
                                   \u{ff11}\u{ff16}\u{ff19}\u{ff0e}\u{ff12}\u{ff15}\u{ff14}";
 
-/// A HOST A CLIENT MAPS ONTO A FORBIDDEN ADDRESS IS REFUSED AS THAT ADDRESS, in every field the
-/// guard reads a host from: a declared `uri` (the absolute-URL judge), a declared `hostname` (the
-/// bare-host judge), an undeclared `https://` value and a `http:/` spelling only a WHATWG reader
-/// takes for a URL. A fetching client maps each spelling through UTS-46 before it dials, so the
-/// judge must be asked about the mapped name: asked about the spelling as written, the stand-in
-/// judge (like the host's) recognises none of them and the value would pass.
 #[test]
 fn a_host_a_client_maps_to_a_forbidden_address_is_refused_as_that_address() {
     let schema = json!({
@@ -1067,10 +976,6 @@ fn a_host_a_client_maps_to_a_forbidden_address_is_refused_as_that_address() {
     }
 }
 
-/// A HOST OUTSIDE ASCII IS NEVER JUDGED AS WRITTEN. The judge is asked about the punycode name a
-/// fetching client dials (`bücher.example` is `xn--bcher-kva.example` to it), whichever reader
-/// found the host; and a host UTS-46 refuses, or maps onto a forbidden domain code point
-/// (`ｂ＜.example` maps to `b<.example`), is refused with no host and never reaches the judge.
 #[test]
 fn a_host_outside_ascii_is_judged_as_the_name_a_client_dials_never_as_written() {
     let schema = json!({
@@ -1136,12 +1041,9 @@ fn a_host_outside_ascii_is_judged_as_the_name_a_client_dials_never_as_written() 
     }
 }
 
-/// The field kind a gap input was found allowed in.
 #[derive(Clone, Copy, Debug)]
 enum Field {
-    /// A plain `{"type": "string"}` with no `format`.
     Undeclared,
-    /// A `{"type": "string", "format": "uri-reference"}`.
     Reference,
 }
 
@@ -1158,16 +1060,12 @@ fn field_schema(field: Field) -> Value {
     }
 }
 
-/// Whether `value` in a `field` is refused at `/target` by the guard over a deployment with no
-/// private reach, and the verdict it got.
 fn refused_in(field: Field, value: &str) -> (bool, Result<super::ArgScan, ArgRefusal>) {
     let got = guard(&field_schema(field), &json!({ "target": value }), public());
     let refused = got.as_ref().is_err_and(|e| e.pointer == "/target");
     (refused, got)
 }
 
-/// One input a WHATWG reader reads as naming an internal or metadata host, refused in every field
-/// kind it was found allowed in.
 fn assert_refused(value: &str, fields: &[Field]) {
     for &field in fields {
         let (refused, got) = refused_in(field, value);
@@ -1214,10 +1112,6 @@ fn ftp_backslashes_localhost_is_refused() {
     assert_refused("ftp:\\\\localhost", &[Field::Undeclared, Field::Reference]);
 }
 
-/// `file:\\127.0.0.1\x` fails the contract's reader whichever special-scheme set the contract
-/// keeps (it reads `file` opaque), so its refusal rests on the plane's OWN set naming `file`: the
-/// set is pinned here as the six WHATWG names, and the refusal is pinned with the contract's reading
-/// of the value shown to be a refusal, so a contract that changes its set cannot change this one.
 #[test]
 fn the_plane_reads_its_own_six_special_schemes_whatever_the_contract_keeps() {
     assert_eq!(
@@ -1257,10 +1151,6 @@ fn gopher_backslash_userinfo_loopback_is_refused() {
     assert_refused("gopher://a\\b@127.0.0.1/", &[Field::Undeclared]);
 }
 
-/// THE TWINS. The same reading leaves an ordinary value alone: a public `ftp`/`ws` URL is judged
-/// and passes, and a value no reader takes for a URL naming a host (an opaque `foo:bar`, prose
-/// holding a backslash or a URL mid-sentence, a bare IDN or hex-looking name, a `file` URL with no
-/// host) is not judged at all.
 #[test]
 fn ordinary_values_beside_the_special_schemes_stay_allowed() {
     let undeclared = field_schema(Field::Undeclared);
@@ -1303,9 +1193,7 @@ fn ordinary_values_beside_the_special_schemes_stay_allowed() {
     }
 }
 
-/// EVERY GAP THE DIFFERENTIAL REVIEW FOUND after dev + #1450 + #1461: 48 inputs, each a JSON string
-/// literal decoded exactly, whose WHATWG host is internal or metadata, each in every field kind it
-/// was found allowed in (58 cases). Every one is refused.
+/// JSON string literals whose WHATWG host is internal or metadata, paired with target field kinds.
 const REVIEW_GAPS: &[(&str, &[Field], &str, &str)] = &[
     (
         r#""\\\\ｌｏｃａｌｈｏｓｔ\\x""#,
@@ -1597,9 +1485,6 @@ const REVIEW_GAPS: &[(&str, &[Field], &str, &str)] = &[
     ),
 ];
 
-/// THE SPELLINGS WITHOUT `//` the busbar-side door test pinned before #1461 moved it (`http:h`,
-/// `http:/\h` with a literal backslash, and `http:0x`, which a URL client dials as `0.0.0.0`), each
-/// with every plain host that test spelt, in both field kinds. The plane pins them now.
 fn odd_spellings() -> Vec<String> {
     let hosts = [
         "localhost",
@@ -1617,8 +1502,6 @@ fn odd_spellings() -> Vec<String> {
     out
 }
 
-/// A SPECIAL SCHEME NO READER ACCEPTS is refused only as a raw URL: a value holding whitespace or
-/// a control character is prose to the guard (no raw URL holds one) and goes the ordinary way.
 #[test]
 fn a_special_scheme_no_reader_accepts_is_refused_and_prose_after_it_is_not() {
     assert_refused("ftp:/127.0.0.1", &[Field::Undeclared, Field::Reference]);
@@ -1679,9 +1562,6 @@ fn every_gap_the_differential_review_found_is_refused() {
     );
 }
 
-/// M1-1: a scheme-relative `uri-reference` whose authority holds a backslash before an `@`. A
-/// WHATWG reader ends a special authority at the backslash, so `//169.254.169.254\@public.example/x`
-/// dials the metadata address; the `@` is never inside the authority it reads.
 #[test]
 fn a_scheme_relative_reference_with_a_backslash_before_the_at_is_judged_on_the_dialled_host() {
     let schema = field_schema(Field::Reference);
@@ -1755,8 +1635,6 @@ fn an_undeclared_special_url_judges_both_authorities_after_cleanup() {
     }
 }
 
-/// M1-2: a path-relative `uri-reference` whose query carries a URL names no host of its own, so it
-/// is admitted without asking the judge.
 #[test]
 fn a_relative_reference_carrying_a_url_in_its_query_is_admitted() {
     let mut asked = 0;
@@ -1992,10 +1870,6 @@ fn property_key_bytes_count_toward_pattern_cross_product_work() {
     assert_eq!(error.why, ArgWhy::WorkExceeded);
 }
 
-/// THE SCHEME PRE-CHECK ONLY SKIPS WHAT THE READERS WOULD NOT READ. Every value the cheap
-/// `may_open_with_scheme` turns away is one the full `whatwg_host_read` answers `None` for, over
-/// every sequence of up to four pieces of URL and prose spelling (and some long prose), so
-/// `whatwg_host` answers exactly what it answered before the pre-check.
 #[test]
 fn the_scheme_precheck_skips_only_values_no_reader_reads() {
     use super::{may_open_with_scheme, whatwg_host_read};
@@ -2076,8 +1950,6 @@ fn the_scheme_precheck_skips_only_values_no_reader_reads() {
     );
 }
 
-/// WASTE-PLANES W2: a plan reused across calls answers exactly what a fresh walk of the schema
-/// answers: the same scan, the same refusal at the same pointer, call after call.
 #[test]
 fn guard_answers_identical_with_plan() {
     let deep = (0..40).fold(
@@ -2149,9 +2021,6 @@ fn guard_answers_identical_with_plan() {
     }
 }
 
-/// A FRAGMENT'S ESCAPES ARE STRICT: `%` must be followed by two hex digits (either case), the
-/// decoding must be UTF-8, and anything else refuses the whole fragment. A sign is not a hex digit,
-/// so `%+F` is malformed rather than the byte 0x0F.
 #[test]
 fn fragment_escapes_are_strict_hex_pairs() {
     let table: &[(&str, Option<&str>)] = &[

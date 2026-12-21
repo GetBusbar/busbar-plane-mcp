@@ -1,7 +1,3 @@
-//! D_HEAD_READ (the client head fields the plane reads): every name is legal, unique and within the
-//! limit, and none is a credential carrier core used to name. That the describe states exactly these
-//! names is `testing/conformance/cases.toml`'s `[[describe.items]]`.
-
 use crate::describe::HEAD_READ;
 
 const ENGINE_FORMER_LITERALS: &[&str] = &[

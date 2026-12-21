@@ -1,47 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A STDIO MEMBER'S OWN REQUESTS while a call is outstanding (IF 8.6 DemuxRec DX_OUTSTANDING, MSG_ASK).
-//!
-//! A stdio child writes sampling, elicitation and roots requests of its own, under ids of its own, and `ping`.
-//! Core's `demux` routing (this plane's `demux` answers DX_OUTSTANDING) hands one to the call at the head of the
-//! channel's ask line, and writes this plane's [`unowned`] fallback when no call is outstanding. What the call
-//! does with it ([`react`]):
-//!
-//! | the child sent | the plane |
-//! |---|---|
-//! | a granted ask within bounds | requires the original live owner ([`Reaction::NeedsOwner`]) |
-//! | a granted `sampling/createMessage` past a bound | refuses it by name on the child's input |
-//! | an ungranted ask | refuses it on the child's input (`ask_ungranted`) |
-//! | `ping` | answers an empty result |
-//! | a request it does not know | answers `-32601` |
-//! | a notification, or a response | passes it over |
+//! Handling of server-initiated requests from stdio child processes.
 
 use crate::client::peer::{self, ServerMessage};
 use crate::tools_config::McpServerDefCfg;
 
-/// The audit word a child's ask that no call owns is refused under.
 pub(crate) const UNATTRIBUTED: &str = "ask_unattributed";
 
-/// The most a `demux` fallback may be (IF 8.6 DemuxRec).
+// Host demux fallback size limit.
 const FALLBACK_MAX: usize = 4_096;
 
 pub(crate) const NO_OWNER: &str = "child_continuation_unavailable";
 pub(crate) const NO_OWNER_MESSAGE: &str =
     "The host cannot resume the original child request on another admission.";
 
-/// What a call does with one message its member's child sent unbidden.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Reaction {
-    /// Written to the child's input at once: a `ping`'s empty result, a refusal, `-32601`.
     Reply(Vec<u8>),
-    /// A standalone interactive request cannot be transferred to a new admission.
+    /// Standalone interactive request cannot be transferred to a different admission.
     NeedsOwner(crate::raw::Raw),
-    /// Nothing to write and nothing to relay: a notification, or a message that is not a request.
     Pass,
 }
 
-/// The reaction to `message`, a message member `member`'s child sent, under that registration's grants and bounds.
 pub(crate) fn react(
     message: ServerMessage<'_>,
     bytes: &[u8],
@@ -74,10 +55,7 @@ pub(crate) fn react(
     }
 }
 
-/// What core writes to the child when it sent `message` and no call is outstanding (the DEMUX tail): a granted
-/// ask has no caller to go to and is refused rather than put to another caller; `ping`, an ungranted ask and an
-/// unknown request are answered as ever. Empty (no fallback: core drops and counts) for what is not a request
-/// and for an answer over the 4,096-byte bound.
+/// Demux fallback reply when no tool call is in flight; empty if non-request or over 4 KiB.
 pub(crate) fn unowned(
     message: &crate::raw::Raw,
     member: &str,

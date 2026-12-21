@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Read scenario identities and scored checks from the pinned official MCP suite
-//! (`@modelcontextprotocol/conformance`).
-//!
-//! - `list-server <listing> <revision> <selector> <required out> <unscored out>`: the scored and the
-//!   run-but-unscored server scenarios of `list --server <selector> <revision>`.
-//! - `cover-server <results> <required> <unscored> <label>`: every scored scenario has a result and no
-//!   result is unexplained.
-//! - `summarize-server <results> <required> <unscored> <label> <failures.tsv or "">` and
-//!   `summarize-client <results> <log> <suite> <failures.tsv>`: one tab-separated summary row on stdout
-//!   and one `failures.tsv` row per failed check. A scenario is whole only when its own checks pass.
-//!
-//! Result directories are the kit's own: `<scenario>-<YYYY-MM-DDTHH-MM-SS-mmmZ>` (`server-` prefixed in
-//! server mode, nested by scenario path in client mode); the newest stamp of an identity counts.
+//! Parse scenario rosters and scored `checks.json` outputs from `@modelcontextprotocol/conformance`.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,7 +35,6 @@ pub enum Role {
     Client,
 }
 
-/// `[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*`
 pub fn is_scenario(name: &str) -> bool {
     name.split('/').all(|segment| {
         !segment.is_empty()
@@ -69,13 +56,12 @@ fn first_word(text: &str) -> &str {
     text.split_once(' ').map_or(text, |(word, _)| word)
 }
 
-/// `Required for <revision> (` at the very start of a `--requirements` listing.
 fn requirements_revision(text: &str) -> Option<&str> {
     let (revision, rest) = text.strip_prefix("Required for ")?.split_once(' ')?;
     (!revision.is_empty() && rest.starts_with('(')).then_some(revision)
 }
 
-/// `    - <scenario> [server|client|authorization]`
+// Format: `    - <scenario> [server|client|authorization]`.
 fn unscored_entry(line: &str) -> Option<(&str, &str)> {
     let (name, role) = line
         .strip_prefix("    - ")?
@@ -85,7 +71,6 @@ fn unscored_entry(line: &str) -> Option<(&str, &str)> {
         .then_some((name, role))
 }
 
-/// The required and the unscored server scenarios of a `list --server <selector> <revision>` listing.
 pub fn server_listing(
     text: &str,
     revision: &str,
@@ -144,7 +129,6 @@ pub fn server_listing(
     Ok((required, unscored))
 }
 
-/// The selected client suite announced its own size once, and wrote exactly that many identities.
 pub fn check_client_roster(
     log: &str,
     suite: &str,
@@ -193,7 +177,7 @@ pub fn check_client_roster(
     Ok(())
 }
 
-/// The byte offset of a trailing `-YYYY-MM-DDTHH-MM-SS-mmmZ` stamp.
+// Byte offset of the trailing `-YYYY-MM-DDTHH-MM-SS-mmmZ` timestamp.
 pub fn stamp_start(name: &str) -> Option<usize> {
     const SHAPE: &[u8] = b"-dddd-dd-ddTdd-dd-dd-dddZ";
     let start = name.len().checked_sub(SHAPE.len())?;
@@ -257,14 +241,12 @@ fn collect(
     Ok(())
 }
 
-/// Each scenario identity's newest result directory.
 pub fn scenario_results(role: Role, directory: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
     let mut results = BTreeMap::new();
     collect(role, directory, "", &mut results)?;
     Ok(results)
 }
 
-/// Every expected scenario ran and every other result is a listed unscored one.
 pub fn coverage(
     expected: &BTreeSet<String>,
     unscored: &BTreeSet<String>,
@@ -293,7 +275,7 @@ pub fn coverage(
     Ok(errors)
 }
 
-/// A field as Python's `bool()` reads it.
+// Matches Python's `bool()` truthiness for conformance check fields.
 fn truthy(value: &Value) -> bool {
     if value.is_null() {
         return false;
@@ -340,7 +322,7 @@ fn squeeze(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// One scenario's per-status counts and, when `rows` is set, its failure rows.
+// Counts per-status outcomes and optionally formats failure rows.
 fn scenario_checks(
     path: &Path,
     label: &str,
@@ -395,7 +377,6 @@ fn append(path: &Path, rows: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether one scenario's statuses make it whole.
 pub fn passed(role: Role, counts: &[u64; 5]) -> bool {
     let has = |index: usize| counts[index] > 0;
     match role {
@@ -404,8 +385,6 @@ pub fn passed(role: Role, counts: &[u64; 5]) -> bool {
     }
 }
 
-/// The summary row (server: scenarios, whole, passed, failed, warned, skipped; client: scenarios,
-/// passed, failed, warned) and the per-scenario errors. Failed checks are appended to `failures`.
 pub fn summarize(
     role: Role,
     results: &BTreeMap<String, PathBuf>,
@@ -529,7 +508,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
     }
 }
 
-/// `evidence <operation> ARGS...`: 0 when the evidence is complete and passing.
+// Returns 0 when evidence is complete and all scored checks pass.
 pub fn run(args: &[String]) -> i32 {
     match dispatch(args) {
         Ok(code) => code,

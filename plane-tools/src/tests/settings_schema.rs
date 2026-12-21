@@ -3,7 +3,7 @@
 
 use busbar_plugin_sdk::json::{self, json, JsonValueTrait as _, Value};
 
-/// jsonschema reads only its own tree: a document enters it through the facade's foreign door.
+/// `jsonschema` requires `serde_json::Value`, bridged via `json::parse_foreign`.
 fn schema_at(reference: &str) -> jsonschema::Validator {
     let schema: Value = json::parse_str(crate::describe::INSTANCE_SCHEMA).unwrap();
     let document = json!({
@@ -15,7 +15,6 @@ fn schema_at(reference: &str) -> jsonschema::Validator {
         .unwrap()
 }
 
-/// Whether `validator` accepts `document`, handed over through the foreign door.
 fn accepts(validator: &jsonschema::Validator, document: &Value) -> bool {
     validator.is_valid(&json::parse_foreign(&json::to_vec(document).unwrap()).unwrap())
 }
@@ -98,7 +97,6 @@ fn resource_schema_does_not_claim_to_count_utf8_bytes() {
         .contains("128 UTF-8 bytes"));
 }
 
-/// MCP-CORE-TLS: the published member schema states core's TLS grammar, as the typed reading accepts it.
 #[test]
 fn member_schema_states_cores_tls_grammar() {
     let document: Value = json::parse_str(crate::describe::INSTANCE_SCHEMA).unwrap();

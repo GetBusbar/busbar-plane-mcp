@@ -9,14 +9,12 @@ use std::io::Write as _;
 use crate::stream_quota::Slot;
 use crate::subscribe::{Standing, KEEPALIVE_NS};
 
-/// The key produced by demux from the actual channel member and the notification URI.
 pub(crate) fn signal_key(server: &str, uri: &str) -> String {
     crate::cold::fmt(format_args!("{server}\n{uri}"))
 }
 
-/// The shared signal key `demux` broadcasts upstream `*/list_changed` notifications under.
-/// Begins with NUL and carries no newline, so it cannot alias a `<server>\n<uri>` resource key
-/// or a hex session ID.
+/// Shared signal key for upstream `*/list_changed` broadcasts; NUL-prefixed with no newline
+/// so it cannot alias a `<server>\n<uri>` resource key or hex session ID.
 pub(crate) const LIST_CHANGED_SIGNAL_KEY: &str = "\0mcp-list-changed";
 
 pub(crate) const REPLAY_MAX: usize = 64;
@@ -115,7 +113,7 @@ impl Resource {
     }
 }
 
-/// Values from older writers contain bare SSE and carry no source. Only versioned pairs are retained for delivery.
+/// Decode only versioned `RESOURCE_V1` rows; older bare-SSE rows lack source identity.
 pub(crate) fn replayed<'a>(
     hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
     prefix: &str,
@@ -147,9 +145,7 @@ pub(crate) fn replayed<'a>(
     found
 }
 
-/// Whether a caller's permission still stands: a principal that held grants (`had_grants`) and now holds none
-/// has stopped resolving live. The ABI has no standing question of its own; the grants the caller was asked
-/// about each tick are the live resolution of its principal.
+/// Detect principal liveness lapse: a caller that previously held grants and now holds none.
 pub(crate) fn standing(had_grants: bool, who: &str, entitled: &crate::session::Grants) -> Standing {
     if had_grants && !crate::session::any_granted(entitled) {
         Standing::Lapsed {

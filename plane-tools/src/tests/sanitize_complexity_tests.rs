@@ -6,7 +6,6 @@
 
 use crate::sanitize::normalise;
 
-/// AN UNTERMINATED `<` MUST NOT COST MORE THAN THE BYTES IT ARRIVED IN.
 #[test]
 fn unterminated_tags_are_kept_verbatim_without_rescanning_the_tail() {
     let hostile = "<a".repeat(100_000);
@@ -25,7 +24,6 @@ fn unterminated_tags_are_kept_verbatim_without_rescanning_the_tail() {
     );
 }
 
-/// NOR MAY THE RECONSTITUTION CHECK, WHICH IS THE OTHER SHAPE AN UPSTREAM GETS TO CHOOSE.
 #[test]
 fn deep_reconstitution_nesting_does_not_reprocess_the_string_per_level() {
     let depth = 100_000;

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE ANSWERS THE PLANE GIVES FROM WHAT IT HOLDS: every request whose answer is the generation's
-//! catalogue or the section's own content, and that reaches no far end.
+//! Local answers served directly from the catalogue without contacting an upstream.
 
 use serde::Serialize;
 
@@ -18,23 +17,17 @@ use crate::tool_ops::{
     OP_TOOLS_LIST,
 };
 
-/// The status a notification is acknowledged with on a request-response carrier: no body.
 pub const STATUS_ACCEPTED: u32 = 202;
 
-/// The tasks extension this server advertises unconditionally.
 pub const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
 
-/// What one arrival is answered with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// Answered here: the status and the body (empty for none).
     Here {
-        /// The status.
+        // HTTP status and response body served locally.
         status: u32,
-        /// The body.
         body: Vec<u8>,
     },
-    /// Not answered here: the request reaches a far end, or asks its caller first.
     Far,
 }
 
@@ -51,7 +44,6 @@ impl Answer {
     }
 }
 
-/// `server/discover`: the capabilities, and the catalogue this caller reaches, counted.
 #[must_use]
 pub fn discover(
     catalogue: &Catalogue,
@@ -125,13 +117,11 @@ fn discover_visible(
     complete_typed(id, &result)
 }
 
-/// A successful answer whose result is already a typed shape carrying its own `resultType`: its
-/// members are declared in the byte order the DOM form sorted them in, so the bytes are the same.
+/// Serializes a typed result whose fields are declared in byte-sorted key order.
 pub(crate) fn complete_typed(id: &impl Serialize, result: &impl Serialize) -> Vec<u8> {
     busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(result))
 }
 
-/// Maximum wire bytes of a locally rendered successful reply, including its JSON-RPC envelope.
 pub(crate) const MAX_LOCAL_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 struct ResponseBuffer {
@@ -160,7 +150,6 @@ impl std::io::Write for ResponseBuffer {
     }
 }
 
-/// Stream one result directly into the response, counting escaped values, keys and punctuation.
 pub(crate) fn complete_bounded(
     id: &impl Serialize,
     result: &impl Serialize,
@@ -195,7 +184,7 @@ pub(crate) fn bounded_result(
     Ok(output.bytes)
 }
 
-/// `server/discover`'s result. Members in byte order (the order the DOM form wrote them in).
+/// Fields are declared in byte-sorted JSON key order.
 #[derive(Serialize)]
 struct Discover<S> {
     #[serde(rename = "_meta")]
@@ -220,31 +209,27 @@ struct Discover<S> {
     ttl_ms: i64,
 }
 
-/// The `_meta` of `server/discover`.
 #[derive(Serialize)]
 struct DiscoverMeta {
     #[serde(rename = "io.modelcontextprotocol/serverInfo")]
     server_info: ServerInfo,
 }
 
-/// The server's name and version.
 #[derive(Clone, Copy, Serialize)]
 struct ServerInfo {
     name: &'static str,
     version: &'static str,
 }
 
-/// This server's name and version, as every answer states them.
 const SERVER_INFO: ServerInfo = ServerInfo {
     name: "busbar",
     version: "1.6.0",
 };
 
-/// An empty JSON object, `{}`.
 #[derive(Serialize)]
 pub(crate) struct Empty {}
 
-/// The advertised capabilities. Members in byte order.
+/// Fields are declared in byte-sorted JSON key order.
 #[derive(Serialize)]
 struct Capabilities {
     completions: Empty,
@@ -255,21 +240,18 @@ struct Capabilities {
     tools: ListChanged,
 }
 
-/// The extensions advertised unconditionally.
 #[derive(Serialize)]
 struct Extensions {
     #[serde(rename = "io.modelcontextprotocol/tasks")]
     tasks: Empty,
 }
 
-/// A list capability: `{"listChanged":..}`.
 #[derive(Serialize)]
 struct ListChanged {
     #[serde(rename = "listChanged")]
     list_changed: bool,
 }
 
-/// The resources capability.
 #[derive(Serialize)]
 struct ResourcesCapability {
     #[serde(rename = "listChanged")]
@@ -277,8 +259,7 @@ struct ResourcesCapability {
     subscribe: bool,
 }
 
-/// What this caller reaches, counted. Members in byte order (`resourceTemplates` sorts before
-/// `resources`).
+/// Fields are declared in byte-sorted JSON key order.
 #[derive(Serialize)]
 struct Counts {
     prompts: usize,
@@ -288,7 +269,7 @@ struct Counts {
     tools: usize,
 }
 
-/// `completion/complete`'s answer here: no values. Members in byte order.
+/// Fields are declared in byte-sorted JSON key order.
 #[derive(Serialize)]
 struct CompletionResult {
     completion: Completion,
@@ -296,7 +277,6 @@ struct CompletionResult {
     result_type: &'static str,
 }
 
-/// No completion values.
 #[derive(Serialize)]
 struct Completion {
     #[serde(rename = "hasMore")]
@@ -305,7 +285,6 @@ struct Completion {
     values: [&'static str; 0],
 }
 
-/// The empty completion, whole.
 const NO_COMPLETION: CompletionResult = CompletionResult {
     completion: Completion {
         has_more: false,
@@ -315,8 +294,6 @@ const NO_COMPLETION: CompletionResult = CompletionResult {
     result_type: RESULT_TYPE_COMPLETE,
 };
 
-/// ANSWER ONE ARRIVAL from what the plane holds. `params` is the request body's `params`;
-/// `hidden` is the kernel's trust verdict for a listed tool: `true` hides it.
 pub fn answer(
     disposition: &Disposition,
     revision: crate::revision::Revision,

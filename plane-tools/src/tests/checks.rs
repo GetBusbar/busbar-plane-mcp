@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The stateless revision's envelope checks answer as the served engine does: the same order, the
-//! same codes and the same sentences.
-
 use busbar_plugin_sdk::json::JsonValueMutTrait as _;
 use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
 
-/// A well-formed request for `method`, its body and its mirrored fields.
 fn well_formed(method: &str) -> (Value, Vec<(&'static str, String)>) {
     let mut params = json!({
         "_meta": {
@@ -116,7 +112,6 @@ fn a_missing_meta_or_member_is_a_400_invalid_params_in_the_served_words() {
         .contains("must carry `io.modelcontextprotocol/clientCapabilities`"));
 }
 
-/// Every mirror/body disagreement is one class: `-32020`.
 #[test]
 fn every_field_body_disagreement_is_a_header_mismatch() {
     let (v, f) = well_formed("tools/call");
@@ -136,7 +131,6 @@ fn every_field_body_disagreement_is_a_header_mismatch() {
     }
 }
 
-/// The sentinel is decoded before comparison.
 #[test]
 fn an_encoded_name_matches_its_decoded_body_name() {
     let (v, f) = well_formed("tools/call");
@@ -147,7 +141,6 @@ fn an_encoded_name_matches_its_decoded_body_name() {
     );
 }
 
-/// An unsupported revision is judged last and names what is supported.
 #[test]
 fn an_unsupported_revision_is_a_400_naming_the_supported() {
     let (mut v, f) = well_formed("tools/list");
@@ -162,7 +155,6 @@ fn an_unsupported_revision_is_a_400_naming_the_supported() {
     );
 }
 
-/// A malformed request is refused for its malformation before its revision is judged.
 #[test]
 fn a_malformed_request_is_refused_before_the_revision_is_judged() {
     let (mut v, f) = well_formed("tools/list");

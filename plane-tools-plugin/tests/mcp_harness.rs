@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `mcp` conformance harness's own checks (`examples/mcp_harness`): the controller capability
-//! manifest (`testing/conformance/run.sh`), the H2 pricing witness (`h2-unpriced-refuses.sh`) and the
-//! official-suite evidence reader (`mcp-conformance.sh`, `mcp-revisions.sh`, `mcp-client.sh`).
+//! Unit tests for `examples/mcp_harness` (capability manifest, unpriced refusal witness, and suite evidence).
 
 #[path = "../examples/mcp_harness/capabilities.rs"]
 mod capabilities;
@@ -32,8 +30,6 @@ fn json(text: &str) -> Value {
 fn quoted(text: &str) -> String {
     busbar_plugin_sdk::json::to_string(text).expect("JSON string")
 }
-
-// ---- the pricing witness (was testing/conformance/test_mcp_unpriced.py) ----
 
 const WARNING: &str = "tools.rate_card has no configured rate for lane 'mcp_server:probe' \
 billable class(es) bytes; these classes remain unpriced. Raw counts remain available.";
@@ -129,8 +125,6 @@ fn unpriced_absent_wrong_or_unrelated_warning_cannot_pass() {
         );
     }
 }
-
-// ---- the controller capability manifest (was testing/conformance/capabilities.py) ----
 
 const REPO: &str = "GetBusbar/busbar-plane-mcp";
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -313,8 +307,6 @@ fn capabilities_verdict_is_an_armed_failure_with_the_limitation() {
     );
     assert_eq!(verdict, expected);
 }
-
-// ---- the official-suite evidence (was testing/mcp-conformance/scripts/official-suite-evidence.py) ----
 
 fn set(names: &[&str]) -> BTreeSet<String> {
     names.iter().copied().map(String::from).collect()

@@ -1,25 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `Plane` impl: one MCP request is one [`Call`]. The flow, in IF 8.6's terms:
-//!
-//! 1. `request` reads the message (the POST body, or one line of the line carrier), decides it with the pure
-//!    arrival rules (`tool_arrival`) and either answers it here (a refusal, a notice, a discovery document), or
-//!    states what it needs core to answer first: `ENTITLE` the caller's grants, `TRUST` the tool, `LOOKUP` a
-//!    presented `requestState`.
-//! 2. `piece(FROM_CORE)` gathers those answers and goes on: the catalogue answers (`answer`), or the `tools/call`
-//!    is admitted (`call::admit_trusted`). A completed ask is redeemed once (`COMMIT` on the record), every
-//!    destination the argument guard extracts is judged (`JUDGE`), and only then `FORWARD` names the member.
-//! 3. `upstream` encodes exchange 0 for core's chosen attempt (HTTP), or attaches the member's channel (stdio);
-//!    `piece(FROM_UPSTREAM)` classifies the answer (`ATTEMPT`), settles it and relays it, states its LEDGER totals.
-//! 4. `demux` says which attachment of a member's channel an inbound message belongs to; `render` states a core
-//!    refusal as a JSON-RPC error.
-//! 5. A standalone child ask receives a correlated refusal on the outstanding call's attachment.
-//!    An ordinary tool can still finish or request in-band input. A task that requires a standalone
-//!    reply fails because its caller cannot resume the original command attachment.
-//!
-//! busbar's own ask is never signed: its `requestState` is an opaque random id and the state is a record in
-//! the asking caller's scope (`ask/<id>`, 300 s), redeemed once by a predicated `COMMIT`.
+//! `Plane` implementation: each MCP request runs as a [`Call`] through arrival, core checks,
+//! upstream dispatch/relay, and channel demuxing. Ask state is stored as random-id records
+//! (`ask/<id>`, 300s TTL) redeemed once via predicated `COMMIT`.
 
 use std::collections::BTreeMap;
 
@@ -70,19 +54,14 @@ fn unrepresentable(error: crate::ir::Error) -> Fail {
     Fail::refused_because(refused::R_INVALID, error.0)
 }
 
-/// How long busbar's own ask state lives (`ask/<id>`).
 const ASK_TTL_S: u64 = crate::ask::DEFAULT_TTL_SECS;
-/// The most of a member's answer the plane holds.
 pub(crate) const ANSWER_MAX: usize = 16 * 1024 * 1024;
-/// The most a client message may be.
 const BODY_MAX: usize = 4 * 1024 * 1024;
-/// A destination longer than this is refused unjudged (core's JUDGE bound is 2,048 bytes).
+/// Destinations longer than core's JUDGE limit (2,048 bytes) are refused unjudged.
 const DEST_MAX: usize = 2_048;
-/// The word an operator `connect` is audited under: it reaches the estate and can quarantine a server (the
-/// two reads are not audited).
+/// Audit action for operator `connect` (reads are not audited).
 const CONNECT_ACTION: &str = "connect";
 
-/// A member's HTTP head: its status, its content type (lower-case) and its `Retry-After` seconds.
 fn read_head(bytes: &[u8], wall_ns: u64) -> (Option<u32>, String, u64) {
     let mut status = None;
     let mut content_type = String::new();
@@ -108,9 +87,6 @@ fn read_head(bytes: &[u8], wall_ns: u64) -> (Option<u32>, String, u64) {
     (status, content_type, retry_after)
 }
 
-/// The attempt verdict and failure class a member's answer `status` is to core's walk: 401 and 403 are the
-/// member refusing busbar's credential (hard), 429 and 503 say the request was not taken (another attempt may
-/// carry it), any other 5xx is the member failing (hard); anything else is the request's own answer.
 fn head_verdict(status: u32) -> (u32, u32) {
     match status {
         401 | 403 => (plane::ATT_HARD, plane::FC_AUTH),
@@ -121,7 +97,6 @@ fn head_verdict(status: u32) -> (u32, u32) {
     }
 }
 
-/// Compute a member's requested delay against this callback's host wall clock.
 fn retry_delay(value: &str, wall_ns: u64) -> u64 {
     if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
         return value.parse().unwrap_or(u64::MAX);
@@ -137,11 +112,8 @@ fn retry_delay(value: &str, wall_ns: u64) -> u64 {
         })
 }
 
-/// The method a prompt's ask is bound to.
 const METHOD_PROMPTS_GET: &str = "prompts/get";
 
-/// What busbar's own ask stands before: a tool's call or a prompt's rendering, of `server`, granted as
-/// `capability`, asking `rounds`, bound to `method`.
 struct Asked<'a> {
     server: &'a str,
     capability: &'a str,
@@ -149,24 +121,21 @@ struct Asked<'a> {
     method: &'a str,
 }
 
-/// Who asks, and when: what an ask decision binds its state to besides the request itself.
 #[derive(Clone, Copy)]
 struct Standing<'a> {
     principal: &'a str,
     now: u64,
-    /// A task's continuation: its state is not bound to the configuration generation.
+    /// Task continuations are not bound to the configuration generation.
     task_mode: bool,
     roots_epoch: RootsEpoch,
 }
 
-/// Where a request's `params` carry the client's declared capabilities (RFC 6901: the key's `/` is `~1`).
+/// JSON Pointer (RFC 6901, `/` escaped as `~1`) for client capabilities in `params`.
 const CLIENT_CAPABILITIES_POINTER: &str = "/_meta/io.modelcontextprotocol~1clientCapabilities";
 
-/// The grant answers of a call: scope kind (`mcp_server`, `mcp_tool`) -> name -> granted. Keyed by its two parts so a
-/// lookup borrows them and builds no key.
+/// Two-level grant map (`scope_kind -> name -> granted`) to allow borrowed lookups without allocating keys.
 pub(crate) type Grants = BTreeMap<&'static str, BTreeMap<String, bool>>;
 
-/// Whether `grants` holds `kind:name` granted.
 pub(crate) fn granted(grants: &Grants, kind: &str, name: &str) -> bool {
     grants
         .get(kind)
@@ -175,15 +144,12 @@ pub(crate) fn granted(grants: &Grants, kind: &str, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether `grants` holds any grant at all.
 pub(crate) fn any_granted(grants: &Grants) -> bool {
     grants
         .values()
         .any(|names| names.values().any(|granted| *granted))
 }
 
-/// Empty `map` for the next round: in place when this call holds the only reference, else a new empty map (a reader
-/// still holds the old one).
 pub(crate) fn cleared<K: Ord, V>(map: &mut std::sync::Arc<BTreeMap<K, V>>) {
     match std::sync::Arc::get_mut(map) {
         Some(map) => map.clear(),
@@ -191,8 +157,7 @@ pub(crate) fn cleared<K: Ord, V>(map: &mut std::sync::Arc<BTreeMap<K, V>>) {
     }
 }
 
-/// The record key of one ask state (`ask2/<id>` for a v2 id, `ask/<id>` else), written where it is used:
-/// into the call's reused buffer or a writer, matched against a key read back by its parts.
+/// Ask record key (`ask2/<id>` for v2 ids, `ask/<id>` otherwise).
 #[derive(Clone, Copy)]
 pub(crate) struct AskKey<'a>(pub(crate) &'a str);
 
@@ -205,7 +170,6 @@ impl AskKey<'_> {
         }
     }
 
-    /// Whether `key` (a record key as read back) is exactly this one.
     pub(crate) fn names(&self, key: &[u8]) -> bool {
         key.strip_prefix(self.prefix().as_bytes()) == Some(self.0.as_bytes())
     }
@@ -292,7 +256,6 @@ fn ask_redeemed(committed: Option<CommittedRec>, roots_bound: bool) -> Result<()
     }
 }
 
-/// What a call is waiting on, one bit per kind of core answer.
 pub(crate) mod wait {
     pub(crate) const ENTITLE: u8 = 1;
     pub(crate) const TRUST: u8 = 2;
@@ -304,39 +267,23 @@ pub(crate) mod wait {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {
-    /// The client has its answer.
     Answered,
-    /// Waiting on the first round of core answers (grants, trust, a presented state).
     Gathering,
-    /// Waiting on the redeeming COMMIT of a completed tool or prompt ask.
     Redeeming { prompt: bool, roots_bound: bool },
-    /// Waiting on the destination verdicts.
     Judging,
-    /// A published `ui://` read waits on its mapping record.
     AppsMap,
-    /// A published `ui://` read waits on the grants and the trust verdict of its tool.
     AppsGrant,
-    /// Apps admission issued FORWARD and core has yet to open its exchange.
     AppsForwarded,
-    /// An approved Apps response is held until the release grants and trust verdict arrive.
     AppsRelease,
-    /// The Apps read has answered or its caller has departed.
     AppsDone,
-    /// An admin verb waits on the trust book's state, to render its view.
     Viewing,
-    /// FORWARD answered; core drives upstream attempts.
     Forwarded,
-    /// Waiting on a session record lookup or commit.
     Session,
-    /// Waiting on the pending SSE ask record for a client's JSON-RPC response.
     AskReply,
-    /// A task verb waits on its read of the task.
     TaskRead,
-    /// A task start, verb or settle waits on its commit.
     TaskCommit,
 }
 
-/// Where an exchange with a stdio member's channel stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Channel {
     None,
@@ -344,7 +291,7 @@ pub(crate) enum Channel {
     Greeting(Greeting),
     Listing,
     Idle,
-    /// The host is applying CH_READY before it schedules the next carrier turn.
+    /// Host is applying `CH_READY` before scheduling the next carrier turn.
     Publishing(crate::revision::Revision),
     Failed,
     Calling,
@@ -356,29 +303,23 @@ impl Channel {
     }
 }
 
-/// An operator trust verb in flight: which, for whom, and the contact `connect` made.
 #[derive(Debug)]
 struct AdminJob {
     verb: Verb,
     name: String,
     sighting: Sighting,
-    /// The trust book's answer, once core gave it: its verdict, and (in `trust_tail`, the call's own buffer)
-    /// its item records, kept from the answer to the render and released with the job.
     trust_verdict: Option<u32>,
     trust_tail: Vec<u8>,
-    /// The failed contact the plane recorded for the server (empty: it recorded none), in the call's own
-    /// buffer: made when the record is read, moved into the sighting at the render.
     failure: String,
 }
 
-/// A relayed `ui://` read in flight: the published URI asked for, its record key and what the record held.
 #[derive(Debug)]
 struct AppsJob {
     key: crate::apps_flow::RecordKey,
     published: String,
     mapping: Option<crate::apps_flow::Mapping>,
     pending: Option<(u32, Vec<u8>)>,
-    /// The independent request ID used on the member's HTTP session.
+    /// Independent request ID used on the member's HTTP session.
     sent: Option<Raw>,
     cache: Option<AppsSessionCache>,
 }
@@ -420,68 +361,46 @@ impl AppsSessionCache {
 /// Separate the release grant and trust check numbers from the initial checks.
 const APPS_RELEASE_CHECK_START: u32 = 2;
 
-/// A health probe in flight: the member it asks and what its listing answered.
 #[derive(Debug)]
 struct ProbeJob {
     name: String,
-    /// Core asked for a sighting (`TGT_SIGHT`): `end` tells the trust book what the listing offered.
+    /// True when core requested a trust sighting (`TGT_SIGHT`).
     sight: bool,
     outcome: Option<Sighting>,
 }
 
-/// VERIFY-ON-CALL's exchanges (docs/mcp.md "The trust lifecycle"): a look lists the server's tools on the
-/// attempt's exchange 0 and its further pages from [`LOOK_PAGES`] on; the call follows on [`LOOK_CALL`]. No
-/// rung of the session ladder and no exchange of the `2024-11-05` link is numbered this high.
+/// Verify-on-call exchange IDs, kept above ladder rungs and `2024-11-05` link exchanges.
 const LOOK_CALL: u32 = 0x100;
 const LOOK_PAGES: u32 = 0x101;
 /// Check numbers for freshly observed tool digests start above ordinary admission checks.
 const LOOK_CHECK_BASE: u32 = 0x8000_0000;
 
-/// Where a look at a call's server stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LookStep {
-    /// The call is admitted on the look: its first attempt lists the server's tools before anything is sent.
     Due,
-    /// The server's tool list is being read, page by page.
     Listing,
-    /// The listing is sighted and TRUST(TRUST_SERVES) is stated: the trust book's word is owed.
     Judging,
-    /// The trust book served the observed tool. An HTTP attempt may reuse its current verified digest.
     Passed,
-    /// The look ended without the call: the caller was answered.
     Done,
 }
 
-/// A look at a call's server before the call goes out (docs/mcp.md, verify-on-call): taken when the trust book
-/// answers that the tool is approved but its server was never sighted (`DISTRUST_UNSIGHTED`), and when it serves
-/// the tool but this instance's last verification of the server is `verify_ttl` old or older (or there was
-/// none). The call is admitted on everything else first (grants, arguments, asks), then its attempt fetches the
-/// server's live tool list, the plane SIGHTs what it read, and only the book's `DISTRUST_NONE` on the tool just
-/// sighted sends the call. A listing the member fails is the attempt's failure, for core's walk to decide; a list
-/// that cannot be sighted, or any other verdict, refuses the call. Either way nothing of the call is sent.
+/// Verify-on-call state: fetches live `tools/list`, SIGHTs it, and requires `DISTRUST_NONE`
+/// before dispatching the tool call.
 #[derive(Debug)]
 struct Look {
     server: std::sync::Arc<str>,
     tool: std::sync::Arc<str>,
-    /// The complete HTTP observation this look may mark verified.
     observation: Option<u64>,
     step: LookStep,
-    /// The member's base path core's target named, kept for the call the look sends.
     base: String,
-    /// The wall reading the look was decided on: what a look the trust book serves records as the server's
-    /// last verification.
     at: u64,
 }
 
-/// Whether a call to `server` may be admitted on a look: a registration of this plane. An HTTP server's list
-/// is fetched over its own exchange, a `transport: stdio` server's from its own child on the channel the call
-/// attaches (docs/mcp.md, verify-on-call).
 fn looks_before_call(mcp: &Mcp, server: &str) -> bool {
     mcp.section.servers.contains_key(server)
 }
 
-/// The verdicts a stale server is re-verified under before the call is judged: served, or drifted from the
-/// approval. Every other verdict (not approved, unknown) is a person's to change, not an observation's.
+/// Only served or drifted verdicts re-verify on call; unapproved/unknown require operator approval.
 fn reverified_on_call(verdict: u64) -> bool {
     [
         plane::DISTRUST_NONE,
@@ -538,21 +457,16 @@ struct SseResume {
     waiting_timer: bool,
 }
 
-/// What [`Call::send_gate`] lets the call's next upstream send do.
 pub(crate) enum SendGate<'a> {
-    /// The call's task may no longer send: nothing goes out.
     Stopped,
-    /// The send goes out, its credential asked for this scope (none: the member's one shared credential).
     Open(Option<&'a str>),
 }
 
-/// One MCP request in flight (the session type of IF 6.5).
 #[derive(Debug)]
 pub struct Call {
     pub(crate) stage: Stage,
-    /// The original host projection request (`RQ_PROJECT`), including during later callbacks.
+    /// Original host projection request (`RQ_PROJECT`), retained across callbacks.
     project: bool,
-    /// The answered attempt must state its output IR.
     pub(crate) output: bool,
     output_answer: Option<crate::output::Answer>,
     gated_stream: GatedStream,
@@ -560,102 +474,63 @@ pub struct Call {
     pub(crate) principal: String,
     admin: Option<AdminJob>,
     probe: Option<ProbeJob>,
-    /// The look at the called server this call's attempt takes before the call goes out.
     look: Option<Look>,
-    /// Check numbers stay unique across attempts and re-admissions of this same session.
+    /// Monotonic check counter unique across attempts and re-admissions of this session.
     look_check: u32,
-    /// The digest this call asked core to judge, from a recent or freshly fetched listing.
     checked_digest: Option<[u8; 32]>,
-    /// The `ui://` read in flight.
     apps: Option<AppsJob>,
-    /// Apps eligibility established by initialization of the admitted HTTP session.
     apps_session: Option<crate::apps_flow::Session>,
-    /// The caller's roots row, read with the first round of answers.
     pub(crate) roots_epoch: RootsEpoch,
-    /// Head fields, lower-case names: every `mcp-` field after the others, from [`Self::mirrored_at`] on.
+    /// Lowercase headers with `mcp-*` mirror fields grouped from `mirrored_at` onward for truncation.
     pub(crate) fields: Vec<(String, String)>,
-    /// Where the `mcp-` head fields (the stateless revision's mirrors) start in [`Self::fields`].
     pub(crate) mirrored_at: usize,
     pub(crate) disposition: Option<Disposition>,
-    /// The request's `params`, as written.
     pub(crate) params: Option<Raw>,
     pub(crate) waiting: u8,
-    /// Grant text in check-number order within the current round.
     pub(crate) grants: Vec<String>,
-    /// The grant answers, shared (a copy handed to a reader is a reference count, not the map).
     pub(crate) entitled: std::sync::Arc<Grants>,
-    /// (Server, tool) in trust check-number order within the current round.
     pub(crate) trusts: Vec<crate::catalogue::TrustKey>,
-    /// (server, tool) -> the trust book's verdict, shared as `entitled` is.
     pub(crate) trusted: crate::catalogue::Verdicts,
-    /// One buffer the call's record writers reuse (a record's key and value joined for the host, a COMMIT's
-    /// tail): made with the call, cleared by each writer, kept across its pieces, released with it.
     pub(crate) scratch: Vec<u8>,
-    /// The progress this call relays to its caller (live, when the caller asked): its own state and buffer.
     pub(crate) progress: crate::call::ProgressRelay,
-    /// The `requestState` a call presents, by id, and the ask state its LOOKUP found (`None`: not
-    /// found, or not yet looked up: unknown, spent or lapsed, it opens to nothing).
     pub(crate) loaded: Option<(String, Option<AskState>)>,
-    /// What the seal minted or redeemed deciding this call.
     pub(crate) minted: Vec<Minted>,
     publication: Option<PendingAsk>,
     pub(crate) redeemed: Option<String>,
-    /// The admission that waits on the redeem or the verdicts.
     pub(crate) admission: Option<Admission>,
     pub(crate) dests: indexmap::IndexSet<String>,
     pub(crate) judged: BTreeMap<String, u64>,
-    /// The admitted call, shared: a step that needs it beside the call's own state takes a reference
-    /// count, never a copy of its arguments.
     pub(crate) admitted: Option<std::sync::Arc<AdmittedCall>>,
     pub(crate) round: u32,
-    /// Number of HTTP-session SSE server asks relayed during this attempt.
     ask_rounds: u32,
-    /// Pending or resolved HTTP-session SSE ask reply in flight.
     pub(super) sse_ask_reply: Option<SseAskReply>,
-    /// Reused buffer holding one incoming SSE server-request JSON payload.
     sse_ask_buf: Vec<u8>,
-    /// Reused buffer formatting outgoing SSE ask frames and correlation records.
     sse_frame_buf: Vec<u8>,
-    // The upstream answer.
-    /// The session this request is in, or opens.
     ses: Option<flows::Ses>,
-    /// Client capabilities declared on this session's `initialize` request, if any.
     pub(super) session_caps: Option<Raw>,
-    /// The request sent to the member, as built for the stateless revision.
     template: Option<crate::call::OutboundCall>,
     http_ids: HttpOperationIds,
     /// Exact ID on the last HTTP business or listing POST, independent of handshake traffic.
     http_sent: Option<Raw>,
-    /// Target path of the last HTTP business POST (for SEP-1699 SSE reconnect).
     pub(super) http_target: Option<crate::ladder::TextId>,
-    /// `Mcp-Session-Id` returned on an HTTP response head (for SEP-1699 SSE reconnect).
     http_session: Option<crate::ladder::TextId>,
-    /// Pending or active SEP-1699 `GET` SSE reconnect state.
     sse_resume: Option<SseResume>,
-    /// ID of the original answer the legacy link may return if negotiation fails.
     link_fallback_id: Option<Raw>,
-    /// The scope the member's token is asked for (every exchange of the call carries it).
     up_scope: Option<String>,
-    /// The climb to a member that needs a session.
     ladder: Option<crate::ladder::Ladder>,
-    // A verified tool can reuse an idless negotiation after its listing ladder is released.
+    // Lets a verified tool reuse an idless negotiation after its listing ladder is released.
     idless_revision: Option<crate::revision::Revision>,
-    /// The session the caller's last call to this member opened and kept, read back with the first answers.
     kept: Option<(crate::revision::Revision, crate::ladder::TextId)>,
-    /// The member session ids the call holds across its events (its kept session, a climb's session).
     pub(crate) texts: crate::ladder::Texts,
     kept_cache: Option<crate::ladder::KeptCache>,
     kept_scope: Option<(crate::revision::Revision, crate::sessions::SessionId)>,
-    /// The member's `2024-11-05` event stream, once its `initialize` was refused as one that may speak it.
     link: Option<crate::link::Link>,
-    /// The session holds a `2024-11-05` link's GET as its channel: core keeps the session (and the channel) until
-    /// it FINISHes, which the call's answer does.
+    /// True while holding a `2024-11-05` link's GET channel until the call answers and FINISHes.
     held_link: bool,
-    /// What the ladder's current exchange answered in its head.
     rung_status: u32,
     rung_session: Option<crate::ladder::TextId>,
     rung_sse: bool,
-    /// A verification handshake's retryable status and delay, held through session cleanup.
+    /// Retryable verification-handshake status and delay held through session cleanup.
     rung_backoff: Option<(u32, u64)>,
     /// Once a tool operation has been sent, a later handshake cannot authorize replaying it.
     operation_sent: bool,
@@ -665,37 +540,23 @@ pub struct Call {
     pub(crate) failed: bool,
     pub(crate) responded: bool,
     pub(crate) channel: Channel,
-    /// Revision agreed with the attached stdio member.
     channel_revision: crate::registry::Revision,
     pub(crate) slot: u64,
-    /// The host's wall clock (Unix ns), read once at the entry of the op in progress (request, probe,
-    /// piece; the ops that read the wall clock): every later reading in the op is this value.
+    /// Host wall clock (Unix ns) captured once per callback entry for consistent reads within that op.
     pub(crate) wall_ns: u64,
     pub(crate) callback_mono_ns: u64,
-    /// What the task this session is, or acts on, keeps.
     pub(crate) task: Option<crate::task_flow::TaskCall>,
-    /// The line carrier this request is a line of (0 = not a line).
     pub(crate) carrier: u64,
-    /// The request as the line carried it (after being raised), as written: what a livened ask retries.
     pub(crate) original: Option<crate::raw::Raw>,
-    /// The live ask round this request is the retry of.
     pub(crate) live_round: u32,
-    /// The negotiated downstream revision for line and HTTP session requests.
     pub(crate) revision: Option<crate::revision::Revision>,
-    /// The subscription this session is, on HTTP.
     pub(crate) listen: Option<crate::listen_flow::ListenCall>,
-    /// The held session stream this session is (a `GET` of a session, or the `2024-11-05` event stream).
     hold: Option<streams::HeldCall>,
-    /// The carrier subscription this line's session watches.
     pub(crate) watch: Option<crate::listen_flow::LineWatch>,
-    /// A listing (an operator `connect`, a probe) read page by page.
     pages: admin::Pages,
-    /// Where the listing's member is asked, and the scope its token is asked for, for the pages after the first.
     listing_url: String,
     listing_scope: Option<String>,
-    /// The complete sighting held until the listing's upstream session has been released.
     listing_sighting: Option<Sighting>,
-    /// The upstream child revision established for this attachment.
     child_revision: Option<crate::revision::Revision>,
     child_capabilities: Option<Raw>,
     child_features: greeting::Features,
@@ -736,11 +597,8 @@ impl Call {
         self.project
     }
 
-    /// The one gate every upstream send of the call passes, decided here once: an exchange (`send_rung`) and
-    /// the held `2024-11-05` link (`hold_link`) alike. A live task that may no longer send (its lease run out,
-    /// or settled: where budget, revocation and ending are judged) stops it; otherwise it goes out under the
-    /// scope the call's credential is asked for: the listing's while a look or a listing runs, the call's
-    /// otherwise.
+    /// Gates every upstream send (ladder exchange and held link): blocks expired/settled tasks
+    /// and selects the listing or call token scope.
     pub(crate) fn send_gate(&self, now_ns: u64) -> SendGate<'_> {
         if self
             .task
@@ -986,7 +844,6 @@ impl Call {
             .map(|id| self.texts.get(id))
     }
 
-    /// Write `body` to the client as this request's one answer.
     pub(crate) fn answer(
         &mut self,
         out: &mut Out<'_>,
@@ -994,7 +851,7 @@ impl Call {
         body: &[u8],
     ) -> Result<(), Fail> {
         self.answer_unheld(out, status, body)?;
-        // A session that holds a link's channel ends with its call's answer: core lets the channel go then.
+        // Release a held `2024-11-05` link channel once the call answers.
         if self.held_link && self.responded && self.task.is_none() {
             self.held_link = false;
             wire::finish(out)?;
@@ -1002,7 +859,6 @@ impl Call {
         Ok(())
     }
 
-    /// [`Self::answer`], before a held link's channel is let go.
     fn answer_unheld(&mut self, out: &mut Out<'_>, status: u32, body: &[u8]) -> Result<(), Fail> {
         if self.output
             && self
@@ -1038,8 +894,6 @@ impl Call {
         } else if let Some(ses) = self.ses.as_mut().filter(|s| s.serving()) {
             let tool_revision = self.revision.filter(|_| tool_call);
             if self.progress.streaming() && !ses.delivers_to_mailbox() {
-                // The session caller's response began as an event stream with the first relayed
-                // progress message: the answer, lowered into the session's shape, is its last event.
                 let (_, lowered) = crate::sessions::lowered(status, body, tool_revision);
                 let event = self.progress.last_event(&lowered);
                 if !event.is_empty() {
@@ -1050,8 +904,6 @@ impl Call {
             }
             ses.deliver(out, &mut self.scratch, status, body, tool_revision)
         } else if self.progress.streaming() {
-            // The response began as an event stream with the first relayed progress message: the
-            // answer is its last event.
             let event = self.progress.last_event(body);
             if !event.is_empty() {
                 wire::body(out, event)?;
@@ -1063,14 +915,12 @@ impl Call {
         }
     }
 
-    /// Write `text` as this admin request's one answer, in the admin taxonomy's plain words.
     fn answer_plain(&mut self, out: &mut Out<'_>, status: u32, text: &str) -> Result<(), Fail> {
         self.stage = Stage::Answered;
         self.responded = true;
         wire::respond(out, status, "text/plain", text.as_bytes())
     }
 
-    /// The member whose `tools/list` this session fetches: an operator `connect`, or a probe.
     fn listing_member(&self) -> Option<&str> {
         match (&self.admin, &self.probe) {
             (
@@ -1126,8 +976,7 @@ impl Call {
         Ok(())
     }
 
-    /// Refuse the request. A task this session runs is not refused to its caller, who has its answer already
-    /// or is owed the task: it ends `failed`, in the refusal's words.
+    /// Refuses the request, or settles a runner's task as `failed` instead of replying to the caller.
     pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
         if let Some(ses) = self.ses.as_mut() {
             ses.session_touch = None;
@@ -1139,7 +988,6 @@ impl Call {
         self.answer(out, refusal.status, &refusal.body())
     }
 
-    /// Forget what the admission of one call gathered, so a continued call is admitted afresh.
     pub(crate) fn reset_for_admission(&mut self) {
         self.waiting = 0;
         self.clear_access_checks();
@@ -1163,7 +1011,6 @@ impl Call {
         cleared(&mut self.trusted);
     }
 
-    /// Ask core about grant `kind:name`, once a call: not when it is answered already or still asked.
     pub(crate) fn ask_grant(
         &mut self,
         out: &mut Out<'_>,
@@ -1204,7 +1051,6 @@ impl Call {
     }
 }
 
-/// Attach the session's exchange 1 to `member`'s stdio channel (one child per member).
 fn attach_channel(s: &mut Call, member: &str, out: &mut impl Writer) -> Result<(), Fail> {
     if s.child_finished {
         return Ok(());
@@ -1260,7 +1106,6 @@ fn selected_channel(
     attach_channel(s, member, out)
 }
 
-/// The principal a request is for: the auth answer's subject, or the ungoverned chain's.
 fn principal_of(identity: &[u8]) -> String {
     for rec in Records::new(identity).flatten() {
         if rec.tag == generic::ID_SUBJECT {
@@ -1283,9 +1128,8 @@ pub(crate) struct Minted {
     pub(crate) roots: Option<crate::roots::Binding>,
 }
 
-/// A hook-screened local reply cannot wait on a mutation at the pinned host. For a
-/// roots-free projected successor preserve the existing STORE alongside its reply and
-/// let the predecessor expire. A roots-dependent transition always needs its receipt.
+/// Hook-screened local replies cannot block on a mutation at the pinned host, so roots-free
+/// projected successors use STORE; roots-dependent transitions always require a COMMIT receipt.
 fn needs_issuance_receipt(project: bool, predecessor: bool, roots_bound: bool) -> bool {
     roots_bound || (predecessor && !project)
 }
@@ -1341,7 +1185,6 @@ struct PendingAsk {
     bound: bool,
 }
 
-/// busbar's own ask state, as records: every operation is recorded here and written by the call.
 struct RecordSeal<'a> {
     h: &'a Host,
     loaded: Option<&'a (String, Option<AskState>)>,
@@ -1383,9 +1226,7 @@ impl Seal for RecordSeal<'_> {
         match self.loaded {
             Some((id, Some(state))) if id == blob => {
                 let mut state = state.clone();
-                // Old ordinary relay legs selected values by configured name from merged
-                // arguments. The bound request digest identifies the original inputs. An
-                // accepted operator answer could never overwrite one of those inputs.
+                // Legacy relay legs merged operator answers; exclude keys already in original inputs.
                 if state.issued.is_none() {
                     if let (Some(leg), Some(params)) =
                         (state.upstream.as_mut(), self.original_params)
@@ -1404,7 +1245,6 @@ impl Seal for RecordSeal<'_> {
                 }
                 Ok(state)
             }
-            // A miss is unknown, spent or expired: one refusal, as before.
             _ => Err(Rejected::AlreadySpent),
         }
     }
@@ -1414,7 +1254,7 @@ impl Seal for RecordSeal<'_> {
     }
 
     fn redeem(&mut self, _nonce: &str, _expires_at: u64, _now: u64) -> bool {
-        // Redeemed once by the COMMIT the call writes next: APPLIED = ours, CONFLICT = spent elsewhere.
+        // Redeemed via COMMIT in the next step: APPLIED succeeds, CONFLICT means already spent.
         match self.loaded {
             Some((id, _)) => {
                 self.redeemed = Some(id.clone());
@@ -1425,15 +1265,13 @@ impl Seal for RecordSeal<'_> {
     }
 }
 
-/// The members of an accepted answer bag that the original arguments do not already carry: the operator's
-/// answers that stand, read in place and written as the object they form (no sweep of the bag, no second map).
+/// Serializes operator answers whose keys are absent from `original`, without building a second map.
 struct Unclaimed<'a> {
     accepted: &'a crate::ask::read::Members<'a>,
     original: &'a [u8],
 }
 
 impl Unclaimed<'_> {
-    /// Whether any member stands.
     fn any(&self) -> bool {
         self.accepted
             .keys()
@@ -1451,8 +1289,7 @@ impl serde::Serialize for Unclaimed<'_> {
     }
 }
 
-/// The registration `member` and the synthetic address its path rides on (none for a stdio member): the url
-/// is core's, so the plane states only the path core joins onto it (`Target.base_path`).
+/// Returns the member config and a synthetic URL carrying only `base_path` (core owns the real origin).
 fn member_def<'a>(
     mcp: &'a Mcp,
     member: &str,
@@ -1488,8 +1325,7 @@ impl Plane for Mcp {
                 return self.admin_request(req, call, out);
             }
             route::TASK_RUN => {
-                // A task's continuation runs in the session of the `tasks/update` that resumed it, on the node
-                // that received it (IF 8.6): nothing is delivered to this route.
+                // Task continuations run on the node that received `tasks/update`; this route is unserved.
                 return self.unserved(
                     call,
                     out,
@@ -1501,7 +1337,7 @@ impl Plane for Mcp {
                 return self.unserved(call, out, 501, "this route is not served by this build");
             }
         }
-        // The `mcp-` fields last, so a message raised in a session drops them by truncation (flows).
+        // Group `mcp-` headers last so session raising can drop them by truncating at `mirrored_at`.
         let mirrored = |name: &str| {
             name.get(..4)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp-"))
@@ -1520,8 +1356,7 @@ impl Plane for Mcp {
                 ));
             }
         }
-        // The origin first: a browser origin not on the operator's list (loopback included) is refused (the
-        // DNS-rebinding defence). A request with no `Origin` is not a browser's.
+        // DNS-rebinding guard: reject repeated or unallowed browser `Origin` headers.
         let mut origins = call.fields.iter().filter(|(n, _)| n == "origin");
         let origin = origins.next().map(|(_, v)| v.as_str());
         let repeated = origins.next().is_some();
@@ -1567,7 +1402,6 @@ impl Plane for Mcp {
             return Ok(call);
         }
         let mut raw = None;
-        // The endpoint's session revisions: `initialize`, a request in a session, DELETE, the legacy stream.
         if self.session_arrival(h, req, &mut call, body, &mut raw, out)? {
             return Ok(call);
         }
@@ -1632,7 +1466,6 @@ impl Plane for Mcp {
         };
         let member = target.upstream.get();
         if *admitted.entry.server != *member {
-            // Not the member this call names: core's walk moves on without dialling.
             return wire::attempt(
                 out,
                 plane::ATT_DECLINE,
@@ -1659,8 +1492,7 @@ impl Plane for Mcp {
                 look.at = now;
             }
         }
-        // VERIFY-ON-CALL: a call admitted on a look lists its server's tools before anything of it is sent (an
-        // attempt that starts again mid-look starts the look again).
+        // Verify-on-call: list tools before sending the call; restarts on a fresh attempt.
         if let Some(look) = s.look.as_mut().filter(|look| {
             matches!(
                 look.step,
@@ -1675,7 +1507,6 @@ impl Plane for Mcp {
             .as_ref()
             .is_some_and(|look| look.step == LookStep::Done)
         {
-            // The look ended the call: nothing of it is sent.
             return wire::attempt(
                 out,
                 plane::ATT_DECLINE,
@@ -1810,8 +1641,6 @@ impl Plane for Mcp {
     }
 
     fn end(&self, _h: &Host, mut s: Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        // The call log, the audit row and the usage were written as the call settled. A probe's answer is
-        // its listing: it served when the listing is a tool list, and a sighting tells the trust book.
         let Some(probe) = s.probe else {
             return Ok(());
         };
@@ -1848,11 +1677,8 @@ impl Plane for Mcp {
         Ok(())
     }
 
-    /// A hook's rewrite of the projected conversation, read back as the call's arguments. The call was
-    /// admitted and its destinations judged before core ran the hooks, so the rewrite is admitted afresh
-    /// under the same grants and trust, and every destination it names must be one already judged: a hook
-    /// narrows or edits a call, it does not widen what the guard let through. A call in an ask exchange is
-    /// bound to its arguments' digest and is not rewritten.
+    /// Applies a hook's rewrite: re-admits under the same grants/trust, forbids changing tools or
+    /// introducing unjudged destinations, and rejects calls in ask exchanges (digest-bound).
     fn rewrite(
         &self,
         _h: &Host,
@@ -1886,8 +1712,7 @@ impl Plane for Mcp {
                 .map(|(_, v)| v.clone())
         };
         let trusted = &s.trusted;
-        // A call admitted on a look is re-admitted on the same look: its attempt still sights the server and
-        // asks the trust book before anything is sent (the rewrite cannot change the tool, checked below).
+        // Re-admit calls on a pending look so the attempt still sights and verifies before dispatch.
         let look = s.look.as_ref().filter(|look| look.step == LookStep::Due);
         let mut trust = |entry: &ToolEntry| {
             let verdict = trusted
@@ -1957,8 +1782,7 @@ impl Plane for Mcp {
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // `channel` is a pure entry (ABI: no host services; a clock read is FAULT BadRecords): the lease is
-        // judged by the reading the op that stated the FORWARD took (`task_forward`, `piece`).
+        // `channel` is a pure ABI entry (no host clock reads); check lease via the prior callback's clock.
         if s.task
             .as_ref()
             .is_some_and(|t| t.live && !t.may_send(s.callback_mono_ns))
@@ -1986,7 +1810,6 @@ impl Plane for Mcp {
         wire::respond(out, status, "application/json", &body)
     }
 
-    /// The cold calls: the tick that steps what the line carriers hold, and the end of a carrier.
     async fn admin(
         &self,
         h: &'static Host,
@@ -2019,9 +1842,7 @@ impl Plane for Mcp {
         message: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // A `2024-11-05` link's held stream: its key was minted for one call, so every event it carries (the
-        // `endpoint`, each answer, a progress message) is that call's, in its generation's one slot. No ask is
-        // ever outstanding on it (a held request takes no writes), so none is completed.
+        // `2024-11-05` link streams are per-call channels; route every event to `CHANNEL_SLOT`.
         if crate::link::is_channel_key(key.get()) {
             out.put_pod(
                 tag::DEMUX,
@@ -2033,7 +1854,6 @@ impl Plane for Mcp {
             )?;
             return Ok(());
         }
-        // The message as the facade writes it (what a reply to it echoes), read in place.
         let Some(message) = crate::codec::wire_json::raw_of(message.get()) else {
             return Ok(());
         };
@@ -2042,11 +1862,8 @@ impl Plane for Mcp {
         let id = crate::codec::wire_json::at(doc, "/id")
             .filter(|id| !crate::codec::wire_json::is_null(doc, *id));
         match (method.as_deref(), id) {
-            // A server's request (sampling, elicitation, roots): its id is the server's, so it carries no
-            // slot. It belongs to the call now asking; the fallback is the protocol's own refusal.
+            // Server-initiated request: route to the active call, or write the fallback refusal if idle.
             (Some(_), Some(_)) => {
-                // With no call outstanding core writes this to the child: the refusal the call would have
-                // written, or none (core drops it and counts) when it is too large to be one.
                 let fallback = unowned(&message, key.get(), self.section.servers.get(key.get()));
                 out.put_pod_tail(
                     tag::DEMUX,
@@ -2058,8 +1875,6 @@ impl Plane for Mcp {
                     &fallback,
                 )?;
             }
-            // A resource of a member changed: every subscription watching that uri of that member (each is
-            // registered under its `<server>\n<uri>`) hears it.
             (Some("notifications/resources/updated"), None) => {
                 let uri = message.text_at("/params/uri");
                 let key = uri.map(|uri| crate::held::signal_key(key.get(), &uri));
@@ -2075,8 +1890,7 @@ impl Plane for Mcp {
                     )?;
                 }
             }
-            // A member's progress on a call carries busbar's own token, `busbar-<slot>.<round>`: it goes
-            // to the attachment holding that slot and does not complete its ask (no DX_FINAL).
+            // Progress token `busbar-<slot>.<round>` targets the attachment without ending its ask.
             (Some("notifications/progress"), None) => {
                 let token = message.text_at("/params/progressToken");
                 if let Some(slot) = token.as_deref().and_then(crate::call::progress_slot) {
@@ -2099,7 +1913,7 @@ impl Plane for Mcp {
             (Some("notifications/resources/list_changed"), None) => {
                 demux_list_changed("notifications/resources/list_changed", out)?;
             }
-            // A reply: its id is `<slot>.<n>`, the slot core numbered this attachment with.
+            // Reply ID `<slot>.<n>` completes the attachment's ask.
             (None, Some(id)) => {
                 if let Some(slot) = crate::codec::wire_json::text(doc, id)
                     .as_deref()
@@ -2149,11 +1963,6 @@ fn is_notification(message: &Raw) -> bool {
     message.has("/method") && !message.has("/id")
 }
 
-/// Where this call's progress goes, or `None` when it has nowhere to go: the caller has its answer,
-/// or the call is a task's. A session caller is written it as the stateless caller is (its POST's
-/// answer becomes an event stream), or, when its messages are POSTed to a `2024-11-05` stream's
-/// address, as entries of that stream's mailbox ahead of the answer; a request whose session is not
-/// yet serving it has nowhere to go.
 fn progress_to(s: &Call) -> Option<crate::call::ProgressTo> {
     if s.responded || s.task.is_some() {
         return None;
@@ -2162,7 +1971,7 @@ fn progress_to(s: &Call) -> Option<crate::call::ProgressTo> {
         return (s.carrier != 0).then_some(crate::call::ProgressTo::Line(s.carrier));
     }
     if let Some(ses) = s.ses.as_ref() {
-        // Under an output gate a session caller's answer is the gate's alone: no progress is relayed.
+        // Under an output gate, suppress progress relay for session callers.
         if !ses.serving() || s.output {
             return None;
         }
@@ -2173,8 +1982,6 @@ fn progress_to(s: &Call) -> Option<crate::call::ProgressTo> {
     Some(crate::call::ProgressTo::Stream)
 }
 
-/// One relayed message, written: a line on the caller's carrier, one event of its response, which
-/// the first one begins, or one entry of its legacy stream's mailbox (`ses`, written through `buf`).
 fn write_progress(
     out: &mut Out<'_>,
     to: crate::call::ProgressTo,
@@ -2243,7 +2050,6 @@ fn unscreened_refusal(id: Option<Raw>) -> Refusal {
     }
 }
 
-/// The progress, log, and HTTP-session ask messages the member's event-stream answer has completed so far, relayed in order.
 impl Mcp {
     fn relay_stream(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let to = progress_to(s);
@@ -2681,8 +2487,6 @@ fn write_sse_ask_reply_request(
     Ok(())
 }
 
-/// One message of a stdio member (or of a `2024-11-05` member's stream) that is a progress or log notification,
-/// relayed when it is this call's.
 fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(to) = progress_to(s) else {
         return Ok(());
@@ -2706,10 +2510,7 @@ fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), 
     Ok(())
 }
 
-/// `render(RENDER_REFUSAL)`: core's decision as a JSON-RPC error, its status and body. When core
-/// lends the refused request's body (a BODY record after the REFUSAL) the error answers that
-/// request by its id, JSON-RPC 2.0 section 5; else, and for a body whose id cannot be read, the id
-/// is null.
+/// Renders a core refusal as a JSON-RPC error, echoing the request id from `BODY` if present (JSON-RPC 2.0 sec. 5).
 fn core_refusal(arg: &[u8]) -> (u32, Vec<u8>) {
     let id = Records::new(arg)
         .flatten()
@@ -2770,7 +2571,6 @@ fn end_blocked_stream(
 }
 
 impl Mcp {
-    /// One message decided as the stateless dispatch decides it (a session's raised message too).
     fn proceed(
         &self,
         h: &Host,
@@ -2779,7 +2579,6 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let line = call.line;
-        // The headers a message's own fields imply are decided under, ahead of the caller's.
         let mut mirrored = crate::client::jsonrpc::Headers::default();
         if let Some(message) = message {
             crate::codec::mirrored(message.as_bytes(), &mut mirrored);
@@ -2834,10 +2633,8 @@ impl Mcp {
         Ok(())
     }
 
-    /// An operator trust verb. An unregistered name is `404` before anything else; a `passthrough`
-    /// registration refuses `connect` with `400` before any contact (its credential belongs to a caller and an
-    /// operator's refresh has none); `connect` forwards to the member to fetch its live list, `changes` and
-    /// `health` read the trust book's state and contact nothing.
+    /// Operator trust verbs: `connect` fetches live tools (refused for `passthrough` credentials),
+    /// while `changes`/`health` read trust state without contacting the member.
     fn admin_request(
         &self,
         req: &PlaneReq<'_>,
@@ -2876,15 +2673,13 @@ impl Mcp {
             return Ok(call);
         }
         if verb == Verb::Connect {
-            // The operator's sighting fetch of the server's live list (W_SIGHT): core walks it as a
-            // sighting (TGT_SIGHT), so a server the trust book holds unapproved is reached for its
-            // `tools/list`; without it core verifies the FORWARD as any call and refuses it.
+            // `W_SIGHT` routes as a sighting fetch (`TGT_SIGHT`) so unapproved servers can still be listed.
             wire::forward(out, &name, false)?;
             out.put_fact(plane::W_SIGHT, 1)?;
             call.stage = Stage::Forwarded;
         } else {
             wire::trust_state(out, 0, &name)?;
-            // The trust book keeps no failed contact: the plane's own record of it is read beside the state.
+            // Trust book does not store failed contacts; read the plane's failure record alongside state.
             wire::lookup_shared_at(
                 out,
                 &mut call.scratch,
@@ -2904,7 +2699,6 @@ impl Mcp {
         Ok(call)
     }
 
-    /// The trust book's state arrived: render the verb's view (a `connect` renders the contact it just made).
     fn render_view(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(mut job) = s.admin.take() else {
             return Ok(());
@@ -2935,8 +2729,6 @@ impl Mcp {
         audit(out, &mut s.scratch, plane::AUDIT_APPLIED)
     }
 
-    /// Exchange 0 of a `tools/list` fetch (an operator `connect`, or a probe) for `member`: the member's
-    /// listing over HTTP, or its stdio channel attached first.
     fn listing_upstream(
         &self,
         s: &mut Call,
@@ -2988,8 +2780,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// A listing's member named a next page: ask for it on the next exchange (HTTP, `UP_NEW`), or as the next
-    /// message on its channel (stdio, whose ID carries the slot and operation ordinal).
     fn listing_next(
         &self,
         h: &Host,
@@ -3034,7 +2824,7 @@ impl Mcp {
         if let Some(climb) = climb {
             page = climb.lower(page, &s.texts).map_err(unrepresentable)?;
         }
-        // A look's pages are numbered from LOOK_PAGES on, clear of every exchange the call itself may use.
+        // Keep look page exchanges from `LOOK_PAGES` onward, clear of call/ladder exchange IDs.
         let first = LOOK_PAGES - 1;
         out.put_pod(
             tag::UP_NEW,
@@ -3046,10 +2836,6 @@ impl Mcp {
             },
         )?;
         let page = crate::ladder::posted(page);
-        // A look's page goes where its first page came to: on the `2024-11-05` stream the look holds, or in the
-        // member session it opened (or rode); otherwise stateless, as it was asked.
-        // A stream that ended while held carries nothing more: the page goes stateless, read as the first was.
-        // A page the link carries goes to the address its stream named: on the member's origin when that was a path.
         let mut origin = false;
         let lowered = if let Some(link) = s.link.as_mut() {
             let carried = link
@@ -3090,7 +2876,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// The exact emitted operation ID for the selected carrier.
     fn sent_operation_id(s: &Call) -> Result<&Raw, Fail> {
         if s.channel != Channel::None {
             s.child_expected.as_ref()
@@ -3100,7 +2885,6 @@ impl Mcp {
         .ok_or_else(Fail::unsupported)
     }
 
-    /// One page of a listing answered: the next asked for, or the listing's outcome.
     fn listing_page(
         &self,
         h: &Host,
@@ -3130,12 +2914,10 @@ impl Mcp {
         sighting: Sighting,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // A look's session stays with the call it serves (the call follows in it); a member listing's is
-        // released before its sighting is published.
+        // Keep a look's session open for the subsequent call; release standalone listing sessions first.
         let looking = Self::looking(s);
         if !looking {
             if let Some(link) = s.link.as_mut().filter(|link| link.held()) {
-                // The held stream is the session's channel: core lets it go when the listing's session ends.
                 link.release();
                 return self.listing_done(s, sighting, out);
             }
@@ -3160,7 +2942,6 @@ impl Mcp {
         }
     }
 
-    /// The member's channel is attached: send the listing, its next attachment-local ID.
     fn channel_listing(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let mut list = crate::client::jsonrpc::OutboundRequest::default();
         let id = s.next_child_id()?;
@@ -3187,10 +2968,6 @@ impl Mcp {
         self.channel_write(out, &body, plane::MSG_TEXT | plane::MSG_ASK)
     }
 
-    /// The member's HTTP answer to the listing, piece by piece: no attempt verdict is given (a failed contact is
-    /// the view's `error`, never a retry or a refusal), the fetch ends with its body. A look's whole answer is
-    /// read as the call's conversation reads one (`answered`): a member that refuses the stateless revision is
-    /// climbed to, and the answer the climb comes to is the page.
     fn listing_piece(
         &self,
         h: &Host,
@@ -3200,10 +2977,8 @@ impl Mcp {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // A look's listing is the call's own attempt (verify-on-call): a member that is down, overloaded or
-        // refusing busbar's credential fails that attempt exactly as it would fail the call, so core's walk
-        // decides (its breaker counts it, a failover pool moves on, an exhausted walk answers `503`/`-32030`).
-        // Only a list that was answered and cannot be sighted is the look's own refusal.
+        // Verify-on-call listings fail the attempt on transport/auth/5xx errors so core's walk decides;
+        // standalone operator/probe listings record failures as Sighting::Failed without ATTEMPT verdicts.
         let looking = Self::looking(s);
         if flags & plane::P_HEAD != 0 {
             let (status, content_type, retry_after) = read_head(bytes, s.wall_ns);
@@ -3285,10 +3060,7 @@ impl Mcp {
                 return self.answered(h, s, exchange, raw, out);
             }
             let (status, sse) = (s.status, s.sse);
-            // Connect is the operator's lifecycle discovery, not merely a catalogue read.
-            // A permissive session peer can return a valid list before initialize. Discover
-            // its handshake here even then; ordinary probes and verify-on-call keep their
-            // stateless fast path, and an HTTP/application refusal is never retried for this.
+            // Operator `connect` probes session negotiation even if a permissive peer answers `tools/list` pre-init.
             let discover = s.ladder.is_none()
                 && s.admin
                     .as_ref()
@@ -3325,8 +3097,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// A listing has its outcome. A probe keeps it for `end`. A `connect` tells the trust book what the member
-    /// offered, then asks the trust book's state to render the view over it.
     fn listing_done(
         &self,
         s: &mut Call,
@@ -3359,8 +3129,7 @@ impl Mcp {
             }
             None => sighting,
         };
-        // The trust book keeps a sighting, not a failure: the failed contact is the plane's own record, which
-        // `changes` and `health` read, and a contact that succeeded deletes.
+        // Persist contact failures in shared state (cleared on success) for `changes`/`health` views.
         match &sighting {
             Sighting::Failed(reason) => wire::store_shared_at(
                 out,
@@ -3382,7 +3151,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// The call bound for `member` at `url`, as the client dialect builds it; `None` when it cannot be.
     fn template(
         &self,
         s: &Call,
@@ -3405,8 +3173,6 @@ impl Mcp {
         )
     }
 
-    /// The call itself, built (`template`): on the attempt's exchange 0, or (after a look) on [`LOOK_CALL`],
-    /// whose `UP_NEW` the caller stated first.
     fn send_call(
         &self,
         h: &Host,
@@ -3435,7 +3201,6 @@ impl Mcp {
             .transpose()
             .map_err(unrepresentable)?
             .flatten();
-        // A call the link carries goes to the address its stream named: on the member's origin when that was a path.
         let origin = carried.is_some()
             && s.link
                 .as_ref()
@@ -3471,7 +3236,7 @@ impl Mcp {
         if origin {
             out.put(tag::UP_ORIGIN_PATH, &[])?;
         }
-        // The scope this call asks the member's token for (round 22): derived, never configured.
+        // Token scope is derived from caller grants, never statically configured.
         if def.exchanges_token {
             let mut scope = s.up_scope.take().unwrap_or_default();
             crate::tool_scope::caller_downscope(
@@ -3494,16 +3259,13 @@ impl Mcp {
         Ok(())
     }
 
-    /// A look at the call's server is reading its tool list.
     fn looking(s: &Call) -> bool {
         s.look
             .as_ref()
             .is_some_and(|look| look.step == LookStep::Listing)
     }
 
-    /// Exchange 0 of a look: the server's `tools/list` (its further pages follow from [`LOOK_PAGES`] on), asked
-    /// under the scope the call itself asks the member's token for: the caller's own reach, never the
-    /// registration's.
+    /// Starts verify-on-call `tools/list` on exchange 0 using the caller's downscoped token.
     fn look_upstream(
         &self,
         h: &Host,
@@ -3563,9 +3325,7 @@ impl Mcp {
         Ok(())
     }
 
-    /// A look's sighting has its outcome, whatever it is: the freshness the call was admitted on is spent (the
-    /// next call looks again unless this one is verified) and no digest is checked yet. [`Self::look_listed`] and a
-    /// look whose link its scope cannot ride (`link_unscopable`) alike.
+    /// Invalidates cached freshness on any look completion so subsequent calls re-verify unless this one passes.
     fn look_outcome(&self, s: &mut Call) {
         if let Some(look) = s.look.as_mut() {
             look.observation = self
@@ -3576,9 +3336,7 @@ impl Mcp {
         s.checked_digest = None;
     }
 
-    /// A look's listing has its outcome. A whole tool list is SIGHTed (each tool hashed from the definition the
-    /// server sent) and the trust book is asked about the called tool at that sighting; a listing that failed,
-    /// or one busbar cannot sight, refuses the call with nothing of it sent.
+    /// SIGHTs the completed look listing and queries trust for the called tool; fails closed on any error.
     fn look_listed(
         &self,
         s: &mut Call,
@@ -3624,8 +3382,7 @@ impl Mcp {
         self.refuse_before_dispatch(s, &refusal, line.as_ref(), out)
     }
 
-    /// The trust book's word on the tool a look just sighted: only `DISTRUST_NONE` sends the call, on
-    /// [`LOOK_CALL`]; any other verdict refuses it in the admission's own words, with nothing of it sent.
+    /// Handles the post-sighting trust verdict: dispatches on `LOOK_CALL` only on `DISTRUST_NONE`.
     fn look_judged(
         &self,
         h: &Host,
@@ -3692,9 +3449,7 @@ impl Mcp {
             .and_then(|climb| Some((climb.operation_revision()?, climb.lower_idless(&template)?)));
         s.idless_revision = idless.as_ref().map(|(revision, _)| *revision);
         let template = idless.map_or(template, |(_, call)| call);
-        // The listing's exchanges are over: the call's own answer is read afresh. The look's ladder has done
-        // its work (the session it came to is `kept`); only a `2024-11-05` stream it still holds goes on, for
-        // the call to ride.
+        // Reset listing state before sending the call; preserve an active held `2024-11-05` stream.
         s.ladder = None;
         if !s.link.as_ref().is_some_and(crate::link::Link::held) {
             s.link = None;
@@ -3721,7 +3476,6 @@ impl Mcp {
         self.send_call(h, s, &admitted, def, template, out)
     }
 
-    /// Record a refusal before tool dispatch. A runner settles the task as failed.
     fn refuse_before_dispatch(
         &self,
         s: &mut Call,
@@ -3729,8 +3483,6 @@ impl Mcp {
         line: Option<&CallLine>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // A `2024-11-05` stream the look held for the call is let go (its channel when the session ends, which
-        // the refusal ends): nothing of the call is sent.
         s.link = None;
         if let Some(line) = line {
             self.record_line(out, &mut s.scratch, line)?;
@@ -3738,7 +3490,6 @@ impl Mcp {
         s.refuse(out, refusal)
     }
 
-    /// An admin or continuation route this build does not serve: a JSON answer in its own words.
     fn unserved(
         &self,
         mut call: Call,
@@ -3751,7 +3502,6 @@ impl Mcp {
         Ok(call)
     }
 
-    /// The projection a hook screens a `tools/call` on: size facts and the conversation (`RQ_PROJECT`).
     fn project(params: Option<&Raw>, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(params) = params else {
             return Ok(());
@@ -3759,7 +3509,6 @@ impl Mcp {
         projection::project(params, |p, conversation| -> Result<(), Fail> {
             use std::io::Write as _;
             out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
-            // The count as decimal text, written into the stack (a u64 has at most 20 digits).
             let mut digits = [0u8; 20];
             let mut cursor = &mut digits[..];
             write!(cursor, "{}", p.tools).map_err(|_| Fail::unsupported())?;
@@ -3767,7 +3516,7 @@ impl Mcp {
             let written = digits.get(..digits.len() - left).unwrap_or_default();
             out.put_pair(tag::PROJECT_FIELD, crate::describe::TOOL_COUNT_KEY, written)?;
             out.put_fact(fact::PJ_STREAM, 0)?;
-            // The arguments as JSON text read back whole by `call::rewritten`: the conversation is lossless.
+            // Lossless JSON text: `call::rewritten` parses it back verbatim.
             out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
             out.put(generic::CONVERSATION, conversation)?;
             Ok(())
@@ -3775,7 +3524,6 @@ impl Mcp {
         .map(|_| ())
     }
 
-    /// State what core must answer before the request can be: grants, trust, a presented ask state.
     pub(crate) fn gather(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         call.roots_epoch = RootsEpoch::Missing;
         let Some(Disposition::Request { row, id }) = call.disposition.clone() else {
@@ -3805,14 +3553,12 @@ impl Mcp {
             if let Some(entry) = name.and_then(|name| self.projected_tool(call, &name)) {
                 call.ask_grant(out, SCOPE, &entry.server)?;
                 call.ask_grant(out, SCOPE_TOOL, &entry.namespaced)?;
-                // A member bound to the token exchange states the scope its caller may reach: every tool
-                // of the member the caller is granted.
+                // Token-exchanging members need grants for all member tools plus wildcard check to derive scope.
                 let def = self.section.servers.get(&*entry.server);
                 if def.is_some_and(|d| d.exchanges_token) {
                     for twin in self.catalogue.tools_of(&entry.server) {
                         call.ask_grant(out, SCOPE_TOOL, &twin.namespaced)?;
                     }
-                    // Whether that grant is the wildcard: then the scope is the one tool called, never all.
                     call.ask_grant(out, SCOPE_TOOL, crate::tool_scope::ALL_ITEMS)?;
                 }
                 let check = u32::try_from(call.trusts.len()).map_err(|_| Fail::unsupported())?;
@@ -3829,7 +3575,6 @@ impl Mcp {
                 )?;
                 call.trusts.push(crate::catalogue::TrustKey::of(entry));
                 call.waiting |= wait::TRUST;
-                // The session this caller's last call to the member opened and kept, if it kept one.
                 let member = std::sync::Arc::clone(&entry.server);
                 let scope = match (
                     def.is_some_and(crate::tools_config::server_match_caller_session),
@@ -3852,7 +3597,6 @@ impl Mcp {
                 call.kept = None;
                 call.waiting |= wait::LOOKUP;
             }
-            // The epoch an ask state is sealed under, and a presented one is judged against.
             wire::lookup_caller(out, crate::roots::KEY)?;
             call.waiting |= wait::LOOKUP;
             if let Some(state) = call
@@ -3868,8 +3612,6 @@ impl Mcp {
             for (kind, name) in self.catalogue.grant_names() {
                 call.ask_grant(out, kind, name)?;
             }
-            // A prompt may ask its caller first, as a tool may: the roots epoch its ask is sealed under, and the
-            // state a retry presents.
             if row.op == OP_PROMPT_GET {
                 wire::lookup_caller(out, crate::roots::KEY)?;
                 call.waiting |= wait::LOOKUP;
@@ -3887,7 +3629,6 @@ impl Mcp {
                     call.loaded = Some(unopened(state));
                 }
             }
-            // A listing hides the tools the trust book holds quarantined or changed: ask it about each.
             if row.op == OP_TOOLS_LIST || row.op == OP_DISCOVER || row.op == OP_SUBSCRIPTIONS_LISTEN
             {
                 self.ask_all_trust(call, out)?;
@@ -3899,7 +3640,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// Core's answers: lookup hits, entitlement answers, trust verdicts, the redeeming commit, destination verdicts.
     fn piece_from_core(
         &self,
         h: &Host,
@@ -4130,7 +3870,6 @@ impl Mcp {
             }
         }
         if miss_lookup {
-            // The state is unknown, spent or expired: no hit leaves the placeholder, which opens to nothing.
             s.loaded = s.loaded.take().map(|(id, _)| unopened(id));
         }
         let publishing_park = s
@@ -4143,7 +3882,6 @@ impl Mcp {
                     && !(publishing_park && done.outcome == commit::CONFLICT && done.failed != 0)
             })
             .map(|done| done.outcome);
-        // A task this session runs, its call out: the runner's clock, its read of the task, its settle.
         if s.task.as_ref().is_some_and(|t| t.live) {
             if flags & plane::P_COMMITTED != 0 {
                 return self.task_settled(s, out, task_outcome);
@@ -4190,7 +3928,6 @@ impl Mcp {
         }
     }
 
-    /// Whether any member has the Apps gateway enabled (it is off unless an operator turns it on).
     fn apps_on(&self) -> bool {
         self.section.servers.values().any(|d| d.apps.enabled)
     }
@@ -4212,7 +3949,6 @@ impl Mcp {
             .tool_seen(name, |entry| self.app_sees(call, entry))
     }
 
-    /// A `resources/read` of a published `ui://` URI: its mapping record is read back first.
     fn apps_gather(
         &self,
         call: &mut Call,
@@ -4234,7 +3970,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// The `ui://` read refused (`403`).
     fn apps_refused(s: &mut Call, out: &mut Out<'_>, why: &str) -> Result<(), Fail> {
         Self::apps_error(s, out, 403, crate::codec::CODE_REFUSED, why)
     }
@@ -4433,7 +4168,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// Exchange 0 of the relayed read: the member's `resources/read` of its own URI.
     fn apps_upstream(
         &self,
         s: &mut Call,
@@ -4501,7 +4235,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// The member's HTTP answer to the relayed read, piece by piece; its end validates it for release.
     fn apps_piece(
         &self,
         h: &Host,
@@ -4572,8 +4305,6 @@ impl Mcp {
         self.answered(h, s, exchange, raw, out)
     }
 
-    /// The member's whole answer to the relayed read (`sent` = the id it was asked under): judged against the
-    /// approved policy and held under the published URI for the final access decision, or refused.
     fn apps_finish(
         &self,
         s: &mut Call,
@@ -4625,7 +4356,6 @@ impl Mcp {
         self.apps_check_access(s, out, Stage::AppsRelease)
     }
 
-    /// Write the mapping records a rewritten document needs, in the caller's scope.
     fn apps_records(
         out: &mut Out<'_>,
         buf: &mut Vec<u8>,
@@ -4691,7 +4421,6 @@ impl Mcp {
         }
     }
 
-    /// A `tools/call` answer of an Apps member: its UI references published for this caller, or the call refused.
     fn apps_reply(
         &self,
         s: &mut Call,
@@ -4728,7 +4457,6 @@ impl Mcp {
         }
     }
 
-    /// Everything core had to say first has been said: decide the request.
     fn evaluate(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         if s.ses.as_ref().is_some_and(flows::Ses::opening) {
             return self.finish_open(h, s, out);
@@ -4746,7 +4474,6 @@ impl Mcp {
             return self.apps_listing(s, out, id);
         }
         if row.op != OP_TOOL_CALL {
-            // A tool the trust book holds quarantined, or offered at another digest than approved, is not listed.
             let hidden = |entry: &ToolEntry| {
                 s.trusted
                     .get(&entry.key() as &dyn crate::catalogue::ToolPair)
@@ -4822,8 +4549,6 @@ impl Mcp {
                 }
             }
         }
-        // The admission reads the call's own head fields, params, presented state and principal where they
-        // are: nothing of the call is copied to decide it.
         let fields = &s.fields;
         let header = |name: &str| {
             fields
@@ -4832,12 +4557,9 @@ impl Mcp {
                 .map(|(_, v)| v.clone())
         };
         let trusted = &s.trusted;
-        // The call's one wall reading decides whether its server is due a look, and is what a served look records.
         let looked_at = s.wall_ns;
-        // VERIFY-ON-CALL: a tool the trust book approved but whose server it never sighted, or whose server this
-        // instance last verified `verify_ttl` ago or longer (or never), is admitted on a look, and only on it: the
-        // call's attempt sights the server's live tool list and asks the book again before anything of the call
-        // is sent (`look_judged`). Every other verdict decides here, as it is.
+        // Verify-on-call: unsighted or stale/drifted tools are provisionally admitted here so the
+        // attempt fetches a live `tools/list`, SIGHTs it, and checks trust before dispatching.
         let mut looked: Option<Look> = None;
         let mut trust = |entry: &ToolEntry| {
             let verdict = trusted
@@ -4845,9 +4567,6 @@ impl Mcp {
                 .copied()
                 .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
             let served = verdict == u64::from(plane::DISTRUST_NONE);
-            // A drifted tool (CHANGED, QUARANTINED) is re-verified on the call too: it is still refused unless
-            // the book serves the sighting, but each refusal rests on a live observation, and the first
-            // observation that agrees with the approval again clears the demotion on the call path.
             if (reverified_on_call(verdict) || verdict == u64::from(plane::DISTRUST_UNSIGHTED))
                 && looks_before_call(self, &entry.server)
             {
@@ -4947,7 +4666,6 @@ impl Mcp {
         }
     }
 
-    /// STORE the ask states the seal minted, in the asking caller's scope.
     pub(crate) fn write_minted(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         for mint in std::mem::take(&mut s.minted) {
             // Bound asks require a checked mint; task transactions may also consume them directly.
@@ -5045,7 +4763,6 @@ impl Mcp {
         }
     }
 
-    /// busbar's own ask for one call: the pure decision, over records.
     fn decide_ask(
         &self,
         entry: &ToolEntry,
@@ -5063,7 +4780,6 @@ impl Mcp {
         self.decide_ask_for(&asked, params, args_digest, standing, seal)
     }
 
-    /// The server's effective limit for ordinary caller asks.
     pub(crate) fn caller_ask_cap(&self, server: &str) -> u32 {
         self.section
             .servers
@@ -5072,7 +4788,6 @@ impl Mcp {
             .unwrap_or(crate::tools_config::DEFAULT_MAX_CALLER_ASK_ROUNDS)
     }
 
-    /// busbar's own ask before `asked` (a tool's call, or a prompt's rendering): the pure decision, over records.
     fn decide_ask_for(
         &self,
         asked: &Asked<'_>,
@@ -5149,8 +4864,6 @@ impl Mcp {
         decision
     }
 
-    /// `prompts/get` of a prompt whose operator asks its caller first (or a retry presenting the state of that
-    /// ask): the same exchange a tool's call runs, its state a record redeemed once, then the prompt renders.
     fn prompt_ask(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(Disposition::Request { id, .. }) = s.disposition.clone() else {
             return Ok(());
@@ -5242,7 +4955,6 @@ impl Mcp {
         }
     }
 
-    /// The prompt renders: the caller's ask, if it had one, is answered and redeemed.
     fn prompt_render(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(Disposition::Request { id, .. }) = s.disposition.clone() else {
             return Ok(());
@@ -5259,7 +4971,7 @@ impl Mcp {
         }
     }
 
-    /// The argument guard, first pass: collect every destination the arguments name.
+    /// Argument guard pass 1: collect destinations from arguments and submit them to core's JUDGE.
     fn judge_phase(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(admission) = s.admission.clone() else {
             return Ok(());
@@ -5274,8 +4986,7 @@ impl Mcp {
         if found.is_empty() {
             return self.after_judge(h, s, out);
         }
-        // The default egress class; private reach is refused unless the member allows it (never, in the
-        // argument guard: a tool argument is content a caller or an upstream wrote, not operator config).
+        // Tool arguments are untrusted caller/upstream content, so always refuse private addresses.
         for (i, dest) in found.iter().enumerate() {
             let check = u32::try_from(i).map_err(|_| Fail::unsupported())?;
             if dest.len() > DEST_MAX {
@@ -5295,7 +5006,7 @@ impl Mcp {
         Ok(())
     }
 
-    /// The argument guard, second pass: the verdicts decide. A destination with no verdict is refused.
+    /// Argument guard pass 2: apply verdicts fail-closed (missing verdict refuses).
     fn after_judge(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(admission) = s.admission.take() else {
             return Ok(());
@@ -5340,9 +5051,7 @@ impl Mcp {
         }
     }
 
-    /// One call-log line: its audit row, written on core's own audit chain under the principal core
-    /// verified. No host-chain STORE: core refuses an instance-wide (`LK_CHAIN`) write on a data unit,
-    /// and the audit row already carries the call's outcome.
+    /// Emits the call's audit row (no `LK_CHAIN` STORE: core rejects instance-wide writes on data units).
     pub(crate) fn record_line(
         &self,
         out: &mut Out<'_>,
@@ -5390,7 +5099,6 @@ impl Mcp {
         self.channel_write(out, &message, plane::MSG_TEXT | plane::MSG_ASK)
     }
 
-    /// The channel attached (`P_CHANNEL`): greet it, or send the call.
     fn channel_attached(
         &self,
         h: &Host,
@@ -5502,7 +5210,7 @@ impl Mcp {
         self.channel_write(out, &crate::codec::json(message), flags)
     }
 
-    /// One message to the child, as it is. Without `MSG_ASK` it is written at once and never waits its turn.
+    /// Writes a message to the child; without `MSG_ASK`, it is sent immediately without queuing.
     fn channel_write(&self, out: &mut Out<'_>, message: &[u8], flags: u32) -> Result<(), Fail> {
         out.put_pod_tail(
             tag::EX_MSG,
@@ -5516,7 +5224,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// Send the admitted call on the attached channel, with the next attachment-local ID.
     fn channel_call(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         if s.child_finished || s.channel == Channel::Failed {
             return Ok(());
@@ -5531,8 +5238,7 @@ impl Mcp {
         if s.listing_member().is_some() {
             return self.channel_listing(s, out);
         }
-        // VERIFY-ON-CALL: a call admitted on a look lists its server's tools from the child before anything of
-        // it is written (an attempt that attaches again mid-look starts the look again).
+        // Verify-on-call: list tools from the child before sending the call.
         if let Some(look) = s.look.as_mut().filter(|look| {
             matches!(
                 look.step,
@@ -5547,7 +5253,6 @@ impl Mcp {
             .as_ref()
             .is_some_and(|look| look.step == LookStep::Done)
         {
-            // The look ended the call: nothing of it is written.
             return wire::attempt(
                 out,
                 plane::ATT_DECLINE,
@@ -5650,7 +5355,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// The member's answer, piece by piece (IF 8.6 attempt rule).
     fn piece_from_upstream(
         &self,
         h: &Host,
@@ -5701,10 +5405,7 @@ impl Mcp {
             }
             return self.piece_from_channel(h, s, flags, bytes, out);
         }
-        // A look's listing, or a member listing, is read as a listing, on whichever exchange of the member's
-        // session ladder or `2024-11-05` link it rides; while the trust book's word is owed, or once the look
-        // refused the call, nothing the member sends is the call's (a held link's stream is still read, so it
-        // keeps its place).
+        // Route look/member listings through their ladder or `2024-11-05` link before handling calls.
         if Self::looking(s) || s.listing_member().is_some() {
             if s.link.is_some() {
                 return self.piece_from_link(h, s, exchange, flags, bytes, out);
@@ -6090,7 +5791,6 @@ impl Mcp {
         s.finish(out)
     }
 
-    /// An answer message from a stdio member's channel.
     fn piece_from_channel(
         &self,
         h: &Host,
@@ -6150,8 +5850,7 @@ impl Mcp {
         match s.channel {
             Channel::Greeting(phase) => self.channel_greeting(h, s, phase, bytes, out),
             Channel::Listing => self.listing_page(h, s, 200, bytes, false, out),
-            // While the trust book's word on a look is owed, or once the look refused the call, nothing the
-            // child sends is the call's.
+            // Ignore child frames while awaiting a look verdict or after the look refused the call.
             Channel::Calling
                 if s.look.as_ref().is_some_and(|look| {
                     matches!(look.step, LookStep::Judging | LookStep::Done)
@@ -6251,8 +5950,6 @@ impl Mcp {
         wire::wake_at(out, h.mono_ns())
     }
 
-    /// One message from the member's child while this call's own is outstanding: its answer settles the call;
-    /// a standalone child request receives its own correlated response (`child.rs`).
     fn channel_message(
         &self,
         h: &Host,
@@ -6313,7 +6010,6 @@ impl Mcp {
         }
     }
 
-    /// The call's answer, read as the engine reads it, then written to the client.
     fn settle(
         &self,
         h: &Host,
@@ -6410,8 +6106,6 @@ impl Mcp {
         self.conclude(h, s, &admitted, settled, Some(bytes_in), out)
     }
 
-    /// The member failed after this call's answer began as an event stream: the failure is the
-    /// stream's last event, the call's own failure answer.
     fn fail_streaming(
         &self,
         h: &Host,
@@ -6450,7 +6144,6 @@ impl Mcp {
                 Ok(())
             }
             Settled::Relay { result, round } => {
-                // The member asks busbar's caller: its state is a record in the caller's scope.
                 match self.relay_state(h, s, admitted, &result, round) {
                     Ok(state) => {
                         let body = crate::ask::relayed_result(&admitted.id, &result, &state);
@@ -6465,7 +6158,6 @@ impl Mcp {
         }
     }
 
-    /// Keep a member's ask: mint its state (a random id) and queue the record in the caller's scope.
     pub(crate) fn relay_state(
         &self,
         h: &Host,
@@ -6531,14 +6223,11 @@ impl Mcp {
         })
     }
 
-    /// The call's ledger rows: one call, its bytes and the per-request fee (stated once, when the request settles
-    /// the call's answer).
     pub(crate) fn usage(&self, out: &mut Out<'_>, bytes: u64) -> Result<(), Fail> {
         wire::call_ledger(out, bytes)
     }
 }
 
-/// A presented state not (or not yet) found by its LOOKUP: the id it is matched by, and nothing opened.
 fn unopened(id: String) -> (String, Option<AskState>) {
     (id, None)
 }
@@ -6589,10 +6278,6 @@ mod ask_redemption_tests {
         assert!(!needs_issuance_receipt(true, true, false));
     }
 
-    /// A presented state its LOOKUP did not find (never written, already spent, or lapsed in the
-    /// store) opens to nothing: refused as one the seal does not hold, never judged against a clock.
-    /// Loop 40798 answered such a miss `state_expired` because the miss opened to a state issued at
-    /// 0 with no window.
     #[test]
     fn a_state_its_lookup_missed_is_refused_as_not_held_not_as_expired() {
         static HOST: Host = Host::new(

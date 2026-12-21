@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE SESSION FLOWS of the `Plane` impl: `initialize` opening a session record, a request found in its
-//! session, the session's DELETE, the legacy `2024-11-05` event stream (a detached response that collects
-//! its answers from a mailbox of records). The rules and words are `sessions`; this writes the records.
+//! Session lifecycle flows: `initialize`, session lookup/commit, `DELETE`, and detached `2024-11-05` SSE mailboxes.
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Host, HostExt};
@@ -22,50 +20,42 @@ use crate::tool_tasks::Ops as _;
 use crate::wire;
 use crate::Mcp;
 
-/// The best-effort renewal's acknowledgement is independent of an awaited COMMIT (check 1).
+/// Distinct commit check id so best-effort idle renewal does not collide with awaited commits (check 1).
 pub(super) const SESSION_TOUCH_CHECK: u32 = 2;
 
-/// The handshake a session answer waits on: `initialize`, answered from the discovery document.
 #[derive(Debug)]
 struct Opening {
     id: Raw,
     revision: Revision,
-    /// The existing record on the legacy message address. Endpoint initialization mints a record.
+    /// Present on the legacy message address; endpoint initialization mints a new record.
     legacy: Option<(SessionRec, Vec<u8>)>,
-    /// The capabilities the client declared, as written, kept on the session it opens.
     caps: Option<Raw>,
 }
 
-/// The response or continuation that a successful session edit releases.
 #[derive(Debug)]
 enum SessionNext {
     Message(Step),
     Answer(Result<Vec<u8>, Refusal>),
 }
 
-/// A legacy stream held open: whether its poll timer is set.
 #[derive(Debug)]
 struct Stream {
     armed: bool,
 }
 
-/// What a call knows of its session.
 #[derive(Debug)]
 pub(super) struct Ses {
     id: sessions::SessionId,
     carriage: Carriage,
     header: crate::revision::VersionHeader,
     then: Then,
-    /// The message the session record is being read for, as written.
     message: Option<Raw>,
     opening: Option<Opening>,
     after_write: Option<(SessionNext, SessionRec)>,
     write_retries: u8,
-    /// The exact admitted row for one conditional idle renewal at the dispatch decision.
+    /// Exact admitted record bytes for conditional idle renewal at dispatch.
     pub(super) session_touch: Option<Vec<u8>>,
-    /// The record was found and this is its message: answers are lowered into the revision's shape.
     serving: bool,
-    /// Answers go to the legacy stream's mailbox, not to this request's response.
     to_mailbox: bool,
     salt: String,
     seq: u32,
@@ -74,7 +64,6 @@ pub(super) struct Ses {
 }
 
 impl Ses {
-    /// A request in a session, as `progress_to` sees it (tests).
     #[cfg(test)]
     pub(super) fn in_session() -> Self {
         Ses {
@@ -96,7 +85,6 @@ impl Ses {
         }
     }
 
-    /// A message posted to a `2024-11-05` stream's address, as `progress_to` sees it (tests).
     #[cfg(test)]
     pub(super) fn in_legacy_session() -> Self {
         Ses {
@@ -128,7 +116,6 @@ impl Ses {
         }
     }
 
-    /// Whether this request's answers are the session's (lowered, and a legacy message's sent to its stream).
     pub(super) fn serving(&self) -> bool {
         self.serving
     }
@@ -137,14 +124,10 @@ impl Ses {
         self.serving && self.to_mailbox
     }
 
-    /// Whether the handshake still waits on core's grants.
     pub(super) fn opening(&self) -> bool {
         self.opening.is_some()
     }
 
-    /// One answer to the client: lowered into the session revision's shape, and either this request's
-    /// response or, for a message posted to the legacy address, an entry in the stream's mailbox (the
-    /// stream collects it; the POST is accepted).
     pub(super) fn deliver(
         &mut self,
         out: &mut Out<'_>,
@@ -161,9 +144,6 @@ impl Ses {
         wire::respond(out, STATUS_ACCEPTED, "application/json", &[])
     }
 
-    /// One message, as the session's client is written it, as the next entry of the legacy stream's
-    /// mailbox (a relayed progress message ahead of the answer, or the answer itself); the stream is
-    /// signalled to collect it.
     pub(super) fn post(
         &mut self,
         out: &mut Out<'_>,
@@ -202,7 +182,7 @@ impl Ses {
     }
 }
 
-/// Extend the lifetime of an admitted session only while its exact row still exists.
+/// Conditionally renews session TTL only while the exact admitted record bytes still match.
 pub(super) fn renew_session(scratch: &mut Vec<u8>, out: &mut Out<'_>, id: &str, expected: &[u8]) {
     let _ = crate::commit_writer::with_writer(scratch, |writer| {
         writer.pred_equals(format_args!("ses/{id}"), expected)?;
@@ -212,7 +192,6 @@ pub(super) fn renew_session(scratch: &mut Vec<u8>, out: &mut Out<'_>, id: &str, 
 }
 
 impl Call {
-    /// Append a best-effort renewal after the complete local result or FORWARD is in the reply.
     pub(crate) fn touch_session(&mut self, out: &mut Out<'_>) {
         let Some(ses) = self.ses.as_mut() else {
             return;
@@ -223,7 +202,6 @@ impl Call {
         renew_session(&mut self.scratch, out, &ses.id, &expected);
     }
 
-    /// Answer this request itself, whatever its session says (a refusal of the session, a notice).
     pub(super) fn direct(
         &mut self,
         out: &mut Out<'_>,
@@ -235,7 +213,6 @@ impl Call {
         wire::respond(out, status, "application/json", body)
     }
 
-    /// The message's answers are the session's from here on.
     fn serve(&mut self, to_mailbox: bool) {
         if let Some(ses) = self.ses.as_mut() {
             ses.serving = true;
@@ -243,7 +220,6 @@ impl Call {
         }
     }
 
-    /// The id the message in hand carries, to echo in a refusal.
     fn message_id(&self) -> Option<Raw> {
         self.ses
             .as_ref()?
@@ -254,7 +230,6 @@ impl Call {
     }
 }
 
-/// The refusal of a session that cannot serve this request.
 fn session_refusal(status: u32, id: Option<Raw>) -> Refusal {
     if status == sessions::STATUS_BAD_REQUEST {
         Refusal {
@@ -277,8 +252,7 @@ fn session_refusal(status: u32, id: Option<Raw>) -> Refusal {
 }
 
 impl Mcp {
-    /// Read an arrival on the endpoint as a session's: `true` when it was answered or is waiting on
-    /// core, `false` when it is the stateless revision's and carries on as before.
+    /// Handles session-bearing arrivals; returns `false` for stateless requests.
     pub(super) fn session_arrival(
         &self,
         h: &Host,
@@ -358,8 +332,7 @@ impl Mcp {
                     message: value.clone(),
                     ..Ses::new(h, call.wall_ns)
                 };
-                // The session id is the anonymous caller's caller reference: its records are
-                // looked up under it (a foreign or guessed id finds nothing: 404).
+                // Bind anonymous caller scope to the session id so guessed/foreign ids miss (404).
                 wire::handle(out, &ses.id)?;
                 wire::lookup_caller_at(
                     out,
@@ -371,8 +344,7 @@ impl Mcp {
                     && value.as_ref().and_then(|v| v.text_at("/method")).as_deref()
                         == Some(crate::codec::METHOD_TOOLS_CALL)
                 {
-                    // Core accepts the conversation only here, before it answers the session lookup.
-                    // The message is read in the revision its header names (none: `2024-11-05`).
+                    // Core only accepts projection before the session lookup reply; parse with header revision (default 2024-11-05).
                     let revision = ses.header.revision().unwrap_or(Revision::R2024_11_05);
                     let params = ses
                         .message
@@ -395,7 +367,6 @@ impl Mcp {
         Ok(true)
     }
 
-    /// The handshake asks core what the caller is entitled to, to answer from the discovery document.
     fn gather_open(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         call.stage = Stage::Gathering;
         for (kind, name) in self.catalogue.grant_names() {
@@ -407,8 +378,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// The grants are in: answer `initialize` at the negotiated revision, opening a session record for it
-    /// when it is the endpoint's.
     pub(super) fn finish_open(
         &self,
         h: &Host,
@@ -478,7 +447,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// A session that could not be opened.
     fn unavailable(s: &mut Call, out: &mut Out<'_>, id: Option<Raw>) -> Result<(), Fail> {
         let refusal = Refusal {
             status: 503,
@@ -490,8 +458,6 @@ impl Mcp {
         s.refuse(out, &refusal)
     }
 
-    /// The `2024-11-05` client's GET: a session record, then a response that stays open, whose first event
-    /// names the message address, held by DETACH under the session's key and woken to read its mailbox.
     fn open_stream(
         &self,
         h: &Host,
@@ -566,7 +532,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// Core's answer to the session record's LOOKUP, or to the DELETE's COMMIT.
     pub(super) fn session_core(
         &self,
         h: &Host,
@@ -631,7 +596,6 @@ impl Mcp {
                     s.direct(out, refusal.status, &refusal.body())
                 };
             }
-            // A DELETE applied, or the session was already gone.
             return if committed == Some(commit::APPLIED) {
                 s.direct(out, 200, &[])
             } else {
@@ -669,7 +633,6 @@ impl Mcp {
         }
     }
 
-    /// A session that cannot serve this request answers it plainly (never through the session's shape).
     pub(super) fn session_refused(
         &self,
         s: &mut Call,
@@ -680,7 +643,7 @@ impl Mcp {
         s.direct(out, status, &refusal.body())
     }
 
-    /// Apply an edit only to the session bytes used to compute it.
+    /// Conditionally writes the updated session only if `expected` still matches.
     fn session_store(
         s: &mut Call,
         out: &mut Out<'_>,
@@ -709,8 +672,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// The session's message, found in its session. Process it under the loaded record and renew
-    /// that record's idle clock.
     fn session_message(
         &self,
         h: &Host,
@@ -833,8 +794,7 @@ impl Mcp {
         }
     }
 
-    /// A raised message goes to the one dispatch. A session client sends none of the head fields the
-    /// stateless revision mirrors, so its own are dropped and the message's are stated from the message.
+    /// Drops client-supplied stateless mirror headers and synthesizes them from the raised session message.
     fn dispatch_in_session(
         &self,
         h: &Host,
@@ -863,8 +823,6 @@ impl Mcp {
         self.proceed(h, s, Some(message), out)
     }
 
-    /// Core's pieces for a held legacy stream: a signal or the timer reads the mailbox, the mailbox's
-    /// entries are written to the stream in order and dropped, and the client going ends the session.
     pub(super) fn stream_core(
         &self,
         h: &Host,
@@ -952,7 +910,6 @@ impl Mcp {
     }
 }
 
-/// The id of the session a call is in (empty when it is in none).
 pub(super) fn ses_id(s: &Call) -> sessions::SessionId {
     s.ses.as_ref().map(|x| x.id).unwrap_or_default()
 }

@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Audit regressions for the argument guard's schema expansion: a URL-ish `format` reached through
-//! `$ref`, a conditional, `dependentSchemas` or `unevaluatedProperties`, or declared as
-//! `iri-reference`, is judged exactly as the same format written inline.
-
 use super::{guard, ArgWhy};
 use super::{DEST_ALLOWED, DEST_METADATA};
 use busbar_plugin_sdk::json::{json, Value};
 
-/// The cloud-metadata address every case plants.
 const METADATA: &str = "169.254.169.254";
 
-/// A judge that knows one metadata host and allows everything else.
 fn judge(host: &str) -> Option<u64> {
     if host == METADATA {
         Some(DEST_METADATA)
@@ -21,7 +15,6 @@ fn judge(host: &str) -> Option<u64> {
     }
 }
 
-/// The refusal `schema` gives `arguments`, asserting it is the metadata one.
 fn refused_as_metadata(schema: &Value, arguments: &Value) -> Option<String> {
     let refusal = guard(schema, arguments, judge).expect_err("the metadata host must be refused");
     assert_eq!(refusal.why, ArgWhy::CloudMetadata(METADATA.to_string()));

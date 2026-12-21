@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE CATALOGUE THE DOOR ANSWERS FROM: every capability the operator's `tools:` section
-//! registers, built once per generation from the section that generation's snapshot was published
-//! over.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use busbar_plugin_sdk::json::Value;
@@ -26,13 +22,11 @@ use crate::tools_config::{AskRoundCfg, PromptMessageCfg, TaskSupport, ToolsCfg};
 #[cfg(test)]
 use listing::ListedValue as _;
 
-/// The caching scope every cacheable result names: a result is scoped to its caller's grant.
 pub const CACHE_SCOPE: &str = "private";
 
-/// The caching lifetime every cacheable result names: none, as an approval can move at any time.
+/// Always 0 because approvals can change at any time.
 pub const CACHE_TTL_MS: i64 = 0;
 
-/// One listed tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEntry {
     pub(crate) list_hash: u64,
@@ -40,58 +34,39 @@ pub struct ToolEntry {
     pub(crate) model_visible: bool,
     pub(crate) app_visible: bool,
     pub(crate) meta: Option<Value>,
-    /// The registered server id (shared: a call line copies the count, not the text).
     pub server: std::sync::Arc<str>,
-    /// The tool's name as the upstream spells it (shared as `server` is).
     pub tool: std::sync::Arc<str>,
-    /// The published name: `publish_as`, else `{server}_{tool}` (shared as `server` is).
     pub namespaced: std::sync::Arc<str>,
-    /// The approved schema hash; a blank one is none.
     pub schema_hash: Option<String>,
     pub(crate) description: Option<String>,
-    /// Set once, when the catalogue is built: the argument guard's plan ([`Self::schema_plan`])
-    /// is derived from it for the generation.
     pub(crate) input_schema: Option<Value>,
-    /// The configured bytes retained by the v1 parked-task binding and parameter annotations.
+    /// Configured schema bytes retained for parked-task bindings and parameter annotations.
     pub(crate) input_raw: Option<crate::raw::Raw>,
-    /// The guard's bytes when the configured schema omitted its root type.
+    /// Normalized schema bytes when the configured schema omitted its root type.
     pub(crate) normalized_input_raw: Option<crate::raw::Raw>,
     pub(crate) output_schema: Option<Value>,
-    /// The argument guard's plan of the input schema, built on the tool's first call and shared
-    /// by every copy of the entry for its generation.
+    /// Argument-guard schema plan built lazily once per generation.
     pub(crate) plan: PlanCell,
-    /// The rounds of input asked of the caller before this tool is called; empty = none.
     pub ask_caller: Vec<AskRoundCfg>,
-    /// Whether a call may, or must, be answered with a task.
     pub task_support: TaskSupport,
-    /// The rounds of input asked of the caller from INSIDE a task, before its upstream call.
     pub task_ask_caller: Vec<AskRoundCfg>,
 }
 
 impl ToolEntry {
-    /// Whether the caller's projection contains this tool. The authenticated host enforces app origin.
     pub(crate) fn visible_to(&self, app_sees: impl FnOnce(&Self) -> bool) -> bool {
         self.model_visible || (app_sees(self) && self.app_visible)
     }
 
-    /// The `(server, tool)` pair this entry is keyed by in the trust and hide sets, borrowed: look
-    /// it up as `&entry.key() as &dyn ToolPair`, so no owned key is built per lookup.
     pub(crate) fn key(&self) -> (&str, &str) {
         (&self.server, &self.tool)
     }
 }
 
-/// A `(server, tool)` pair, keyed or borrowed. The trust verdicts are keyed by [`TrustKey`] (the
-/// catalogue's shared entry); a key borrows as `dyn ToolPair`, so a lookup by a catalogue entry's
-/// names reads them in place. Compared as the tuple of its two names is (server, then tool, each
-/// byte by byte).
+/// Enables zero-allocation map lookups on [`TrustKey`] using borrowed `(&str, &str)`.
 pub(crate) trait ToolPair {
-    /// The two names.
     fn pair(&self) -> (&str, &str);
 }
 
-/// A tool as the trust verdicts key it: the catalogue entry's shared server and tool names (taking
-/// or cloning one is two reference counts, never a copy of the names), ordered by the pair.
 #[derive(Clone, Debug)]
 pub(crate) struct TrustKey {
     server: std::sync::Arc<str>,
@@ -99,7 +74,6 @@ pub(crate) struct TrustKey {
 }
 
 impl TrustKey {
-    /// The key of `entry`, sharing its names.
     pub(crate) fn of(entry: &ToolEntry) -> Self {
         Self {
             server: std::sync::Arc::clone(&entry.server),
@@ -132,8 +106,6 @@ impl Ord for TrustKey {
     }
 }
 
-/// The trust book's verdicts by tool, shared: a reader (a call's gate, a held subscription) takes a
-/// reference count, never a copy of the map.
 pub(crate) type Verdicts = std::sync::Arc<BTreeMap<TrustKey, u64>>;
 
 impl ToolPair for TrustKey {
@@ -174,8 +146,7 @@ impl<'a> std::borrow::Borrow<dyn ToolPair + 'a> for TrustKey {
     }
 }
 
-/// A tool's [`crate::argguard::SchemaPlan`] cell, shared by every copy of its entry: derived
-/// data of the entry's input schema, so it takes no part in comparing two entries.
+/// Derived schema-plan cache; intentionally ignored in `PartialEq`.
 #[derive(Clone, Default)]
 pub(crate) struct PlanCell(std::sync::Arc<std::sync::OnceLock<crate::argguard::SchemaPlan>>);
 
@@ -193,35 +164,25 @@ impl std::fmt::Debug for PlanCell {
     }
 }
 
-/// The schema an undeclared tool's arguments are guarded against, as written.
 const UNDECLARED_SCHEMA: &[u8] = br#"{"type":"object"}"#;
 
-/// One listed prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptEntry {
     pub(crate) list_hash: u64,
-    /// The registered server id.
     pub server: String,
-    /// The prompt's name as the operator wrote it.
     pub name: String,
-    /// `{server}_{name}`.
     pub namespaced: String,
     pub(crate) description: Option<String>,
     pub(crate) template: Option<String>,
     pub(crate) messages: Vec<PromptMessageCfg>,
-    /// The rounds of input asked of the caller before this prompt renders; empty = none.
     pub ask_caller: Vec<AskRoundCfg>,
 }
 
-/// One listed resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceEntry {
     pub(crate) list_hash: u64,
-    /// The registered server id.
     pub server: String,
-    /// The resource's own uri, which is what a caller reads it by.
     pub uri: String,
-    /// `{server}_{uri}`: the grant value.
     pub namespaced: String,
     pub(crate) name: Option<String>,
     pub(crate) description: Option<String>,
@@ -230,15 +191,11 @@ pub struct ResourceEntry {
     pub(crate) blob: Option<String>,
 }
 
-/// One listed resource template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceTemplateEntry {
     pub(crate) list_hash: u64,
-    /// The registered server id.
     pub server: String,
-    /// The template as the operator wrote it.
     pub uri_template: String,
-    /// `{server}_{uri_template}`: the grant value.
     pub namespaced: String,
     pub(crate) name: Option<String>,
     pub(crate) description: Option<String>,
@@ -246,32 +203,25 @@ pub struct ResourceTemplateEntry {
     pub(crate) text: Option<String>,
 }
 
-/// ONE GENERATION'S CATALOGUE. Built whole from one section and never changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalogue {
     pub(crate) generation: u64,
     pub(crate) servers: Vec<String>,
-    /// Each entry is shared: a call admitted on a tool holds the entry, never a copy of its schemas.
     pub(crate) tools: BTreeMap<String, std::sync::Arc<ToolEntry>>,
     pub(crate) prompts: BTreeMap<String, PromptEntry>,
     pub(crate) resources: BTreeMap<String, ResourceEntry>,
     pub(crate) resource_templates: BTreeMap<String, ResourceTemplateEntry>,
 }
 
-/// Which approval an address names, after the caller's grants narrowed the field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup<T> {
-    /// Exactly one.
     One(T),
-    /// None, or none the caller may see: one answer for both.
+    /// Collapsed for both missing and ungranted entries to avoid existence leaks.
     NotFound,
-    /// More than one the caller may see, named (and so sorted).
     Ambiguous(BTreeSet<String>),
 }
 
 impl<T> Lookup<T> {
-    /// What `found` comes to: none, exactly one, or several named (by `name`) and sorted. Only a second
-    /// item makes it a refusal, and only then are names built (the set keeps them sorted).
     fn of(mut found: impl Iterator<Item = T>, name: impl Fn(&T) -> &str) -> Self {
         let Some(first) = found.next() else {
             return Lookup::NotFound;
@@ -290,11 +240,9 @@ impl<T> Lookup<T> {
     }
 }
 
-/// Maximum recursive suffix matches after the initial template match.
 pub(crate) const MAX_TEMPLATE_DEPTH: usize = 64;
 
-/// MATCH one level-1 uri template against a concrete uri. A binding is non-empty and holds no `/`,
-/// so one template approves one shape and never a subtree.
+/// Match a level-1 URI template; bindings are non-empty and forbid `/` so templates never match subtrees.
 #[must_use]
 pub fn match_uri_template<'a>(
     template: &'a str,
@@ -349,12 +297,10 @@ pub fn match_uri_template<'a>(
     matching(template, uri, 0, &mut 100_000)
 }
 
-/// Both grants a capability needs: the server first, then the capability.
 pub(crate) fn granted(admit: &impl Fn(&str, &str) -> bool, server: &str, namespaced: &str) -> bool {
     admit(SCOPE, server) && admit(SCOPE_TOOL, namespaced)
 }
 
-/// The entries the caller may see: both grants of each (`names`: its server and published name).
 fn visible<'a, T>(
     entries: &'a BTreeMap<String, T>,
     admit: &'a impl Fn(&str, &str) -> bool,
@@ -366,7 +312,6 @@ fn visible<'a, T>(
     })
 }
 
-/// A successful answer: the result stamped `complete`, the id echoed.
 #[cfg(test)]
 #[must_use]
 pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
@@ -377,26 +322,21 @@ pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
 }
 
 impl Catalogue {
-    /// BUILD one generation's catalogue from the section it was published over.
     #[must_use]
     pub fn build(generation: u64, cfg: &ToolsCfg) -> Self {
         crate::cold::catalogue(generation, cfg)
     }
 
-    /// The generation this catalogue was built for.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Whether the section registers no server at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.servers.is_empty()
     }
 
-    /// EVERY GRANT A REQUEST ON THIS CATALOGUE CAN ASK, `(scope kind, name)`: each server, then each
-    /// capability's published name.
     #[must_use]
     #[cfg(test)]
     pub fn grants(&self) -> Vec<(&'static str, &str)> {
@@ -419,13 +359,11 @@ impl Catalogue {
             .chain(templates)
     }
 
-    /// The entry a published tool name names, whoever asks.
     #[must_use]
     pub fn tool(&self, published: &str) -> Option<&std::sync::Arc<ToolEntry>> {
         self.tools.get(published)
     }
 
-    /// A published tool in the caller's projection.
     pub(crate) fn tool_seen(
         &self,
         published: &str,
@@ -435,8 +373,6 @@ impl Catalogue {
             .filter(|entry| entry.visible_to(app_sees))
     }
 
-    /// Every tool registration `server` publishes, whoever asks, in published-name order: the items
-    /// a live re-fetch of that server sights on the kernel's trust book.
     pub fn tools_of<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a ToolEntry> + 'a {
         self.tools
             .values()
@@ -448,7 +384,6 @@ impl Catalogue {
         self.tools.values().map(AsRef::as_ref)
     }
 
-    /// The tools this caller may see, in published-name order.
     pub fn tools_for<'a>(
         &'a self,
         admit: &'a impl Fn(&str, &str) -> bool,
@@ -457,7 +392,6 @@ impl Catalogue {
             .filter(move |t| granted(admit, &t.server, &t.namespaced))
     }
 
-    /// The prompts this caller may see.
     pub fn prompts_for<'a>(
         &'a self,
         admit: &'a impl Fn(&str, &str) -> bool,
@@ -465,7 +399,6 @@ impl Catalogue {
         visible(&self.prompts, admit, |p| (&p.server, &p.namespaced))
     }
 
-    /// The resources this caller may see.
     pub fn resources_for<'a>(
         &'a self,
         admit: &'a impl Fn(&str, &str) -> bool,
@@ -473,7 +406,6 @@ impl Catalogue {
         visible(&self.resources, admit, |r| (&r.server, &r.namespaced))
     }
 
-    /// The resource templates this caller may see.
     pub fn resource_templates_for<'a>(
         &'a self,
         admit: &'a impl Fn(&str, &str) -> bool,
@@ -483,8 +415,7 @@ impl Catalogue {
         })
     }
 
-    /// The prompt a published name names, under the caller's grants. `None` covers no such prompt
-    /// and not the caller's alike, so the answer leaks nothing about what the grant hides.
+    /// Returns `None` for both missing and ungranted prompts to avoid existence leaks.
     pub fn prompt_for(
         &self,
         admit: &impl Fn(&str, &str) -> bool,
@@ -495,8 +426,6 @@ impl Catalogue {
             .filter(|p| granted(admit, &p.server, &p.namespaced))
     }
 
-    /// The resource a caller's uri names, among those its grants reach. Two reachable approvals of
-    /// one uri are named, sorted by server, never picked between.
     pub fn resource_by_uri<'a>(
         &'a self,
         admit: &impl Fn(&str, &str) -> bool,
@@ -510,8 +439,6 @@ impl Catalogue {
         Lookup::of(found, |r| r.server.as_str())
     }
 
-    /// The template a caller's expanded uri matches, among those its grants reach, with its
-    /// bindings.
     pub fn resource_template_for<'a>(
         &'a self,
         admit: &impl Fn(&str, &str) -> bool,
@@ -525,7 +452,6 @@ impl Catalogue {
         Lookup::of(found, |(t, _)| t.namespaced.as_str())
     }
 
-    /// `tools/list`: the caller's tools, minus any the kernel's trust verdict hides (`hidden`).
     #[cfg(test)]
     pub fn tools_list(
         &self,
@@ -536,10 +462,7 @@ impl Catalogue {
         self.tools_list_seen(id, Revision::R2026_07_28, admit, hidden, |_| false)
     }
 
-    /// `tools/list` for a caller whose host renders MCP Apps: a tool whose UI metadata makes it visible to the
-    /// app only (`visibility: ["app"]`) is listed when `app_sees` it (its member's Apps are on and the caller
-    /// declared the extension), since the host, not the model, calls it and the host keeps it from the model;
-    /// to any other caller it stays unlisted. The trust book's `hidden` hides whatever it hides either way.
+    /// Lists app-only (`visibility: ["app"]`) tools only when `app_sees` permits them.
     #[cfg(test)]
     pub fn tools_list_seen(
         &self,
@@ -557,7 +480,6 @@ impl Catalogue {
         .unwrap_or_else(|refusal| refusal.body())
     }
 
-    /// `prompts/list`.
     #[cfg(test)]
     pub fn prompts_list(
         &self,
@@ -568,7 +490,6 @@ impl Catalogue {
             .unwrap_or_else(|refusal| refusal.body())
     }
 
-    /// `resources/list`.
     #[cfg(test)]
     pub fn resources_list(
         &self,
@@ -579,7 +500,6 @@ impl Catalogue {
             .unwrap_or_else(|refusal| refusal.body())
     }
 
-    /// `resources/templates/list`: the empty list for a caller who reaches none.
     #[cfg(test)]
     pub fn resource_templates_list(
         &self,
@@ -592,7 +512,7 @@ impl Catalogue {
 }
 
 impl ToolEntry {
-    /// The input schema written into v1 operator contracts, including the historical absent default.
+    /// Configured input schema bytes, defaulting an absent schema to `{"type":"object"}`.
     #[must_use]
     pub(crate) fn configured_schema(&self) -> &[u8] {
         self.input_raw
@@ -600,7 +520,6 @@ impl ToolEntry {
             .map_or(UNDECLARED_SCHEMA, crate::raw::Raw::as_bytes)
     }
 
-    /// The published input schema used to plan and run the argument guard.
     #[must_use]
     pub(crate) fn guarded_schema(&self) -> &[u8] {
         self.normalized_input_raw
@@ -608,7 +527,6 @@ impl ToolEntry {
             .map_or_else(|| self.configured_schema(), crate::raw::Raw::as_bytes)
     }
 
-    /// The argument guard's plan of [`Self::guarded_schema`], built once for the generation.
     #[must_use]
     pub(crate) fn schema_plan(&self) -> &crate::argguard::SchemaPlan {
         self.plan
@@ -616,7 +534,6 @@ impl ToolEntry {
             .get_or_init(|| crate::argguard::SchemaPlan::new(self.guarded_schema()))
     }
 
-    /// The entry as `tools/list` writes it.
     #[must_use]
     #[cfg(test)]
     pub fn render(&self, revision: Revision) -> Value {

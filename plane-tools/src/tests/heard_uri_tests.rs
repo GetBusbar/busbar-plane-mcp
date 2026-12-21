@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Which upstream `notifications/resources/updated` messages a held stream hears, and the uri it hears:
-//! exactly the documents the contract's reader accepts, the last of a duplicate key, the string
-//! decoded. Written before the read moved from a tree to the span readers; it passes before and after.
-
 use super::heard_uri;
 
 fn nested(depth: usize) -> Vec<u8> {

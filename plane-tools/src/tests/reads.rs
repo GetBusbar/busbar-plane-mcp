@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `prompts/get` and `resources/read` answer from the section as the served engine does.
-
 use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::*;
@@ -47,8 +45,6 @@ fn only_fs(kind: &str, name: &str) -> bool {
     (kind == "mcp_server" && name == "fs") || (kind == "mcp_tool" && name.starts_with("fs_"))
 }
 
-/// The three reads and the substitution take `params` as the bytes it is written as; these hand
-/// them a document built with `json!`, written once.
 fn prompt_named<'c>(
     c: &'c Catalogue,
     id: &Value,
@@ -284,7 +280,6 @@ fn nothing_reachable_is_not_found_and_a_missing_uri_is_invalid() {
     assert_eq!((r.status, r.code), (400, -32602));
 }
 
-/// A binding is non-empty and holds no `/`: one template approves one shape, never a subtree.
 #[test]
 fn a_template_binds_one_segment_and_never_a_subtree() {
     let t = "file:///t/{id}/data";
@@ -306,7 +301,6 @@ fn a_template_binds_one_segment_and_never_a_subtree() {
     );
 }
 
-/// A template is substituted once; a bound value spelling another placeholder stays literal.
 #[test]
 fn a_bound_value_spelling_a_placeholder_is_not_substituted_again() {
     let bindings: std::collections::BTreeMap<String, String> = [

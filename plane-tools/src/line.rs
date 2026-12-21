@@ -1,30 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE LINE CARRIER: one JSON-RPC message per line, each line its own request unit through the
-//! door: the carrier is the host's (it holds the
-//! process's own stdin/stdout open as one session and opens a unit per line); every meaning a line
-//! has is here, on the plane side, and what the plane writes unsolicited it writes with the host's
-//! `session.emit` on that session.
-//!
-//! - THE MIRRORED FIELDS a header block would carry are SYNTHESISED FROM THE BODY
-//!   ([`crate::codec::mirrored`]): nothing the body does not state is stated, so a body defect stays a
-//!   body defect.
-//! - THE STDIO-ERA VERBS (`initialize`, `ping`) are answered here ([`era`]), and none reaches the
-//!   dispatch, the catalogue or an upstream. `logging/setLevel`, `resources/subscribe` and
-//!   `resources/unsubscribe` are REFUSED (`-32601`) and not advertised: this revision keeps no
-//!   per-session floor or watch set, and nothing on the plane announces a resource's change to
-//!   deliver (a watch is `subscriptions/listen`'s; the 1.6.0 design, mcp bullet, keeps `subscribe` for
-//!   the old revisions, on their sessions).
-//! - BUSBAR'S OWN ASKS are LIVE REQUESTS on the line ([`LiveAsk`]): an `input_required` answer is
-//!   issued as one request per ask, in order, each spelled `busbar:<n>`; the caller's answers become
-//!   `inputResponses`, and the RETRY is the unit of the caller's last answer, through the whole
-//!   door (its own admission; the seal, the round charge and the epoch checks run as they do when
-//!   an HTTP caller retries itself). An upstream's ask, relayed, is livened the same way.
-//!   A live ask unanswered for [`ASK_TIMEOUT_NS`] is dropped and the caller handed the result
-//!   itself; a request is livened at most [`MAX_LIVE_ASK_ROUNDS`] times.
-//! - A SUBSCRIPTION is answered with its acknowledgement and kept on the session: what changes, a
-//!   keepalive and its end are emitted on the session, until the carrier ends.
+//! Line-delimited JSON-RPC carrier: stdio-era verbs, live ask rounds, and carrier subscriptions.
 
 use busbar_plugin_sdk::json::{
     self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
@@ -33,18 +10,14 @@ use busbar_plugin_sdk::json::{
 use crate::codec::PROTOCOL_VERSION;
 use crate::revision::Revision;
 
-/// The prefix of the id busbar spells its own requests on the line in.
 pub const ASK_ID_PREFIX: &str = "busbar:";
 
-/// How long busbar waits for the caller to answer ONE live ask before handing it the
-/// `input_required` result itself (the sealed `requestState` makes that a continuation).
+/// Timeout before an unanswered live ask falls back to returning `input_required` with `requestState`.
 pub const ASK_TIMEOUT_NS: u64 = 30 * 1_000_000_000;
 
-/// The most live ask rounds busbar drives for one request: the carrier's own belt against a
-/// composition that never converges (the per-capability `max_caller_ask_rounds` still applies).
+/// Upper bound on live ask rounds per request to prevent non-converging loops.
 pub const MAX_LIVE_ASK_ROUNDS: u32 = 8;
 
-/// One success envelope.
 #[must_use]
 pub fn result(id: &Value, result: Value) -> Value {
     let mut envelope = json!({ "jsonrpc": "2.0", "id": id });
@@ -52,20 +25,15 @@ pub fn result(id: &Value, result: Value) -> Value {
     envelope
 }
 
-/// One method-not-found envelope.
 fn unsupported(id: Value, message: &str) -> Value {
     busbar_plugin_sdk::jsonrpc::error_body(id, crate::codec::CODE_METHOD_NOT_FOUND, message, None)
 }
 
-/// What the stateless revision tells a client in its `initialize` answer, written out once (the
-/// assertion below holds the revision in it to [`PROTOCOL_VERSION`]).
 const INSTRUCTIONS: &str = "This server speaks MCP revision 2026-07-28: no handshake is required, \
                             and every request states its protocol version and client capabilities \
                             in `params._meta`.";
 const _: () = assert!(matches!(PROTOCOL_VERSION.as_bytes(), b"2026-07-28"));
 
-/// The `initialize` answer to a client that names no session revision: the stateless revision,
-/// which needs no handshake and says so.
 #[must_use]
 pub fn initialize_result(id: &Value) -> Value {
     result(
@@ -79,10 +47,6 @@ pub fn initialize_result(id: &Value) -> Value {
     )
 }
 
-/// The `initialize` answer to a client that asked for a SESSION revision this plane carries: that
-/// revision, by negotiation ([`crate::revision::accept_offered`]).
-/// The carrier session then speaks it: each following line is raised into the stateless shape and its
-/// answer lowered ([`crate::adapt`]).
 #[must_use]
 pub fn session_initialize_result(id: &Value, revision: Revision) -> Value {
     let mut caps = capabilities();
@@ -104,8 +68,6 @@ pub fn session_initialize_result(id: &Value, revision: Revision) -> Value {
     )
 }
 
-/// The capabilities the line carrier declares, in every revision it speaks: no `subscribe` and no
-/// `logging`, which the carrier refuses (`-32601`, [`era`]).
 fn capabilities() -> Value {
     json!({
         "tools": { "listChanged": true },
@@ -115,7 +77,6 @@ fn capabilities() -> Value {
     })
 }
 
-/// The server's name and version.
 fn server_info() -> Value {
     json!({
         "name": "busbar",
@@ -123,20 +84,14 @@ fn server_info() -> Value {
     })
 }
 
-/// What a stdio-era verb came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Era {
-    /// Answered here, whole.
     Answer(Value),
-    /// `initialize` asking for a session revision: the revision the carrier session now speaks,
-    /// and the answer.
     Opened(Revision, Value),
-    /// Not a stdio-era verb: the one dispatch's.
     Dispatch,
 }
 
-/// THE STDIO-ERA VERBS, read off a request (`method`, `id`) before the `_meta` gate, because a
-/// legacy-era client sends them without one: that is what the era negotiation is for.
+/// Handled before the `_meta` gate so legacy-era clients can negotiate without `_meta`.
 #[must_use]
 pub fn era(value: &Value) -> Era {
     let Some(method) = value.get("method").and_then(Value::as_str) else {
@@ -184,17 +139,12 @@ pub fn era(value: &Value) -> Era {
     }
 }
 
-/// What a line that is not a request is, when it answers one of busbar's own.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
-    /// The caller answered ask `n` with this result.
     Answered(u64, Value),
-    /// The caller answered ask `n` with an error, or with no answer (an out-of-band elicitation
-    /// response carrying no `params.response`).
     Failed(u64),
 }
 
-/// The ask number busbar spelled into an id it minted.
 fn ask_of(id: &Value) -> Option<u64> {
     let suffix = id.as_str()?.strip_prefix(ASK_ID_PREFIX)?;
     match suffix.as_bytes() {
@@ -203,10 +153,7 @@ fn ask_of(id: &Value) -> Option<u64> {
     }
 }
 
-/// Whether a line answers one of busbar's own requests, and which: a JSON-RPC RESPONSE (no
-/// `method`, a `result` or an `error`) whose id busbar minted, or SEP-1036's out-of-band
-/// `notifications/elicitation/response`, whose `params.requestId` names the elicitation (admissible
-/// only because this one authenticated single-caller channel is the binding HTTP lacks).
+/// Matches responses to minted `busbar:<n>` requests and SEP-1036 `notifications/elicitation/response`.
 #[must_use]
 pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
     let obj = value.as_object()?;
@@ -246,7 +193,6 @@ pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
     }
 }
 
-/// The request id a `notifications/cancelled` names.
 #[must_use]
 pub fn cancelled(revision: Revision, value: &Value) -> Option<Value> {
     let obj = value.as_object()?;
@@ -275,7 +221,6 @@ fn notification(revision: Revision, body: &crate::raw::Raw) -> Option<crate::ir:
     }
 }
 
-/// A sink that only checks the bytes written to it are `expected`, in order: it compares without building them.
 struct Same<'a> {
     expected: &'a [u8],
     equal: bool,
@@ -295,9 +240,7 @@ impl std::io::Write for Same<'_> {
     }
 }
 
-/// Whether `written`, a JSON-RPC id as the carrier wrote it, is `id`. The text is type-tagged by its quotes, so
-/// the string `"1"` and the number `1` (which never correlate on the wire) never match; `id` is written
-/// against `written` as it goes, and nothing is built.
+/// Compares serialized JSON-RPC id bytes without allocating; string `"1"` and number `1` never match.
 #[must_use]
 pub fn id_is(written: &[u8], id: &Value) -> bool {
     let mut same = Same {
@@ -307,36 +250,21 @@ pub fn id_is(written: &[u8], id: &Value) -> bool {
     json::to_writer(&mut same, id).is_ok() && same.equal && same.expected.is_empty()
 }
 
-/// ONE LIVE ASK ROUND for one request: the request it continues, the round's asks in order, the
-/// answers so far, the sealed state the retry echoes, and the unit holding the caller's answer.
-/// The asks and the state are read where they lie in the round's own copy of the answer (`fallback`):
-/// the ask keeps that one copy, never a copy of each piece.
+/// Active live-ask round borrowing request and state spans directly from `fallback`.
 #[derive(Debug, Clone)]
 pub struct LiveAsk {
-    /// The request as the caller sent it (its id is the caller's), as written.
     pub original: crate::raw::Raw,
-    /// The `input_required` answer itself: what the caller is handed when it does not answer, and what
-    /// the asks and the state are read from.
     pub fallback: crate::raw::Raw,
-    /// Where the round's `inputRequests` object lies in `fallback`.
     requests: busbar_plugin_sdk::spans::Span,
-    /// How many of its asks were issued, in order.
     issued: usize,
-    /// Where the key of the ask in flight lies in `fallback`.
     current: Option<busbar_plugin_sdk::spans::Span>,
-    /// The answers so far, by key.
     pub responses: Map,
-    /// Where the sealed state the retry echoes lies in `fallback`.
     state: busbar_plugin_sdk::spans::Span,
-    /// The live round this is (`0` = the request's first).
     pub round: u32,
-    /// When the ask in flight lapses, on the host's monotonic clock.
     pub deadline_ns: u64,
 }
 
 impl LiveAsk {
-    /// The round the `input_required` answer `fallback` asks of `original`; `None` when its result names
-    /// no asks or no state (it is then handed to the caller as it is).
     #[must_use]
     pub fn of(original: crate::raw::Raw, fallback: crate::raw::Raw, round: u32) -> Option<Self> {
         use crate::codec::wire_json::{at, each_member, member, text};
@@ -363,8 +291,6 @@ impl LiveAsk {
         })
     }
 
-    /// Whether this round continues the request whose id is `id`: the id alone is read out of the written
-    /// request (the rest stays bytes until a retry), and a request with no id is never named.
     #[must_use]
     pub fn continues(&self, id: &Value) -> bool {
         match busbar_plugin_sdk::spans::resolve_pointer(self.original.as_bytes(), "/id") {
@@ -375,19 +301,15 @@ impl LiveAsk {
         }
     }
 
-    /// Starts the clock on the ask in flight: it lapses [`ASK_TIMEOUT_NS`] after `now_ns`.
     pub fn arm(&mut self, now_ns: u64) {
         self.deadline_ns = now_ns.saturating_add(ASK_TIMEOUT_NS);
     }
 
-    /// Whether the ask in flight went unanswered past its deadline at `now_ns`.
     #[must_use]
     pub fn lapsed(&self, now_ns: u64) -> bool {
         self.deadline_ns != 0 && now_ns >= self.deadline_ns
     }
 
-    /// The next ask as the request line busbar writes, under ask number `n`; `None` once every ask
-    /// was issued.
     pub fn issue(&mut self, n: u64) -> Option<Vec<u8>> {
         use crate::codec::wire_json::{member, parse, text};
         let doc = self.fallback.as_bytes();
@@ -405,18 +327,16 @@ impl LiveAsk {
         self.issued += 1;
         self.current = Some(key);
         let method = text(doc, member(doc, ask.start, "method")?)?;
-        // The ask's params as busbar writes a value (the same bytes a parsed copy of them wrote).
         let params = member(doc, ask.start, "params")
             .and_then(|span| parse(span.of(doc)).ok())
             .map(|params| crate::codec::json(&params));
-        // The id's JSON string, `"busbar:<n>"`, written on the stack: the prefix needs no escape.
         let mut id = [0u8; ASK_ID_PREFIX.len() + 22];
         let free = {
             let mut cursor = &mut id[..];
             let _ = std::io::Write::write_fmt(&mut cursor, format_args!("\"{ASK_ID_PREFIX}{n}\""));
             cursor.len()
         };
-        // No terminator: EMIT writes the tail and one `\n`.
+        // No trailing newline: EMIT appends one.
         Some(busbar_plugin_sdk::jsonrpc::request_bytes(
             &id[..id.len() - free],
             &method,
@@ -424,7 +344,6 @@ impl LiveAsk {
         ))
     }
 
-    /// The caller's answer to the ask in flight.
     pub fn answered(&mut self, response: Value) {
         let doc = self.fallback.as_bytes();
         let key = self
@@ -435,8 +354,6 @@ impl LiveAsk {
         self.responses.insert(&*key, response);
     }
 
-    /// THE RETRY: the request as the caller sent it, carrying the round's answers and the sealed
-    /// state. Its id stays the caller's, so its answer is the caller's answer.
     #[must_use]
     pub fn retry(&self) -> Option<Value> {
         let mut retry = crate::codec::wire_json::parse(self.original.as_bytes()).ok()?;

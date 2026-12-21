@@ -1,35 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The request scope: derived, never configured — a configured scope list would be a second
-//! statement of what a caller may reach, and the wider would win.
-//!
-//! * [`caller_downscope`]: a relayed call's — exactly the tools the CALLER is granted on the
-//!   member's server (its `mcp_tool` grants), and for a caller whose grant is a wildcard, exactly
-//!   the one tool being called: a wildcard is the absence of a constraint on the inbound side and
-//!   must not become a grant of everything on the outbound one (the previous release's
-//!   `egress::downscope`).
-//! * [`registration_scope`]: the door's own fetch's (verify-on-call, `connect`), which serves no
-//!   caller — every tool the operator approved on the registration (the previous release's
-//!   `connect::refresh_scope`).
-//!
-//! Both are sorted and deduplicated, so one grant asks for one scope string every time (an exchange
-//! whose request varied by iteration order could neither be cached nor compared). The plane states
-//! the scope on the request it hands the host; the host applies it to the member binding and the
-//! wire never sees it. Core's registration marker decides which requests need these facts.
+//! Derives sorted, deduplicated outbound scopes from caller grants or approved registrations.
+//! Wildcard callers are down-scoped to the single called tool rather than granted everything outbound.
 
 use crate::catalogue::Catalogue;
 use crate::tools_config::{McpServerDefCfg, NAMESPACE_SEP};
 
-/// The item of an `mcp_tool` grant that is every tool (`allowed_mcp_tool: ["*"]`). Core's grant
-/// grammar admits `*` only as the sole member of a kind's list, so ENTITLE `mcp_tool:*` is granted
-/// exactly when the caller's grant is the wildcard, and never for a list of names: the plane asks it
-/// to tell the two apart, and a wildcard caller is down-scoped to the one tool it called.
+/// Core only admits `*` as a sole wildcard grant, so `ENTITLE mcp_tool:*` distinguishes wildcard callers
+/// from explicit grant lists.
 pub const ALL_ITEMS: &str = "*";
 
-/// The down-scope of a call to the tool `called` (its published name on `server`, the member the
-/// call is sent to), for a caller whose `mcp_tool` grant `granted` answers per published name, or
-/// whose grant is a `wildcard`.
 pub fn caller_downscope(
     catalogue: &Catalogue,
     server: &str,
@@ -60,15 +41,13 @@ pub fn caller_downscope(
     }
 }
 
-/// One space between scope names.
 fn push_separator(out: &mut String) {
     if !out.is_empty() {
         out.push(' ');
     }
 }
 
-/// A published tool name `{server}_{tool}`, or a `publish_as` name as it is, compared and joined
-/// as the text it spells without building that text.
+/// Orders and joins `{server}_{tool}` or `publish_as` names without allocating intermediate strings.
 #[derive(Clone, Copy)]
 struct Published<'a> {
     server: Option<&'a str>,
@@ -104,8 +83,6 @@ impl Ord for Published<'_> {
     }
 }
 
-/// The scope of the door's own fetch from the registration `server` (`def`): every tool it approves
-/// at a digest, under its `publish_as` name or its canonical `{server}_{tool}` default.
 pub fn registration_scope(server: &str, def: &McpServerDefCfg, out: &mut String) {
     let mut scopes: std::collections::BTreeSet<Published<'_>> = std::collections::BTreeSet::new();
     for (tool, allow) in &def.tools_allow {
@@ -134,7 +111,6 @@ pub fn registration_scope(server: &str, def: &McpServerDefCfg, out: &mut String)
     }
 }
 
-/// [`caller_downscope`] as text, for the tests.
 #[cfg(test)]
 pub(crate) fn caller_downscope_text(
     catalogue: &Catalogue,
@@ -148,7 +124,6 @@ pub(crate) fn caller_downscope_text(
     out
 }
 
-/// [`registration_scope`] as text, for the tests.
 #[cfg(test)]
 pub(crate) fn registration_scope_text(server: &str, def: &McpServerDefCfg) -> String {
     let mut out = String::new();

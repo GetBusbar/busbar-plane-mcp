@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Audit regressions for the line carrier's meanings.
-
 use busbar_plugin_sdk::json::json;
 
 use super::*;
 
-/// An out-of-band `notifications/elicitation/response` that carries no `params.response` (or a
-/// `null` one) is a malformed answer: it fails the ask, so the caller is handed the
-/// `input_required` result itself, and the upstream never sees a `null` answer the user never gave.
 #[test]
 fn an_elicitation_response_without_a_response_fails_the_ask() {
     for params in [
@@ -35,8 +30,6 @@ fn an_elicitation_response_without_a_response_fails_the_ask() {
     );
 }
 
-/// The `logging/setLevel` refusal is true whatever revision the carrier session negotiated: it
-/// never claims the revision has no such method, only that the line carrier does not carry it.
 #[test]
 fn the_set_level_refusal_does_not_deny_the_session_revision_has_it() {
     let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "logging/setLevel", "params": {} });

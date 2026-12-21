@@ -33,8 +33,7 @@ struct ResultBody {
     fields: BTreeMap<String, Raw>,
 }
 
-/// Read as one map: `content` and `structuredContent` are the named members, every other member is kept as it
-/// came (a derived `flatten` buffers each unknown key and value through serde's content tree, which copies).
+// Hand-written to avoid serde's `flatten` buffering unknown entries through a content tree.
 impl<'de> Deserialize<'de> for ResultBody {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Members;

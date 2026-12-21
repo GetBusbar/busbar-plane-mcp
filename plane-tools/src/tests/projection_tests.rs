@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The hook projection of a `tools/call`: one `user` turn whose text is the arguments as JSON, the size facts
-//! beside it, and a hook's REWRITE of that conversation read back as the call's arguments.
-
 use busbar_plugin_sdk::json::{json, Value};
 
-/// A projection with its conversation, for the assertions.
 struct Projected {
     total_chars: u64,
     tools: u64,

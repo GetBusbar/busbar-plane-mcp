@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE TWO READS ANSWERED FROM THE SECTION: `prompts/get` and `resources/read`. No upstream is
-//! contacted; the content is the operator's own, with the caller's text substituted into it and the
-//! whole passed through the markup strip after substitution, never before.
-//!
-//! Pure: the request's params, the generation's [`Catalogue`] and the caller's `admit` predicate
-//! in; the answer's bytes or its refusal out. A prompt that asks its caller for input first
-//! ([`PromptEntry::ask_caller`]) reaches [`prompts_get`] only once that exchange let it through.
-//!
-//! The answers and the refusals are the served engine's: a missing member is `400` + `-32602`;
-//! resources not found and not granted are one `404` + `-32602`; a uri two reachable approvals answer is
-//! `409` + `-32000` naming them.
+//! Local `prompts/get` and `resources/read` handlers answered from catalogue config (no upstream).
+//! Markup normalization runs strictly after template substitution.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -32,7 +23,6 @@ use crate::sanitize::normalise;
 use crate::tool_arrival::Refusal;
 use crate::tools_config::PromptContentCfg;
 
-/// The status of a read that names nothing the caller may see.
 const STATUS_NOT_FOUND: u32 = 404;
 const MAX_RENDER_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_READ_SELECTOR_BYTES: usize = 8192;
@@ -64,8 +54,7 @@ fn string_param<'a>(params: Option<&'a Raw>, key: &str) -> Option<Cow<'a, str>> 
     params.and_then(|p| text_member(p.as_bytes(), key))
 }
 
-/// String arguments, indexed once for all fields in a render. Keys and values without escapes
-/// borrow the request. Repeated keys use their last value, as the request member reader does.
+/// String arguments indexed once per render; repeated keys take last occurrence.
 struct Arguments<'a>(BTreeMap<Cow<'a, str>, Cow<'a, str>>);
 
 impl<'a> Arguments<'a> {
@@ -98,7 +87,6 @@ impl<'a> Arguments<'a> {
     }
 }
 
-/// Prompt fields share the caller's bindings and the budget for substitution and normalization.
 struct Messages<'a> {
     prompt: &'a PromptEntry,
     arguments: Arguments<'a>,
@@ -116,14 +104,12 @@ impl Messages<'_> {
     }
 }
 
-/// One rendered message. Members in byte order.
 #[derive(Serialize)]
 struct Message<'a, C> {
     content: C,
     role: &'a str,
 }
 
-/// A `text` content block.
 #[derive(Serialize)]
 struct TextContent {
     text: String,
@@ -131,7 +117,6 @@ struct TextContent {
     kind: &'static str,
 }
 
-/// An `image` or `audio` content block.
 #[derive(Serialize)]
 struct DataContent<'a> {
     data: &'a str,
@@ -141,7 +126,6 @@ struct DataContent<'a> {
     kind: &'static str,
 }
 
-/// A `resource` content block.
 #[derive(Serialize)]
 struct ResourceContent<'a> {
     resource: EmbeddedResource<'a>,
@@ -149,7 +133,6 @@ struct ResourceContent<'a> {
     kind: &'static str,
 }
 
-/// The resource a `resource` block embeds, its uri and text rendered. Members in byte order.
 #[derive(Serialize)]
 struct EmbeddedResource<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -224,13 +207,6 @@ impl Serialize for Messages<'_> {
     }
 }
 
-/// The prompt `params.name` names, under the caller's grants.
-///
-/// # Errors
-///
-/// `400` + `-32602` when `params.name` is missing, is not a string, or exceeds the byte limit,
-/// or when an exposed prompt's `params.arguments` is present and is not an object of strings.
-/// `404` + `-32602` when the prompt is absent or outside the caller's grants.
 pub fn prompt_named<'c>(
     catalogue: &'c Catalogue,
     id: &impl Serialize,
@@ -271,7 +247,6 @@ pub fn prompt_named<'c>(
     Ok(prompt)
 }
 
-/// `prompts/get`'s result. Members in byte order.
 #[derive(Serialize)]
 struct PromptResult<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -281,10 +256,6 @@ struct PromptResult<'a> {
     result_type: &'static str,
 }
 
-/// `prompts_get`'s answer for a prompt [`prompt_named`] found.
-///
-/// # Errors
-/// A prompt the negotiated revision cannot represent, or a result that exceeds the render budget.
 pub fn prompts_get(
     prompt: &PromptEntry,
     id: &impl Serialize,
@@ -317,8 +288,6 @@ pub fn prompts_get(
     complete_bounded(id, &result)
 }
 
-/// One `contents` entry: the uri, its media type, and the blob or else the text (normalised).
-/// Members in byte order.
 #[derive(Serialize)]
 struct Content<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -330,9 +299,7 @@ struct Content<'a> {
     uri: &'a str,
 }
 
-/// `template` with each `{name}` that `bindings` holds replaced by its value, in ONE pass over the
-/// template: a bound value is copied as it is, so a value that itself spells `{other}` is never
-/// substituted again.
+/// Single-pass `{name}` substitution so substituted values are never re-expanded.
 fn substitute<K: Ord + std::borrow::Borrow<str>, V: AsRef<str>>(
     template: &str,
     bindings: &BTreeMap<K, V>,
@@ -436,7 +403,6 @@ fn ambiguous(
     )
 }
 
-/// `resources/read`'s result. Members in byte order.
 #[derive(Serialize)]
 struct ReadResult<'a> {
     #[serde(rename = "cacheScope")]
@@ -448,13 +414,7 @@ struct ReadResult<'a> {
     ttl_ms: i64,
 }
 
-/// `resources/read`: a concrete approval first, a template second, never a guess between two.
-///
-/// # Errors
-///
-/// `400` + `-32602` without a string `params.uri`; `409` + `-32000` for an ambiguity; `404` +
-/// `-32602` for a uri nothing the caller may see answers. This dispatch serves `2026-07-28`,
-/// which retires `-32002`; legacy session adaptation preserves the standard Invalid params code.
+/// Resolve concrete resource first, then template; `2026-07-28` retires `-32002` in favor of `-32602`.
 pub fn resources_read(
     catalogue: &Catalogue,
     id: &impl Serialize,

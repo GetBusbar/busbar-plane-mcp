@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Retention, source custody and release of a held session stream.
-
 use std::sync::Arc;
 
 use super::*;

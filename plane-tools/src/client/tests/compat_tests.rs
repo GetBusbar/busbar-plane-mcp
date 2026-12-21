@@ -273,8 +273,6 @@ fn only_a_revision_this_plane_carries_is_accepted_from_initialize() {
     }
 }
 
-/// the message address a `2024-11-05` stream names can never move busbar's POSTs (and
-/// the credential on them) to another origin.
 #[test]
 fn red_a_message_address_on_another_origin_is_refused() {
     let base = "https://up.example:8443/events";
@@ -323,9 +321,7 @@ fn the_event_reader_joins_split_chunks_and_is_bounded() {
     );
 }
 
-/// B5: THE EVENT-STREAM LINE RULE. CRLF, a lone LF and a lone CR each end a line, so a
-/// stream framed with bare CRs reads as the same events as one framed with LFs: a CR is
-/// never dropped into the line beside it.
+/// SSE spec: CRLF, LF, and bare CR each terminate a line.
 #[test]
 fn the_event_reader_ends_a_line_on_a_lone_cr() {
     let mut r = EventReader::new(1024);
@@ -354,7 +350,6 @@ fn the_event_reader_ends_a_line_on_a_lone_cr() {
     );
 }
 
-/// An unfinished line cannot grow beyond the retained-byte budget.
 #[test]
 fn the_event_reader_bound_counts_the_unfinished_line() {
     let mut r = EventReader::new(64);
@@ -409,9 +404,6 @@ fn a_modern_http_error_without_an_id_still_identifies_the_protocol() {
     assert_eq!(stateless_outcome(400, body), StepOutcome::Answered);
 }
 
-/// The handshake busbar issues (an HTTP member's ladder, `initialize_request` then
-/// `initialized_notification`): the request carries its own id, the notification none, both
-/// JSON-RPC 2.0 under the method constants the method inventory counts.
 #[test]
 fn the_handshake_request_carries_its_id_and_the_notification_none() {
     let init = initialize_request(
@@ -435,8 +427,6 @@ fn the_handshake_request_carries_its_id_and_the_notification_none() {
     );
 }
 
-/// The handshake mirrors none of the call's head fields: its template's `Mcp-Method`, `Mcp-Name` and
-/// `Mcp-Param-*` name the call, not the handshake.
 #[test]
 fn the_handshake_mirrors_none_of_the_calls_head_fields() {
     let mut template = stateless_call();
@@ -460,7 +450,6 @@ fn the_handshake_mirrors_none_of_the_calls_head_fields() {
     }
 }
 
-/// The handshake carries the credential the call was planned with, and none when it was planned none.
 #[test]
 fn the_handshake_carries_a_credential_only_when_one_was_planned() {
     let bare = envelope(

@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE OUTBOUND WIRE for MCP revision `2026-07-28`: the JSON-RPC envelope busbar sends to an
-//! upstream, and how its answer is read.
-//!
-//! The `_meta` keys and the mirror headers are `crate::codec`'s, the ones the ingress enforces, so
-//! a request busbar sends satisfies the MUSTs busbar enforces. There is no session: every request
-//! is self-describing. `params.name` is the UN-namespaced tool (busbar's `{server}_{tool}` is its
-//! own). An upstream's `InputRequiredResult` is relayed to the caller only under the operator's
-//! per-server grant ([`crate::tools_config::ServerRequestGrants`], deny by default), re-read every round.
-//!
-//! No value is held as a tree here. A request's `params` is a borrowed struct written in key order
-//! (the order the facade writes an object in) around the bytes of the caller's arguments; an answer
-//! is read where it lies and its `result` is kept as the bytes [`Raw`] holds.
+//! Outbound JSON-RPC wire encoding and zero-tree response parsing for MCP revision `2026-07-28`.
+//! `params.name` is the un-namespaced upstream tool name; mirror headers match body fields.
 
 use std::borrow::Cow;
 
@@ -24,9 +14,7 @@ use crate::raw::Raw;
 use busbar_plugin_sdk::spans::{self, Span};
 use serde::{Serialize, Serializer};
 
-/// The header rows of a request, name and value, in the order they are written. Rows keep their
-/// text across [`Headers::clear`], so a request built into the same [`OutboundRequest`] again
-/// writes into the rows it already has.
+/// Reusable header buffer retaining string allocations across `clear()`.
 #[derive(Clone, Debug, Default)]
 pub struct Headers {
     rows: Vec<(String, String)>,
@@ -34,30 +22,25 @@ pub struct Headers {
 }
 
 impl Headers {
-    /// The rows, moved out.
     #[must_use]
     pub fn into_rows(mut self) -> Vec<(String, String)> {
         self.rows.truncate(self.live);
         self.rows
     }
 
-    /// No rows (their text is kept for the next write).
     pub fn clear(&mut self) {
         self.live = 0;
     }
 
-    /// The rows written, in order.
     pub fn iter(&self) -> std::slice::Iter<'_, (String, String)> {
         self.rows.get(..self.live).unwrap_or_default().iter()
     }
 
-    /// Whether no row is written.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.live == 0
     }
 
-    /// Write one row at the end: `write` fills its name and value, which arrive empty.
     fn row(&mut self, write: impl FnOnce(&mut String, &mut String)) {
         if self.rows.len() == self.live {
             self.rows.push((String::new(), String::new()));
@@ -70,7 +53,6 @@ impl Headers {
         }
     }
 
-    /// One row, `name` and `value` as they are.
     pub fn push(&mut self, name: &str, value: &str) {
         self.row(|n, v| {
             n.push_str(name);
@@ -78,7 +60,6 @@ impl Headers {
         });
     }
 
-    /// One row whose value is written from `value`.
     fn push_fmt(&mut self, name: &str, value: std::fmt::Arguments<'_>) {
         self.row(|n, v| {
             n.push_str(name);
@@ -86,8 +67,6 @@ impl Headers {
         });
     }
 
-    /// The custom parameter header of an annotation: `mcp-param-<suffix>` lower-cased, its value
-    /// `text` as a mirror header carries it.
     pub fn push_param(&mut self, suffix: &str, text: &str) {
         self.row(|n, v| {
             n.push_str("mcp-param-");
@@ -97,7 +76,6 @@ impl Headers {
         });
     }
 
-    /// One row whose value is `text` as a mirror header carries it ([`write_sentinel`]).
     pub fn push_sentinel(&mut self, name: &str, text: &str) {
         self.row(|n, v| {
             n.push_str(name);
@@ -105,7 +83,6 @@ impl Headers {
         });
     }
 
-    /// Every row named `name` removed (rows after it move up).
     pub fn remove(&mut self, name: &str) {
         let mut at = 0;
         while at < self.live {
@@ -138,12 +115,8 @@ impl<'a> IntoIterator for &'a Headers {
     }
 }
 
-/// What a lowering reads from the request it re-envelopes: its head rows and its body, borrowed
-/// from an [`OutboundRequest`] or from the call as built (never copied into a request first).
 pub trait Template {
-    /// The head rows, in order.
     fn rows(&self) -> &[(String, String)];
-    /// The body.
     fn body(&self) -> &[u8];
 }
 
@@ -160,19 +133,14 @@ impl Template for OutboundRequest {
     }
 }
 
-/// A request busbar is about to send: everything, serialized, in one value.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutboundRequest {
-    /// The upstream endpoint the request is sent to.
     pub url: String,
-    /// Header name/value pairs, lower-cased names, in the order they will be written.
     pub headers: Headers,
-    /// The serialized JSON-RPC body.
     pub body: Vec<u8>,
 }
 
-/// Write `text` as a mirror header's value into `out`: itself when it is plain visible ASCII (and
-/// holds no `=` or `?`), else this revision's `=?base64?…?=` sentinel.
+/// Encodes non-graphic ASCII, `=`, or `?` using the `=?base64?...?=` mirror-header sentinel.
 pub fn write_sentinel(out: &mut String, text: &str) {
     use base64::Engine as _;
     if text
@@ -187,25 +155,17 @@ pub fn write_sentinel(out: &mut String, text: &str) {
     out.push_str("?=");
 }
 
-/// WHICH client capabilities the outbound `_meta` declares: one flag per capability busbar can
-/// genuinely answer for THIS server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdvertisedCaps {
-    /// Declare `roots`: the operator grants it to this server AND this caller declared it.
     pub roots: bool,
-    /// Declare `sampling`: as `roots`.
     pub sampling: bool,
-    /// Declare `elicitation`: as `roots`.
     pub elicitation: bool,
-    /// The CALLER asked for progress, so busbar's own token rides `_meta`.
     pub progress: bool,
 }
 
-/// `{}`, written for a capability a request declares.
 #[derive(Serialize)]
 struct Declared {}
 
-/// The client capabilities a request's `_meta` declares, in key order.
 #[derive(Serialize)]
 struct Capabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,7 +176,6 @@ struct Capabilities {
     sampling: Option<Declared>,
 }
 
-/// Write a stateless operation around the request id supplied by the caller.
 fn request_body(
     operation: Operation<'_>,
     advertise: AdvertisedCaps,
@@ -264,34 +223,23 @@ fn request_body_with_log(
     Ok(body)
 }
 
-/// What a `tools/call` is built from.
 #[derive(Clone, Copy)]
 pub struct ToolsCall<'a> {
-    /// The upstream endpoint.
     pub url: &'a str,
-    /// The tool, as the upstream names it.
     pub key: &'a ToolKey<'a>,
-    /// The caller's arguments, as written.
     pub arguments: &'a Raw,
-    /// The JSON-RPC id the request is sent under.
     pub request_id: &'a Raw,
-    /// The already-planned credential header value: this builder never sees the caller's busbar key.
+    // Pre-planned upstream credential; never the caller's busbar key.
     pub authorization: Option<&'a str>,
-    /// The client capabilities `_meta` declares.
     pub advertise: AdvertisedCaps,
-    /// The caller's answer to a relayed `InputRequiredResult` (its `inputResponses` and the
-    /// upstream's `requestState`), echoed onto the retry; `None` is every first round.
     pub continuation: Option<&'a Raw>,
 }
 
-/// Build the `tools/call` of `call` into `out`. A call whose complete stdio identity may be a
-/// JSON-RPC string instead of a legacy number.
 #[cfg(test)]
 pub fn tools_call_id(out: &mut OutboundRequest, call: &ToolsCall<'_>) -> Result<(), ir::Error> {
     tools_call_id_with_log(out, call, None)
 }
 
-/// Build the `tools/call` of `call` into `out`, forwarding an optional minimum log threshold.
 pub fn tools_call_id_with_log(
     out: &mut OutboundRequest,
     call: &ToolsCall<'_>,
@@ -343,8 +291,6 @@ pub fn tools_call_id_with_log(
     Ok(())
 }
 
-/// The progress token corresponding to the exact typed id sent to a child: `busbar-` and the id
-/// (a string's own text, anything else as written).
 #[derive(Clone, Copy)]
 pub struct ProgressToken<'a>(pub &'a Raw);
 
@@ -364,9 +310,6 @@ impl Serialize for ProgressToken<'_> {
     }
 }
 
-/// Build a `tools/list` for one server into `out`: the request an operator `connect` and a call's
-/// verify-on-call fetch send a member over HTTP (`crate::plane_door`), and the one a stdio child is
-/// asked over its pipe (`crate::plane_door`'s program leg).
 pub fn tools_list(
     out: &mut OutboundRequest,
     url: &str,
@@ -376,7 +319,6 @@ pub fn tools_list(
     tools_list_id(out, url, &request_id, authorization)
 }
 
-/// A `tools/list` whose correlation id may be a full ticket's JSON-RPC string id.
 pub fn tools_list_id(
     out: &mut OutboundRequest,
     url: &str,
@@ -388,7 +330,6 @@ pub fn tools_list_id(
     Ok(())
 }
 
-/// The next page of a `tools/list`: the same request, asked from the member's own `cursor`.
 pub fn tools_list_page(
     out: &mut OutboundRequest,
     url: &str,
@@ -400,12 +341,10 @@ pub fn tools_list_page(
     Ok(())
 }
 
-/// A self-describing stateless discovery request on a child channel.
 pub(crate) fn channel_discover(id: &Raw) -> Vec<u8> {
     let operation = Operation::Discover(ir::Empty {
         extensions: Vec::new(),
     });
-    // The default capabilities around a written id always encode.
     request_body(operation, AdvertisedCaps::default(), id).unwrap_or_default()
 }
 
@@ -421,8 +360,7 @@ fn list_body(request_id: &Raw, cursor: Option<&str>) -> Result<Vec<u8>, ir::Erro
     )
 }
 
-/// The shared envelope: the mirrored headers this revision REQUIRES, written from the same values
-/// that went into the body so they cannot disagree.
+/// Writes required MCP mirror headers from the same values serialized in `body`.
 pub fn envelope(
     out: &mut OutboundRequest,
     url: &str,
@@ -437,7 +375,7 @@ pub fn envelope(
     let headers = &mut out.headers;
     headers.clear();
     headers.push("content-type", "application/json");
-    // An event stream is a permitted content type for the RESPONSE to a POST.
+    // SSE is a permitted response Content-Type for POST.
     headers.push("accept", "application/json, text/event-stream");
     headers.push(H_PROTOCOL_VERSION, PROTOCOL_VERSION);
     headers.push(H_MCP_METHOD, method);
@@ -449,26 +387,19 @@ pub fn envelope(
     }
 }
 
-/// The parsed shape of a JSON-RPC response, reduced to the outcomes dispatch cares about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RpcOutcome<'a> {
-    /// A normal result, as the bytes [`Raw`] holds.
     Result(Raw),
-    /// A JSON-RPC error object with an integer `code`.
     Error {
-        /// The error's `code`.
+        // JSON-RPC error code and message.
         code: i64,
-        /// The error's `message`.
         message: Cow<'a, str>,
     },
-    /// An `InputRequiredResult`: the upstream asks busbar's caller for something.
     InputRequired {
-        /// The most privileged ask the result names.
+        // Upstream mid-call request forwarded to the caller.
         kind: ServerAsk,
     },
-    /// The body was not a JSON-RPC response at all.
     Malformed(Cow<'a, str>),
-    /// A JSON-RPC response to something else: a mismatched, `null` or absent `id`.
     Uncorrelated(Cow<'a, str>),
 }
 
@@ -477,7 +408,7 @@ pub use crate::ir::AskKind as ServerAsk;
 pub use crate::tools_config::ServerRequestGrants;
 
 impl ServerAsk {
-    /// The ask's grant key, as the registry and the refusal text spell it.
+    /// Returns the wire key name for this server request kind.
     pub fn key(self) -> &'static str {
         match self {
             ServerAsk::Sampling => "sampling",
@@ -486,40 +417,28 @@ impl ServerAsk {
         }
     }
 
-    /// The ask a request's `method` makes; one that names no method, or one this plane does not
-    /// know, is judged as `sampling`, so the refusal lands on a grant set deliberately.
+    /// Unknown methods fail closed as `Sampling` so refusal requires an explicit grant.
     pub fn of_method(method: Option<&str>) -> Self {
         crate::registry::ask_kind(method)
     }
 }
 
-/// The numeric round ID on the ordinary stateless HTTP dispatch. A negotiated upstream
-/// session uses a scoped string ID, and a child uses its channel operation ID.
 pub const fn dispatch_request_id(round: u32) -> u64 {
     round as u64
 }
 
-/// Parse an upstream response body AS THE ANSWER TO THE REQUEST `sent_id` NAMES. The envelope rules
-/// (the `jsonrpc` member, the `id` cases, exactly one of `result`/`error`) are
-/// [`busbar_plugin_sdk::jsonrpc::read_response`]'s, read over the bytes.
 #[cfg(test)]
 pub fn parse_response(body: &[u8], sent_id: u64) -> RpcOutcome<'_> {
     parse_response_id(body, &sent_id)
 }
 
-/// What an envelope that is a response to the request sent holds: where its `result` lies, or
-/// where its `error` does.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Answer {
-    /// The `result` member (a present `null` is a result).
     Result(Span),
-    /// The `error` member (a `null` one is no error).
     Error(Span),
 }
 
-/// Read `body` as the JSON-RPC 2.0 response to the request whose id was `sent_id`, without
-/// building a tree: [`busbar_plugin_sdk::jsonrpc::read_response`]'s judgement, its reasons in its
-/// words. `Err` is the outcome of a body that is no answer.
+/// Validates JSON-RPC 2.0 response envelope and correlates `id` without building a DOM tree.
 pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutcome<'static>> {
     use crate::cold::fmt;
     if !valid(body) {
@@ -593,7 +512,6 @@ pub(crate) fn read_answer(body: &[u8], sent_id: &Raw) -> Result<Answer, RpcOutco
     }
 }
 
-/// Parse the response under the exact JSON-RPC id sent, including its string/number type.
 pub fn parse_response_id<'a>(body: &'a [u8], sent_id: &impl Serialize) -> RpcOutcome<'a> {
     let answer = match read_answer(body, &Raw::of(sent_id)) {
         Ok(answer) => answer,
@@ -613,12 +531,10 @@ pub fn parse_response_id<'a>(body: &'a [u8], sent_id: &impl Serialize) -> RpcOut
     }
 }
 
-/// The required integer code of a correlated error response.
 pub(crate) fn error_code(body: &[u8], error: Span) -> Option<i64> {
     member(body, error.start, "code").and_then(|code| int(body, code))
 }
 
-/// Read the diagnostic from the error span of a correlated envelope.
 pub(crate) fn response_error(body: &[u8], error: Span) -> RpcOutcome<'_> {
     let code = error_code(body, error);
     let message = match member(body, error.start, "message").and_then(|m| text(body, m)) {
@@ -647,9 +563,6 @@ pub(crate) fn response_error(body: &[u8], error: Span) -> RpcOutcome<'_> {
     }
 }
 
-/// Recognise an `InputRequiredResult` (MRTR: `resultType: "input_required"`, its asks a map at
-/// `inputRequests`) and the MOST PRIVILEGED ask it names ([`ServerAsk::of_method`]). `result` is a
-/// value as [`Raw`] holds it.
 pub(crate) fn input_required_kind(result: &[u8]) -> Option<ServerAsk> {
     crate::registry::input_required_kind(result)
 }

@@ -307,7 +307,7 @@ impl Mcp {
     }
 }
 
-/// Historical asks used a bare nonce. The newer serializer prefixes the same nonce.
+/// Accepts both bare nonces and `v2.`-prefixed nonces.
 fn relay_ask_key(handle: &str) -> Option<String> {
     let nonce = handle.strip_prefix("v2.").unwrap_or(handle);
     well_formed(nonce).then(|| crate::cold::fmt(format_args!("{}", crate::session::AskKey(handle))))

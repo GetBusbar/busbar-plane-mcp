@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE STATELESS REVISION'S ENVELOPE CHECKS: `params._meta` and its required members, the mirrored
-//! request fields, and the revision the request names.
+//! Stateless MCP envelope checks (`params._meta`, mirrored headers, and protocol version).
 use std::borrow::Cow;
 
 use serde::Serialize;
@@ -14,27 +13,17 @@ use crate::codec::{
 };
 use crate::raw::Raw;
 
-/// The revisions the STATELESS dispatch serves, as `data.supported` names them: the revision a
-/// request's own `_meta` may name.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[PROTOCOL_VERSION];
 
-/// The status every refusal here is answered with.
 pub const STATUS: u32 = 400;
 
-/// One refusal: its code, its sentence and its `data`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
-    /// The JSON-RPC error code.
     pub code: i64,
-    /// The sentence.
     pub message: &'static str,
-    /// The `data` member, where the refusal carries one.
     pub data: Option<Raw>,
 }
 
-/// The member `key` of the JSON object `object` (the bytes a body is written as), as the bytes of
-/// its value: read in place by the span scanner, never a tree. `None` where `object` is not an
-/// object or names no such member.
 #[must_use]
 pub(crate) fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
     let mut found = None;
@@ -47,7 +36,6 @@ pub(crate) fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
     object.get(span.start..span.end)
 }
 
-/// The text of a JSON string value `value` (its bytes as written): borrowed when it holds no escape.
 #[must_use]
 pub(crate) fn text_of(value: &[u8]) -> Option<Cow<'_, str>> {
     let inner = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
@@ -60,27 +48,23 @@ pub(crate) fn text_of(value: &[u8]) -> Option<Cow<'_, str>> {
     }
 }
 
-/// The string member `key` of `object`.
 #[must_use]
 pub(crate) fn text_member<'a>(object: &'a [u8], key: &str) -> Option<Cow<'a, str>> {
     text_of(member(object, key)?)
 }
 
-/// The elements of a JSON array, each as the bytes of its value: read in place, never a tree.
 #[derive(Clone)]
 pub(crate) struct Elements<'a> {
     array: &'a [u8],
     at: usize,
 }
 
-/// The elements of the JSON array `array` (its bytes as written); `None` where it is not an array.
 #[must_use]
 pub(crate) fn elements(array: &[u8]) -> Option<Elements<'_>> {
     (array.first() == Some(&b'[')).then_some(Elements { array, at: 1 })
 }
 
 impl Elements<'_> {
-    /// The next element's range relative to the array.
     pub(crate) fn next_span(&mut self) -> Option<busbar_plugin_sdk::spans::Span> {
         let blank = |at: usize| {
             self.array[at.min(self.array.len())..]
@@ -113,7 +97,7 @@ impl<'a> Iterator for Elements<'a> {
     }
 }
 
-/// The `data` of a refusal for a protocol version this server does not serve. Members in byte order.
+/// Members stay in alphabetical order to match canonical wire output.
 #[derive(Serialize)]
 struct UnsupportedVersion<'a> {
     requested: &'a str,
@@ -138,8 +122,7 @@ impl Refused {
     }
 }
 
-/// A `Mcp-Name` (or `Mcp-Param-*`) value with this revision's `=?base64?…?=` sentinel decoded, or the
-/// value as it stands when it carries none.
+/// Decode a `=?base64?...?=` header sentinel if present, otherwise return `value` unchanged.
 #[must_use]
 pub fn decode_sentinel(value: &str) -> Option<std::borrow::Cow<'_, str>> {
     use base64::Engine as _;
@@ -155,11 +138,6 @@ pub fn decode_sentinel(value: &str) -> Option<std::borrow::Cow<'_, str>> {
     String::from_utf8(bytes).ok().map(std::borrow::Cow::Owned)
 }
 
-/// THE CHECKS, in the served order. `field` reads one request head field by its lower-case name.
-///
-/// # Errors
-///
-/// The first refusal the request earns.
 pub fn check_request<'a>(
     body: &Raw,
     method: &str,

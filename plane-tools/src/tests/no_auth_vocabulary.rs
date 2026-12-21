@@ -1,24 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A PLANE KNOWS NO AUTH (owner rule: "plugins know only how to talk to core"; "auth and planes
-//! have no concept of each other; core auths and then calls the plane"). The plane's shipped source
-//! and its settings schema name no route auth mask (`AUTH_*`), no OAuth form and no token-exchange
-//! form, and reach into no auth-kind interface. Outbound credentials are core's providers library;
-//! a missing caller connection is core's opaque `CONNECT_REQUIRED`; the plane states only facts.
+//! Verifies shipped plane sources and `settings.schema.json` contain no auth-plugin
+//! vocabulary or retired auth/connect ABI items.
 
 use std::path::{Path, PathBuf};
 
-/// Words no shipped line of the plane may carry, matched without regard to case.
 const FORBIDDEN_WORDS: &[&str] = &["oauth", "token_exchange", "tokenexchange", "token-exchange"];
 
-/// Interface paths of another kind a plane never names.
 const FORBIDDEN_PATHS: &[&str] = &["abi::auth", "kinds::auth"];
 
-/// Plane interface items the 1.6.0 retire removes that a plane could reach for to do auth or a caller's
-/// connection itself (matched exactly, as code): a route challenge or credential header (core answers the 401
-/// and reads the bound auth instance's carrier), a minted ticket (core issues), a CONNECT (core serves the
-/// consent; the plane only renders `RF_CONNECT_URL`).
+/// Retired route-challenge, ticket-minting, and connect ABI items forbidden in shipped plane code.
 const FORBIDDEN_ITEMS: &[&str] = &[
     "D_ROUTE_CHALLENGE",
     "D_ROUTE_CRED_HEADER",
@@ -35,13 +27,10 @@ const FORBIDDEN_ITEMS: &[&str] = &[
     "CN_RETURN_TO",
 ];
 
-/// The crate's `src/` directory.
 fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
-/// Every shipped `.rs` file under `src/`: test modules (`src/tests/`, `*_tests.rs`, `tests.rs`)
-/// are not shipped and may name what they prove absent.
 fn shipped_sources() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![src()];
@@ -62,7 +51,6 @@ fn shipped_sources() -> Vec<PathBuf> {
     out
 }
 
-/// The code of one line: a whole-line comment is no code, and a trailing `// ` comment is cut.
 fn code_of(line: &str) -> &str {
     let trimmed = line.trim_start();
     if trimmed.starts_with("//") {
@@ -74,7 +62,7 @@ fn code_of(line: &str) -> &str {
     }
 }
 
-/// Every `AUTH_` that starts an identifier in `code`.
+/// Matches `AUTH_` only at an identifier boundary (ignoring substrings like `P_AUTH_X`).
 fn auth_masks(code: &str) -> bool {
     let bytes = code.as_bytes();
     code.match_indices("AUTH_").any(|(at, _)| {
@@ -85,7 +73,6 @@ fn auth_masks(code: &str) -> bool {
     })
 }
 
-/// The violations in one text: `file:line: text`.
 fn violations(file: &str, text: &str, strip_comments: bool) -> Vec<String> {
     let mut found = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -136,8 +123,6 @@ fn the_settings_schema_names_no_auth_vocabulary() {
 
 #[test]
 fn the_scan_sees_what_it_forbids() {
-    // The scanner itself: a planted line of each shape is found, a comment and a longer
-    // identifier are not.
     assert_eq!(
         violations("f", "auth: plane::AUTH_PRINCIPAL,", true).len(),
         1
@@ -165,7 +150,6 @@ fn the_scan_sees_what_it_forbids() {
     assert_eq!(violations("f", "\"oauth_connection\": {}", false).len(), 1);
     assert!(violations("f", "// OAuth, AUTH_PUBLIC", true).is_empty());
     assert!(violations("f", "let x = P_AUTH_X; // OAuth", true).is_empty());
-    // A retired route, issue or connect item is found as code, never in a comment.
     assert_eq!(
         violations("f", "d.item(route_record::D_ROUTE_CHALLENGE, &c);", true).len(),
         1

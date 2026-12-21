@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `2026-07-28` outbound wire: the mirrored headers, `params._meta`, and the un-namespacing.
-
 use crate::client::jsonrpc::{parse_response, RpcOutcome};
 use crate::codec::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION};
 use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
@@ -73,7 +71,6 @@ fn an_unrequested_progress_token_is_absent_rather_than_null() {
     );
 }
 
-/// EVERY byte a request puts on the wire, concatenated: URL, each header name and value, the body.
 fn wire_bytes(req: &crate::client::jsonrpc::OutboundRequest) -> Vec<u8> {
     let mut out = req.url.as_bytes().to_vec();
     for (name, value) in &req.headers {
@@ -84,7 +81,6 @@ fn wire_bytes(req: &crate::client::jsonrpc::OutboundRequest) -> Vec<u8> {
     out
 }
 
-/// A routing key for a valid test server and tool.
 fn tkey<'a>(server: &'a str, tool: &'a str) -> crate::identity::ToolKey<'a> {
     let server = crate::identity::ServerId::new(server).expect("test server id must be valid");
     crate::identity::ToolKey::new(server, tool).expect("test tool key must be valid")
@@ -205,8 +201,6 @@ fn a_jsonrpc_error_is_not_reported_as_a_result() {
     );
 }
 
-/// An error object whose `code` is missing or not an integer is not a JSON-RPC error. It
-/// reads as malformed, and no caller is ever handed a `0` the upstream never sent.
 #[test]
 fn an_error_without_an_integer_code_is_malformed_not_code_zero() {
     for body in [
@@ -253,8 +247,6 @@ fn every_malformed_shape_is_refused_rather_than_guessed_at() {
     }
 }
 
-/// M3-17: `progressToken` is `string | number` and optional in every revision's schema;
-/// `null` is not a value it may take.
 #[test]
 fn a_call_that_asks_no_progress_carries_no_progress_token_member() {
     let call = |progress| {
@@ -299,11 +291,6 @@ fn audit_continuation_state_without_responses_is_preserved() {
     assert!(body["params"].get("inputResponses").is_none());
 }
 
-/// THE HAND-WRITTEN `params` ARE THE `json!` TREE'S BYTES. `tools_call_id` writes `params`
-/// without building a second value tree; its request is the one the earlier code made
-/// (`json!({"name", "arguments", "_meta"})`, the continuation's members inserted, `to_vec`), over
-/// every advertised capability set, continuations with either, both or neither member, typed
-/// ids and arguments with escapes and exact numbers.
 #[test]
 fn the_written_params_are_the_json_trees_bytes() {
     use crate::client::jsonrpc::{AdvertisedCaps, ProgressToken};

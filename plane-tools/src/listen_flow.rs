@@ -1,25 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `subscriptions/listen` ON THE PLANE: the server-to-client channel of revision `2026-07-28`, every rule of it
-//! the pure state machine's ([`crate::subscribe`]), driven here on whichever carrier holds it open.
-//!
-//! - **On HTTP** the request's session is the subscription: its response is an event stream whose first event
-//!   is the acknowledgement, the session is DETACHed (so it outlives nothing but its bound), registered under
-//!   one signal key per resource uri it watches (`<server>\n<uri>`, the key `demux` broadcasts an upstream's
-//!   `notifications/resources/updated` under), and stepped on its own timer. A broadcast is delivered to it as a
-//!   `P_SIGNAL | P_TEXT` piece; the client going away ends it. It counts toward its owner's stream quota.
-//! - **On a line carrier** the acknowledgement is the request's answer line, and the subscription is kept in the
-//!   per-carrier table ([`crate::carrier`]), stepped by the tick, which writes what changed with EMIT. The
-//!   line's own session stays as the subscription's watcher: DETACHed and on its own timer, it asks core what
-//!   the tick cannot and hands each round over ([`crate::carrier::Carriers::regrant`]).
-//!
-//! THE PERMISSION IS RE-ASKED ON EVERY FRAME, on both carriers: each round re-asks the caller's grants (the live
-//! resolution of its principal) and the trust book's verdict on every tool, and the next step runs on the last
-//! round's answers: a principal that held grants and holds none ends the subscription, saying so, the grants it
-//! holds now decide what it can see, and a tool the trust book holds quarantined or changed is hidden from its
-//! change detection as it is from `tools/list`. The ABI's ENTITLE answers a grant, not whether a principal is
-//! still live, so "lapsed" is read as a principal that held grants and now holds none.
+//! Drives `subscriptions/listen` on HTTP SSE streams and stdio line carriers.
+//! Re-checks caller grants and tool trust verdicts on every frame; losing all grants ends the stream.
 
 use std::collections::BTreeMap;
 
@@ -38,51 +21,38 @@ use crate::tools_config::ServerTransport;
 use crate::wire;
 use crate::Mcp;
 
-/// How often a held HTTP subscription is stepped.
 const POLL_NS: u64 = 1_000_000_000;
-
-/// The most announcements one subscription keeps between two of its steps (the oldest go).
 const MAX_HELD_UPDATES: usize = 64;
 
-/// What an HTTP session that is a subscription keeps.
 #[derive(Debug)]
 pub(crate) struct ListenCall {
     listen: Box<Listen>,
-    /// Its place in the owner's stream quota, released when the subscription ends.
     _slot: Slot,
-    /// The principal held at least one grant when the subscription opened or since.
     had_grants: bool,
-    /// The server of each watched uri (a uri two servers publish is watched under neither).
+    // Ambiguous URIs published by multiple servers are excluded.
     servers: BTreeMap<String, String>,
-    /// The announcements `(server, uri)` heard since its last step.
     updates: Vec<(String, String)>,
 }
 
-/// What a line's session that watches a carrier subscription keeps: which subscription, and what it has
-/// learned of its caller.
 #[derive(Debug)]
 pub(crate) struct LineWatch {
     carrier: u64,
     sub: u64,
-    /// The principal held at least one grant when the subscription opened or since.
     had_grants: bool,
-    /// The subscription watches the tool list, so each round asks the trust book too.
     watches_tools: bool,
 }
 
-/// One frame of the stream: a `message` event.
 pub(crate) fn sse(buf: &mut Vec<u8>, frame: &impl serde::Serialize) {
     const HEAD: &[u8] = b"event: message\ndata: ";
     buf.clear();
     buf.extend_from_slice(HEAD);
-    // A frame with no JSON form is an empty payload, as `codec::json` makes it.
+    // Non-serializable frames emit an empty data payload, matching `codec::json`.
     if busbar_plugin_sdk::json::to_writer(&mut *buf, frame).is_err() {
         buf.truncate(HEAD.len());
     }
     buf.extend_from_slice(b"\n\n");
 }
 
-/// Whether the trust book's verdict on a tool, as `trusted` holds it, hides the tool from a listing.
 fn hides(trusted: &BTreeMap<crate::catalogue::TrustKey, u64>, entry: &ToolEntry) -> bool {
     trusted
         .get(&entry.key() as &dyn crate::catalogue::ToolPair)
@@ -90,7 +60,6 @@ fn hides(trusted: &BTreeMap<crate::catalogue::TrustKey, u64>, entry: &ToolEntry)
 }
 
 impl Mcp {
-    /// `subscriptions/listen`, once the caller's grants are in: open the subscription, or refuse it.
     pub(crate) fn listen_open(
         &self,
         h: &Host,
@@ -139,7 +108,7 @@ impl Mcp {
                 return s.refuse(out, &refusal);
             };
             s.answer(out, 200, acknowledgement.as_bytes())?;
-            // The line's session stays as the subscription's watcher, for as long as the subscription can live.
+            // Keep the line session detached as the watcher for the subscription's lifetime.
             wire::detach(out, MAX_LIFETIME_NS / 1_000_000_000 + 5, "")?;
             wire::wake_at(out, now.saturating_add(POLL_NS))?;
             s.watch = Some(LineWatch {
@@ -150,12 +119,10 @@ impl Mcp {
             });
             return Ok(());
         }
-        // A held stream like any other: past its owner's quota it is refused, and no other is ended for it.
         let Some(slot) = self.streams.hold(&s.principal) else {
             let refusal = self.streams.refusal_for(&s.principal, Some(id));
             return s.refuse(out, &refusal);
         };
-        // On HTTP the session is the subscription: its response is the stream, its keys the uris it watches.
         wire::respond_stream(out)?;
         sse(&mut s.scratch, &acknowledgement);
         wire::body(out, &s.scratch)?;
@@ -210,8 +177,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// One piece of a subscription's session: its timer steps it (on the last round's answers) and begins the
-    /// next round, a broadcast is held for the next step, the client going away ends it.
     pub(crate) fn listen_piece(
         &self,
         h: &Host,
@@ -262,7 +227,7 @@ impl Mcp {
             }
             return Ok(());
         }
-        // The last round is still out: its answers are not in, so there is nothing to step on yet.
+        // Previous entitlement/trust round still in flight; retry on next tick.
         if s.waiting & (wait::ENTITLE | wait::TRUST) != 0 {
             return wire::wake_at(out, now.saturating_add(POLL_NS));
         }
@@ -303,9 +268,6 @@ impl Mcp {
         wire::wake_at(out, now.saturating_add(POLL_NS))
     }
 
-    /// One piece of a line subscription's watcher: on its timer, the last round's answers are handed to the
-    /// subscription (the tick steps on them) and the next round is asked; a subscription that is gone (ended by
-    /// the tick, or its carrier ended) ends its watcher.
     pub(crate) fn watch_piece(
         &self,
         h: &Host,
@@ -320,7 +282,7 @@ impl Mcp {
             return Ok(());
         }
         let now = h.mono_ns();
-        // The last round is still out: nothing new to hand over yet.
+        // Previous entitlement/trust round still in flight; retry on next tick.
         if s.waiting & (wait::ENTITLE | wait::TRUST) != 0 {
             return wire::wake_at(out, now.saturating_add(POLL_NS));
         }
@@ -339,7 +301,6 @@ impl Mcp {
             .regrant(carrier, sub, grants, hidden, standing)
             || lapsed
         {
-            // Gone, or ended on the next tick in its own words: nothing is left to watch.
             s.watch = None;
             return wire::finish(out);
         }
@@ -347,8 +308,6 @@ impl Mcp {
         wire::wake_at(out, now.saturating_add(POLL_NS))
     }
 
-    /// The tick of the line carriers: what each is owed, written with EMIT. Each subscription steps on what its
-    /// watcher last read of the trust book; nothing instance-wide stands in for it.
     pub(crate) fn emit_owed(&self, h: &Host, out: &mut impl Writer) -> Result<(), Fail> {
         for (carrier, lines) in self.carriers.tick(h.mono_ns(), &self.catalogue, &|_| false) {
             wire::emit(out, carrier, &lines)?;
@@ -357,7 +316,6 @@ impl Mcp {
     }
 }
 
-/// The stream is over: its response ends and the session with it.
 fn end_stream(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(plane::tag::END, &[])?;
     wire::finish(out)

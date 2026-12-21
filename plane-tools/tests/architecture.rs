@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Migration guard: remove a baseline edge whenever its last use is removed. New core-to-dialect
-//! and dialect-to-dialect edges fail, as do stale baseline entries. Revision identities and
-//! negotiation are the registry; they must not depend on a wire implementation.
+//! Enforces dialect isolation against `architecture/legacy-edges.tsv`: new core-to-dialect,
+//! dialect-to-dialect, or stale baseline edges fail.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 const BASELINE: &str = include_str!("architecture/legacy-edges.tsv");
 
-// The pre-IR implementation is spread over these files. New revision implementations belong
-// under dialects/<revision>/; each such directory is a separate dialect for this guard.
+// Legacy wire modules tracked alongside `dialects/<revision>/` by the edge guard.
 fn dialect(module: &str) -> Option<&str> {
     if let Some(rest) = module.strip_prefix("dialects::") {
         return rest.split("::").next();
@@ -27,8 +25,7 @@ fn dialect(module: &str) -> Option<&str> {
     .find(|name| module == *name || module.starts_with(&format!("{name}::")))
 }
 
-/// Rust identifiers and punctuation, excluding comments and string/character literals. Keeping
-/// paths as tokens handles whitespace and grouped imports without matching documentation.
+/// Tokenizes Rust identifiers and punctuation, ignoring comments and string/char literals.
 fn tokens(source: &str) -> Vec<String> {
     let b = source.as_bytes();
     let mut out = Vec::new();

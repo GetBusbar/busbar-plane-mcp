@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `mcp` conformance row's `report.json` (busbar.conformance.report/1), written by
-//! `examples/mcp_report` from the official kit's own result directories. Fixtures here are shaped
-//! exactly as the pinned `@modelcontextprotocol/conformance` writes them: one directory per scenario,
-//! `server-<scenario>-<YYYY-MM-DDTHH-MM-SS-mmmZ>/checks.json`, an array of `{id, status, ...}`.
+//! Tests for `report.json` (`busbar.conformance.report/1`) generated from `@modelcontextprotocol/conformance` result directories.
 
 #[path = "../examples/mcp_report/report.rs"]
 mod report;

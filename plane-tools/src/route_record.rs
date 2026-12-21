@@ -1,49 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The record every route states (plane kind, route record): what the key is judged against,
-//! whether money moves and whether the route keeps state per caller. Every field is stated for
-//! every route; nothing is a default. Core refuses a plane whose route leaves one out, so a route
-//! cannot be declared without its admission. The 401 challenge is core's: core answers it and serves
-//! the RFC 9728 document for the route's bound resource, so a route states none (E01 phase 2). Who may call is the route's `D_ROUTE_CALLER` class; what admits a
-//! caller is core's binding of the route, never the plane's. The SDK's `route1::write_route`
-//! writes the route, this record and the class together (`describe::route_records`).
-//!
-//! This file is the same in every plane: it is the wire layout, not the plane's choices. The
-//! choices are the plane's route table.
+//! Route admission wire records; every field is stated explicitly because core rejects omitted fields.
 
 use busbar_plugin_sdk::vocab::route1::{
     RouteAdmissionRec, CALLERS_DISTINCT, CALLERS_SHARED, MONEY_NONE, MONEY_UNIT, SCOPE_NONE,
     SCOPE_WALK,
 };
 
-/// What the key is judged against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
-    /// Nothing, said outright.
     None,
-    /// The name the plane hands core's walk is judged under this kind.
     Walk(&'static str),
 }
 
-/// Whether money moves on the route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Money {
     None,
-    /// A unit: limits and money run, and a 2xx before money was admitted is this plane's fault.
+    /// Requires unit/limit admission before returning 2xx.
     Unit,
 }
 
-/// Whether the route keeps state per caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Callers {
     Shared,
-    /// Served under every chain: for the anonymous caller core keys its state by the handle the
-    /// session states (HANDLE: the session id), never by the subject every anonymous caller shares.
+    /// For anonymous callers, core keys state by session handle rather than the shared subject.
     Distinct,
 }
 
-/// One route's admission, as its plane states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Admission {
     pub scope: Scope,
@@ -52,7 +36,6 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
-    /// A principal's request that core's walk judges under `kind` and that opens a unit.
     pub(crate) const fn walk(kind: &'static str) -> Self {
         Self {
             scope: Scope::Walk(kind),
@@ -61,8 +44,6 @@ impl Admission {
         }
     }
 
-    /// Scope none and money none: a public, optional, signed or operator route, and a
-    /// principal's route that moves no money.
     pub(crate) const fn free() -> Self {
         Self {
             scope: Scope::None,
@@ -76,7 +57,6 @@ impl Admission {
         self
     }
 
-    /// The fixed record of this route's `D_ROUTE_ADMISSION` item (its tail is [`Self::walk_kind`]).
     pub(crate) const fn rec(&self, route: u32) -> RouteAdmissionRec {
         RouteAdmissionRec {
             route,
@@ -95,7 +75,6 @@ impl Admission {
         }
     }
 
-    /// The kind the walk is judged under: the `D_ROUTE_ADMISSION` tail, empty when the scope has no walk.
     pub(crate) const fn walk_kind(&self) -> &'static str {
         match self.scope {
             Scope::None => "",

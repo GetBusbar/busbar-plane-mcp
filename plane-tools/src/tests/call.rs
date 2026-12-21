@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The relayed call, pure: admission in the engine's order and words, the request the client
-//! dialect builds, and the far end's answer settled.
-
 use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::*;
@@ -11,7 +8,6 @@ use crate::ask::tests::Plain;
 use crate::catalogue::{Catalogue, ToolEntry};
 use crate::tests::everyone;
 
-/// Admits one call with no trust verdict against it (every tool serves).
 fn admit_call(
     catalogue: &Catalogue,
     id: &Value,
@@ -31,7 +27,6 @@ fn admit_call(
     )
 }
 
-/// Settles an http round's answer, correlated to the id the round's request carried.
 fn settle_call(
     admitted: &AdmittedCall,
     def: Option<&McpServerDefCfg>,
@@ -57,8 +52,6 @@ fn settle_call(
     )
 }
 
-/// One server: an approved tool whose `path` argument is mirrored in `Mcp-Param-Path`, a tool
-/// awaiting approval, a tool that must be answered as a task, and a tool that asks its caller.
 const SECTION: &str = r#"{"fs": {"url": "https://mcp.example/fs", "pin": {"mechanism": "unpinned"},
   "grants": {"roots": true},
   "tools_allow": {
@@ -85,7 +78,6 @@ fn proceed(_: &ToolEntry, _: &str) -> crate::ask::AskDecision {
     crate::ask::AskDecision::Proceed
 }
 
-/// Busbar's own exchange completed with `p`'s `inputResponses` as every round's answers.
 fn answering(p: &Value) -> impl FnMut(&ToolEntry, &str) -> crate::ask::AskDecision {
     let answers = crate::raw::Raw::of(
         &p.get("inputResponses")
@@ -137,10 +129,6 @@ fn a_call_with_no_name_is_malformed_and_logged_with_no_tool() {
     );
 }
 
-/// RED W11 (website `mcp.md:161,432`: the audit records every check, refusals included): a name
-/// past the ceiling is refused, AND the refusal is logged and audited (rejected), under a BOUNDED
-/// rendering of the name (a prefix and its byte length, which no real tool name can spell), never
-/// the name verbatim.
 #[test]
 fn an_oversized_name_refusal_is_audited_under_a_bounded_name() {
     let long = "x".repeat(MAX_TOOL_NAME_BYTES + 1);
@@ -271,8 +259,6 @@ fn the_kernels_trust_verdict_is_rendered_and_never_judged_here() {
     }
 }
 
-/// The verdict is asked only of a tool the caller is granted: an ungranted call is not found before
-/// the kernel is asked anything.
 #[test]
 fn the_verdict_is_asked_only_after_the_grants() {
     let catalogue = catalogue();
@@ -407,7 +393,6 @@ fn an_answer_binds_only_what_was_asked_and_never_a_sent_argument() {
     assert!(refusal.message.starts_with("the answer named `ok`"));
 }
 
-/// `fs_read_file` admitted with `arguments`, then judged by `judge` ([`judge_arguments`]).
 fn judged(arguments: Value, judge: &mut dyn FnMut(&ToolEntry, &str) -> Option<u64>) -> Admission {
     let p = params("fs_read_file", arguments);
     let header = |name: &str| (name == "mcp-param-path").then(|| "/a".to_string());
@@ -485,8 +470,6 @@ fn the_hosts_verdict_decides_an_argument_url() {
     );
 }
 
-/// A host that gives no verdict (it serves no `dest.judge`, or the judgement failed) refuses the
-/// value rather than admitting it unjudged; arguments naming no host never ask it.
 #[test]
 fn a_host_that_gives_no_verdict_refuses_the_argument() {
     let (r, _) = refused(judged(
@@ -512,8 +495,6 @@ fn admitted() -> AdmittedCall {
     ))
 }
 
-/// A call is admitted onto the catalogue's own entry: the tool's schemas are held once, by the
-/// catalogue, however many calls are in flight and however often a call hands its admission on.
 #[test]
 fn an_admitted_call_shares_the_catalogues_entry_and_copies_no_schema() {
     let catalogue = catalogue();
@@ -615,8 +596,6 @@ fn settle_far(far: &str) -> Settled {
     )
 }
 
-/// A result with no `resultType` gets the dialect's `complete` ahead of the upstream's own members,
-/// which follow as they came.
 #[test]
 fn a_result_is_stamped_and_dispatched() {
     let settled = settle_far(
@@ -637,7 +616,6 @@ fn a_result_is_stamped_and_dispatched() {
     assert_eq!(line.audit, Some(AuditRow::tool("fs_read_file", true)));
 }
 
-/// The far end's answer carrying `result` as the upstream wrote it.
 fn far_result(result: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":0,"result":{result}}}"#)
 }
@@ -833,9 +811,6 @@ fn an_ungranted_ask_is_refused_and_never_forwarded() {
     assert_eq!(line.outcome, "refused");
 }
 
-/// LAW 11 (U16): a granted roots ask is RELAYED to the caller, its result as it came; busbar
-/// answers none of it. RED arm: a satisfier answering from the operator's roots would settle a
-/// next round (an answer busbar wrote) instead of handing the upstream's result back.
 #[test]
 fn a_granted_roots_ask_is_relayed_to_the_caller_as_it_came() {
     let far = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list"}},"requestState":"s"}}"#;
@@ -889,9 +864,6 @@ fn http_400_keeps_the_upstreams_jsonrpc_error_diagnostic() {
     assert_eq!(line.reason, vocab::REASON_UPSTREAM_FAILED);
 }
 
-/// LAW 11 (BUSBAR-1.6.0 lines 2127-2132, the relay-only ruling at 418-422): a granted SAMPLING ask
-/// is relayed to the caller exactly as the upstream sent it. busbar runs no completion for it on any
-/// plane; the caller answers it. A pin: predev already relays on this path, and this holds it there.
 #[test]
 fn a_granted_sampling_ask_is_relayed_to_the_caller_unchanged() {
     let section = section();
@@ -912,9 +884,6 @@ fn a_granted_sampling_ask_is_relayed_to_the_caller_unchanged() {
     }
 }
 
-/// LAW 11 (finding 20): what the caller reads about an upstream's ask says what the code does — the
-/// ask is RELAYED to the caller, or not relayed under the operator's policy. It never says busbar
-/// satisfies an ask, or that an ask terminates at busbar.
 #[test]
 fn an_ask_refusal_tells_the_caller_the_ask_is_relayed_never_satisfied() {
     let ungranted = settle_far(
@@ -939,8 +908,6 @@ fn an_ask_refusal_tells_the_caller_the_ask_is_relayed_never_satisfied() {
     }
 }
 
-/// An ask mixing a granted kind with an ungranted one is refused naming the ungranted one: the
-/// most privileged kind alone does not decide a map whose lesser entries are ungranted.
 #[test]
 fn an_ask_mixing_an_ungranted_kind_is_refused() {
     let (status, body, _) = answer_of(settle_far(
@@ -1009,9 +976,6 @@ fn a_tasks_verb_is_gated_then_names_no_task_of_this_callers() {
     );
 }
 
-/// THE INVOKE REWRITE CONTRACT, as the served engine applied a `prompt: rw` hook's reply to a
-/// call's arguments: an object `content`, a JSON-string `content` that parses to an object, or a
-/// role-less entry itself; the last usable entry wins; nothing usable is not applied.
 #[test]
 fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
     let body = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fs_read","arguments":{"path":"/secret"},"_meta":{"k":"v"}}}"#;
@@ -1065,7 +1029,6 @@ fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
     );
     assert_eq!(args(busbar_plugin_sdk::json::json!({ "tools": [] })), None);
     assert_eq!(rewritten(&params(), b"not json"), None);
-    // A call that named no `arguments` gains them, and `params` is written in key order.
     let bare = Raw::of(&json!({ "name": "fs_read" }));
     let set = rewritten(
         &bare,
@@ -1078,8 +1041,6 @@ fn a_rewrite_replaces_the_arguments_by_the_invoke_contract() {
     );
 }
 
-/// THE AUDIT ROW OF BUSBAR'S OWN ASK (SEAM-L(k)): an ask of the caller is `mcp.caller_ask` applied on
-/// the tool; a task created is the call applied; a task that could not start is rejected.
 #[test]
 fn an_ask_of_the_caller_and_a_task_are_audited_in_the_engines_words() {
     let mut ask = |_: &ToolEntry, _: &str| crate::ask::AskDecision::Ask {
@@ -1116,7 +1077,6 @@ fn an_ask_of_the_caller_and_a_task_are_audited_in_the_engines_words() {
     );
 }
 
-/// The `fs` definition with the sampling grant held and `bounds` applied.
 fn sampling_def(
     bounds: impl FnOnce(&mut crate::tools_config::SamplingBoundsCfg),
 ) -> crate::tools_config::McpServerDefCfg {
@@ -1126,9 +1086,7 @@ fn sampling_def(
     def
 }
 
-/// One far-end answer asking `params` as a `sampling/createMessage`, settled under `def`.
 fn sampling_settle(def: &crate::tools_config::McpServerDefCfg, mut params: Value) -> Settled {
-    // Each bounds fixture overrides one field of a complete sampling request.
     params["maxTokens"] = json!(9);
     if params.get("messages").is_none() {
         params["messages"] = json!([]);
@@ -1154,7 +1112,6 @@ fn text_messages(n: usize, text: &str) -> Value {
         .collect::<Value>()
 }
 
-/// Refused: 403, `sampling_bound_exceeded`, the message names `key` and the limit.
 fn assert_bound_refused(settled: Settled, key: &str, limit: &str) {
     let (status, body, line) = answer_of(settled);
     assert_eq!(status, 403, "{body}");
@@ -1257,8 +1214,6 @@ fn sampling_temperature_outside_the_range_is_refused_at_the_edges_relays() {
     assert_relayed(sampling_settle(&def, json!({})));
 }
 
-/// The defaults apply when `sampling_bounds` is not written at all: 64 messages, 65536 prompt bytes,
-/// 8 stop sequences of 64 bytes, temperature 0.0..=2.0.
 #[test]
 fn sampling_bounds_default_when_the_keys_are_omitted() {
     let def = sampling_def(|_| {});
@@ -1310,8 +1265,6 @@ fn sampling_bounds_default_when_the_keys_are_omitted() {
     assert_relayed(sampling_settle(&def, json!({ "temperature": 2.0 })));
 }
 
-/// The bound is read where there is no definition too (the defaults), and a roots ask is never
-/// measured.
 #[test]
 fn sampling_bounds_measure_only_sampling_asks() {
     let roots = r#"{"jsonrpc":"2.0","id":0,"result":{"resultType":"input_required","inputRequests":{"r":{"method":"roots/list","params":{"messages":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65]}}}}}"#;
@@ -1417,7 +1370,6 @@ fn initial_input_responses_are_exempt_from_the_continuation_bound() {
     );
 }
 
-/// A tool whose operator asks its caller in TWO rounds before it runs.
 const TWO_ROUNDS: &str = r#"{"fs": {"url": "https://mcp.example/fs", "pin": {"mechanism": "unpinned"},
   "tools_allow": {
     "pay": {"schema_hash": "sha256:dd", "ask_caller": [
@@ -1426,7 +1378,6 @@ const TWO_ROUNDS: &str = r#"{"fs": {"url": "https://mcp.example/fs", "pin": {"me
     ]}
   }}}"#;
 
-/// `p` admitted with busbar's own ask decided over `seal`, as the door decides it.
 fn admit_asking(cat: &Catalogue, seal: &mut Plain, p: &Value) -> Admission {
     let mut ask = |entry: &ToolEntry, sent_digest: &str| {
         let responses = p.get("inputResponses").map(crate::raw::Raw::of);
@@ -1455,7 +1406,6 @@ fn admit_asking(cat: &Catalogue, seal: &mut Plain, p: &Value) -> Admission {
     admit_call(cat, &json!(1), Some(p), &no_header, &everyone, &mut ask)
 }
 
-/// The `requestState` an `input_required` answer carries.
 fn asked_state(a: Admission) -> String {
     let Admission::Asked(body, _) = a else {
         panic!("busbar asks its caller: {a:?}");
@@ -1467,9 +1417,6 @@ fn asked_state(a: Admission) -> String {
         .to_string()
 }
 
-/// C-M6: an exchange of two rounds goes out with BOTH rounds' answers. The caller's retry answers
-/// the round it was asked (MRTR: `inputResponses` answers the `inputRequests` of the result it
-/// retries), so the earlier round's answers ride in the sealed state, not in the caller's memory.
 #[test]
 fn a_two_round_exchange_goes_out_with_every_rounds_answers() {
     let section =
@@ -1497,9 +1444,6 @@ fn a_two_round_exchange_goes_out_with_every_rounds_answers() {
     );
 }
 
-/// C-M5: the retry of an upstream's ask relayed to the caller goes out as the first call did (the
-/// caller's arguments with busbar's own answers merged), plus the upstream's answers in the
-/// continuation. The relayed state carries busbar's own answers sealed (`a`).
 #[test]
 fn a_relayed_asks_retry_goes_out_with_busbars_own_answers_merged_again() {
     let leg: crate::ask::UpstreamLeg = busbar_plugin_sdk::json::from_value(&json!({
@@ -1568,8 +1512,6 @@ fn sampling_max_prompt_bytes_counts_every_content_part() {
     assert_relayed(sampling_settle(&def, small));
 }
 
-/// C-M5, the sealing half: the relayed state's leg carries busbar's own answers the call went out
-/// with ([`own_answers`]), and its retry goes out with the first call's arguments exactly.
 #[test]
 fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
     let cat = catalogue();
@@ -1622,11 +1564,6 @@ fn the_relayed_leg_seals_the_answers_the_first_call_went_out_with() {
     assert_eq!(own_answers(&plain), None);
 }
 
-/// RED W10 (website `mcp.md:141-144`: an unknown and an ungranted tool give "the same words"): the
-/// two answers are BYTE-IDENTICAL on the wire, status, message and `data` alike, whether the plane
-/// refuses the ungranted call itself or renders the kernel's grant denial ([`not_granted`]): a
-/// caller probing names learns only that there is nothing there for it. The per-call log keeps
-/// the two apart (`unknown_tool`, `not_granted`), where the operator reads them.
 #[test]
 fn an_unknown_and_an_ungranted_tool_are_byte_identical_on_the_wire() {
     let id = json!(7);
@@ -1662,9 +1599,6 @@ fn an_unknown_and_an_ungranted_tool_are_byte_identical_on_the_wire() {
     assert_eq!(ungranted_line.expect("logged").reason, "not_granted");
 }
 
-/// RED W7 (security.md: a redirect is a failure, never followed): a relayed call's far end that
-/// answers `302` is an upstream failure, whatever well-formed result rides it: the result is never
-/// served to the caller.
 #[test]
 fn a_302_from_the_upstream_is_a_failure_not_a_result() {
     let section = section();
@@ -1689,7 +1623,6 @@ fn a_302_from_the_upstream_is_a_failure_not_a_result() {
     assert_eq!(line.reason, vocab::REASON_UPSTREAM_FAILED, "{line:?}");
 }
 
-/// One approved tool `t` on server `s` whose input schema is `schema`.
 fn entry_with_schema(schema: &Value) -> ToolEntry {
     let section = json!({"s": {"url": "https://mcp.example/s", "pin": {"mechanism": "unpinned"},
         "tools_allow": {"t": {"schema_hash": "sha256:aa", "input_schema": schema}}}});
@@ -1699,9 +1632,6 @@ fn entry_with_schema(schema: &Value) -> ToolEntry {
     ToolEntry::clone(Catalogue::build(1, &section).tool("s_t").expect("approved"))
 }
 
-/// M1-7: an `x-mcp-header` may annotate an integer or a boolean. The body's value is rendered as
-/// the header carries it (a decimal integer, `true`/`false`), so a header that mirrors it agrees,
-/// one that does not disagrees, and a body that sets it with no header is refused.
 #[test]
 fn an_integer_or_boolean_annotated_argument_is_compared_as_the_header_renders_it() {
     let entry = entry_with_schema(&json!({"type": "object", "properties": {
@@ -1735,8 +1665,6 @@ fn an_integer_or_boolean_annotated_argument_is_compared_as_the_header_renders_it
     );
 }
 
-/// M1-8: an annotation on a nested property, reached through a chain of `properties`, is validated
-/// against the argument at that path.
 #[test]
 fn a_nested_annotated_argument_is_compared_with_its_header() {
     let entry = entry_with_schema(&json!({"type": "object", "properties": {
@@ -1754,8 +1682,6 @@ fn a_nested_annotated_argument_is_compared_with_its_header() {
     assert_eq!(custom_param_mismatch(&entry, &Raw::of(&args), &right), None);
 }
 
-/// M1-9: the relayed request mirrors every annotated argument into its `Mcp-Param-*` header, as a
-/// conforming client must, or a server that checks the mirror refuses it.
 #[test]
 fn the_relayed_request_mirrors_its_annotated_arguments() {
     let section = section();
@@ -1769,8 +1695,6 @@ fn the_relayed_request_mirrors_its_annotated_arguments() {
     );
 }
 
-/// M1-11: THE EVENT-STREAM LINE RULE, CRLF, a lone
-/// LF and a lone CR each end a line, so a body framed with bare CRs reads as the same events.
 #[test]
 fn an_answer_framed_with_bare_crs_reads_as_its_events() {
     let raw = b"event: message\rdata: {\"a\":1}\r\rdata: {\"b\":\rdata: 2}\r\r";
@@ -1782,17 +1706,12 @@ fn an_answer_framed_with_bare_crs_reads_as_its_events() {
     assert_eq!(progress_frames(&raw).len(), 1, "the progress frame is read");
 }
 
-/// M1-13: a progress notification whose JSON is split over several `data:` lines is one event,
-/// read as `last_sse_data` reads one.
 #[test]
 fn a_progress_frame_split_over_data_lines_is_one_frame() {
     let raw = b"data: {\"jsonrpc\":\"2.0\",\ndata: \"method\":\"notifications/progress\",\ndata: \"params\":{\"progressToken\":\"busbar-0\",\"progress\":1}}\n\n";
     assert_eq!(progress_frames(raw).len(), 1);
 }
 
-/// M1-14: an ask the bounds cannot read is not relayed past them. An `inputRequests` that is not
-/// an object of requests, and a request whose method is none of the asks this plane knows, are
-/// refused rather than relayed whole under the sampling grant.
 #[test]
 fn an_ask_the_sampling_bounds_cannot_read_is_refused_not_relayed() {
     let def = sampling_def(|_| {});
@@ -1831,8 +1750,6 @@ fn an_ask_the_sampling_bounds_cannot_read_is_refused_not_relayed() {
     }
 }
 
-/// M1-16: a temperature that is not a number is refused for that, never by naming a bound the
-/// operator would then adjust in vain.
 #[test]
 fn a_temperature_that_is_not_a_number_is_refused_naming_that() {
     let def = sampling_def(|_| {});
@@ -2013,11 +1930,6 @@ fn invalid_initial_upstream_answer_is_reasked_without_a_completed_tool_error() {
     assert!(result.get("isError").is_none());
 }
 
-/// THE RELAYED ANSWER IS THE CONTRACT'S ENVELOPE. `relayed` writes the caller's answer in one
-/// allocation; the bytes are the ones the earlier build made (`resultType` spliced into a
-/// `String`, then `busbar_plugin_sdk::jsonrpc::result_bytes`), over results with and without
-/// `resultType`, empty and spaced objects, non-object results, escapes, odd ids and a result the
-/// span reader declines (duplicate `result`, trailing bytes).
 #[test]
 fn a_relayed_answer_is_the_contracts_envelope_byte_for_byte() {
     fn oracle(id: &Value, value: &Value, body: &[u8]) -> Vec<u8> {
@@ -2077,9 +1989,6 @@ fn a_relayed_answer_is_the_contracts_envelope_byte_for_byte() {
     }
 }
 
-/// WASTE-PLANES W2: the schema half of the argument guard (its weight walk and every
-/// `patternProperties` compile) is built once per catalogue generation and tool, not once per
-/// call. Each call still walks its own arguments; a new generation builds once again.
 #[test]
 fn schema_plan_built_once_per_generation() {
     use crate::argguard::counts::{get, PATTERN_COMPILES, SCHEMA_WEIGHS};
@@ -2122,16 +2031,12 @@ fn schema_plan_built_once_per_generation() {
     assert_eq!(get(&PATTERN_COMPILES) - compiles, 4);
 }
 
-// ---- the progress relay (DESIGN-mcp-progress.md 4.3) ------------------------------------------
-
-/// A relay whose member was sent the token `busbar-1`.
 fn relay_sent_busbar_1() -> ProgressRelay {
     let mut relay = ProgressRelay::default();
     relay.sent(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":"busbar-1"},"name":"t"}}"#, Revision::R2026_07_28, None);
     relay
 }
 
-/// The member's message of the conformance fixture, and what the caller `tok-1` is written.
 const MEMBER_MESSAGE: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"busbar-1","progress":50,"total":100,"message":"Completed step 50 of 100"}}"#;
 const CALLER_MESSAGE: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"Completed step 50 of 100","progress":50,"progressToken":"tok-1","total":100}}"#;
 
@@ -2288,7 +2193,6 @@ fn the_bound_is_256() {
     assert_eq!(given, 256);
 }
 
-/// Three progress events and a result, in the framings a member's stream may use.
 fn stream_variants() -> Vec<Vec<u8>> {
     let p = |n: u32| {
         format!(

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The trust surface's derivations: the digest, the observation, the state, the changes
-//! queue and the views.
-
 use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
@@ -89,8 +86,6 @@ fn seen(tools: Value) -> Sighting {
     Sighting::Seen(observe(&json!({ "tools": tools })).expect("a tool list"))
 }
 
-/// The digest frames its three parts and reads the schema canonically: key order is not
-/// drift, a changed description or schema is.
 #[test]
 fn the_digest_frames_its_parts_and_reads_the_schema_canonically() {
     let a = tool_digest("read", "reads", &json!({"a": 1, "b": [true, null]}));
@@ -111,8 +106,6 @@ fn the_digest_frames_its_parts_and_reads_the_schema_canonically() {
     );
 }
 
-/// A tool list is strict about names and defaults the optional fields, which are hashed at
-/// their default.
 #[test]
 fn an_observation_is_read_strictly() {
     assert!(observe(&json!({})).is_err());
@@ -125,14 +118,11 @@ fn an_observation_is_read_strictly() {
     );
 }
 
-/// No contact yet, of the default observation type.
 fn never() -> Sighting {
     Sighting::Never
 }
 
-/// One kernel trust-state item, as `trust.state` answers it.
 fn item<'a>(name: &'a str, word: &'static str, approved: Option<&str>) -> KernelItem<'a> {
-    // The 32 digest bytes of `sha256:<64 hex>`, held for the rest of the test run.
     let bytes = |digest: &str| -> &'static [u8] {
         let hex = digest.strip_prefix("sha256:").expect("a sha256 digest");
         let bytes: Vec<u8> = (0..32)
@@ -147,8 +137,6 @@ fn item<'a>(name: &'a str, word: &'static str, approved: Option<&str>) -> Kernel
     }
 }
 
-/// The view's state, in precedence order, and the changes queue on each axis, read off the
-/// KERNEL's trust state (ARCHITECT Q3): the plane derives no verdict of its own.
 #[test]
 fn the_views_state_reads_the_kernels_trust_state_and_the_last_sighting() {
     let digest = tool_digest("read", "reads a file", &schema());
@@ -185,7 +173,6 @@ fn the_views_state_reads_the_kernels_trust_state_and_the_last_sighting() {
     assert_eq!(drift(&same, &gone).removed, vec!["read".to_string()]);
 }
 
-/// The views name every field the served engine's did, in its order.
 #[test]
 fn the_views_render_the_served_engines_fields_in_its_order() {
     let digest = tool_digest("read", "reads a file", &schema());
@@ -219,9 +206,6 @@ fn the_views_render_the_served_engines_fields_in_its_order() {
     );
 }
 
-/// THE CATALOGUE HASH the kernel's trust book records is the SHA-256 of the observed set,
-/// one `name NUL digest LF` line per capability in name order: pinned to the bytes, so a
-/// change of framing or order is a different hash.
 #[test]
 fn the_catalogue_hash_is_the_sha256_of_the_name_ordered_lines() {
     assert_eq!(
@@ -252,10 +236,6 @@ fn the_catalogue_hash_is_the_sha256_of_the_name_ordered_lines() {
     );
 }
 
-/// THE VIEWS READ THE VERDICT THE KERNEL ENFORCES. After a restart the kernel replays a
-/// durable demotion (every item `quarantined`) while the plane has sighted nothing
-/// (`Never`), and a revoked counterparty or an unapproved pin answers every item `new`
-/// beside the configured digest.
 #[test]
 fn the_views_read_the_verdict_the_kernel_enforces() {
     let digest = tool_digest("read", "reads a file", &schema());
@@ -294,7 +274,6 @@ mod reported;
 
 #[test]
 fn demoted_capability_keeps_its_approved_digest_visible() {
-    // The kernel holds a digest as 32 bytes: the view writes it as `sha256:` and 64 hex digits.
     let old = format!("sha256:{}", "ab".repeat(32));
     let registration = rooted(&old);
     let items = [item("read", "drifted", Some(&old))];
@@ -316,32 +295,21 @@ fn page_shape_validation_matches_observation_validation() {
     }
 }
 
-/// THE TREE FUNCTIONS THESE REPLACED (54c40cb's trust.rs, verbatim but for their names): the byte
-/// readers and the lazily written views answer as they did, byte for byte and in the error text.
+/// Reference tree-based trust implementation used for byte-equivalence checks.
 mod reference {
     use super::super::{Observation, Sighting, State};
-    /// One item of the kernel's trust state (`trust.state`): the kernel owns every
-    /// approval and every verdict; the plane's views read them, they derive none.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct KernelItem {
-        /// The item (the tool, as `tools_allow` names it).
         pub item: String,
-        /// Its state word: `new`, `same`, `drifted`, `quarantined` or `approved`.
         pub word: String,
-        /// The digest the kernel holds it approved at; `None` = none.
         pub approved: Option<String>,
     }
 
     impl KernelItem {
-        /// The kernel serves it: its word is `approved` or `same` and it holds an approved digest. A
-        /// digest beside any other word (`new` for a revoked counterparty or an unapproved pin) is the
-        /// configured approval the kernel is not honouring now.
         fn serves(&self) -> bool {
             self.approved.is_some() && (self.word == "approved" || self.word == "same")
         }
 
-        /// The kernel holds it demoted: `drifted`, or `quarantined` (a durable demotion it replayed
-        /// after a restart included), whatever the plane last sighted.
         fn demoted(&self) -> bool {
             self.word == "drifted" || self.word == "quarantined"
         }
@@ -353,13 +321,6 @@ mod reference {
     };
     use std::collections::BTreeMap;
 
-    /// THE OBSERVATION a `tools/list` result carries, or why it is not one. Strict about the shape: a
-    /// missing `description` is the empty string and a missing `inputSchema` is `{}`, both hashed at
-    /// their defaulted value. Publishing either default explicitly yields the same digest.
-    ///
-    /// # Errors
-    ///
-    /// The result carries no `tools` array, or an entry with no (or an empty) `name`.
     pub fn old_observe(result: &Value) -> Result<Observation, String> {
         old_validate_tools(result)?;
         let mut capabilities = BTreeMap::new();
@@ -379,7 +340,6 @@ mod reference {
         Ok(Observation { capabilities })
     }
 
-    /// Validate a tools page without computing digests which its eventual observation will compute.
     pub fn old_validate_tools(result: &Value) -> Result<(), String> {
         visit_tools(result, |_, _, _| {})
     }
@@ -423,21 +383,13 @@ mod reference {
         Ok(())
     }
 
-    /// The changes queue: what the server offers now against what the kernel holds approved.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct Drift {
-        /// Offered now, approved at nothing.
         pub added: Vec<String>,
-        /// Approved, and the kernel holds it drifted (or quarantined): the rug-pull row.
         pub changed: Vec<String>,
-        /// Approved, and no longer offered.
         pub removed: Vec<String>,
     }
 
-    /// The changes queue of `sighting` against the kernel's `items`. The verdict on a tool offered at
-    /// another digest is the kernel's word, never a comparison here, so a tool the kernel holds demoted
-    /// is `changed` with or without a successful sighting (after a restart the plane has sighted
-    /// nothing while the kernel replayed the demotion); `added` and `removed` need a sighting.
     #[must_use]
     pub fn old_drift(items: &[KernelItem], sighting: &Sighting) -> Drift {
         let Sighting::Seen(obs) = sighting else {
@@ -473,9 +425,6 @@ mod reference {
         d
     }
 
-    /// The view's state, read off the verdict the kernel enforces. Order is precedence: a failed
-    /// contact is never reported as trust; a tool the kernel holds demoted is quarantine; nothing the
-    /// kernel serves is pending; drift is quarantine.
     #[must_use]
     pub fn old_state(items: &[KernelItem], sighting: &Sighting) -> State {
         if matches!(sighting, Sighting::Failed(_)) {
@@ -495,7 +444,6 @@ mod reference {
         }
     }
 
-    /// How many tools the last successful sighting carried.
     fn observed(sighting: &Sighting) -> usize {
         match sighting {
             Sighting::Seen(o) => o.capabilities.len(),
@@ -503,7 +451,6 @@ mod reference {
         }
     }
 
-    /// Why the last contact failed, when it did.
     fn failure(sighting: &Sighting) -> Option<&str> {
         match sighting {
             Sighting::Failed(reason) => Some(reason),
@@ -511,7 +458,6 @@ mod reference {
         }
     }
 
-    /// One capability's standing status, in the trust view.
     #[derive(serde::Serialize)]
     struct CapabilityView<'a> {
         tool: &'a str,
@@ -519,9 +465,6 @@ mod reference {
         approved_digest: Option<&'a str>,
     }
 
-    /// THE TRUST VIEW of one registration (`connect` and `changes` answer it), field for field the
-    /// served engine's: its name, the derived state, the pin mechanism, the identity axis, the changes
-    /// queue, the observation's size, the failure and every capability's standing status in name order.
     #[derive(serde::Serialize)]
     struct TrustView<'a> {
         name: &'a str,
@@ -536,7 +479,6 @@ mod reference {
         capabilities: Vec<CapabilityView<'a>>,
     }
 
-    /// THE HEALTH VIEW (`health` answers it): the one bit a caller polls for, and why.
     #[derive(serde::Serialize)]
     struct HealthView<'a> {
         name: &'a str,
@@ -547,8 +489,6 @@ mod reference {
         observed_tools: usize,
     }
 
-    /// The trust view of registration `name` (`def`) under `sighting` and the kernel's trust state of
-    /// it (`items`), serialized in declaration order.
     #[must_use]
     pub fn old_trust_view(
         name: &str,
@@ -602,8 +542,6 @@ mod reference {
         json::to_string(&view).unwrap_or_default()
     }
 
-    /// The health view of registration `name` under `sighting` and the kernel's trust state of it
-    /// (`items`), serialized in declaration order.
     #[must_use]
     pub fn old_health_view(name: &str, sighting: &Sighting, items: &[KernelItem]) -> String {
         let derived = old_state(items, sighting);
@@ -655,7 +593,6 @@ fn the_byte_readers_answer_as_the_tree_readers_did() {
             super::validate_tools(&page),
             "validate {page}"
         );
-        // the same page as written bytes
         assert_eq!(
             reference::old_observe(&page),
             observe(&crate::raw::Raw::of(&page)),
@@ -664,7 +601,6 @@ fn the_byte_readers_answer_as_the_tree_readers_did() {
     }
 }
 
-/// The kernel items in the form the tree functions read them.
 fn old_items(items: &[KernelItem<'_>]) -> Vec<reference::KernelItem> {
     items
         .iter()

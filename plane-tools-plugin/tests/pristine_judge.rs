@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The official MCP conformance kit runs as its authors ship it (owner rule THIRD-PARTY-CONFORMANCE; audit
-//! finding M5): `node "$MCP_OFFICIAL_CLI" ...`, bare. No code of ours is loaded into the judge's process
-//! (`node --import`, `--require`, `NODE_OPTIONS`), and nothing wraps the judge's own `globalThis.fetch`.
-//! What the kit found is read from its own `-o` result directories, outside the judge.
+//! Verifies conformance launchers invoke the official MCP conformance CLI unmodified, with no
+//! injected Node hooks (`--import`, `--require`, `--loader`, `NODE_OPTIONS`) or `globalThis.fetch` wrapper.
 
 use std::fs;
 use std::path::Path;

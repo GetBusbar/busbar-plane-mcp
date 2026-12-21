@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE OPERATOR TRUST VERBS, PURE: what `connect`, `changes` and `health` read and write, and how a
-//! quarantined tool is hidden. The plane keeps no state of its own between requests: the kernel's trust
-//! book holds the approvals, every verdict and the last sighting, and answers `TRUST(TRUST_STATE)`; a
-//! listing fetched from a member is read by [`Pages::take`], and what the trust book is told is
-//! [`sight_catalogue`]. The `Plane` impl (`session`) drives these between its intents.
-
 use std::collections::BTreeSet;
 
 use busbar_plugin_sdk::plane::{self, tag, TrustAns, TrustItemState};
@@ -18,21 +12,15 @@ use crate::describe::id;
 use crate::tools_config::McpServerDefCfg;
 use crate::trust::{self, Items, KernelItem, Observation, Offers, Sighting};
 
-/// The JSON-RPC id of the listing an operator `connect` and a probe send a member.
 pub(crate) const LISTING_ID: u64 = 1;
 
-/// The three admin verbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verb {
-    /// Fetch the member's live tool list, tell the trust book, answer the trust view.
     Connect,
-    /// The trust view off the trust book's state; contacts nothing.
     Changes,
-    /// The smaller view: does the server serve.
     Health,
 }
 
-/// The verb an admin route id is.
 pub(crate) fn verb_of(route: u32) -> Option<Verb> {
     match route {
         id::ADMIN_CONNECT => Some(Verb::Connect),
@@ -42,7 +30,6 @@ pub(crate) fn verb_of(route: u32) -> Option<Verb> {
     }
 }
 
-/// The registered server a verb's path names: `.../tools/{name}/{verb}`.
 pub(crate) fn subject(path: &str) -> Option<&str> {
     let mut parts = path.trim_end_matches('/').rsplit('/');
     let _verb = parts.next()?;
@@ -50,7 +37,6 @@ pub(crate) fn subject(path: &str) -> Option<&str> {
     (parts.next() == Some("tools")).then_some(name)
 }
 
-/// The digest `sha256:<64 hex>` as the 32 bytes the trust book keeps.
 pub(crate) fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
     let hex = digest.strip_prefix("sha256:")?;
     if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -64,8 +50,6 @@ pub(crate) fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// The tools a trust answer's items name as sighted, in name order: an index over the answer's own
-/// bytes (the names are borrowed from it).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SightedIndex<'a>(BTreeSet<&'a str>);
 
@@ -81,25 +65,17 @@ impl Offers for SightedIndex<'_> {
     }
 }
 
-/// What the trust book answered a `TRUST_STATE` with, read in place: its items as the views read them
-/// and the tools it last saw sighted. It borrows from the answer's bytes (a call keeps them from the
-/// answer to the render).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StateRead<'a> {
-    /// The answer's own verdict on the server.
     verdict: u32,
-    /// The answer's `TR_ITEM_STATE` records.
     tail: &'a [u8],
 }
 
-/// One item record, read: the item and whether the trust book holds it sighted.
 impl<'a> StateRead<'a> {
-    /// The answer `verdict`/`tail` of [`read_state`].
     pub(crate) fn new(verdict: u32, tail: &'a [u8]) -> Self {
         StateRead { verdict, tail }
     }
 
-    /// One pass over the items: each with whether it is sighted.
     fn read(&self) -> impl Iterator<Item = (KernelItem<'a>, bool)> {
         let verdict = self.verdict;
         Records::new(self.tail).flatten().filter_map(move |item| {
@@ -145,7 +121,6 @@ impl<'a> StateRead<'a> {
         })
     }
 
-    /// The tools the trust book last saw sighted, by name.
     pub(crate) fn sighted(&self) -> SightedIndex<'a> {
         let mut names = BTreeSet::new();
         for (item, sighted) in self.read() {
@@ -156,8 +131,7 @@ impl<'a> StateRead<'a> {
         SightedIndex(names)
     }
 
-    /// The last contact: a failure the plane recorded (`failure`, from `ContactKey`) is the latest word, since a
-    /// successful contact deletes it; otherwise what the trust book remembers.
+    /// Recorded contact failure takes precedence because a later successful contact deletes it.
     pub(crate) fn sighting_after(&self, failure: Option<String>) -> Sighting<SightedIndex<'a>> {
         match failure {
             Some(reason) => Sighting::Failed(reason),
@@ -165,8 +139,7 @@ impl<'a> StateRead<'a> {
         }
     }
 
-    /// A sighted empty catalogue has a digest even though it has no current item rows.
-    /// Older hosts may return only the individual items.
+    /// A sighted empty catalogue carries a digest even with no item rows; older hosts return only item rows.
     pub(crate) fn sighting(&self) -> Sighting<SightedIndex<'a>> {
         let catalog = Records::new(self.tail)
             .flatten()
@@ -191,18 +164,13 @@ impl<'a> Items<'a> for StateRead<'a> {
     }
 }
 
-/// How long a failed contact is remembered: the plane holds no state, so a failure is a shared record, and a
-/// later successful contact deletes it.
 pub(crate) const CONTACT_TTL_S: u64 = 7 * 24 * 3600;
 
-/// The most of a failure's reason the record keeps.
 const CONTACT_REASON_MAX: usize = 2_048;
 
-/// The record (`contact/<name>`) that holds the last failed contact with server `name`, written where it is used.
 pub(crate) struct ContactKey<'a>(pub &'a str);
 
 impl ContactKey<'_> {
-    /// Whether `key` (a record key as read back) is exactly this server's key.
     pub(crate) fn names(&self, key: &[u8]) -> bool {
         key.strip_prefix(b"contact/") == Some(self.0.as_bytes())
     }
@@ -214,7 +182,6 @@ impl std::fmt::Display for ContactKey<'_> {
     }
 }
 
-/// The record's value for a failure: its reason, bounded.
 pub(crate) fn contact_value(reason: &str) -> &[u8] {
     let mut end = reason.len().min(CONTACT_REASON_MAX);
     while !reason.is_char_boundary(end) {
@@ -223,14 +190,12 @@ pub(crate) fn contact_value(reason: &str) -> &[u8] {
     &reason.as_bytes()[..end]
 }
 
-/// The reason a record's value holds, `None` for an empty or unreadable one.
 pub(crate) fn contact_failure(value: &[u8]) -> Option<&str> {
     std::str::from_utf8(value)
         .ok()
         .filter(|reason| !reason.is_empty())
 }
 
-/// The failed contact among the records core answered a LOOKUP with: the hit at server `name`'s record.
 pub(crate) fn read_contact<'a>(bytes: &'a [u8], name: &str) -> Option<&'a str> {
     let key = ContactKey(name);
     for rec in Records::new(bytes).flatten() {
@@ -253,8 +218,6 @@ pub(crate) fn read_contact<'a>(bytes: &'a [u8], name: &str) -> Option<&'a str> {
     None
 }
 
-/// The `TRUST_ANS` for `check` among the records core answered with: its verdict on the server and its
-/// item records (read in place by [`StateRead`]).
 pub(crate) fn read_state(bytes: &[u8], check: u32) -> Option<(u32, &[u8])> {
     for rec in Records::new(bytes).flatten() {
         if rec.tag != tag::TRUST_ANS {
@@ -270,8 +233,7 @@ pub(crate) fn read_state(bytes: &[u8], check: u32) -> Option<(u32, &[u8])> {
     None
 }
 
-/// The whole listing's hash a sighting tells the trust book; `None` unless every tool's digest is
-/// `sha256:` and 64 hex digits (such a listing is not sighted).
+/// Returns `None` if any tool digest is malformed so partial/invalid observations are never sighted.
 pub(crate) fn sight_catalogue(observation: &Observation) -> Option<[u8; 32]> {
     if observation
         .capabilities
@@ -283,8 +245,6 @@ pub(crate) fn sight_catalogue(observation: &Observation) -> Option<[u8; 32]> {
     Some(trust::catalogue_digest(observation))
 }
 
-/// Each tool's name and 32-byte digest, in name order (a digest that is not one is left out: see
-/// [`sight_catalogue`]).
 pub(crate) fn sight_items(observation: &Observation) -> impl Iterator<Item = (&str, [u8; 32])> {
     observation
         .capabilities
@@ -292,7 +252,6 @@ pub(crate) fn sight_items(observation: &Observation) -> impl Iterator<Item = (&s
         .filter_map(|(name, digest)| Some((name.as_str(), digest_bytes(digest)?)))
 }
 
-/// The body a verb answers with.
 pub(crate) fn view<'k, O: Offers>(
     verb: Verb,
     name: &str,
@@ -306,71 +265,54 @@ pub(crate) fn view<'k, O: Offers>(
     }
 }
 
-/// Whether the trust book's verdict on a tool hides it from a listing: a tool quarantined, or offered at
-/// another digest than approved, is not shown (its call is refused the same way, `TRUST_SERVES`).
+/// Quarantined or drifted tools are hidden from listings to match `TRUST_SERVES` refusals.
 pub(crate) fn hides(verdict: u64) -> bool {
     verdict == u64::from(plane::DISTRUST_QUARANTINED)
         || verdict == u64::from(plane::DISTRUST_CHANGED)
 }
 
-/// The most pages one listing reads before it gives up: a member that keeps naming a `nextCursor` past
-/// this is not sighted at all, never as a partial catalogue.
+/// Listings exceeding this page count fail rather than sighting a partial catalogue.
 pub(crate) const MAX_LISTING_PAGES: u32 = 16;
 
-/// The most tools one listing gathers across its pages.
 pub(crate) const MAX_LISTED_TOOLS: usize = 4_096;
 
-/// What one page of a listing comes to.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Page {
-    /// The member named a next page: ask for it with the cursor [`Pages::cursor`] holds.
     More,
-    /// The listing is whole (every page read), or it failed: the sighting.
     Done(Sighting),
 }
 
-/// A listing read page by page: the tools every page so far named, and how many pages that was.
 #[derive(Debug, Default)]
 pub(crate) struct Pages {
-    /// The names and digests of accepted pages. Schemas are released after each page.
     observation: Observation,
-    /// The cumulative wire bytes of the tools arrays accepted so far.
     listed_bytes: usize,
     pages: u32,
-    /// The cursor the last page named, written again in place for each page.
     cursor: String,
 }
 
 impl Pages {
-    /// How many pages have been read.
     pub(crate) fn read(&self) -> u32 {
         self.pages
     }
 
-    /// The cursor the last page named ([`Page::More`]).
     #[cfg(test)]
     pub(crate) fn cursor(&self) -> &str {
         &self.cursor
     }
 
-    /// The cursor, taken to ask the next page with while the call is borrowed; handed back after.
     pub(crate) fn take_cursor(&mut self) -> String {
         std::mem::take(&mut self.cursor)
     }
 
-    /// The cursor [`Pages::take_cursor`] took, its buffer the listing's again.
     pub(crate) fn give_back_cursor(&mut self, cursor: String) {
         self.cursor = cursor;
     }
 
-    /// The numeric ID for the next stateless HTTP page (the first is [`LISTING_ID`]).
     pub(crate) fn next_id(&self) -> u64 {
         LISTING_ID + u64::from(self.pages)
     }
 
-    /// THE NEXT PAGE's answer (`sent_id` the id it was asked under): its tools are gathered and either the next
-    /// page is asked for or the whole listing is the sighting. A non-2xx status or an answer that is
-    /// not a tool list fails the listing without exposing the member's diagnostic text.
+    /// Consumes one `tools/list` page; refuses redirects and invalid responses without leaking upstream text.
     pub(crate) fn take(
         &mut self,
         status: u32,
@@ -444,7 +386,6 @@ impl Pages {
                         "the tool list is paginated past {MAX_LISTING_PAGES} pages; busbar reads at most that many, and a part of a catalogue is not the catalogue"
                     )))
                 } else {
-                    // The cursor the next page is asked with: kept by the listing until it is sent.
                     self.cursor.clear();
                     self.cursor.push_str(&cursor);
                     Page::More

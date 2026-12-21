@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The operator trust verbs (`connect`, `changes`, `health`), the sighting a listing becomes, the kernel's
-//! trust state read back, and the hiding of quarantined tools: the old door's wanted behaviour, stated over
-//! the pure functions the `Plane` impl drives.
-
 use busbar_plugin_sdk::json::JsonValueTrait as _;
 use busbar_plugin_sdk::json::{json, Value};
 use busbar_plugin_sdk::plane::{self, tag, TrustAns, TrustItemState};
@@ -28,8 +24,6 @@ fn def() -> crate::tools_config::McpServerDefCfg {
 
 type StateItem<'a> = (&'a str, u32, Option<[u8; 32]>, Option<[u8; 32]>);
 
-/// One TRUST_ANS record for TRUST_STATE: its items as core writes them.
-/// The trust answer for `check` read in place, as the session reads it.
 fn read_state(bytes: &[u8], check: u32) -> Option<StateRead<'_>> {
     crate::admin::read_state(bytes, check).map(|(verdict, tail)| StateRead::new(verdict, tail))
 }
@@ -325,7 +319,6 @@ fn only_a_quarantined_or_changed_verdict_hides_a_tool() {
     }
 }
 
-/// A LOOKUP answer holding `value` at `key`, as core writes a hit.
 fn contact_hit(key: &str, value: &[u8]) -> Vec<u8> {
     let mut tail = key.as_bytes().to_vec();
     tail.extend_from_slice(value);
@@ -360,7 +353,6 @@ fn a_failed_contact_is_the_plane_s_own_record_and_the_latest_word() {
     );
     assert_eq!(read_contact(&[], "fs"), None);
 
-    // The trust book saw the server once; the failure since is the latest word.
     let bytes = state_answer(
         plane::DISTRUST_NONE,
         &[(
@@ -400,10 +392,6 @@ fn a_failure_record_is_bounded_on_a_character_boundary() {
     assert_eq!(contact_value(&long), prefix.as_bytes());
 }
 
-/// A PAGINATED LISTING IS READ WHOLE: each page's tools are gathered and the next page is asked for with the
-/// member's own cursor, under the next id; the sighting is the whole list, never its first page. A page that is
-/// not a tool list fails the listing in the single page's words, and a member that keeps paging past the bound
-/// is not sighted at all.
 #[test]
 fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
     use crate::admin::{Page, Pages, LISTING_ID, MAX_LISTING_PAGES};
@@ -451,7 +439,6 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
         vec!["a", "b", "c"]
     );
 
-    // A tool named on two pages is the same repeat a single page refuses.
     let mut pages = Pages::default();
     pages.take(
         200,
@@ -469,7 +456,6 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
     };
     assert!(reason.contains("repeats"));
 
-    // A later page that errs, or answers under another id, fails the whole listing.
     let mut pages = Pages::default();
     pages.take(
         200,
@@ -494,7 +480,6 @@ fn a_paginated_listing_is_read_page_by_page_and_sighted_whole() {
         Page::Done(Sighting::Failed(_))
     ));
 
-    // Past the bound: not sighted, never a part of the catalogue taken for all of it.
     let mut pages = Pages::default();
     let mut last = Page::More;
     for n in 1..=u64::from(MAX_LISTING_PAGES) {

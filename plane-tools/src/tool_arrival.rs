@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! WHAT ONE ARRIVAL IS, decided once and purely: the body as JSON (parsed once, by the door, which
-//! reads that one document on after) and a reader over its head fields in; a [`Disposition`] out.
-//! The door's `arrive` states the disposition in the plane ABI's words; this module is the
-//! disposition itself, so it is tested without a door.
-//!
-//! The order is the served engine's:
-//!
-//! 1. The body must be JSON (`-32700`) and one JSON-RPC message (`-32600`, the contract's reader).
-//! 2. A NOTIFICATION is acknowledged and never answered.
-//! 3. The stateless revision's envelope checks ([`crate::checks`]).
-//! 4. A method this dispatch does not carry is `404` + `-32601`. A method only an upstream may send
-//!    is one a caller may not, so it reads the same.
 use std::borrow::Cow;
 
 use crate::checks::{check_request, member, text_member, STATUS};
@@ -24,29 +12,20 @@ use crate::raw::Raw;
 use crate::revision::Revision;
 use crate::tool_ops::{self as ops, RpcMethodRow, Sender};
 
-/// The message a body that is not JSON is refused with.
 pub const NOT_JSON: &str = "Request body is not valid JSON.";
 
-/// The status an unimplemented method is answered with.
 pub const STATUS_NOT_FOUND: u32 = 404;
 
-/// A refusal decided at arrival: its status, the id it echoes, and its code, sentence and data.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct Refusal {
-    /// The status.
     pub status: u32,
-    /// The request id the body echoes, as written; `None` = `null`.
     pub id: Option<Raw>,
-    /// The JSON-RPC error code.
     pub code: i64,
-    /// The sentence.
     pub message: Cow<'static, str>,
-    /// The `data` member, as written, where it carries one.
     pub data: Option<Raw>,
 }
 
 impl Refusal {
-    /// The refusal as the wire carries it: the one JSON-RPC error envelope.
     #[must_use]
     pub fn body(&self) -> Vec<u8> {
         busbar_plugin_sdk::jsonrpc::error_bytes(
@@ -58,45 +37,33 @@ impl Refusal {
     }
 }
 
-/// What one arrival is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disposition {
-    /// A request this dispatch carries.
     Request {
-        /// Its row in the vocabulary.
+        // Known MCP method row and wire request id.
         row: &'static RpcMethodRow,
-        /// The request id, as written.
         id: Raw,
     },
-    /// A notification: acknowledged, never answered.
     Notice {
-        /// Whether its method announces the caller's roots moved ([`crate::roots::announces`]).
+        // True for `notifications/roots/list_changed`.
         announces_roots: bool,
     },
-    /// Refused at arrival.
     Refused(Refusal),
 }
 
-/// What a JSON-RPC message IS once its envelope has been read: a request (its `id` a JSON string or
-/// number, as written, never `null` and never absent) or a notification (no `id`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Envelope<'a> {
-    /// A request: its id, as written, and its method.
     Request {
-        /// The request's `id`, echoed verbatim on its answer.
+        // Wire JSON-RPC id and method name.
         id: Raw,
-        /// The `method` member.
         method: Cow<'a, str>,
     },
-    /// A notification: acknowledged with no body.
     Notification {
-        /// The `method` member.
+        // Notification method name (no id).
         method: Cow<'a, str>,
     },
 }
 
-/// The refusal of a message that is not an envelope this reader honours, echoing `id` when one could
-/// be established.
 fn invalid(message: &'static str, id: Option<Raw>) -> Refusal {
     Refusal {
         status: STATUS,
@@ -107,14 +74,11 @@ fn invalid(message: &'static str, id: Option<Raw>) -> Refusal {
     }
 }
 
-/// Whether the bytes of a value are an id a response can be correlated by: a string or a number.
 fn legible_id(id: &[u8]) -> bool {
     matches!(id.first(), Some(b'"' | b'-' | b'0'..=b'9'))
 }
 
-/// The id an error answering the request `body` (as it arrived) echoes, JSON-RPC 2.0 section 5: the
-/// `id` of a single message object when it is a string or a number, as written. `None` (the error's
-/// id is null) for a body that is not JSON, a batch, a notification, or a null or illegible id.
+/// JSON-RPC 2.0 section 5 error `id`: string or number from a single message object, else `None` (`null`).
 pub fn echoed_id(body: &[u8]) -> Option<Raw> {
     let body = crate::codec::wire_json::raw_of(body)?;
     let body = body.as_bytes();
@@ -126,8 +90,7 @@ pub fn echoed_id(body: &[u8]) -> Option<Raw> {
         .map(Raw::from_written)
 }
 
-/// Validate the wire shape of a methodless HTTP session message. The shared correlated response
-/// readers accept looser payloads for interoperability and require an outstanding request ID.
+/// Validates a methodless HTTP session response; stricter than the shared correlated response readers.
 pub(crate) fn response(body: &Raw, revision: Revision) -> Result<(), Refusal> {
     let body = body.as_bytes();
     let id = member(body, "id");
@@ -176,9 +139,6 @@ pub(crate) fn response(body: &Raw, revision: Revision) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// The shared MCP request envelope, including the shape of present parameters. Session and
-/// line housekeeping use this before changing state, just as the stateless dispatch does. `body` is
-/// the message as the facade writes it; it is read in place, never as a tree.
 pub fn request(body: &Raw) -> Result<Envelope<'_>, Refusal> {
     let body = body.as_bytes();
     if body.first() != Some(&b'{') {
@@ -264,8 +224,6 @@ pub fn request(body: &Raw) -> Result<Envelope<'_>, Refusal> {
     Ok(envelope)
 }
 
-/// DECIDE ONE ARRIVAL. `body` is the message as the facade writes it (`None` = not JSON); `field`
-/// reads a request head field by its lower-case name.
 pub fn decide<'a>(body: Option<&Raw>, field: impl Fn(&str) -> Option<&'a str>) -> Disposition {
     let Some(body) = body else {
         return Disposition::Refused(Refusal {

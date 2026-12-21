@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The allocation guard of the request path's body read: a POSTed `tools/call` is validated once and
-//! written once, with no document tree built and written again.
-//!
-//! Counts allocations via `stats_alloc` (`#![forbid(unsafe_code)]`, R131) on the main thread
-//! (`harness = false`) so no test-harness thread allocates concurrently inside the measured window.
+//! Allocation budget test for single-pass POST body canonicalization.
+//! Uses `harness = false` so no test-harness threads allocate concurrently inside the measured window.
 
 #![forbid(unsafe_code)]
 
@@ -25,12 +22,10 @@ fn allocations(f: impl FnOnce()) -> usize {
 
 const TOOLS_CALL: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello \u00e9","n":1.0,"list":[1,2,3],"nested":{"a":true,"b":null}}}}"#;
 
-/// The per-request read of a `tools/call` (no session): the allocations of reading it once and writing
-/// it once. BEFORE (a tree built, then written for the arrival and again for the message): see the log.
 const BUDGET: usize = 4;
 
 fn a_tools_call_body_is_read_once_and_written_once() {
-    // A first read settles any lazily built state.
+    // Warm up lazy initialization before counting.
     let _ = busbar_plane_tools::read_post(TOOLS_CALL, None, None);
     let mut read = None;
     let count = allocations(|| read = Some(busbar_plane_tools::read_post(TOOLS_CALL, None, None)));

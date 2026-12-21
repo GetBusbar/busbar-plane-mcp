@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! MCP Apps through the plane: the session-scoped `ui://` URIs a listing publishes, the mapping record that
-//! carries them to a read, the read relayed to the member, and the reply references rewritten. The Apps
-//! gateway is off unless a member's `apps.enabled` is set and the caller declared the extension; the old
-//! door's wanted behaviour, over the pure functions the `Plane` impl drives.
-
 use busbar_plugin_sdk::json::{json, Value};
 use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
@@ -242,8 +237,6 @@ fn two_public_tools_sharing_a_resource_get_independent_current_mappings() {
         })
     })
     .unwrap();
-    // Compare the bounded, per-row path used by the plane with the document rewrite.
-    // This checks the actual projection bytes and the mappings published beside them.
     for caller in [
         scope,
         Scope {
@@ -495,7 +488,6 @@ fn the_member_s_html_is_judged_and_answered_under_the_published_uri() {
     }
 }
 
-/// The member receives the read's own request id. The released response echoes the caller's id.
 #[test]
 fn a_ui_resource_read_checks_the_upstream_id_and_answers_under_the_callers_id() {
     let cfg = enabled_cfg();
@@ -545,9 +537,6 @@ fn a_ui_resource_read_checks_the_upstream_id_and_answers_under_the_callers_id() 
     );
 }
 
-/// AN APPROVED `ui://` RESOURCE IS SERVED AND AN UNAPPROVED ONE IS REFUSED: the same member answer is served
-/// under the published URI while the operator's policy approves the resource, and refused once the policy does
-/// not (no resource approved, or only another one), so a member cannot serve a UI the operator never approved.
 #[test]
 fn an_approved_ui_resource_is_served_and_an_unapproved_one_is_refused() {
     let approved = enabled_cfg();
@@ -599,9 +588,7 @@ fn an_approved_ui_resource_is_served_and_an_unapproved_one_is_refused() {
     );
 }
 
-/// THE TREE FUNCTIONS THESE REPLACED (54c40cb, verbatim but for their names): the byte functions are
-/// compared with them over bodies written as an upstream may write them (whitespace, key order,
-/// escapes, repeated keys), as bytes and error text.
+/// Tree-based reference rewriters used to cross-check the byte-level rewriters.
 mod reference {
     use crate::apps::{self, AppsCfg};
     use crate::apps_flow::{mapping_for, Listed, Rewritten, Scope};
@@ -612,9 +599,6 @@ mod reference {
             .map(|ui| crate::codec::wire_json::parse(ui.as_bytes()).expect("a document")))
     }
 
-    /// A `tools/list` answer with each Apps tool's `_meta.ui` stated for this caller: its `resourceUri` published
-    /// (and a mapping made) when the member is enabled and the caller declared the extension, the UI metadata
-    /// stripped when it did not. A tool of a member that is not enabled is left as it is.
     pub(crate) fn old_project_list<'x>(
         body: &[u8],
         scope: Scope<'_>,
@@ -671,9 +655,6 @@ mod reference {
         })
     }
 
-    /// Rewrite only the protocol-defined resource references of a `tools/call` answer (`_meta.ui.resourceUri`, a
-    /// `resource_link` and an embedded `resource`), never text, HTML or arbitrary tool data. With the extension
-    /// off the references are removed; with it on each must be a resource the operator approved for the member.
     pub(crate) fn old_rewrite_reply(
         body: &[u8],
         server: &str,

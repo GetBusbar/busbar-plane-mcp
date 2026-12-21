@@ -1,10 +1,5 @@
-//! Tests for `ops.rs`. Lifted out of the implementation file so its line count measures
-//! implementation and nothing else; still a direct child module, so `use super::*` reaches
-//! the private items it always did.
-
 use super::{method_row_for, Sender, METHODS, OP_CLASSES};
 
-/// Every method maps to a class the plane declares.
 #[test]
 fn every_method_names_a_declared_class() {
     for row in METHODS {
@@ -17,7 +12,6 @@ fn every_method_names_a_declared_class() {
     }
 }
 
-/// No method name is listed twice, so a lookup has one answer.
 #[test]
 fn no_method_name_is_repeated() {
     for (i, row) in METHODS.iter().enumerate() {
@@ -29,7 +23,6 @@ fn no_method_name_is_repeated() {
     }
 }
 
-/// No class is produced by two different methods.
 #[test]
 fn no_class_is_produced_twice() {
     for (i, row) in METHODS.iter().enumerate() {
@@ -41,7 +34,6 @@ fn no_class_is_produced_twice() {
     }
 }
 
-/// The lookup is total over the table and answers nothing else.
 #[test]
 fn the_lookup_answers_the_table_and_nothing_else() {
     for row in METHODS {
@@ -51,7 +43,6 @@ fn the_lookup_answers_the_table_and_nothing_else() {
     assert_eq!(method_row_for(""), None);
 }
 
-/// Every method the codec's own dispatch table names is one this plane carries.
 #[test]
 fn every_dispatched_method_is_carried() {
     let mut seen = 0usize;
@@ -70,7 +61,6 @@ fn every_dispatched_method_is_carried() {
     );
 }
 
-/// The three an upstream sends back are the three the plane calls provider-initiated.
 #[test]
 fn the_provider_methods_are_the_three() {
     let provider: Vec<&str> = METHODS

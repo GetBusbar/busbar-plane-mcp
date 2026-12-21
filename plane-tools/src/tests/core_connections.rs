@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! ARCH-X02, the plane half of CONNECT-URL: core owns a caller's upstream connection. Core mints the consent
-//! address (`RF_CONNECT_URL`, after a REFUSAL `R_CONNECT_REQUIRED`) and serves it at its own `/auth/connect`, so
-//! the plane states no `CONNECT`. The audience is core's
-//! word too (CC-53): a current-shape block that still states `canonical_uri` is settled into core's
-//! `routes.<id>.audience`, never left in the plane's bag for core to read by the plane's own word.
-
 use busbar_plugin_sdk::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use crate::migrate::settle;
 
 const AUDIENCE: &str = "https://gateway.example.com/mcp";
 
-/// The normalized config a settled bag is written back as.
 fn written(bag: &[u8]) -> Value {
     let settled =
         settle(bag).unwrap_or_else(|e| panic!("{}: {}", String::from_utf8_lossy(bag), e.text()));
@@ -23,9 +16,6 @@ fn written(bag: &[u8]) -> Value {
     json::parse(&config).expect("the normalized config is JSON")
 }
 
-/// CC-53: a current-shape (`format` 2) block stating `canonical_uri`, beside the bag or inside its `resource`
-/// block, is written back with the audience on every route a caller's credential is presented on, as core's
-/// `routes.<id>.audience`, and nowhere else.
 #[test]
 fn settle_writes_a_current_shape_canonical_uri_under_routes_as_the_audience() {
     let beside = format!(
@@ -72,8 +62,6 @@ fn settle_writes_a_current_shape_canonical_uri_under_routes_as_the_audience() {
     }
 }
 
-/// An audience written twice and differently (a route's own and `canonical_uri`) is refused by name, never
-/// guessed between.
 #[test]
 fn settle_refuses_a_canonical_uri_that_differs_from_a_route_audience() {
     let bag = format!(

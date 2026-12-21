@@ -101,8 +101,6 @@ fn an_unknown_request_is_answered_and_a_notification_or_response_is_passed_over(
     }
 }
 
-/// A STDIO CHILD'S granted `sampling/createMessage` ask is judged against the same `sampling_bounds` as the http
-/// path: over the cap is a named refusal written back as `-32001`; at the cap it requires the original owner.
 #[test]
 fn a_stdio_childs_sampling_ask_over_the_cap_is_refused_by_name() {
     let mut def = def(r#"{"sampling": true}"#);
@@ -125,10 +123,6 @@ fn a_stdio_childs_sampling_ask_over_the_cap_is_refused_by_name() {
         .is_some_and(|m| m.contains("tools.kid.sampling_bounds.max_messages")));
 }
 
-/// With no call outstanding the plane's fallback is what core writes to the child (C-MCP-CHANNEL (c)): a granted
-/// ask has no caller to go to (`ask_unattributed`, never put to another caller), `ping` is still answered, an
-/// ungranted ask and an unknown request are answered as when a call is outstanding, and what is not a request
-/// has no fallback (core drops it and counts).
 #[test]
 fn the_fallback_for_a_child_with_no_call_outstanding() {
     let def = def(r#"{"sampling": true}"#);
@@ -172,7 +166,6 @@ fn the_fallback_for_a_child_with_no_call_outstanding() {
         None
     )
     .is_empty());
-    // A member the plane has no registration for grants nothing.
     let none = reply(&unowned(
         &crate::raw::Raw::of(&sampling(json!(1), 1)),
         "gone",
@@ -181,7 +174,6 @@ fn the_fallback_for_a_child_with_no_call_outstanding() {
     assert_eq!(none["error"]["data"]["reason"], json!("ask_ungranted"));
 }
 
-/// The fallback is at most 4,096 bytes (IF 8.6 DemuxRec); a larger one is no fallback.
 #[test]
 fn a_fallback_over_the_bound_is_no_fallback() {
     let def = def("{}");

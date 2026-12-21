@@ -31,18 +31,16 @@ pub fn write_result(
     }
 }
 
-/// The grant is determined by the method even when the accompanying payload is malformed.
+/// Grant is determined by method even when the payload is malformed.
 pub(crate) fn ask_kind(method: Option<&str>) -> AskKind {
     r2026_07_28::ask_kind(method)
 }
 
-/// Inspect the completion marker before deciding whether a retained, normalized ask is needed.
 pub(crate) fn is_input_required(body: &[u8]) -> bool {
     Json::read(body).is_ok_and(r2026_07_28::input_required)
 }
 
-/// Classify the live upstream result through IR facts. A malformed input-required result still
-/// is classified by its method; unknown or absent methods require the strongest grant.
+/// Malformed input-required results still classify by method; unknown/absent methods require the strongest grant.
 pub(crate) fn input_required_kind(body: &[u8]) -> Option<AskKind> {
     r2026_07_28::input_required_kind(body)
 }
@@ -52,7 +50,7 @@ pub(crate) fn validate_complete(revision: Revision, body: &[u8]) -> Result<(), E
     check_complete(revision, body, true)
 }
 
-/// An older member can attach open fields that acquire a schema in later revisions.
+/// Older members can attach open fields that acquire a schema in later revisions.
 pub(crate) fn validate_member_complete(revision: Revision, body: &[u8]) -> Result<(), Error> {
     check_complete(revision, body, false)
 }
@@ -100,7 +98,6 @@ pub fn read_request(revision: Revision, body: &[u8]) -> Result<crate::ir::Reques
     }
 }
 
-/// Check whether the operation can be relayed verbatim to the destination.
 pub(crate) fn check_operation(
     revision: Revision,
     operation: &crate::ir::Operation<'_>,
@@ -123,7 +120,6 @@ pub fn write_request(
     render_request(revision, request, request.id.map(|id| id.json()), id, out)
 }
 
-/// Write a request's operation facts in the destination revision under an explicit JSON-RPC `id`.
 pub(crate) fn write_request_id(
     revision: Revision,
     request: &crate::ir::Request<'_>,
@@ -133,8 +129,6 @@ pub(crate) fn write_request_id(
     render_request(revision, request, Some(id), None, out)
 }
 
-/// Write a locally originated JSON-RPC message. The facade supplies the correlation value
-/// as already-written JSON, including the historical byte contract for caller-supplied ids.
 pub(crate) fn originate(
     revision: Revision,
     id: Option<Json<'_>>,
@@ -154,7 +148,6 @@ pub(crate) fn originate(
     render_request(revision, &request, id, None, out)
 }
 
-/// Build the opening request for an HTTP or stdio session.
 pub(crate) fn initialize(
     revision: Revision,
     id: &[u8],
@@ -185,7 +178,6 @@ pub(crate) fn initialize(
     Ok(bytes)
 }
 
-/// Acknowledge the negotiated session.
 pub(crate) fn initialized(revision: Revision) -> Result<Vec<u8>, Error> {
     use crate::ir::{Empty, Notification, Operation};
     let mut bytes = Vec::new();
