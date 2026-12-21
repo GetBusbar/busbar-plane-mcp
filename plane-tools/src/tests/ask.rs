@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
+//! Busbar's own ask: the decision in the engine's order, over a seal the test holds.
+
 use std::collections::BTreeSet;
 
 use crate::raw::Raw;
@@ -18,6 +20,8 @@ fn relay_state(
     relay_state_for(bind, args_digest, &leg, None, DEFAULT_TTL_SECS, seal)
 }
 
+/// A seal that writes the state as JSON behind a marker and spends each nonce once (the ask
+/// tests' own stand-in for the host's, shared with the call tests).
 #[derive(Default)]
 pub(crate) struct Plain {
     spent: BTreeSet<String>,
@@ -34,6 +38,7 @@ impl Seal for Plain {
         ))
     }
     fn open(&mut self, blob: &str) -> Result<AskState, Rejected> {
+        // As the record seal: a state it does not hold is one refusal (unknown, spent or expired).
         let body = blob.strip_prefix(MARK).ok_or(Rejected::AlreadySpent)?;
         busbar_plugin_sdk::json::parse_str(body).map_err(|_| Rejected::AlreadySpent)
     }
@@ -334,6 +339,9 @@ fn the_digest_is_the_serialisations() {
     );
 }
 
+/// THE OPERATOR-AUTHORED ASK (choke point H): the `params` a caller is shown are exactly the bytes
+/// the operator wrote, deserialised from configuration and carried verbatim into the
+/// `input_required` result; nothing else can make a [`CallerAsk`].
 #[test]
 fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
     let params = json!({
@@ -367,6 +375,10 @@ fn the_asks_params_are_the_operators_bytes_and_nothing_else() {
     assert_eq!(body["result"]["inputRequests"]["confirm"]["params"], params);
 }
 
+/// LAW 11 (U16): AN UPSTREAM'S ASK IS RELAYED under busbar's one sealed state, which pins the member
+/// and nests the upstream's own. Its retry, on a tool with or without rounds of busbar's own, is
+/// the relayed retry, spent once; the state presented by another principal, on another call, or
+/// forged is refused.
 #[test]
 fn a_relayed_asks_retry_is_pinned_spent_once_and_bound_to_its_caller() {
     let mut seal = Plain::default();
@@ -429,6 +441,7 @@ fn a_relayed_asks_retry_is_pinned_spent_once_and_bound_to_its_caller() {
     ));
 }
 
+/// The relayed result is the upstream's, `inputRequests` verbatim; only its state is busbar's.
 #[test]
 fn the_relayed_result_keeps_the_upstreams_requests_verbatim() {
     let upstream = json!({
@@ -444,6 +457,7 @@ fn the_relayed_result_keeps_the_upstreams_requests_verbatim() {
     assert_eq!(body["result"]["requestState"], json!("ours"));
 }
 
+/// A stdio child's two requests, relayed: the keys the caller was handed, the child's own ids.
 fn child_leg() -> UpstreamLeg {
     UpstreamLeg {
         member: "fs".into(),
@@ -495,6 +509,10 @@ fn historical_native_child_state_requires_its_original_owner_and_stays_unspent()
     }
 }
 
+/// THE LAST ROUND'S ANSWER (BUSBAR-1.6.0 spec lines 379-390, the ask's gate; ask.rs's promise that a
+/// caller cannot strip the operator's confirmation gate): the state minted for the final round,
+/// re-sent with no `inputResponses` (or an empty map), is refused as unanswered and does not
+/// proceed; the same state with its answer proceeds once.
 #[test]
 fn the_final_rounds_state_re_sent_without_answers_does_not_proceed() {
     for answers in [None, Some(Raw::of(&json!({})))] {
@@ -549,6 +567,8 @@ fn the_final_rounds_state_re_sent_without_answers_does_not_proceed() {
 #[path = "reported_asks.rs"]
 mod reported;
 
+/// The streamed, chunked digest hashes exactly the serialisation `to_vec` builds, at every size
+/// around the chunk boundaries and with escapes, nesting and exact numbers.
 #[test]
 fn the_streamed_digest_is_the_digest_of_the_whole_serialisation() {
     let mut values = vec![
@@ -571,9 +591,12 @@ fn the_streamed_digest_is_the_digest_of_the_whole_serialisation() {
     }
 }
 
+/// The state as minted (borrowed members) is written as the stored record is: read back as an
+/// `AskState` and written again, it is the same bytes, with the upstream's leg and the answers in.
 #[test]
 fn a_minted_state_is_the_stored_records_bytes() {
     let mut seal = Plain::default();
+    // An HTTP member's leg: a native child leg is never minted (7ad5c472).
     let leg = UpstreamLeg {
         member: "fs".into(),
         state: Some(Raw::of(&json!("upstream-state"))),

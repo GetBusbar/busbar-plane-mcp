@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! SEP-2663 task state machine and predicated commit tests over an in-memory record store.
+//! SEP-2663 task substrate: the properties the wire depends on, tested where they are decided. The served
+//! engine's task tests, ported from a task held in process memory onto the task as core's records hold it:
+//! every transition is a predicated commit on an in-memory record store here, which is what two replicas
+//! sharing one store do.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +17,7 @@ use crate::ask::CallerAsk;
 use crate::tests::commit_ops::{Op, Pred};
 use crate::tools_config::{AskEntryCfg, TaskSupport};
 
+/// The tree of anything the module writes (the tests assert on members).
 trait Tree {
     fn tree(&self) -> Value;
 }
@@ -24,6 +28,7 @@ impl<T: Serialize> Tree for T {
     }
 }
 
+/// What the answers' tests ask of a written object: its size and one member's tree.
 trait Written {
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool;
@@ -56,6 +61,7 @@ fn run_digest(params: &Value) -> RunDigest {
     super::run_digest(&raw(params.clone()))
 }
 
+/// The operations of a plan, as a list.
 #[derive(Debug, PartialEq)]
 enum Planned {
     Unavailable,
@@ -65,6 +71,7 @@ enum Planned {
     Commit { ops: Vec<Op>, next: Next },
 }
 
+/// The operations as the owned list a test's store applies.
 #[derive(Default)]
 struct Recorder(Vec<Op>);
 
@@ -166,6 +173,7 @@ fn next_round(
 const T0: u64 = 1_700_000_000_000;
 const ID: &str = "0123456789abcdef0123456";
 
+/// The records of one caller's scope, and core's commit over them.
 #[derive(Default)]
 struct Store {
     records: BTreeMap<String, Vec<u8>>,
@@ -186,6 +194,7 @@ impl Store {
         });
     }
 
+    /// Apply a commit atomically: every predicate must hold, or nothing is written.
     fn commit(&mut self, ops: &[Op]) -> bool {
         for op in ops {
             if let Op::Pred(key, pred) = op {
@@ -240,6 +249,7 @@ impl Store {
         read.finish().expect("complete parked task")
     }
 
+    /// One prefix `LOOKUP` of the task, read back.
     fn read(&self, id: &str) -> Option<Task> {
         let base = prefix(id);
         let hits = || {
@@ -271,6 +281,7 @@ fn started(store: &mut Store, runs: bool) -> Task {
     store.read(ID).expect("the task just started")
 }
 
+/// An ask, built the ONE way a `CallerAsk` can be built: from an operator-written config entry.
 fn elicitation(key: &str) -> CallerAsk {
     CallerAsk::from_config(
         key,
@@ -289,6 +300,7 @@ fn operator_binding() -> Arc<OperatorBinding> {
     })
 }
 
+/// Park `task` (read as it stands) on `asks`, as a runner does: the document's chunks, then the commit.
 fn park(store: &mut Store, task: &Task, asks: Vec<CallerAsk>) -> Task {
     let doc = Park::asks(
         0,
@@ -316,6 +328,8 @@ fn terminal_plan(task: &Task, end: &End, settle: Settle) -> Vec<Op> {
     recorder.0
 }
 
+/// A TOOL that ran and reported an error is `completed` with `result.isError`, NOT `failed`; a protocol
+/// error is `failed`, inlining `error` and never `result`.
 #[test]
 fn a_tool_error_settles_as_completed_and_a_protocol_error_settles_as_failed() {
     let mut store = Store::default();
@@ -342,6 +356,7 @@ fn a_tool_error_settles_as_completed_and_a_protocol_error_settles_as_failed() {
     );
 }
 
+/// `tasks/cancel` on a settled task: the commit's predicate no longer holds, nothing is rewritten.
 #[test]
 fn cancelling_a_terminal_task_leaves_its_settled_status_alone() {
     let mut store = Store::default();
@@ -362,6 +377,8 @@ fn cancelling_a_terminal_task_leaves_its_settled_status_alone() {
     );
 }
 
+/// A cancel committed first always wins: the runner's late result never overwrites it, and the cancel
+/// reports the transition it made and only that one.
 #[test]
 fn a_cancel_committed_first_wins_over_a_late_result() {
     let mut store = Store::default();
@@ -407,6 +424,8 @@ fn the_applied_completion_keeps_its_value() {
     assert!(!done.leased());
 }
 
+/// PARTIAL FULFILMENT: answering one key of a two-key round removes that key and leaves the task parked on the
+/// other; answering the rest resumes it under the next generation.
 #[test]
 fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
     let mut store = Store::default();
@@ -460,6 +479,8 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
     );
 }
 
+/// A RESUME RUNS ONLY ONCE: two replicas answering the last ask race on the next generation's run claim and
+/// exactly one commit lands (today's one-time run claim).
 #[test]
 fn two_updates_that_both_complete_a_park_resume_the_task_once() {
     let mut store = Store::default();
@@ -479,6 +500,7 @@ fn two_updates_that_both_complete_a_park_resume_the_task_once() {
     assert_eq!(store.read(ID).expect("task").state.gen, 2);
 }
 
+/// `tasks/update` on a terminal task, or a task not parked, or naming no ask it holds, changes nothing.
 #[test]
 fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
     let mut store = Store::default();
@@ -502,6 +524,7 @@ fn an_update_that_changes_nothing_is_acknowledged_and_writes_nothing() {
     assert_eq!(plan_update(&done, &held, T0 + 1), Planned::Ack);
 }
 
+/// A pre-existing operator park with more questions than can be retained refuses even a partial update.
 #[test]
 fn an_oversized_legacy_operator_park_can_be_read_and_cancelled() {
     let mut store = Store::default();
@@ -530,6 +553,7 @@ fn an_oversized_legacy_operator_park_can_be_read_and_cancelled() {
     );
 }
 
+/// An update's commit fits one commit's operation bound at the answer ceiling.
 #[test]
 fn the_largest_update_fits_one_commit() {
     let mut store = Store::default();
@@ -855,6 +879,7 @@ fn versioned_relay_uses_the_same_physical_key_for_park_and_progress() {
     );
 }
 
+/// The CreateTaskResult is FLAT and carries none of the DetailedTask-only members.
 #[test]
 fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
     let mut store = Store::default();
@@ -894,6 +919,7 @@ fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
     assert_eq!(envelope["result"]["status"], "working");
 }
 
+/// `requestState` never appears on the tasks wire, at any status.
 #[test]
 fn no_task_shape_ever_carries_request_state() {
     let mut store = Store::default();
@@ -904,6 +930,7 @@ fn no_task_shape_ever_carries_request_state() {
     assert!(task.detailed().tree().get("requestState").is_none());
 }
 
+/// `task_support` crossed with the caller's declaration.
 #[test]
 fn task_support_crossed_with_the_callers_declaration() {
     assert!(!TaskSupport::None.creates_task(true));
@@ -914,6 +941,7 @@ fn task_support_crossed_with_the_callers_declaration() {
     assert!(!TaskSupport::Required.creates_task(false));
 }
 
+/// The timestamp format the wire fixes, across a leap day and a non-leap century.
 #[test]
 fn timestamps_render_as_iso_8601_utc() {
     assert_eq!(iso8601_ms(0), "1970-01-01T00:00:00.000Z");
@@ -921,6 +949,7 @@ fn timestamps_render_as_iso_8601_utc() {
     assert_eq!(iso8601_ms(4_107_542_400_000), "2100-03-01T00:00:00.000Z");
 }
 
+/// THE STATE RECORD round-trips and anything else reads as no state; the meta likewise.
 #[test]
 fn the_state_and_meta_records_round_trip_and_anything_else_reads_as_none() {
     let state = State {
@@ -954,6 +983,8 @@ fn the_state_and_meta_records_round_trip_and_anything_else_reads_as_none() {
     );
 }
 
+/// THE RESULT IN CHUNKS: each a record, read back in key order whole; a result too long to write is not
+/// written, and a task whose result is too long settles `failed` in words rather than holding it in hand.
 #[test]
 fn a_result_is_written_in_ordered_chunks_and_read_back_whole() {
     let text = "x".repeat(RESULT_CHUNK_BYTES * 13);
@@ -1090,6 +1121,9 @@ fn a_late_completion_or_cancellation_retains_metadata_for_the_full_terminal_ttl(
     }
 }
 
+/// The answers become arguments under the operator's keys, a clone and never over an admitted argument; the
+/// task's own rounds are filtered to what the caller declared, an emptied round dropped; the first unanswered
+/// round is the one a resume parks on.
 #[test]
 fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration() {
     let mut answers = Map::new();
@@ -1136,6 +1170,7 @@ fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration
     assert!(next_round(&declared, 1, &Map::new()).is_none());
 }
 
+/// The digest names the call: another argument is another digest.
 #[test]
 fn the_run_digest_names_the_call() {
     let a = run_digest(&json!({ "name": "fs_read", "arguments": { "path": "/a" } }));
@@ -1154,6 +1189,7 @@ fn relay_requests() -> Value {
     })
 }
 
+/// A shorter document staged over a longer one leaves a mixed park until all slots agree.
 #[test]
 fn a_legacy_park_with_trailing_chunks_cannot_supply_a_continuation() {
     let short = Park::asks(
@@ -1230,6 +1266,7 @@ fn stored_operator_requests_keep_their_opaque_required_params() {
     }
 }
 
+/// A park of one generation never reads as another's.
 #[test]
 fn a_park_is_read_only_at_its_own_generation() {
     let mut store = Store::default();
@@ -1242,6 +1279,8 @@ fn a_park_is_read_only_at_its_own_generation() {
     assert_eq!(remaining[0].0, "now");
 }
 
+/// A task left `working` with no lease is one whose runner is gone: the read says so, and a reader's failing
+/// commit under the state it read lands once.
 #[test]
 fn a_working_task_with_no_lease_is_one_whose_runner_is_gone() {
     let mut store = Store::default();
@@ -1272,6 +1311,7 @@ fn a_working_task_with_no_lease_is_one_whose_runner_is_gone() {
     );
 }
 
+/// A create claims the id: a second create of it finds it taken.
 #[test]
 fn a_start_claims_its_id_once() {
     let mut store = Store::default();
@@ -1286,6 +1326,8 @@ fn a_start_claims_its_id_once() {
     );
 }
 
+/// A task is addressable only in the scope of the caller it was created for: another caller's records are
+/// another scope, so its task id resolves to nothing, indistinguishably from an unknown id.
 #[test]
 fn another_callers_scope_holds_no_such_task() {
     let mut mine = Store::default();
@@ -1295,6 +1337,9 @@ fn another_callers_scope_holds_no_such_task() {
     assert!(theirs.read(ID).is_none());
 }
 
+/// THE PRE-RELEASE V1 ACTIVE FORMAT IS NOT READ (V155-TRUTH: 1.5.5 had no MCP, so no released store holds
+/// it). Active work is read only from a versioned header; a terminal header keeps the four-field grammar.
+/// A terminal result is read only from the atomic layout its marker names, never from unmarked chunks.
 #[test]
 fn only_versioned_active_headers_and_marked_terminal_layouts_are_read() {
     let meta = Meta {
