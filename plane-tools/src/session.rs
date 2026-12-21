@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
 use busbar_plugin_sdk::host::{Host, HostExt};
-use busbar_plugin_sdk::json::{self, Value};
+use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::plane::{
     self, tag, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq, RefusalRec,
     Target, UpNew,
@@ -1446,16 +1446,16 @@ impl Plane for Mcp {
         }
         call.project = req.flags & plane::RQ_PROJECT != 0;
         if line {
-            let mut value: Option<Value> = if body.is_empty() {
+            let mut value: Option<Raw> = if body.is_empty() {
                 None
             } else {
-                crate::codec::wire_json::parse(body).ok()
+                crate::codec::wire_json::raw_of(body)
             };
             call.carrier = req.carrier;
             if self.line_arrival(h, &mut call, &mut value, out)? {
                 return Ok(call);
             }
-            self.proceed(h, &mut call, value.as_ref().map(Raw::of).as_ref(), out)?;
+            self.proceed(h, &mut call, value.as_ref(), out)?;
             return Ok(call);
         }
         let mut raw = None;
@@ -2093,9 +2093,7 @@ fn unscreened_refusal(id: Option<Raw>) -> Refusal {
         id,
         code: crate::codec::CODE_REFUSED,
         message: "the output gate cannot screen this server-initiated message".into(),
-        data: Some(Raw::of(
-            &busbar_plugin_sdk::json::json!({"reason": "hook_rejected"}),
-        )),
+        data: Some(Raw::from_written(br#"{"reason":"hook_rejected"}"#)),
     }
 }
 
@@ -2593,7 +2591,7 @@ fn core_refusal_for(head: &RefusalRec, text: &[u8], id: Option<Raw>) -> Refusal 
         code: crate::codec::CODE_REFUSED,
         message: crate::cold::owned!("{}", String::from_utf8_lossy(text)).into(),
         data: (head.code == refused::R_POLICY)
-            .then(|| Raw::of(&busbar_plugin_sdk::json::json!({"reason": "hook_rejected"}))),
+            .then(|| Raw::from_written(br#"{"reason":"hook_rejected"}"#)),
     }
 }
 

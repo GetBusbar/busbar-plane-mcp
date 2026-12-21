@@ -2081,7 +2081,6 @@ struct Overlay<'a> {
 
 impl Serialize for Overlay<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::Error as _;
         fn value<'b, E: serde::ser::Error>(
             bytes: &'b [u8],
             m: &busbar_plugin_sdk::spans::Member,

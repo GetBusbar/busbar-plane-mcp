@@ -71,6 +71,7 @@ impl Raw {
         crate::codec::wire_json::text(&self.0, span)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn to_value(&self) -> busbar_plugin_sdk::json::Value {
         crate::codec::wire_json::parse(&self.0).unwrap_or_default()

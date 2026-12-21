@@ -309,7 +309,7 @@ impl Mcp {
             Arrival::Open { id, revision } => {
                 let mut ses = Ses::new(h, call.wall_ns);
                 ses.opening = Some(Opening {
-                    id: Raw::of(&id),
+                    id,
                     revision,
                     legacy: None,
                     caps: value.as_ref().and_then(sessions::initialize_caps_written),
@@ -697,7 +697,7 @@ impl Mcp {
                 s.serve(true);
                 if let Some(ses) = s.ses.as_mut() {
                     ses.opening = Some(Opening {
-                        id: Raw::of(&id),
+                        id,
                         revision,
                         legacy: Some((rec, Vec::from(expected))),
                         caps,
@@ -760,19 +760,18 @@ impl Mcp {
                 s.serve(legacy);
                 s.refuse(out, &refusal)
             }
-            Step::Dispatch(value) => {
+            Step::Dispatch(mut value) => {
                 s.revision = rec.revision();
                 s.serve(legacy);
                 s.apps_session = rec.apps_session(ses_id(s));
                 s.session_caps.clone_from(&rec.caps);
-                let mut value = *value;
                 if let Some(caps) = rec.caps.as_ref() {
                     sessions::with_session_caps(&mut value, caps);
                 }
                 if let Some(level) = rec.log.as_deref() {
                     sessions::with_session_log_level(&mut value, level);
                 }
-                self.dispatch_in_session(h, s, &Raw::of(&value), out)
+                self.dispatch_in_session(h, s, &value, out)
             }
             Step::AskReply { id, body } => {
                 s.revision = rec.revision();

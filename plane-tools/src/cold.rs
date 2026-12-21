@@ -32,6 +32,15 @@ pub(crate) fn value_of<T: Serialize + ?Sized>(x: &T) -> Value {
     json::to_value(x).unwrap_or_default()
 }
 
+impl crate::apps::Written for Value {
+    #[cold]
+    #[inline(never)]
+    fn written(&self) -> std::borrow::Cow<'_, [u8]> {
+        std::borrow::Cow::Owned(crate::codec::json(self))
+    }
+}
+
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn empty_object() -> Value {
@@ -128,7 +137,10 @@ pub(crate) fn channel_initialize(
     info.insert(String::from("version"), string(version));
     let mut params = Map::new();
     params.insert(String::from("protocolVersion"), string(protocol_version));
-    params.insert(String::from("capabilities"), capabilities.to_value());
+    params.insert(
+        String::from("capabilities"),
+        json::parse_value(capabilities.as_bytes()).unwrap_or_default(),
+    );
     params.insert(String::from("clientInfo"), Value::from(info));
     let mut map = Map::new();
     map.insert(String::from("jsonrpc"), string("2.0"));
@@ -174,8 +186,8 @@ pub(crate) fn catalogue(
                 .unwrap_or_else(|| namespaced(id, tool));
             // Approval hashes use the configured definition. Only the published and guarded
             // schema gains the object type implicit in MCP tool arguments.
-            let mut input_schema = allow.input_schema.as_ref().map(ordered);
-            let normalized_input_raw = input_schema.as_mut().and_then(|schema| {
+            let mut input_schema_val = allow.input_schema.as_ref().map(ordered);
+            let normalized_input_raw = input_schema_val.as_mut().and_then(|schema| {
                 if schema.get("type").is_some() {
                     return None;
                 }
@@ -184,6 +196,7 @@ pub(crate) fn catalogue(
                     .insert(String::from("type"), string("object"));
                 Some(crate::raw::Raw::of(schema))
             });
+            let input_schema = input_schema_val.as_ref().map(crate::raw::Raw::of);
             catalogue.tools.insert(
                 published.clone(),
                 std::sync::Arc::new(ToolEntry {
@@ -196,6 +209,7 @@ pub(crate) fn catalogue(
                         .and_then(|ui| {
                             ui.map(|ui| {
                                 busbar_plugin_sdk::json::parse_value(ui.as_bytes())
+                                    .map(|parsed| crate::raw::Raw::of(&parsed))
                                     .map_err(|_| crate::cold::text("Invalid Apps tool metadata"))
                             })
                             .transpose()
@@ -205,7 +219,10 @@ pub(crate) fn catalogue(
                     },
                     model_visible: crate::apps::model_visible(allow.meta.as_ref(), true),
                     app_visible: crate::apps::app_visible(allow.meta.as_ref()),
-                    meta: allow.meta.as_ref().map(ordered),
+                    meta: allow
+                        .meta
+                        .as_ref()
+                        .map(|v| crate::raw::Raw::of(&ordered(v))),
                     server: std::sync::Arc::from(id.as_str()),
                     tool: std::sync::Arc::from(tool.as_str()),
                     namespaced: std::sync::Arc::from(published),
@@ -214,7 +231,10 @@ pub(crate) fn catalogue(
                     input_raw: allow.input_schema.as_ref().map(crate::raw::Raw::of),
                     normalized_input_raw,
                     input_schema,
-                    output_schema: allow.output_schema.as_ref().map(ordered),
+                    output_schema: allow
+                        .output_schema
+                        .as_ref()
+                        .map(|v| crate::raw::Raw::of(&ordered(v))),
                     ask_caller: allow.ask_caller.clone(),
                     task_support: allow.task_support,
                     task_ask_caller: allow.task_ask_caller.clone(),

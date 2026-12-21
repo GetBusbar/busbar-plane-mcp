@@ -8,9 +8,12 @@ use crate::ir::decimal::Decimal;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use busbar_plugin_sdk::json::{self, Value};
+use busbar_plugin_sdk::json;
+#[cfg(test)]
+use busbar_plugin_sdk::json::Value;
 use busbar_plugin_sdk::spans::{self, Resolved, Span};
 
+#[cfg(test)]
 pub(crate) fn parse(bytes: &[u8]) -> Result<Value, json::Error> {
     json::parse_value(bytes)
 }

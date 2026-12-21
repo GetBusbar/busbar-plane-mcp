@@ -7,29 +7,19 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use busbar_plugin_sdk::json::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::apps::{self, AppsCfg, Profile, ResourcePolicy, Written};
+use crate::apps::{self, AppsCfg, Profile, ResourcePolicy};
 use crate::ask::read::{elements, is_object, map_of, member, text, Verbatim};
 use crate::client::jsonrpc::{parse_response_id, OutboundRequest, RpcOutcome};
 use crate::raw::Raw;
-
-impl Written for Value {
-    fn written(&self) -> std::borrow::Cow<'_, [u8]> {
-        std::borrow::Cow::Owned(crate::codec::json(self))
-    }
-}
 
 /// Deserialize `_meta.ui` into canonical compact JSON with sorted keys.
 pub(crate) fn normalized_ui<'de, D>(deserializer: D) -> Result<crate::raw::Raw, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let tree = Value::deserialize(deserializer)?;
-    let written = crate::codec::json(&tree);
-    let tree = crate::codec::wire_json::parse(&written).map_err(serde::de::Error::custom)?;
-    Ok(crate::raw::Raw::of(&tree))
+    crate::raw::Raw::deserialize(deserializer)
 }
 
 const PUBLIC_PREFIX: &str = "ui://busbar/";
@@ -165,8 +155,7 @@ pub(crate) fn list_projection(
     mappings: &mut Vec<(RecordKey, Mapping)>,
 ) -> Result<crate::catalogue::Projection, String> {
     use crate::catalogue::Projection;
-    crate::use_json_traits!(JsonValueTrait);
-    if !cfg.enabled || !tool.meta.as_ref().is_some_and(Value::is_object) {
+    if !cfg.enabled || !tool.meta.as_ref().is_some_and(|m| is_object(m.as_bytes())) {
         return Ok(Projection::Original);
     }
     let profile = scope.effective(cfg);
@@ -176,7 +165,7 @@ pub(crate) fn list_projection(
     let Some(ui) = tool.listed_ui.as_ref().map_err(Clone::clone)? else {
         return Ok(Projection::Original);
     };
-    let published = match ui.get("resourceUri").and_then(Value::as_str) {
+    let published = match ui.text_at("/resourceUri") {
         Some(original) => Some(
             mapping_for(
                 mappings,
@@ -184,7 +173,7 @@ pub(crate) fn list_projection(
                 &profile,
                 &tool.server,
                 &tool.namespaced,
-                original,
+                &original,
             )
             .ok_or("The Apps resource could not be published.")?,
         ),
@@ -197,7 +186,7 @@ pub(crate) fn list_projection(
 pub(crate) struct Listed<'a> {
     pub server: &'a str,
     pub apps: &'a AppsCfg,
-    pub meta: Option<&'a Value>,
+    pub meta: Option<&'a Raw>,
 }
 
 #[derive(Debug)]

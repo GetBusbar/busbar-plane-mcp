@@ -7,13 +7,16 @@ use std::borrow::Cow;
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Host, HostExt};
-use busbar_plugin_sdk::json::{self, Value};
+#[cfg(test)]
+use busbar_plugin_sdk::json::Value;
+#[cfg(test)]
 crate::use_json_traits!(JsonValueTrait);
 use busbar_plugin_sdk::records::Out;
 
 use crate::adapt::{self, Lowered};
 use crate::carrier::{Carriers, Live};
 use crate::line::{self, Era};
+use crate::raw::Raw;
 use crate::revision::Revision;
 use crate::session::Call;
 use crate::wire;
@@ -24,9 +27,9 @@ pub(crate) fn one_line(body: &[u8]) -> Cow<'_, [u8]> {
     if !body.contains(&b'\n') {
         return Cow::Borrowed(body);
     }
-    match crate::codec::wire_json::parse(body) {
-        Ok(value) => Cow::Owned(crate::codec::json(&value)),
-        Err(_) => Cow::Borrowed(body),
+    match crate::codec::wire_json::raw_of(body) {
+        Some(raw) => Cow::Owned(raw.into_bytes()),
+        None => Cow::Borrowed(body),
     }
 }
 
@@ -53,7 +56,7 @@ pub(crate) fn lowered<'a>(
     }
 }
 
-fn line_era_reply(carriers: &Carriers, carrier: u64, message: &Value) -> Option<Value> {
+fn line_era_reply(carriers: &Carriers, carrier: u64, message: &Raw) -> Option<Raw> {
     match line::era(message) {
         Era::Dispatch => None,
         Era::Answer(answer) => Some(answer),
@@ -61,12 +64,13 @@ fn line_era_reply(carriers: &Carriers, carrier: u64, message: &Value) -> Option<
             if carriers.set_revision(carrier, revision) {
                 Some(answer)
             } else {
-                Some(busbar_plugin_sdk::jsonrpc::error_body(
-                    answer["id"].clone(),
+                let id = answer.at("/id").unwrap_or_else(Raw::null);
+                Some(Raw::from_written(&busbar_plugin_sdk::jsonrpc::error_bytes(
+                    id.as_bytes(),
                     crate::codec::CODE_INTERNAL,
                     "The line carrier table is full.",
                     None,
-                ))
+                )))
             }
         }
     }
@@ -78,7 +82,7 @@ impl Mcp {
         &self,
         h: &Host,
         call: &mut Call,
-        value: &mut Option<Value>,
+        value: &mut Option<Raw>,
         out: &mut Out<'_>,
     ) -> Result<bool, Fail> {
         let carrier = call.carrier;
@@ -98,7 +102,7 @@ impl Mcp {
                 Live::Retry(retry, round) => {
                     call.live_round = round;
                     call.revision = negotiated;
-                    call.original = Some(crate::raw::Raw::of(&retry));
+                    call.original = Some(retry.clone());
                     *message = retry;
                     Ok(false)
                 }
@@ -108,23 +112,24 @@ impl Mcp {
             self.carriers.cancel(carrier, &id);
         }
         if let Some(answer) = line_era_reply(&self.carriers, carrier, message) {
-            return self.line_answer(call, out, &crate::codec::json(&answer));
+            return self.line_answer(call, out, answer.as_bytes());
         }
-        let stateless = json::pointer(message, "/params/_meta")
-            .and_then(|m| m.get(crate::codec::META_PROTOCOL_VERSION))
-            .is_some();
+        let doc = message.as_bytes();
+        let stateless = crate::codec::wire_json::at(doc, "/params/_meta").is_some_and(|m| {
+            crate::codec::wire_json::member(doc, m.start, crate::codec::META_PROTOCOL_VERSION)
+                .is_some()
+        });
         // The carrier fixes the reply revision, including for requests that already carry metadata.
         call.revision = negotiated;
         if let Some(revision) = negotiated.filter(|_| !stateless) {
-            let written = crate::raw::Raw::of(message);
-            match adapt::raise(&written, revision) {
+            match adapt::raise(message, revision) {
                 Ok(raised) => {
-                    *message = raised.to_value();
+                    *message = raised;
                 }
                 Err(error) => {
                     // Notifications and malformed envelopes retain the dispatcher's normal handling.
                     if let Ok(crate::tool_arrival::Envelope::Request { id, .. }) =
-                        crate::tool_arrival::request(&written)
+                        crate::tool_arrival::request(message)
                     {
                         let body = busbar_plugin_sdk::jsonrpc::error_bytes(
                             id.as_bytes(),
@@ -140,7 +145,7 @@ impl Mcp {
                 }
             }
         }
-        call.original = Some(crate::raw::Raw::of(message));
+        call.original = Some(message.clone());
         Ok(false)
     }
 
