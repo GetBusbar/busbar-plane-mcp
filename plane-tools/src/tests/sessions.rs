@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The session revisions on records: the old session cases' assertions (`a_2025_initialize_opens_a_session_that_serves_its_requests`,
-//! `a_session_presented_by_another_owner_is_unknown`, `a_sessionless_get_is_the_legacy_stream_or_405`),
-//! restated over the pure arrival rules, the record and the lowering.
-
 use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
@@ -199,7 +195,6 @@ fn a_get_is_the_legacy_stream_a_sessions_held_stream_or_405() {
         arrive("GET", "", Some(ACCEPT_STREAM), None, None, None),
         Arrival::OpenStream
     );
-    // A later revision's client names its version: not the legacy stream.
     assert_eq!(
         arrive(
             "GET",
@@ -215,7 +210,6 @@ fn a_get_is_the_legacy_stream_a_sessions_held_stream_or_405() {
         arrive("GET", "", Some(ACCEPT_JSON), None, None, None),
         Arrival::NotAllowed
     );
-    // A held GET stream of a 2025 session is the session's own stream: its record is read first.
     assert_eq!(
         arrive(
             "GET",
@@ -232,7 +226,6 @@ fn a_get_is_the_legacy_stream_a_sessions_held_stream_or_405() {
             then: Then::Stream,
         }
     );
-    // Without the event-stream accept it is not a stream request: 405.
     assert_eq!(
         arrive(
             "GET",
@@ -573,7 +566,6 @@ fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize
         panic!("not a session method");
     };
     assert_eq!(refusal.code, crate::codec::CODE_METHOD_NOT_FOUND);
-    // initialize inside an endpoint session is not the handshake again.
     assert!(matches!(
         step(Some(&Raw::of(&init("2025-06-18"))), false, SESSION_REVISION),
         Step::Refuse(_)
@@ -606,7 +598,6 @@ fn a_sessions_own_verbs_keep_its_state() {
     )
     .expect("subscribed");
     assert_eq!(fields, &["subs"]);
-    // Subscribing twice keeps one.
     state_verb(
         &mut rec,
         &id,
@@ -944,8 +935,6 @@ fn mailbox_keys_order_by_the_clock_then_the_sequence() {
     );
 }
 
-/// The generic capability fallback preserves an existing request declaration. Apps have their
-/// own session-bound profile.
 #[test]
 fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declared() {
     let caps = busbar_plugin_sdk::json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
@@ -969,7 +958,6 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
         caps
     );
 
-    // A message's own declaration wins.
     let own = busbar_plugin_sdk::json::json!({"sampling": {}});
     let mut declared = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": {"name": "fs_read", "_meta": {}}});
@@ -979,7 +967,6 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
         declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         own
     );
-    // A response from the client carries no method and is left as it is.
     let mut reply = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
     with_session_caps(&mut reply, &crate::raw::Raw::of(&caps));
     assert!(reply.get("params").is_none());
@@ -1003,8 +990,6 @@ fn completion_context_is_checked_against_the_negotiated_session_revision() {
     ));
 }
 
-/// Unsubscribing moves the last uri into the removed one's place, as a vector's `swap_remove` does, and the
-/// array the record writes stays compact.
 #[test]
 fn an_unsubscribe_swaps_the_last_uri_into_place() {
     let mut subs = Subs::of(&["file:///a", "file:///bb", "file:///ccc"]);

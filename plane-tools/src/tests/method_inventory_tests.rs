@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE STDIO CLIENT LEG AGAINST THE METHOD INVENTORY: `tests/data/method-inventory.json`
-//! (generated from rmcp's own model; it moved here from busbar's `qa/`).
+//! Verifies client-issued and server-originated MCP methods against `tests/data/method-inventory.json`.
 
 use crate::client::peer::{classify, ServerMessage};
 use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
 
-/// The MCP method inventory.
 fn inventory() -> String {
     include_str!("../../tests/data/method-inventory.json").to_string()
 }
@@ -18,8 +16,6 @@ fn line(raw: &str) -> Vec<u8> {
     raw.as_bytes().to_vec()
 }
 
-/// Every `mcp|<transport>|client|client|<method>` cell the generated inventory names, over
-/// both transports: the methods a client may originate.
 fn inventory_methods() -> std::collections::BTreeSet<String> {
     let raw = inventory();
     let doc: busbar_plugin_sdk::json::Value =
@@ -39,8 +35,7 @@ fn inventory_methods() -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// The client-originated methods of the inventory busbar does NOT send an upstream: no
-/// production site constructs them.
+/// Client-originated inventory methods that busbar never sends upstream.
 const NOT_ISSUED: &[&str] = &[
     "completion/complete",
     "logging/setLevel",
@@ -60,7 +55,6 @@ const NOT_ISSUED: &[&str] = &[
     "tasks/update",
 ];
 
-/// The actual upstream verb method set accounts for the inventory column.
 #[test]
 fn the_issued_method_set_accounts_for_the_inventory() {
     let owed = inventory_methods();
@@ -70,8 +64,6 @@ fn the_issued_method_set_accounts_for_the_inventory() {
          a filter that matched nothing would report a complete column of nothing.",
         owed.len()
     );
-    // The handshake (the stdio greeting and the HTTP ladder, by these constants) and the dispatch and
-    // verify paths' builders.
     let mut issued = std::collections::BTreeSet::new();
     for method in [
         crate::adapt::METHOD_INITIALIZE,
@@ -112,8 +104,6 @@ fn the_issued_method_set_accounts_for_the_inventory() {
     );
 }
 
-/// EVERY server-originated method in the inventory column is classified, and none of them
-/// lands in an "unknown" arm.
 #[test]
 fn every_server_originated_method_in_the_inventory_is_classified() {
     let raw = inventory();

@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE BYTES LANE O1e's FILES WRITE AND THE ANSWERS THEY READ (the JSON-value swap: STATUS-o1
-//! "O1b lanes"). Every writer in `client/` and `codec` is pinned by its exact output, and every
-//! reader by what it makes of the awkward documents (a duplicate key, a number's spelling, an
-//! escape, an id of another type). The expected text is what the code wrote and read BEFORE the
-//! swap; a replacement that changes one byte fails here. Only the small adapters at the top know
-//! the signatures, so a type change edits them and never an expected value.
+//! Golden byte-level pins for outbound client requests, response parsing, and header mirroring.
 
 use crate::client::compat::{offered_revision, probe_outcome, stateless_outcome};
 use crate::client::jsonrpc::{
@@ -18,8 +13,6 @@ use crate::client::peer::{answer, classify, method_not_found, refused, ServerMes
 use crate::raw::Raw;
 use crate::revision::Revision;
 use busbar_plugin_sdk::json::Value;
-
-// ---- adapters: the only lines that name a signature ------------------------------------------
 
 fn initialize_request(
     template: &OutboundRequest,
@@ -228,8 +221,6 @@ fn every_wire_snapshot_matches_exactly_one_observation() {
     pins.0.sort_unstable();
     assert_eq!(pins.0, expected);
 }
-
-// ---- the pins --------------------------------------------------------------------------------
 
 const ALL: AdvertisedCaps = AdvertisedCaps {
     roots: true,

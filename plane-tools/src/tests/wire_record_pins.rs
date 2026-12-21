@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE COMMIT TAIL, byte for byte: what `CommitWriter` writes is what the record writers wrote when
-//! each key and value was joined into a fresh buffer first (`commit_ops`, before the swap).
-
 use super::CommitWriter;
 use crate::tool_tasks::Ops as _;
 use busbar_plugin_sdk::records::{
     commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
 
-/// The tail the earlier `commit_ops` wrote for the same operations: every key joined with its
-/// expected bytes or value in a fresh buffer, then one record each.
 fn oracle() -> Reply {
     let mut tail = Reply::new();
     let join = |key: &str, rest: &[u8]| {

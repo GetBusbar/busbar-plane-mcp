@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE GUARD of the cross-dialect table (`vendor_spec/xdialect/`): every implemented revision, as a
-//! caller, has a row for every upstream form and every operation. The revision list is read from
-//! `revision::ALL` in the plane's source, so a revision added there without rows fails here.
-//! A row may say `pass` only with evidence (the run that produced it); `unrun` is the honest default.
+//! Verifies `vendor_spec/xdialect/` covers every `revision::ALL` x upstream form x operation
+//! and that `pass` rows cite a valid GitLab job URL.
 
 use std::collections::BTreeSet;
 
@@ -19,7 +17,6 @@ const OPERATIONS: [&str; 5] = [
     "prompts/get",
 ];
 
-/// The wire strings of `revision::ALL`, read from its source.
 fn implemented_revisions() -> Vec<String> {
     let start = REVISION_SRC
         .find("pub const ALL")

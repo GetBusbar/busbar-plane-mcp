@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Each arrival is answered here or sent on, and what is answered here is the served engine's.
-
 use busbar_plugin_sdk::json::JsonContainerTrait as _;
 use busbar_plugin_sdk::json::JsonValueTrait as _;
 use busbar_plugin_sdk::json::{json, Value};
@@ -31,7 +29,6 @@ fn catalogue() -> Catalogue {
     )
 }
 
-/// A stateless-revision request for `method`, decided as an arrival.
 fn request(method: &str, params: Value) -> (Disposition, Value) {
     let mut params = params;
     params["_meta"] = json!({
@@ -213,7 +210,6 @@ fn resources_without_display_names_still_render_protocol_names() {
     );
 }
 
-/// A call, and a prompt that asks its caller first, are not answered here.
 #[test]
 fn a_call_and_an_asking_prompt_go_on() {
     assert_eq!(
@@ -266,7 +262,6 @@ fn malformed_prompt_arguments_preserve_the_refusal_for_hidden_names() {
     assert_eq!(hidden, absent);
 }
 
-/// A local refusal is answered with its own status and body.
 #[test]
 fn a_local_refusal_answers_its_own_status() {
     let a = run("resources/read", json!({"uri": "file:///nope"}));
@@ -277,7 +272,6 @@ fn a_local_refusal_answers_its_own_status() {
     assert_eq!(body(&a)["error"]["code"], -32602);
 }
 
-/// A notification is acknowledged with no body; a refused arrival answers its refusal.
 #[test]
 fn a_notice_is_acknowledged_and_a_refusal_answered() {
     let notice = json!({"jsonrpc": "2.0", "method": "notifications/x"});
@@ -296,8 +290,7 @@ fn a_notice_is_acknowledged_and_a_refusal_answered() {
     assert!(matches!(a, Answer::Here { status: 400, .. }));
     assert_eq!(body(&a)["error"]["code"], -32700);
 }
-/// M3-5: a tool the kernel's verdict hides is gone from `server/discover`'s count as it is from
-/// `tools/list`: the two answers agree on what this caller reaches.
+
 #[test]
 fn discover_counts_no_tool_the_verdict_hides() {
     let hide_all = |_: &crate::catalogue::ToolEntry| true;
@@ -323,8 +316,6 @@ fn discover_counts_no_tool_the_verdict_hides() {
     assert_eq!(body(&discovered)["result"]["counts"]["tools"], listed);
 }
 
-/// M3-6: the server's identity rides where the schema carries it on every result,
-/// `_meta["io.modelcontextprotocol/serverInfo"]`.
 #[test]
 fn discover_carries_server_info_in_meta() {
     let v = body(&run("server/discover", json!({})));

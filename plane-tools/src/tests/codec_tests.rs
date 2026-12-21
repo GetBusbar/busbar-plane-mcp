@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The codec's tests: the fields a body implies.
-
 use super::*;
 use busbar_plugin_sdk::json::json;
 
-/// The fields a body implies, as rows.
 fn fields_of(body: &busbar_plugin_sdk::json::Value) -> Vec<(String, String)> {
     let mut out = crate::client::jsonrpc::Headers::default();
     mirrored(&crate::codec::json(body), &mut out);

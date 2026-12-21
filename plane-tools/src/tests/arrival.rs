@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! One arrival decided as the served engine decides it.
-
 use busbar_plugin_sdk::json::json;
 
 use super::*;
@@ -19,7 +17,6 @@ fn body(v: busbar_plugin_sdk::json::Value) -> Vec<u8> {
     busbar_plugin_sdk::json::to_vec(&v).expect("a document")
 }
 
-/// The head fields of a well-formed stateless request for `method`.
 fn fields(method: &str) -> impl Fn(&str) -> Option<&'static str> + '_ {
     move |n| {
         if n == H_PROTOCOL_VERSION {
@@ -36,7 +33,6 @@ fn no_fields(_: &str) -> Option<&'static str> {
     None
 }
 
-/// The body as the door parses it once (`None` = not JSON).
 fn parsed(b: &[u8]) -> Option<Raw> {
     busbar_plugin_sdk::json::parse::<busbar_plugin_sdk::json::Value>(b)
         .ok()
@@ -76,7 +72,6 @@ fn a_well_formed_stateless_request_is_its_row() {
     }
 }
 
-/// An unknown method, and a method only an upstream sends, are `404` + `-32601` naming the method.
 #[test]
 fn an_uncarried_method_is_404_method_not_found() {
     for method in ["tools/nope", "sampling/createMessage"] {
@@ -98,7 +93,6 @@ fn an_uncarried_method_is_404_method_not_found() {
     }
 }
 
-/// The envelope checks run before the vocabulary: an unknown method with no `_meta` is `-32602`.
 #[test]
 fn the_envelope_checks_precede_the_vocabulary() {
     let b = body(json!({"jsonrpc": "2.0", "id": 5, "method": "tools/nope", "params": {}}));
@@ -108,7 +102,6 @@ fn the_envelope_checks_precede_the_vocabulary() {
     }
 }
 
-/// A notification is acknowledged and never answered, a cancel included.
 #[test]
 fn a_notification_is_acknowledged() {
     let cancel = "notifications/cancelled";

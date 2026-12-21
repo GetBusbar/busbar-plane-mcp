@@ -3,7 +3,6 @@
 
 use super::*;
 
-/// The judged read, as the tree the assertions are over.
 fn resource_result(
     result: &mut Value,
     original: &str,
@@ -15,7 +14,6 @@ fn resource_result(
     Ok(())
 }
 
-/// The normalized `_meta.ui`, as the tree the assertions are over.
 fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Value>, String> {
     Ok(super::tool_meta(meta, legacy)?
         .map(|ui| crate::codec::wire_json::parse(ui.as_bytes()).expect("a document")))
@@ -287,20 +285,15 @@ fn scalar_ui_with_legacy_alias_is_refused_without_indexing_it() {
     }
 }
 
-/// The plane's own Apps approval rules, over the registration as core hands it (format 2: core owns the
-/// url, the connection's consent metadata and the item approvals, so the entry reads `core_upstream` and
-/// carries no `oauth:`).
 #[test]
 fn apps_settings_require_explicit_metadata_approval_and_dynamic_resource_policy() {
     fn plane(cfg: &Value) -> Result<crate::tools_config::ToolsCfg, String> {
         let text = busbar_plugin_sdk::json::to_vec(cfg).map_err(|e| e.to_string())?;
         let read = crate::tools_config::ToolsCfg::read(&text)?;
-        // The digest comparison hashes, so it is `open`'s, not CHECK's.
         read.validate_apps_digests()?;
         Ok(read)
     }
     let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});
-    // Existing approvals cover the original properties-only spelling.
     let schema = json!({"properties":{"path":{"type":"string"}}});
     let hash = digest("refresh", "", &schema, Some(&meta), false).unwrap();
     let cfg = json!({"s":{
@@ -354,8 +347,7 @@ fn apps_digest_normalizes_effective_visibility_and_opted_in_legacy_metadata() {
     assert!(digest("view", "", &schema, Some(&legacy), false).is_err());
 }
 
-/// THE TREE READERS THESE FUNCTIONS REPLACED (54c40cb, verbatim but for their names): every answer of
-/// the byte readers is compared with theirs, over a corpus, as bytes.
+/// Tree-based reference implementations for byte-for-byte differential tests.
 mod reference {
     use super::super::*;
 
@@ -384,7 +376,6 @@ mod reference {
         Value::from(map)
     }
 
-    /// Validate and normalize only the declared metadata location; arbitrary strings are never rewritten.
     pub(crate) fn old_tool_meta(
         meta: Option<&Value>,
         legacy: bool,
@@ -564,7 +555,6 @@ mod reference {
         if bytes.len() > cfg.max_resource_bytes || std::str::from_utf8(&bytes).is_err() {
             return Err("UI HTML is oversized or not UTF-8".into());
         }
-        // The served metadata is judged in place; an absent `_meta.ui` is `{}`.
         let ui = content.get("_meta").and_then(|m| m.get("ui"));
         let drifted = match ui {
             Some(ui) => {
@@ -622,8 +612,6 @@ fn parsed(text: &str) -> Value {
     crate::codec::wire_json::parse(text.as_bytes()).expect("a document")
 }
 
-/// `tool_meta`, `digest` and the visibility readers answer as the tree readers did, byte for byte
-/// (the error text too).
 #[test]
 fn the_byte_readers_answer_as_the_tree_readers_did() {
     let uri = ORIGINAL;
@@ -704,7 +692,6 @@ fn the_byte_readers_answer_as_the_tree_readers_did() {
     }
 }
 
-/// `security_metadata` and `resource_result` answer as the tree readers did.
 #[test]
 fn the_byte_judges_answer_as_the_tree_judges_did() {
     let uis = [
@@ -811,9 +798,7 @@ fn the_byte_judges_answer_as_the_tree_judges_did() {
     }
 }
 
-/// CHECK never hashes: core runs it on a host that denies crypto, often before `open` has installed one. A valid
-/// Apps configuration settles (the check's whole judgement) without a single digest; the digest comparison is
-/// `validate_apps_digests`, run by `open`, and it does hash (the counter would catch the old `read` doing it).
+/// `CHECK` runs on a crypto-denied host before `open`; Apps digest hashing belongs only in `open`.
 #[test]
 fn check_and_settle_never_digest_and_the_apps_digest_is_open_only() {
     let meta = json!({"ui":{"resourceUri":ORIGINAL,"visibility":["app"]}});

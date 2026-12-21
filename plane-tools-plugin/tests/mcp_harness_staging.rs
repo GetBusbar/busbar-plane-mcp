@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Focused regressions for the confined MCP harness and its candidate composition (was
-//! `testing/conformance/test_mcp_staging.py`): the subject build (`mcp-subject/build.sh`), the
-//! composition of busbar's default distribution with this plane (`mcp-subject/compose.sh`) and the
-//! writable harness copy beside the evidence (`testing/conformance/mcp-workdir.sh`). The scripts run
-//! as the conformance suite runs them (bash, with a stand-in `cargo` on PATH).
+//! Regressions for the MCP conformance harness staging scripts (`build.sh`, `compose.sh`,
+//! `mcp-workdir.sh`).
 #![cfg(unix)]
 
 use std::fs;
@@ -15,8 +12,6 @@ use std::process::{Command, Output};
 
 const SOURCE: &str = "https://github.com/GetBusbar/busbar-plane-mcp";
 
-/// Records its arguments (one per line) and `CARGO_PROFILE_DEV_DEBUG`, writes progress to stderr and,
-/// when asked, the artifact and its compiler-artifact message, then exits as asked.
 const FAKE_CARGO: &str = r#"#!/bin/sh
 : > "$CALL_RECORD"
 for arg in "$@"; do printf '%s\n' "$arg" >> "$CALL_RECORD"; done
@@ -56,7 +51,7 @@ fn writable(path: &Path) {
         .status();
 }
 
-/// A fresh scratch directory, canonical so the scripts' `pwd` spells it the same way.
+// Canonicalized so script `pwd` comparisons match.
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mcp-staging-{name}"));
     if dir.exists() {
@@ -210,7 +205,6 @@ fn build_success_without_artifact_message_refuses_stale_binaries() {
     assert!(stderr.contains("built binary missing"), "{stderr}");
 }
 
-/// The MIN-3 distribution as busbar's dist/default carries it: the candidate under its own alias.
 const PINNED_MANIFEST: &str = r#"[dependencies]
 busbar-plane-mcp = { workspace = true }
 [dev-dependencies]
@@ -227,7 +221,7 @@ plane-mcp-door = "busbar_plane_mcp"
 busbar-plane-mcp = { git = "https://github.com/GetBusbar/busbar-plane-mcp", rev = "5d214fe67fe3888e42e3b983863e189aa66120eb" }
 "#;
 
-/// An older distribution: the candidate's package name, and a separate declares row.
+// Legacy manifest format with separate `linked-declares` table.
 const LEGACY_MANIFEST: &str = r#"[package.metadata.busbar.linked-entry]
 plane-mcp-door = "busbar_plane_tools::plane_door"
 [package.metadata.busbar.linked-declares]

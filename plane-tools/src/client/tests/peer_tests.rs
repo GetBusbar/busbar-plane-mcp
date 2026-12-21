@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! WHAT A CHILD SENDS BUSBAR — classification, the deny-by-default gate on the three
-//! authority asks, and the two facts that stop a well-behaved child from desynchronising
-//! the stream.
-
 use super::super::jsonrpc::ServerAsk;
 use super::super::peer::{
     answer, classify, method_not_found, NotificationEffect, ServerMessage, ServerNotification,
@@ -17,7 +13,6 @@ fn line(raw: &str) -> Vec<u8> {
     raw.as_bytes().to_vec()
 }
 
-/// The tree of bytes the plane wrote to a child, for the assertions.
 fn tree(bytes: &[u8]) -> busbar_plugin_sdk::json::Value {
     busbar_plugin_sdk::json::parse(bytes).expect("what is written is JSON")
 }
@@ -26,7 +21,6 @@ fn raw_id(id: busbar_plugin_sdk::json::Value) -> crate::raw::Raw {
     crate::raw::Raw::of(&id)
 }
 
-/// A RESPONSE IS NOT A SERVER MESSAGE, and this is the assertion that keeps the stream in sync.
 #[test]
 fn a_response_is_never_a_server_message() {
     for raw in [
@@ -42,7 +36,6 @@ fn a_response_is_never_a_server_message() {
     }
 }
 
-/// A NOTIFICATION METHOD IS A NOTIFICATION REGARDLESS OF WHAT `id` CARRIES.
 #[test]
 fn a_notification_method_is_a_notification_even_with_a_null_id() {
     assert_eq!(
@@ -53,8 +46,6 @@ fn a_notification_method_is_a_notification_even_with_a_null_id() {
     );
 }
 
-/// THE HANG THIS MODULE USED TO PRODUCE: A PRESENT-BUT-NULL `id` ON A REQUEST METHOD MUST
-/// STILL BE ANSWERED.
 #[test]
 fn a_present_but_null_id_on_a_request_method_is_still_a_request() {
     assert_eq!(
@@ -69,7 +60,6 @@ fn a_present_but_null_id_on_a_request_method_is_still_a_request() {
     );
 }
 
-/// A TRUE NOTIFICATION — `id` ABSENT ENTIRELY — STILL GETS NO REPLY.
 #[test]
 fn a_true_notification_with_id_absent_is_still_unanswered() {
     assert_eq!(
@@ -80,7 +70,6 @@ fn a_true_notification_with_id_absent_is_still_unanswered() {
     );
 }
 
-/// AN UNKNOWN REQUEST IS ANSWERED `-32601`. AN UNKNOWN NOTIFICATION IS NOT ANSWERED AT ALL.
 #[test]
 fn an_unknown_request_is_answered_and_an_unknown_notification_is_not() {
     let unknown = line(r#"{"jsonrpc":"2.0","id":5,"method":"totally/unknown","params":{}}"#);
@@ -101,7 +90,6 @@ fn an_unknown_request_is_answered_and_an_unknown_notification_is_not() {
     );
 }
 
-/// `ping` IS ANSWERED UNCONDITIONALLY, and it is the ONLY request that is.
 #[test]
 fn ping_is_answered_with_an_empty_result_under_no_grants() {
     let id = raw_id(busbar_plugin_sdk::json::json!(9));
@@ -127,7 +115,6 @@ fn ping_is_answered_with_an_empty_result_under_no_grants() {
     );
 }
 
-/// THE THREE AUTHORITY ASKS ARE DENY-BY-DEFAULT, and the refusal NAMES THE GRANT TO SET.
 #[test]
 fn the_three_authority_asks_are_denied_by_default_and_name_their_grant() {
     let none = ServerRequestGrants::default();
@@ -165,7 +152,6 @@ fn the_three_authority_asks_are_denied_by_default_and_name_their_grant() {
     }
 }
 
-/// The grant check leaves an allowed request for its transport to judge.
 #[test]
 fn granted_asks_need_a_separate_transport_decision() {
     let all = ServerRequestGrants {
@@ -202,8 +188,6 @@ fn granted_asks_need_a_separate_transport_decision() {
     }
 }
 
-/// ONE GRANT DOES NOT OPEN THE OTHER TWO. The three are independent authorities and a table
-/// that leaked between them would let `roots: true` buy an LLM completion.
 #[test]
 fn each_grant_opens_only_its_own_ask() {
     let roots_only = ServerRequestGrants {
@@ -215,7 +199,6 @@ fn each_grant_opens_only_its_own_ask() {
     assert!(!roots_only.allows(ServerAsk::Elicitation));
 }
 
-/// THE FOUR "SOMETHING CHANGED" NOTIFICATIONS CAN ONLY BRING A REFRESH FORWARD, and no others can.
 #[test]
 fn only_the_change_notifications_trigger_a_refresh() {
     let expected = [

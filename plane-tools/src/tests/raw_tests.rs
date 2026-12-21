@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A kept value is written as the `Value` it replaces was written.
-
 use super::Raw;
 use busbar_plugin_sdk::json::json;
 
@@ -14,7 +12,6 @@ struct Holder {
     state: Option<Raw>,
 }
 
-/// In a struct, a `Raw` member is written as its bytes, exactly where the `Value` member was.
 #[test]
 fn a_raw_member_is_written_as_the_value_member_was() {
     let as_value =
@@ -34,8 +31,6 @@ fn a_raw_member_is_written_as_the_value_member_was() {
     );
 }
 
-/// Read back, a member's bytes are the ones a `Value` member would be written as: compact, keys in
-/// order, escapes decoded; so a record read and written again is unchanged.
 #[test]
 fn a_raw_member_reads_back_as_the_facade_writes_it() {
     let read: Holder =
@@ -61,7 +56,6 @@ fn the_byte_writer_matches_the_facade_for_escaped_duplicates_and_numbers() {
     );
 }
 
-/// Equal values are equal `Raw`s, and the tree it came from is the tree it gives back.
 #[test]
 fn raw_compares_by_bytes_and_gives_back_its_tree() {
     let value = json!({"k": [1, "two", null]});

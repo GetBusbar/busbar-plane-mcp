@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE 2A-MOVE CONDITION: `ToolsCfg` is read only through `ToolsCfg::read` (the engine's
-//! `read_section`, then the plane's rules outside serde), so no second path can judge the section
-//! inside serde and mask a refusal as the facade's fixed text.
+//! Ensures `ToolsCfg` is only deserialized through `ToolsCfg::read` so validation stays outside serde.
 
 use std::path::Path;
 

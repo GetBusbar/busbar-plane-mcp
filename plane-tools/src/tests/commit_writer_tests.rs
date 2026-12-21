@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The commit writer writes the bytes `wire::commit_ops` writes: for every operation list below the
-//! COMMIT record's tail (its predicate, put and delete records, in order) is equal byte for byte.
-//! `wire::commit_ops` cannot be run here (it writes into the host's `Out`, which a test cannot make),
-//! so `oracle` is its body, copied as it stands in `wire.rs`, over the same `Reply`.
+//! Verifies `CommitWriter` matches `wire::commit_ops` byte-for-byte via a local oracle because
+//! tests cannot construct the host's `Out`.
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::records::{
@@ -19,7 +17,6 @@ fn len32(n: usize) -> Result<u32, Fail> {
     u32::try_from(n).map_err(|_| Fail::unsupported())
 }
 
-/// `wire::commit_ops`' tail, as it is written there.
 fn oracle(ops: &[Op]) -> Vec<u8> {
     let mut tail = Reply::new();
     for op in ops {
@@ -73,7 +70,6 @@ fn oracle(ops: &[Op]) -> Vec<u8> {
     tail.as_bytes().to_vec()
 }
 
-/// The same list through the writer `w`, each key handed over as format arguments.
 fn feed(w: &mut CommitWriter<'_>, ops: &[Op]) {
     for op in ops {
         match op {

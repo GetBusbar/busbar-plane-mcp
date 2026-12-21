@@ -100,10 +100,6 @@ fn malformed_or_excessively_nested_wire_documents_are_rejected() {
     assert!(parse_str(&body).is_err());
 }
 
-/// THE ONE-PASS READER IS THE CONTRACT'S READER. `parse` answers exactly what
-/// `busbar_plugin_sdk::spans::parse_value` answers (accepted or refused; when accepted, the same
-/// value and the same serialized bytes, so number lexemes and key order are the contract's),
-/// over a hand corpus of the edges and a generated corpus of structural pieces.
 fn same_as_contract(body: &[u8]) {
     let ours = parse(body);
     let theirs = busbar_plugin_sdk::spans::parse_value(body);
@@ -132,8 +128,6 @@ fn the_one_pass_reader_answers_what_the_contract_reader_answers() {
     documents(same_as_contract);
 }
 
-/// Every document of the corpus: a hand list of edges, the nesting bounds, and every sequence of up to
-/// four structural pieces.
 fn documents(mut same: impl FnMut(&[u8])) {
     let hand: &[&[u8]] = &[
         b"",
@@ -202,7 +196,6 @@ fn documents(mut same: impl FnMut(&[u8])) {
             same(body.as_bytes());
         }
     }
-    // Generated: every sequence of up to four structural pieces, wrapped and bare.
     let pieces: &[&str] = &[
         "{",
         "}",
@@ -249,10 +242,6 @@ fn documents(mut same: impl FnMut(&[u8])) {
     }
 }
 
-/// THE RESULT MOVED OUT IS THE RESULT THE CONTRACT ANSWERS. `parse_response_id` takes the
-/// `result` member out of the document before the contract's envelope reader judges it (instead
-/// of letting the reader clone it); every outcome is the one the earlier code (the reader's own
-/// clone) answered, over the envelope's edge cases.
 #[test]
 fn the_moved_result_is_the_outcome_the_contract_reader_answers() {
     fn oracle(body: &[u8], sent_id: &Value) -> RpcOutcome<'static> {
@@ -321,7 +310,6 @@ fn the_moved_result_is_the_outcome_the_contract_reader_answers() {
     }
 }
 
-/// What the readers over bytes are measured against: the facade's own reading of the same bytes.
 fn tree_bytes(body: &[u8]) -> Option<Vec<u8>> {
     busbar_plugin_sdk::spans::parse_value(body)
         .ok()
@@ -334,10 +322,6 @@ fn canonical_of(body: &[u8]) -> Option<Vec<u8>> {
     wrote.then_some(out)
 }
 
-/// THE BYTES A VALUE HELD AS `Raw` IS ARE THE BYTES THE FACADE WRITES OF THE TREE: `canonical`
-/// answers (or refuses) exactly as `parse_value` then `to_vec` do, over the corpus the reader is
-/// measured on and over documents made to differ in how they are written, not in what they say:
-/// key order, duplicate keys, escapes, number spellings, whitespace.
 #[test]
 fn canonical_writes_the_bytes_the_facade_writes_of_the_tree() {
     use super::wire_json::valid;
@@ -392,8 +376,6 @@ fn canonical_writes_the_bytes_the_facade_writes_of_the_tree() {
     check(deep.as_bytes());
 }
 
-/// `text`, `int` and `at` read what a tree reads: a string with escapes decoded, an integer that
-/// fits `i64` and no other number, the last of a duplicate key.
 #[test]
 fn the_member_readers_read_what_a_tree_reads() {
     use super::wire_json::{at, int, text};
@@ -487,9 +469,6 @@ fn integer_values_keep_exact_decimal_and_exponent_semantics() {
     }
 }
 
-/// TWO IDS ARE ONE ID WHEN THE CONTRACT'S `read_response` SAYS SO, over every pair of the
-/// spellings below: a string only answers the same string, a number answers any spelling of its
-/// value (`1`, `1.0`, `10e-1`), zero answers zero under any sign and exponent.
 #[test]
 fn the_same_id_is_the_one_the_contract_correlates() {
     use busbar_plugin_sdk::jsonrpc::{read_response, NotAnAnswerKind};

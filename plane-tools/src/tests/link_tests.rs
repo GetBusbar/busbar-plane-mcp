@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The upstream `2024-11-05` link, as the old `an_http_sse_upstream_is_reached_through_its_event_stream`
-//! wanted it: hold the stream (core's channel, which delivers each event as one message), read the address it
-//! names, `initialize`, `initialized`, the lowered call, and the call's answer read off the stream; an address on
-//! another origin, a channel that fails or ends early and a POST that is refused leave the stateless answer
-//! standing.
-
 use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
@@ -48,12 +42,10 @@ fn link() -> Link {
     Link::new(template(), refused())
 }
 
-/// A named event as core's SSE framing delivers it (CH_FRAME_SSE): `event: <name>\ndata: <data>`.
 fn event(name: &str, data: &str) -> Vec<u8> {
     format!("event: {name}\ndata: {data}").into_bytes()
 }
 
-/// A `message` event as core delivers it: its data alone.
 fn message(value: &Value) -> Vec<u8> {
     value.to_string().into_bytes()
 }
@@ -112,7 +104,6 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     let body: Value = busbar_plugin_sdk::json::parse(&init.call.body).unwrap();
     assert_eq!(body["method"], "initialize");
     assert_eq!(body["params"]["protocolVersion"], "2024-11-05");
-    // The POST's own answer is not the member's: it says nothing until the stream does.
     assert_eq!(link.posted(init.exchange, 202), LinkStep::Wait);
 
     let initialized = sent(link.message(&message(&offer())));
@@ -148,10 +139,6 @@ fn the_climb_is_endpoint_initialize_initialized_call_and_the_answer_off_the_stre
     );
 }
 
-/// An address the `endpoint` event names as a path is a path on the endpoint's ORIGIN (plane revision 2,
-/// `UP_ORIGIN_PATH`; 2A-sec DESIGN-RULING XD-MCP-4): every POST of the link says so, the ones `carry` lowers
-/// included; the GET that opened the stream (the member's own url) does not. A relative address joins under
-/// the member's url as before; a path core would refuse to send (`plane::origin_path_ok`) is never posted to.
 #[test]
 fn a_path_the_stream_names_is_posted_to_on_the_members_origin() {
     assert!(
@@ -202,10 +189,8 @@ fn a_path_the_stream_names_is_posted_to_on_the_members_origin() {
 #[test]
 fn unrelated_messages_are_read_in_order() {
     let mut link = link();
-    // A stream event that is no endpoint names no address: the link still waits for one.
     assert_eq!(link.message(b"event: ping\ndata: 1"), LinkStep::Wait);
     sent(link.message(&event("endpoint", "/m?s=1")));
-    // A notification the member sends first is not initialize's answer.
     let note = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {}});
     assert_eq!(link.message(&message(&note)), LinkStep::Wait);
     sent(link.message(&message(&offer())));
@@ -225,7 +210,6 @@ fn an_address_on_another_origin_is_never_followed() {
 #[test]
 fn a_failed_channel_or_bytes_that_are_no_text_abandon_the_link_and_a_failed_post_keeps_its_status()
 {
-    // The channel could not be attached, or ended before the call was answered (core's P_ERROR on LINK).
     assert_eq!(link().broken(), LinkStep::Abandon);
     assert_eq!(link().message(&[0xff, 0xfe]), LinkStep::Abandon);
     let mut link = link();
@@ -268,7 +252,6 @@ fn a_members_message_ahead_of_the_calls_answer_is_kept_for_the_call_to_relay() {
     let init = sent(link.message(&event("endpoint", "/messages?sessionId=abc")));
     assert_eq!(link.posted(init.exchange, 202), LinkStep::Wait);
     let initialized = sent(link.message(&message(&offer())));
-    // Nothing the member says before the call is out is the call's.
     assert!(link.take_notices().is_empty());
     let call = sent(link.posted(initialized.exchange, 202));
     assert_eq!(link.posted(call.exchange, 202), LinkStep::Wait);

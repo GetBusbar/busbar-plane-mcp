@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The line carrier's meanings: the fields a body implies, the stdio-era verbs, busbar's
-//! own asks issued in order and their retry, and what a line that answers busbar is.
-
 use busbar_plugin_sdk::json::json;
 
 use super::*;
@@ -247,7 +244,6 @@ fn an_unknown_requested_line_revision_uses_the_shared_session_negotiation() {
     assert_eq!(answer["result"]["protocolVersion"], revision.wire());
 }
 
-/// The `input_required` answer carrying `result`, as a line's caller is answered it.
 fn answer_of(result: &Value) -> crate::raw::Raw {
     crate::raw::Raw::of(&json!({ "jsonrpc": "2.0", "id": "call-0", "result": result }))
 }

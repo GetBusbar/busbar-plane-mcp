@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The arrival's body read against the path it replaced: for a corpus of bodies (normal and malformed),
-//! the arrival and the message's bytes are those of a parsed tree written again.
+//! Differential tests verifying single-pass `arrive_body` matches parsed `Value` tree arrival.
 
 use super::*;
 
 const ID: &str = "0123456789abcdef0123456789abcdef";
 
-/// The path before: a tree parsed from the body, the arrival over it, the message written from it.
 fn oracle(
     session: Option<&str>,
     version: Option<&str>,
@@ -90,13 +88,11 @@ fn corpus() -> Vec<Vec<u8>> {
         .collect();
     bodies.push(vec![0xff, 0xfe, b'{', b'}']);
     bodies.push(b"{\"id\":\"\xc3\x28\"}".to_vec());
-    // Deep: under and over the depth bound.
     for depth in [8, 64, 128, 129, 512, 5000] {
         let mut deep = "[".repeat(depth);
         deep.push_str(&"]".repeat(depth));
         bodies.push(deep.into_bytes());
     }
-    // Large: a long string and a wide object.
     let big = format!(
         "{{\"id\":1,\"method\":\"tools/call\",\"params\":{{\"text\":\"{}\"}}}}",
         "x".repeat(300_000)

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The old `a_held_stream_is_never_ended_for_another` and `a_caller_at_its_subscription_quota_is_refused_and_evicts_no_other_caller`,
-//! over the quota table: sixteen streams are held, the seventeenth is refused, nothing is evicted for it, another
-//! owner is unaffected, and a stream's place is released when it ends.
-
 use std::sync::Arc;
 
 use super::*;
@@ -55,8 +51,6 @@ fn the_refusal_is_a_429_that_names_the_quota() {
     );
 }
 
-/// The instance-wide cap: once the instance holds its most, every owner's next stream is refused (503, the
-/// instance's words, not the owner quota's), nothing is ended for it, and a place frees when any stream ends.
 #[test]
 fn the_instance_holds_at_most_its_cap_across_owners() {
     assert_eq!(MAX_STREAMS_PER_INSTANCE, 4_096);
@@ -100,7 +94,6 @@ fn the_default_instance_admits_its_exact_aggregate_quota() {
     assert!(streams.hold("new owner").is_some());
 }
 
-/// An owner at its own quota is refused in the quota's words even when the instance has room.
 #[test]
 fn an_owner_at_its_quota_is_refused_in_the_quotas_words() {
     let streams = Arc::new(Streams::default());
@@ -115,7 +108,6 @@ fn an_owner_at_its_quota_is_refused_in_the_quotas_words() {
     );
 }
 
-/// The quota sentence names the quota the plane holds, as the sentence written with `format!` did.
 #[test]
 fn the_quota_sentence_names_the_quota() {
     assert_eq!(
@@ -127,8 +119,6 @@ fn the_quota_sentence_names_the_quota() {
     );
 }
 
-/// The owner's name the table keeps (copied once, when its first stream is held) is released with its last
-/// stream: no entry outlives the streams it counts (RULING-allocation: we allocate, we use it, we release it).
 #[test]
 fn an_owners_kept_name_is_released_with_its_last_stream() {
     let streams = std::sync::Arc::new(super::Streams::with_cap(8));

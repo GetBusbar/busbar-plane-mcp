@@ -4,7 +4,6 @@
 use super::*;
 use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
 
-/// The tests keep their trees; these adapters hand the functions their bytes.
 fn classify_post(body: &Value, session: Option<&str>, at: Option<&str>) -> PostKind {
     super::classify_post(&crate::codec::json(body), session, at)
 }
@@ -32,7 +31,6 @@ fn param_mirror(schema: Option<&Value>, arguments: Option<&Raw>) -> Vec<(String,
     mirror
 }
 
-/// A result lowered as an answer is: whether it can be, and what it becomes.
 fn lower_result(result: &mut Value) -> bool {
     let answer = crate::codec::json(&json!({"id": 1, "result": result.clone()}));
     let mut out = Vec::new();
@@ -139,7 +137,6 @@ fn red_no_stateless_only_method_reaches_a_session_client() {
     }
 }
 
-/// The fields a body implies, as rows.
 fn fields_of(body: &busbar_plugin_sdk::json::Value) -> Vec<(String, String)> {
     let mut out = crate::client::jsonrpc::Headers::default();
     crate::codec::mirrored(&crate::codec::json(body), &mut out);
@@ -303,9 +300,6 @@ fn the_annotation_walk_keeps_header_order_case_and_last_decoded_argument_names()
     );
 }
 
-/// LOWERING CUTS ONLY THE STATELESS-ONLY MEMBERS' SPANS: an answer with nothing to lower is its own
-/// bytes; one with them keeps every other member's order, spacing and number spelling, wherever
-/// the cut members sit (first, between, last, all); an incomplete result is not expressible.
 #[test]
 fn lowering_an_answer_splices_its_own_bytes() {
     let plain = br#"{"id":1,"result":{"z":1.0,"a":1e3}}"#;
@@ -354,8 +348,7 @@ fn lowering_an_answer_splices_its_own_bytes() {
     );
     assert_eq!(lower_answer(b"not json", None, &mut out), None);
 }
-/// M3-1: a bare CR is JSON whitespace, and every event-stream reader ends a line at one; a frame
-/// splits on CR, LF and CRLF alike, so no `data:` line carries a CR.
+/// Bare CR is JSON whitespace and an SSE line terminator, so data framing must split on CR.
 #[test]
 fn a_bare_cr_in_framed_data_ends_its_data_line() {
     let framed = frame(None, Some(EVENT_MESSAGE), "{\"a\":1\r,\"b\":2}");

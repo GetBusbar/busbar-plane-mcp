@@ -131,7 +131,6 @@ fn a_resolved_distrust_keeps_its_server_and_digest_in_the_call_log() {
     }
 }
 
-/// The custom parameter headers an entry's annotations make of `arguments`.
 fn mirror_of(entry: &ToolEntry, arguments: &Value) -> Vec<(String, String)> {
     let mut mirror = Vec::new();
     crate::adapt::param_mirror(

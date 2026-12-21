@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! What the plane keeps per line carrier (IF 12.23, C-LINE-CARRIER): the negotiated revision kept across
-//! lines, busbar's own asks as live requests with the retry at the end, an ask nobody answers lapsed by the
-//! tick, a subscription stepped by the tick, and everything dropped when the carrier ends.
-
 use busbar_plugin_sdk::json::{json, JsonValueTrait as _, Value};
 
 use super::*;
@@ -52,12 +48,10 @@ fn input_required() -> Value {
     })
 }
 
-/// The `input_required` answer a livened round is read from, and handed back when it is not answered.
 fn fallback() -> crate::raw::Raw {
     fallback_of(&input_required())
 }
 
-/// The answer carrying `result`.
 fn fallback_of(result: &Value) -> crate::raw::Raw {
     crate::raw::Raw::of(&json!({ "jsonrpc": "2.0", "id": "call-0", "result": result }))
 }
@@ -66,8 +60,6 @@ fn line_of(bytes: &[u8]) -> Value {
     busbar_plugin_sdk::json::parse(bytes).expect("a line is JSON")
 }
 
-/// (b) A call answered `input_required`: busbar writes its own request (`busbar:<n>`), the caller's answer
-/// leads to the next ask, and the last answer leads to the retry under the caller's own id.
 #[test]
 fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     let carriers = Carriers::default();
@@ -118,7 +110,6 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     );
 }
 
-/// An ask the caller answers with an error hands it the `input_required` result itself.
 #[test]
 fn a_failed_ask_hands_the_caller_the_result_itself() {
     let carriers = Carriers::default();
@@ -139,7 +130,6 @@ fn a_failed_ask_hands_the_caller_the_result_itself() {
     );
 }
 
-/// An ask left unanswered past its timeout is lapsed by the tick, and its caller handed the result itself.
 #[test]
 fn an_ask_left_unanswered_is_lapsed_by_the_tick() {
     let carriers = Carriers::default();
@@ -190,7 +180,6 @@ fn an_answer_at_the_deadline_releases_the_fallback_once() {
     );
 }
 
-/// A request is livened at most `MAX_LIVE_ASK_ROUNDS` times, and a carrier holds at most `MAX_LIVE_ASKS`.
 #[test]
 fn a_carrier_drives_a_bounded_number_of_asks() {
     let carriers = Carriers::default();
@@ -224,7 +213,6 @@ fn a_carrier_drives_a_bounded_number_of_asks() {
         .is_none());
 }
 
-/// `notifications/cancelled` drops the asks its request was waiting on, and only those.
 #[test]
 fn a_cancel_drops_the_asks_of_its_request() {
     let carriers = Carriers::default();
@@ -245,7 +233,6 @@ fn a_cancel_drops_the_asks_of_its_request() {
     assert!(carriers.cancel(5, &json!("call-1")));
 }
 
-/// (a) The revision a carrier negotiated is kept across its lines; another carrier has none.
 #[test]
 fn a_carrier_keeps_the_revision_it_negotiated() {
     let carriers = Carriers::default();
@@ -255,8 +242,6 @@ fn a_carrier_keeps_the_revision_it_negotiated() {
     assert_eq!(carriers.revision(10), None);
 }
 
-/// (c) A subscription: acknowledged by its opening, then the tick emits the change when the catalogue its caller
-/// can see moved, a `ping` when it has been quiet for its keepalive, and its last frame at its bound.
 #[test]
 fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick() {
     let carriers = Carriers::default();
@@ -306,7 +291,6 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
         .into_iter()
         .map(|(kind, name)| (format!("{kind}:{name}"), true))
         .collect();
-    // The grants a subscription watches under are the ones it opened with: the new tool is not among them.
     assert!(more_grants.len() > everything.len());
     assert!(carriers.tick(2, &more, &|_| false).is_empty());
 
@@ -331,7 +315,6 @@ fn a_held_subscription_emits_its_changes_its_keepalive_and_its_end_on_the_tick()
     );
 }
 
-/// A carrier holds a bounded number of subscriptions; one past the bound is refused and evicts nothing.
 #[test]
 fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     let carriers = Carriers::default();
@@ -376,8 +359,6 @@ fn a_carrier_holds_a_bounded_number_of_subscriptions() {
     }
 }
 
-/// (d) The end of a carrier drops everything it held, and only its own; the instance holds a bounded number
-/// of carriers.
 #[test]
 fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
     let carriers = Carriers::default();
@@ -410,8 +391,6 @@ fn the_end_of_a_carrier_drops_its_state_and_the_instance_bounds_its_carriers() {
     assert_eq!(carriers.revision(1_000_000), Some(Revision::R2025_06_18));
 }
 
-/// A subscription's change detection reads the catalogue as `tools/list` does: a tool the trust book hides is
-/// not in it, so hiding one that was listed is a change and a tool hidden before and after is not.
 #[test]
 fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
     let cat = catalogue(1, SECTION_MORE);
@@ -442,7 +421,6 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
         listen
     };
 
-    // Hidden when it opened and hidden on the tick: nothing changed.
     let carriers = Carriers::default();
     assert!(carriers
         .subscribe_watched(
@@ -454,7 +432,6 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
         .is_some());
     assert!(carriers.tick(1, &cat, &hide_stat).is_empty());
 
-    // Listed when it opened and hidden on the tick: the list the caller can read changed.
     let carriers = Carriers::default();
     assert!(carriers
         .subscribe_watched(
@@ -472,10 +449,6 @@ fn the_tick_hides_what_the_trust_book_hides_from_change_detection() {
     );
 }
 
-/// THE WATCHER (the line subscription's own session, which can ask core what the tick cannot): what it read
-/// in its last round is what the tick steps on. A tool the trust book now quarantines is hidden from change
-/// detection (a change, written), grants it re-read stand in for the opening's, and once the subscription is
-/// gone the watcher is told to stop.
 #[test]
 fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     let cat = catalogue(1, SECTION_MORE);
@@ -515,7 +488,6 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
         "nothing moved"
     );
 
-    // The watcher's round: the trust book now quarantines `stat`.
     let hidden = quarantined(&cat, "fs", "stat");
     assert!(carriers.regrant(
         1,
@@ -551,7 +523,6 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
         line_of(&owed[0].1)["method"],
         "notifications/tools/list_changed"
     );
-    // Another carrier's number, or a subscription that is not held, is not re-granted.
     assert!(!carriers.regrant(
         2,
         sub,
@@ -579,8 +550,6 @@ fn a_watched_subscription_steps_on_what_its_watcher_last_read() {
     );
 }
 
-/// A caller whose permission lapsed (its watcher found it holds no grant any more) is ended on the next
-/// tick, with the request's own last frame, and the watcher's next round finds the subscription gone.
 #[test]
 fn a_lapsed_caller_is_ended_on_the_next_tick() {
     let cat = catalogue(1, SECTION);
@@ -631,7 +600,6 @@ fn a_lapsed_caller_is_ended_on_the_next_tick() {
     ));
 }
 
-/// The grants `kind:name -> granted` as a call keeps them (by kind, then name).
 fn by_kind(flat: &std::collections::BTreeMap<String, bool>) -> crate::session::Grants {
     let mut grants = crate::session::Grants::new();
     for (grant, granted) in flat {
@@ -647,7 +615,6 @@ fn by_kind(flat: &std::collections::BTreeMap<String, bool>) -> crate::session::G
     grants
 }
 
-/// The trust book's verdicts holding `server`'s `tool` quarantined.
 fn quarantined(cat: &Catalogue, server: &str, tool: &str) -> crate::catalogue::Verdicts {
     let entry = cat
         .all_tools()

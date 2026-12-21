@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The roots epoch as a record: a caller announcing its roots moved writes a fresh random epoch under its
-//! own scope; every ask state is sealed under the epoch read when it was minted, so a roots answer sealed
-//! under an older epoch is refused as stale (`ask`'s rule, `state_stale_roots`).
-
 use busbar_plugin_sdk::plane::{tag, CommitRec};
 use busbar_plugin_sdk::records::{commit, tag as generic, RecDelRec, RecPredRec, Records, Reply};
 
