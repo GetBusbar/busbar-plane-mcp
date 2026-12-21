@@ -26,6 +26,13 @@ test('the plane report counts the 2026-07-28 run that fronts the kit reference s
   assert.doesNotMatch(report, /\.mcp-conformance\/subject/);
 });
 
+test('gate subject/plugin SHA-256 verification fails closed with --strict and explicit hash validation', () => {
+  const mcp = read('testing/conformance/mcp.sh');
+  assert.match(mcp, /sha256sum -c --strict --quiet/);
+  assert.match(mcp, /BUSBAR_CONFORMANCE_SUBJECT_SHA256:-.*\[0-9a-fA-F\]\{64\}/);
+  assert.match(mcp, /BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-.*\[0-9a-fA-F\]\{64\}/);
+});
+
 test('the staged tools carry the SDK reference client', () => {
   assert.match(read('testing/conformance/mcp-tools/stage.sh'), /test\/conformance\/src\/everythingClient\.ts/);
   assert.match(read('testing/conformance/mcp-tools/runtime.sh'), /export MCP_SDK_CLIENT_FIXTURE=/);
