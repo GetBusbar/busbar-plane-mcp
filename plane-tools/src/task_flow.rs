@@ -1,7 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Session driver for MCP tasks: creation, runner lease/cancel ticks, parks, and `tasks/{get,update,cancel}`.
+//! THE TASKS EXTENSION ON THE PLANE: who creates a task, who runs it, and how the `tasks/*` verbs read and
+//! move it, as IF 8.6's mapping row states it. The task itself (its records, shapes, transitions) is
+//! [`crate::tool_tasks`]; this module is the half of the session that drives core with it.
+//!
+//! - **Create** (a `tools/call` that creates a task): COMMIT the task's records under `PRED_ABSENT`, then
+//!   FORWARD; this session is the RUNNER. The caller's `CreateTaskResult` is written, and the session
+//!   DETACHed, when the member has taken the call (its head is `ATT_OK`, or the call went out on its channel):
+//!   nothing reaches the client before core has decided the attempt.
+//! - **Runner**: WAKE_AT every second; each tick LOOKUPs `task/<id>` and a state other than its own means the
+//!   task was cancelled from some replica: it stops spending (UP_CUT) and FINISHes. Every third of the lease
+//!   it conditionally renews the lease. Its progress and result are COMMITs predicated on the state it wrote, so a
+//!   cancel committed first always wins.
+//! - **A park** (the task's own asks, or the upstream's relayed): COMMIT `input_required`, then the session
+//!   ends: no session waits on a human.
+//! - **`tasks/get`** reads the task's state and layout before fetching a terminal result. A `working` task
+//!   whose lease is gone can be settled `failed` if the state is unchanged and the lease is still absent.
+//! - **`tasks/cancel`** COMMITs `cancelled` under the state it read; a conflict re-reads once.
+//! - **`tasks/update`** COMMITs the answers; once every ask is answered the same commit takes the next
+//!   generation's run claim, and THIS session continues the task: the continued call is admitted again as a
+//!   `tools/call` (its grant and trust are asked afresh, its destinations judged), FORWARDed, and the update's
+//!   empty acknowledgement is the client's answer once the member has taken it.
+//!
+//! It drives the `session` module's [`Call`] and sits beside it, outside the request-path module tree.
 
 mod active_read;
 mod versioned;
@@ -29,6 +51,7 @@ use crate::tool_tasks::{
 use crate::wire;
 use crate::Mcp;
 
+/// What a task verb is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verb {
     Get,
@@ -36,45 +59,62 @@ pub(crate) enum Verb {
     Update,
 }
 
+/// What the client is owed once the task is under way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ack {
+    /// The `CreateTaskResult` of a `tools/call`.
     Created,
+    /// The empty acknowledgement of a `tasks/update`.
     Updated,
 }
 
+/// How a continued call is admitted again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Resume {
+    /// The operator's asks were answered for the task's admitted binding.
     Own,
+    /// The upstream's ask was answered: the retry presents busbar's state, bound to this digest.
     Relay(String),
 }
 
+/// What the verb does when its commit lands.
 #[derive(Debug)]
 enum Then {
+    /// A start: `parked` = the task was created parked on its own first round.
     Start {
         parked: bool,
     },
+    /// Return a recovered terminal task once its commit has landed.
     Recovered(Vec<u8>),
+    /// A cancel: the empty acknowledgement and its audit row.
     Cancelled,
     Partial,
+    /// An update: stay parked, or continue the task here.
     Update {
         next: Next,
         answers: Raw,
         relayed: Raw,
         local: Box<Task>,
     },
+    /// Parked again before the call went out: acknowledge and end.
     Parked,
     DispatchRoots,
+    /// A runner's terminal result is being committed.
     Settled {
-        /// Unacknowledged call can receive its connection refusal after the terminal write lands.
+        /// An unacknowledged call can receive its connection refusal after the terminal write lands.
         on_applied: Option<Refusal>,
     },
 }
 
 #[derive(Debug)]
 enum TaskRead {
+    /// Exact lookups of the task's state, metadata and terminal layout.
     Header,
+    /// The re-read of the state and metadata that confirms a versioned read.
     Active(Box<ActiveRead>),
+    /// The exact dependencies selected by the versioned active header.
     Versioned(DependencyRead),
+    /// The selected terminal namespace and a confirmation of the state record.
     Terminal {
         task: Box<Task>,
         layout: TerminalLayout,
@@ -84,6 +124,8 @@ enum TaskRead {
     },
 }
 
+/// What a landed `tasks/update` resumes: the park, the state its commit wrote, the task as it now stands, and
+/// the answers to the task's own asks and to its upstream's.
 struct Continue {
     park: Park,
     state: State,
@@ -92,11 +134,16 @@ struct Continue {
     relayed: Raw,
 }
 
+/// What a session that is, or acts on, a task keeps.
 #[derive(Debug)]
 pub(crate) struct TaskCall {
+    /// The `taskId`.
     pub id: TaskId,
+    /// The verb, when this session started as one.
     pub verb: Option<Verb>,
+    /// The JSON-RPC id of the request that began this session.
     pub rpc_id: Raw,
+    /// The records of the read in flight, `(key, value)`.
     hits: Vec<(Vec<u8>, Vec<u8>)>,
     read: TaskRead,
     /// Shared across all dependency lookups and the one header restart.
@@ -108,16 +155,26 @@ pub(crate) struct TaskCall {
     heartbeat_sent_ns: Option<u64>,
     lease_until_ns: u64,
     then: Option<Then>,
+    /// The task as this session last wrote it.
     pub local: Option<Task>,
+    /// The exact state bytes this runner last wrote.
     pub own: Vec<u8>,
+    /// This session is the runner: its call is forwarded.
     pub runner: bool,
+    /// How a continued call is admitted again.
     pub resume: Option<Resume>,
+    /// The original operator binding, retained while the task runs and through any relay.
     operator: Option<Arc<OperatorBinding>>,
     pub(crate) inputs: Option<tasks::OperatorInputs>,
+    /// The answers to the task's own asks, which a continued call's arguments carry.
     pub answers: Raw,
+    /// What the client is owed.
     pub ack: Ack,
+    /// The call went out: ticks and the settle go through the runner's paths.
     pub live: bool,
+    /// The task has been settled or parked by this session: nothing more is written.
     pub settling: bool,
+    /// When the lease is next renewed (the host's monotonic clock).
     lease_due_ns: u64,
 }
 
@@ -176,6 +233,7 @@ impl TaskCall {
         !self.settling && now_ns < self.lease_until_ns
     }
 
+    /// A runner whose call went out at `sent_ns`, its lease taken then (the session gate's tests).
     #[cfg(test)]
     pub(crate) fn live_for_test(sent_ns: u64) -> Self {
         let mut t = TaskCall::new(
@@ -194,11 +252,13 @@ impl TaskCall {
         matches!(self.then, Some(Then::Parked))
     }
 
-    /// Older relay without an operator binding can continue only with no evidence of earlier operator answers.
+    /// An older relay without an operator binding can continue only if there is no evidence of
+    /// earlier operator answers.
     pub(crate) fn unbound_relay(&self) -> bool {
         matches!(self.resume, Some(Resume::Relay(_))) && self.operator.is_none()
     }
 
+    /// The body the client is owed.
     fn ack_body(&self) -> Vec<u8> {
         match (&self.ack, &self.local) {
             (Ack::Created, Some(task)) => tasks::task_result(&self.rpc_id, task.created()),
@@ -207,6 +267,7 @@ impl TaskCall {
     }
 }
 
+/// The `data` of a refusal for a task that could not be started.
 #[derive(serde::Serialize)]
 struct Unavailable {
     reason: &'static str,
@@ -226,7 +287,7 @@ fn start_unavailable(id: Raw) -> Refusal {
     }
 }
 
-/// Fields kept in byte order for canonical serialization.
+/// `notifications/cancelled` for the call the runner sent. Members in byte order.
 #[derive(serde::Serialize)]
 struct Cancelled {
     jsonrpc: &'static str,
@@ -234,6 +295,7 @@ struct Cancelled {
     params: CancelledParams,
 }
 
+/// Its params. Members in byte order.
 #[derive(serde::Serialize)]
 struct CancelledParams {
     reason: &'static str,
@@ -241,12 +303,14 @@ struct CancelledParams {
     request_id: crate::raw::Raw,
 }
 
+/// The empty successful result, `{"resultType":"complete"}`.
 #[derive(serde::Serialize)]
 struct Done {
     #[serde(rename = "resultType")]
     result_type: &'static str,
 }
 
+/// The answer to `id` that carries nothing but its `resultType`.
 fn done(id: &impl serde::Serialize) -> Vec<u8> {
     crate::answer::complete_typed(
         id,
@@ -256,6 +320,7 @@ fn done(id: &impl serde::Serialize) -> Vec<u8> {
     )
 }
 
+/// Whether `id` is shaped like a task id this plane minted.
 pub(crate) fn well_formed(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -263,11 +328,12 @@ pub(crate) fn well_formed(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The host's wall clock in Unix milliseconds, read at the entry of the current callback.
 fn wall_ms(s: &Call) -> u64 {
     s.wall_ns / 1_000_000
 }
 
-/// Floor prevents backward timestamps if the host wall clock steps back.
+/// A runner transition cannot move the task's timestamp backwards, even if the host clock did.
 #[cfg(test)]
 fn runner_transition(local: &Task, status: Status, callback_ms: u64) -> State {
     let at = callback_ms
@@ -276,6 +342,7 @@ fn runner_transition(local: &Task, status: Status, callback_ms: u64) -> State {
     local.state.moved(status, at)
 }
 
+/// A `-32602` refusal.
 fn invalid(id: &impl serde::Serialize, message: String) -> Refusal {
     Refusal {
         status: 400,
@@ -317,6 +384,7 @@ pub(crate) fn operator_roots_present(
         })
 }
 
+/// The task could not be moved right now.
 fn busy(id: &impl serde::Serialize) -> Refusal {
     Refusal {
         status: 503,
@@ -350,6 +418,7 @@ fn answer_task(s: &mut Call, out: &mut Out<'_>, id: &Raw, task: &Task) -> Result
     s.answer(out, 200, &body)
 }
 
+/// A COMMIT of the operations `ops` writes, in the call's reused buffer `buf`.
 fn commit(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -361,11 +430,13 @@ fn commit(
     })
 }
 
+/// SETTLE the task this session runs. Acknowledge the already committed start or update while the
+/// terminal commit is in flight.
 pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: &End) -> Result<(), Fail> {
     end_task_with_reply(s, out, end, None)
 }
 
-/// Connection refusals can carry a one-use address, so keep the reply in this invocation alone.
+/// A connection refusal can carry a one-use address. Keep its reply in this invocation alone.
 pub(crate) fn end_task_with_reply(
     s: &mut Call,
     out: &mut Out<'_>,
@@ -404,7 +475,9 @@ pub(crate) fn reject_changed_operator_task(s: &mut Call, out: &mut Out<'_>) -> R
     )
 }
 
-/// Parked tasks skip upstream verify-on-call, so check the trust book verdict before parking.
+/// A park sends nothing, so the look a drifted tool was admitted on (VERIFY-ON-CALL) never runs: before a task
+/// parks on its own operator round (a new task's first, a resumed task's next), the book's current verdict
+/// decides. `Some` = the refusal to answer (its grant was already asked afresh by the admission).
 fn drifted_park(s: &Call, admitted: &AdmittedCall) -> Option<call::Admission> {
     let verdict = s
         .trusted
@@ -414,6 +487,8 @@ fn drifted_park(s: &Call, admitted: &AdmittedCall) -> Option<call::Admission> {
     call::drifted_refusal(&admitted.id, &admitted.entry, verdict)
 }
 
+/// PARK the task this session runs: the document's chunks, then the commit to `input_required` predicated on
+/// the state it last wrote. The session ends when the commit is answered.
 pub(crate) fn park_task(
     s: &mut Call,
     out: &mut Out<'_>,
@@ -464,7 +539,8 @@ pub(crate) fn park_task(
     ack
 }
 
-/// Routes commit completion to `Stage::TaskCommit` if not yet forwarded, else `Mcp::task_settled`.
+/// A settle or park commit is in flight: a session whose call has not gone out hears its answer through the
+/// stage (the verb's), one that is running through the runner's own path ([`Mcp::task_settled`]).
 fn answered_by_stage(s: &mut Call, then: Then) {
     s.waiting |= wait::COMMIT;
     if let Some(t) = s.task.as_mut() {
@@ -475,6 +551,8 @@ fn answered_by_stage(s: &mut Call, then: Then) {
     }
 }
 
+/// The caller's answer, if it has not been answered: the task's creation result, or the update's
+/// acknowledgement.
 fn respond_ack(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     if s.responded {
         return Ok(());
@@ -486,6 +564,7 @@ fn respond_ack(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
 }
 
 impl Mcp {
+    /// A `tasks/get`, `tasks/update` or `tasks/cancel`: check the declaration and id before reading the task.
     pub(crate) fn task_gather(
         &self,
         call: &mut Call,
@@ -515,6 +594,7 @@ impl Mcp {
         self.task_read(call, out)
     }
 
+    /// Look up the small records shared by active and terminal tasks.
     fn task_read(&self, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(t) = call.task.as_mut() else {
             return Ok(());
@@ -533,6 +613,7 @@ impl Mcp {
         Ok(())
     }
 
+    /// The task is read: decide the verb.
     pub(crate) fn task_read_done(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(t) = s.task.as_mut() else {
             return Ok(());
@@ -716,6 +797,7 @@ impl Mcp {
         }
     }
 
+    /// A commit is in flight: wait for its answer.
     fn task_commit(&self, s: &mut Call, then: Then, read: Option<Task>) {
         if let Some(t) = s.task.as_mut() {
             t.then = Some(then);
@@ -725,6 +807,7 @@ impl Mcp {
         s.stage = Stage::TaskCommit;
     }
 
+    /// The empty acknowledgement of a verb that changed nothing (or a cancel), with its audit row.
     fn task_ack(&self, s: &mut Call, out: &mut Out<'_>, cancelled: bool) -> Result<(), Fail> {
         let Some(t) = s.task.as_ref() else {
             return Ok(());
@@ -743,6 +826,7 @@ impl Mcp {
         s.answer(out, 200, &done(&rpc_id))
     }
 
+    /// Core's outcome for the commit written by a verb or a task before forwarding.
     pub(crate) fn task_committed(
         &self,
         h: &Host,
@@ -841,6 +925,7 @@ impl Mcp {
         }
     }
 
+    /// This node continues the task a `tasks/update` resumed: the call is admitted again as a `tools/call`.
     fn task_continue(
         &self,
         h: &Host,
@@ -930,6 +1015,8 @@ impl Mcp {
         self.gather(h, s, out)
     }
 
+    /// The call a `tools/call` admitted creates a task: the records (under `PRED_ABSENT`), parked on the
+    /// task's own first round of asks, or running.
     pub(crate) fn task_create(
         &self,
         h: &Host,
@@ -940,6 +1027,7 @@ impl Mcp {
         let Ok(random) = h.random::<16>() else {
             return s.refuse(out, &start_unavailable(admitted.id));
         };
+        // 16 random bytes are 22 url-safe base64 digits, encoded on the stack.
         let mut minted = [0u8; 22];
         let id = URL_SAFE_NO_PAD
             .encode_slice(random, &mut minted)
@@ -1025,6 +1113,7 @@ impl Mcp {
         Ok(())
     }
 
+    /// The start landed: a parked task is answered and the session ends; a running task's call goes out.
     fn task_started(
         &self,
         h: &Host,
@@ -1049,6 +1138,7 @@ impl Mcp {
         self.task_forward(h, s, admitted, out)
     }
 
+    /// FORWARD the call of a task that runs here; the session keeps `admitted` (no copy of it is made).
     pub(crate) fn task_forward(
         &self,
         h: &Host,
@@ -1101,6 +1191,8 @@ impl Mcp {
         Ok(())
     }
 
+    /// The member has taken the call: the client is answered (the creation result, or the update's
+    /// acknowledgement), the session outlives that answer, and the runner's clock starts.
     pub(crate) fn task_respond(
         &self,
         h: &Host,
@@ -1126,6 +1218,8 @@ impl Mcp {
         s.arm_runner(out, s.runner_due.map_or(next, |due| due.min(next)))
     }
 
+    /// The call of a continued task is admitted again: a round of the task's own asks still unanswered parks it
+    /// once more, otherwise the call goes out.
     pub(crate) fn task_gate(
         &self,
         h: &Host,
@@ -1187,6 +1281,8 @@ impl Mcp {
         self.task_forward(h, s, std::sync::Arc::new(admitted), out)
     }
 
+    /// The member answered the call a task runs: the tool's own result settles it `completed` (`isError` and all),
+    /// an upstream failure `failed`, an ask the member put to its caller parks it on that ask.
     pub(crate) fn task_settle(
         &self,
         h: &Host,
@@ -1259,6 +1355,7 @@ impl Mcp {
         }
     }
 
+    /// The runner's timer: read the task's state, and keep the lease.
     pub(crate) fn task_tick(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(t) = s.task.as_mut() else {
             return Ok(());
@@ -1316,6 +1413,8 @@ impl Mcp {
         self.stop_task_runner(s, out)
     }
 
+    /// The runner read its task: still its own state, or the task was moved (cancelled from some replica, or
+    /// expired) and it stops spending.
     pub(crate) fn task_tick_read(
         &self,
         h: &Host,
@@ -1373,6 +1472,7 @@ impl Mcp {
         Ok(())
     }
 
+    /// The runner's settle or park commit was answered.
     pub(crate) fn task_settled(
         &self,
         s: &mut Call,
@@ -1436,6 +1536,7 @@ fn finish_terminal(
     respond_and_finish(s, out)
 }
 
+/// The caller is answered if it has not been, and the session ends.
 fn respond_and_finish(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     respond_ack(s, out)?;
     s.finish(out)?;
@@ -1443,7 +1544,7 @@ fn respond_and_finish(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Invalidates the in-flight task read, including apparent lookup misses.
+/// A malformed core record invalidates the in-flight task read, including an apparent lookup miss.
 pub(crate) fn malformed_read(s: &mut Call) {
     if s.stage == Stage::TaskRead {
         if let Some(t) = s.task.as_mut() {
@@ -1452,6 +1553,7 @@ pub(crate) fn malformed_read(s: &mut Call) {
     }
 }
 
+/// One record of a LOOKUP answer, kept for the read in flight; whether a task read was waiting for it.
 pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
     // Only the task's own reads: an ask state's lookup, in a continued call's admission, is the ask's.
     let reading = s.stage == Stage::TaskRead;
@@ -1525,14 +1627,16 @@ pub(crate) fn hit(s: &mut Call, head: &LookupHit, tail: &[u8]) -> bool {
     true
 }
 
-/// Applies top-level edits and re-parses via the facade so object keys stay in canonical byte order.
+/// `params` (an object as written) with `edits` made, written once by the facade (an edit inserts at the
+/// front, the facade puts every member in byte order); `params` as it is where nothing changes or it is not
+/// an object.
 fn edited(params: &Raw, edits: &[busbar_plugin_sdk::spans::Edit<'_>]) -> Raw {
     busbar_plugin_sdk::spans::apply_top(params.as_bytes(), edits)
         .and_then(|bytes| busbar_plugin_sdk::json::parse::<Raw>(&bytes).ok())
         .unwrap_or_else(|| params.clone())
 }
 
-/// Fields kept in byte order for canonical serialization.
+/// The call a continuation runs. Members in byte order.
 #[derive(serde::Serialize)]
 struct RunParams<'a> {
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
@@ -1543,7 +1647,9 @@ struct RunParams<'a> {
     name: &'a str,
 }
 
-/// Strips `progressToken` from `_meta` because nothing listens for continuation progress.
+/// The call a continuation runs: the published name, the arguments as admitted (the answers to busbar's own
+/// asks merged in), and the caller's `_meta` (its capabilities), its progress token cut (nobody is listening
+/// for the continuation's progress).
 pub(crate) fn run_params(admitted: &AdmittedCall, params: Option<&Raw>) -> Raw {
     let meta = params
         .and_then(|p| crate::checks::member(p.as_bytes(), "_meta"))

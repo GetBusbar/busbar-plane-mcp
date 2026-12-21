@@ -46,12 +46,14 @@ impl SecretJson {
         prepared.map(|(held, _)| held)
     }
 
+    /// The canonical text, borrowed.
     #[must_use]
     pub(crate) fn as_json(&self) -> &str {
         self.text.as_str()
     }
 }
 
+/// Measure the depth of already validated JSON without rebuilding its containers.
 fn canonical_depth(text: &[u8]) -> Result<usize, SecretJsonError> {
     let mut at = 0;
     let mut depth = 0usize;
@@ -83,7 +85,13 @@ fn canonical_depth(text: &[u8]) -> Result<usize, SecretJsonError> {
     }
 }
 
-// Stack-wipe bounds (~2x peak measured usage for JSON/UTF-8/SHA-256 readers, base + per nesting level).
+/// The stack a read of secret text writes below its caller, as a base plus a step per level the
+/// document nests, measured on engine-devbox-3 by painting the stack and reading back the lowest
+/// byte written (from_secure, decode, digest_of; flat documents of 41 B and 1.2 KiB, nested 16,
+/// 64 and 128 deep). Optimised: at most 2.1 KiB flat, 752 B per level, digest_of 0.9 KiB.
+/// Unoptimised (this crate at opt-level 0, its dependencies at 3): about 3.1 KiB per level, and
+/// the flat residue the wipe tests found lay within 36 KiB of the caller. Each bound is about
+/// twice what was measured.
 #[cfg(not(debug_assertions))]
 const WIPE_BASE: usize = 4 * 1024;
 #[cfg(not(debug_assertions))]
@@ -92,15 +100,23 @@ const WIPE_PER_LEVEL: usize = 1024;
 const WIPE_BASE: usize = 64 * 1024;
 #[cfg(debug_assertions)]
 const WIPE_PER_LEVEL: usize = 6 * 1024;
+/// One frame of [`wipe_chunks`].
 const WIPE_CHUNK: usize = 4 * 1024;
 
-/// Zeroes stack space below the caller to scrub SIMD/UTF-8/SHA-256 register spills before returning.
+/// Overwrite the stack the read that just returned used, for a document nesting `depth` levels.
+/// The SIMD JSON reader and writer, the UTF-8 check and the SHA-256 block function keep 16- to
+/// 64-byte pieces of their input in registers that spill into their own frames, and nothing wipes
+/// a frame when it returns: a short secret (one load holds all of it) survives there whole. Every
+/// reader of secret text calls this on every exit, after the work and before its result goes back
+/// to the caller, so the next frames to use that stack are these (zeroed) and the caller's own.
+/// A plain zero fill, as every hot wipe here is (`secure` rule 5).
 fn wipe_stack(depth: usize) {
     let bytes = WIPE_BASE + depth.min(json::MAX_JSON_DEPTH) * WIPE_PER_LEVEL;
     wipe_chunks(bytes.div_ceil(WIPE_CHUNK));
 }
 
-/// Zeroes `left` stacked frames; post-call `black_box` prevents tail-call reuse and dead-store elimination.
+/// `left` frames of zeroed [`WIPE_CHUNK`] bytes, one below the other. The array is observed after
+/// the inner call too, so each frame stays live (no tail call reuses it) and its zeros are stored.
 #[inline(never)]
 fn wipe_chunks(left: usize) {
     let area = [0_u8; WIPE_CHUNK];
