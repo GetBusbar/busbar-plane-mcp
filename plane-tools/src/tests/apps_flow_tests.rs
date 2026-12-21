@@ -161,7 +161,7 @@ fn only_a_published_uri_names_a_mapping_record() {
 fn a_listing_publishes_session_uris_for_an_enabled_member_and_a_capable_caller() {
     let cfg = enabled_cfg();
     let off = AppsCfg::default();
-    let m = meta();
+    let m = crate::raw::Raw::of(&meta());
     let tool_of = |name: &str| match name {
         "dash" => Some(Listed {
             server: "files",
@@ -311,7 +311,7 @@ fn two_public_tools_sharing_a_resource_get_independent_current_mappings() {
 #[test]
 fn a_caller_without_the_extension_sees_no_ui_metadata_and_no_mapping_is_made() {
     let cfg = enabled_cfg();
-    let m = meta();
+    let m = crate::raw::Raw::of(&meta());
     let tool_of = |name: &str| {
         (name == "dash").then_some(Listed {
             server: "files",
@@ -595,7 +595,7 @@ mod reference {
     use busbar_plugin_sdk::json::{self, Value};
     crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
 
-    fn tool_meta(meta: Option<&Value>, legacy: bool) -> Result<Option<Value>, String> {
+    fn tool_meta(meta: Option<&crate::raw::Raw>, legacy: bool) -> Result<Option<Value>, String> {
         Ok(apps::tool_meta(meta, legacy)?
             .map(|ui| crate::codec::wire_json::parse(ui.as_bytes()).expect("a document")))
     }
@@ -731,9 +731,9 @@ mod reference {
 fn unaffected_byte_rewrites_answer_as_the_tree_rewriters_did() {
     let cfg = enabled_cfg();
     let off = AppsCfg::default();
-    let m = meta();
-    let flat = json!({"ui/resourceUri": ORIGINAL, "x": 1});
-    let bad_meta = json!({"ui": 5});
+    let m = crate::raw::Raw::of(&meta());
+    let flat = crate::raw::Raw::of(&json!({"ui/resourceUri": ORIGINAL, "x": 1}));
+    let bad_meta = crate::raw::Raw::of(&json!({"ui": 5}));
     let tool_of = |name: &str| match name {
         "dash" => Some(Listed {
             server: "files",
