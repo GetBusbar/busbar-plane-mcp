@@ -32,7 +32,7 @@ fn a_positive_verification_ttl_expires_at_its_exact_boundary() {
 
     // Zero TTL skips caching and always returns None.
     let zero_section = crate::statement::test_support::read_tools_section(
-        br#"{"fs":{"url":"https://fs.example/mcp","pin":{"mechanism":"unpinned"},"tools_allow":{"read":{}}}}"#,
+        br#"{"fs":{"url":"https://fs.example/mcp","pin":{"mechanism":"unpinned"},"verify_ttl":"0s","tools_allow":{"read":{}}}}"#,
     )
     .expect("registration");
     let zero_freshness = crate::Freshness::of(&zero_section.servers["fs"]);

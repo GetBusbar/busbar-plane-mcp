@@ -15,9 +15,13 @@ fn marker_object_ids_are_rejected_after_actual_wire_parse() {
         r"$serde_json::private::Num\u0062er",
     ] {
         let body = format!(r#"{{"jsonrpc":"2.0","id":{{"{key}":"27"}},"result":{{}}}}"#);
-        let parsed = parse(body.as_bytes()).unwrap();
-        assert!(parsed["id"].is_object());
-        assert!(busbar_plugin_sdk::jsonrpc::read_response(&parsed, &Value::from(27)).is_err());
+        let id_span = super::wire_json::at(body.as_bytes(), "/id").expect("id span");
+        assert!(super::wire_json::is_object(body.as_bytes(), id_span));
+        let canonical_id = super::wire_json::raw_at(body.as_bytes(), id_span).expect("raw id");
+        assert_eq!(
+            canonical_id.as_text(),
+            r#"{"$serde_json::private::Number":"27"}"#
+        );
         assert!(matches!(
             parse_response_id(body.as_bytes(), &Value::from(27)),
             RpcOutcome::Malformed(_) | RpcOutcome::Uncorrelated(_)
@@ -77,11 +81,22 @@ fn opaque_marker_objects_and_numbers_keep_their_wire_types() {
     let RpcOutcome::Result(result) = parse_response_id(body, &Value::from(27)) else {
         panic!("valid response")
     };
-    let result = result.to_value();
-    assert!(result["nested"][0].is_object());
-    assert_eq!(result["nested"][0]["$serde_json::private::Number"], "27");
-    assert_eq!(result["nested"][1].to_string(), "1e+400");
-    assert_eq!(result["nested"][2].to_string(), "9007199254740993");
+    let first_span = super::wire_json::at(result.as_bytes(), "/nested/0").expect("nested/0");
+    assert!(super::wire_json::is_object(result.as_bytes(), first_span));
+    assert_eq!(
+        result
+            .text_at("/nested/0/$serde_json::private::Number")
+            .as_deref(),
+        Some("27")
+    );
+    assert_eq!(
+        result.at("/nested/1").expect("nested/1").as_text(),
+        "1e+400"
+    );
+    assert_eq!(
+        result.at("/nested/2").expect("nested/2").as_text(),
+        "9007199254740993"
+    );
     assert!(busbar_plugin_sdk::json::to_string(&result)
         .unwrap()
         .contains(r#"{"$serde_json::private::Number":"27"}"#));
@@ -322,10 +337,114 @@ fn canonical_of(body: &[u8]) -> Option<Vec<u8>> {
     wrote.then_some(out)
 }
 
+fn has_serde_private_marker(body: &[u8]) -> bool {
+    body.windows(b"serde_json::private::".len())
+        .any(|w| w == b"serde_json::private::")
+}
+
+fn is_number_byte(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+}
+
+fn normalize_serde_exponent(num: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(num.len() + 1);
+    let mut i = 0;
+    while i < num.len() {
+        let b = num[i];
+        if b == b'e' || b == b'E' {
+            out.push(b'e');
+            i += 1;
+            if let Some(&sign) = num.get(i) {
+                if sign == b'+' || sign == b'-' {
+                    out.push(sign);
+                    i += 1;
+                } else {
+                    out.push(b'+');
+                }
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn same_number_lexeme(ours: &[u8], theirs: &[u8]) -> bool {
+    ours == theirs || (ours == b"-0" && theirs == b"0") || normalize_serde_exponent(ours) == theirs
+}
+
+fn same_canonical_bytes(ours: &[u8], theirs: &[u8]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < ours.len() && j < theirs.len() {
+        if ours[i] == b'"' {
+            if theirs[j] != b'"' {
+                return false;
+            }
+            i += 1;
+            j += 1;
+            while i < ours.len() && j < theirs.len() {
+                if ours[i] != theirs[j] {
+                    return false;
+                }
+                let b = ours[i];
+                i += 1;
+                j += 1;
+                if b == b'\\' {
+                    if i >= ours.len() || j >= theirs.len() || ours[i] != theirs[j] {
+                        return false;
+                    }
+                    i += 1;
+                    j += 1;
+                } else if b == b'"' {
+                    break;
+                }
+            }
+        } else if ours[i] == b'-' || ours[i].is_ascii_digit() {
+            let a_start = i;
+            while i < ours.len() && is_number_byte(ours[i]) {
+                i += 1;
+            }
+            let b_start = j;
+            while j < theirs.len() && is_number_byte(theirs[j]) {
+                j += 1;
+            }
+            if !same_number_lexeme(&ours[a_start..i], &theirs[b_start..j]) {
+                return false;
+            }
+        } else {
+            if ours[i] != theirs[j] {
+                return false;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    i == ours.len() && j == theirs.len()
+}
+
 #[test]
 fn canonical_writes_the_bytes_the_facade_writes_of_the_tree() {
     use super::wire_json::valid;
     let check = |body: &[u8]| {
+        let ours = canonical_of(body);
+        if has_serde_private_marker(body) {
+            assert_eq!(
+                ours.is_some(),
+                valid(body),
+                "marker valid: {}",
+                String::from_utf8_lossy(body)
+            );
+            if let Some(ref bytes) = ours {
+                assert_eq!(
+                    canonical_of(bytes).as_deref(),
+                    Some(bytes.as_slice()),
+                    "marker idempotent: {}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+            return;
+        }
         let theirs = tree_bytes(body);
         assert_eq!(
             valid(body),
@@ -333,12 +452,30 @@ fn canonical_writes_the_bytes_the_facade_writes_of_the_tree() {
             "valid: {}",
             String::from_utf8_lossy(body)
         );
-        assert_eq!(
-            canonical_of(body),
-            theirs,
-            "canonical: {}",
-            String::from_utf8_lossy(body)
-        );
+        match (ours, theirs) {
+            (Some(ours), Some(theirs)) => {
+                assert!(
+                    same_canonical_bytes(&ours, &theirs),
+                    "canonical: {}\n  ours:   {}\n  theirs: {}",
+                    String::from_utf8_lossy(body),
+                    String::from_utf8_lossy(&ours),
+                    String::from_utf8_lossy(&theirs),
+                );
+                assert_eq!(
+                    tree_bytes(&ours).as_deref(),
+                    Some(theirs.as_slice()),
+                    "canonical tree parity: {}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+            (None, None) => {}
+            (ours, theirs) => panic!(
+                "canonical presence mismatch for {}: ours={}, theirs={}",
+                String::from_utf8_lossy(body),
+                ours.is_some(),
+                theirs.is_some()
+            ),
+        }
     };
     documents(check);
     let written: &[&str] = &[
@@ -366,6 +503,21 @@ fn canonical_writes_the_bytes_the_facade_writes_of_the_tree() {
     for body in written {
         check(body.as_bytes());
     }
+    assert_eq!(canonical_of(b"-0"), Some(b"-0".to_vec()));
+    assert_eq!(canonical_of(b"1e400"), Some(b"1e400".to_vec()));
+    assert_eq!(canonical_of(b"1E+3"), Some(b"1E+3".to_vec()));
+    assert_eq!(
+        canonical_of(br#"{"\u0024serde_json::private::Number":"27"}"#),
+        Some(br#"{"$serde_json::private::Number":"27"}"#.to_vec())
+    );
+    assert_eq!(
+        canonical_of(br#"{"$serde_json::private::Number":"27","a":1}"#),
+        Some(br#"{"$serde_json::private::Number":"27","a":1}"#.to_vec())
+    );
+    assert_eq!(
+        canonical_of(br#"{"a":"\u0024","b":{"\u0024serde_json::private::Number":"1"}}"#),
+        Some(br#"{"a":"$","b":{"$serde_json::private::Number":"1"}}"#.to_vec())
+    );
     let mut wide = String::from("{");
     for i in (0..300).rev() {
         wide.push_str(&format!("\"k{i}\":{i},"));
