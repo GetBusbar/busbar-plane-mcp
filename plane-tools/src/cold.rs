@@ -100,12 +100,6 @@ pub(crate) use owned;
 
 #[cold]
 #[inline(never)]
-pub(crate) fn lower(s: &str) -> String {
-    s.to_ascii_lowercase()
-}
-
-#[cold]
-#[inline(never)]
 pub(crate) fn unserved_body(status: u32, description: &str) -> Vec<u8> {
     let error = if status == 404 {
         "not_found"

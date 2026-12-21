@@ -6,12 +6,11 @@
 use std::fmt;
 
 use busbar_plugin_sdk::json;
-use busbar_plugin_sdk::secure::{SecureString, SecureVec};
 
-/// The canonical arguments, wiped on drop. Debug prints their length only.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct SecretJson {
-    text: SecureString,
+/// The canonical arguments, borrowed for the duration of hook projection. Debug prints their length only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SecretJson<'a> {
+    text: &'a str,
 }
 
 #[derive(Debug)]
@@ -20,23 +19,14 @@ pub(crate) enum SecretJsonError {
     TooDeep,
 }
 
-impl SecretJson {
-    /// Adopt the arguments already validated and canonicalized by the wire reader.
-    pub(crate) fn from_canonical(text: SecureVec) -> Result<Self, SecretJsonError> {
-        let prepared = canonical_depth(&text).and_then(|depth| {
-            String::from_utf8(text.into_vec())
-                .map(|text| {
-                    (
-                        Self {
-                            text: SecureString::from(text),
-                        },
-                        depth,
-                    )
-                })
-                .map_err(|error| {
-                    drop(SecureVec::from(error.into_bytes()));
-                    SecretJsonError::Invalid
-                })
+impl<'a> SecretJson<'a> {
+    /// Borrow the arguments already validated and canonicalized by the wire reader,
+    /// checking nesting depth and UTF-8 while wiping stack residue on every exit.
+    pub(crate) fn from_canonical(bytes: &'a [u8]) -> Result<Self, SecretJsonError> {
+        let prepared = canonical_depth(bytes).and_then(|depth| {
+            std::str::from_utf8(bytes)
+                .map(|text| (Self { text }, depth))
+                .map_err(|_| SecretJsonError::Invalid)
         });
         wipe_stack(
             prepared
@@ -48,8 +38,8 @@ impl SecretJson {
 
     /// The canonical text, borrowed.
     #[must_use]
-    pub(crate) fn as_json(&self) -> &str {
-        self.text.as_str()
+    pub(crate) fn as_json(&self) -> &'a str {
+        self.text
     }
 }
 
@@ -127,7 +117,7 @@ fn wipe_chunks(left: usize) {
     std::hint::black_box(&area);
 }
 
-impl fmt::Debug for SecretJson {
+impl fmt::Debug for SecretJson<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretJson")
             .field("len", &self.text.len())

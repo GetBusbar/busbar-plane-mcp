@@ -267,12 +267,12 @@ impl Mcp {
             req.query.get().trim_start_matches('?'),
             call.fields
                 .iter()
-                .filter(|(name, _)| name == "accept")
+                .filter(|(name, _)| name.as_ref() == "accept")
                 .map(|(_, value)| value.as_str()),
             call.field(crate::adapt::H_SESSION_ID),
             call.fields
                 .iter()
-                .filter(|(name, _)| name == crate::codec::H_PROTOCOL_VERSION)
+                .filter(|(name, _)| name.as_ref() == crate::codec::H_PROTOCOL_VERSION)
                 .map(|(_, value)| value.as_str()),
             body,
         );
@@ -516,15 +516,16 @@ impl Mcp {
             },
             id.as_bytes(),
         )?;
+        let now_ns = h.mono_ns();
         out.put_pod(
             tag::WAKE_AT,
             &WakeAt {
-                mono_ns: h.mono_ns().saturating_add(sessions::POLL_NS),
+                mono_ns: now_ns.saturating_add(sessions::POLL_NS),
             },
         )?;
         let mut ses = Ses::new(h, call.wall_ns);
         ses.id = sessions::SessionId::new(&id).ok_or_else(Fail::unsupported)?;
-        self.stream_adopt(call, slot, id, h.mono_ns());
+        self.stream_adopt(call, slot, id, now_ns);
         ses.stream = Some(Stream { armed: true });
         call.ses = Some(ses);
         call.stage = Stage::Answered;
@@ -816,7 +817,7 @@ impl Mcp {
                     name.make_ascii_lowercase();
                     let mut value = String::new();
                     crate::client::jsonrpc::write_sentinel(&mut value, text);
-                    s.fields.push((name, value));
+                    s.fields.push((std::borrow::Cow::Owned(name), value));
                 },
             );
         }

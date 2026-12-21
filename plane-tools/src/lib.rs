@@ -38,6 +38,22 @@ pub(crate) use use_json_traits;
 )]
 mod adapt;
 mod dialects;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 /// Plane-owned revision-neutral MCP facts.
 pub mod ir;
 /// Revision reader/writer registry.
@@ -283,7 +299,39 @@ mod codec;
 )]
 mod connect;
 mod describe;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod digest;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod ledger;
 // busbar:request-path
 #[cfg_attr(
@@ -302,6 +350,22 @@ mod ledger;
     )
 )]
 mod output;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod projection;
 // busbar:request-path
 #[cfg_attr(
@@ -320,6 +384,22 @@ mod projection;
     )
 )]
 pub(crate) mod raw;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod sdk;
 // busbar:request-path
 #[cfg_attr(
@@ -355,6 +435,7 @@ mod roots;
     )
 )]
 mod held;
+// busbar:request-path
 #[cfg_attr(
     not(test),
     deny(
@@ -457,6 +538,7 @@ mod revision;
     )
 )]
 mod reads;
+// busbar:request-path
 #[cfg_attr(
     not(test),
     deny(
@@ -541,6 +623,7 @@ mod line_flow;
     )
 )]
 mod listen_flow;
+// busbar:request-path
 #[cfg_attr(
     not(test),
     deny(
@@ -782,27 +865,27 @@ struct RecentObservation {
 #[derive(Debug)]
 pub(crate) struct Freshness {
     ttl_ns: u64,
-    observation: std::sync::Mutex<RecentObservation>,
+    observation: std::sync::RwLock<RecentObservation>,
 }
 
 impl Freshness {
     fn of(def: &tools_config::McpServerDefCfg) -> Self {
         Self {
             ttl_ns: def.verify_ttl_ms().unwrap_or(0).saturating_mul(1_000_000),
-            observation: std::sync::Mutex::default(),
+            observation: std::sync::RwLock::default(),
         }
     }
 
     /// Retire the previous observation, including any serving verdict still outstanding for it.
     fn invalidate(&self) -> Option<u64> {
-        let mut observation = self.observation.lock().ok()?;
+        let mut observation = self.observation.write().ok()?;
         observation.verified = None;
         observation.generation = observation.generation.saturating_add(1);
         (observation.generation < u64::MAX && self.ttl_ns != 0).then_some(observation.generation)
     }
 
     fn passed(&self, generation: u64, tool: &str, digest: [u8; 32], at: u64) {
-        if let Ok(mut observation) = self.observation.lock() {
+        if let Ok(mut observation) = self.observation.write() {
             if observation.generation == generation && at != 0 {
                 observation.verified = Some((crate::cold::text(tool), digest, at));
             }
@@ -810,7 +893,10 @@ impl Freshness {
     }
 
     fn digest(&self, tool: &str, now: u64) -> Option<[u8; 32]> {
-        let observation = self.observation.lock().ok()?;
+        if self.ttl_ns == 0 {
+            return None;
+        }
+        let observation = self.observation.read().ok()?;
         let (name, digest, at) = observation.verified.as_ref()?;
         (name == tool && now.checked_sub(*at)? < self.ttl_ns).then_some(*digest)
     }
