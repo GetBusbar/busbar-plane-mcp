@@ -431,3 +431,97 @@ fn readonly_harness_gets_fresh_writable_reports_and_scratch() {
     assert_eq!(mode & 0o200, 0);
     writable(&source);
 }
+
+#[test]
+fn h2_meter_row_fails_when_baseline_usage_read_fails_or_omits_spend() {
+    for (case, first_usage) in [
+        ("http-failure", "return 22"),
+        ("missing-spend", r#"printf '{"id":"k1","requests":0}\n'"#),
+    ] {
+        let dir = scratch(&format!("h2-meter-row-{case}"));
+        let rig_src = script("testing/mcp-conformance/mcp-subject/h2-meter-row.sh");
+        let rig_dst = dir.join("h2-meter-row.sh");
+        fs::copy(&rig_src, &rig_dst).expect("copy h2-meter-row.sh");
+
+        let real_lib = fs::read_to_string(script("testing/mcp-conformance/mcp-subject/h2-lib.sh"))
+            .expect("read h2-lib.sh");
+        let read_usage_fn_start = real_lib
+            .find("h2_read_usage_field() {")
+            .expect("h2_read_usage_field in h2-lib.sh");
+        let read_usage_fn_end = real_lib[read_usage_fn_start..]
+            .find("\n}\n")
+            .expect("end of h2_read_usage_field")
+            + read_usage_fn_start
+            + 3;
+        let read_usage_fn = &real_lib[read_usage_fn_start..read_usage_fn_end];
+
+        let int_is_fn_start = real_lib
+            .find("h2_int_is() {")
+            .expect("h2_int_is in h2-lib.sh");
+        let int_is_fn_end = real_lib[int_is_fn_start..]
+            .find("\n}\n")
+            .expect("end of h2_int_is")
+            + int_is_fn_start
+            + 3;
+        let int_is_fn = &real_lib[int_is_fn_start..int_is_fn_end];
+
+        let stub_lib = format!(
+            r#"#!/usr/bin/env bash
+h2_boot() {{ :; }}
+h2_stop() {{ :; }}
+h2_mint() {{ printf 'k1 tok1\n'; }}
+h2_call() {{ printf '200 {{}}\n'; }}
+h2_meter_row_field() {{ printf '1\n'; }}
+h2_verdict() {{
+  printf '%s\t%s\n' "$1" "$2"
+  [ "$1" = PASS ] && exit 0
+  exit 1
+}}
+{read_usage_fn}
+{int_is_fn}
+h2_usage() {{
+  local count_file="${{H2_WORK}}/usage.calls"
+  mkdir -p "${{H2_WORK}}"
+  local n=0
+  [ -f "$count_file" ] && n="$(cat "$count_file")"
+  n=$((n + 1))
+  printf '%s' "$n" > "$count_file"
+  if [ "$n" -eq 1 ]; then
+    {first_usage}
+  else
+    printf '{{"id":"k1","requests":1,"spend_cents":1}}\n'
+  fi
+}}
+"#
+        );
+        fs::write(dir.join("h2-lib.sh"), stub_lib).expect("write stub h2-lib.sh");
+
+        let out = Command::new("bash")
+            .arg(&rig_dst)
+            .env("H2_WORK", dir.join("work"))
+            .output()
+            .expect("run h2-meter-row.sh");
+        let stdout = text(&out.stdout);
+        let stderr = text(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "case {case}: expected FAIL when baseline usage fails, got exit 0 stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stdout.contains("FAIL\t"),
+            "case {case}: expected FAIL verdict line, got stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn mcp_sh_runs_wire_baseline_in_gate_mode_when_pin_or_partial_capture_inputs_exist() {
+    let mcp = fs::read_to_string(script("testing/conformance/mcp.sh")).expect("read mcp.sh");
+    assert!(
+        mcp.contains("original.pin.json")
+            && mcp.contains("MCP_WIRE_CANDIDATE:-")
+            && mcp.contains("MCP_WIRE_ORIGINAL_EVIDENCE:-")
+            && mcp.contains("MCP_WIRE_CANDIDATE_EVIDENCE:-"),
+        "gate-mode wire-baseline check must arm whenever original.pin.json or any MCP_WIRE_* input is present"
+    );
+}
