@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE HOOK PROJECTION OF A `tools/call` (IF 8.6, `RQ_PROJECT`): a call is one conversation turn, its
-//! author `user` and its text the arguments as JSON (the invocation family's own walk,
-//! `crate::sdk::invoke`), with the size facts a hook screens on. A hook's REWRITE of that
-//! conversation is read back by `call::rewritten` as the call's arguments.
+//! Projects a `tools/call` into a single-turn hook screening conversation (`PJ_TOTAL_CHARS` and `tool_count`).
+//! Hook rewrites are read back by `call::rewritten` as the updated call arguments.
 
 use crate::sdk::invoke::InvokeReq;
 use crate::sdk::secret_json::{SecretJson, SecretJsonError};
@@ -13,23 +11,18 @@ use busbar_plugin_sdk::secure::SecureVec;
 use serde::ser::SerializeSeq as _;
 use serde::{Serialize, Serializer};
 
-/// What a `request` answer carries for a hook: the facts and the conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Projection {
-    /// `PJ_TOTAL_CHARS`: the screenable characters.
     pub total_chars: u64,
-    /// `tool_count` (a PROJECT_FIELD this plane declares): the tool the call names (one).
     pub tools: u64,
 }
 
-/// One turn of the conversation: its text, then its author (key order).
 #[derive(Serialize)]
 struct Turn<'a> {
     content: std::borrow::Cow<'a, str>,
     role: &'static str,
 }
 
-/// The invocation's turns as a JSON array.
 struct Turns<'a>(&'a InvokeReq);
 
 impl Serialize for Turns<'_> {
@@ -46,14 +39,12 @@ impl Serialize for Turns<'_> {
     }
 }
 
-/// The `CONVERSATION` JSON: `{"messages": [{"content", "role"}]}`.
 #[derive(Serialize)]
 struct Conversation<'a> {
     messages: Turns<'a>,
 }
 
-/// Screen a tool invocation whose parameters already came from the canonical wire reader.
-/// An unrecognized call has no projection. Preparation failures reach the host.
+/// Returns `Ok(None)` for unrecognized calls; custody/serialization errors propagate to the host.
 pub(crate) fn project<R>(
     params: &crate::raw::Raw,
     f: impl FnOnce(&Projection, &[u8]) -> Result<R, Fail>,

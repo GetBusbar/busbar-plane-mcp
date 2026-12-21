@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `mcp` row's `report.json` (busbar.conformance.report/1) for `busbar-conformance gate`.
-//!
-//! Counts are the official kit's own: the per-check statuses of `server-<scenario>-<stamp>/checks.json`
-//! (SUCCESS, FAILURE, WARNING, SKIPPED; INFO lines are the kit's notes, not cases) over the scenarios
-//! the pinned kit requires for the revision (`required.scenarios`). A required scenario with no result
-//! directory, or with no evaluated check, is one failed case: absent is not passed. Nothing is waived
-//! here; a failure the suite's own baseline excuses is still a failure in this report.
-//! Controls come from the legs the driver recorded: a leg that did not run is `not-run`, never a pass.
+//! Builds `report.json` (`busbar.conformance.report/1`) from official conformance check directories.
+//! Missing or unevaluated required scenarios count as failures; nothing is waived.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -33,7 +27,6 @@ pub struct Tally {
     pub total: u64,
 }
 
-/// `<name>-<YYYY-MM-DDTHH-MM-SS-mmmZ>` to `<name>`: the kit's result directory stamp, by its exact shape.
 fn unstamped(rest: &str) -> Option<&str> {
     const STAMP: &[u8] = b"-dddd-dd-ddTdd-dd-dd-dddZ";
     if rest.len() <= STAMP.len() {
@@ -52,7 +45,6 @@ fn read_json(path: &Path) -> Result<Value, String> {
     busbar_plugin_sdk::json::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The counts over the required scenarios of `required`, read from the kit's directories in `results`.
 pub fn tally(results: &Path, required: &Path) -> Result<Tally, String> {
     let text = fs::read_to_string(required).map_err(|e| format!("{}: {e}", required.display()))?;
     let roster: Vec<&str> = text
@@ -128,7 +120,6 @@ pub fn tally(results: &Path, required: &Path) -> Result<Tally, String> {
     Ok(t)
 }
 
-/// `<leg>\t<pass|fail>` lines, one per leg that ran.
 pub fn legs(text: &str) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
@@ -139,8 +130,6 @@ pub fn legs(text: &str) -> BTreeMap<String, bool> {
     out
 }
 
-/// `(control, negative_control)` in the report's words. The control holds only when both control legs
-/// ran and passed; the negative control grades red only when its leg passed (every broken peer red).
 pub fn controls(legs: &BTreeMap<String, bool>) -> (&'static str, &'static str) {
     let control = match (legs.get("official-control"), legs.get("battery-control")) {
         (Some(true), Some(true)) => "pass",
@@ -155,7 +144,6 @@ pub fn controls(legs: &BTreeMap<String, bool>) -> (&'static str, &'static str) {
     (control, negative)
 }
 
-/// The number of cases the battery control's baseline accepts (its `expectedFailures`).
 pub fn baseline_cases(path: &Path) -> Result<u64, String> {
     let v = read_json(path)?;
     let failures = v.get("expectedFailures");
@@ -165,7 +153,7 @@ pub fn baseline_cases(path: &Path) -> Result<u64, String> {
     Ok(list.iter().count() as u64)
 }
 
-/// The report. The baseline's sha256 is left for the gate, which re-hashes the file itself.
+/// Leaves `baseline.sha256` empty for the gate, which re-hashes the file itself.
 pub fn render(
     suite: &Suite,
     t: &Tally,
@@ -195,9 +183,6 @@ pub fn render(
     busbar_plugin_sdk::json::to_vec(&report).unwrap_or_default()
 }
 
-/// The driver: `--out DIR --results DIR --required FILE --legs FILE --name N --version V --commit C
-/// [--baseline FILE --baseline-path REL]`. A run that executed no subject leg has no results directory:
-/// its counts are zero and the gate grades it `fail`, never a pass.
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut opts: BTreeMap<&str, &str> = BTreeMap::new();
     let mut it = args.iter();

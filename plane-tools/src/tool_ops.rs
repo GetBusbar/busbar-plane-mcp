@@ -1,34 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The operation vocabulary: which method name is which priced operation.
-//!
-//! This protocol names its operation in the BODY rather than in the path, so the table below is the
-//! whole of how a request becomes a unit. One row per method, one class per row, and the class is
-//! what the draft declares and what the unit is priced at.
-//!
-//! ## Why the table is written here rather than read from the codec
-//!
-//! The sibling `codec` module carries the accepted wire methods; this table additionally assigns
-//! their operation classes and sender roles. Tests compare those wire names and the battery's
-//! methods with this table so the two responsibilities cannot silently drift.
-//!
-//! ## Three kinds of row
-//!
-//! A CLIENT method is one a caller sends and this node answers. A PROVIDER method is one an upstream
-//! sends BACK during a call — asking for a completion, for a list of roots, or for something from
-//! the caller — which is relayed to that call's caller inside the call's own unit (it opens no unit
-//! of its own; the caller's answer goes back to the upstream on the same unit). A
-//! NOTIFICATION is neither: it carries no identifier, obliges no answer, and the specification
-//! forbids replying to one.
+//! Maps MCP JSON-RPC method names to operation classes and sender roles.
+//! Provider methods are relayed mid-call inside the caller's unit without opening a new unit.
 
-/// One class of operation this plane declares: the name its units carry (the plugin's own vocabulary; core
-/// reads no operation class from a plane's code).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpClassId(&'static str);
 
 impl OpClassId {
-    /// Name an operation class.
     #[must_use]
     pub const fn new(key: &'static str) -> Self {
         Self(key)
@@ -41,58 +20,23 @@ impl std::fmt::Display for OpClassId {
     }
 }
 
-/// Ask the server what it is and what it supports.
 pub const OP_DISCOVER: OpClassId = OpClassId::new("discover");
-
-/// List the tools this caller may use.
 pub const OP_TOOLS_LIST: OpClassId = OpClassId::new("tools_list");
-
-/// Call one tool. This is the operation the whole plane exists for, and the one that is priced.
 pub const OP_TOOL_CALL: OpClassId = OpClassId::new("tool_call");
-
-/// List the prompts this caller may use.
 pub const OP_PROMPTS_LIST: OpClassId = OpClassId::new("prompts_list");
-
-/// Render one prompt.
 pub const OP_PROMPT_GET: OpClassId = OpClassId::new("prompt_get");
-
-/// List the resources this caller may read.
 pub const OP_RESOURCES_LIST: OpClassId = OpClassId::new("resources_list");
-
-/// List the resource templates this caller may fill in.
 pub const OP_RESOURCE_TEMPLATES_LIST: OpClassId = OpClassId::new("resource_templates_list");
-
-/// Read one resource.
 pub const OP_RESOURCE_READ: OpClassId = OpClassId::new("resource_read");
-
-/// Complete a partially written argument.
 pub const OP_COMPLETION: OpClassId = OpClassId::new("completion");
-
-/// Read one long-running task back.
 pub const OP_TASK_GET: OpClassId = OpClassId::new("task_get");
-
-/// Hand a long-running task what it asked for.
 pub const OP_TASK_UPDATE: OpClassId = OpClassId::new("task_update");
-
-/// Ask for one long-running task to stop.
 pub const OP_TASK_CANCEL: OpClassId = OpClassId::new("task_cancel");
-
-/// Hold open a stream of catalogue changes.
 pub const OP_SUBSCRIPTIONS_LISTEN: OpClassId = OpClassId::new("subscriptions_listen");
-
-/// An upstream asking the caller for a completion, mid-call.
-///
-/// This is provider-initiated: the upstream sends it and busbar relays it to the caller, who answers
-/// it or not. busbar runs no completion for it and opens no unit of another plane.
 pub(crate) const OP_SAMPLING: OpClassId = OpClassId::new("sampling");
-
-/// An upstream asking which roots it may work under, mid-call.
 pub(crate) const OP_ROOTS_LIST: OpClassId = OpClassId::new("roots_list");
-
-/// An upstream asking the caller for something, mid-call.
 pub(crate) const OP_ELICITATION: OpClassId = OpClassId::new("elicitation");
 
-/// Every operation class this plane's units can be, in declaration order.
 #[cfg(test)]
 pub(crate) const OP_CLASSES: &[OpClassId] = &[
     OP_DISCOVER,
@@ -113,30 +57,20 @@ pub(crate) const OP_CLASSES: &[OpClassId] = &[
     OP_ELICITATION,
 ];
 
-/// Who sends a method, and whether it obliges an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sender {
-    /// A caller sends it and this node answers.
     Client,
-    /// An upstream sends it back mid-call, relayed inside the call's unit without opening one.
+    /// Upstream-initiated request relayed mid-call within the caller's unit.
     Provider,
 }
 
-/// One row of the vocabulary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RpcMethodRow {
-    /// The method name exactly as it appears on the wire.
     pub method: &'static str,
-    /// Which operation class a unit carrying it is.
     pub op: OpClassId,
-    /// Who sends it.
     pub sender: Sender,
 }
 
-/// Every method name this plane reads.
-///
-/// A name absent from here is a method this plane does not carry, and the decode step says so rather
-/// than guessing.
 pub const METHODS: &[RpcMethodRow] = &[
     RpcMethodRow {
         method: "server/discover",
@@ -220,7 +154,6 @@ pub const METHODS: &[RpcMethodRow] = &[
     },
 ];
 
-/// The row for one method name, if this plane carries that method at all.
 #[must_use]
 pub fn method_row_for(method: &str) -> Option<&'static RpcMethodRow> {
     METHODS.iter().find(|r| r.method == method)

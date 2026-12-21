@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! MCP Apps 2026-01-26 gateway policy. Rendering and app/model origin enforcement belong to
-//! the authenticated downstream host. Nothing in this module treats visibility as identity.
-//!
-//! No JSON tree is built here: a document is read as the bytes it is written as (`ask::read`) and
-//! what is answered is written once, its members in key order, each kept member as its bytes.
+//! MCP Apps 2026-01-26 gateway policy. Rendering and origin enforcement belong to the
+//! downstream host; visibility is never treated as identity.
 use base64::Engine as _;
 #[cfg(test)]
 use busbar_plugin_sdk::json::{
@@ -26,10 +23,7 @@ pub(crate) const EXTENSION: &str = "io.modelcontextprotocol/ui";
 pub(crate) const MIME: &str = "text/html;profile=mcp-app";
 pub(crate) const SPEC: &str = "2026-01-26";
 
-/// A JSON document a caller holds, read here as the bytes the facade writes for it: a [`Raw`] is
-/// those bytes, a tree is written out (the caller's tree goes when the caller holds bytes).
 pub(crate) trait Written {
-    /// The document's written bytes.
     fn written(&self) -> Cow<'_, [u8]>;
 }
 
@@ -45,26 +39,20 @@ impl Written for Raw {
     }
 }
 
-/// `{}`.
 #[derive(Serialize)]
 struct EmptyObject {}
 
-/// The one UI type a member supports unless its configuration names others.
 static DEFAULT_MIME_TYPES: [Cow<'static, str>; 1] = [Cow::Borrowed(MIME)];
 
 /// Per-member Apps opt-in. The gateway implements HTTP relay, not a browser sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppsCfg {
-    /// Disabled unless explicitly enabled by the operator.
     pub enabled: bool,
-    /// Pinned extension version.
     pub spec_version: Cow<'static, str>,
-    /// Supported UI types; intersected with the downstream session's advertised types.
     pub mime_types: Cow<'static, [Cow<'static, str>]>,
-    /// Maximum decoded HTML bytes per resource response.
     pub max_resource_bytes: usize,
-    /// Explicit compatibility adapter for deprecated `_meta["ui/resourceUri"]`.
+    /// Opt-in compatibility adapter for deprecated `_meta["ui/resourceUri"]`.
     pub allow_legacy_resource_meta: bool,
     /// Exact upstream UI resources authorized for dynamic reads.
     pub resources: BTreeMap<String, ResourcePolicy>,
@@ -81,14 +69,13 @@ impl Default for AppsCfg {
         }
     }
 }
-/// Approved resource security metadata and optional immutable content digest.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourcePolicy {
-    /// SHA-256 of decoded HTML bytes, or absent for a mutable trusted-origin resource.
+    /// Optional SHA-256 of decoded HTML; absent permits a mutable trusted-origin resource.
     #[serde(default)]
     pub digest: Option<String>,
-    /// Exact `_meta.ui` security metadata approved by the operator; absent means `{}`.
+    /// Approved `_meta.ui` security metadata; absent defaults to `{}`.
     #[serde(
         default = "empty_object",
         deserialize_with = "crate::apps_flow::normalized_ui"
@@ -100,7 +87,6 @@ fn empty_object() -> Raw {
 }
 impl AppsCfg {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        // Non-empty, and every entry the one supported type: one run of equal entries, naming it.
         let mut runs = self.mime_types.chunk_by(|a, b| a == b);
         let mime_types_ok = runs.next().is_some_and(|run| run[0] == MIME) && runs.next().is_none();
         if self.spec_version != SPEC
@@ -130,13 +116,11 @@ impl AppsCfg {
 #[serde(transparent)]
 pub(crate) struct Profile(pub BTreeSet<Cow<'static, str>>);
 
-/// `{"extensions": {EXTENSION: {"mimeTypes": [..]}}}` (members in key order).
 #[derive(Serialize)]
 struct Capabilities<'a> {
     extensions: BTreeMap<&'static str, MimeTypes<'a>>,
 }
 
-/// An extension's declaration.
 #[derive(Serialize)]
 struct MimeTypes<'a> {
     #[serde(rename = "mimeTypes")]
@@ -167,7 +151,6 @@ impl Profile {
         elements(types.unwrap_or_default(), |element| {
             match text(element).filter(|s| !s.is_empty() && s.len() <= 128) {
                 Some(mime) => {
-                    // The supported type is the static one; any other is read out as owned text.
                     result.insert(if mime == MIME {
                         Cow::Borrowed(MIME)
                     } else {
@@ -199,7 +182,6 @@ impl Profile {
         }
         Self(kept)
     }
-    /// The types this host and at least one configured Apps member have in common.
     pub(crate) fn negotiate<'a>(
         capabilities: Option<&Raw>,
         members: impl Iterator<Item = &'a AppsCfg>,
@@ -256,14 +238,11 @@ pub(crate) fn validate_uri(uri: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The `resourceUri` of a normalized `_meta.ui`, when it has one.
 pub(crate) fn resource_uri(ui: &Raw) -> Option<Cow<'_, str>> {
     member(ui.as_bytes(), "resourceUri").and_then(text)
 }
 
-/// Validate and normalize only the declared metadata location; arbitrary strings are never rewritten.
-/// The normalized `_meta.ui`: its members in key order, `resourceUri` the deprecated flat key's when
-/// the object names none, `visibility` the sorted set of what it names (both when it names none).
+/// Validates and normalizes `_meta.ui` in place (defaulting `visibility` to `["app", "model"]`).
 pub(crate) fn tool_meta(
     meta: Option<&(impl Written + ?Sized)>,
     legacy: bool,
@@ -341,7 +320,6 @@ pub(crate) fn tool_meta(
     Ok(Some(Raw::of(&members)))
 }
 
-/// Whether a normalized `_meta.ui` lists `who` in its `visibility`.
 fn lists(ui: &Raw, who: &str) -> bool {
     member(ui.as_bytes(), "visibility").is_some_and(|values| {
         let mut listed = false;
@@ -352,8 +330,6 @@ fn lists(ui: &Raw, who: &str) -> bool {
     })
 }
 
-/// Whether a tool's UI metadata makes it visible to the app that renders it (`visibility` names `app`); a tool
-/// with no UI metadata, or malformed metadata, is not an app's.
 pub(crate) fn app_visible(meta: Option<&(impl Written + ?Sized)>) -> bool {
     tool_meta(meta, true).is_ok_and(|ui| ui.is_some_and(|ui| lists(&ui, "app")))
 }
@@ -362,8 +338,6 @@ pub(crate) fn model_visible(meta: Option<&(impl Written + ?Sized)>, legacy: bool
     tool_meta(meta, legacy).is_ok_and(|ui| ui.is_none_or(|ui| lists(&ui, "model")))
 }
 
-/// What an Apps approval digest is taken over (members in key order; the digest is taken over the
-/// canonical form, so the order is not part of it).
 #[derive(Serialize)]
 struct ApprovalBody<'a> {
     description: &'a str,
@@ -375,15 +349,13 @@ struct ApprovalBody<'a> {
     version: &'static str,
 }
 
-/// `sha256:` and the digest in lowercase hex: the approval digest the caller keeps.
 fn sha256_text(digest: &[u8]) -> String {
     let mut out = String::from("sha256:");
-    // Writing to a String cannot fail.
     let _ = write!(out, "{}", crate::ask::Hex(digest));
     out
 }
 
-/// Apps approvals have a domain-separated digest. Legacy tools retain their existing digest.
+/// Domain-separated approval digest for Apps tools; non-Apps tools retain the `trust::tool_digest` format.
 pub(crate) fn digest(
     name: &str,
     description: &str,
@@ -393,8 +365,6 @@ pub(crate) fn digest(
 ) -> Result<String, String> {
     let schema = schema.written();
     let Some(ui) = tool_meta(meta, legacy)? else {
-        // `trust::tool_digest`: the name, the description and the canonical schema, each
-        // length-framed, hashed as they are written.
         let mut canon_len = 0;
         canonical(&schema, &mut |part| canon_len += part.len());
         let mut context = crate::digest::Sha256::new();
@@ -424,7 +394,6 @@ pub(crate) fn digest(
     Ok(sha256_text(&context.finish()))
 }
 
-/// Whether `url` is an exact origin of `schemes`: no userinfo, query, fragment or path.
 fn exact_origin(parsed: &url::Url) -> bool {
     parsed.host_str().is_some()
         && parsed.username().is_empty()
@@ -434,7 +403,6 @@ fn exact_origin(parsed: &url::Url) -> bool {
         && parsed.path() == "/"
 }
 
-/// One origin of a CSP directive.
 fn csp_origin(domain: &[u8]) -> Result<(), &'static str> {
     let domain = text(domain).ok_or("CSP origin must be a string")?;
     let parsed = url::Url::parse(&domain).map_err(|_| "Invalid CSP origin")?;
@@ -448,7 +416,6 @@ fn csp_origin(domain: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// One directive of `csp`.
 fn csp_directive(key: &str, domains: &[u8]) -> Result<(), &'static str> {
     if !matches!(
         key,
@@ -468,7 +435,6 @@ fn csp_directive(key: &str, domains: &[u8]) -> Result<(), &'static str> {
     verdict
 }
 
-/// `csp`: an object of directives, each a bounded array of exact origins.
 fn csp(value: &[u8]) -> Result<(), &'static str> {
     if !is_object(value) {
         return Err("UI CSP must be an object");
@@ -482,7 +448,6 @@ fn csp(value: &[u8]) -> Result<(), &'static str> {
     verdict
 }
 
-/// `permissions`: an object of the four known names, each `{}`.
 fn permissions(value: &[u8]) -> Result<(), &'static str> {
     if !is_object(value) {
         return Err("UI permissions must be an object");
@@ -501,7 +466,6 @@ fn permissions(value: &[u8]) -> Result<(), &'static str> {
     verdict
 }
 
-/// `domain`: an exact HTTPS origin.
 fn domain(value: &[u8]) -> Result<(), &'static str> {
     let domain = text(value).ok_or("UI domain must be a string")?;
     let parsed = url::Url::parse(&domain).map_err(|_| "Invalid UI domain")?;
@@ -531,9 +495,7 @@ pub(crate) fn security_metadata(ui: &[u8]) -> Result<(), String> {
     verdict.map_err(crate::cold::text)
 }
 
-/// The served `result` of a `resources/read`, judged against the approved policy and rewritten: the
-/// one resource's `uri` the published one, its `_meta` marked mutable or not. Members of the objects
-/// it rewrites are written in key order, every other member as it came.
+/// Validates a `resources/read` result against the approved policy and rewrites its URI and mutability marker.
 pub(crate) fn resource_result(
     result: &Raw,
     original: &str,
@@ -598,7 +560,7 @@ pub(crate) fn resource_content(
     if bytes.len() > max_resource_bytes || std::str::from_utf8(&bytes).is_err() {
         return Err("UI HTML is oversized or not UTF-8".into());
     }
-    // The served metadata is judged in place; an absent `_meta.ui` is `{}`.
+    // Absent `_meta.ui` is compared as `{}`.
     let served = member(content, "_meta");
     let drifted = match served.and_then(|m| member(m, "ui")) {
         Some(ui) => {
@@ -634,7 +596,6 @@ pub(crate) fn resource_content(
     Ok(Raw::of(&kept))
 }
 
-/// Whether `expected` is `sha256:` then the SHA-256 of `bytes` in case-insensitive ASCII hex.
 fn digest_is(expected: &str, bytes: &[u8]) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = crate::digest::sha256(bytes);

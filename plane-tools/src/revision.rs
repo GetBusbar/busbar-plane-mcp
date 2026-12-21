@@ -1,44 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE REVISIONS OF THE ONE MCP DIALECT, and how two peers agree on one.
+//! MCP dialect revisions and revision negotiation.
 //!
-//! MCP is one dialect with dated revisions. This plane speaks four of them, and a revision is not a
-//! plugin: it is a set of rules inside the dialect about how a conversation is opened and carried.
-//!
-//! | revision     | opened by                       | sessions | version header | carried as |
-//! |--------------|---------------------------------|----------|----------------|------------|
-//! | `2026-07-28` | nothing: every request is whole | none     | required       | one endpoint, POST only |
-//! | `2025-11-25` | `initialize`                    | yes      | required       | one endpoint, POST + GET stream + DELETE |
-//! | `2025-06-18` | `initialize`                    | yes      | required       | one endpoint, POST + GET stream + DELETE |
-//! | `2024-11-05` | `initialize`                    | yes      | none           | an event stream that names a message address |
-//!
-//! `2025-03-26` is not implemented: it is the only revision that allows batched bodies, and a
-//! client that asks for it (or for any revision this plane does not implement) is offered the
-//! latest session revision, `2025-11-25`, in the `initialize` answer ([`negotiate`]), which the
-//! spec's negotiation rule permits (the client disconnects if it cannot speak what it is offered).
-//!
-//! The plane interoperates with all four, in both directions. The revision
-//! negotiation below is the spec's own: the client names the revision it wants in `initialize`; a
-//! server that implements it answers with it, and otherwise answers with the latest revision it does
-//! implement. A client with a stateless probe that is refused falls back to `initialize`, and a
-//! client whose `initialize` POST is refused with a 4xx falls back to the event-stream revision.
+//! `2025-03-26` is intentionally omitted because it permits batched bodies; clients
+//! requesting it (or any unknown revision) are offered `2025-11-25` per the spec.
 
-/// One revision of the MCP dialect.
+/// Supported MCP dialect revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Revision {
-    /// The event-stream revision: a GET opens a stream whose first event names the address
-    /// messages are POSTed to, and every answer arrives on that stream.
+    /// Legacy HTTP+SSE event-stream revision (`2024-11-05`).
     R2024_11_05,
-    /// The first session revision with the `MCP-Protocol-Version` request header.
+    /// First session revision requiring `MCP-Protocol-Version` (`2025-06-18`).
     R2025_06_18,
-    /// The latest session revision.
+    /// Latest session revision (`2025-11-25`).
     R2025_11_25,
-    /// The stateless revision: no handshake, no session, every request self-describing.
+    /// Stateless single-endpoint revision (`2026-07-28`).
     R2026_07_28,
 }
 
-/// The revisions answered with a session, latest first. The order is the negotiation order.
+/// Session revisions in negotiation preference order (latest first).
 pub const SESSION_REVISIONS: &[Revision] = &[
     Revision::R2025_11_25,
     Revision::R2025_06_18,
@@ -86,17 +67,14 @@ impl Revision {
         )
     }
 
-    /// Whether this revision is carried as an event stream naming a message address, rather than
-    /// on the single endpoint.
+    /// Returns `true` if this revision uses the legacy `2024-11-05` event stream transport.
     #[must_use]
     pub const fn is_event_stream_revision(self) -> bool {
         matches!(self, Self::R2024_11_05)
     }
 }
 
-/// THE SERVER HALF OF `initialize` NEGOTIATION. The client's requested revision is echoed when it is
-/// a session revision this plane implements; anything else, including an unknown string and the
-/// stateless revision (which has no `initialize`), is answered with the latest session revision.
+/// Echoes a supported session revision from `initialize`, otherwise offers the latest session revision.
 #[must_use]
 pub fn negotiate(requested: Option<&str>) -> Revision {
     requested
@@ -105,21 +83,15 @@ pub fn negotiate(requested: Option<&str>) -> Revision {
         .unwrap_or(SESSION_REVISIONS[0])
 }
 
-/// A session request's `MCP-Protocol-Version` header, as read once on arrival: absent, a revision this
-/// plane speaks, or another spelling. Held by the call's session state across the record lookup
-/// in place of the header's text.
+/// Parsed `MCP-Protocol-Version` header held across the session record lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VersionHeader {
-    /// No header.
     Absent,
-    /// The header names this revision.
     Names(Revision),
-    /// The header names no revision this plane speaks.
     Other,
 }
 
 impl VersionHeader {
-    /// The header `header` (its value, when the request carried one).
     #[must_use]
     pub fn of(header: Option<&str>) -> Self {
         match header {
@@ -128,8 +100,7 @@ impl VersionHeader {
         }
     }
 
-    /// Whether the header names another revision than the session's `session` (`400` per the spec).
-    /// A session knows its revision, so an absent header never does.
+    /// Returns `true` if the header conflicts with `session` (spec requires HTTP 400); absent never conflicts.
     #[must_use]
     pub fn disagrees(self, session: Revision) -> bool {
         match self {
@@ -139,7 +110,6 @@ impl VersionHeader {
         }
     }
 
-    /// The revision the header names, when it names one.
     #[must_use]
     pub fn revision(self) -> Option<Revision> {
         match self {
@@ -149,10 +119,8 @@ impl VersionHeader {
     }
 }
 
-/// The sessionless GET: whether it opens the `2024-11-05` event
-/// stream (`false`: `405`). A `2024-11-05` client never sends `MCP-Protocol-Version` and every
-/// later revision's client does, so the header alone tells them apart; a revision this plane does
-/// not implement reads as the latest session revision, as [`negotiate`] reads it.
+/// Returns `true` if a sessionless GET opens a `2024-11-05` stream (`false` yields HTTP 405).
+/// Only `2024-11-05` omits `MCP-Protocol-Version` on GET.
 #[must_use]
 pub fn sessionless_get_streams(version_header: Option<&str>) -> bool {
     match version_header {
@@ -161,23 +129,16 @@ pub fn sessionless_get_streams(version_header: Option<&str>) -> bool {
     }
 }
 
-/// What one rung of the ladder observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepOutcome {
-    /// The upstream answered in the rung's revision.
     Answered,
-    /// A status in 400..500, or a JSON-RPC refusal that says the revision or method is not
-    /// implemented (`-32601`, `-32600`, `-32602`, the unsupported-version code). The spec's
-    /// fallback is not keyed to one code, and neither is this.
+    /// HTTP 4xx or JSON-RPC method/param/version refusal (`-32601`, `-32600`, `-32602`).
     Refused4xx,
-    /// No answer at all: the upstream could not be reached, or answered 5xx. Not a revision
-    /// signal, so the ladder does not move.
+    /// Unreachable or HTTP 5xx; not a revision signal so the ladder does not advance.
     Unreachable,
 }
 
-/// THE CLIENT HALF OF `initialize` NEGOTIATION: the revision the server answered with, if this plane
-/// can speak it on a session. A server answering a revision this plane does not implement is a
-/// server the client must disconnect from, per the spec.
+/// Client-side `initialize` negotiation: returns `None` if the offered revision is unsupported (caller must disconnect).
 #[must_use]
 pub fn accept_offered(offered: &str) -> Option<Revision> {
     Revision::parse(offered).filter(|r| r.has_sessions())

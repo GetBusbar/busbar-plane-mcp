@@ -145,13 +145,9 @@ pub(super) struct Features {
     pub(super) resources: bool,
 }
 
-// The four documents contain the InitializeResult or DiscoverResult definition and its transitive
-// references from plane-tools-plugin/tests/vendor_spec/schema-<revision>.json, minus descriptive
-// and format annotations, normalized to JSON Schema 2020-12 for `json::SchemaCheck` (with
-// `2026-07-28`'s `JSONObject` using non-recursive `additionalProperties: true` so nested
-// capability payloads validate in O(1) evaluation depth, paired with `valid_modern_capabilities`
-// to enforce `JSONValue`'s no-null and integer-only leaf contract). The source license is
-// plane-tools-plugin/tests/vendor_spec/MCP-LICENSE.txt.
+// Normalized JSON Schema 2020-12 slices from `vendor_spec/schema-<revision>.json` (license:
+// `vendor_spec/MCP-LICENSE.txt`). `2026-07-28` uses non-recursive `JSONObject` for O(1) schema
+// depth, paired with `valid_modern_capabilities` to enforce no-null and integer-only leaves.
 fn result_schema(revision: Revision) -> Option<&'static json::SchemaCheck> {
     type Validator = OnceLock<Option<json::SchemaCheck>>;
     static SCHEMAS: [Validator; crate::revision::ALL.len()] =
@@ -165,16 +161,13 @@ fn result_schema(revision: Revision) -> Option<&'static json::SchemaCheck> {
         .as_ref()
 }
 
-/// The largest canonicalized capabilities buffer kept on the thread between greetings.
 const CAPABILITIES_STAGE_KEEP: usize = 64 * 1024;
 
 thread_local! {
-    /// Reused per-thread buffer for canonicalizing `2026-07-28` capability objects.
     static CAPABILITIES_STAGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
-/// Wipes and clears [`CAPABILITIES_STAGE`] on every exit path (normal return, error, or unwind)
-/// and drops oversized allocations above [`CAPABILITIES_STAGE_KEEP`].
+/// Zeroizes and clears `CAPABILITIES_STAGE` on drop (including unwind), dropping buffers over `CAPABILITIES_STAGE_KEEP`.
 struct CapabilitiesStageGuard(Vec<u8>);
 
 impl Drop for CapabilitiesStageGuard {
@@ -189,9 +182,8 @@ impl Drop for CapabilitiesStageGuard {
     }
 }
 
-/// Enforce the `2026-07-28` `JSONObject` / `JSONValue` leaf contract (`string`, `integer`,
-/// `boolean`, nested `JSONObject`, or array of `JSONValue` — rejecting `null` and fractional
-/// numbers) over the canonicalized (last-key-wins) capability objects.
+/// Enforces `2026-07-28` `JSONObject`/`JSONValue` leaf rules (rejecting `null` and fractional
+/// numbers) over canonicalized (last-key-wins) capability objects.
 fn valid_modern_capabilities(body: &[u8], capabilities: spans::Span) -> bool {
     if !is_object(body, capabilities) {
         return false;

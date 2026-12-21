@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Judge the H2 fixture `h2-unpriced-refuses`: the startup warning about the lane's unpriced `bytes`,
-//! and the monetary usage read's refusal (HTTP 409, `unpriced_class`, naming `bytes` on the probe lane,
-//! with no monetary figure). A zero, a partial charge or an unrelated error cannot pass.
+//! Verifies the `h2-unpriced-refuses` fixture: startup warning for unpriced `bytes` and HTTP 409
+//! `unpriced_class` refusal with no monetary figure.
 #![allow(dead_code)]
 
 use std::fs;
@@ -20,13 +19,11 @@ const REFUSAL: &str =
 const LANES: [&str; 2] = ["mcp_server:probe", "mcp\u{1f}mcp_server:probe"];
 const MONETARY: [&str; 2] = ["spend_cents", "spend_micros"];
 
-/// The lane a refusal message names: the whole message is the refusal text, then one backticked lane.
 fn refused_lane(message: &str) -> Option<&str> {
     let lane = message.strip_prefix(REFUSAL)?.strip_suffix('`')?;
     (!lane.is_empty() && !lane.contains('`')).then_some(lane)
 }
 
-/// `Ok` only for the exact warning and refusal this fixture requires.
 pub fn judge(status: &str, body: &Value, log: &str) -> Result<(), String> {
     if !log
         .lines()
@@ -82,7 +79,6 @@ fn judged(args: &[String]) -> Result<(), String> {
     judge(status, &body, &log)
 }
 
-/// `judge-unpriced <http status> <usage body file> <busbar log file>`: 0 when the evidence holds.
 pub fn run(args: &[String]) -> i32 {
     match judged(args) {
         Ok(()) => 0,

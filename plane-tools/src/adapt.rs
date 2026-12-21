@@ -1,24 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE SESSION REVISIONS, READ INTO AND WRITTEN OUT OF THE ONE DISPATCH.
-//!
-//! The plane has one method dispatch, written against the stateless `2026-07-28` shape: every
-//! request carries its revision and the client's capabilities in `params._meta`, and mirrors its
-//! method (and target name) into request headers. A session revision states those facts once, in
-//! `initialize`, and then relies on the session. So a session request is RAISED into the stateless
-//! shape before dispatch ([`raise`]), and the answer is LOWERED back into the session revision after
-//! it ([`lower_answer`]). There is no second dispatch table.
-//!
-//! What a session client is allowed to reach is decided here too ([`session_method`]): the methods
-//! the session revisions define. The stateless revision's own methods (`server/discover`,
-//! `subscriptions/listen`, the tasks extension) are never offered to a session client, whether it
-//! asks for them by name or reads the capabilities `initialize` answered with. The session's own
-//! verbs (`resources/subscribe`, `resources/unsubscribe`, `logging/setLevel`) stay for the old
-//! revisions and are answered from the session's state.
-//!
-//! The `2024-11-05` event-stream framing is written here ([`with_frame`], [`with_endpoint_event`]);
-//! writing them to a connection is the caller's.
+//! Adapts session-based MCP revisions (`2024-11-05` through `2025-11-25`) to and from the
+//! stateless `2026-07-28` dispatch (`raise`, `lower_answer`) and `2024-11-05` SSE framing.
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
@@ -33,33 +17,21 @@ use crate::codec::META_PROTOCOL_VERSION;
 use crate::raw::Raw;
 use crate::revision::Revision;
 
-/// The method that opens a session.
 pub use crate::registry::METHOD_INITIALIZE;
-/// The notification that completes the opening.
 pub use crate::registry::METHOD_INITIALIZED;
-/// The liveness request every session revision defines.
 pub const METHOD_PING: &str = "ping";
-/// The response header that names a session, and the request header that carries it back.
 pub use crate::registry::H_SESSION_ID;
-/// The query member the `2024-11-05` message address carries the session in.
 pub(crate) const QUERY_SESSION_ID: &str = "sessionId";
 
-/// How a POST to the endpoint is to be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostKind {
-    /// The stateless revision's request, carried exactly as it was before sessions existed.
     Stateless,
-    /// `initialize`, opening a session.
     Initialize,
-    /// A message inside a session named by the session header.
     InSession,
-    /// A `2024-11-05` message POSTed to the address an event stream named.
     EventStreamMessage,
 }
 
-/// Classifies a POST. The stateless revision is recognised by its own marker (`_meta` carrying the
-/// protocol version) and wins over everything else, and a request with neither a session nor an
-/// `initialize` keeps the stateless reading too, so the stateless path's answers are unchanged.
+/// Stateless `_meta` protocolVersion marker wins; bare requests also default to stateless.
 #[must_use]
 pub fn classify_post(
     body: &[u8],
@@ -86,7 +58,6 @@ pub fn classify_post(
     PostKind::Stateless
 }
 
-/// Reads the session a `2024-11-05` message address carries, from a raw query string.
 #[must_use]
 pub fn message_session_of(query: Option<&str>) -> Option<&str> {
     query?
@@ -97,22 +68,15 @@ pub fn message_session_of(query: Option<&str>) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-/// What a session message is, for the dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionMethod {
-    /// A method the one dispatch answers, after [`raise`].
     Dispatch,
-    /// `ping`, answered here with an empty result.
     Ping,
-    /// A verb of the session's own state: answered from it, never dispatched.
     Session,
-    /// A notification or a response from the client: accepted (202) and not answered.
     Accept,
-    /// Not a method of the session revisions: `-32601`.
     NotFound,
 }
 
-/// The methods a session client reaches through the dispatch.
 const SESSION_DISPATCHED: &[&str] = &[
     "tools/list",
     "tools/call",
@@ -124,14 +88,12 @@ const SESSION_DISPATCHED: &[&str] = &[
     "completion/complete",
 ];
 
-/// The verbs a session's own state answers (subscribe stays for the old revisions).
 const SESSION_STATE_VERBS: &[&str] = &[
     "resources/subscribe",
     "resources/unsubscribe",
     "logging/setLevel",
 ];
 
-/// Classifies one session message. `method` is `None` for a client's response to a request.
 #[must_use]
 pub fn session_method(method: Option<&str>, has_id: bool) -> SessionMethod {
     match method {
@@ -144,22 +106,15 @@ pub fn session_method(method: Option<&str>, has_id: bool) -> SessionMethod {
     }
 }
 
-/// RAISES a session request (`message`, the bytes it is written as) into the stateless shape:
-/// `params._meta` gains the stateless revision and an EMPTY client-capability declaration (a session
-/// client's own capabilities would read as consent to an input-required answer it cannot receive).
-/// A malformed or unrepresentable operation names the member that prevented dispatch.
-///
-/// # Errors
-/// Returns the invalid field when the session request cannot be raised.
+/// Raise a session request to stateless shape with empty client capabilities (session clients
+/// cannot receive `input_required`).
 pub fn raise(message: &Raw, revision: Revision) -> Result<Raw, crate::ir::Error> {
     Raw::built(|out| crate::registry::raise_session_request(revision, message.as_bytes(), out))
 }
 
-/// How deep a chain of `properties` the annotation walk follows. A pinned schema is the operator's,
-/// so this bounds stack use, not an attack.
+/// Stack-safety depth bound for `properties` walks on operator-pinned schemas.
 const MAX_PARAM_DEPTH: usize = 16;
 
-/// The chain of `properties` keys that reaches an annotated property, outermost first.
 #[derive(Clone, Copy)]
 pub struct ParamPath<'p> {
     parent: Option<&'p ParamPath<'p>>,
@@ -175,9 +130,7 @@ impl std::fmt::Display for ParamPath<'_> {
     }
 }
 
-/// THE `x-mcp-header` ANNOTATIONS of a tool's `inputSchema` (the bytes it is written as): each
-/// annotated property's path, header suffix and mirrorable argument, in schema order.
-/// Inbound comparison includes absent arguments so an unmatched header is diagnosed.
+/// Walk `x-mcp-header` annotations in schema order; `include_absent` diagnoses unmatched headers.
 pub(crate) fn for_each_annotation<B>(
     input_schema: Option<&Raw>,
     arguments: &Raw,
@@ -199,7 +152,6 @@ pub(crate) fn for_each_annotation<B>(
     )
 }
 
-/// A header suffix is a nonempty HTTP token, since it becomes part of a field name.
 pub(crate) fn param_suffix_valid(suffix: &str) -> bool {
     !suffix.is_empty()
         && suffix
@@ -207,11 +159,6 @@ pub(crate) fn param_suffix_valid(suffix: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
-/// Validate annotation grammar before treating the schema as a complete header contract.
-///
-/// # Errors
-///
-/// The sentence naming the first defect.
 pub(crate) fn validate_param_annotations(schema: Option<&Raw>) -> Result<(), &'static str> {
     fn visit<'a>(
         doc: &'a [u8],
@@ -277,12 +224,11 @@ pub(crate) fn validate_param_annotations(schema: Option<&Raw>) -> Result<(), &'s
     Ok(())
 }
 
-/// Whether the value at `span` of `doc` is an object.
 fn is_object_at(doc: &[u8], span: Span) -> bool {
     crate::codec::wire_json::is_object(doc, span)
 }
 
-/// A header suffix compared as its ASCII case-folded spelling, without folding a copy.
+/// ASCII case-folded header suffix comparison without allocating.
 #[derive(Clone)]
 struct Folded<'a>(Cow<'a, str>);
 
@@ -376,9 +322,7 @@ fn annotations<B>(
     ControlFlow::Continue(())
 }
 
-/// THE TEXT AN `Mcp-Param-*` HEADER CARRIES for one argument value (its bytes as written): a string
-/// as it is, an integer in decimal, a boolean as `true` or `false`; `None` for any other value (no
-/// header mirrors it). Borrowed from the bytes where the value is written as the text it carries.
+/// Encode string, integer, or boolean arguments for `Mcp-Param-*` headers; other types are omitted.
 fn param_text(value: &[u8]) -> Option<Cow<'_, str>> {
     match value.first()? {
         b'"' => crate::checks::text_of(value),
@@ -396,11 +340,6 @@ fn param_text(value: &[u8]) -> Option<Cow<'_, str>> {
     }
 }
 
-/// THE CUSTOM PARAMETER MIRROR a raised or relayed `tools/call` must carry (a session client's
-/// revision has none): for every `x-mcp-header` annotation whose argument is a string, an integer
-/// or a boolean ([`param_text`]), `each` is handed the annotation's suffix and the argument's text
-/// (the header is `mcp-param-<suffix>`, lower-cased, the value in the name sentinel where it needs
-/// one: [`crate::client::jsonrpc::Headers::push_param`]).
 pub fn param_mirror(
     input_schema: Option<&Raw>,
     arguments: Option<&Raw>,
@@ -417,27 +356,17 @@ pub fn param_mirror(
     }
 }
 
-/// The stateless revision's result members no session revision defines.
 const STATELESS_ONLY_MEMBERS: &[&str] = &["resultType", "cacheScope", "ttlMs"];
 
-/// What lowering one JSON-RPC answer came to ([`lower_answer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lowered {
-    /// Nothing is lowered: the answer goes on as its own bytes.
     Unchanged,
-    /// The answer's own bytes with only the stateless-only members' spans cut out of its result,
-    /// written into the caller's buffer.
     Spliced,
-    /// The result is not a complete one: the caller answers an error instead.
     Inexpressible,
 }
 
-/// LOWERS one JSON-RPC answer as BYTES, never parsed and printed again (Law 11, as
-/// `framing::event_stream` relays the stateless answer): an answer that is not a complete result
-/// has to be changed in is [`Lowered::Inexpressible`], one nothing is cut from is
-/// [`Lowered::Unchanged`], and otherwise only the removed members' spans are cut out of the
-/// answer's own text into `out`, so every other member keeps its order, its spacing and its
-/// numbers' spelling.
+/// Lower a JSON-RPC answer by splicing stateless-only `result` members directly out of the wire
+/// bytes, preserving member order, whitespace, and number spelling.
 #[must_use]
 pub fn lower_answer(
     answer: &[u8],
@@ -495,9 +424,6 @@ pub fn lower_answer(
     Some(Lowered::Spliced)
 }
 
-/// `text` (one JSON-RPC answer) with every stateless-only member of its `result` cut out, with the
-/// one comma that joined it, written into `out`: `None` when `text` is not one object with an
-/// object `result`.
 fn splice_result(text: &str, out: &mut Vec<u8>) -> Option<()> {
     let top = members(text.as_bytes(), 0)?;
     if !text
@@ -537,14 +463,12 @@ fn splice_result(text: &str, out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// A capability group that declares it sends no list-changed notification.
 #[derive(Serialize)]
 struct Group {
     #[serde(rename = "listChanged")]
     list_changed: bool,
 }
 
-/// The `resources` capability: no list-changed notification, and subscribe.
 #[derive(Serialize)]
 struct ResourcesGroup {
     #[serde(rename = "listChanged")]
@@ -552,11 +476,9 @@ struct ResourcesGroup {
     subscribe: bool,
 }
 
-/// `{}`.
 #[derive(Serialize)]
 struct Declared {}
 
-/// The capability groups an `initialize` answer declares, in key order.
 #[derive(Serialize)]
 struct Capabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -573,14 +495,12 @@ struct Capabilities {
     tools: Option<Group>,
 }
 
-/// The server's name and version when the discovery document gives none.
 #[derive(Serialize)]
 struct Busbar {
     name: &'static str,
     version: &'static str,
 }
 
-/// The `initialize` result, its members in key order.
 #[derive(Serialize)]
 struct InitializeResult<'a> {
     capabilities: Capabilities,
@@ -590,7 +510,6 @@ struct InitializeResult<'a> {
     server_info: ServerInfo<'a>,
 }
 
-/// The discovery document's own `serverInfo`, or busbar's.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum ServerInfo<'a> {
@@ -598,11 +517,8 @@ enum ServerInfo<'a> {
     Busbar(&'a Busbar),
 }
 
-/// Builds the `initialize` result from the stateless discovery document's `result` (the bytes it
-/// is written as), for `revision`: only the capability groups the session revisions define and
-/// discovery declared (`tools`, `prompts`, `resources` with `subscribe`, `logging`, and from
-/// `2025-06-18` `completions`), plus the negotiated HTTP Apps extension. List-changed
-/// notifications are disabled.
+/// Build an `initialize` result for `revision` from the stateless discovery document, exposing
+/// only session-revision capabilities (plus negotiated HTTP Apps) with `listChanged: false`.
 #[must_use]
 pub(crate) fn initialize_result(
     discovery: &[u8],
@@ -645,8 +561,7 @@ pub(crate) fn initialize_result(
     })
 }
 
-/// One event-stream event, written into `out`. `data` is written one `data:` line per line it
-/// holds, so a multi-line payload survives framing.
+/// Format one SSE event, splitting `data` on CR/LF/CRLF into separate `data:` lines.
 fn frame_into(out: &mut Vec<u8>, id: Option<&str>, event: Option<&str>, data: &str) {
     if let Some(e) = event {
         out.extend_from_slice(b"event: ");
@@ -675,20 +590,17 @@ fn frame_into(out: &mut Vec<u8>, id: Option<&str>, event: Option<&str>, data: &s
     out.push(b'\n');
 }
 
-/// `f` over the event [`frame_into`] writes, in a buffer made for the event and released after it.
 pub fn with_frame<R>(
     id: Option<&str>,
     event: Option<&str>,
     data: &str,
     f: impl FnOnce(&[u8]) -> R,
 ) -> R {
-    // One allocation for the usual event: its data on one line, a short event name and id.
     let mut out = Vec::with_capacity(data.len() + 64);
     frame_into(&mut out, id, event, data);
     f(&out)
 }
 
-/// One event as text, for the tests.
 #[cfg(test)]
 #[must_use]
 pub fn frame(id: Option<&str>, event: Option<&str>, data: &str) -> String {
@@ -697,8 +609,6 @@ pub fn frame(id: Option<&str>, event: Option<&str>, data: &str) -> String {
     })
 }
 
-/// `f` over the `2024-11-05` stream's first event: the address, relative to the endpoint's own
-/// origin, that messages for this session are POSTed to.
 pub fn with_endpoint_event<R>(mount_path: &str, session: &str, f: impl FnOnce(&[u8]) -> R) -> R {
     let mut address =
         String::with_capacity(mount_path.len() + QUERY_SESSION_ID.len() + session.len() + 2);
@@ -710,7 +620,6 @@ pub fn with_endpoint_event<R>(mount_path: &str, session: &str, f: impl FnOnce(&[
     with_frame(None, Some("endpoint"), &address, f)
 }
 
-/// The `2024-11-05` stream's first event as text, for the tests.
 #[cfg(test)]
 #[must_use]
 pub fn endpoint_event(mount_path: &str, session: &str) -> String {
@@ -719,7 +628,6 @@ pub fn endpoint_event(mount_path: &str, session: &str) -> String {
     })
 }
 
-/// The event name a `2024-11-05` stream carries JSON-RPC messages under.
 pub const EVENT_MESSAGE: &str = "message";
 
 #[cfg(test)]

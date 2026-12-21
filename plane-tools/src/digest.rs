@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plane's one SHA-256: the host's (`HostExt::digest_into`, core performs it), never a crate of the plane's own.
-//!
-//! The host table is one process-wide static handed to `open` (`&'static Host`); `open` installs it here, so the
-//! digest helpers deep in the catalogue, trust and ask code take no host argument. A host that cannot digest fails
-//! closed as a fault: the panic is caught by the entry guard and answered Status::FAULT (FaultReason::Panic), charged
-//! to the instance, not a FAILED answer of the call. A digest is a binding (ask state, catalogue
-//! generation, trust hash), and a wrong or zero one must never stand in for it. The unit tests run without a host
-//! table and hash with the reference SHA-256 below (FIPS 180-4, tests only): no second crypto library in the plane.
-//!
-//! CHECK (`Open::check`, `check_settled`, `migrate::settle`) never digests: core runs it on a host that denies crypto, often
-//! before `open`, so every hash lives on the open path and later (`ToolsCfg::validate_apps_digests` is called by `open`).
-//!
-//! [`Sha256`] is the host's digest stream: pieces are absorbed by the host as they arrive.
+//! Host-backed SHA-256 hashing (`HostExt::digest_into` / `hash_stream`); fails closed by panicking
+//! if invoked before `open` or on host error. `Open::check` must never digest (core denies crypto before `open`).
 
 use busbar_plugin_sdk::codec::hex_lower;
 
@@ -24,7 +13,6 @@ mod host {
 
     static HOST: OnceLock<&'static Host> = OnceLock::new();
 
-    /// The installed host table, if `open` has run.
     pub(super) fn table() -> Option<&'static Host> {
         HOST.get().copied()
     }
@@ -49,24 +37,20 @@ mod host {
     }
 }
 
-/// Keep the host table `open` was handed, for [`sha256`].
 #[cfg(not(test))]
 pub(crate) fn install(h: &'static busbar_plugin_sdk::host::Host) {
     host::install(h);
 }
 
-/// Keep the host table `open` was handed, for [`sha256`] (unit tests hash without one).
 #[cfg(test)]
 pub(crate) fn install(_h: &'static busbar_plugin_sdk::host::Host) {}
 
-/// The SHA-256 of `bytes`.
 #[cfg(not(test))]
 #[must_use]
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     host::sha256(bytes)
 }
 
-/// The SHA-256 of `bytes` (unit tests: the reference implementation).
 #[cfg(test)]
 #[must_use]
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -76,14 +60,11 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     hash.finish()
 }
 
-/// The SHA-256 of `bytes` as lowercase hex.
 #[must_use]
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_lower(&sha256(bytes))
 }
 
-/// A SHA-256 over pieces fed one after another: the host keeps the running digest (`HostExt::hash_stream`), each
-/// piece absorbed as it arrives, nothing gathered here. Like [`sha256`], a host that cannot digest fails the call.
 #[cfg(not(test))]
 pub(crate) struct Sha256 {
     stream: busbar_plugin_sdk::host::HashStream<'static>,
@@ -91,7 +72,6 @@ pub(crate) struct Sha256 {
 
 #[cfg(not(test))]
 impl Sha256 {
-    /// An empty hash.
     #[must_use]
     pub(crate) fn new() -> Self {
         use busbar_plugin_sdk::host::{Hash, HostExt};
@@ -104,14 +84,12 @@ impl Sha256 {
         }
     }
 
-    /// Add `bytes` to what is hashed.
     pub(crate) fn update(&mut self, bytes: &[u8]) {
         if self.stream.update(bytes).is_err() {
             panic!("the host could not absorb into a SHA-256");
         }
     }
 
-    /// The digest of everything added.
     #[must_use]
     pub(crate) fn finish(self) -> [u8; 32] {
         let mut digest = busbar_plugin_sdk::host::Digest::empty();
@@ -126,7 +104,6 @@ impl Sha256 {
     }
 }
 
-/// A SHA-256 over pieces fed one after another (unit tests: the reference implementation).
 #[cfg(test)]
 pub(crate) struct Sha256 {
     context: reference::Sha256,
@@ -134,7 +111,6 @@ pub(crate) struct Sha256 {
 
 #[cfg(test)]
 impl Sha256 {
-    /// An empty hash.
     #[must_use]
     pub(crate) fn new() -> Self {
         counted();
@@ -143,12 +119,10 @@ impl Sha256 {
         }
     }
 
-    /// Add `bytes` to what is hashed.
     pub(crate) fn update(&mut self, bytes: &[u8]) {
         self.context.update(bytes);
     }
 
-    /// The digest of everything added.
     #[must_use]
     pub(crate) fn finish(self) -> [u8; 32] {
         self.context.finish()
@@ -165,14 +139,12 @@ fn counted() {
     CALLS.with(|c| c.set(c.get() + 1));
 }
 
-/// How many digests this thread has asked for (unit tests: proves a path hashes, or does not).
 #[cfg(test)]
 pub(crate) fn calls() -> usize {
     CALLS.with(std::cell::Cell::get)
 }
 
-/// THE REFERENCE SHA-256 (FIPS 180-4) the unit tests hash with in place of the host's digest: tests only,
-/// so the plane carries no crypto library of its own (the host's digest is the one every build uses).
+/// Reference FIPS 180-4 SHA-256 for unit tests without a host table.
 #[cfg(test)]
 mod reference {
     const K: [u32; 64] = [
@@ -242,7 +214,6 @@ mod reference {
         0xc671_78f2,
     ];
 
-    /// A running SHA-256: the state, the partial block, and how many bytes were added.
     pub(super) struct Sha256 {
         state: [u32; 8],
         block: [u8; 64],
@@ -344,7 +315,6 @@ mod reference {
         }
     }
 
-    /// The FIPS 180-4 vectors: the empty message, `abc`, and a two-block message.
     #[test]
     fn the_reference_matches_the_standard_vectors() {
         let hex = |bytes: &[u8]| {

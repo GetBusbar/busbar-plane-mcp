@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-/// A JSON number read as `sign * digits * 10^exponent`, its digits without leading or trailing
-/// zeros (zero has none).
+/// Parsed JSON number (`sign * digits * 10^exponent`) without leading or trailing zeros.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Decimal<'a> {
     negative: bool,
     whole: &'a [u8],
     fraction: &'a [u8],
-    /// Zeros trimmed off the end of the digits.
     trailing: usize,
-    /// Digits (leading zeros dropped) in `whole` then `fraction`, trailing zeros included.
+    /// Digits after leading zeros across `whole` and `fraction`, including trailing zeros.
     significant: usize,
     exponent: Exponent<'a>,
 }
 
-/// The exponent as written: its sign and its digits without leading zeros.
 #[derive(Clone, Copy, Debug)]
 struct Exponent<'a> {
     negative: bool,
@@ -102,7 +99,6 @@ impl<'a> Decimal<'a> {
         self.significant == 0
     }
 
-    /// The digits that count: after the leading zeros, before the trailing ones.
     fn digits(&self) -> impl Iterator<Item = &u8> {
         self.whole
             .iter()
@@ -111,7 +107,7 @@ impl<'a> Decimal<'a> {
             .take(self.significant - self.trailing)
     }
 
-    /// The power of ten the digits are multiplied by, when it fits (`None`: 37 digits or more).
+    /// Power of ten for the trimmed digits, or `None` when the exponent has 37+ digits.
     fn power(&self) -> Option<i128> {
         if self.exponent.digits.len() > 36 {
             return None;

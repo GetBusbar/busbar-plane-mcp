@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE LINE CARRIER ON THE PLANE (IF 12.23): what a line is before it is an MCP request. Each line of the
-//! process's stdin is its own request session; every meaning a line has beyond the one dispatch is read here,
-//! against the state the plane keeps per carrier ([`crate::carrier`]):
-//!
-//! - a line that ANSWERS one of busbar's own asks leads to the next ask (written with EMIT, the line itself
-//!   answered with nothing) or, once every ask is answered, to the retry: the request as the caller sent it,
-//!   carrying the answers, which then goes through the whole dispatch under the caller's own id;
-//! - a `notifications/cancelled` drops the asks its request was waiting on;
-//! - the stdio-era verbs (`initialize` negotiating a session revision, `ping`, and the refusals of the verbs the
-//!   carrier does not carry) are answered here, and a session revision, once negotiated, is kept per carrier:
-//!   each following line is raised into the stateless shape and its answer lowered;
-//! - an `input_required` answer is not answered but livened: its asks become requests busbar writes on the
-//!   carrier.
-//!
-//! Nothing here is written outside an answer or an EMIT; the plane never owns the writer.
+//! Line-carrier pre/post dispatch: ask replies, cancellations, stdio-era verbs, and revision raise/lower.
 
 use std::borrow::Cow;
 
@@ -32,7 +18,6 @@ use crate::session::Call;
 use crate::wire;
 use crate::Mcp;
 
-/// A line body is one line: a body that spans lines is written compact.
 #[must_use]
 pub(crate) fn one_line(body: &[u8]) -> Cow<'_, [u8]> {
     if !body.contains(&b'\n') {
@@ -44,8 +29,6 @@ pub(crate) fn one_line(body: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// An answer lowered into the revision the carrier negotiated: the answer's own bytes, or, for a result that
-/// revision cannot express, an error under the request's id.
 #[must_use]
 pub(crate) fn lowered<'a>(
     body: &'a [u8],
@@ -69,7 +52,6 @@ pub(crate) fn lowered<'a>(
     }
 }
 
-/// Answer a stdio-era verb, recording a negotiated revision before acknowledging it.
 fn line_era_reply(carriers: &Carriers, carrier: u64, message: &Value) -> Option<Value> {
     match line::era(message) {
         Era::Dispatch => None,
@@ -90,9 +72,7 @@ fn line_era_reply(carriers: &Carriers, carrier: u64, message: &Value) -> Option<
 }
 
 impl Mcp {
-    /// READ ONE LINE of carrier `carrier` before the dispatch decides on it. `Ok(true)` = the line is answered
-    /// (its answer, or nothing, written); `Ok(false)` = `value` is the request the dispatch decides on, the
-    /// retry of a livened ask or the line raised into the stateless shape.
+    /// Handles a line before dispatch. Returns `Ok(true)` if already answered, `Ok(false)` to continue dispatch.
     pub(crate) fn line_arrival(
         &self,
         h: &Host,
@@ -138,7 +118,6 @@ impl Mcp {
             let written = crate::raw::Raw::of(message);
             match adapt::raise(&written, revision) {
                 Ok(raised) => {
-                    // seam (lane D): the raised line as the tree the session lane still reads.
                     *message = raised.to_value();
                 }
                 Err(error) => {
@@ -164,15 +143,12 @@ impl Mcp {
         Ok(false)
     }
 
-    /// Answer a line with `body` (nothing, for a body that is empty).
     fn line_answer(&self, call: &mut Call, out: &mut Out<'_>, body: &[u8]) -> Result<bool, Fail> {
         call.answer(out, 200, body)?;
         Ok(true)
     }
 
-    /// An `input_required` answer: on a line carrier its asks become requests busbar writes on the carrier (the
-    /// first now, the line answered with nothing); anywhere else, or when the carrier can hold no more, it is
-    /// the request's answer as it is.
+    /// On a line carrier, emits the first `input_required` ask on the carrier instead of returning the body.
     pub(crate) fn answer_input_required(
         &self,
         h: &Host,
@@ -188,7 +164,6 @@ impl Mcp {
                 && crate::codec::wire_json::at(body, "/result").is_some();
             let original = s.original.clone();
             if let (Some(original), true) = (original, answered) {
-                // The round keeps this one copy of the answer, and reads its asks and state from it.
                 let held = (original, crate::raw::Raw::from_written(body), s.live_round);
                 if let Some(first) = self.carriers.liven(s.carrier, held, h.mono_ns()) {
                     wire::emit(out, s.carrier, &first)?;

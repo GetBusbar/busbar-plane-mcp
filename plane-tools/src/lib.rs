@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE MCP PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_sdk`,
-//! IF section 8.6): the Model Context Protocol's JSON-RPC dialect, revisions 2024-11-05 through 2026-07-28.
-//!
-//! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
-//! holds a credential, owns a socket or keeps state across replicas: core does. So this crate holds no door,
-//! no session table, no task store and no program supervisor: it parses MCP (`session`), answers what the
-//! catalogue answers (`answer`), asks core whether the caller holds a grant (`ENTITLE`), whether the trust book
-//! serves a tool (`TRUST`) and whether a destination an argument names is one to reach (`JUDGE`, the argument
-//! guard `argguard`), keeps busbar's own ask state as random-id records (`STORE`/`LOOKUP`/`COMMIT`), names the
-//! member a call is for (`FORWARD` + `W_UPSTREAM`), encodes the one upstream request per attempt, relays the
-//! answer and reads a member's channel (`demux`). A member's url, pin, program and credential are core config
-//! inside declared registrations, consumed by core before plane check/open.
+//! Model Context Protocol JSON-RPC plane (revisions 2024-11-05 through 2026-07-28).
+//! Stateless protocol mapping: routing, auth, credentials, and cross-replica state stay in core.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -56,7 +46,6 @@ pub mod registry;
     )
 )]
 mod admin;
-/// The cold text and document builders the request path calls when it refuses or answers a handshake.
 mod cold;
 mod route_record;
 // busbar:request-path
@@ -93,7 +82,6 @@ mod answer;
     )
 )]
 mod apps;
-/// MCP Apps through the plane: published URIs, the mapping record, the relayed read.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -111,8 +99,6 @@ mod apps;
     )
 )]
 mod apps_flow;
-/// The argument half of the dispatch SSRF guard: a schema-aware walk judging every URL and
-/// host a call's arguments carry.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -164,7 +150,6 @@ mod ask;
     )
 )]
 mod call;
-/// What the plane keeps per line carrier: its revision, its live asks, its subscriptions.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -216,7 +201,6 @@ mod catalogue;
     )
 )]
 mod checks;
-/// A stdio member's own requests while a call is outstanding, and what a relayed exchange hands over.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -268,7 +252,6 @@ mod client;
     )
 )]
 mod codec;
-/// A caller's upstream connection is core's: the consent address core states after `R_CONNECT_REQUIRED`.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -286,10 +269,8 @@ mod codec;
     )
 )]
 mod connect;
-/// What the plane declares at describe: routes, methods, error numbers (IF 8.6).
 mod describe;
 mod digest;
-/// The sdk's generic ledger words and the `put` that states one row; the test row readers.
 mod ledger;
 // busbar:request-path
 #[cfg_attr(
@@ -309,7 +290,6 @@ mod ledger;
 )]
 mod output;
 mod projection;
-/// One JSON value as its written bytes: what the request path keeps in place of a `Value` tree.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -346,7 +326,6 @@ mod sdk;
 )]
 mod roots;
 // busbar:request-path
-/// A session's held stream, pure: the resource updates it says, its keepalive, its bound.
 #[cfg_attr(
     not(test),
     deny(
@@ -379,7 +358,6 @@ mod held;
     )
 )]
 mod identity;
-/// The upstream session ladder: a member that refuses the stateless revision is reached by opening a session.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -397,7 +375,6 @@ mod identity;
     )
 )]
 mod ladder;
-/// The line carrier's own meanings: the stdio-era verbs, the answers to busbar's asks, the live ask.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -415,7 +392,6 @@ mod ladder;
     )
 )]
 mod line;
-/// The upstream `2024-11-05` link: a member that is an HTTP+SSE server, reached through its event stream.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -433,7 +409,6 @@ mod line;
     )
 )]
 mod link;
-/// `open` judges the settings bag (format 2) and hands back its normalized form.
 mod migrate;
 // busbar:request-path
 #[cfg_attr(
@@ -485,7 +460,6 @@ mod reads;
     )
 )]
 mod sanitize;
-/// The `Plane` impl: one MCP request is one `Call`.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -503,7 +477,6 @@ mod sanitize;
     )
 )]
 mod session;
-/// The session revisions on records: arrival rules, the session record, lowering and the legacy stream's words.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -522,7 +495,6 @@ mod session;
 )]
 mod sessions;
 // busbar:request-path
-/// The line carrier's lines, before and after the one dispatch.
 #[cfg_attr(
     not(test),
     deny(
@@ -539,7 +511,6 @@ mod sessions;
     )
 )]
 mod line_flow;
-/// `subscriptions/listen` on HTTP and on a line.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -573,7 +544,6 @@ mod listen_flow;
     )
 )]
 mod statement;
-/// How many held streams one owner keeps open.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -591,7 +561,6 @@ mod statement;
     )
 )]
 mod stream_quota;
-/// `subscriptions/listen`'s state machine.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -609,7 +578,6 @@ mod stream_quota;
     )
 )]
 mod subscribe;
-/// The tasks extension's flow: create, run, park, `tasks/get`, `tasks/update`, `tasks/cancel`.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -695,7 +663,6 @@ mod tool_ops;
     )
 )]
 mod tool_scope;
-/// SEP-2663 tasks on core's records: the task's state, shapes and transitions, pure.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -714,7 +681,6 @@ mod tool_scope;
 )]
 mod tool_tasks;
 mod tools_config;
-/// What a registered server was last seen to offer, judged against what was approved, and the admin views.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -778,8 +744,7 @@ mod tests;
 
 pub use describe::ERRORS;
 
-/// The MCP plane: the registrations it serves (protocol policy; urls, pins, programs and credentials are
-/// core's), the catalogue they publish and the resource facts of its discovery document.
+/// MCP plane instance holding protocol configuration, catalogue, and discovery metadata.
 #[derive(Debug)]
 pub struct Mcp {
     pub(crate) section: tools_config::ToolsCfg,
@@ -787,13 +752,10 @@ pub struct Mcp {
     pub(crate) resource: migrate::Resource,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
-    /// The ungoverned-stream diagnostic was raised (once per instance).
     ungoverned_stream_noted: std::sync::atomic::AtomicBool,
-    /// What each line carrier holds: its revision, live asks and subscriptions.
     carriers: carrier::Carriers,
-    /// The held streams of each owner (a session's GET, the legacy stream, an HTTP listen).
     streams: std::sync::Arc<stream_quota::Streams>,
-    /// One reusable tool verification per HTTP member with a deployment-owned credential.
+    /// Reusable tool verification per HTTP member with deployment-owned credentials.
     pub(crate) freshness: std::collections::BTreeMap<String, Freshness>,
 }
 
@@ -846,8 +808,7 @@ struct Converted {
     config: Vec<u8>,
 }
 
-/// The catalogue generation of one settings bag: the first eight bytes of its SHA-256, so an ask state
-/// minted under one catalogue is refused under another and survives a reload that changed nothing.
+/// First 8 bytes of SHA-256(bag); ties ask state to one catalogue generation while surviving no-op reloads.
 fn generation_of(bag: &[u8]) -> u64 {
     let digest = crate::digest::sha256(bag);
     let mut word = [0u8; 8];
@@ -856,12 +817,11 @@ fn generation_of(bag: &[u8]) -> u64 {
 }
 
 impl Open for Mcp {
-    /// The bag is judged on every load path (boot, reload, admin install).
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         digest::install(h);
         let (settled, generation) =
             config.with(|bag| migrate::settle(bag).map(|s| (s, generation_of(bag))))?;
-        // The Apps approval digests hash, so they are judged here (the host table is installed), never in CHECK.
+        // Apps approval digests require the host digest table, so validate here rather than in `check`.
         settled.section.validate_apps_digests().map_err(|text| {
             Fail::refused_because(busbar_plugin_sdk::fail::refused::R_CONFIG, text)
         })?;
@@ -894,7 +854,6 @@ impl Open for Mcp {
         })
     }
 
-    /// Core's canonical settings and the core config the settled bag holds (round 31).
     fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
         let Some(c) = &self.converted else {
             return Ok(());
@@ -903,7 +862,6 @@ impl Open for Mcp {
         Ok(())
     }
 
-    /// Expose the same normalization to offline validation as to a converting open.
     fn check_settled(_h: &Host, config: &[u8], w: &mut Out<'_>) -> Result<(), Full> {
         // The SDK calls this only after `check` has accepted the identical bag.
         let normalized = migrate::settle(config).map_err(|_| Full)?;
@@ -913,8 +871,7 @@ impl Open for Mcp {
         Ok(())
     }
 
-    /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (a server's url is
-    /// core-owned registration field and core's connector dials it).
+    // No endpoints stated: core owns upstream URLs and dials them.
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         migrate::settle(config).map(|_| ())
     }
@@ -924,25 +881,23 @@ impl Open for Mcp {
     }
 }
 
-// Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
-// plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
+// Legacy plugin aliases kept so configs referencing prior plugin names still load.
 busbar_plugin_sdk::plugin!(Plane, Mcp, former_names: "tools,mcp,busbar-plane-mcp");
 
 #[cfg(test)]
 #[path = "tests/head_read.rs"]
 mod head_read;
 
-/// One POSTed body read as the endpoint reads it (the arrival and the message's bytes); the allocation
-/// guard in `tests/arrival_allocs.rs` measures it. Not part of the plane's surface.
+/// Internal test helper for measuring POST arrival parsing allocations.
 #[doc(hidden)]
 pub struct PostRead {
-    /// The message as `Raw` holds it; `None` for an empty or unreadable body.
+    /// Raw message bytes, or `None` if empty or unreadable.
     pub raw: Option<Vec<u8>>,
     arrival: sessions::Arrival,
 }
 
 impl PostRead {
-    /// The arrival's debug text.
+    /// Debug representation of the parsed arrival.
     #[doc(hidden)]
     #[must_use]
     pub fn arrival_text(&self) -> String {
@@ -950,7 +905,7 @@ impl PostRead {
     }
 }
 
-/// See [`PostRead`].
+/// Parses a POST body for allocation tests; see [`PostRead`].
 #[doc(hidden)]
 #[must_use]
 pub fn read_post(body: &[u8], session: Option<&str>, version: Option<&str>) -> PostRead {

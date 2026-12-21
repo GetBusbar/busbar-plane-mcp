@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Refuse suites whose isolated runtime was not provisioned by the controller.
-//!
-//! The manifest (`CONFORMANCE_CAPABILITIES`) is a read-only controller mount, not candidate
-//! authorization. It allows the driver (`testing/conformance/run.sh`) to preserve an honest verdict for
-//! each required suite while the controller continues to enforce filesystem, process and network
-//! isolation. No manifest field is an executable, endpoint, environment variable or command.
+//! Validates the read-only controller capability manifest (`CONFORMANCE_CAPABILITIES`) and
+//! refuses suites whose isolated runtime was not provisioned.
 #![allow(dead_code)]
 
 use std::fs::{self, File};
@@ -19,7 +15,7 @@ pub const SCHEMA: &str = "busbar.conformance.capabilities/1";
 const FIELDS: [&str; 5] = ["schema", "repo", "source", "toolchain_ready", "suites"];
 const LIMIT: u64 = 65536;
 
-/// File errors can embed host paths: only the error's kind is public.
+/// Maps I/O errors to generic kinds so host paths are never leaked.
 fn os_name(error: &std::io::Error) -> String {
     let name = match error.kind() {
         ErrorKind::NotFound => "FileNotFoundError",
@@ -34,7 +30,6 @@ fn is_sha(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// `[A-Za-z0-9][A-Za-z0-9_.-]*`
 fn is_suite_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
@@ -51,7 +46,6 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(|v| v.as_str())
 }
 
-/// One suite row: `available` (a boolean) and an optional public `reason`, nothing else.
 fn check_row(name: &str, row: &Value) -> Result<(), String> {
     let only_known = row.as_object().is_some_and(|members| {
         members.iter().all(|(key, _)| {
@@ -75,8 +69,7 @@ fn check_row(name: &str, row: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// `Ok(None)` when the suite can execute, `Ok(Some(limitation))` when the controller says it cannot,
-/// `Err(detail)` when the manifest itself is refused.
+/// Returns `Ok(None)` if runnable, `Ok(Some(limitation))` if unavailable, or `Err` on invalid manifest.
 fn judge(path: &Path, repo: &str, source: &str, suite: &str) -> Result<Option<String>, String> {
     let mut stream = File::open(path).map_err(|e| os_name(&e))?;
     let meta = stream.metadata().map_err(|e| os_name(&e))?;
@@ -142,7 +135,6 @@ fn judge(path: &Path, repo: &str, source: &str, suite: &str) -> Result<Option<St
     Ok(None)
 }
 
-/// A bounded public limitation, or `None` when the suite can execute.
 pub fn unavailable(path: &Path, repo: &str, source: &str, suite: &str) -> Option<String> {
     match judge(path, repo, source, suite) {
         Ok(limitation) => limitation,
@@ -154,7 +146,6 @@ fn quote(value: &str) -> String {
     busbar_plugin_sdk::json::to_string(value).unwrap_or_default()
 }
 
-/// The suite's `busbar.conformance.verdict/1`: a required failure, armed, with the limitation.
 pub fn verdict(suite: &str, why: &str) -> String {
     let reason = format!("required external evaluation could not run safely: {why}");
     format!(
@@ -164,8 +155,6 @@ pub fn verdict(suite: &str, why: &str) -> String {
     )
 }
 
-/// `capabilities <suite> <verdict path>` with `CONFORMANCE_CAPABILITIES`, `CONF_REPO` and `CONF_HEAD`
-/// set: 0 when the suite may run; 1, with the verdict written, when it may not.
 pub fn run(args: &[String]) -> i32 {
     let [suite, verdict_path] = args else {
         eprintln!("capabilities: usage: capabilities <suite> <verdict>");

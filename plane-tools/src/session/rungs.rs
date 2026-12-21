@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE UPSTREAM SESSION LADDER's exchanges: what each answered, and the next one asked of core (`UP_NEW`).
-//! The rules (which answer moves the ladder, what is sent on each rung) are `ladder`.
+//! Upstream session ladder and `2024-11-05` legacy stream exchange orchestration (`UP_NEW`/`CHANNEL`).
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Host, HostExt};
@@ -14,15 +13,12 @@ use crate::ladder::{self, Answer, Exchange, Ladder, Next, Rung};
 use crate::link::{self, LinkStep};
 use crate::Mcp;
 
-/// A content type that starts an event stream, compared without regard to case.
 const EVENT_STREAM: &[u8] = b"text/event-stream";
 
-/// Optional cache maintenance has its own check, independent of calls and tasks.
+/// Distinct check ID for opportunistic kept-session cache commits.
 pub(super) const KEPT_CHECK: u32 = 0x4000_0000;
 
 impl Mcp {
-    /// A whole answer on exchange `exchange` of the call's own conversation: the stateless attempt's, which
-    /// may start the ladder, the lowered call's, which closes the session first, or any other, which settles.
     pub(super) fn answered(
         &self,
         h: &Host,
@@ -35,8 +31,6 @@ impl Mcp {
         if s.sse_ask_reply.is_some() {
             return self.settle(h, s, status, &raw, sse, out);
         }
-        // The call went out in the session kept from the caller's last call: its answer, or (the member no
-        // longer knows the session) a fresh climb, the stale record dropped.
         let kind = if Self::looking(s) || s.listing_member().is_some() {
             "list"
         } else {
@@ -106,7 +100,6 @@ impl Mcp {
         self.settle(h, s, status, &raw, sse, out)
     }
 
-    /// Core's pieces on one of the ladder's own exchanges (`initialize`, the notification, the DELETE).
     pub(super) fn piece_from_rung(
         &self,
         h: &Host,
@@ -180,8 +173,6 @@ impl Mcp {
             return Ok(());
         }
         if flags & plane::P_ERROR != 0 {
-            // The conversation broke: before the call went out the stateless answer stands, after it the
-            // call's own answer does.
             return self.rung_failed(h, s, out);
         }
         if flags & plane::P_BODY != 0 {
@@ -246,7 +237,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// An exchange of the ladder failed: the answer it held back is the call's.
     fn rung_failed(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(climb) = s.ladder.as_mut() else {
             return Ok(());
@@ -283,7 +273,6 @@ impl Mcp {
         self.after(h, s, next, out)
     }
 
-    /// What the ladder came to: the next exchange to carry, or the answer that is the call's.
     pub(super) fn after(
         &self,
         h: &Host,
@@ -341,8 +330,6 @@ impl Mcp {
                     Self::update_kept(s, Some(value), out)?;
                 }
                 if Self::looking(s) {
-                    // The look opened (or rode) the member's session: its further pages and the call go in it.
-                    // The call keeps the climb's own held id: the same text, never a second copy.
                     s.kept = s.ladder.as_ref().and_then(Ladder::kept);
                 }
                 s.status = answer.status;
@@ -352,7 +339,6 @@ impl Mcp {
         }
     }
 
-    /// A listing keeps the old transport through its final page. A verification also carries the call.
     pub(super) fn open_legacy_link(s: &mut Call) {
         let keep = Self::looking(s) || s.listing_member().is_some();
         s.link_fallback_id.clone_from(&s.http_sent);
@@ -367,8 +353,6 @@ impl Mcp {
         );
     }
 
-    /// The call rode a session the ladder keeps: its record (in the caller's scope) is written, or its idle
-    /// clock renewed, for the caller's next call to the member.
     fn update_kept(s: &mut Call, next: Option<Vec<u8>>, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(cache) = &mut s.kept_cache else {
             return Ok(());
@@ -381,8 +365,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// Ask core to carry one exchange on the call's member: its head, the scope its token is asked for
-    /// and its body. The credential, the pin and the dial are core's on every exchange.
     pub(super) fn send_rung(
         &self,
         h: &Host,
@@ -405,7 +387,6 @@ impl Mcp {
         )?;
         out.put_text(generic::H_METHOD, exchange.call.verb)?;
         out.put_text(generic::H_PATH, &exchange.call.target)?;
-        // A `2024-11-05` link's message goes to a path on the member's origin (plane revision 2).
         if exchange.origin {
             out.put(tag::UP_ORIGIN_PATH, &[])?;
         }
@@ -433,17 +414,8 @@ impl Mcp {
 }
 
 impl Mcp {
-    /// The link's GET (`open`, as [`link::open_request`] builds it), held as the session's channel on
-    /// [`link::LINK`]: core sends it to the member the walk chose (its credential and pin are core's), keeps it open
-    /// and delivers each event as `piece(FROM_UPSTREAM, LINK, P_TEXT | P_FIN)` while the POSTs go out as ordinary
-    /// exchanges, one at a time. The key is minted for this call, so the channel is this session's alone, and is
-    /// let go when the session ends.
-    ///
-    /// The GET is a send like any other: it passes the call's one send gate ([`Call::send_gate`]) first. Core's
-    /// held CHANNEL head carries no `UP_SCOPE` (method, path and pairs only), so a call whose credential is asked
-    /// for a per-caller scope never holds the stream: the GET would reach the member under a credential the call
-    /// was not asked under ([`Self::link_unscopable`]). Unscoped, the GET and the POSTs ride the one shared
-    /// credential, so the GET reaches nothing the POSTs do not.
+    /// Core's held `CHANNEL` head carries no `UP_SCOPE`, so scoped calls refuse via
+    /// [`Self::link_unscopable`] rather than issuing an unscoped GET.
     fn hold_link(
         &self,
         h: &Host,
@@ -481,13 +453,7 @@ impl Mcp {
         Ok(())
     }
 
-    /// A link the call's scope cannot ride ([`Self::hold_link`]): nothing is held and nothing more is sent, and the
-    /// refusal is counted (`mcp_legacy_transport_unscopable_total{server}`). A listing (connect, probe) fails its
-    /// sighting with the stated reason; a look fails its sighting so and refuses the call unsent; a call is refused
-    /// before dispatch. Both refusals carry the published reason word
-    /// ([`crate::call::REASON_LEGACY_TRANSPORT_UNSCOPABLE`]) and name the operator's server name only: the scope the
-    /// gate stated is matched, never read, so nothing of it (or of the caller's credential) reaches the text, the
-    /// counter's label or the audit row (the refused call's own: its tool, rejected).
+    /// Refuse a scoped legacy link without inspecting or logging the scope value.
     fn link_unscopable(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         s.link = None;
         s.failed = true;
@@ -518,8 +484,6 @@ impl Mcp {
         self.refuse_before_dispatch(s, &refusal, line.as_ref(), out)
     }
 
-    /// Core's word on the link's channel (`piece(FROM_CORE, LINK)`): attached (`P_CHANNEL`), the stream is open and
-    /// its first event is awaited; failed or ended (`P_ERROR`), the link is broken.
     pub(super) fn link_from_core(
         &self,
         h: &Host,
@@ -538,8 +502,6 @@ impl Mcp {
         self.link_step(h, s, step, out)
     }
 
-    /// Core's pieces on the `2024-11-05` link: the stream's head and events (the address, then each answer),
-    /// and the POSTs' own endings, whose answers say nothing but whether they were taken.
     pub(super) fn piece_from_link(
         &self,
         h: &Host,
@@ -552,8 +514,6 @@ impl Mcp {
         let Some(link) = s.link.as_mut().filter(|link| !link.over()) else {
             return Ok(());
         };
-        // The held stream's events arrive on [`link::LINK`] as channel messages; the POSTs' replies on their own
-        // exchanges, whose answers say nothing but whether they were taken.
         let step = if exchange == link::LINK {
             if flags & plane::P_ERROR != 0 {
                 link.broken()
@@ -573,8 +533,6 @@ impl Mcp {
         } else {
             LinkStep::Wait
         };
-        // The member's own messages ahead of the call's answer (its progress): relayed to the caller as a
-        // stdio member's are. A look's listing carries no token of the caller's, so nothing of it is.
         let notices = s
             .link
             .as_mut()
@@ -591,8 +549,7 @@ impl Mcp {
             link.give_back(notices);
         }
         if relayed.transpose()? == Some(true) {
-            // The output gate refused a relayed message: that refusal is the call's answer, and nothing
-            // more the link reads is (its stream was cut with the refusal).
+            // Output gate refused a relayed message; cut the link so no further events settle.
             if let Some(link) = s.link.as_mut() {
                 let _abandoned = link.broken();
             }
@@ -601,7 +558,6 @@ impl Mcp {
         self.link_step(h, s, step, out)
     }
 
-    /// What a piece of the link came to: the next POST, the call's answer, or the stateless answer that stands.
     fn link_step(
         &self,
         h: &Host,
@@ -623,8 +579,7 @@ impl Mcp {
                 self.settle(h, s, 200, raw, false, out)
             }
             LinkStep::Abandon => {
-                // The channel is let go when the session ends, which the call's answer ends.
-                // A partial listing cannot be replaced with the first page or the previous stateless result.
+                // Partial listing must fail rather than fall back to an earlier stateless result.
                 if s.pages.read() > 0 && (Self::looking(s) || s.listing_member().is_some()) {
                     return self.listing_done(
                         s,
@@ -634,8 +589,7 @@ impl Mcp {
                         out,
                     );
                 }
-                // A call carried on the stream a look held has no stateless answer of its own: its failure is
-                // the call's answer. (A look's page that fails falls back to the look's own first answer.)
+                // A call riding a verification stream has no stateless fallback of its own.
                 if !Self::looking(s) && s.link.as_ref().is_some_and(link::Link::carried) {
                     return self.fail_streaming(
                         h,
@@ -672,10 +626,6 @@ mod send_gate_tests {
     use crate::task_flow::TaskCall;
     use crate::tool_tasks::RUN_LEASE_MS;
 
-    /// Every upstream send of a call passes the one gate, `Call::send_gate`: an exchange (`Mcp::send_rung`)
-    /// and the held `2024-11-05` link (`Mcp::hold_link`) alike, with no second check beside it. A task that may
-    /// no longer send (its lease run out, or settled) stops every send; otherwise the send carries the scope the
-    /// call's credential is asked for, the same one for an exchange and for the link.
     #[test]
     fn one_gate_stops_every_send_of_a_task_that_may_no_longer_send() {
         let mut call = Call::new(false, String::new());
@@ -707,9 +657,6 @@ mod send_gate_tests {
         );
     }
 
-    /// A stopped task holds nothing: with no scope the gate would let `hold_link` hold the stream
-    /// (`Open(None)`), but a task whose lease ran out, or that settled, is `Stopped` first, scoped or not, so no
-    /// CHANNEL is asked for and no GET goes out (`hold_link` answers `task_send_stopped`, which sends nothing).
     #[test]
     fn a_stopped_task_holds_no_stream_scoped_or_not() {
         let sent = 900_000_000_000;

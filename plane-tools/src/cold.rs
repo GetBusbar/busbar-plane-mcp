@@ -1,45 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The one sanctioned cold module: text and documents the request path needs only when it refuses, answers a
-//! handshake, publishes a discovery document, or builds a once-per-session message. A sibling of the
-//! request-path modules and outside their marker, as the fleet rules ask (clippy.toml): every fn here is
-//! `#[cold]`, none loops, and none sweeps request data. The hot path calls in, and the allocation (a message,
-//! a JSON tree) is paid on the path that is already leaving the fast lane.
+//! Cold allocation helpers outside the `busbar:request-path` clippy lint scope.
+//! Every function is `#[cold]` and used only on refusal, handshake, discovery, or generation-build paths.
 
 use busbar_plugin_sdk::json::{self, Map, Value};
 use serde::Serialize;
 use std::fmt;
 
-/// An owned copy of fixed or refusal text.
 #[cold]
 #[inline(never)]
 pub(crate) fn text(s: &str) -> String {
     String::from(s)
 }
 
-/// `format_args!` rendered into an owned String (a refusal message, an id, a header value).
 #[cold]
 #[inline(never)]
 pub(crate) fn fmt(args: fmt::Arguments<'_>) -> String {
     fmt::format(args)
 }
 
-/// An owned string as a JSON value.
 #[cold]
 #[inline(never)]
 pub(crate) fn string(s: &str) -> Value {
     Value::from(s)
 }
 
-/// The JSON value of any serializable (a number, a list, a set); `null` when it has no JSON form.
 #[cold]
 #[inline(never)]
 pub(crate) fn value_of<T: Serialize + ?Sized>(x: &T) -> Value {
     json::to_value(x).unwrap_or_default()
 }
 
-/// `{}`.
 #[cfg(test)]
 #[cold]
 #[inline(never)]
@@ -47,7 +39,6 @@ pub(crate) fn empty_object() -> Value {
     Value::new_object()
 }
 
-/// A one-key object: `{ key: value }`.
 #[cold]
 #[inline(never)]
 pub(crate) fn object1(key: &str, value: Value) -> Value {
@@ -56,7 +47,6 @@ pub(crate) fn object1(key: &str, value: Value) -> Value {
     Value::from(map)
 }
 
-/// A two-key object: `{ k1: v1, k2: v2 }`.
 #[cold]
 #[inline(never)]
 pub(crate) fn object2(k1: &str, v1: Value, k2: &str, v2: Value) -> Value {
@@ -66,7 +56,6 @@ pub(crate) fn object2(k1: &str, v1: Value, k2: &str, v2: Value) -> Value {
     Value::from(map)
 }
 
-/// The `notifications/resources/updated` frame for `uri`.
 #[cold]
 #[inline(never)]
 pub(crate) fn resource_updated(uri: &str) -> Value {
@@ -77,8 +66,7 @@ pub(crate) fn resource_updated(uri: &str) -> Value {
     Value::from(map)
 }
 
-/// `format!`, routed through [`fmt`]: the text is built in this module's cold fn from `format_args!`, so
-/// no `alloc::format` expansion is named at the call site.
+/// Routes `format_args!` through cold `fmt` so `alloc::format` is not expanded on the request path.
 macro_rules! owned {
     ($($arg:tt)*) => {
         $crate::cold::fmt(format_args!($($arg)*))
@@ -86,14 +74,12 @@ macro_rules! owned {
 }
 pub(crate) use owned;
 
-/// An ASCII-lower-cased owned copy (a stored header name or content type).
 #[cold]
 #[inline(never)]
 pub(crate) fn lower(s: &str) -> String {
     s.to_ascii_lowercase()
 }
 
-/// The body of a `404`/`503` the plane answers for a route it does not serve.
 #[cold]
 #[inline(never)]
 pub(crate) fn unserved_body(status: u32, description: &str) -> Vec<u8> {
@@ -111,7 +97,6 @@ pub(crate) fn unserved_body(status: u32, description: &str) -> Vec<u8> {
     json::to_vec(&doc).unwrap_or_default()
 }
 
-/// The `initialize` request busbar sends a stdio child on attach.
 #[cold]
 #[inline(never)]
 pub(crate) fn channel_initialize(
@@ -135,16 +120,13 @@ pub(crate) fn channel_initialize(
     Value::from(map)
 }
 
-/// The `notifications/initialized` notification busbar sends a stdio child once it answered.
 #[cold]
 #[inline(never)]
 pub(crate) fn channel_initialized(method: &str) -> Value {
     object2("jsonrpc", string("2.0"), "method", string(method))
 }
 
-/// BUILD one generation's catalogue from the section it was published over: run once per configuration
-/// generation (when the section is dealt), never per request. It walks the configuration's entries, not a
-/// request's data.
+/// Builds a generation's catalogue once per config generation, never per request.
 #[cold]
 #[inline(never)]
 pub(crate) fn catalogue(
@@ -297,7 +279,6 @@ fn ordered(value: &Value) -> Value {
     value
 }
 
-/// A blank hash is no hash.
 #[cold]
 #[inline(never)]
 fn approved_hash(raw: Option<&str>) -> Option<String> {

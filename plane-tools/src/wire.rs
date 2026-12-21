@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Record writing the plane repeats: the answers every flow ends in and the intents it asks core.
-
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane::{
     self, tag, AttemptRec, AuditRec, CommitRec, DetachRec, EmitRec, EntitleRec, Forward, JudgeRec,
@@ -16,7 +14,6 @@ fn len32(n: usize) -> Result<u32, Fail> {
     u32::try_from(n).map_err(|_| Fail::unsupported())
 }
 
-/// Answer the client locally: RESPOND, its content type, one BODY, END.
 pub(crate) fn respond(
     out: &mut Out<'_>,
     status: u32,
@@ -32,8 +29,6 @@ pub(crate) fn respond(
     Ok(())
 }
 
-/// Answer one line of the line carrier: the body alone (core writes it as one line); nothing for a
-/// notification.
 pub(crate) fn respond_line(out: &mut Out<'_>, body: &[u8]) -> Result<(), Fail> {
     out.put_pod(
         tag::RESPOND,
@@ -49,7 +44,6 @@ pub(crate) fn respond_line(out: &mut Out<'_>, body: &[u8]) -> Result<(), Fail> {
     Ok(())
 }
 
-/// FORWARD with the want that names the member the call is for.
 pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(), Fail> {
     out.put_pod(
         tag::FORWARD,
@@ -62,9 +56,7 @@ pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(
     Ok(())
 }
 
-/// A settled call's LEDGER rows (SDK rc.2): the request's total of `tool_calls` (one), of its `bytes` and of
-/// `per_request` (one), each a whole count in millionths, stated once the call settles. The
-/// expectation core reserves a budget against comes from the operator's config (the plane states no EXPECT).
+/// Emit whole-count `LEDGER` rows (`tool_calls`, `bytes`, `per_request`); core sets budgets from config.
 pub(crate) fn call_ledger(out: &mut impl Writer, bytes: u64) -> Result<(), Fail> {
     for (thing, count) in [
         (crate::describe::CLASS_TOOL_CALLS, 1u64),
@@ -76,7 +68,6 @@ pub(crate) fn call_ledger(out: &mut impl Writer, bytes: u64) -> Result<(), Fail>
     Ok(())
 }
 
-/// One AUDIT row: action, then the resource it was done to.
 pub(crate) fn audit(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -95,7 +86,6 @@ pub(crate) fn audit(
     Ok(())
 }
 
-/// One ATTEMPT record: what the member's answer was, for core to decide on.
 pub(crate) fn attempt(
     out: &mut Out<'_>,
     verdict: u32,
@@ -115,13 +105,11 @@ pub(crate) fn attempt(
     Ok(())
 }
 
-/// ENTITLE: does the caller hold `grant`? `check` is echoed in the answer.
 pub(crate) fn entitle(out: &mut impl Writer, check: u32, grant: &str) -> Result<(), Fail> {
     out.put_pod_tail(tag::ENTITLE, &EntitleRec { check, _r: 0 }, grant.as_bytes())?;
     Ok(())
 }
 
-/// JUDGE one destination under `class` (the default egress class) and `flags`.
 pub(crate) fn judge(
     out: &mut Out<'_>,
     check: u32,
@@ -142,7 +130,7 @@ pub(crate) fn judge(
     Ok(())
 }
 
-/// Judge the observed digest, or consult the last sighting for an ordinary admission.
+/// Judge an observed digest, or consult the last sighting when `digest` is `None`.
 pub(crate) fn trust_serves(
     out: &mut Out<'_>,
     check: u32,
@@ -164,21 +152,16 @@ pub(crate) fn trust_serves(
     Ok(())
 }
 
-/// HANDLE: the session id this request acts on (core's anonymous caller reference: an anonymous
-/// caller's session records are reached only by presenting it; nothing for a verified caller).
-/// Stated before the session's first caller-scoped intent.
+/// Anonymous caller session handle; must precede the session's first caller-scoped intent.
 pub(crate) fn handle(out: &mut Out<'_>, id: &str) -> Result<(), Fail> {
     out.put_text(tag::HANDLE, id)?;
     Ok(())
 }
 
-/// The value of the exact key in a lookup reply.
 pub(crate) fn lookup_value<'a>(bytes: &'a [u8], key: &str) -> Option<&'a [u8]> {
     lookup_value_named(bytes, &|name| name == key.as_bytes())
 }
 
-/// The value of the first key `names` accepts in a lookup reply (a key built from parts is matched
-/// by its parts, never formatted to compare).
 pub(crate) fn lookup_value_named<'a>(
     bytes: &'a [u8],
     names: &impl Fn(&[u8]) -> bool,
@@ -203,7 +186,6 @@ pub(crate) fn lookup_value_named<'a>(
     None
 }
 
-/// LOOKUP of one record key in the caller's scope.
 pub(crate) fn lookup_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::LOOKUP,
@@ -216,7 +198,6 @@ pub(crate) fn lookup_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
     Ok(())
 }
 
-/// STORE of one record in the caller's scope, expiring after `ttl_s`.
 pub(crate) fn store_caller(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -236,7 +217,7 @@ pub(crate) fn store_caller(
     Ok(())
 }
 
-/// COMMIT: delete a present caller-scoped record once, with a roots predicate for a bound ask.
+/// Atomically delete a present caller-scoped record, optionally gated on a roots-epoch predicate.
 pub(crate) fn commit_redeem(
     out: &mut impl Writer,
     check: u32,
@@ -282,7 +263,6 @@ pub(crate) fn commit_redeem(
     Ok(())
 }
 
-/// LOOKUP of every record under `prefix` in the caller's scope, at most `limit` of them.
 pub(crate) fn lookup_prefix_caller(
     out: &mut Out<'_>,
     prefix: &str,
@@ -299,14 +279,11 @@ pub(crate) fn lookup_prefix_caller(
     Ok(())
 }
 
-/// WAKE_AT: call this session back (a `P_TIMER` piece) when the host's monotonic clock reaches `mono_ns`.
 pub(crate) fn wake_at(out: &mut Out<'_>, mono_ns: u64) -> Result<(), Fail> {
     out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns })?;
     Ok(())
 }
 
-/// DETACH: the session outlives its client response for `ttl_s`, registered under `key` so a SIGNAL naming it
-/// reaches this session (in this process only).
 pub(crate) fn detach(out: &mut Out<'_>, ttl_s: u64, key: &str) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::DETACH,
@@ -320,7 +297,6 @@ pub(crate) fn detach(out: &mut Out<'_>, ttl_s: u64, key: &str) -> Result<(), Fai
     Ok(())
 }
 
-/// TRUST(TRUST_STATE) for one party: the trust book's verdict and per-tool state, for the admin views.
 pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<(), Fail> {
     let mut tail = Reply::new();
     tail.put_text(tag::TR_PARTY, party)?;
@@ -335,25 +311,21 @@ pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<
     Ok(())
 }
 
-/// FINISH: this session is over.
 pub(crate) fn finish(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(tag::FINISH, &[])?;
     Ok(())
 }
 
-/// UP_CUT: stop spending upstream.
 pub(crate) fn up_cut(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put(tag::UP_CUT, &[])?;
     Ok(())
 }
 
-/// EMIT: write `bytes` as one line on line carrier `carrier`, outside any response.
 pub(crate) fn emit(out: &mut impl Writer, carrier: u64, bytes: &[u8]) -> Result<(), Fail> {
     out.put_pod_tail(tag::EMIT, &EmitRec { carrier }, bytes)?;
     Ok(())
 }
 
-/// A text frame of a response stream: `data` as one server-sent event.
 pub(crate) fn respond_stream(out: &mut Out<'_>) -> Result<(), Fail> {
     out.put_pod(
         tag::RESPOND,
@@ -367,14 +339,11 @@ pub(crate) fn respond_stream(out: &mut Out<'_>) -> Result<(), Fail> {
     Ok(())
 }
 
-/// One chunk of a response body (a stream's frame), no END.
 pub(crate) fn body(out: &mut impl Writer, bytes: &[u8]) -> Result<(), Fail> {
     out.put(tag::BODY, bytes)?;
     Ok(())
 }
 
-/// SIGHT: this plane observed `party` offering `items` (name, SHA-256 digest of the definition it sent), the
-/// whole listing hashing to `catalogue`. The trust book records it; a drift from the approval quarantines.
 pub(crate) fn sight<'a>(
     out: &mut Out<'_>,
     party: &str,
@@ -391,14 +360,11 @@ pub(crate) fn sight<'a>(
     Ok(())
 }
 
-/// A record key built from parts (`format_args!`), formatted into `buf` (the caller's reused buffer, cleared
-/// first): the key's bytes, for a record whose tail is the key alone.
 fn key_of<'b>(buf: &'b mut Vec<u8>, key: std::fmt::Arguments<'_>) -> Result<&'b [u8], Fail> {
     crate::commit_writer::key_into(buf, key)?;
     Ok(buf.as_slice())
 }
 
-/// [`lookup_caller`] of a key built from parts, formatted into `buf`.
 pub(crate) fn lookup_caller_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -416,7 +382,6 @@ pub(crate) fn lookup_caller_at(
     Ok(())
 }
 
-/// [`lookup_prefix_caller`] of a prefix built from parts, formatted into `buf`.
 pub(crate) fn lookup_prefix_caller_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -435,7 +400,6 @@ pub(crate) fn lookup_prefix_caller_at(
     Ok(())
 }
 
-/// [`store_caller`] of a key built from parts: key and value formatted into `buf`, one record body.
 pub(crate) fn store_caller_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -454,7 +418,6 @@ pub(crate) fn store_caller_at(
     Ok(())
 }
 
-/// DELETE of one record key in the caller's scope, the key built from parts, formatted into `buf`.
 pub(crate) fn delete_caller_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -472,7 +435,6 @@ pub(crate) fn delete_caller_at(
     Ok(())
 }
 
-/// LOOKUP of one record key shared by the whole instance, built from parts, formatted into `buf`.
 pub(crate) fn lookup_shared_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -483,8 +445,6 @@ pub(crate) fn lookup_shared_at(
     Ok(())
 }
 
-/// STORE of one instance-wide record, expiring after `ttl_s`, its key built from parts: key and
-/// value formatted into `buf`, one record body.
 pub(crate) fn store_shared_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -503,7 +463,6 @@ pub(crate) fn store_shared_at(
     Ok(())
 }
 
-/// DELETE of one record key shared by the whole instance, built from parts, formatted into `buf`.
 pub(crate) fn delete_shared_at(
     out: &mut Out<'_>,
     buf: &mut Vec<u8>,
@@ -514,10 +473,7 @@ pub(crate) fn delete_shared_at(
     Ok(())
 }
 
-/// CHANNEL(CH_WATCH): attach a held HTTP `subscriptions/listen` SSE stream to `member`.
-///
-/// Core dials `member` using its configured URL/prefix/TLS/credentials and feeds every SSE
-/// message to `demux` under channel key `member`.
+/// Attach a held HTTP `subscriptions/listen` SSE channel (`CH_WATCH`) to `member`.
 pub(crate) fn watch_listen(out: &mut impl Writer, exchange: u32, member: &str) -> Result<(), Fail> {
     const UPSTREAM_LISTEN_BODY: &[u8] = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"_meta":{"#,
@@ -553,9 +509,7 @@ pub(crate) fn watch_listen(out: &mut impl Writer, exchange: u32, member: &str) -
     Ok(())
 }
 
-/// Emit `F_MEMBER_REFUSAL` (plane revision 4) from an upstream HTTP head's `WWW-Authenticate`
-/// header(s), comma-joined per RFC 9110. A missing, empty, non-UTF-8, or oversized challenge is
-/// omitted.
+/// Emit `F_MEMBER_REFUSAL` from comma-joined `WWW-Authenticate` headers (RFC 9110); omit if invalid or oversized.
 pub(crate) fn member_refusal(out: &mut impl Writer, head: &[u8]) -> Result<(), Fail> {
     let mut joined = [0u8; plane::MEMBER_REFUSAL_MAX];
     let mut len = 0usize;
@@ -608,7 +562,6 @@ pub(crate) fn member_refusal(out: &mut impl Writer, head: &[u8]) -> Result<(), F
 mod tests {
     use busbar_plugin_sdk::records::{Records, Reply};
 
-    /// A settled call states three LEDGER rows, the whole count of each (no retired USAGE or EXPECT).
     #[test]
     fn a_settled_call_states_its_three_ledger_rows() {
         let mut out = Reply::new();

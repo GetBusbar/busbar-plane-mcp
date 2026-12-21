@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The carriers and paths this plane serves.
-
-/// The ONE path this protocol is served at. Fixed, not operator-configurable: a configured address
-/// naming any other path is refused at validation (CG-17), and the validation reads this constant.
+/// Fixed mount path for MCP; validation rejects any other configured path.
 pub const DEFAULT_MOUNT: &str = "/mcp";
 
-/// Where a task's continuation arrives, nested by the unit that created the task (`unit.nest`).
+/// Continuation mount path nested by the unit that created a task.
 pub const TASK_RUN_MOUNT: &str = "/mcp/tasks/run";
 
 #[cfg(test)]

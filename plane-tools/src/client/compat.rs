@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE CLIENT HALF OF THE SESSION REVISIONS: how busbar, calling an upstream that does not speak
-//! the stateless `2026-07-28` revision, speaks `2025-11-25`, `2025-06-18` or `2024-11-05`. A request
-//! is built once, stateless, and LOWERED here ([`lower_request`]); the answers are read back for
-//! the ladder. Pure: no I/O, no clock, no randomness. A body is read where it lies and a lowered
-//! one passes through request IR and its destination writer.
+//! Client-side lowering from stateless `2026-07-28` into session revisions (`2025-11-25`, `2025-06-18`, `2024-11-05`).
 
 use busbar_plugin_sdk::spans;
 
@@ -22,13 +18,10 @@ use crate::raw::Raw;
 use crate::registry::H_SESSION_ID;
 use crate::revision::{Revision, StepOutcome};
 
-/// The id busbar's own `initialize` carries: `2^53 - 1`, the largest integer a JavaScript peer
-/// reads back exactly, above every other id busbar sends.
+/// `2^53 - 1`: largest exact JavaScript integer, above every other id busbar sends.
 pub const INITIALIZE_ID: u64 = (1 << 53) - 1;
 
-/// Reads whether an initialize response permits trying the older HTTP+SSE transport.
-/// Only the transport detection statuses (400, 404, 405) or an unrecognized initialization
-/// refusal move the ladder. Recognized modern errors and other HTTP refusals do not.
+/// Only transport-detection statuses (400/404/405) or unrecognized init refusals fall back to HTTP+SSE.
 #[must_use]
 pub fn probe_outcome(status: u16, body: &[u8]) -> StepOutcome {
     if (500..600).contains(&status) {
@@ -60,8 +53,7 @@ pub fn probe_outcome(status: u16, body: &[u8]) -> StepOutcome {
     }
 }
 
-/// A recognized modern protocol error, independent of the transport status. These codes
-/// establish the peer's era; they must never trigger an initialization fallback.
+/// Modern protocol errors prove the peer's era and must never trigger initialization fallback.
 fn modern_error(body: &[u8]) -> Option<i64> {
     let code = response_error(body)?;
     matches!(
@@ -71,8 +63,6 @@ fn modern_error(body: &[u8]) -> Option<i64> {
     .then_some(code)
 }
 
-/// The `code` of a JSON-RPC error response (`jsonrpc` `2.0`, no `result`, an `error` with a
-/// string `message` and an integer `code`).
 fn response_error(body: &[u8]) -> Option<i64> {
     if !valid(body) {
         return None;
@@ -95,11 +85,8 @@ fn response_error(body: &[u8]) -> Option<i64> {
     int(body, member(body, error.start, "code")?)
 }
 
-/// Classifies a stateless request's response without discarding modern protocol errors.
-/// A recognized modern error establishes the peer's era and is handed back for correction,
-/// including HTTP 404/-32601. Only an unrecognized 400/404/405, or a known missing-session
-/// response from an older implementation, permits initialization. Authentication, rate-limit
-/// and other application refusals are terminal; 5xx or no answer is not a revision signal.
+/// Classifies a stateless response: only unrecognized 400/404/405 or known missing-session
+/// errors trigger initialization; modern protocol errors and auth/rate-limit refusals are terminal.
 #[must_use]
 pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
     if (500..600).contains(&status) {
@@ -152,8 +139,6 @@ pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
     }
 }
 
-/// The `initialize` request (id [`INITIALIZE_ID`]), sent to `url` with the credential `template`
-/// carries. `client_version` is the caller's own version string.
 fn advertised_capabilities(capabilities: Option<&[u8]>, buf: &mut Vec<u8>) {
     let profile = crate::apps::Profile::parse(capabilities).unwrap_or_default();
     let extensions = profile.extensions();
@@ -274,7 +259,6 @@ pub(crate) fn logging_set_level_request(
     session_envelope(out, template, url, body, Some(revision), session);
 }
 
-/// `notifications/initialized`, completing the opening of `revision`'s session.
 pub fn initialized_notification(
     out: &mut OutboundRequest,
     template: &impl Template,
@@ -287,8 +271,7 @@ pub fn initialized_notification(
     Ok(())
 }
 
-/// The revision an `initialize` answer names, when this plane can carry it. `None` is an upstream
-/// busbar must not continue with: the spec's rule for a client offered a revision it cannot speak.
+/// Returns the negotiated session revision, or `None` if unsupported (client must disconnect).
 #[must_use]
 pub fn offered_revision(body: &[u8]) -> Option<Revision> {
     let super::jsonrpc::Answer::Result(result) =
@@ -300,12 +283,8 @@ pub fn offered_revision(body: &[u8]) -> Option<Revision> {
     crate::revision::accept_offered(&text(body, version)?)
 }
 
-/// LOWERS a stateless request into `revision`: the stateless `_meta` members go (a session
-/// revision states them once, in `initialize`), the stateless mirror headers go, the version
-/// header names `revision` (where the revision has one) and the session header names `session`.
-/// The URL is `url` (the endpoint, or a `2024-11-05` message address). The credential and every
-/// other header `req` carries are kept. `id`, when given, replaces the request's own (a session's
-/// own next id: a session revision forbids reusing one).
+/// Lowers a stateless request into `revision`, stripping stateless `_meta`/mirror headers
+/// and optionally rebinding `id` (session revisions forbid reusing ids).
 pub fn lower_request(
     out: &mut OutboundRequest,
     req: &impl Template,
@@ -325,7 +304,7 @@ pub fn lower_request(
             crate::registry::write_request(revision, &request, id, &mut bytes)?;
             raw_of(&bytes).ok_or(crate::ir::Error("request"))?
         }
-        // Preserve the facade's historical handling of non-request documents.
+        // Pass through non-request JSON documents unchanged.
         Err(crate::ir::Error("request" | "method"))
             if crate::ir::Json::read(req.body())
                 .ok()
@@ -341,7 +320,6 @@ pub fn lower_request(
     Ok(())
 }
 
-/// Correlate a destination codec's refusal to the original request.
 pub(crate) fn lowering_refusal(body: &[u8], error: crate::ir::Error) -> Vec<u8> {
     let id = crate::ir::Json::read(body)
         .ok()
@@ -350,8 +328,6 @@ pub(crate) fn lowering_refusal(body: &[u8], error: crate::ir::Error) -> Vec<u8> 
     busbar_plugin_sdk::jsonrpc::error_bytes(id, CODE_INVALID_PARAMS, error.0, None)
 }
 
-/// The shared session-revision envelope: `template`'s headers without the stateless mirror, plus
-/// the version and session headers `revision` and `session` call for.
 pub(crate) fn session_envelope(
     out: &mut OutboundRequest,
     template: &impl Template,
@@ -382,23 +358,14 @@ pub(crate) fn session_envelope(
     }
 }
 
-/// Why a `2024-11-05` stream's message address was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddressRefused {
-    /// The address names another origin than the registered endpoint's. Following it would let
-    /// the upstream point busbar's POSTs, credential and all, at a host the operator never
-    /// registered.
+    /// Rejects cross-origin redirects so credentials are never POSTed to an unregistered host.
     CrossOrigin,
-    /// The address is not a path or an absolute address busbar can read.
     Malformed,
 }
 
-/// THE MESSAGE ADDRESS a `2024-11-05` stream's `endpoint` event names, resolved against the
-/// registered endpoint `base`. A path is joined to `base`'s origin; an absolute address must have
-/// exactly `base`'s origin. Anything else is refused.
-///
-/// # Errors
-/// [`AddressRefused`] for another origin or an unreadable address.
+/// Resolves a `2024-11-05` `endpoint` event URL against `base`, requiring an exact origin match.
 pub fn message_address(base: &str, event_data: &str) -> Result<String, AddressRefused> {
     let data = event_data.trim();
     if data.is_empty()
@@ -424,40 +391,23 @@ pub fn message_address(base: &str, event_data: &str) -> Result<String, AddressRe
     Ok(address.into())
 }
 
-/// One event read off an event stream.
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamEvent {
-    /// The `event:` name, when the event named one.
     pub event: Option<String>,
-    /// The `data:` lines, joined with `\n`.
     pub data: String,
 }
 
-/// AN INCREMENTAL EVENT-STREAM READER: bytes in, whole events out, the unfinished tail kept.
-///
-/// Lines end as the event-stream grammar ends them: CRLF, a lone LF or a lone CR. A CR ends its
-/// line as it arrives (an LF right after it, in this chunk or the next, is the rest of that one
-/// terminator), so an event whose blank line is `\r\r` is handed on at once, never held for a byte
-/// the far end may not send.
-///
-/// Bounded: retained fields plus the unfinished line may hold at most `max_pending` bytes.
-/// Completed comments and ignored fields release their budget. An oversized retained event or
-/// unfinished line is dropped and [`Self::overflowed`] says so.
+/// Bounded incremental SSE reader; terminates on CR immediately so `\r\r` dispatches without waiting.
 #[derive(Debug)]
 #[cfg(test)]
 pub struct EventReader {
-    /// The current line, its terminator not yet seen.
     line: Vec<u8>,
-    /// The unfinished event's `event:` name.
     event: Option<String>,
-    /// The unfinished event's joined `data:` lines, with their trailing newline until dispatch.
     data: String,
     has_data: bool,
     first_line: bool,
-    /// Retained event fields plus the current unfinished line.
     held: usize,
-    /// The last byte ended a line with a CR: an LF next is the rest of that CRLF.
     after_cr: bool,
     max_pending: usize,
     overflowed: bool,
@@ -465,7 +415,6 @@ pub struct EventReader {
 
 #[cfg(test)]
 impl EventReader {
-    /// A reader holding at most `max_pending` bytes of an unfinished event.
     #[must_use]
     pub fn new(max_pending: usize) -> Self {
         Self {
@@ -481,14 +430,11 @@ impl EventReader {
         }
     }
 
-    /// Whether an unfinished event was ever dropped for exceeding the bound.
     #[must_use]
     pub const fn overflowed(&self) -> bool {
         self.overflowed
     }
 
-    /// Feeds `chunk` and appends every event it completed to `out`, in order. Comment lines and
-    /// events with neither a name nor data are skipped.
     pub fn feed_into(&mut self, chunk: &[u8], out: &mut Vec<StreamEvent>) {
         if self.overflowed {
             return;
@@ -518,7 +464,6 @@ impl EventReader {
         }
     }
 
-    /// [`Self::feed_into`] into a fresh list.
     #[cfg(test)]
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<StreamEvent> {
         let mut out = Vec::new();
@@ -526,8 +471,6 @@ impl EventReader {
         out
     }
 
-    /// A blank line dispatches an event only if at least one data field was read; other lines
-    /// update retained fields or are ignored.
     fn end_line(&mut self, out: &mut Vec<StreamEvent>) {
         if std::mem::take(&mut self.first_line) && self.line.starts_with(&[0xef, 0xbb, 0xbf]) {
             drop(self.line.drain(..3));
@@ -545,7 +488,6 @@ impl EventReader {
             self.held = 0;
             return;
         }
-        // The line is read where it lies and its buffer handed back for the next one.
         let bytes = std::mem::take(&mut self.line);
         let line = String::from_utf8_lossy(&bytes);
         if !line.starts_with(':') {

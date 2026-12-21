@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE COMMIT WRITER: a COMMIT (or one STORE) written operation by operation, each key formatted
-//! straight into the record body, in the call's reused buffer (`Call::scratch`). It writes the bytes
-//! `wire::commit_ops` (deleted, its last caller gone) wrote from owned `String` keys and a `Vec<Op>`; a test
-//! holds this writer to the bytes it wrote (and `wire_record_pins` to the joined-buffer bytes before that). The one commit writer.
+//! Builds COMMIT/STORE records operation by operation into the call's reused scratch buffer.
 
 use std::fmt::{self, Write as _};
 
@@ -16,12 +13,10 @@ use busbar_plugin_sdk::records::{
 
 use crate::tool_tasks::Ops;
 
-/// Run `f` over a commit writer on `buf`, the call's reused buffer (`Call::scratch`).
 pub(crate) fn with_writer<R>(buf: &mut Vec<u8>, f: impl FnOnce(&mut CommitWriter<'_>) -> R) -> R {
     f(&mut CommitWriter::new(buf))
 }
 
-/// A byte buffer that formatted text is written into.
 struct Bytes<'a>(&'a mut Vec<u8>);
 
 impl fmt::Write for Bytes<'_> {
@@ -31,8 +26,6 @@ impl fmt::Write for Bytes<'_> {
     }
 }
 
-/// `key` formatted into `body` (cleared first); the key's length. The one key formatter: every record key
-/// built from parts is written by it into the caller's reused buffer.
 pub(crate) fn key_into(body: &mut Vec<u8>, key: fmt::Arguments<'_>) -> Result<u32, Fail> {
     body.clear();
     Bytes(body)
@@ -41,15 +34,12 @@ pub(crate) fn key_into(body: &mut Vec<u8>, key: fmt::Arguments<'_>) -> Result<u3
     u32::try_from(body.len()).map_err(|_| Fail::unsupported())
 }
 
-/// `key` formatted into `body` (cleared first), then `value` appended: one record body, and the key's
-/// length.
 fn body_of(body: &mut Vec<u8>, key: fmt::Arguments<'_>, value: &[u8]) -> Result<u32, Fail> {
     let key_len = key_into(body, key)?;
     body.extend_from_slice(value);
     Ok(key_len)
 }
 
-/// [`body_of`] with the value given as format arguments, formatted after the key.
 fn body_of_args(
     body: &mut Vec<u8>,
     key: fmt::Arguments<'_>,
@@ -62,14 +52,13 @@ fn body_of_args(
     Ok(key_len)
 }
 
-/// One COMMIT's operations, in order: predicates first, as the caller writes them.
+/// Accumulates COMMIT predicates and mutations in caller order.
 pub(crate) struct CommitWriter<'b> {
     tail: Reply,
     body: &'b mut Vec<u8>,
 }
 
 impl<'b> CommitWriter<'b> {
-    /// A writer over `buf`, which it clears: the caller's buffer, kept for the next commit.
     pub(crate) fn new(buf: &'b mut Vec<u8>) -> Self {
         buf.clear();
         CommitWriter {
@@ -78,7 +67,7 @@ impl<'b> CommitWriter<'b> {
         }
     }
 
-    /// An intermediate ask must still be live when its successor is minted.
+    /// Requires an intermediate ask to still be live when minting its successor.
     pub(crate) fn pred_present(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail> {
         let key_len = body_of(self.body, key, &[])?;
         self.tail.put_pod_tail(
@@ -92,17 +81,11 @@ impl<'b> CommitWriter<'b> {
         Ok(())
     }
 
-    /// The operations written so far, as the COMMIT record's tail.
     #[cfg(test)]
     pub(crate) fn tail(&self) -> &[u8] {
         self.tail.as_bytes()
     }
 
-    /// The COMMIT record, `check` being the plane's own check word.
-    ///
-    /// # Errors
-    ///
-    /// A record the host's buffer cannot take.
     pub(crate) fn finish(&self, out: &mut Out<'_>, check: u32) -> Result<(), Fail> {
         out.put_pod_tail(
             tag::COMMIT,
