@@ -124,10 +124,15 @@ leg negative-control bash testing/mcp-conformance/scripts/negative-control.sh
 # assemble the legacy linked subject via compose.sh.
 bin=""
 if [ -n "${BUSBAR_CONFORMANCE_SUBJECT:-}" ]; then
-  if ! printf '%s  %s\n%s  %s\n' \
-      "${BUSBAR_CONFORMANCE_SUBJECT_SHA256:-}" "$BUSBAR_CONFORMANCE_SUBJECT" \
-      "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-}" "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN:-}" \
-      | sha256sum -c --quiet >/dev/null 2>&1; then
+  if [[ ! "${BUSBAR_CONFORMANCE_SUBJECT_SHA256:-}" =~ ^[0-9a-fA-F]{64}$ ]] \
+      || [[ ! "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-}" =~ ^[0-9a-fA-F]{64}$ ]] \
+      || [ -z "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN:-}" ] \
+      || [ ! -f "$BUSBAR_CONFORMANCE_SUBJECT" ] \
+      || [ ! -f "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN" ] \
+      || ! printf '%s  %s\n%s  %s\n' \
+          "$BUSBAR_CONFORMANCE_SUBJECT_SHA256" "$BUSBAR_CONFORMANCE_SUBJECT" \
+          "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256" "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN" \
+          | sha256sum -c --strict --quiet >/dev/null 2>&1; then
     verdict fail "the gate subject or candidate pack did not match its stated SHA-256"
     exit 1
   fi
