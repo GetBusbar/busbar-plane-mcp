@@ -7,7 +7,7 @@
 use crate::raw::Raw;
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane::tag;
-use busbar_plugin_sdk::records::{Out, Writer};
+use busbar_plugin_sdk::records::Writer;
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -109,7 +109,31 @@ pub(crate) fn raise(body: &[u8]) -> Option<Answer> {
     Some(answer)
 }
 
-pub(crate) fn state(answer: Option<&Answer>, out: &mut Out<'_>) -> Result<(), Fail> {
+impl Answer {
+    fn estimated_json_len(&self) -> usize {
+        let mut len = 64usize;
+        if let Some(error) = &self.error {
+            len = len.saturating_add(error.as_bytes().len());
+        }
+        if let Some(result) = &self.result {
+            if let Some(content) = &result.content {
+                for item in content {
+                    len = len.saturating_add(item.as_bytes().len().saturating_add(1));
+                }
+            }
+            if let Some(sc) = &result.structured_content {
+                len = len.saturating_add(sc.as_bytes().len());
+            }
+            for (k, v) in &result.fields {
+                len = len
+                    .saturating_add(k.len().saturating_add(v.as_bytes().len()).saturating_add(4));
+            }
+        }
+        len
+    }
+}
+
+pub(crate) fn state(answer: Option<&Answer>, out: &mut impl Writer) -> Result<(), Fail> {
     let Some(answer) = answer else {
         out.put(tag::OUTPUT_UNREAD, &[])?;
         return Ok(());
@@ -117,7 +141,9 @@ pub(crate) fn state(answer: Option<&Answer>, out: &mut Out<'_>) -> Result<(), Fa
     if answer.result.as_ref().is_some_and(ResultBody::unread) {
         out.put(tag::OUTPUT_UNREAD, &[])?;
     }
-    let mut document = busbar_plugin_sdk::secure::SecureVec::default();
+    let mut document =
+        busbar_plugin_sdk::secure::SecureVec::with_capacity(answer.estimated_json_len())
+            .map_err(|_| Fail::unsupported())?;
     document
         .write_all(&[0x1e])
         .map_err(|_| Fail::unsupported())?;
@@ -125,4 +151,47 @@ pub(crate) fn state(answer: Option<&Answer>, out: &mut Out<'_>) -> Result<(), Fa
     document.write_all(b"\n").map_err(|_| Fail::unsupported())?;
     out.put(tag::OUTPUT, &document)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use busbar_plugin_sdk::records::{Records, Reply};
+
+    #[test]
+    fn state_emits_rfc7464_record_and_unread_flags() {
+        let mut empty = Reply::new();
+        state(None, &mut empty).unwrap();
+        let tags: Vec<u16> = Records::new(empty.as_bytes())
+            .map(|r| r.unwrap().tag)
+            .collect();
+        assert_eq!(tags, vec![tag::OUTPUT_UNREAD]);
+
+        let answer = raise(
+            br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}"#,
+        )
+        .expect("raised answer");
+        let mut reply = Reply::new();
+        state(Some(&answer), &mut reply).unwrap();
+        let recs: Vec<_> = Records::new(reply.as_bytes()).map(|r| r.unwrap()).collect();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].tag, tag::OUTPUT);
+        assert_eq!(recs[0].body.first(), Some(&0x1e));
+        assert_eq!(recs[0].body.last(), Some(&b'\n'));
+        let payload: busbar_plugin_sdk::json::Value =
+            busbar_plugin_sdk::json::parse(&recs[0].body[1..recs[0].body.len() - 1]).unwrap();
+        assert_eq!(payload["result"]["resultType"], "complete");
+        assert_eq!(payload["result"]["content"][0]["text"], "ok");
+
+        let binary = raise(
+            br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"image","data":"AA=="}]}}"#,
+        )
+        .expect("binary answer");
+        let mut binary_reply = Reply::new();
+        state(Some(&binary), &mut binary_reply).unwrap();
+        let binary_tags: Vec<u16> = Records::new(binary_reply.as_bytes())
+            .map(|r| r.unwrap().tag)
+            .collect();
+        assert_eq!(binary_tags, vec![tag::OUTPUT_UNREAD, tag::OUTPUT]);
+    }
 }

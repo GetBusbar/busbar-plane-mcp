@@ -233,7 +233,22 @@ impl SchemaPlan {
 
 /// Lazily compiled `patternProperties` cache; failed compilations are stored as `None` and refuse only when matched.
 #[derive(Default)]
-struct Patterns(std::sync::Mutex<BTreeMap<String, PatternSlot>>);
+struct Patterns(std::sync::RwLock<BTreeMap<String, PatternSlot>>);
+
+impl Patterns {
+    fn insert_or_get(&self, pattern: &str) -> PatternSlot {
+        let mut cache = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = cache.get(pattern) {
+            return std::sync::Arc::clone(found);
+        }
+        let slot = PatternSlot::default();
+        cache.insert(crate::cold::text(pattern), std::sync::Arc::clone(&slot));
+        slot
+    }
+}
 
 type PatternSlot = std::sync::Arc<std::sync::OnceLock<Option<json::SchemaCheck>>>;
 
@@ -1401,25 +1416,27 @@ struct ObjectRule<'a> {
 /// name, compiling a regex, walking a child, or calling the destination judge.
 fn object_rules<'a>(inspect: &Inspect<'a>, nodes: &[Node]) -> Vec<ObjectRule<'a>> {
     let doc = inspect.doc;
-    let mut cache = None;
+    let mut read_guard = None;
     let mut rules = Vec::with_capacity(nodes.len());
     for &node in nodes {
         let mut patterns = Vec::new();
         if let Some(entries) = get(doc, node, "patternProperties") {
             each_member(doc, entries, |pattern, child| {
-                let cache = cache.get_or_insert_with(|| {
-                    inspect
-                        .patterns
-                        .0
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                });
-                let slot = match cache.get(pattern.as_ref()) {
-                    Some(found) => found.clone(),
+                let hit = read_guard
+                    .get_or_insert_with(|| {
+                        inspect
+                            .patterns
+                            .0
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    })
+                    .get(pattern.as_ref())
+                    .map(std::sync::Arc::clone);
+                let slot = match hit {
+                    Some(found) => found,
                     None => {
-                        let slot = PatternSlot::default();
-                        cache.insert(crate::cold::text(&pattern), slot.clone());
-                        slot
+                        read_guard = None;
+                        inspect.patterns.insert_or_get(pattern.as_ref())
                     }
                 };
                 patterns.push((pattern, slot, child));

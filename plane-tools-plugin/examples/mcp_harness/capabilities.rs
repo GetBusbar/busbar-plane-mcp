@@ -9,7 +9,11 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
 
-use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait, JsonValueTrait, Value};
+const _: () = {
+    fn check<T: JsonContainerTrait + JsonValueTrait + ?Sized>() {}
+    let _ = check::<Value>;
+};
 
 pub const SCHEMA: &str = "busbar.conformance.capabilities/1";
 const FIELDS: [&str; 5] = ["schema", "repo", "source", "toolchain_ready", "suites"];
@@ -49,7 +53,7 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 fn check_row(name: &str, row: &Value) -> Result<(), String> {
     let only_known = row.as_object().is_some_and(|members| {
         members.iter().all(|(key, _)| {
-            let key: &str = key;
+            let key: &str = AsRef::<str>::as_ref(key);
             key == "available" || key == "reason"
         })
     });
@@ -115,7 +119,7 @@ fn judge(path: &Path, repo: &str, source: &str, suite: &str) -> Result<Option<St
     };
     if let Some(members) = suites.as_object() {
         for (name, row) in members.iter() {
-            let name: &str = name;
+            let name: &str = AsRef::<str>::as_ref(name);
             check_row(name, row)?;
         }
     }

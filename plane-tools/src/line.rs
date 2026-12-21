@@ -3,11 +3,15 @@
 
 //! Line-delimited JSON-RPC carrier: stdio-era verbs, live ask rounds, and carrier subscriptions.
 
-use busbar_plugin_sdk::json::{
-    self, json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Map, Value,
-};
+use std::collections::BTreeMap;
+
+#[cfg(test)]
+use busbar_plugin_sdk::json::Value;
+#[cfg(test)]
+crate::use_json_traits!(JsonContainerTrait, JsonValueMutTrait, JsonValueTrait);
 
 use crate::codec::PROTOCOL_VERSION;
+use crate::raw::Raw;
 use crate::revision::Revision;
 
 pub const ASK_ID_PREFIX: &str = "busbar:";
@@ -18,15 +22,61 @@ pub const ASK_TIMEOUT_NS: u64 = 30 * 1_000_000_000;
 /// Upper bound on live ask rounds per request to prevent non-converging loops.
 pub const MAX_LIVE_ASK_ROUNDS: u32 = 8;
 
-#[must_use]
-pub fn result(id: &Value, result: Value) -> Value {
-    let mut envelope = json!({ "jsonrpc": "2.0", "id": id });
-    envelope["result"] = result;
-    envelope
+#[derive(serde::Serialize)]
+struct ResultEnvelope<'a, R: serde::Serialize> {
+    jsonrpc: &'static str,
+    id: &'a Raw,
+    result: R,
 }
 
-fn unsupported(id: Value, message: &str) -> Value {
-    busbar_plugin_sdk::jsonrpc::error_body(id, crate::codec::CODE_METHOD_NOT_FOUND, message, None)
+#[derive(serde::Serialize)]
+struct ListChanged {
+    #[serde(rename = "listChanged")]
+    list_changed: bool,
+}
+
+#[derive(serde::Serialize)]
+struct Capabilities {
+    tools: ListChanged,
+    prompts: ListChanged,
+    resources: ListChanged,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completions: Option<crate::answer::Empty>,
+}
+
+#[derive(serde::Serialize)]
+struct ServerInfo {
+    name: &'static str,
+    version: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct InitializeBody {
+    #[serde(rename = "protocolVersion")]
+    protocol_version: &'static str,
+    capabilities: Capabilities,
+    #[serde(rename = "serverInfo")]
+    server_info: ServerInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<&'static str>,
+}
+
+#[must_use]
+pub fn result(id: &Raw, result: &Raw) -> Raw {
+    Raw::of(&ResultEnvelope {
+        jsonrpc: "2.0",
+        id,
+        result,
+    })
+}
+
+fn unsupported(id: &Raw, message: &str) -> Raw {
+    Raw::from_written(&busbar_plugin_sdk::jsonrpc::error_bytes(
+        id.as_bytes(),
+        crate::codec::CODE_METHOD_NOT_FOUND,
+        message,
+        None,
+    ))
 }
 
 const INSTRUCTIONS: &str = "This server speaks MCP revision 2026-07-28: no handshake is required, \
@@ -35,70 +85,70 @@ const INSTRUCTIONS: &str = "This server speaks MCP revision 2026-07-28: no hands
 const _: () = assert!(matches!(PROTOCOL_VERSION.as_bytes(), b"2026-07-28"));
 
 #[must_use]
-pub fn initialize_result(id: &Value) -> Value {
-    result(
+pub fn initialize_result(id: &Raw) -> Raw {
+    Raw::of(&ResultEnvelope {
+        jsonrpc: "2.0",
         id,
-        json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": capabilities(),
-            "serverInfo": server_info(),
-            "instructions": INSTRUCTIONS,
-        }),
-    )
+        result: InitializeBody {
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: Capabilities {
+                tools: ListChanged { list_changed: true },
+                prompts: ListChanged { list_changed: true },
+                resources: ListChanged { list_changed: true },
+                completions: Some(crate::answer::Empty {}),
+            },
+            server_info: ServerInfo {
+                name: "busbar",
+                version: env!("CARGO_PKG_VERSION"),
+            },
+            instructions: Some(INSTRUCTIONS),
+        },
+    })
 }
 
 #[must_use]
-pub fn session_initialize_result(id: &Value, revision: Revision) -> Value {
-    let mut caps = capabilities();
-    for group in ["tools", "prompts", "resources"] {
-        caps[group]["listChanged"] = Value::from(false);
-    }
-    if revision == Revision::R2024_11_05 {
-        caps.as_object_mut()
-            .expect("capabilities is an object")
-            .remove(&"completions");
-    }
-    result(
+pub fn session_initialize_result(id: &Raw, revision: Revision) -> Raw {
+    Raw::of(&ResultEnvelope {
+        jsonrpc: "2.0",
         id,
-        json!({
-            "protocolVersion": revision.wire(),
-            "capabilities": caps,
-            "serverInfo": server_info(),
-        }),
-    )
-}
-
-fn capabilities() -> Value {
-    json!({
-        "tools": { "listChanged": true },
-        "prompts": { "listChanged": true },
-        "resources": { "listChanged": true },
-        "completions": {},
+        result: InitializeBody {
+            protocol_version: revision.wire(),
+            capabilities: Capabilities {
+                tools: ListChanged {
+                    list_changed: false,
+                },
+                prompts: ListChanged {
+                    list_changed: false,
+                },
+                resources: ListChanged {
+                    list_changed: false,
+                },
+                completions: (revision != Revision::R2024_11_05).then_some(crate::answer::Empty {}),
+            },
+            server_info: ServerInfo {
+                name: "busbar",
+                version: env!("CARGO_PKG_VERSION"),
+            },
+            instructions: None,
+        },
     })
 }
 
-fn server_info() -> Value {
-    json!({
-        "name": "busbar",
-        "version": env!("CARGO_PKG_VERSION"),
-    })
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Era {
-    Answer(Value),
-    Opened(Revision, Value),
+    Answer(Raw),
+    Opened(Revision, Raw),
     Dispatch,
 }
 
 /// Handled before the `_meta` gate so legacy-era clients can negotiate without `_meta`.
 #[must_use]
-pub fn era(value: &Value) -> Era {
-    let Some(method) = value.get("method").and_then(Value::as_str) else {
+pub fn era(value: &Raw) -> Era {
+    let Some(method) = value.text_at("/method") else {
         return Era::Dispatch;
     };
     if !matches!(
-        method,
+        method.as_ref(),
         "initialize"
             | "ping"
             | "logging/setLevel"
@@ -107,31 +157,27 @@ pub fn era(value: &Value) -> Era {
     ) {
         return Era::Dispatch;
     }
-    let id = match crate::tool_arrival::request(&crate::raw::Raw::of(value)) {
-        Ok(crate::tool_arrival::Envelope::Request { id, .. }) => id.to_value(),
+    let id = match crate::tool_arrival::request(value) {
+        Ok(crate::tool_arrival::Envelope::Request { id, .. }) => id,
         Ok(crate::tool_arrival::Envelope::Notification { .. }) => return Era::Dispatch,
-        Err(refusal) => {
-            return Era::Answer(json::parse_value(&refusal.body()).expect("a refusal is JSON"))
-        }
+        Err(refusal) => return Era::Answer(Raw::from_written(&refusal.body())),
     };
-    match method {
-        crate::adapt::METHOD_INITIALIZE => {
-            match json::pointer(value, "/params/protocolVersion").and_then(Value::as_str) {
-                Some(requested) if requested != PROTOCOL_VERSION => {
-                    let revision = crate::revision::negotiate(Some(requested));
-                    Era::Opened(revision, session_initialize_result(&id, revision))
-                }
-                _ => Era::Answer(initialize_result(&id)),
+    match method.as_ref() {
+        crate::adapt::METHOD_INITIALIZE => match value.text_at("/params/protocolVersion") {
+            Some(requested) if requested.as_ref() != PROTOCOL_VERSION => {
+                let revision = crate::revision::negotiate(Some(&requested));
+                Era::Opened(revision, session_initialize_result(&id, revision))
             }
-        }
-        crate::adapt::METHOD_PING => Era::Answer(result(&id, json!({}))),
+            _ => Era::Answer(initialize_result(&id)),
+        },
+        crate::adapt::METHOD_PING => Era::Answer(result(&id, &Raw::empty_object())),
         "logging/setLevel" => Era::Answer(unsupported(
-            id,
+            &id,
             "the line carrier does not carry `logging/setLevel` in any revision (it declares no \
              `logging` capability): a request states its floor in `params._meta`.",
         )),
         "resources/subscribe" | "resources/unsubscribe" => Era::Answer(unsupported(
-            id,
+            &id,
             "this revision has no `resources/subscribe`: open `subscriptions/listen` with \
              `notifications.resourceSubscriptions` instead.",
         )),
@@ -139,14 +185,17 @@ pub fn era(value: &Value) -> Era {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
-    Answered(u64, Value),
+    Answered(u64, Raw),
     Failed(u64),
 }
 
-fn ask_of(id: &Value) -> Option<u64> {
-    let suffix = id.as_str()?.strip_prefix(ASK_ID_PREFIX)?;
+fn ask_of(id: &Raw) -> Option<u64> {
+    let bytes = id.as_bytes();
+    let text =
+        crate::codec::wire_json::text(bytes, busbar_plugin_sdk::spans::Span::new(0, bytes.len()))?;
+    let suffix = text.strip_prefix(ASK_ID_PREFIX)?;
     match suffix.as_bytes() {
         b"0" | [b'1'..=b'9', ..] => suffix.parse().ok(),
         _ => None,
@@ -155,28 +204,42 @@ fn ask_of(id: &Value) -> Option<u64> {
 
 /// Matches responses to minted `busbar:<n>` requests and SEP-1036 `notifications/elicitation/response`.
 #[must_use]
-pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
-    let obj = value.as_object()?;
-    if obj.get(&"jsonrpc").and_then(Value::as_str) != Some("2.0") {
+pub fn reply(revision: Revision, value: &Raw) -> Option<Reply> {
+    let doc = value.as_bytes();
+    if !doc.starts_with(b"{") || value.text_at("/jsonrpc").as_deref() != Some("2.0") {
         return None;
     }
-    match obj.get(&"method").and_then(Value::as_str) {
+    match value.text_at("/method").as_deref() {
         None => {
-            if obj.contains_key(&"method") {
+            if value.has("/method") {
                 return None;
             }
-            let n = ask_of(obj.get(&"id")?)?;
-            match busbar_plugin_sdk::jsonrpc::read_response(value, obj.get(&"id")?).ok()? {
-                busbar_plugin_sdk::jsonrpc::Reply::Result(result) => {
-                    Some(Reply::Answered(n, result))
+            let id_raw = value.at("/id")?;
+            let n = ask_of(&id_raw)?;
+            if !crate::codec::wire_json::valid(doc) {
+                return None;
+            }
+            let (mut result, mut error) = (None, None);
+            busbar_plugin_sdk::spans::scan(doc, 0, |m| {
+                if m.is("result") {
+                    result = Some(m.value());
+                } else if m.is("error") {
+                    error = Some(m.value());
                 }
-                busbar_plugin_sdk::jsonrpc::Reply::Error { .. } => Some(Reply::Failed(n)),
+            })?;
+            let error = error.filter(|span| span.of(doc) != b"null");
+            match (result, error) {
+                (Some(span), None) => Some(Reply::Answered(
+                    n,
+                    crate::codec::wire_json::raw_at(doc, span)?,
+                )),
+                (None, Some(_)) => Some(Reply::Failed(n)),
+                (Some(_), Some(_)) | (None, None) => None,
             }
         }
         Some("notifications/elicitation/response") => {
-            let bytes = crate::raw::Raw::of(value);
             let crate::ir::Notification::ElicitationResponse(reply) =
-                notification(revision, &bytes)?
+                notification(revision, value)?
             else {
                 return None;
             };
@@ -184,7 +247,7 @@ pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
             let n = id.strip_prefix(ASK_ID_PREFIX)?.parse().ok()?;
             Some(match reply.response {
                 Some(response) if response.bytes() != b"null" => {
-                    Reply::Answered(n, json::parse(response.bytes()).ok()?)
+                    Reply::Answered(n, crate::codec::wire_json::raw_of(response.bytes())?)
                 }
                 _ => Reply::Failed(n),
             })
@@ -194,23 +257,19 @@ pub fn reply(revision: Revision, value: &Value) -> Option<Reply> {
 }
 
 #[must_use]
-pub fn cancelled(revision: Revision, value: &Value) -> Option<Value> {
-    let obj = value.as_object()?;
-    if obj.get(&"method").and_then(Value::as_str) != Some("notifications/cancelled")
-        || obj.contains_key(&"id")
-    {
+pub fn cancelled(revision: Revision, value: &Raw) -> Option<Raw> {
+    if value.text_at("/method").as_deref() != Some("notifications/cancelled") || value.has("/id") {
         return None;
     }
-    let bytes = crate::raw::Raw::of(value);
-    let crate::ir::Notification::Cancelled(cancel) = notification(revision, &bytes)? else {
+    let crate::ir::Notification::Cancelled(cancel) = notification(revision, value)? else {
         return None;
     };
-    json::parse::<Value>(cancel.id?.json().bytes())
-        .ok()
-        .filter(|id| id.is_str() || id.is_number())
+    let raw = crate::codec::wire_json::raw_of(cancel.id?.json().bytes())?;
+    let bytes = raw.as_bytes();
+    (bytes.starts_with(b"\"") || crate::codec::wire_json::is_number(bytes)).then_some(raw)
 }
 
-fn notification(revision: Revision, body: &crate::raw::Raw) -> Option<crate::ir::Notification<'_>> {
+fn notification(revision: Revision, body: &Raw) -> Option<crate::ir::Notification<'_>> {
     let request = crate::registry::read_request(revision, body.as_bytes()).ok()?;
     if !request.has_jsonrpc || request.id.is_some() {
         return None;
@@ -221,44 +280,21 @@ fn notification(revision: Revision, body: &crate::raw::Raw) -> Option<crate::ir:
     }
 }
 
-struct Same<'a> {
-    expected: &'a [u8],
-    equal: bool,
-}
-
-impl std::io::Write for Same<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.expected.strip_prefix(buf) {
-            Some(rest) => self.expected = rest,
-            None => self.equal = false,
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Compares serialized JSON-RPC id bytes without allocating; string `"1"` and number `1` never match.
 #[must_use]
-pub fn id_is(written: &[u8], id: &Value) -> bool {
-    let mut same = Same {
-        expected: written,
-        equal: true,
-    };
-    json::to_writer(&mut same, id).is_ok() && same.equal && same.expected.is_empty()
+pub fn id_is(written: &[u8], id: &Raw) -> bool {
+    written == id.as_bytes()
 }
 
 /// Active live-ask round borrowing request and state spans directly from `fallback`.
 #[derive(Debug, Clone)]
 pub struct LiveAsk {
-    pub original: crate::raw::Raw,
-    pub fallback: crate::raw::Raw,
+    pub original: Raw,
+    pub fallback: Raw,
     requests: busbar_plugin_sdk::spans::Span,
     issued: usize,
     current: Option<busbar_plugin_sdk::spans::Span>,
-    pub responses: Map,
+    pub responses: BTreeMap<String, Raw>,
     state: busbar_plugin_sdk::spans::Span,
     pub round: u32,
     pub deadline_ns: u64,
@@ -266,7 +302,7 @@ pub struct LiveAsk {
 
 impl LiveAsk {
     #[must_use]
-    pub fn of(original: crate::raw::Raw, fallback: crate::raw::Raw, round: u32) -> Option<Self> {
+    pub fn of(original: Raw, fallback: Raw, round: u32) -> Option<Self> {
         use crate::codec::wire_json::{at, each_member, member, text};
         let doc = fallback.as_bytes();
         let requests = at(doc, "/result/inputRequests")?;
@@ -284,7 +320,7 @@ impl LiveAsk {
             requests,
             issued: 0,
             current: None,
-            responses: Map::new(),
+            responses: BTreeMap::new(),
             state,
             round,
             deadline_ns: 0,
@@ -292,7 +328,7 @@ impl LiveAsk {
     }
 
     #[must_use]
-    pub fn continues(&self, id: &Value) -> bool {
+    pub fn continues(&self, id: &Raw) -> bool {
         match busbar_plugin_sdk::spans::resolve_pointer(self.original.as_bytes(), "/id") {
             busbar_plugin_sdk::spans::Resolved::Found(span) => {
                 id_is(span.of(self.original.as_bytes()), id)
@@ -311,7 +347,7 @@ impl LiveAsk {
     }
 
     pub fn issue(&mut self, n: u64) -> Option<Vec<u8>> {
-        use crate::codec::wire_json::{member, parse, text};
+        use crate::codec::wire_json::{member, text};
         let doc = self.fallback.as_bytes();
         let mut index = 0usize;
         let mut next = None;
@@ -327,9 +363,7 @@ impl LiveAsk {
         self.issued += 1;
         self.current = Some(key);
         let method = text(doc, member(doc, ask.start, "method")?)?;
-        let params = member(doc, ask.start, "params")
-            .and_then(|span| parse(span.of(doc)).ok())
-            .map(|params| crate::codec::json(&params));
+        let params = member(doc, ask.start, "params").map(|span| span.of(doc));
         let mut id = [0u8; ASK_ID_PREFIX.len() + 22];
         let free = {
             let mut cursor = &mut id[..];
@@ -340,28 +374,42 @@ impl LiveAsk {
         Some(busbar_plugin_sdk::jsonrpc::request_bytes(
             &id[..id.len() - free],
             &method,
-            params.as_deref(),
+            params,
         ))
     }
 
-    pub fn answered(&mut self, response: Value) {
+    pub fn answered(&mut self, response: Raw) {
         let doc = self.fallback.as_bytes();
         let key = self
             .current
             .take()
             .and_then(|key| crate::codec::wire_json::text(doc, key))
             .unwrap_or_default();
-        self.responses.insert(&*key, response);
+        self.responses
+            .insert(crate::cold::owned!("{key}"), response);
     }
 
     #[must_use]
-    pub fn retry(&self) -> Option<Value> {
-        let mut retry = crate::codec::wire_json::parse(self.original.as_bytes()).ok()?;
-        let params = retry.get_mut("params")?.as_object_mut()?;
-        params.insert("inputResponses", Value::from(self.responses.clone()));
+    pub fn retry(&self) -> Option<Raw> {
+        use crate::codec::wire_json::{is_object, member, Part};
+        use std::borrow::Cow;
+        let doc = self.original.as_bytes();
+        let params_span = member(doc, 0, "params").filter(|&s| is_object(doc, s))?;
         let state = crate::codec::wire_json::text(self.fallback.as_bytes(), self.state)?;
-        params.insert("requestState", &*state);
-        Some(retry)
+        let responses = Raw::of(&self.responses);
+        let state_raw = Raw::of(&state.as_ref());
+        let mut params = Part::object_of(params_span.of(doc))?;
+        params.insert(
+            Cow::Borrowed("inputResponses"),
+            Part::Written(responses.as_bytes()),
+        );
+        params.insert(
+            Cow::Borrowed("requestState"),
+            Part::Written(state_raw.as_bytes()),
+        );
+        let mut root = Part::object_of(doc)?;
+        root.insert(Cow::Borrowed("params"), Part::Object(params));
+        Some(Raw::of(&Part::Object(root)))
     }
 }
 

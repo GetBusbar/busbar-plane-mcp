@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_plugin_sdk::json::JsonValueMutTrait as _;
+crate::use_json_traits!(JsonValueMutTrait);
 use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;
@@ -82,7 +82,7 @@ fn client_capabilities_must_be_an_object() {
 #[test]
 fn a_missing_meta_or_member_is_a_400_invalid_params_in_the_served_words() {
     let (mut v, f) = well_formed("tools/list");
-    v["params"].as_object_mut().unwrap().remove(&"_meta");
+    v["params"].as_object_mut().unwrap().remove("_meta");
     let r = check(&v, "tools/list", &f).unwrap_err();
     assert_eq!(r.code, -32602);
     assert!(r
@@ -93,7 +93,7 @@ fn a_missing_meta_or_member_is_a_400_invalid_params_in_the_served_words() {
     v["params"]["_meta"]
         .as_object_mut()
         .unwrap()
-        .remove(&META_PROTOCOL_VERSION);
+        .remove(META_PROTOCOL_VERSION);
     let r = check(&v, "tools/list", &f).unwrap_err();
     assert_eq!(r.code, -32602);
     assert!(r
@@ -104,7 +104,7 @@ fn a_missing_meta_or_member_is_a_400_invalid_params_in_the_served_words() {
     v["params"]["_meta"]
         .as_object_mut()
         .unwrap()
-        .remove(&META_CLIENT_CAPABILITIES);
+        .remove(META_CLIENT_CAPABILITIES);
     let r = check(&v, "tools/list", &f).unwrap_err();
     assert_eq!(r.code, -32602);
     assert!(r

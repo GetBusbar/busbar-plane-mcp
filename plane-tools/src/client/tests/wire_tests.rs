@@ -3,7 +3,7 @@
 
 use crate::client::jsonrpc::{parse_response, RpcOutcome};
 use crate::codec::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION};
-use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
 
 fn tools_list(
     url: &str,
@@ -314,7 +314,7 @@ fn the_written_params_are_the_json_trees_bytes() {
             (advertise.elicitation, "elicitation"),
         ] {
             if on {
-                capabilities.insert(cap, tree!({}));
+                capabilities.insert(String::from(cap), tree!({}));
             }
         }
         let mut meta = tree!({
@@ -322,7 +322,10 @@ fn the_written_params_are_the_json_trees_bytes() {
             META_CLIENT_CAPABILITIES: capabilities,
         });
         if let (Some(meta), Some(token)) = (meta.as_object_mut(), progress_token) {
-            meta.insert("progressToken", token.as_str());
+            meta.insert(
+                String::from("progressToken"),
+                busbar_plugin_sdk::json::Value::from(token.as_str()),
+            );
         }
         let mut params = tree!({
             "name": name,
@@ -332,7 +335,7 @@ fn the_written_params_are_the_json_trees_bytes() {
         if let (Some(params), Some(continuation)) = (params.as_object_mut(), continuation) {
             for key in ["inputResponses", "requestState"] {
                 if let Some(value) = continuation.get(key) {
-                    params.insert(key, value.clone());
+                    params.insert(String::from(key), value.clone());
                 }
             }
         }

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::describe::{id, Route, ERRORS, METHODS, ROUTES};
-use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
+crate::use_json_traits!(JsonContainerTrait, JsonValueTrait);
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::vocab::route1;
 use std::collections::BTreeSet;
@@ -141,7 +141,7 @@ fn the_admin_routes_are_the_trust_verbs_and_operator_only() {
         .as_object()
         .unwrap()
         .iter()
-        .map(|(k, _)| k)
+        .map(|(k, _)| AsRef::<str>::as_ref(k))
         .filter(|k| *k != "components")
         .collect();
     assert_eq!(keys, paths);

@@ -7,10 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use busbar_plugin_sdk::json::Value;
-
 use crate::catalogue::Catalogue;
 use crate::line::{self, LiveAsk, Reply};
+use crate::raw::Raw;
 use crate::revision::Revision;
 use crate::subscribe::{Listen, Standing, Step};
 
@@ -56,11 +55,11 @@ impl Carrier {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Live {
     Nothing,
     Ask(Vec<u8>),
-    Retry(Value, u32),
+    Retry(Raw, u32),
     /// Ask expired or errored; return the original `input_required` result to the caller.
     Fallback(Vec<u8>),
 }
@@ -153,7 +152,7 @@ impl Carriers {
         .unwrap_or(Live::Nothing)
     }
 
-    pub fn cancel(&self, id: u64, request: &Value) -> bool {
+    pub fn cancel(&self, id: u64, request: &Raw) -> bool {
         self.peek(id, |c| {
             let mut dropped = false;
             loop {

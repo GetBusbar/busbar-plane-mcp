@@ -316,9 +316,8 @@ mod reference {
     }
 
     use crate::tools_config::McpServerDefCfg;
-    use busbar_plugin_sdk::json::{
-        self, json, JsonContainerTrait as _, JsonValueTrait as _, Value,
-    };
+    use busbar_plugin_sdk::json::{self, json, Value};
+    crate::use_json_traits!(JsonContainerTrait, JsonValueTrait);
     use std::collections::BTreeMap;
 
     pub fn old_observe(result: &Value) -> Result<Observation, String> {

@@ -1186,7 +1186,7 @@ impl Mcp {
             t.live = true;
             t.runner = true;
         }
-        s.arm_runner(out, h.mono_ns().saturating_add(RUNNER_TICK_NS))?;
+        s.arm_runner(out, now.saturating_add(RUNNER_TICK_NS))?;
         s.touch_session(out);
         Ok(())
     }

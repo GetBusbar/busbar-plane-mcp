@@ -6,11 +6,15 @@
 
 use std::io::Write;
 
-use busbar_plugin_sdk::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
+use busbar_plugin_sdk::json;
+#[cfg(test)]
+use busbar_plugin_sdk::json::Value;
+use busbar_plugin_sdk::spans::Span;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 
 use super::{granted, Catalogue, PromptEntry, ResourceEntry, ResourceTemplateEntry, ToolEntry};
+use crate::raw::{Raw, RawJson};
 use crate::revision::Revision;
 use crate::tool_arrival::Refusal;
 
@@ -259,28 +263,39 @@ pub(super) struct ListedTool<'a> {
 }
 
 struct Meta<'a> {
-    original: Option<&'a Value>,
+    original: Option<&'a Raw>,
     hash: Option<&'a str>,
-    ui: Option<&'a Value>,
+    ui: Option<&'a Raw>,
     projection: Projection,
 }
 
 // The edit set is fixed in size. Unchanged members borrow their complete value from the
 // generation and serialize directly to the output writer.
-struct Ui<'a>(&'a Value, Option<&'a str>);
+struct Ui<'a>(&'a Raw, Option<&'a str>);
 
 impl Serialize for Ui<'_> {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-        let (Some(uri), Some(obj)) = (self.1, self.0.as_object()) else {
+        let doc = self.0.as_bytes();
+        let Some(uri) = self.1.filter(|_| doc.first() == Some(&b'{')) else {
             return self.0.serialize(ser);
         };
-        let mut map = ser.serialize_map(Some(obj.len()))?;
-        for (key, value) in obj.iter() {
-            if key == "resourceUri" {
-                map.serialize_entry(key, uri)?;
-            } else {
-                map.serialize_entry(key, value)?;
+        let mut map = ser.serialize_map(None)?;
+        let mut err = None;
+        crate::codec::wire_json::each_member(doc, Span::new(0, doc.len()), |key, span| {
+            if err.is_some() {
+                return;
             }
+            let res = if key.as_ref() == "resourceUri" {
+                map.serialize_entry(&*key, uri)
+            } else {
+                map.serialize_entry(&*key, &RawJson(span.of(doc)))
+            };
+            if let Err(e) = res {
+                err = Some(e);
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
         }
         map.end()
     }
@@ -299,25 +314,45 @@ impl Serialize for Meta<'_> {
         };
         let edited_ui = !matches!(self.projection, Projection::Original);
         const HASH: &str = "io.busbar/schemaHash";
-        if let Some(obj) = self.original.and_then(Value::as_object) {
-            for (key, value) in obj.iter() {
+        let mut err = None;
+        if let Some(doc) = self
+            .original
+            .map(Raw::as_bytes)
+            .filter(|b| b.first() == Some(&b'{'))
+        {
+            crate::codec::wire_json::each_member(doc, Span::new(0, doc.len()), |key, span| {
+                if err.is_some() {
+                    return;
+                }
+                let key = key.as_ref();
                 if key >= HASH {
                     if let Some(hash) = hash.take() {
-                        map.serialize_entry(HASH, hash)?;
+                        if let Err(e) = map.serialize_entry(HASH, hash) {
+                            err = Some(e);
+                            return;
+                        }
                     }
                 }
                 if key >= "ui" {
                     if let Some(ui) = ui.take() {
-                        map.serialize_entry("ui", &ui)?;
+                        if let Err(e) = map.serialize_entry("ui", &ui) {
+                            err = Some(e);
+                            return;
+                        }
                     }
                 }
                 if (self.hash.is_some() && key == HASH)
                     || (edited_ui && matches!(key, "ui" | "ui/resourceUri"))
                 {
-                    continue;
+                    return;
                 }
-                map.serialize_entry(key, value)?;
-            }
+                if let Err(e) = map.serialize_entry(key, &RawJson(span.of(doc))) {
+                    err = Some(e);
+                }
+            });
+        }
+        if let Some(e) = err {
+            return Err(e);
         }
         if let Some(hash) = hash {
             map.serialize_entry(HASH, hash)?;
@@ -329,7 +364,7 @@ impl Serialize for Meta<'_> {
     }
 }
 
-struct Schema<'a>(Option<&'a Value>, Revision);
+struct Schema<'a>(Option<&'a Raw>, Revision);
 
 impl Serialize for Schema<'_> {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
@@ -338,22 +373,34 @@ impl Serialize for Schema<'_> {
             map.serialize_entry("type", "object")?;
             return map.end();
         };
-        let Some(root) = schema.as_object().filter(|_| self.1.has_sessions()) else {
+        let doc = schema.as_bytes();
+        if !self.1.has_sessions() || doc.first() != Some(&b'{') {
             return schema.serialize(ser);
-        };
-        let mut map = ser.serialize_map(Some(root.len()))?;
-        for (key, value) in root.iter() {
-            if let Some(properties) = value.as_object().filter(|_| key == "properties") {
-                map.serialize_entry(key, &Properties(properties))?;
-            } else {
-                map.serialize_entry(key, value)?;
+        }
+        let mut map = ser.serialize_map(None)?;
+        let mut err = None;
+        crate::codec::wire_json::each_member(doc, Span::new(0, doc.len()), |key, span| {
+            if err.is_some() {
+                return;
             }
+            let val = span.of(doc);
+            let res = if key.as_ref() == "properties" && val.first() == Some(&b'{') {
+                map.serialize_entry(&*key, &Properties(val))
+            } else {
+                map.serialize_entry(&*key, &RawJson(val))
+            };
+            if let Err(e) = res {
+                err = Some(e);
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
         }
         map.end()
     }
 }
 
-struct Properties<'a>(&'a Map);
+struct Properties<'a>(&'a [u8]);
 
 impl Serialize for Properties<'_> {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
@@ -361,18 +408,29 @@ impl Serialize for Properties<'_> {
         struct Refused {
             not: crate::answer::Empty,
         }
-        let mut map = ser.serialize_map(Some(self.0.len()))?;
-        for (key, value) in self.0.iter() {
-            match value.as_bool() {
-                Some(true) => map.serialize_entry(key, &crate::answer::Empty {})?,
-                Some(false) => map.serialize_entry(
-                    key,
+        let mut map = ser.serialize_map(None)?;
+        let mut err = None;
+        crate::codec::wire_json::each_member(self.0, Span::new(0, self.0.len()), |key, span| {
+            if err.is_some() {
+                return;
+            }
+            let val = span.of(self.0);
+            let res = match val {
+                b"true" => map.serialize_entry(&*key, &crate::answer::Empty {}),
+                b"false" => map.serialize_entry(
+                    &*key,
                     &Refused {
                         not: crate::answer::Empty {},
                     },
-                )?,
-                None => map.serialize_entry(key, value)?,
+                ),
+                _ => map.serialize_entry(&*key, &RawJson(val)),
+            };
+            if let Err(e) = res {
+                err = Some(e);
             }
+        });
+        if let Some(e) = err {
+            return Err(e);
         }
         map.end()
     }
@@ -383,7 +441,7 @@ impl ToolEntry {
         let output = self.output_schema.as_ref().filter(|s| match revision {
             Revision::R2024_11_05 => false,
             Revision::R2025_06_18 | Revision::R2025_11_25 => {
-                s.get("type").and_then(Value::as_str) == Some("object")
+                s.text_at("/type").as_deref() == Some("object")
             }
             Revision::R2026_07_28 => true,
         });

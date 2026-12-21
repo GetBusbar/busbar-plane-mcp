@@ -367,12 +367,12 @@ mod reference {
         meta: &Value,
     ) -> Value {
         let mut map = busbar_plugin_sdk::json::Map::new();
-        map.insert("version", Value::from("busbar-mcp-apps-v1"));
-        map.insert("name", Value::from(name));
-        map.insert("description", Value::from(description));
-        map.insert("inputSchema", schema.clone());
-        map.insert("ui", ui.clone());
-        map.insert("meta", meta.clone());
+        map.insert(String::from("version"), Value::from("busbar-mcp-apps-v1"));
+        map.insert(String::from("name"), Value::from(name));
+        map.insert(String::from("description"), Value::from(description));
+        map.insert(String::from("inputSchema"), schema.clone());
+        map.insert(String::from("ui"), ui.clone());
+        map.insert(String::from("meta"), meta.clone());
         Value::from(map)
     }
 
@@ -384,11 +384,11 @@ mod reference {
             return Ok(None);
         };
         let obj = meta.as_object().ok_or("Tool _meta must be an object")?;
-        let flat = obj.get(&"ui/resourceUri");
+        let flat = obj.get("ui/resourceUri");
         if flat.is_some() && !legacy {
             return Err("Deprecated UI metadata requires explicit compatibility opt-in".into());
         }
-        let mut ui = obj.get(&"ui").cloned();
+        let mut ui = obj.get("ui").cloned();
         if ui.as_ref().is_some_and(|v| !v.is_object()) {
             return Err("Tool _meta.ui must be an object".into());
         }
@@ -410,7 +410,7 @@ mod reference {
         let obj = ui
             .as_object_mut()
             .ok_or("Tool _meta.ui must be an object")?;
-        if let Some(uri) = obj.get(&"resourceUri") {
+        if let Some(uri) = obj.get("resourceUri") {
             validate_uri(uri.as_str().ok_or("UI resourceUri must be a string")?)?;
         }
         let visibility = obj.entry("visibility").or_insert_with(default_visibility);
@@ -437,12 +437,12 @@ mod reference {
             .as_object()
             .ok_or("Resource _meta.ui must be an object")?;
         for (key, value) in obj {
-            match key {
+            match AsRef::<str>::as_ref(key) {
                 "csp" => {
                     let csp = value.as_object().ok_or("UI CSP must be an object")?;
                     for (key, domains) in csp {
                         if !matches!(
-                            key,
+                            AsRef::<str>::as_ref(key),
                             "connectDomains"
                                 | "resourceDomains"
                                 | "frameDomains"
@@ -479,7 +479,7 @@ mod reference {
                         .ok_or("UI permissions must be an object")?
                     {
                         if !matches!(
-                            key,
+                            AsRef::<str>::as_ref(key),
                             "camera" | "microphone" | "geolocation" | "clipboardWrite"
                         ) || value.as_object().is_none_or(|v| !v.is_empty())
                         {
@@ -598,7 +598,7 @@ mod reference {
         normalized
             .as_object_mut()
             .expect("validated metadata")
-            .remove(&"ui/resourceUri");
+            .remove("ui/resourceUri");
         normalized["ui"] = ui.clone();
         let body = apps_digest_body(name, description, schema, &ui, &normalized);
         Ok(crate::cold::fmt(format_args!(

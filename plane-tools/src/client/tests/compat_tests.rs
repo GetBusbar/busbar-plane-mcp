@@ -49,7 +49,8 @@ fn lower_request(
     super::lower_request(&mut out, req, url, revision, session, id).unwrap();
     out
 }
-use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::Value;
+crate::use_json_traits!(JsonValueTrait);
 
 #[test]
 fn application_errors_mentioning_sessions_are_not_revision_refusals() {

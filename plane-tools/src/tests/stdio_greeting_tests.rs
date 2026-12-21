@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::registry::{initialize, initialized};
-use busbar_plugin_sdk::json::JsonValueTrait as _;
+crate::use_json_traits!(JsonValueTrait);
 
 fn written(value: &[u8]) -> busbar_plugin_sdk::json::Value {
     busbar_plugin_sdk::json::parse(value).expect("the greeting is JSON")

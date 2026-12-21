@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_plugin_sdk::json::{self, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{self, Value};
+crate::use_json_traits!(JsonContainerTrait, JsonValueTrait);
 
 use crate::migrate::settle;
 
@@ -52,7 +53,7 @@ fn settle_writes_a_current_shape_canonical_uri_under_routes_as_the_audience() {
             let key = id.to_string();
             assert_eq!(
                 routes
-                    .get(&key.as_str())
+                    .get(key.as_str())
                     .and_then(|route| route.get("audience"))
                     .and_then(Value::as_str),
                 Some(AUDIENCE),

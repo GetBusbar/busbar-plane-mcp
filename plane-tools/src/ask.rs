@@ -45,15 +45,14 @@ pub(crate) mod read {
     use std::borrow::Cow;
     use std::collections::BTreeMap;
 
-    use busbar_plugin_sdk::json::{self, LazyValue};
+    use busbar_plugin_sdk::json;
     use busbar_plugin_sdk::spans;
     /// One member's value, as its written bytes, in a map the facade writes in key order.
     pub(crate) struct Verbatim<'a>(pub(crate) &'a [u8]);
 
     impl serde::Serialize for Verbatim<'_> {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let lazy: LazyValue<'_> = json::parse(self.0).map_err(serde::ser::Error::custom)?;
-            lazy.serialize(serializer)
+            crate::raw::RawJson(self.0).serialize(serializer)
         }
     }
 

@@ -9,7 +9,7 @@
 //! and the Statement facts the root side reads the plane's words from.
 
 use busbar_plugin_sdk::json::{json, Value};
-use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueMutTrait as _};
+crate::use_json_traits!(JsonContainerTrait, JsonValueMutTrait);
 
 use super::{namespaced, validate_published_names, ToolsCfg};
 use crate::client::jsonrpc::ServerAsk;
@@ -1433,7 +1433,7 @@ fn a_registration_without_url_or_command_is_core_upstream_implicitly() {
             "tools_allow": { "read_file": {} },
         });
         if let (Some(flag), Some(obj)) = (flag, s.as_object_mut()) {
-            obj.insert("core_upstream", json!(flag));
+            obj.insert(String::from("core_upstream"), json!(flag));
         }
         let def: super::McpServerDefCfg =
             busbar_plugin_sdk::json::from_value(&s).expect("the shape reads");

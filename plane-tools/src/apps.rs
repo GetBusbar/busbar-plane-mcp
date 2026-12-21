@@ -5,9 +5,9 @@
 //! downstream host; visibility is never treated as identity.
 use base64::Engine as _;
 #[cfg(test)]
-use busbar_plugin_sdk::json::{
-    json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
-};
+use busbar_plugin_sdk::json::{json, Value};
+#[cfg(test)]
+crate::use_json_traits!(JsonContainerTrait, JsonValueMutTrait, JsonValueTrait);
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};

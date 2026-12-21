@@ -7,7 +7,7 @@ use super::super::peer::{
     ServerRequestVerb,
 };
 use crate::client::jsonrpc::ServerRequestGrants;
-use busbar_plugin_sdk::json::JsonValueTrait as _;
+crate::use_json_traits!(JsonValueTrait);
 
 fn line(raw: &str) -> Vec<u8> {
     raw.as_bytes().to_vec()

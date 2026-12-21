@@ -7,24 +7,24 @@ use std::borrow::Cow;
 
 use super::secret_json::SecretJson;
 
-/// Screenable tool call arguments held as canonical text in wiping custody (`Debug` prints length only).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct InvokeReq {
-    pub(crate) arguments: SecretJson,
+/// Screenable tool call arguments borrowed as canonical text (`Debug` prints length only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvokeReq<'a> {
+    pub(crate) arguments: SecretJson<'a>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ContentItem<'a> {
     author: &'static str,
-    value: &'a SecretJson,
+    value: SecretJson<'a>,
 }
 
-impl ContentItem<'_> {
+impl<'a> ContentItem<'a> {
     pub(crate) fn author(&self) -> &'static str {
         self.author
     }
 
-    pub(crate) fn screenable_text(&self) -> Cow<'_, str> {
+    pub(crate) fn screenable_text(&self) -> Cow<'a, str> {
         Cow::Borrowed(self.value.as_json())
     }
 }
@@ -36,7 +36,7 @@ pub(crate) struct Shape {
     pub(crate) text_chars: usize,
 }
 
-impl InvokeReq {
+impl<'a> InvokeReq<'a> {
     pub(crate) fn shape(&self) -> Shape {
         Shape {
             tool_count: 1,
@@ -44,11 +44,11 @@ impl InvokeReq {
         }
     }
 
-    pub(crate) fn content(&self) -> [ContentItem<'_>; 1] {
+    pub(crate) fn content(&self) -> [ContentItem<'a>; 1] {
         [ContentItem {
             // Invocation family's caller author label, not a chat role.
             author: "user",
-            value: &self.arguments,
+            value: self.arguments,
         }]
     }
 }

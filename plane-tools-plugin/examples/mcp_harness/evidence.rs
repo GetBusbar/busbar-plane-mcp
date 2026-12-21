@@ -9,7 +9,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonContainerTrait, JsonValueTrait, Value};
+const _: () = {
+    fn check<T: JsonContainerTrait + JsonValueTrait + ?Sized>() {}
+    let _ = check::<Value>;
+};
 
 pub const STATUSES: [&str; 5] = ["SUCCESS", "FAILURE", "WARNING", "SKIPPED", "INFO"];
 const SUCCESS: usize = 0;

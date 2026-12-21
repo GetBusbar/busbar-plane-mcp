@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
 use busbar_plugin_sdk::host::{Host, HostExt};
-use busbar_plugin_sdk::json::{self, Value};
+use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::plane::{
     self, tag, ChanRec, CommittedRec, DemuxRec, ExMsg, JudgeAns, LookupHit, PlaneReq, RefusalRec,
     Target, UpNew,
@@ -62,9 +62,9 @@ const DEST_MAX: usize = 2_048;
 /// Audit action for operator `connect` (reads are not audited).
 const CONNECT_ACTION: &str = "connect";
 
-fn read_head(bytes: &[u8], wall_ns: u64) -> (Option<u32>, String, u64) {
+fn read_head(bytes: &[u8], wall_ns: u64) -> (Option<u32>, bool, u64) {
     let mut status = None;
-    let mut content_type = String::new();
+    let mut sse = false;
     let mut retry_after = 0u64;
     for rec in Records::new(bytes).flatten() {
         match rec.tag {
@@ -73,18 +73,91 @@ fn read_head(bytes: &[u8], wall_ns: u64) -> (Option<u32>, String, u64) {
             }
             generic::PAIR => {
                 if let Ok((name, value)) = rec.pair() {
-                    let value = String::from_utf8_lossy(value);
                     if name.eq_ignore_ascii_case("content-type") {
-                        content_type = crate::cold::lower(&value);
+                        sse = value.get(..17).is_some_and(|prefix| {
+                            prefix.eq_ignore_ascii_case(b"text/event-stream")
+                        });
                     } else if name.eq_ignore_ascii_case("retry-after") {
-                        retry_after = retry_delay(value.trim(), wall_ns);
+                        retry_after = std::str::from_utf8(value)
+                            .map_or(0, |text| retry_delay(text.trim(), wall_ns));
                     }
                 }
             }
             _ => {}
         }
     }
-    (status, content_type, retry_after)
+    (status, sse, retry_after)
+}
+
+fn lower_header_name(name: &str) -> std::borrow::Cow<'static, str> {
+    for known in [
+        "accept",
+        "content-type",
+        "last-event-id",
+        "origin",
+        crate::adapt::H_SESSION_ID,
+        crate::codec::H_PROTOCOL_VERSION,
+    ] {
+        if name.eq_ignore_ascii_case(known) {
+            return std::borrow::Cow::Borrowed(known);
+        }
+    }
+    let mut lowered = crate::cold::owned!("{name}");
+    lowered.make_ascii_lowercase();
+    std::borrow::Cow::Owned(lowered)
+}
+
+/// Single-pass header ingestion: enforces the DNS-rebinding `Origin` guard and stably partitions
+/// `mcp-*` headers into the suffix starting at `*mirrored_at`. Returns `false` if `Origin` is
+/// repeated or not in `allowed_origins`.
+fn ingest_headers<'a>(
+    headers: impl ExactSizeIterator<Item = (&'a str, &'a [u8])>,
+    allowed_origins: &[String],
+    fields: &mut Vec<(std::borrow::Cow<'static, str>, String)>,
+    mirrored_at: &mut usize,
+) -> bool {
+    fields.reserve(headers.len());
+    let mut seen_origin = false;
+    for (raw_name, raw_value) in headers {
+        let is_origin = raw_name.eq_ignore_ascii_case("origin");
+        if is_origin {
+            if seen_origin {
+                return false;
+            }
+            seen_origin = true;
+        }
+        let value = match String::from_utf8_lossy(raw_value) {
+            std::borrow::Cow::Borrowed(text) => {
+                if is_origin && !busbar_plugin_sdk::jsonrpc::origin_admitted(text, allowed_origins)
+                {
+                    return false;
+                }
+                crate::cold::text(text)
+            }
+            std::borrow::Cow::Owned(text) => {
+                if is_origin && !busbar_plugin_sdk::jsonrpc::origin_admitted(&text, allowed_origins)
+                {
+                    return false;
+                }
+                text
+            }
+        };
+        let is_mirrored = raw_name
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp-"));
+        let name = lower_header_name(raw_name);
+        if is_mirrored {
+            fields.push((name, value));
+        } else {
+            let at = *mirrored_at;
+            fields.push((name, value));
+            if at + 1 < fields.len() {
+                fields[at..].rotate_right(1);
+            }
+            *mirrored_at = at + 1;
+        }
+    }
+    true
 }
 
 fn head_verdict(status: u32) -> (u32, u32) {
@@ -482,7 +555,7 @@ pub struct Call {
     apps_session: Option<crate::apps_flow::Session>,
     pub(crate) roots_epoch: RootsEpoch,
     /// Lowercase headers with `mcp-*` mirror fields grouped from `mirrored_at` onward for truncation.
-    pub(crate) fields: Vec<(String, String)>,
+    pub(crate) fields: Vec<(std::borrow::Cow<'static, str>, String)>,
     pub(crate) mirrored_at: usize,
     pub(crate) disposition: Option<Disposition>,
     pub(crate) params: Option<Raw>,
@@ -832,7 +905,7 @@ impl Call {
     fn field(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()
-            .find(|(n, _)| n == name)
+            .find(|(n, _)| n.as_ref() == name)
             .map(|(_, v)| v.as_str())
     }
 
@@ -1337,34 +1410,18 @@ impl Plane for Mcp {
                 return self.unserved(call, out, 501, "this route is not served by this build");
             }
         }
-        // Group `mcp-` headers last so session raising can drop them by truncating at `mirrored_at`.
-        let mirrored = |name: &str| {
-            name.get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp-"))
-        };
-        for mirrors in [false, true] {
-            if mirrors {
-                call.mirrored_at = call.fields.len();
-            }
-            for pair in req.headers.get() {
-                if mirrored(pair.name.get()) != mirrors {
-                    continue;
-                }
-                call.fields.push((
-                    crate::cold::lower(pair.name.get()),
-                    crate::cold::text(&String::from_utf8_lossy(pair.value.get())),
-                ));
-            }
-        }
-        // DNS-rebinding guard: reject repeated or unallowed browser `Origin` headers.
-        let mut origins = call.fields.iter().filter(|(n, _)| n == "origin");
-        let origin = origins.next().map(|(_, v)| v.as_str());
-        let repeated = origins.next().is_some();
-        if repeated
-            || origin.is_some_and(|o| {
-                !busbar_plugin_sdk::jsonrpc::origin_admitted(o, &self.resource.allowed_origins)
-            })
-        {
+        // Single-pass header ingestion: validate `Origin` (DNS-rebinding guard) and stably
+        // partition `mcp-*` headers into the suffix starting at `mirrored_at` so session raising
+        // can drop them by truncating at `mirrored_at`.
+        if !ingest_headers(
+            req.headers
+                .get()
+                .iter()
+                .map(|pair| (pair.name.get(), pair.value.get())),
+            &self.resource.allowed_origins,
+            &mut call.fields,
+            &mut call.mirrored_at,
+        ) {
             call.stage = Stage::Answered;
             call.responded = true;
             wire::respond(
@@ -1389,16 +1446,16 @@ impl Plane for Mcp {
         }
         call.project = req.flags & plane::RQ_PROJECT != 0;
         if line {
-            let mut value: Option<Value> = if body.is_empty() {
+            let mut value: Option<Raw> = if body.is_empty() {
                 None
             } else {
-                crate::codec::wire_json::parse(body).ok()
+                crate::codec::wire_json::raw_of(body)
             };
             call.carrier = req.carrier;
             if self.line_arrival(h, &mut call, &mut value, out)? {
                 return Ok(call);
             }
-            self.proceed(h, &mut call, value.as_ref().map(Raw::of).as_ref(), out)?;
+            self.proceed(h, &mut call, value.as_ref(), out)?;
             return Ok(call);
         }
         let mut raw = None;
@@ -1524,18 +1581,6 @@ impl Plane for Mcp {
                 "the request could not be built for this member",
             );
         };
-        if s.task
-            .as_ref()
-            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
-        {
-            return wire::attempt(
-                out,
-                plane::ATT_DECLINE,
-                plane::FC_NONE,
-                0,
-                "task no longer owns the run",
-            );
-        }
         self.send_call(h, s, &admitted, def, template, out)
     }
 
@@ -1592,7 +1637,11 @@ impl Plane for Mcp {
                         self.channel_error(h, s, out)?;
                     }
                     Channel::Greeting(_) if flags & plane::P_TIMER != 0 => {
-                        let now = h.mono_ns();
+                        let now = if s.task.is_some() {
+                            s.callback_mono_ns
+                        } else {
+                            h.mono_ns()
+                        };
                         if s.greeting_expired(now) {
                             self.channel_failed(
                                 s,
@@ -1708,7 +1757,7 @@ impl Plane for Mcp {
         let header = |name: &str| {
             fields
                 .iter()
-                .find(|(n, _)| n == name)
+                .find(|(n, _)| n.as_ref() == name)
                 .map(|(_, v)| v.clone())
         };
         let trusted = &s.trusted;
@@ -2044,9 +2093,7 @@ fn unscreened_refusal(id: Option<Raw>) -> Refusal {
         id,
         code: crate::codec::CODE_REFUSED,
         message: "the output gate cannot screen this server-initiated message".into(),
-        data: Some(Raw::of(
-            &busbar_plugin_sdk::json::json!({"reason": "hook_rejected"}),
-        )),
+        data: Some(Raw::from_written(br#"{"reason":"hook_rejected"}"#)),
     }
 }
 
@@ -2544,7 +2591,7 @@ fn core_refusal_for(head: &RefusalRec, text: &[u8], id: Option<Raw>) -> Refusal 
         code: crate::codec::CODE_REFUSED,
         message: crate::cold::owned!("{}", String::from_utf8_lossy(text)).into(),
         data: (head.code == refused::R_POLICY)
-            .then(|| Raw::of(&busbar_plugin_sdk::json::json!({"reason": "hook_rejected"}))),
+            .then(|| Raw::from_written(br#"{"reason":"hook_rejected"}"#)),
     }
 }
 
@@ -2981,7 +3028,7 @@ impl Mcp {
         // standalone operator/probe listings record failures as Sighting::Failed without ATTEMPT verdicts.
         let looking = Self::looking(s);
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, retry_after) = read_head(bytes, s.wall_ns);
+            let (status, sse, retry_after) = read_head(bytes, s.wall_ns);
             let Some(status) = status else {
                 s.failed = true;
                 if looking {
@@ -3001,7 +3048,7 @@ impl Mcp {
                 );
             };
             s.status = status;
-            s.sse = content_type.starts_with("text/event-stream");
+            s.sse = sse;
             let (verdict, class) = head_verdict(status);
             if looking && verdict != plane::ATT_OK {
                 s.failed = true;
@@ -3458,12 +3505,6 @@ impl Mcp {
         s.status = 0;
         s.sse = false;
         s.failed = false;
-        if s.task
-            .as_ref()
-            .is_some_and(|t| t.live && !t.may_send(h.mono_ns()))
-        {
-            return self.task_send_stopped(s, out);
-        }
         out.put_pod(
             tag::UP_NEW,
             &UpNew {
@@ -4275,9 +4316,9 @@ impl Mcp {
             return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, _) = read_head(bytes, s.wall_ns);
+            let (status, sse, _) = read_head(bytes, s.wall_ns);
             s.status = status.unwrap_or(0);
-            s.sse = content_type.starts_with("text/event-stream");
+            s.sse = sse;
             return Ok(());
         }
         if s.failed || s.responded {
@@ -4553,7 +4594,7 @@ impl Mcp {
         let header = |name: &str| {
             fields
                 .iter()
-                .find(|(n, _)| n == name)
+                .find(|(n, _)| n.as_ref() == name)
                 .map(|(_, v)| v.clone())
         };
         let trusted = &s.trusted;
@@ -5466,7 +5507,7 @@ impl Mcp {
             return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
         if flags & plane::P_HEAD != 0 {
-            let (status, content_type, retry_after) = read_head(bytes, s.wall_ns);
+            let (status, sse, retry_after) = read_head(bytes, s.wall_ns);
             let Some(status) = status else {
                 s.failed = true;
                 return wire::attempt(
@@ -5491,7 +5532,7 @@ impl Mcp {
                 }
             }
             s.status = status;
-            s.sse = content_type.starts_with("text/event-stream");
+            s.sse = sse;
             let (verdict, class) = head_verdict(status);
             if verdict != plane::ATT_OK {
                 s.failed = true;
@@ -6803,6 +6844,132 @@ mod attempt_head_tests {
                 .unwrap();
             assert_eq!(read_head(records.as_bytes(), clock).2, seconds);
         }
+    }
+
+    #[test]
+    fn read_head_detects_event_stream_and_ignores_unrelated_non_utf8_headers() {
+        let mut records = Reply::new();
+        records
+            .put_pod(generic::H_STATUS, &U32Rec { value: 200, _r: 0 })
+            .unwrap();
+        records
+            .put_pair(generic::PAIR, "X-Binary", &[0xff, 0xfe, 0x00])
+            .unwrap();
+        records
+            .put_pair(
+                generic::PAIR,
+                "Content-Type",
+                b"TEXT/Event-Stream; charset=utf-8",
+            )
+            .unwrap();
+        assert_eq!(read_head(records.as_bytes(), 0), (Some(200), true, 0));
+
+        // Last content-type header wins, matching previous semantics.
+        records
+            .put_pair(generic::PAIR, "content-type", b"application/json")
+            .unwrap();
+        assert_eq!(read_head(records.as_bytes(), 0), (Some(200), false, 0));
+
+        // Invalid UTF-8 after the ASCII prefix still matches, while invalid prefix does not.
+        let mut tail_bad = Reply::new();
+        tail_bad
+            .put_pair(generic::PAIR, "content-type", b"text/event-stream;\xff")
+            .unwrap();
+        assert!(read_head(tail_bad.as_bytes(), 0).1);
+
+        let mut head_bad = Reply::new();
+        head_bad
+            .put_pair(generic::PAIR, "content-type", b"\xfftext/event-stream")
+            .unwrap();
+        assert!(!read_head(head_bad.as_bytes(), 0).1);
+
+        // Invalid UTF-8 in Retry-After resets delay to 0.
+        let mut bad_retry = Reply::new();
+        bad_retry
+            .put_pair(generic::PAIR, "Retry-After", b"120")
+            .unwrap();
+        bad_retry
+            .put_pair(generic::PAIR, "Retry-After", b"\xff120")
+            .unwrap();
+        assert_eq!(read_head(bad_retry.as_bytes(), 0).2, 0);
+    }
+
+    #[test]
+    fn single_pass_header_ingestion_preserves_stable_mcp_suffix_and_origin_guard() {
+        let allowed = vec![String::from("https://app.example")];
+        let mut fields = Vec::new();
+        let mut mirrored_at = 0;
+        let ok = ingest_headers(
+            [
+                ("Mcp-Param-A", &b"first"[..]),
+                ("Accept", &b"application/json"[..]),
+                ("Mcp-Session-Id", &b"ses-1"[..]),
+                ("Origin", &b"https://app.example"[..]),
+                ("Mcp-Param-B", &b"second"[..]),
+                ("Content-Type", &b"application/json"[..]),
+            ]
+            .into_iter(),
+            &allowed,
+            &mut fields,
+            &mut mirrored_at,
+        );
+        assert!(ok);
+        assert_eq!(mirrored_at, 3);
+        let pairs: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("accept", "application/json"),
+                ("origin", "https://app.example"),
+                ("content-type", "application/json"),
+                ("mcp-param-a", "first"),
+                ("mcp-session-id", "ses-1"),
+                ("mcp-param-b", "second"),
+            ]
+        );
+        // Known headers borrow static names without allocating.
+        assert!(matches!(fields[0].0, std::borrow::Cow::Borrowed("accept")));
+        assert!(matches!(fields[1].0, std::borrow::Cow::Borrowed("origin")));
+        assert!(matches!(
+            fields[2].0,
+            std::borrow::Cow::Borrowed("content-type")
+        ));
+        assert!(matches!(
+            fields[4].0,
+            std::borrow::Cow::Borrowed("mcp-session-id")
+        ));
+
+        // Truncating at `mirrored_at` drops every `mcp-*` header and keeps non-`mcp-*` headers intact.
+        fields.truncate(mirrored_at);
+        let kept: Vec<&str> = fields.iter().map(|(k, _)| k.as_ref()).collect();
+        assert_eq!(kept, vec!["accept", "origin", "content-type"]);
+
+        // Duplicate Origin is rejected even when allowed.
+        let mut dup_fields = Vec::new();
+        let mut dup_at = 0;
+        assert!(!ingest_headers(
+            [
+                ("Origin", &b"https://app.example"[..]),
+                ("ORIGIN", &b"https://app.example"[..]),
+            ]
+            .into_iter(),
+            &allowed,
+            &mut dup_fields,
+            &mut dup_at,
+        ));
+
+        // Disallowed Origin is rejected.
+        let mut bad_fields = Vec::new();
+        let mut bad_at = 0;
+        assert!(!ingest_headers(
+            [("Origin", &b"https://evil.example"[..])].into_iter(),
+            &allowed,
+            &mut bad_fields,
+            &mut bad_at,
+        ));
     }
 
     #[test]

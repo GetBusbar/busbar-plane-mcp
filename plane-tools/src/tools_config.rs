@@ -6,7 +6,8 @@
 //! `upstream_credentials` are reserved at the section level as on every plane. A published wire
 //! name resolves to exactly one `(server, tool)`, enforced by [`validate_published_names`].
 
-use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, Value};
+crate::use_json_traits!(JsonContainerTrait, JsonValueTrait);
 use busbar_plugin_sdk::{config::UpstreamCreds, section::read_section};
 
 use serde::{Deserialize, Serialize};

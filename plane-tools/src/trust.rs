@@ -46,7 +46,8 @@ pub fn canonical_json(value: &busbar_plugin_sdk::json::Value) -> String {
 
 #[cfg(test)]
 fn write_canonical(value: &busbar_plugin_sdk::json::Value, out: &mut String) {
-    use busbar_plugin_sdk::json::{self, JsonContainerTrait as _};
+    use busbar_plugin_sdk::json;
+    crate::use_json_traits!(JsonContainerTrait);
     if let Some(map) = value.as_object() {
         let mut sorted: Vec<_> = map.iter().collect();
         sorted.sort_by_key(|(a, _)| *a);

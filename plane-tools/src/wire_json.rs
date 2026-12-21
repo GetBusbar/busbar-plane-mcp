@@ -8,71 +8,215 @@ use crate::ir::decimal::Decimal;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use busbar_plugin_sdk::json::{self, Value};
+use busbar_plugin_sdk::json;
+#[cfg(test)]
+use busbar_plugin_sdk::json::Value;
 use busbar_plugin_sdk::spans::{self, Resolved, Span};
 
+#[cfg(test)]
 pub(crate) fn parse(bytes: &[u8]) -> Result<Value, json::Error> {
     json::parse_value(bytes)
 }
 
 pub(crate) fn valid(bytes: &[u8]) -> bool {
-    json::parse::<Anything>(bytes).is_ok()
+    validate_json(bytes).is_ok()
 }
 
-struct Anything;
+fn validate_json(bytes: &[u8]) -> Result<(), json::Error> {
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(refused());
+    }
+    let mut stack = [0_u8; spans::MAX_JSON_DEPTH];
+    let mut depth = 0_usize;
+    let mut i = skip_ws(bytes, 0);
 
-impl<'de> serde::Deserialize<'de> for Anything {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(Walk)
+    loop {
+        match bytes.get(i) {
+            Some(b'n') => {
+                if !bytes[i..].starts_with(b"null") {
+                    return Err(refused());
+                }
+                i += 4;
+            }
+            Some(b't') => {
+                if !bytes[i..].starts_with(b"true") {
+                    return Err(refused());
+                }
+                i += 4;
+            }
+            Some(b'f') => {
+                if !bytes[i..].starts_with(b"false") {
+                    return Err(refused());
+                }
+                i += 5;
+            }
+            Some(b'"') => {
+                i = scan_valid_string(bytes, i)?;
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                i = scan_valid_number(bytes, i)?;
+            }
+            Some(b'[') => {
+                if depth >= spans::MAX_JSON_DEPTH {
+                    return Err(refused());
+                }
+                i = skip_ws(bytes, i + 1);
+                if bytes.get(i) == Some(&b']') {
+                    i += 1;
+                } else {
+                    stack[depth] = b'[';
+                    depth += 1;
+                    continue;
+                }
+            }
+            Some(b'{') => {
+                if depth >= spans::MAX_JSON_DEPTH {
+                    return Err(refused());
+                }
+                i = skip_ws(bytes, i + 1);
+                if bytes.get(i) == Some(&b'}') {
+                    i += 1;
+                } else {
+                    if bytes.get(i) != Some(&b'"') {
+                        return Err(refused());
+                    }
+                    i = scan_valid_string(bytes, i)?;
+                    i = skip_ws(bytes, i);
+                    if bytes.get(i) != Some(&b':') {
+                        return Err(refused());
+                    }
+                    i = skip_ws(bytes, i + 1);
+                    stack[depth] = b'{';
+                    depth += 1;
+                    continue;
+                }
+            }
+            _ => return Err(refused()),
+        }
+
+        loop {
+            i = skip_ws(bytes, i);
+            if depth == 0 {
+                return if i == bytes.len() {
+                    Ok(())
+                } else {
+                    Err(refused())
+                };
+            }
+            let frame = stack[depth - 1];
+            match bytes.get(i) {
+                Some(b',') => {
+                    i = skip_ws(bytes, i + 1);
+                    if frame == b'{' {
+                        if bytes.get(i) != Some(&b'"') {
+                            return Err(refused());
+                        }
+                        i = scan_valid_string(bytes, i)?;
+                        i = skip_ws(bytes, i);
+                        if bytes.get(i) != Some(&b':') {
+                            return Err(refused());
+                        }
+                        i = skip_ws(bytes, i + 1);
+                    }
+                    break;
+                }
+                Some(b']') if frame == b'[' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                Some(b'}') if frame == b'{' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => return Err(refused()),
+            }
+        }
     }
 }
 
-struct Walk;
-
-impl<'de> serde::de::Visitor<'de> for Walk {
-    type Value = Anything;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON value")
+fn scan_valid_string(bytes: &[u8], start: usize) -> Result<usize, json::Error> {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Ok(i + 1);
+        }
+        if b < 0x20 {
+            return Err(refused());
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i).ok_or_else(refused)?;
+            match esc {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
+                b'u' => {
+                    let code = hex4(bytes.get(i + 1..).ok_or_else(refused)?).ok_or_else(refused)?;
+                    i += 5;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if bytes.get(i..i + 2) != Some(b"\\u") {
+                            return Err(refused());
+                        }
+                        let low =
+                            hex4(bytes.get(i + 2..).ok_or_else(refused)?).ok_or_else(refused)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(refused());
+                        }
+                        i += 6;
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err(refused());
+                    }
+                }
+                _ => return Err(refused()),
+            }
+        } else {
+            i += 1;
+        }
     }
+    Err(refused())
+}
 
-    fn visit_bool<E>(self, _: bool) -> Result<Anything, E> {
-        Ok(Anything)
+fn scan_valid_number(bytes: &[u8], start: usize) -> Result<usize, json::Error> {
+    let mut i = start;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
     }
-
-    fn visit_i64<E>(self, _: i64) -> Result<Anything, E> {
-        Ok(Anything)
+    match bytes.get(i) {
+        Some(b'0') => {
+            i += 1;
+            if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                return Err(refused());
+            }
+        }
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return Err(refused()),
     }
-
-    fn visit_u64<E>(self, _: u64) -> Result<Anything, E> {
-        Ok(Anything)
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return Err(refused());
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
     }
-
-    fn visit_f64<E>(self, _: f64) -> Result<Anything, E> {
-        Ok(Anything)
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return Err(refused());
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
     }
-
-    fn visit_str<E>(self, _: &str) -> Result<Anything, E> {
-        Ok(Anything)
-    }
-
-    fn visit_unit<E>(self) -> Result<Anything, E> {
-        Ok(Anything)
-    }
-
-    fn visit_none<E>(self) -> Result<Anything, E> {
-        Ok(Anything)
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Anything, A::Error> {
-        while seq.next_element::<Anything>()?.is_some() {}
-        Ok(Anything)
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Anything, A::Error> {
-        while map.next_entry::<Anything, Anything>()?.is_some() {}
-        Ok(Anything)
-    }
+    Ok(i)
 }
 
 pub(crate) fn at(doc: &[u8], pointer: &str) -> Option<Span> {
@@ -101,11 +245,11 @@ pub(crate) fn text(doc: &[u8], span: Span) -> Option<Cow<'_, str>> {
     std::str::from_utf8(inner).ok().map(Cow::Borrowed)
 }
 
-/// Strict integer lexeme fitting `i64` (rejects `-0`, floats like `100.0`, and exponents like `1e2`).
+/// Strict integer lexeme fitting `i64` (rejects floats like `100.0` and exponents like `1e2`).
 pub(crate) fn int(doc: &[u8], span: Span) -> Option<i64> {
     std::str::from_utf8(span.of(doc))
         .ok()
-        .filter(|lexeme| *lexeme != "-0" && lexeme.bytes().all(|b| b == b'-' || b.is_ascii_digit()))
+        .filter(|lexeme| lexeme.bytes().all(|b| b == b'-' || b.is_ascii_digit()))
         .and_then(|lexeme| lexeme.parse().ok())
 }
 
@@ -128,7 +272,7 @@ pub(crate) fn member(doc: &[u8], at: usize, key: &str) -> Option<Span> {
 }
 
 pub(crate) fn canonical(src: &[u8], out: &mut Vec<u8>) -> Result<(), json::Error> {
-    json::parse::<Anything>(src)?;
+    validate_json(src)?;
     let start = skip_ws(src, 0);
     write_value(src, start, out, &mut Members::new())
 }
@@ -543,9 +687,7 @@ impl serde::Serialize for Part<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Part::Written(bytes) => {
-                let lazy: json::LazyValue<'_> =
-                    json::parse(bytes).map_err(serde::ser::Error::custom)?;
-                serde::Serialize::serialize(&lazy, serializer)
+                serde::Serialize::serialize(&crate::raw::RawJson(bytes), serializer)
             }
             Part::Object(members) => serializer.collect_map(members),
         }

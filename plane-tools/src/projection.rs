@@ -23,7 +23,7 @@ struct Turn<'a> {
     role: &'static str,
 }
 
-struct Turns<'a>(&'a InvokeReq);
+struct Turns<'a>(&'a InvokeReq<'a>);
 
 impl Serialize for Turns<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -58,14 +58,8 @@ pub(crate) fn project<R>(
         .arguments
         .map_or(b"{}".as_slice(), crate::ir::Json::bytes);
 
-    let mut custody = SecureVec::with_capacity(arguments.len()).map_err(|_| {
-        Fail::failed_because(failed::F_LIMIT, "Could not hold hook projection arguments.")
-    })?;
-    std::io::Write::write_all(&mut custody, arguments).map_err(|_| {
-        Fail::failed_because(failed::F_LIMIT, "Could not hold hook projection arguments.")
-    })?;
     let invocation = InvokeReq {
-        arguments: SecretJson::from_canonical(custody).map_err(|error| {
+        arguments: SecretJson::from_canonical(arguments).map_err(|error| {
             let code = match error {
                 SecretJsonError::Invalid => failed::F_INTERNAL,
                 SecretJsonError::TooDeep => failed::F_LIMIT,
@@ -78,7 +72,10 @@ pub(crate) fn project<R>(
         total_chars: u64::try_from(shape.text_chars).unwrap_or(u64::MAX),
         tools: u64::try_from(shape.tool_count).unwrap_or(u64::MAX),
     };
-    let mut conversation = SecureVec::default();
+    let mut conversation =
+        SecureVec::with_capacity(arguments.len().saturating_add(64)).map_err(|_| {
+            Fail::failed_because(failed::F_LIMIT, "Could not serialize the hook projection.")
+        })?;
     busbar_plugin_sdk::json::to_writer(
         &mut conversation,
         &Conversation {

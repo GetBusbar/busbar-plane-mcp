@@ -14,8 +14,6 @@
 //! credential, the pin and the dial are core's on every one, the held GET's included. Pure: it reads what each exchange answered and
 //! says what is sent next, or which answer is the call's.
 
-use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
-
 use crate::call::OutboundCall;
 use crate::client::compat;
 use crate::client::jsonrpc::OutboundRequest;
@@ -133,7 +131,7 @@ pub(crate) struct Link {
     template: OutboundCall,
     first: Answer,
     address: String,
-    call_id: Value,
+    call_id: crate::raw::Raw,
     /// The stream is held open once the message in flight is answered: a look's listing, which the call
     /// itself follows on the same link.
     keep: bool,
@@ -168,11 +166,13 @@ fn post(exchange: u32, request: OutboundRequest, origin: bool) -> Exchange {
 }
 
 /// The JSON-RPC id a request body carries (`null` when it carries none): what its answer on the stream names.
-fn id_of(body: &[u8]) -> Value {
-    crate::codec::wire_json::parse(body)
-        .ok()
-        .and_then(|body| body.get("id").cloned())
-        .unwrap_or_default()
+fn id_of(body: &[u8]) -> crate::raw::Raw {
+    if !crate::codec::wire_json::valid(body) {
+        return crate::raw::Raw::null();
+    }
+    crate::codec::wire_json::at(body, "/id")
+        .and_then(|span| crate::codec::wire_json::raw_at(body, span))
+        .unwrap_or_else(crate::raw::Raw::null)
 }
 
 /// Whether the member's answer to `initialize` allows trying the older transport at all.
@@ -438,17 +438,23 @@ impl Link {
 
     /// Whether `data` is a JSON-RPC answer to busbar's `initialize` that is not an offer busbar can speak.
     fn answers_initialize(&self, data: &str) -> bool {
-        crate::codec::wire_json::parse(data.as_bytes())
-            .ok()
-            .is_some_and(|v| v.get("id") == Some(&Value::from(compat::INITIALIZE_ID)))
+        let bytes = data.as_bytes();
+        crate::codec::wire_json::valid(bytes)
+            && crate::codec::wire_json::at(bytes, "/id")
+                .and_then(|span| crate::codec::wire_json::int(bytes, span))
+                .and_then(|n| u64::try_from(n).ok())
+                == Some(compat::INITIALIZE_ID)
     }
 
     /// Whether `data` is the answer to the call.
     fn answers_call(&self, data: &str) -> bool {
-        !self.call_id.is_null()
-            && crate::codec::wire_json::parse(data.as_bytes())
-                .ok()
-                .is_some_and(|v| v.get("method").is_none() && v.get("id") == Some(&self.call_id))
+        let bytes = data.as_bytes();
+        self.call_id.as_bytes() != b"null"
+            && crate::codec::wire_json::valid(bytes)
+            && crate::codec::wire_json::at(bytes, "/method").is_none()
+            && crate::codec::wire_json::at(bytes, "/id")
+                .and_then(|span| crate::codec::wire_json::raw_at(bytes, span))
+                .is_some_and(|id| id == self.call_id)
     }
 
     pub(crate) fn post_head(&mut self, exchange: u32, status: u32) {

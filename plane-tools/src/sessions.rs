@@ -4,7 +4,11 @@
 //! Record-backed MCP session state (`2024-11-05`, `2025-06-18`, `2025-11-25`): caller-scoped
 //! `ses/<id>` records with per-message TTL renewal and `lg/<id>/<order>` legacy stream mailboxes.
 
-use busbar_plugin_sdk::json::{self, JsonValueMutTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json;
+#[cfg(test)]
+use busbar_plugin_sdk::json::Value;
+#[cfg(test)]
+crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
 use serde::{Deserialize, Serialize};
 
 use crate::adapt::{self, PostKind, SessionMethod};
@@ -155,42 +159,61 @@ impl Serialize for SessionId {
     }
 }
 
+fn with_session_meta(message: &mut Raw, key: &'static str, value: &[u8]) {
+    use crate::codec::wire_json::{is_object, member, Part};
+    use std::borrow::Cow;
+
+    let doc = message.as_bytes();
+    if !doc.starts_with(b"{") || member(doc, 0, "method").is_none() {
+        return;
+    }
+    let Some(mut meta_map) = (match member(doc, 0, "params") {
+        Some(params_span) => {
+            if !is_object(doc, params_span) {
+                return;
+            }
+            match member(doc, params_span.start, "_meta") {
+                Some(meta_span) => {
+                    if !is_object(doc, meta_span) || member(doc, meta_span.start, key).is_some() {
+                        return;
+                    }
+                    Part::object_of(meta_span.of(doc))
+                }
+                None => Part::object_of(b"{}"),
+            }
+        }
+        None => Part::object_of(b"{}"),
+    }) else {
+        return;
+    };
+    meta_map.insert(Cow::Borrowed(key), Part::Written(value));
+    let Some(mut params_map) = (match member(doc, 0, "params") {
+        Some(params_span) => Part::object_of(params_span.of(doc)),
+        None => Part::object_of(b"{}"),
+    }) else {
+        return;
+    };
+    params_map.insert(Cow::Borrowed("_meta"), Part::Object(meta_map));
+    let Some(mut root_map) = Part::object_of(doc) else {
+        return;
+    };
+    root_map.insert(Cow::Borrowed("params"), Part::Object(params_map));
+    *message = Raw::of(&Part::Object(root_map));
+}
+
 /// Populate `_meta` client capabilities from the session unless the request declared its own.
-pub(crate) fn with_session_caps(message: &mut Value, caps: &crate::raw::Raw) {
-    let Some(object) = message.as_object_mut() else {
-        return;
-    };
-    if !object.contains_key(&"method") {
-        return;
-    }
-    let params = object.entry("params").or_insert_with(Value::new_object);
-    let Some(params) = params.as_object_mut() else {
-        return;
-    };
-    let meta = params.entry("_meta").or_insert_with(Value::new_object);
-    if let Some(meta) = meta.as_object_mut() {
-        meta.entry(crate::codec::META_CLIENT_CAPABILITIES)
-            .or_insert_with(|| crate::codec::wire_json::parse(caps.as_bytes()).unwrap_or_default());
-    }
+pub(crate) fn with_session_caps(message: &mut Raw, caps: &crate::raw::Raw) {
+    with_session_meta(
+        message,
+        crate::codec::META_CLIENT_CAPABILITIES,
+        caps.as_bytes(),
+    );
 }
 
 /// Populate `_meta` log level from the session unless the request declared its own.
-pub(crate) fn with_session_log_level(message: &mut Value, level: &str) {
-    let Some(object) = message.as_object_mut() else {
-        return;
-    };
-    if !object.contains_key(&"method") {
-        return;
-    }
-    let params = object.entry("params").or_insert_with(Value::new_object);
-    let Some(params) = params.as_object_mut() else {
-        return;
-    };
-    let meta = params.entry("_meta").or_insert_with(Value::new_object);
-    if let Some(meta) = meta.as_object_mut() {
-        meta.entry(crate::codec::META_LOG_LEVEL)
-            .or_insert_with(|| Value::from(level));
-    }
+pub(crate) fn with_session_log_level(message: &mut Raw, level: &str) {
+    let encoded = Raw::of(&level);
+    with_session_meta(message, crate::codec::META_LOG_LEVEL, encoded.as_bytes());
 }
 
 pub(crate) const ASK_REPLY_PREFIX: &str = "busbar-ask-";
@@ -403,8 +426,7 @@ impl Subs {
 
 impl Serialize for Subs {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let lazy: json::LazyValue<'_> = json::parse(&self.0).map_err(serde::ser::Error::custom)?;
-        lazy.serialize(serializer)
+        crate::raw::RawJson(&self.0).serialize(serializer)
     }
 }
 
@@ -525,7 +547,7 @@ pub(crate) enum Then {
 pub(crate) enum Arrival {
     Stateless,
     Open {
-        id: Value,
+        id: Raw,
         revision: Revision,
     },
     Rejected(Refusal),
@@ -595,35 +617,13 @@ fn accepts_event_stream(accept: &str) -> bool {
     })
 }
 
-fn initialize_version<'a>(value: &'a Value, id: &impl Serialize) -> Result<&'a str, Refusal> {
-    let missing = |name| Refusal {
-        status: STATUS_BAD_REQUEST,
-        id: Some(Raw::of(id)),
-        code: crate::codec::CODE_INVALID_PARAMS,
-        message: crate::cold::owned!("HTTP initialize requires `params.{name}`.").into(),
-        data: None,
-    };
-    for (path, name) in [
-        ("/params/capabilities", "capabilities"),
-        ("/params/clientInfo/name", "clientInfo.name"),
-        ("/params/clientInfo/version", "clientInfo.version"),
-    ] {
-        if json::pointer(value, path).is_none() {
-            return Err(missing(name));
-        }
-    }
-    json::pointer(value, "/params/protocolVersion")
-        .and_then(Value::as_str)
-        .ok_or_else(|| missing("protocolVersion"))
-}
-
 fn initialize_version_written<'m>(
     message: &'m Raw,
-    id: &impl Serialize,
+    id: &Raw,
 ) -> Result<std::borrow::Cow<'m, str>, Refusal> {
     let missing = |name| Refusal {
         status: STATUS_BAD_REQUEST,
-        id: Some(Raw::of(id)),
+        id: Some(id.clone()),
         code: crate::codec::CODE_INVALID_PARAMS,
         message: crate::cold::owned!("HTTP initialize requires `params.{name}`.").into(),
         data: None,
@@ -741,7 +741,7 @@ pub(crate) fn arrive_written<'a>(
                                     })
                                 }
                                 Ok(asked) => Arrival::Open {
-                                    id: id.to_value(),
+                                    id,
                                     revision: revision::negotiate(Some(&asked)),
                                 },
                                 Err(refusal) => Arrival::Rejected(refusal),
@@ -810,16 +810,16 @@ pub(crate) fn admits(
 pub(crate) enum Step {
     Accepted,
     RootsChanged,
-    Ping(Value),
-    Dispatch(Box<Value>),
+    Ping(Raw),
+    Dispatch(Raw),
     Initialize {
-        id: Value,
+        id: Raw,
         caps: Option<Raw>,
     },
     State {
-        id: Value,
+        id: Raw,
         method: &'static str,
-        params: Option<Value>,
+        params: Option<Raw>,
     },
     AskReply {
         id: SessionId,
@@ -838,8 +838,7 @@ fn state_method(method: &str) -> &'static str {
 }
 
 pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> Step {
-    let Some(mut value) = message.and_then(|m| crate::codec::wire_json::parse(m.as_bytes()).ok())
-    else {
+    let Some(written) = message.filter(|m| crate::codec::wire_json::valid(m.as_bytes())) else {
         return Step::Refuse(Refusal {
             status: STATUS_BAD_REQUEST,
             id: None,
@@ -848,18 +847,20 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
             data: None,
         });
     };
-    let written = Raw::of(&value);
-    if value.get("method").is_none() {
-        return match crate::tool_arrival::response(&written, revision) {
+    if !written.has("/method") {
+        return match crate::tool_arrival::response(written, revision) {
             Ok(()) => {
                 if !legacy {
-                    if let Some(id) = value
-                        .get("id")
-                        .and_then(|v| v.as_str())
+                    if let Some(id) = written
+                        .text_at("/id")
+                        .as_deref()
                         .and_then(|s| s.strip_prefix(ASK_REPLY_PREFIX))
                         .and_then(SessionId::new)
                     {
-                        return Step::AskReply { id, body: written };
+                        return Step::AskReply {
+                            id,
+                            body: written.clone(),
+                        };
                     }
                 }
                 Step::Accepted
@@ -867,36 +868,36 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
             Err(refusal) => Step::Refuse(refusal),
         };
     }
-    let (id, method) = match crate::tool_arrival::request(&written) {
+    let (id, method) = match crate::tool_arrival::request(written) {
         Ok(crate::tool_arrival::Envelope::Notification { method }) => {
-            return if crate::roots::announces(&method, &written) {
+            return if crate::roots::announces(&method, written) {
                 Step::RootsChanged
             } else {
                 Step::Accepted
             };
         }
-        Ok(crate::tool_arrival::Envelope::Request { id, method }) => (id.to_value(), method),
+        Ok(crate::tool_arrival::Envelope::Request { id, method }) => (id, method),
         Err(refusal) => return Step::Refuse(refusal),
     };
     if legacy && method == adapt::METHOD_INITIALIZE {
-        if let Err(refusal) = initialize_version(&value, &id) {
+        if let Err(refusal) = initialize_version_written(written, &id) {
             return Step::Refuse(refusal);
         }
         return Step::Initialize {
             id,
-            caps: initialize_caps(&value),
+            caps: initialize_caps_written(written),
         };
     }
     match adapt::session_method(Some(&method), true) {
         SessionMethod::Accept => Step::Accepted,
         SessionMethod::Ping => Step::Ping(id),
         SessionMethod::Dispatch => {
-            let raised = match adapt::raise(&written, revision) {
+            let raised = match adapt::raise(written, revision) {
                 Ok(raised) => raised,
                 Err(error) => {
                     return Step::Refuse(Refusal {
                         status: STATUS_BAD_REQUEST,
-                        id: Some(crate::raw::Raw::of(&id)),
+                        id: Some(id),
                         code: crate::codec::CODE_INVALID_PARAMS,
                         message: match error.0 {
                             "params" => "`params` must be an object when present.".into(),
@@ -915,19 +916,16 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
                     })
                 }
             };
-            Step::Dispatch(Box::new(raised.to_value()))
+            Step::Dispatch(raised)
         }
-        SessionMethod::Session => {
-            let params = value.get_mut("params").map(Value::take);
-            Step::State {
-                id,
-                method: state_method(&method),
-                params,
-            }
-        }
+        SessionMethod::Session => Step::State {
+            id,
+            method: state_method(&method),
+            params: written.at("/params"),
+        },
         SessionMethod::NotFound => Step::Refuse(Refusal {
             status: 200,
-            id: Some(crate::raw::Raw::of(&id)),
+            id: Some(id),
             code: crate::codec::CODE_METHOD_NOT_FOUND,
             message: crate::cold::owned!("Method `{method}` is not implemented by this server.")
                 .into(),
@@ -938,13 +936,13 @@ pub(crate) fn step(message: Option<&Raw>, legacy: bool, revision: Revision) -> S
 
 pub(crate) fn state_verb(
     rec: &mut SessionRec,
-    id: &Value,
+    id: &Raw,
     method: &str,
-    params: Option<&Value>,
+    params: Option<&Raw>,
 ) -> Result<&'static [&'static str], Refusal> {
     let invalid = |message: &'static str| Refusal {
         status: 200,
-        id: Some(crate::raw::Raw::of(&id)),
+        id: Some(id.clone()),
         code: crate::codec::CODE_INVALID_PARAMS,
         message: message.into(),
         data: None,
@@ -952,32 +950,33 @@ pub(crate) fn state_verb(
     match method {
         "resources/subscribe" | "resources/unsubscribe" => {
             let uri = params
-                .and_then(|p| p.get("uri"))
-                .and_then(Value::as_str)
+                .and_then(|p| p.text_at("/uri"))
                 .filter(|u| !u.is_empty())
                 .ok_or_else(|| invalid("`params.uri` must be a non-empty string."))?;
             if uri.len() > MAX_URI_BYTES {
                 return Err(invalid("`params.uri` is longer than this server keeps."));
             }
-            let present = rec.subs.contains(uri);
+            let present = rec.subs.contains(&uri);
             if present == (method == "resources/subscribe") {
                 return Ok(&[]);
             }
-            if !rec.subs.swap_remove(uri) {
+            if !rec.subs.swap_remove(&uri) {
                 if rec.subs.len() >= MAX_SUBSCRIPTIONS {
                     return Err(invalid(
                         "This session already holds the most subscriptions.",
                     ));
                 }
-                rec.subs.push(uri);
+                rec.subs.push(&uri);
             }
             Ok(&["subs"])
         }
         "logging/setLevel" => {
-            let level = params
-                .and_then(|p| p.get("level"))
-                .and_then(Value::as_str)
-                .and_then(|asked| LOG_LEVELS.iter().copied().find(|level| *level == asked));
+            let level = params.and_then(|p| p.text_at("/level")).and_then(|asked| {
+                LOG_LEVELS
+                    .iter()
+                    .copied()
+                    .find(|level| *level == asked.as_ref())
+            });
             let Some(level) = level else {
                 return Err(invalid("`params.level` must name an MCP logging level."));
             };
@@ -991,10 +990,11 @@ pub(crate) fn state_verb(
     }
 }
 
-pub(crate) fn empty_result(id: &Value) -> Vec<u8> {
-    busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), b"{}")
+pub(crate) fn empty_result(id: &Raw) -> Vec<u8> {
+    busbar_plugin_sdk::jsonrpc::result_bytes(id.as_bytes(), b"{}")
 }
 
+#[cfg(test)]
 pub(crate) fn initialize_caps(value: &Value) -> Option<Raw> {
     json::pointer(value, "/params/capabilities")
         .filter(|caps| caps.is_object())

@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
 use busbar_plugin_sdk::json::Value;
 #[cfg(test)]
-use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
 #[cfg(test)]
 use serde::Serialize;
 
@@ -30,21 +31,21 @@ pub const CACHE_TTL_MS: i64 = 0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEntry {
     pub(crate) list_hash: u64,
-    pub(crate) listed_ui: Result<Option<Value>, String>,
+    pub(crate) listed_ui: Result<Option<crate::raw::Raw>, String>,
     pub(crate) model_visible: bool,
     pub(crate) app_visible: bool,
-    pub(crate) meta: Option<Value>,
+    pub(crate) meta: Option<crate::raw::Raw>,
     pub server: std::sync::Arc<str>,
     pub tool: std::sync::Arc<str>,
     pub namespaced: std::sync::Arc<str>,
     pub schema_hash: Option<String>,
     pub(crate) description: Option<String>,
-    pub(crate) input_schema: Option<Value>,
+    pub(crate) input_schema: Option<crate::raw::Raw>,
     /// Configured schema bytes retained for parked-task bindings and parameter annotations.
     pub(crate) input_raw: Option<crate::raw::Raw>,
     /// Normalized schema bytes when the configured schema omitted its root type.
     pub(crate) normalized_input_raw: Option<crate::raw::Raw>,
-    pub(crate) output_schema: Option<Value>,
+    pub(crate) output_schema: Option<crate::raw::Raw>,
     /// Argument-guard schema plan built lazily once per generation.
     pub(crate) plan: PlanCell,
     pub ask_caller: Vec<AskRoundCfg>,
@@ -316,7 +317,10 @@ fn visible<'a, T>(
 #[must_use]
 pub fn complete(id: &impl Serialize, mut value: Value) -> Vec<u8> {
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("resultType", RESULT_TYPE_COMPLETE);
+        obj.insert(
+            String::from("resultType"),
+            Value::from(RESULT_TYPE_COMPLETE),
+        );
     }
     busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&value))
 }

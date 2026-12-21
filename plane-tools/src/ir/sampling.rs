@@ -243,13 +243,20 @@ pub struct Sampling<'a> {
     pub extensions: Extensions<'a>,
 }
 
+fn sum_prompt_bytes(base: usize, messages: &[SamplingMessage<'_>]) -> usize {
+    messages
+        .iter()
+        .flat_map(|m| m.content.blocks())
+        .fold(base, |total, block| {
+            total.saturating_add(block.prompt_bytes)
+        })
+}
+
 impl Sampling<'_> {
     /// The prompt charge used by the plane's sampling bounds.
     pub fn prompt_bytes(&self) -> usize {
-        self.messages.iter().flat_map(|m| m.content.blocks()).fold(
-            self.system_prompt.as_ref().map_or(0, |s| s.len()),
-            |total, block| total.saturating_add(block.prompt_bytes),
-        )
+        let base = self.system_prompt.as_ref().map_or(0, |s| s.len());
+        sum_prompt_bytes(base, &self.messages)
     }
 }
 

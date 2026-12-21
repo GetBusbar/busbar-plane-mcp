@@ -707,7 +707,7 @@ impl OperatorBinding {
 struct OperatorContract<'a> {
     ask_caller: OrderedRounds<'a>,
     caller_ask_cap: Option<u32>,
-    input_schema: json::LazyValue<'a>,
+    input_schema: crate::raw::RawJson<'a>,
     schema_hash: Option<&'a str>,
     task_ask_caller: OrderedRounds<'a>,
     task_support: TaskSupport,
@@ -1854,8 +1854,10 @@ pub(crate) fn terminal_ops(
 }
 
 /// `value` (written bytes) as a borrowed value that serializes as itself.
-fn lazy(value: &[u8]) -> Option<json::LazyValue<'_>> {
-    json::parse(value).ok()
+fn lazy(value: &[u8]) -> Option<crate::raw::RawJson<'_>> {
+    json::parse::<serde::de::IgnoredAny>(value)
+        .ok()
+        .map(|_| crate::raw::RawJson(value))
 }
 
 /// The length of the JSON of `value`, counted as it is written.
@@ -2079,7 +2081,6 @@ struct Overlay<'a> {
 
 impl Serialize for Overlay<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::Error as _;
         fn value<'b, E: serde::ser::Error>(
             bytes: &'b [u8],
             m: &busbar_plugin_sdk::spans::Member,
@@ -2103,8 +2104,7 @@ impl Serialize for Overlay<'_> {
                 (None, None) => break,
             };
             if let Some(m) = member {
-                let raw: json::LazyValue<'_> =
-                    json::parse(value::<S::Error>(bytes, m)?).map_err(S::Error::custom)?;
+                let raw = crate::raw::RawJson(value::<S::Error>(bytes, m)?);
                 map.serialize_entry(&m.key, &raw)?;
             }
         }

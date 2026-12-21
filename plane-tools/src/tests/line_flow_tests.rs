@@ -33,14 +33,19 @@ fn a_full_carrier_table_refuses_initialize_under_the_request_id() {
         "params": { "protocolVersion": "2025-06-18" },
     });
 
-    let refused = line_era_reply(&carriers, carrier, &request).expect("initialization reply");
+    let request_raw = Raw::of(&request);
+    let refused = line_era_reply(&carriers, carrier, &request_raw)
+        .expect("initialization reply")
+        .to_value();
     assert_eq!(refused["jsonrpc"], "2.0");
     assert_eq!(refused["id"], request["id"]);
     assert_eq!(refused["error"]["code"], crate::codec::CODE_INTERNAL);
     assert!(refused.get("result").is_none());
 
     carriers.end(1);
-    let opened = line_era_reply(&carriers, carrier, &request).expect("initialization reply");
+    let opened = line_era_reply(&carriers, carrier, &request_raw)
+        .expect("initialization reply")
+        .to_value();
     assert_eq!(opened["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(carriers.revision(carrier), Some(Revision::R2025_06_18));
 }

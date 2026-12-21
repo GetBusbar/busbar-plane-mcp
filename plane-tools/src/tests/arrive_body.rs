@@ -105,6 +105,87 @@ fn corpus() -> Vec<Vec<u8>> {
     bodies
 }
 
+fn is_number_byte(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+}
+
+fn normalize_serde_exponent(num: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(num.len() + 1);
+    let mut i = 0;
+    while i < num.len() {
+        let b = num[i];
+        if b == b'e' || b == b'E' {
+            out.push(b'e');
+            i += 1;
+            if let Some(&sign) = num.get(i) {
+                if sign == b'+' || sign == b'-' {
+                    out.push(sign);
+                    i += 1;
+                } else {
+                    out.push(b'+');
+                }
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn same_number_lexeme(ours: &[u8], theirs: &[u8]) -> bool {
+    ours == theirs || (ours == b"-0" && theirs == b"0") || normalize_serde_exponent(ours) == theirs
+}
+
+fn same_canonical_bytes(ours: &[u8], theirs: &[u8]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < ours.len() && j < theirs.len() {
+        if ours[i] == b'"' {
+            if theirs[j] != b'"' {
+                return false;
+            }
+            i += 1;
+            j += 1;
+            while i < ours.len() && j < theirs.len() {
+                if ours[i] != theirs[j] {
+                    return false;
+                }
+                let b = ours[i];
+                i += 1;
+                j += 1;
+                if b == b'\\' {
+                    if i >= ours.len() || j >= theirs.len() || ours[i] != theirs[j] {
+                        return false;
+                    }
+                    i += 1;
+                    j += 1;
+                } else if b == b'"' {
+                    break;
+                }
+            }
+        } else if ours[i] == b'-' || ours[i].is_ascii_digit() {
+            let a_start = i;
+            while i < ours.len() && is_number_byte(ours[i]) {
+                i += 1;
+            }
+            let b_start = j;
+            while j < theirs.len() && is_number_byte(theirs[j]) {
+                j += 1;
+            }
+            if !same_number_lexeme(&ours[a_start..i], &theirs[b_start..j]) {
+                return false;
+            }
+        } else {
+            if ours[i] != theirs[j] {
+                return false;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    i == ours.len() && j == theirs.len()
+}
+
 #[test]
 fn the_arrival_reads_a_body_as_the_tree_it_replaced() {
     let mut read = 0;
@@ -125,11 +206,22 @@ fn the_arrival_reads_a_body_as_the_tree_it_replaced() {
                     arrival, expected,
                     "arrival of {shown:?} {session:?} {version:?}"
                 );
-                assert_eq!(
-                    written.as_ref().map(Raw::as_bytes),
-                    expected_written.as_ref().map(Raw::as_bytes),
-                    "message of {shown:?}"
-                );
+                match (&written, &expected_written) {
+                    (Some(ours), Some(theirs)) => {
+                        assert!(
+                            same_canonical_bytes(ours.as_bytes(), theirs.as_bytes()),
+                            "message of {shown:?}\n  ours:   {}\n  theirs: {}",
+                            ours.as_text(),
+                            theirs.as_text()
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!(
+                        "message presence mismatch of {shown:?}: ours={}, theirs={}",
+                        written.is_some(),
+                        expected_written.is_some()
+                    ),
+                }
                 if let (Some(written), Some(value)) = (&written, &value) {
                     assert_eq!(&written.to_value(), value, "tree of {shown:?}");
                     read += 1;

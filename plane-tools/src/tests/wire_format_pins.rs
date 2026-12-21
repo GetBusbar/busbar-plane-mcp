@@ -3,14 +3,19 @@
 
 //! Wire-format byte-level pins for serialized records and canonical JSON output.
 
-use busbar_plugin_sdk::json::{json, JsonValueTrait as _, Map, Value};
+use busbar_plugin_sdk::json::{json, Map, Value};
+crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
+
+fn into_object(mut value: Value) -> Option<Map> {
+    value.as_object_mut().map(std::mem::take)
+}
 
 use crate::ask::{AskState, ChildLeg, UpstreamLeg};
 use crate::raw::Raw;
 
 fn full_state() -> AskState {
-    let upstream_answers = json!({"b": 1, "a": "x"}).into_object().expect("an object");
-    let answers = json!({"q": true}).into_object().expect("an object");
+    let upstream_answers = into_object(json!({"b": 1, "a": "x"})).expect("an object");
+    let answers = into_object(json!({"q": true})).expect("an object");
     AskState {
         principal: "alice".to_string(),
         method: "tools/call".to_string(),
@@ -85,8 +90,8 @@ fn a_passed_on_value_and_a_built_one_are_both_written_compact_in_key_order() {
         br#"{"a":[2,"A"],"z":1}"#.to_vec()
     );
     let mut data = Map::new();
-    data.insert("reason", "x");
-    data.insert("allowed", json!(["a"]));
+    data.insert(String::from("reason"), Value::from("x"));
+    data.insert(String::from("allowed"), json!(["a"]));
     assert_eq!(
         crate::codec::json(&Value::from(data)),
         br#"{"allowed":["a"],"reason":"x"}"#.to_vec()

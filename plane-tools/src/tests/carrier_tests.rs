@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_plugin_sdk::json::{json, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, Value};
+crate::use_json_traits!(JsonValueTrait);
 
 use super::*;
 use crate::line::ASK_TIMEOUT_NS;
@@ -74,7 +75,7 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     let answered = |n: &str, result: Value| {
         line::reply(
             crate::registry::Revision::R2026_07_28,
-            &json!({ "jsonrpc": "2.0", "id": n, "result": result }),
+            &Raw::of(&json!({ "jsonrpc": "2.0", "id": n, "result": result })),
         )
         .expect("an answer")
     };
@@ -97,6 +98,7 @@ fn a_livened_ask_runs_its_rounds_and_ends_in_the_retry_under_the_callers_id() {
     ) else {
         panic!("the last answer leads to the retry");
     };
+    let retry = retry.to_value();
     assert_eq!(round, 1);
     assert_eq!(
         retry["id"], "call-0",
@@ -119,9 +121,9 @@ fn a_failed_ask_hands_the_caller_the_result_itself() {
     let n = line_of(&first)["id"].as_str().expect("an id").to_owned();
     let failed = line::reply(
         crate::registry::Revision::R2026_07_28,
-        &json!({
+        &Raw::of(&json!({
             "jsonrpc": "2.0", "id": n, "error": { "code": -1, "message": "no" }
-        }),
+        })),
     )
     .expect("an answer");
     assert_eq!(
@@ -156,7 +158,7 @@ fn an_answer_at_the_deadline_releases_the_fallback_once() {
         .liven(2, (crate::raw::Raw::of(&original()), fallback(), 0), issued)
         .expect("a round");
     let id = line_of(&first)["id"].clone();
-    let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"action": "accept"}});
+    let answer = Raw::of(&json!({"jsonrpc": "2.0", "id": id, "result": {"action": "accept"}}));
     let deadline = issued + ASK_TIMEOUT_NS;
 
     assert_eq!(
@@ -224,13 +226,13 @@ fn a_cancel_drops_the_asks_of_its_request() {
     assert!(carriers
         .liven(5, (crate::raw::Raw::of(&other), fallback(), 0), 0)
         .is_some());
-    assert!(carriers.cancel(5, &json!("call-0")));
-    assert!(!carriers.cancel(5, &json!("call-0")), "once");
+    assert!(carriers.cancel(5, &Raw::of(&json!("call-0"))));
+    assert!(!carriers.cancel(5, &Raw::of(&json!("call-0"))), "once");
     assert!(
-        !carriers.cancel(5, &json!(0)),
+        !carriers.cancel(5, &Raw::of(&json!(0))),
         "the number 0 is not the string"
     );
-    assert!(carriers.cancel(5, &json!("call-1")));
+    assert!(carriers.cancel(5, &Raw::of(&json!("call-1"))));
 }
 
 #[test]

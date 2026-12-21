@@ -267,12 +267,12 @@ impl Mcp {
             req.query.get().trim_start_matches('?'),
             call.fields
                 .iter()
-                .filter(|(name, _)| name == "accept")
+                .filter(|(name, _)| name.as_ref() == "accept")
                 .map(|(_, value)| value.as_str()),
             call.field(crate::adapt::H_SESSION_ID),
             call.fields
                 .iter()
-                .filter(|(name, _)| name == crate::codec::H_PROTOCOL_VERSION)
+                .filter(|(name, _)| name.as_ref() == crate::codec::H_PROTOCOL_VERSION)
                 .map(|(_, value)| value.as_str()),
             body,
         );
@@ -309,7 +309,7 @@ impl Mcp {
             Arrival::Open { id, revision } => {
                 let mut ses = Ses::new(h, call.wall_ns);
                 ses.opening = Some(Opening {
-                    id: Raw::of(&id),
+                    id,
                     revision,
                     legacy: None,
                     caps: value.as_ref().and_then(sessions::initialize_caps_written),
@@ -516,15 +516,16 @@ impl Mcp {
             },
             id.as_bytes(),
         )?;
+        let now_ns = h.mono_ns();
         out.put_pod(
             tag::WAKE_AT,
             &WakeAt {
-                mono_ns: h.mono_ns().saturating_add(sessions::POLL_NS),
+                mono_ns: now_ns.saturating_add(sessions::POLL_NS),
             },
         )?;
         let mut ses = Ses::new(h, call.wall_ns);
         ses.id = sessions::SessionId::new(&id).ok_or_else(Fail::unsupported)?;
-        self.stream_adopt(call, slot, id, h.mono_ns());
+        self.stream_adopt(call, slot, id, now_ns);
         ses.stream = Some(Stream { armed: true });
         call.ses = Some(ses);
         call.stage = Stage::Answered;
@@ -696,7 +697,7 @@ impl Mcp {
                 s.serve(true);
                 if let Some(ses) = s.ses.as_mut() {
                     ses.opening = Some(Opening {
-                        id: Raw::of(&id),
+                        id,
                         revision,
                         legacy: Some((rec, Vec::from(expected))),
                         caps,
@@ -759,19 +760,18 @@ impl Mcp {
                 s.serve(legacy);
                 s.refuse(out, &refusal)
             }
-            Step::Dispatch(value) => {
+            Step::Dispatch(mut value) => {
                 s.revision = rec.revision();
                 s.serve(legacy);
                 s.apps_session = rec.apps_session(ses_id(s));
                 s.session_caps.clone_from(&rec.caps);
-                let mut value = *value;
                 if let Some(caps) = rec.caps.as_ref() {
                     sessions::with_session_caps(&mut value, caps);
                 }
                 if let Some(level) = rec.log.as_deref() {
                     sessions::with_session_log_level(&mut value, level);
                 }
-                self.dispatch_in_session(h, s, &Raw::of(&value), out)
+                self.dispatch_in_session(h, s, &value, out)
             }
             Step::AskReply { id, body } => {
                 s.revision = rec.revision();
@@ -816,7 +816,7 @@ impl Mcp {
                     name.make_ascii_lowercase();
                     let mut value = String::new();
                     crate::client::jsonrpc::write_sentinel(&mut value, text);
-                    s.fields.push((name, value));
+                    s.fields.push((std::borrow::Cow::Owned(name), value));
                 },
             );
         }

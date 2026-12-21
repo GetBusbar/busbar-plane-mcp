@@ -9,7 +9,11 @@ mod report;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use busbar_plugin_sdk::json::{JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{JsonValueTrait, Value};
+const _: () = {
+    fn check<T: JsonValueTrait + ?Sized>() {}
+    let _ = check::<Value>;
+};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mcp-report-{name}"));
@@ -176,36 +180,27 @@ fn the_report_is_the_gates_schema() {
         )),
     );
     let v: Value = busbar_plugin_sdk::json::parse(&bytes).expect("report is JSON");
+    assert_eq!(v["schema"].as_str(), Some("busbar.conformance.report/1"));
     assert_eq!(
-        v.get("schema").as_str(),
-        Some("busbar.conformance.report/1")
-    );
-    assert_eq!(
-        v.get("suite").get("name").as_str(),
+        v["suite"]["name"].as_str(),
         Some("@modelcontextprotocol/conformance")
     );
+    assert_eq!(v["suite"]["version"].as_str(), Some("0.2.0-alpha.12"));
+    assert_eq!(v["passed"].as_u64(), Some(1));
+    assert_eq!(v["failed"].as_u64(), Some(1));
+    assert_eq!(v["skipped"].as_u64(), Some(0));
+    assert_eq!(v["total"].as_u64(), Some(2));
+    let controls = &v["controls"];
+    assert_eq!(controls["control"].as_str(), Some("pass"));
+    assert_eq!(controls["negative_control"].as_str(), Some("graded-red"));
     assert_eq!(
-        v.get("suite").get("version").as_str(),
-        Some("0.2.0-alpha.12")
-    );
-    assert_eq!(v.get("passed").as_u64(), Some(1));
-    assert_eq!(v.get("failed").as_u64(), Some(1));
-    assert_eq!(v.get("skipped").as_u64(), Some(0));
-    assert_eq!(v.get("total").as_u64(), Some(2));
-    let controls = v.get("controls");
-    assert_eq!(controls.get("control").as_str(), Some("pass"));
-    assert_eq!(
-        controls.get("negative_control").as_str(),
-        Some("graded-red")
-    );
-    assert_eq!(
-        controls.get("baseline").get("file").as_str(),
+        controls["baseline"]["file"].as_str(),
         Some("testing/mcp-conformance/control/control-baseline.json")
     );
-    assert_eq!(controls.get("baseline").get("cases").as_u64(), Some(3));
-    assert!(controls.get("baseline").get("sha256").as_str().is_some());
+    assert_eq!(controls["baseline"]["cases"].as_u64(), Some(3));
+    assert!(controls["baseline"]["sha256"].as_str().is_some());
 
     let none = report::render(&suite, &tally, &legs, None);
     let v: Value = busbar_plugin_sdk::json::parse(&none).expect("report is JSON");
-    assert!(v.get("controls").get("baseline").is_null());
+    assert!(v["controls"]["baseline"].is_null());
 }

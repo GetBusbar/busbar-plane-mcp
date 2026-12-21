@@ -25,7 +25,7 @@ impl<'a> Json<'a> {
 
     /// Validate one complete JSON value, borrowing its storage.
     pub fn read(bytes: &'a [u8]) -> Result<Self, json::Error> {
-        json::parse::<json::LazyValue<'_>>(bytes)?;
+        json::parse::<serde::de::IgnoredAny>(bytes)?;
         Ok(Self(bytes.trim_ascii()))
     }
 
@@ -124,8 +124,7 @@ impl<'a> Json<'a> {
 
 impl Serialize for Json<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let value: json::LazyValue<'_> = json::parse(self.0).map_err(serde::ser::Error::custom)?;
-        value.serialize(serializer)
+        crate::raw::RawJson(self.0).serialize(serializer)
     }
 }
 

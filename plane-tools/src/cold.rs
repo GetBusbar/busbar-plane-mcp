@@ -32,18 +32,58 @@ pub(crate) fn value_of<T: Serialize + ?Sized>(x: &T) -> Value {
     json::to_value(x).unwrap_or_default()
 }
 
+impl crate::apps::Written for Value {
+    #[cold]
+    #[inline(never)]
+    fn written(&self) -> std::borrow::Cow<'_, [u8]> {
+        std::borrow::Cow::Owned(json::to_vec(self).unwrap_or_default())
+    }
+}
+
 #[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn empty_object() -> Value {
-    Value::new_object()
+    Value::from(Map::new())
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn object1(key: &str, value: Value) -> Value {
+pub(crate) fn serialize_number<S: serde::Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let value = json::parse_value(bytes).map_err(serde::ser::Error::custom)?;
+    value.serialize(serializer)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn deserialize_value_into<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    out: &mut Vec<u8>,
+) -> Result<(), D::Error> {
+    let value = <Value as serde::Deserialize>::deserialize(deserializer)?;
+    json::to_writer(out, &value).map_err(serde::de::Error::custom)
+}
+
+/// `left` frames of zeroed 4 KiB stack bytes, one below the other, so spilled secret loads are
+/// overwritten before returning to the caller.
+#[inline(never)]
+pub(crate) fn wipe_chunks(left: usize) {
+    let area = [0_u8; 4 * 1024];
+    std::hint::black_box(&area);
+    if left > 1 {
+        wipe_chunks(left - 1);
+    }
+    std::hint::black_box(&area);
+}
+
+#[cold]
+#[inline(never)]
+fn object1(key: &str, value: Value) -> Value {
     let mut map = Map::new();
-    map.insert(key, value);
+    map.insert(String::from(key), value);
     Value::from(map)
 }
 
@@ -51,8 +91,8 @@ pub(crate) fn object1(key: &str, value: Value) -> Value {
 #[inline(never)]
 pub(crate) fn object2(k1: &str, v1: Value, k2: &str, v2: Value) -> Value {
     let mut map = Map::new();
-    map.insert(k1, v1);
-    map.insert(k2, v2);
+    map.insert(String::from(k1), v1);
+    map.insert(String::from(k2), v2);
     Value::from(map)
 }
 
@@ -60,9 +100,12 @@ pub(crate) fn object2(k1: &str, v1: Value, k2: &str, v2: Value) -> Value {
 #[inline(never)]
 pub(crate) fn resource_updated(uri: &str) -> Value {
     let mut map = Map::new();
-    map.insert("jsonrpc", string("2.0"));
-    map.insert("method", string("notifications/resources/updated"));
-    map.insert("params", object1("uri", string(uri)));
+    map.insert(String::from("jsonrpc"), string("2.0"));
+    map.insert(
+        String::from("method"),
+        string("notifications/resources/updated"),
+    );
+    map.insert(String::from("params"), object1("uri", string(uri)));
     Value::from(map)
 }
 
@@ -73,12 +116,6 @@ macro_rules! owned {
     };
 }
 pub(crate) use owned;
-
-#[cold]
-#[inline(never)]
-pub(crate) fn lower(s: &str) -> String {
-    s.to_ascii_lowercase()
-}
 
 #[cold]
 #[inline(never)]
@@ -106,17 +143,20 @@ pub(crate) fn channel_initialize(
     capabilities: &crate::raw::Raw,
 ) -> Value {
     let mut info = Map::new();
-    info.insert("name", string("busbar"));
-    info.insert("version", string(version));
+    info.insert(String::from("name"), string("busbar"));
+    info.insert(String::from("version"), string(version));
     let mut params = Map::new();
-    params.insert("protocolVersion", string(protocol_version));
-    params.insert("capabilities", capabilities.to_value());
-    params.insert("clientInfo", Value::from(info));
+    params.insert(String::from("protocolVersion"), string(protocol_version));
+    params.insert(
+        String::from("capabilities"),
+        json::parse_value(capabilities.as_bytes()).unwrap_or_default(),
+    );
+    params.insert(String::from("clientInfo"), Value::from(info));
     let mut map = Map::new();
-    map.insert("jsonrpc", string("2.0"));
-    map.insert("id", id.as_str());
-    map.insert("method", string("initialize"));
-    map.insert("params", Value::from(params));
+    map.insert(String::from("jsonrpc"), string("2.0"));
+    map.insert(String::from("id"), string(id.as_str()));
+    map.insert(String::from("method"), string("initialize"));
+    map.insert(String::from("params"), Value::from(params));
     Value::from(map)
 }
 
@@ -138,7 +178,7 @@ pub(crate) fn catalogue(
     };
     use crate::sanitize::normalise;
     use crate::tools_config::namespaced;
-    use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+    crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
     use std::collections::BTreeMap;
     let mut catalogue = Catalogue {
         generation,
@@ -156,14 +196,17 @@ pub(crate) fn catalogue(
                 .unwrap_or_else(|| namespaced(id, tool));
             // Approval hashes use the configured definition. Only the published and guarded
             // schema gains the object type implicit in MCP tool arguments.
-            let mut input_schema = allow.input_schema.as_ref().map(ordered);
-            let normalized_input_raw = input_schema.as_mut().and_then(|schema| {
+            let mut input_schema_val = allow.input_schema.as_ref().map(ordered);
+            let normalized_input_raw = input_schema_val.as_mut().and_then(|schema| {
                 if schema.get("type").is_some() {
                     return None;
                 }
-                schema.as_object_mut()?.insert("type", "object");
+                schema
+                    .as_object_mut()?
+                    .insert(String::from("type"), string("object"));
                 Some(crate::raw::Raw::of(schema))
             });
+            let input_schema = input_schema_val.as_ref().map(crate::raw::Raw::of);
             catalogue.tools.insert(
                 published.clone(),
                 std::sync::Arc::new(ToolEntry {
@@ -176,6 +219,7 @@ pub(crate) fn catalogue(
                         .and_then(|ui| {
                             ui.map(|ui| {
                                 busbar_plugin_sdk::json::parse_value(ui.as_bytes())
+                                    .map(|parsed| crate::raw::Raw::of(&parsed))
                                     .map_err(|_| crate::cold::text("Invalid Apps tool metadata"))
                             })
                             .transpose()
@@ -185,7 +229,10 @@ pub(crate) fn catalogue(
                     },
                     model_visible: crate::apps::model_visible(allow.meta.as_ref(), true),
                     app_visible: crate::apps::app_visible(allow.meta.as_ref()),
-                    meta: allow.meta.as_ref().map(ordered),
+                    meta: allow
+                        .meta
+                        .as_ref()
+                        .map(|v| crate::raw::Raw::of(&ordered(v))),
                     server: std::sync::Arc::from(id.as_str()),
                     tool: std::sync::Arc::from(tool.as_str()),
                     namespaced: std::sync::Arc::from(published),
@@ -194,7 +241,10 @@ pub(crate) fn catalogue(
                     input_raw: allow.input_schema.as_ref().map(crate::raw::Raw::of),
                     normalized_input_raw,
                     input_schema,
-                    output_schema: allow.output_schema.as_ref().map(ordered),
+                    output_schema: allow
+                        .output_schema
+                        .as_ref()
+                        .map(|v| crate::raw::Raw::of(&ordered(v))),
                     ask_caller: allow.ask_caller.clone(),
                     task_support: allow.task_support,
                     task_ask_caller: allow.task_ask_caller.clone(),
@@ -261,7 +311,7 @@ pub(crate) fn catalogue(
 #[cold]
 #[inline(never)]
 fn ordered(value: &Value) -> Value {
-    use busbar_plugin_sdk::json::JsonValueMutTrait as _;
+    crate::use_json_traits!(JsonValueMutTrait);
     #[inline(never)]
     fn prepare(value: &mut Value) {
         if let Some(map) = value.as_object_mut() {

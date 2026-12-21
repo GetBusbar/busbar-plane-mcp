@@ -35,7 +35,7 @@ fn an_initialize_post_opens_a_session() {
     assert_eq!(
         arrival,
         Arrival::Open {
-            id: json!(1),
+            id: Raw::of(&json!(1)),
             revision: SESSION_REVISION
         }
     );
@@ -87,7 +87,7 @@ fn endpoint_handshakes_require_lifecycle_fields_and_negotiate_an_endpoint_revisi
         } else {
             &mut missing["params"]["clientInfo"]
         };
-        target.as_object_mut().expect("object").remove(&field);
+        target.as_object_mut().expect("object").remove(field);
         assert!(matches!(
             arrive("POST", "", None, None, None, Some(&missing)),
             Arrival::Rejected(Refusal {
@@ -374,7 +374,7 @@ fn a_notification_and_a_client_response_are_accepted_and_ping_is_empty() {
     let ping = json!({"jsonrpc": "2.0", "id": 4, "method": "ping"});
     assert_eq!(
         step(Some(&Raw::of(&ping)), false, SESSION_REVISION),
-        Step::Ping(json!(4))
+        Step::Ping(Raw::of(&json!(4)))
     );
 }
 
@@ -517,6 +517,7 @@ fn a_dispatched_message_is_raised_into_the_stateless_shape() {
     let Step::Dispatch(raised) = step(Some(&Raw::of(&list())), false, SESSION_REVISION) else {
         panic!("tools/list is dispatched");
     };
+    let raised = raised.to_value();
     assert_eq!(
         busbar_plugin_sdk::json::pointer(
             &raised,
@@ -577,7 +578,7 @@ fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize
             Revision::R2024_11_05
         ),
         Step::Initialize {
-            id: json!(1),
+            id: Raw::of(&json!(1)),
             caps: Some(Raw::empty_object())
         }
     );
@@ -589,12 +590,12 @@ fn a_method_the_session_revisions_do_not_define_is_refused_and_legacy_initialize
 #[test]
 fn a_sessions_own_verbs_keep_its_state() {
     let mut rec = SessionRec::new(Revision::R2025_06_18, false);
-    let id = json!(5);
+    let id = Raw::of(&json!(5));
     let fields = state_verb(
         &mut rec,
         &id,
         "resources/subscribe",
-        Some(&json!({"uri": "file:///a"})),
+        Some(&Raw::of(&json!({"uri": "file:///a"}))),
     )
     .expect("subscribed");
     assert_eq!(fields, &["subs"]);
@@ -602,7 +603,7 @@ fn a_sessions_own_verbs_keep_its_state() {
         &mut rec,
         &id,
         "resources/subscribe",
-        Some(&json!({"uri": "file:///a"})),
+        Some(&Raw::of(&json!({"uri": "file:///a"}))),
     )
     .expect("again");
     assert_eq!(rec.subs.uris(), vec!["file:///a".to_owned()]);
@@ -610,7 +611,7 @@ fn a_sessions_own_verbs_keep_its_state() {
         &mut rec,
         &id,
         "resources/unsubscribe",
-        Some(&json!({"uri": "file:///a"})),
+        Some(&Raw::of(&json!({"uri": "file:///a"}))),
     )
     .expect("unsubscribed");
     assert!(rec.subs.is_empty());
@@ -618,24 +619,30 @@ fn a_sessions_own_verbs_keep_its_state() {
         &mut rec,
         &id,
         "logging/setLevel",
-        Some(&json!({"level": "debug"})),
+        Some(&Raw::of(&json!({"level": "debug"}))),
     )
     .expect("level");
     assert_eq!(rec.log.as_deref(), Some("debug"));
-    assert!(state_verb(&mut rec, &id, "logging/setLevel", Some(&json!({}))).is_err());
+    assert!(state_verb(
+        &mut rec,
+        &id,
+        "logging/setLevel",
+        Some(&Raw::of(&json!({})))
+    )
+    .is_err());
     assert!(state_verb(&mut rec, &id, "resources/subscribe", None).is_err());
 }
 
 #[test]
 fn logging_set_level_accepts_protocol_levels_on_historical_rows() {
     let mut rec = SessionRec::decode(br#"{"v":"2025-11-25","log":"historical"}"#).unwrap();
-    let id = json!("logging");
+    let id = Raw::of(&json!("logging"));
     for level in ["historical", "warn", "DEBUG", ""] {
         let err = state_verb(
             &mut rec,
             &id,
             "logging/setLevel",
-            Some(&json!({"level":level})),
+            Some(&Raw::of(&json!({"level":level}))),
         )
         .unwrap_err();
         assert_eq!(err.code, crate::codec::CODE_INVALID_PARAMS);
@@ -651,7 +658,7 @@ fn logging_set_level_accepts_protocol_levels_on_historical_rows() {
         "alert",
         "emergency",
     ] {
-        let params = json!({"level":level});
+        let params = Raw::of(&json!({"level":level}));
         assert_eq!(
             state_verb(&mut rec, &id, "logging/setLevel", Some(&params)).unwrap(),
             &["log"]
@@ -666,36 +673,37 @@ fn logging_set_level_accepts_protocol_levels_on_historical_rows() {
 #[test]
 fn the_subscriptions_of_one_session_are_bounded() {
     let mut rec = SessionRec::new(Revision::R2025_06_18, false);
+    let one = Raw::of(&json!(1));
     for n in 0..MAX_SUBSCRIPTIONS {
         state_verb(
             &mut rec,
-            &json!(1),
+            &one,
             "resources/subscribe",
-            Some(&json!({"uri": format!("file:///{n}")})),
+            Some(&Raw::of(&json!({"uri": format!("file:///{n}")}))),
         )
         .expect("within the bound");
     }
     assert!(state_verb(
         &mut rec,
-        &json!(1),
+        &one,
         "resources/subscribe",
-        Some(&json!({"uri": "file:///over"})),
+        Some(&Raw::of(&json!({"uri": "file:///over"}))),
     )
     .is_err());
     state_verb(
         &mut rec,
-        &json!(1),
+        &one,
         "resources/subscribe",
-        Some(&json!({"uri":"file:///0"})),
+        Some(&Raw::of(&json!({"uri":"file:///0"}))),
     )
     .expect("retrying a held URI needs no new slot");
     assert_eq!(rec.subs.len(), MAX_SUBSCRIPTIONS);
     let long = "u".repeat(MAX_URI_BYTES + 1);
     assert!(state_verb(
         &mut rec,
-        &json!(1),
+        &one,
         "resources/unsubscribe",
-        Some(&json!({"uri": long})),
+        Some(&Raw::of(&json!({"uri": long}))),
     )
     .is_err());
 }
@@ -704,7 +712,7 @@ fn the_subscriptions_of_one_session_are_bounded() {
 fn initialize_answers_the_revision_asked_for_in_the_session_shape() {
     let discovery = crate::answer::discover(
         &crate::catalogue::Catalogue::build(0, &crate::tools_config::ToolsCfg::default()),
-        &Value::new(),
+        &Value::default(),
         &crate::tests::everyone,
     );
     let answer = initialize_answer(
@@ -792,7 +800,7 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         };
         with_session_caps(&mut raised, rec.caps.as_ref().unwrap());
         assert_eq!(
-            raised["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+            raised.to_value()["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
             json!({})
         );
     }
@@ -944,32 +952,37 @@ fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declare
     let older = br#"{"v":"2025-11-25"}"#;
     assert_eq!(SessionRec::decode(older).and_then(|r| r.caps), None);
 
-    let mut call = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
+    let mut call = Raw::of(
+        &busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}}),
+    );
     with_session_caps(&mut call, &crate::raw::Raw::of(&caps));
     assert_eq!(
-        call["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+        call.to_value()["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         caps
     );
-    let mut bare =
-        busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
+    let mut bare = Raw::of(
+        &busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    );
     with_session_caps(&mut bare, &crate::raw::Raw::of(&caps));
     assert_eq!(
-        bare["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+        bare.to_value()["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         caps
     );
 
     let own = busbar_plugin_sdk::json::json!({"sampling": {}});
-    let mut declared = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+    let mut declared_val = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": {"name": "fs_read", "_meta": {}}});
-    declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES] = own.clone();
+    declared_val["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES] = own.clone();
+    let mut declared = Raw::of(&declared_val);
     with_session_caps(&mut declared, &crate::raw::Raw::of(&caps));
     assert_eq!(
-        declared["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
+        declared.to_value()["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
         own
     );
-    let mut reply = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}});
+    let mut reply =
+        Raw::of(&busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}}));
     with_session_caps(&mut reply, &crate::raw::Raw::of(&caps));
-    assert!(reply.get("params").is_none());
+    assert!(reply.to_value().get("params").is_none());
 }
 
 #[test]
@@ -1009,23 +1022,24 @@ fn an_unsubscribe_swaps_the_last_uri_into_place() {
 
 #[test]
 fn session_log_level_populates_meta_unless_already_declared() {
-    let mut call =
-        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}});
+    let mut call = Raw::of(
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}}),
+    );
     with_session_log_level(&mut call, "warning");
     assert_eq!(
-        call["params"]["_meta"][crate::codec::META_LOG_LEVEL],
+        call.to_value()["params"]["_meta"][crate::codec::META_LOG_LEVEL],
         json!("warning")
     );
 
-    let mut declared = json!({
+    let mut declared = Raw::of(&json!({
         "jsonrpc": "2.0",
         "id": 4,
         "method": "tools/call",
         "params": {"name": "fs_read", "_meta": {"io.modelcontextprotocol/logLevel": "error"}}
-    });
+    }));
     with_session_log_level(&mut declared, "debug");
     assert_eq!(
-        declared["params"]["_meta"][crate::codec::META_LOG_LEVEL],
+        declared.to_value()["params"]["_meta"][crate::codec::META_LOG_LEVEL],
         json!("error")
     );
 }
