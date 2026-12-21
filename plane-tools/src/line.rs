@@ -216,12 +216,25 @@ pub fn reply(revision: Revision, value: &Raw) -> Option<Reply> {
             }
             let id_raw = value.at("/id")?;
             let n = ask_of(&id_raw)?;
-            match crate::client::jsonrpc::read_answer(doc, &id_raw).ok()? {
-                crate::client::jsonrpc::Answer::Result(span) => Some(Reply::Answered(
+            if !crate::codec::wire_json::valid(doc) {
+                return None;
+            }
+            let (mut result, mut error) = (None, None);
+            busbar_plugin_sdk::spans::scan(doc, 0, |m| {
+                if m.is("result") {
+                    result = Some(m.value());
+                } else if m.is("error") {
+                    error = Some(m.value());
+                }
+            })?;
+            let error = error.filter(|span| span.of(doc) != b"null");
+            match (result, error) {
+                (Some(span), None) => Some(Reply::Answered(
                     n,
                     crate::codec::wire_json::raw_at(doc, span)?,
                 )),
-                crate::client::jsonrpc::Answer::Error(_) => Some(Reply::Failed(n)),
+                (None, Some(_)) => Some(Reply::Failed(n)),
+                (Some(_), Some(_)) | (None, None) => None,
             }
         }
         Some("notifications/elicitation/response") => {

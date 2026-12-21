@@ -36,7 +36,7 @@ impl crate::apps::Written for Value {
     #[cold]
     #[inline(never)]
     fn written(&self) -> std::borrow::Cow<'_, [u8]> {
-        std::borrow::Cow::Owned(crate::codec::json(self))
+        std::borrow::Cow::Owned(json::to_vec(self).unwrap_or_default())
     }
 }
 
@@ -59,14 +59,11 @@ pub(crate) fn serialize_number<S: serde::Serializer>(
 
 #[cold]
 #[inline(never)]
-pub(crate) fn deserialize_canonical<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_value_bytes<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<u8>, D::Error> {
     let value = <Value as serde::Deserialize>::deserialize(deserializer)?;
-    let bytes = json::to_vec(&value).map_err(serde::de::Error::custom)?;
-    let mut out = Vec::with_capacity(bytes.len());
-    crate::codec::wire_json::canonical(&bytes, &mut out).map_err(serde::de::Error::custom)?;
-    Ok(out)
+    json::to_vec(&value).map_err(serde::de::Error::custom)
 }
 
 /// `left` frames of zeroed 4 KiB stack bytes, one below the other, so spilled secret loads are
