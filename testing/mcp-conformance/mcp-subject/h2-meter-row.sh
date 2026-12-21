@@ -51,16 +51,28 @@ detail=""
 read -r kid bound <<<"$(h2_mint h2-oracle)"
 [ -n "$bound" ] || { h2_verdict FAIL "mint failed"; exit 1; }
 
-usage_before="$(h2_usage "$kid")"
+usage_before="$(h2_usage "$kid")" || h2_verdict FAIL "baseline usage request failed"
+req_before="$(h2_read_usage_field requests "$kid" <<<"$usage_before")" \
+  || h2_verdict FAIL "baseline usage missing valid requests count"
+spend_before="$(h2_read_usage_field spend_cents "$kid" <<<"$usage_before")" \
+  || h2_verdict FAIL "baseline usage missing valid spend_cents"
 
-read -r meter_status meter_body <<<"$(h2_call "$bound" "meter")"
+call_reply="$(h2_call "$bound" "meter")" || h2_verdict FAIL "tools/call transport failed"
+read -r meter_status meter_body <<<"$call_reply"
 [ "$meter_status" = "200" ] || { failures=$((failures+1)); detail="${detail}meter_status=${meter_status}(want 200): ${meter_body}; "; }
 
-usage_after="$(h2_usage "$kid")"
-req_before="$(h2_read_usage_field requests <<<"$usage_before")"
-req_after="$(h2_read_usage_field requests <<<"$usage_after")"
-spend_before="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("spend_cents") or 0)' <<<"$usage_before")"
-spend_after="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("spend_cents") or 0)' <<<"$usage_after")"
+usage_after="$(h2_usage "$kid")" || h2_verdict FAIL "post-call usage request failed"
+req_after="$(h2_read_usage_field requests "$kid" <<<"$usage_after")" \
+  || h2_verdict FAIL "post-call usage missing valid requests count"
+spend_after="$(h2_read_usage_field spend_cents "$kid" <<<"$usage_after")" \
+  || h2_verdict FAIL "post-call usage missing valid spend_cents"
+
+if ! h2_int_is "$req_before" -ge 0 || ! h2_int_is "$req_after" -ge 0; then
+  h2_verdict FAIL "usage requests count is not a nonnegative integer (before=${req_before}, after=${req_after})"
+fi
+if ! h2_int_is "$spend_before" -ge 0 || ! h2_int_is "$spend_after" -ge 0; then
+  h2_verdict FAIL "usage spend_cents is not a nonnegative integer (before=${spend_before}, after=${spend_after})"
+fi
 req_delta="$((req_after - req_before))"
 spend_delta="$((spend_after - spend_before))"
 

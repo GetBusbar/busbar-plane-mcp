@@ -104,7 +104,9 @@ wire_baseline() {
     "$MCP_WIRE_CANDIDATE" "$MCP_WIRE_CANDIDATE_EVIDENCE" \
     "${CONF_HEAD:-}" "${BUSBAR_PIN:-}"
 }
-if [ -z "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] || [ -n "${MCP_WIRE_ORIGINAL:-}" ]; then
+if [ -z "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] \
+  || [ -f "$here/testing/mcp-conformance/wire-baseline/original.pin.json" ] \
+  || [ -n "${MCP_WIRE_ORIGINAL:-}${MCP_WIRE_ORIGINAL_EVIDENCE:-}${MCP_WIRE_CANDIDATE:-}${MCP_WIRE_CANDIDATE_EVIDENCE:-}" ]; then
   leg wire-baseline wire_baseline
 fi
 

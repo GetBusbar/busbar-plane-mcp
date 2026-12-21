@@ -33,6 +33,75 @@ test('gate subject/plugin SHA-256 verification fails closed with --strict and ex
   assert.match(mcp, /BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-.*\[0-9a-fA-F\]\{64\}/);
 });
 
+test('gate mode arms wire-baseline when original.pin.json or any MCP_WIRE_* capture input is present', () => {
+  const mcp = read('testing/conformance/mcp.sh');
+  assert.match(mcp, /original\.pin\.json/);
+  assert.match(mcp, /MCP_WIRE_ORIGINAL:-/);
+  assert.match(mcp, /MCP_WIRE_ORIGINAL_EVIDENCE:-/);
+  assert.match(mcp, /MCP_WIRE_CANDIDATE:-/);
+  assert.match(mcp, /MCP_WIRE_CANDIDATE_EVIDENCE:-/);
+});
+
+test('h2-meter-row fails closed when baseline usage fails or omits spend_cents', () => {
+  const realLib = read('testing/mcp-conformance/mcp-subject/h2-lib.sh');
+  const extractFn = (name) => {
+    const start = realLib.indexOf(`${name}() {`);
+    assert.ok(start >= 0, `missing ${name}`);
+    const end = realLib.indexOf('\n}\n', start);
+    assert.ok(end >= 0, `unterminated ${name}`);
+    return realLib.slice(start, end + 3);
+  };
+  const readUsageFn = extractFn('h2_read_usage_field');
+  const intIsFn = extractFn('h2_int_is');
+
+  for (const [label, firstUsage] of [
+    ['http-failure', 'return 22'],
+    ['missing-spend', `printf '{"id":"k1","requests":0}\\n'`],
+  ]) {
+    const dir = mkdtempSync(path.join(tmpdir(), `h2-meter-row-${label}-`));
+    try {
+      const rig = path.join(dir, 'h2-meter-row.sh');
+      writeFileSync(rig, read('testing/mcp-conformance/mcp-subject/h2-meter-row.sh'));
+      writeFileSync(path.join(dir, 'h2-lib.sh'), `#!/usr/bin/env bash
+h2_boot() { :; }
+h2_stop() { :; }
+h2_mint() { printf 'k1 tok1\\n'; }
+h2_call() { printf '200 {}\\n'; }
+h2_meter_row_field() { printf '1\\n'; }
+h2_verdict() {
+  printf '%s\\t%s\\n' "$1" "$2"
+  [ "$1" = PASS ] && exit 0
+  exit 1
+}
+${readUsageFn}
+${intIsFn}
+h2_usage() {
+  local count_file="\${H2_WORK}/usage.calls"
+  mkdir -p "\${H2_WORK}"
+  local n=0
+  [ -f "$count_file" ] && n="$(cat "$count_file")"
+  n=$((n + 1))
+  printf '%s' "$n" > "$count_file"
+  if [ "$n" -eq 1 ]; then
+    ${firstUsage}
+  else
+    printf '{"id":"k1","requests":1,"spend_cents":1}\\n'
+  fi
+}
+`);
+      const run = spawnSync('bash', [rig], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...process.env, H2_WORK: path.join(dir, 'work') },
+      });
+      assert.notEqual(run.status, 0, `${label}: expected non-zero exit, stdout=${run.stdout}`);
+      assert.match(run.stdout, /^FAIL\t/m, `${label}: expected FAIL verdict, stdout=${run.stdout}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test('the staged tools carry the SDK reference client', () => {
   assert.match(read('testing/conformance/mcp-tools/stage.sh'), /test\/conformance\/src\/everythingClient\.ts/);
   assert.match(read('testing/conformance/mcp-tools/runtime.sh'), /export MCP_SDK_CLIENT_FIXTURE=/);
