@@ -87,7 +87,7 @@ fn endpoint_handshakes_require_lifecycle_fields_and_negotiate_an_endpoint_revisi
         } else {
             &mut missing["params"]["clientInfo"]
         };
-        target.as_object_mut().expect("object").remove(&field);
+        target.as_object_mut().expect("object").remove(field);
         assert!(matches!(
             arrive("POST", "", None, None, None, Some(&missing)),
             Arrival::Rejected(Refusal {
@@ -704,7 +704,7 @@ fn the_subscriptions_of_one_session_are_bounded() {
 fn initialize_answers_the_revision_asked_for_in_the_session_shape() {
     let discovery = crate::answer::discover(
         &crate::catalogue::Catalogue::build(0, &crate::tools_config::ToolsCfg::default()),
-        &Value::new(),
+        &Value::default(),
         &crate::tests::everyone,
     );
     let answer = initialize_answer(

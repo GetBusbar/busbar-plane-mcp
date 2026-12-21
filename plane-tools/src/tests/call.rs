@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, Value};
+crate::use_json_traits!(JsonContainerTrait, JsonValueTrait);
 
 use super::*;
 use crate::ask::tests::Plain;
@@ -1876,7 +1877,7 @@ fn initial_upstream_input_responses_remain_untrusted_data() {
 
 #[test]
 fn initial_upstream_input_responses_refuse_malformed_maps_and_nested_destinations() {
-    for malformed in [Value::new(), json!(13), json!([]), json!("answers")] {
+    for malformed in [Value::default(), json!(13), json!([]), json!("answers")] {
         let supplied =
             json!({"name":"fs_read_file","arguments":{},"inputResponses":malformed,"_meta":{}});
         let (refusal, _) = refused(admit_call(

@@ -173,7 +173,7 @@ fn offending_strings_are_bounded_in_diagnostics() {
 fn repeated_destinations_use_one_host_verdict_per_walk() {
     let mut calls = 0;
     let args = json!(["https://example.com/a", "https://example.com/b"]);
-    let scan = guard(&Value::new(), &args, |_| {
+    let scan = guard(&Value::default(), &args, |_| {
         calls += 1;
         Some(DEST_ALLOWED)
     })

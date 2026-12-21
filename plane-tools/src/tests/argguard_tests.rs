@@ -1860,12 +1860,12 @@ fn schema_scope_index_shares_inherited_bases_and_bounds_expanded_identifiers() {
 fn property_key_bytes_count_toward_pattern_cross_product_work() {
     let mut patterns = busbar_plugin_sdk::json::Map::new();
     for i in 0..100 {
-        patterns.insert(&format!("^p{i}"), json!({}));
+        patterns.insert(format!("^p{i}"), json!({}));
     }
     let schema = json!({"patternProperties": patterns});
     assert!(guard(&schema, &json!({"plain": 1}), public()).is_ok());
     let mut args = busbar_plugin_sdk::json::Map::new();
-    args.insert(&"x".repeat(10_000), json!(1));
+    args.insert("x".repeat(10_000), json!(1));
     let error = guard(&schema, &Value::from(args), public()).unwrap_err();
     assert_eq!(error.why, ArgWhy::WorkExceeded);
 }

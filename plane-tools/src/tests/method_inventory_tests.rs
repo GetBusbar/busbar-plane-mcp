@@ -4,7 +4,7 @@
 //! Verifies client-issued and server-originated MCP methods against `tests/data/method-inventory.json`.
 
 use crate::client::peer::{classify, ServerMessage};
-use busbar_plugin_sdk::json::{JsonContainerTrait as _, JsonValueTrait as _};
+crate::use_json_traits!(JsonContainerTrait, JsonValueTrait);
 
 fn inventory() -> String {
     include_str!("../../tests/data/method-inventory.json").to_string()

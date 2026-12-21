@@ -54,7 +54,10 @@ impl Seal for Plain {
 fn round(entries: &[(&str, &str)]) -> AskRoundCfg {
     let mut map = busbar_plugin_sdk::json::Map::new();
     for (k, m) in entries {
-        map.insert(k, json!({ "method": m, "params": { "message": "sure?" } }));
+        map.insert(
+            String::from(*k),
+            json!({ "method": m, "params": { "message": "sure?" } }),
+        );
     }
     busbar_plugin_sdk::json::from_value(&Value::from(map)).expect("the operator's round reads")
 }

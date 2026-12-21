@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_plugin_sdk::json::JsonContainerTrait as _;
+crate::use_json_traits!(JsonContainerTrait);
 use busbar_plugin_sdk::json::{json, Value};
 
 use super::*;

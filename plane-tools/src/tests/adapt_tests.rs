@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{json, Value};
+crate::use_json_traits!(JsonContainerTrait, JsonValueTrait);
 
 fn classify_post(body: &Value, session: Option<&str>, at: Option<&str>) -> PostKind {
     super::classify_post(&crate::codec::json(body), session, at)
@@ -203,7 +204,7 @@ fn red_initialize_declares_no_stateless_only_capability() {
     let caps = r["capabilities"].as_object().unwrap();
     let keys: Vec<&str> = caps
         .iter()
-        .map(|(k, _)| k)
+        .map(|(k, _)| AsRef::<str>::as_ref(k))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();

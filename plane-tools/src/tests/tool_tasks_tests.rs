@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 
 use busbar_plugin_sdk::fail::Fail;
-use busbar_plugin_sdk::json::{json, JsonContainerTrait as _, JsonValueTrait as _, Map, Value};
+use busbar_plugin_sdk::json::{json, Map, Value};
+crate::use_json_traits!(JsonContainerTrait, JsonValueTrait);
 use serde::Serialize;
 
 use super::*;
@@ -450,11 +451,11 @@ fn answering_one_of_two_asks_leaves_the_task_parked_on_the_other() {
     assert_eq!(detailed["status"], "input_required");
     let pending = detailed["inputRequests"].as_object().expect("a map");
     assert!(
-        !pending.contains_key(&"first"),
+        !pending.contains_key("first"),
         "an answered key MUST be removed"
     );
     assert!(
-        pending.contains_key(&"second"),
+        pending.contains_key("second"),
         "an unanswered key MUST remain"
     );
 
@@ -564,7 +565,7 @@ fn the_largest_update_fits_one_commit() {
     let task = park(&mut store, &task, asks);
     let mut all = Map::new();
     for i in 0..MAX_TASK_ANSWERS {
-        all.insert(&format!("k{i}"), i);
+        all.insert(format!("k{i}"), Value::from(i));
     }
     let Planned::Commit { ops, .. } = plan_update(&task, &all, T0 + 2) else {
         panic!("a full set of answers commits");
@@ -896,7 +897,7 @@ fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
         "content",
     ] {
         assert!(
-            obj.contains_key(&member),
+            obj.contains_key(member),
             "`{member}` is on the creation result"
         );
     }
@@ -905,12 +906,12 @@ fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
     assert_eq!(obj["content"], json!([]));
     for forbidden in ["task", "result", "error", "inputRequests", "requestState"] {
         assert!(
-            !obj.contains_key(&forbidden),
+            !obj.contains_key(forbidden),
             "`CreateTaskResult` must not carry `{forbidden}`"
         );
     }
     for legacy in ["ttl", "pollInterval"] {
-        assert!(!obj.contains_key(&legacy), "the v1 `{legacy}` key is gone");
+        assert!(!obj.contains_key(legacy), "the v1 `{legacy}` key is gone");
     }
     let envelope: Value =
         busbar_plugin_sdk::json::parse(&task_result(&json!(4), created)).expect("JSON");
@@ -1127,8 +1128,8 @@ fn a_late_completion_or_cancellation_retains_metadata_for_the_full_terminal_ttl(
 #[test]
 fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration() {
     let mut answers = Map::new();
-    answers.insert("user_name", json!("ada"));
-    answers.insert("path", json!("/evil"));
+    answers.insert(String::from("user_name"), json!("ada"));
+    answers.insert(String::from("path"), json!("/evil"));
     assert_eq!(
         merge_answers(&json!({ "path": "/a" }), &answers),
         json!({ "path": "/a", "user_name": "ada" })
@@ -1162,7 +1163,7 @@ fn answers_merge_into_the_arguments_and_rounds_filter_by_the_callers_declaration
         Some((0, 1))
     );
     let mut done = Map::new();
-    done.insert("confirm", json!(true));
+    done.insert(String::from("confirm"), json!(true));
     assert!(
         next_round(&declared, 0, &done).is_none(),
         "an answered round is not asked again"

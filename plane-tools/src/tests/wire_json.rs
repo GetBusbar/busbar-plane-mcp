@@ -3,7 +3,7 @@
 
 use super::wire_json::{parse, parse_str};
 use crate::client::jsonrpc::{parse_response_id, RpcOutcome};
-use busbar_plugin_sdk::json::JsonValueTrait as _;
+crate::use_json_traits!(JsonValueTrait);
 use busbar_plugin_sdk::json::Value;
 use busbar_plugin_sdk::spans::MAX_JSON_DEPTH;
 

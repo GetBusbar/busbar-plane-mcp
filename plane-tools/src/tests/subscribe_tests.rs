@@ -5,7 +5,7 @@
 //! see changed, the permission re-asked on every frame, a keepalive when quiet, and its bound.
 
 use busbar_plugin_sdk::json::{json, Value};
-use busbar_plugin_sdk::json::{JsonValueMutTrait as _, JsonValueTrait as _};
+crate::use_json_traits!(JsonValueMutTrait, JsonValueTrait);
 
 use super::*;
 use crate::subscribe::Stepped;

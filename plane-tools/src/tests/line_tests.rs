@@ -221,7 +221,7 @@ fn an_upstream_ask_without_params_remains_without_params() {
     )
     .unwrap();
     let request: Value = busbar_plugin_sdk::json::parse(&live.issue(2).unwrap()).unwrap();
-    assert_eq!(request.get("params"), Some(&Value::new()));
+    assert_eq!(request.get("params"), Some(&Value::default()));
 }
 
 #[test]

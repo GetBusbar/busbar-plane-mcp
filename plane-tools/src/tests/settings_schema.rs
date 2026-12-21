@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_plugin_sdk::json::{self, json, JsonValueTrait as _, Value};
+use busbar_plugin_sdk::json::{self, json, Value};
+crate::use_json_traits!(JsonValueTrait);
 
 /// `jsonschema` requires `serde_json::Value`, bridged via `json::parse_foreign`.
 fn schema_at(reference: &str) -> jsonschema::Validator {
