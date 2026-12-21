@@ -1,8 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! SEP-2663 task state machine, wire shapes, and caller-scoped record layout under `task/<id>`.
-//! Transitions use `PRED_EQUALS` on state bytes so concurrent cancels and late results cannot race.
+//! SEP-2663, THE TASKS EXTENSION, as the plane keeps it on core's records, pure: the task's state, its two
+//! wire shapes, the lifecycle transitions as record operations, and how a task is read back from the records
+//! under its key. The flow that runs a task is `task_flow`.
+//!
+//! A `tools/call` on a tool whose operator declared `task_support`, from a caller that declared the
+//! extension, is answered with a `CreateTaskResult`; the caller polls `tasks/get` until the task is terminal,
+//! the result INLINED. `tasks/update` delivers input; `tasks/cancel` stops it. There is no `tasks/result`
+//! and no `tasks/list` (the v2 wire removed both).
+//!
+//! A tool that RAN and reported a failure is `completed` with `result.isError: true`; `failed` is a
+//! PROTOCOL-level error, inlining `error` and never `result`.
+//!
+//! THE TASK RECORD IS THE ONLY CROSS-REPLICA TRUTH (IF 8.6 mapping row, 16.159). Every key is in the
+//! caller's scope, under `task/<id>`:
+//!
+//! | key | value |
+//! |-----|-------|
+//! | `task/<id>` | [`State`]: status, generation, last update, result chunk count: exact, so a `PRED_EQUALS` on it is |
+//! | `task/<id>/meta` | [`Meta`]: created-at and the digest of the call it runs, retained with terminal state |
+//! | `task/<id>/v2/<nonce>/lease` | exact working state, renewed under the state and lease predicates |
+//! | `task/<id>/v2/<nonce>/<gen>/run` | per-incarnation, one-time run claim |
+//! | `task/<id>/v2/<nonce>/<gen>/park/<n>` | exact chunks of the current versioned park |
+//! | `task/<id>/v2/<nonce>/<gen>/{owner,relay}` | tagged cumulative operator and current member answers |
+//! | `task/<id>/layout` | the terminal result layout marker |
+//! | `task/<id>/r/!<n>` | the terminal value, in chunks committed with the state |
+//!
+//! Every verb and the runner move the state by a `COMMIT` predicated on the state bytes it read, so a
+//! cancel committed first always wins and a late result never overwrites it.
 
 mod active;
 pub(crate) use active::{ActiveV2, ParkBundle, ParkRead, Progress, RelayPermit, HEARTBEAT_CHECK};
@@ -24,52 +50,75 @@ use crate::checks::{elements, member, text_member};
 use crate::raw::Raw;
 use crate::tools_config::{AskRoundCfg, TaskSupport};
 
+/// How long a terminal task's records stand, and the `ttlMs` its wire shape states.
 pub const TASK_TTL_MS: u64 = 300_000;
+
+/// The poll cadence busbar suggests. Advisory: a client that polls faster is not refused.
 pub const TASK_POLL_INTERVAL_MS: u64 = 250;
 
-/// Abandonment TTL for untouched active tasks.
+/// How long an ACTIVE task's state stands untouched: past it the record expires, which is the abandonment
+/// ceiling (a parked task waiting on a human legitimately sits for hours, not for days).
 pub const ACTIVE_TASK_ABANDON_MS: u64 = 86_400_000;
 
-/// Distinct answer ceiling leaving headroom within `commit::MAX_OPS` (64).
+/// THE CEILING ON DISTINCT ANSWER KEYS one task retains: `tasks/update` delivers `inputResponses` under keys
+/// of the caller's own choosing, so without a ceiling a parked task could grow without bound. The answers of
+/// one update are written by one commit (`commit::MAX_OPS` is 64), so the ceiling leaves room for its
+/// predicates, state, claim and lease.
 pub const MAX_TASK_ANSWERS: usize = 48;
 
-/// JSON-RPC internal error code (`-32603`) for protocol-level task failures.
+/// The JSON-RPC code a `failed` task inlines: `-32603` (internal error), because what is reported is that
+/// busbar could not carry the dispatch to an answer, and the caller has no parameter to correct.
 pub const TASK_PROTOCOL_ERROR_CODE: i64 = -32603;
 
-/// Outlives active abandonment plus terminal retention to prevent duplicate execution.
+/// How long a continuation's one-time run claim stands: past any live task's abandonment and its retention
+/// after, so a task cannot be run twice while it can still be found.
 const RUN_CLAIM_TTL_MS: u64 = ACTIVE_TASK_ABANDON_MS + TASK_TTL_MS;
 
+/// How long the state a task's relayed ask is answered under stands, in seconds: as long as the task may
+/// stay parked on its caller, a human's answer included.
 pub const TASK_RELAY_TTL_SECS: u64 = ACTIVE_TASK_ABANDON_MS / 1000;
+
+/// The bytes one answer record keeps (and one chunk of the test model's unversioned records).
 pub const RESULT_CHUNK_BYTES: usize = 480;
+
+/// The most chunks one value is written in: a task whose result is longer settles `failed`, in words
+/// ([`kept_bytes`]), never held only in hand.
 pub const MAX_RESULT_CHUNKS: usize = 480;
 
 /// Terminal chunks share one COMMIT with the terminal state and fit its operation limit.
 const TERMINAL_CHUNK_BYTES: usize = 4_096;
 const TERMINAL_LAYOUT_MARKER: &[u8] = b"r1";
 
-/// Lease expiry for abandoned-runner detection; renewed every third of this interval.
+/// How long a runner may go unheard from before another reader takes its task as left behind (the process
+/// running it gone): beyond its member's own timeout. Re-stored every third of it.
 pub const RUN_LEASE_MS: u64 = 300_000;
 
-/// Polling interval for cross-replica cancel detection.
+/// How often a runner reads its task's record: a cancel from any replica stops it within one of these.
 pub const RUNNER_TICK_NS: u64 = 1_000_000_000;
 
+/// The most bytes a task keeps in the records, its result or one park document.
 #[must_use]
 pub const fn kept_bytes() -> usize {
     RESULT_CHUNK_BYTES * MAX_RESULT_CHUNKS
 }
 
+/// A task's lifecycle state, as the wire spells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
+    /// Running.
     Working,
+    /// Parked on input busbar asked its caller for. `tasks/update` is what un-parks it.
     InputRequired,
-    /// Tool executed (tool-level errors use `result.isError: true`).
+    /// The tool RAN. Whether it reported success or an error of its own is in `result.isError`.
     Completed,
-    /// Protocol-level failure carrying `error`, never `result`.
+    /// A PROTOCOL-level failure. Carries `error`, never `result`.
     Failed,
+    /// Cancelled by `tasks/cancel` (or abandoned, or its runner was cut).
     Cancelled,
 }
 
 impl Status {
+    /// The wire token.
     #[must_use]
     pub fn token(self) -> &'static str {
         match self {
@@ -81,6 +130,7 @@ impl Status {
         }
     }
 
+    /// The status a token names.
     #[must_use]
     fn of_token(token: &str) -> Option<Self> {
         [
@@ -94,18 +144,26 @@ impl Status {
         .find(|s| s.token() == token)
     }
 
+    /// Terminal states are the three a task never leaves. `tasks/cancel` on one of them is an idempotent
+    /// no-op rather than an error.
     #[must_use]
     pub fn is_terminal(self) -> bool {
         matches!(self, Status::Completed | Status::Failed | Status::Cancelled)
     }
 }
 
+/// `task/<id>`: the whole of what a `PRED_EQUALS` compares, so it is small and exact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
+    /// Where the task is.
     pub status: Status,
+    /// The run generation: starts at 1, and a `tasks/update` that resumes the task makes it the next.
     pub gen: u64,
+    /// When it last moved (Unix ms).
     pub at_ms: u64,
+    /// How many result chunks a terminal state is read back from.
     pub chunks: u32,
+    /// Versioned active record. Terminal records use the four-field grammar.
     pub(crate) active: Option<ActiveV2>,
 }
 
@@ -136,6 +194,7 @@ impl fmt::Display for State {
 }
 
 impl State {
+    /// A working state at `gen`, moved at `at_ms`.
     #[must_use]
     pub fn working(gen: u64, at_ms: u64) -> Self {
         State {
@@ -147,6 +206,7 @@ impl State {
         }
     }
 
+    /// The same generation in `status`, moved at `at_ms`.
     #[must_use]
     pub fn moved(self, status: Status, at_ms: u64) -> Self {
         State {
@@ -161,13 +221,17 @@ impl State {
         }
     }
 
+    /// The record's bytes ([`State`]'s `Display`): `<status>.<gen>.<at>.<chunks>`; what a session keeps of the
+    /// state it last wrote.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        // Writing into a `Vec` cannot fail.
         let _ = std::io::Write::write_fmt(&mut out, format_args!("{self}"));
         out
     }
 
+    /// A state read back; `None` for bytes that are not one.
     #[must_use]
     pub fn read(bytes: &[u8]) -> Option<Self> {
         if bytes.starts_with(b"v2.") {
@@ -184,6 +248,8 @@ impl State {
         parts.next().is_none().then_some(state)
     }
 
+    /// The record's time to live in seconds: a terminal task is kept for its retention, an active one until
+    /// it is abandoned.
     #[must_use]
     pub fn ttl_s(&self) -> u64 {
         if self.status.is_terminal() {
@@ -194,13 +260,17 @@ impl State {
     }
 }
 
+/// `task/<id>/meta`: what never changes after the create.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meta {
+    /// When the task was created (Unix ms).
     pub created_ms: u64,
+    /// The digest of the call it runs ([`run_digest`]).
     pub digest: RunDigest,
 }
 
-/// Inline 64-byte hex digest storage to avoid heap allocations.
+/// The digest a task's meta names, held inline: at most 64 bytes of text (a run digest is 64 hex digits),
+/// so minting one or reading a meta back never allocates.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RunDigest {
     bytes: [u8; 64],
@@ -217,6 +287,7 @@ impl Default for RunDigest {
 }
 
 impl RunDigest {
+    /// `text`, when it fits.
     #[must_use]
     pub fn new(text: &str) -> Option<Self> {
         let mut bytes = [0u8; 64];
@@ -229,6 +300,7 @@ impl RunDigest {
         })
     }
 
+    /// A SHA-256 in lowercase hex.
     fn of_sha256(digest: &[u8; 32]) -> Self {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut bytes = [0u8; 64];
@@ -239,6 +311,7 @@ impl RunDigest {
         Self { bytes, len: 64 }
     }
 
+    /// The digest's text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         let bytes = self.bytes.get(..usize::from(self.len)).unwrap_or_default();
@@ -265,13 +338,16 @@ impl fmt::Display for Meta {
 }
 
 impl Meta {
+    /// The record's bytes ([`Meta`]'s `Display`): `m1|<created>|<digest>`.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        // Writing into a `Vec` cannot fail.
         let _ = std::io::Write::write_fmt(&mut out, format_args!("{self}"));
         out
     }
 
+    /// A meta read back; `None` for bytes that are not one.
     #[must_use]
     pub fn read(bytes: &[u8]) -> Option<Self> {
         let mut parts = std::str::from_utf8(bytes).ok()?.split('|');
@@ -286,29 +362,36 @@ impl Meta {
     }
 }
 
+/// THE DIGEST of the call a task runs (the published name, the arguments as admitted and the caller's
+/// `_meta`), written in the task's meta by the creating call.
 #[must_use]
 pub fn run_digest(params: &Raw) -> RunDigest {
     RunDigest::of_sha256(&crate::digest::sha256(params.as_bytes()))
 }
 
+/// The key of task `id`'s state and the prefix every record of the task is keyed under, as a `String`
+/// (what a test's store holds); the plane hands the key over as format arguments.
 #[cfg(test)]
 #[must_use]
 pub fn prefix(id: &str) -> String {
     format!("task/{id}")
 }
 
+/// The key of task `id`'s lease.
 #[cfg(test)]
 #[must_use]
 pub fn lease_key(id: &str) -> String {
     format!("task/{id}/lease")
 }
 
+/// The key of the run claim of generation `gen` of task `id`.
 #[cfg(test)]
 #[must_use]
 pub fn run_key(id: &str, gen: u64) -> String {
     format!("task/{id}/run/{gen}")
 }
 
+/// The key of chunk `n` of the park document of generation `gen`.
 #[cfg(test)]
 struct ParkKey<'a>(&'a str, u64, u32);
 
@@ -319,6 +402,8 @@ impl fmt::Display for ParkKey<'_> {
     }
 }
 
+/// The key one answer to `key` is kept under: `relay` answers belong to the task's upstream's ask, the others
+/// to its own.
 #[cfg(test)]
 struct AnswerKey<'a> {
     id: &'a str,
@@ -340,30 +425,36 @@ impl fmt::Display for AnswerKey<'_> {
     }
 }
 
+/// [`ChunkKey`] as a `String`.
 #[cfg(test)]
 #[must_use]
 fn chunk_key(id: &str, n: u32) -> String {
     format!("task/{id}/r/{n:04}")
 }
 
+/// [`ParkKey`] as a `String`.
 #[cfg(test)]
 #[must_use]
 fn park_key(id: &str, gen: u64, n: u32) -> String {
     format!("{}", ParkKey(id, gen, n))
 }
 
+/// [`AnswerKey`] as a `String`.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn answer_key(id: &str, relay: bool, key: &str) -> String {
     crate::cold::owned!("{}", AnswerKey { id, relay, key })
 }
 
+/// The record one answer is kept in: `[key, value]`, written by the facade.
 #[cfg(test)]
 #[must_use]
 fn answer_record(key: &str, value: &impl serde::Serialize) -> Vec<u8> {
     json::to_vec(&(key, value)).unwrap_or_default()
 }
 
+/// The key of task `id` (`task/<id>`), the prefix every record of the task is keyed under, written into the
+/// call's buffer `buf`.
 pub(crate) fn key_prefix<'b>(buf: &'b mut Vec<u8>, id: &str) -> &'b str {
     buf.clear();
     buf.extend_from_slice(b"task/");
@@ -371,13 +462,21 @@ pub(crate) fn key_prefix<'b>(buf: &'b mut Vec<u8>, id: &str) -> &'b str {
     std::str::from_utf8(buf).unwrap_or_default()
 }
 
+/// Whether `key` is the key of task `id` (`task/<id>`).
 pub(crate) fn is_prefix(key: &[u8], id: &str) -> bool {
     key.strip_prefix(b"task/".as_slice()) == Some(id.as_bytes())
 }
 
+/// One record: key and value.
 #[cfg(test)]
 pub type Records = Vec<(String, Vec<u8>)>;
 
+/// `value` as the bytes a task keeps it in (cut into records of [`RESULT_CHUNK_BYTES`] by the store
+/// calls); `Err` its length in bytes when it would take more than [`MAX_RESULT_CHUNKS`] records.
+///
+/// # Errors
+///
+/// The value's length, when the records do not keep it.
 #[cfg(test)]
 pub fn document(value: &impl Serialize) -> Result<Vec<u8>, usize> {
     let bytes = json::to_vec(value).unwrap_or_default();
@@ -387,6 +486,11 @@ pub fn document(value: &impl Serialize) -> Result<Vec<u8>, usize> {
     Ok(bytes)
 }
 
+/// `value`'s bytes cut into records of at most [`RESULT_CHUNK_BYTES`], keyed `key(n)`.
+///
+/// # Errors
+///
+/// The value's length, when the records do not keep it.
 #[cfg(test)]
 pub fn chunked(key: impl Fn(u32) -> String, value: &impl Serialize) -> Result<Records, usize> {
     let bytes = document(value)?;
@@ -397,11 +501,17 @@ pub fn chunked(key: impl Fn(u32) -> String, value: &impl Serialize) -> Result<Re
         .collect())
 }
 
+/// THE RESULT IN CHUNKS: the terminal value (`{"result": ...}` or `{"error": ...}`) cut into records.
+///
+/// # Errors
+///
+/// The value's length, when the records do not keep it.
 #[cfg(test)]
 pub fn result_chunks(id: &str, terminal: &impl Serialize) -> Result<Records, usize> {
     chunked(|n| chunk_key(id, n), terminal)
 }
 
+/// The chunks' bytes as one buffer: the one chunk itself, or the chunks joined.
 #[cfg(test)]
 fn joined<'a>(mut chunks: impl Iterator<Item = &'a [u8]>) -> std::borrow::Cow<'a, [u8]> {
     let Some(first) = chunks.next() else {
@@ -418,11 +528,14 @@ fn joined<'a>(mut chunks: impl Iterator<Item = &'a [u8]>) -> std::borrow::Cow<'a
     std::borrow::Cow::Owned(all)
 }
 
+/// The chunk layout selected by the terminal record's marker. Only the atomic layout is read: the
+/// pre-release unmarked chunks were never in a released store (1.5.5 had no MCP plane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TerminalLayout {
     Atomic,
 }
 
+/// The lookup prefix of a task's atomic terminal chunks (`task/<id>/r/!`), written where it is used.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LookupPrefix<'a>(&'a str);
 
@@ -433,6 +546,7 @@ impl fmt::Display for LookupPrefix<'_> {
 }
 
 impl LookupPrefix<'_> {
+    /// What follows the prefix in `key`; `None` when `key` is not under it.
     pub(crate) fn suffix_of<'k>(&self, key: &'k [u8]) -> Option<&'k [u8]> {
         key.strip_prefix(b"task/")?
             .strip_prefix(self.0.as_bytes())?
@@ -442,7 +556,8 @@ impl LookupPrefix<'_> {
 
 impl TerminalLayout {
     pub(crate) fn from_records(state: &[u8], marker: Option<&[u8]>) -> Option<Self> {
-        // Signed chunk count and layout marker are published atomically in one commit.
+        // The signed count and the marker are published by one commit; either alone is a
+        // partial read or a record this build does not read.
         let atomic = state.rsplit(|&byte| byte == b'.').next()?.starts_with(b"+");
         match (atomic, marker) {
             (true, Some(bytes)) if bytes == TERMINAL_LAYOUT_MARKER => Some(Self::Atomic),
@@ -467,6 +582,7 @@ impl TerminalLayout {
         (1..=max).contains(&state.chunks).then_some(state.chunks)
     }
 
+    /// Read exactly the committed indices in the selected layout.
     pub(crate) fn document<'a>(
         self,
         id: &str,
@@ -521,6 +637,8 @@ impl TerminalLayout {
     }
 }
 
+/// The first JSON document the chunks' bytes hold (an earlier, longer value's chunks past it are not read),
+/// as the facade writes it; `None` when they hold none.
 #[must_use]
 #[cfg(test)]
 pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> {
@@ -528,12 +646,15 @@ pub fn read_document<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Option<Raw> 
     let end = busbar_plugin_sdk::spans::value_end(&bytes, 0)?;
     json::parse::<Raw>(bytes.get(..end)?).ok()
 }
-
+/// What an upstream's ask a task is parked on keeps: busbar's sealed state the retry presents. The keys
+/// the upstream asked are the park's request keys, in its order: written from them, never kept twice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relay {
+    /// Busbar's sealed state the retry presents.
     pub state: String,
 }
 
+/// The admitted registration and upstream tool, and the contract under which the caller answered.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct OperatorBinding {
     contract_digest: String,
@@ -634,22 +755,32 @@ impl OperatorInputs {
     }
 }
 
+/// THE PARK DOCUMENT: why a task is `input_required`, and the call its resume runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Park {
+    /// The asks of the round, in the operator's (or the upstream's) own order, as `inputRequests` carries
+    /// them.
     pub requests: Requests,
+    /// Set when the asks are the upstream's, relayed.
     pub relay: Option<Relay>,
+    /// The round of the task's own asks it is parked on (0 for a relayed park).
     pub round: usize,
+    /// The call the resume runs, as written.
     pub params: Raw,
+    /// The digest of the arguments as the caller sent them, which a relayed state is bound to.
     pub digest: String,
+    /// The original admitted contract carried through both operator parks and subsequent relays.
     pub(crate) operator: Option<Arc<OperatorBinding>>,
     pub(crate) inputs: Option<OperatorInputs>,
 }
 
-/// Compact `[[key, ask], ...]` JSON array iterated in place without allocating entries.
+/// A park's asks as one document, `[[key, ask], ...]`, written exactly as the park document carries them:
+/// the bytes are kept once and every pair is read from them in place.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Requests(Raw);
 
 impl Requests {
+    /// The asks `pairs`, in order, written as the park document carries them.
     fn of<K: Serialize, V: Serialize>(pairs: impl Iterator<Item = (K, V)> + Clone) -> Option<Self> {
         struct Pairs<I>(I);
         impl<K: Serialize, V: Serialize, I: Iterator<Item = (K, V)> + Clone> Serialize for Pairs<I> {
@@ -662,6 +793,7 @@ impl Requests {
             .map(Self)
     }
 
+    /// Each ask, in order: its key and its value as written.
     #[must_use]
     pub fn iter(&self) -> RequestPairs<'_> {
         RequestPairs {
@@ -670,11 +802,13 @@ impl Requests {
         }
     }
 
+    /// How many asks there are.
     #[must_use]
     pub fn len(&self) -> usize {
         self.iter().count()
     }
 
+    /// Whether there are none.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.iter().next().is_none()
@@ -687,6 +821,8 @@ impl Serialize for Requests {
     }
 }
 
+/// The pairs of a [`Requests`] document, read in place: the document is compact (it is only ever
+/// written by [`Requests::of`]), so one pair follows another after one comma.
 #[derive(Clone)]
 pub struct RequestPairs<'a> {
     doc: &'a [u8],
@@ -718,6 +854,7 @@ impl<'a> Iterator for RequestPairs<'a> {
 }
 
 impl Park {
+    /// A park on a round of the task's own asks.
     #[must_use]
     pub(crate) fn asks(
         round: usize,
@@ -725,7 +862,9 @@ impl Park {
         params: Raw,
         operator: Arc<OperatorBinding>,
     ) -> Self {
+        // Each ask written once, straight into the park's one requests document.
         let requests = Requests::of(asks.iter().map(|ask| {
+            // The operator's params, as the ask holds them: read in the order they are written.
             let params: Raw = json::parse(ask.params().as_bytes()).unwrap_or_default();
             (
                 ask.key(),
@@ -747,6 +886,8 @@ impl Park {
         }
     }
 
+    /// A park on the upstream's ask, relayed: its `inputRequests` verbatim and in its order, under busbar's
+    /// sealed `state`; the retry runs `params`.
     #[must_use]
     pub(crate) fn relayed(
         result: &Raw,
@@ -756,6 +897,7 @@ impl Park {
         operator: Option<Arc<OperatorBinding>>,
     ) -> Self {
         let bytes = member(result.as_bytes(), "inputRequests").unwrap_or_default();
+        // The upstream's asks written once, verbatim and in its order, into the park's requests document.
         let members = busbar_plugin_sdk::spans::members(bytes, 0);
         let requests = Requests::of(members.iter().flat_map(|object| {
             object.members.iter().filter_map(|m| {
@@ -830,6 +972,7 @@ impl Park {
         Some(inputs)
     }
 
+    /// The document, as it is written.
     fn doc(&self) -> ParkDoc<'_> {
         ParkDoc {
             digest: &self.digest,
@@ -847,6 +990,11 @@ impl Park {
         }
     }
 
+    /// The legacy park document bytes.
+    ///
+    /// # Errors
+    ///
+    /// The document's length, when the records do not keep it.
     #[cfg(test)]
     pub fn kept(&self) -> Result<Vec<u8>, usize> {
         document(&self.doc())
@@ -956,13 +1104,19 @@ impl Park {
         })
     }
 
+    /// The records the document is written in, for the park at generation `gen` of task `id`.
+    ///
+    /// # Errors
+    ///
+    /// The document's length, when the records do not keep it.
     #[cfg(test)]
     pub fn records(&self, id: &str, gen: u64) -> Result<Records, usize> {
         chunked(|n| park_key(id, gen, n), &self.doc())
     }
 }
 
-/// Rejects duplicate keys so canonicalization cannot silently select a different name or method.
+/// A duplicate in the saved call or request must not select a different name or method when
+/// the JSON facade canonicalizes the value for continuation.
 fn unique_object_members(bytes: &[u8]) -> bool {
     let Some(object) = busbar_plugin_sdk::spans::members(bytes, 0) else {
         return false;
@@ -974,16 +1128,18 @@ fn unique_object_members(bytes: &[u8]) -> bool {
         .all(|field| names.insert(field.key.as_str()))
 }
 
+/// One ask of a park, as its document keeps it. Members in byte order.
 #[derive(Serialize)]
 struct AskRequest<'a> {
     method: &'a str,
     params: Raw,
 }
 
+/// The park document as it is written. Members in byte order.
 #[derive(Serialize)]
 struct ParkDoc<'a> {
     digest: &'a str,
-    // Nested under `operator_v1` so legacy readers requiring top-level `params` reject bound parks.
+    // Old readers require top-level params. Nest them so they cannot resume a bound park.
     #[serde(skip_serializing_if = "Option::is_none")]
     operator_v1: Option<OperatorParkDoc<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -999,12 +1155,14 @@ struct OperatorParkDoc<'a> {
     params: &'a Raw,
 }
 
+/// The relay member of a park document. Members in byte order.
 #[derive(Serialize)]
 struct RelayDoc<'a> {
     keys: Keys<RequestPairs<'a>>,
     state: &'a str,
 }
 
+/// Members under their keys, written as one object in the order given (the callers give byte order).
 struct Members<I>(I);
 
 impl<K: AsRef<str>, V: Serialize, I: Iterator<Item = (K, V)> + Clone> Serialize for Members<I> {
@@ -1017,6 +1175,7 @@ impl<K: AsRef<str>, V: Serialize, I: Iterator<Item = (K, V)> + Clone> Serialize 
     }
 }
 
+/// A relayed park's keys: its requests' keys, written as an array in their order.
 struct Keys<I>(I);
 
 impl<'a, I: Iterator<Item = (std::borrow::Cow<'a, str>, &'a [u8])> + Clone> Serialize for Keys<I> {
@@ -1025,10 +1184,12 @@ impl<'a, I: Iterator<Item = (std::borrow::Cow<'a, str>, &'a [u8])> + Clone> Seri
     }
 }
 
+/// The `method` an ask names, as written.
 fn ask_method(ask: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
     crate::codec::wire_json::text(ask, crate::codec::wire_json::at(ask, "/method")?)
 }
 
+/// What a read of task `id`'s records found, before it is judged.
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct Rows<'a> {
@@ -1042,6 +1203,7 @@ pub struct Rows<'a> {
 
 #[cfg(test)]
 impl<'a> Rows<'a> {
+    /// The records one prefix `LOOKUP` of `task/<id>` answered, `(key, value)` each; the rows borrow them.
     #[must_use]
     pub fn read(id: &str, hits: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Self {
         let mut rows = Rows::default();
@@ -1087,6 +1249,7 @@ impl<'a> Rows<'a> {
         rows
     }
 
+    /// The task, if the records hold one.
     #[must_use]
     pub fn task(self, id: &str) -> Option<Task> {
         let state_raw = self.state_raw?;
@@ -1126,7 +1289,8 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// Inline 64-byte task ID to avoid heap allocations.
+/// A task's id, held inline: at most 64 bytes of `[A-Za-z0-9_-]` ([`crate::task_flow::well_formed`]), so taking or
+/// copying one is never a heap allocation (read once from the request, or minted).
 #[derive(Clone, Copy)]
 pub struct TaskId {
     bytes: [u8; 64],
@@ -1134,6 +1298,7 @@ pub struct TaskId {
 }
 
 impl TaskId {
+    /// `id`, when it is well formed.
     #[must_use]
     pub fn new(id: &str) -> Option<Self> {
         if !crate::task_flow::well_formed(id) {
@@ -1147,6 +1312,7 @@ impl TaskId {
         })
     }
 
+    /// The id.
     #[must_use]
     pub fn as_str(&self) -> &str {
         let bytes = self.bytes.get(..usize::from(self.len)).unwrap_or_default();
@@ -1186,23 +1352,35 @@ impl Serialize for TaskId {
     }
 }
 
+/// ONE MCP TASK, as its records read back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
+    /// The `taskId`.
     pub id: TaskId,
+    /// Where it is.
     pub state: State,
+    /// The exact bytes of its state record.
     pub raw: Vec<u8>,
+    /// What never changed.
     pub meta: Meta,
+    /// The validated metadata bytes, copied unchanged when the terminal record is retained.
     meta_raw: Vec<u8>,
     leased: bool,
     bundle: Option<ParkBundle>,
+    /// The terminal value, `{"result": ...}` or `{"error": ...}`; `None` for a task with neither.
     terminal: Option<Raw>,
+    /// What it is parked on, when it is `input_required`.
     pub park: Option<Park>,
+    /// The answers to its own asks, by key.
     own: BTreeMap<String, Raw>,
+    /// The answers to its upstream's ask, by key.
     relayed: BTreeMap<String, Raw>,
 }
 
 impl Task {
-    /// Decodes the caller-scoped header; active tasks require a versioned v2 header.
+    /// Decode the exact caller-scoped header, preserving the bytes used by comparisons and retention.
+    /// Active work is read only from a versioned header: the pre-release four-field active state
+    /// was never in a released store (1.5.5 had no MCP plane), so it reads as no task.
     pub(crate) fn from_header(id: &str, raw: Vec<u8>, meta_raw: Vec<u8>) -> Option<Self> {
         let state = State::read(&raw)?;
         if !state.status.is_terminal() && state.active.is_none() {
@@ -1227,6 +1405,7 @@ impl Task {
         self.meta_raw == bytes
     }
 
+    /// A task as its creator holds it the moment it is created: no records read, nothing parked.
     #[must_use]
     pub fn new(id: TaskId, state: State, meta: Meta) -> Self {
         Task {
@@ -1244,6 +1423,7 @@ impl Task {
         }
     }
 
+    /// The task as it stands once `state` is written, with `terminal` the value a terminal state carries.
     #[must_use]
     pub fn moved(&self, state: State, terminal: Option<Raw>) -> Self {
         Task {
@@ -1263,16 +1443,19 @@ impl Task {
         self
     }
 
+    /// Whether a runner holds it.
     #[must_use]
     pub fn leased(&self) -> bool {
         self.leased
     }
 
+    /// Its status.
     #[must_use]
     pub fn status(&self) -> Status {
         self.state.status
     }
 
+    /// The asks of the park not yet answered, in order.
     fn open_asks(&self) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, &[u8])> + Clone {
         let held = match &self.park {
             Some(park) if park.relay.is_some() => &self.relayed,
@@ -1284,6 +1467,7 @@ impl Task {
             .filter(move |(k, _)| !held.contains_key(k.as_ref()))
     }
 
+    /// [`Task::open_asks`] as a list.
     #[cfg(test)]
     #[must_use]
     pub fn remaining(&self) -> Vec<(String, Raw)> {
@@ -1292,17 +1476,21 @@ impl Task {
             .collect()
     }
 
+    /// The answers to its own asks, to merge into the tool arguments, as one written object.
     #[must_use]
     pub fn answers(&self) -> Raw {
         Raw::of(&Members(self.own.iter().map(|(k, v)| (k.as_str(), v))))
     }
 
+    /// The answers to its upstream's ask, to carry back to the member that asked, as one written object.
     #[must_use]
     pub fn relay_answers(&self) -> Raw {
         Raw::of(&Members(self.relayed.iter().map(|(k, v)| (k.as_str(), v))))
     }
 
-    /// SEP-2663 v2 `DetailedTask` (`requestState` intentionally omitted).
+    /// The `DetailedTask` a `tasks/get` answers with, minus the `resultType` the response builder stamps
+    /// ([`Detailed::complete`]). `requestState` is ABSENT and its absence is load-bearing: SEP-2663 removed
+    /// it from the v2 wire.
     #[must_use]
     pub fn detailed(&self) -> Detailed {
         let terminal = self.terminal.as_ref().map(Raw::as_bytes);
@@ -1329,7 +1517,9 @@ impl Task {
         }
     }
 
-    /// Flat `CreateTaskResult` with empty `content` required by `CallToolResult`.
+    /// The `CreateTaskResult` a `tools/call` answers with: a FLAT `Result & Task` intersection, carrying none
+    /// of `result`, `error` or `inputRequests` (those are `tasks/get`'s), and an EMPTY `content`: the base
+    /// revision's `CallToolResult` makes `content` required.
     #[must_use]
     pub fn created(&self) -> Created {
         Created {
@@ -1345,6 +1535,7 @@ impl Task {
     }
 }
 
+/// A `tasks/get` answer's result. Members in byte order.
 #[derive(Serialize)]
 pub struct Detailed {
     #[serde(rename = "createdAt")]
@@ -1369,6 +1560,7 @@ pub struct Detailed {
 }
 
 impl Detailed {
+    /// With the `resultType` a successful answer carries.
     #[must_use]
     pub fn complete(mut self) -> Self {
         self.result_type = Some(crate::codec::RESULT_TYPE_COMPLETE);
@@ -1376,6 +1568,7 @@ impl Detailed {
     }
 }
 
+/// A `CreateTaskResult`. Members in byte order.
 #[derive(Serialize)]
 pub struct Created {
     content: [u8; 0],
@@ -1394,22 +1587,28 @@ pub struct Created {
     ttl_ms: u64,
 }
 
+/// How a task ended: the tool's own result, or a protocol failure in words.
 #[derive(Clone, Debug, PartialEq)]
 pub enum End {
+    /// The tool RAN. `result` is its own answer, `isError` and all, as written.
     Completed(Raw),
+    /// A PROTOCOL-level failure.
     Failed(std::borrow::Cow<'static, str>),
 }
 
+/// `{"result": ...}`.
 #[derive(Serialize)]
 struct ResultTerminal<'a> {
     result: &'a Raw,
 }
 
+/// `{"error": {"code", "message"}}`. Members in byte order.
 #[derive(Serialize)]
 struct ErrorTerminal<'a> {
     error: ErrorBody<'a>,
 }
 
+/// The body of a failure terminal.
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     code: i64,
@@ -1432,6 +1631,7 @@ fn failed_document(message: &str) -> Result<Raw, Fail> {
 }
 
 impl End {
+    /// The terminal value its chunks carry: `{"result": ...}` or `{"error": ...}`.
     fn terminal(&self) -> Result<Raw, Fail> {
         match self {
             End::Completed(result) => {
@@ -1442,6 +1642,7 @@ impl End {
         }
     }
 
+    /// The status it settles the task in.
     #[must_use]
     fn status(&self) -> Status {
         match self {
@@ -1473,6 +1674,7 @@ impl End {
     }
 }
 
+/// The state and serialized document to publish together.
 pub(crate) struct TerminalRecord {
     pub(crate) state: State,
     pub(crate) document: Raw,
@@ -1504,6 +1706,7 @@ pub(crate) enum Settle {
     MissingLease,
 }
 
+/// The words of a value the records do not keep.
 #[must_use]
 pub fn not_kept(what: &str, bytes: usize) -> String {
     crate::cold::owned!(
@@ -1512,16 +1715,24 @@ pub fn not_kept(what: &str, bytes: usize) -> String {
     )
 }
 
+/// WHERE A COMMIT'S OPERATIONS ARE WRITTEN: each key (and a formatted value) is handed over as format
+/// arguments, so a writer formats it straight into the record it is building
+/// ([`crate::commit_writer::CommitWriter`]) and no key is a `String` of its own.
 pub(crate) trait Ops {
+    /// The key must hold nothing.
     fn pred_absent(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail>;
+    /// The key must hold exactly `expected`.
     fn pred_equals(&mut self, key: fmt::Arguments<'_>, expected: &[u8]) -> Result<(), Fail>;
+    /// Write `value` under the key, expiring after `ttl_s` seconds.
     fn put(&mut self, key: fmt::Arguments<'_>, value: &[u8], ttl_s: u64) -> Result<(), Fail>;
+    /// Write the formatted `value` under the key, expiring after `ttl_s` seconds.
     fn put_args(
         &mut self,
         key: fmt::Arguments<'_>,
         value: fmt::Arguments<'_>,
         ttl_s: u64,
     ) -> Result<(), Fail>;
+    /// Write the JSON of `value` under the key, expiring after `ttl_s` seconds.
     #[cfg(test)]
     fn put_json<T: Serialize + ?Sized>(
         &mut self,
@@ -1529,6 +1740,7 @@ pub(crate) trait Ops {
         value: &T,
         ttl_s: u64,
     ) -> Result<(), Fail>;
+    /// Delete the key.
     fn del(&mut self, key: fmt::Arguments<'_>) -> Result<(), Fail>;
 }
 
@@ -1540,6 +1752,8 @@ fn put_state(o: &mut impl Ops, id: &str, state: &State) -> Result<(), Fail> {
     )
 }
 
+/// START: claim the id, write the state, the meta and (for a task that runs) generation 1's run claim and the
+/// lease.
 #[cfg(test)]
 pub(crate) fn start_ops(
     o: &mut impl Ops,
@@ -1566,6 +1780,7 @@ pub(crate) fn start_ops(
     Ok(())
 }
 
+/// CANCEL a task read as `seen`: only if it still is, to `cancelled`, its lease dropped.
 pub(crate) fn cancel_ops(o: &mut impl Ops, id: &str, seen: &Task, now_ms: u64) -> Result<(), Fail> {
     let state = seen.state.moved(
         Status::Cancelled,
@@ -1581,6 +1796,7 @@ pub(crate) fn cancel_ops(o: &mut impl Ops, id: &str, seen: &Task, now_ms: u64) -
     o.del(format_args!("{}", seen.state.lease_key(id)))
 }
 
+/// Park a task whose state record holds exactly `seen`, dropping its lease.
 #[cfg(test)]
 pub(crate) fn transition_ops(
     o: &mut impl Ops,
@@ -1593,6 +1809,7 @@ pub(crate) fn transition_ops(
     o.del(format_args!("task/{id}/lease"))
 }
 
+/// Publish every part of a terminal record in one caller-scoped commit.
 pub(crate) fn terminal_ops(
     o: &mut impl Ops,
     task: &Task,
@@ -1636,10 +1853,12 @@ pub(crate) fn terminal_ops(
     o.del(format_args!("{}", task.state.lease_key(id)))
 }
 
+/// `value` (written bytes) as a borrowed value that serializes as itself.
 fn lazy(value: &[u8]) -> Option<json::LazyValue<'_>> {
     json::parse(value).ok()
 }
 
+/// The length of the JSON of `value`, counted as it is written.
 fn json_len(value: &impl Serialize) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
@@ -1659,6 +1878,7 @@ fn json_len(value: &impl Serialize) -> usize {
     count.0
 }
 
+/// The answers `accepted` (`(key, value bytes)`), each written as its `[key, value]` record.
 #[cfg(test)]
 fn put_answers<'a>(
     o: &mut impl Ops,
@@ -1676,30 +1896,50 @@ fn put_answers<'a>(
     Ok(())
 }
 
+/// What a `tasks/update` came to.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg(test)]
 pub enum Update {
+    /// The observed park cannot be safely resumed.
     Unavailable,
+    /// A retained operator park can never fit its requested answers. The caller can cancel the task.
     Unanswerable,
+    /// The words of an update refused whole.
     Refused(String),
+    /// Nothing to change: the task is terminal, or not parked, or no answer names an ask it holds.
     Ack,
+    /// The operations were written, and this is what the node does when they land.
     Commit {
-        // Next task transition to commit.
+        /// The task after it.
         next: Next,
     },
 }
 
+/// What follows a landed `tasks/update`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Next {
+    /// Some asks remain: the task stays parked.
     #[cfg(test)]
     Parked,
+    /// Every ask is answered: this node continues the task at `gen`, running the park's call.
     Continue {
+        /// The new generation, whose run claim the commit took.
         gen: u64,
+        /// The park resumed.
         park: Box<Park>,
+        /// The state the commit wrote (exact: the runner predicates on it).
         state: Box<State>,
     },
 }
 
+/// PLAN `tasks/update` over a task read as `task`: the answers `responses` give, kept only for the asks it
+/// holds; refused whole past [`MAX_TASK_ANSWERS`] distinct keys or an answer a record cannot hold; and, once
+/// every ask is answered, the commit that resumes the task under the next generation's one-time claim.
+/// The operations are written to `o` only when the update commits.
+///
+/// # Errors
+///
+/// A writer that cannot take an operation.
 #[cfg(test)]
 pub(crate) fn plan_update(
     o: &mut impl Ops,
@@ -1718,6 +1958,7 @@ pub(crate) fn plan_update(
     }
     let relay = park.relay.is_some();
     let held = if relay { &task.relayed } else { &task.own };
+    // Older configurations could publish more distinct operator questions than the store can retain.
     if !relay {
         let outstanding = park
             .requests
@@ -1798,7 +2039,10 @@ pub(crate) fn plan_update(
     }
 }
 
-/// Merges ask answers into arguments without overwriting caller-admitted keys.
+/// The arguments a continuation calls with: the admitted arguments, with the caller's gathered ask answers
+/// merged in under the operator's own keys, and NEVER over an argument the call was admitted with (the hooks
+/// and the argument guard judged the admitted arguments; an answer may never rewrite one). A clone, never a
+/// mutation.
 #[must_use]
 pub fn merge_answers(arguments: &Raw, answers: &Raw) -> Raw {
     let Some(extra) = busbar_plugin_sdk::spans::members(answers.as_bytes(), 0) else {
@@ -1824,6 +2068,8 @@ pub fn merge_answers(arguments: &Raw, answers: &Raw) -> Raw {
     })
 }
 
+/// The members of a written object `base`, then those of `extra` it does not already hold, as one object in
+/// key order (both are in it already).
 struct Overlay<'a> {
     base: &'a [u8],
     held: &'a [busbar_plugin_sdk::spans::Member],
@@ -1866,6 +2112,8 @@ impl Serialize for Overlay<'_> {
     }
 }
 
+/// The task-scoped ask rounds for a tool, filtered to what this caller declared it can answer. A round left
+/// EMPTY by the filter is dropped rather than parked on.
 pub fn task_ask_rounds<'a>(
     rounds: &'a [crate::tools_config::AskRoundCfg],
     capabilities: &'a crate::raw::Raw,
@@ -1876,8 +2124,12 @@ pub fn task_ask_rounds<'a>(
         .filter(|round| round.clone().next().is_some())
 }
 
+/// An ask a round holds before it is parked on: its key is read first, and only an unanswered one is
+/// made into the [`CallerAsk`] the park keeps.
 pub trait PendingAsk {
+    /// The ask's key.
     fn key(&self) -> &str;
+    /// The ask, made.
     fn into_caller_ask(self) -> CallerAsk;
 }
 
@@ -1901,6 +2153,8 @@ impl PendingAsk for CallerAsk {
     }
 }
 
+/// The first round at or after `from` that still has an unanswered ask under `answers`: its index and its
+/// asks (the answered ones left out). `None` = every remaining round is answered and the task runs.
 #[must_use]
 pub fn next_round<A: PendingAsk>(
     rounds: impl Iterator<Item = impl IntoIterator<Item = A>>,
@@ -1908,6 +2162,7 @@ pub fn next_round<A: PendingAsk>(
     answers: &Raw,
 ) -> Option<(usize, Vec<CallerAsk>)> {
     rounds.enumerate().skip(from).find_map(|(i, round)| {
+        // Filtered as it is written: an answered ask is never made, so nothing is swept out after.
         let mut asks = Vec::new();
         asks.extend(
             round
@@ -1919,12 +2174,15 @@ pub fn next_round<A: PendingAsk>(
     })
 }
 
+/// The `CreateTaskResult` envelope: the flat task shape with `resultType: task`, under the caller's id.
 #[must_use]
 pub fn task_result(id: &impl Serialize, mut created: Created) -> Vec<u8> {
     created.result_type = Some("task");
     busbar_plugin_sdk::jsonrpc::result_bytes(&crate::codec::json(id), &crate::codec::json(&created))
 }
 
+/// Unix milliseconds as an ISO-8601 UTC instant, `YYYY-MM-DDTHH:MM:SS.mmmZ`, written as the string it is
+/// without building one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Iso8601(u64);
 
@@ -1947,6 +2205,7 @@ impl Serialize for Iso8601 {
     }
 }
 
+/// [`Iso8601`] as a `String`.
 #[cfg(test)]
 #[must_use]
 pub fn iso8601_ms(ms: u64) -> String {
