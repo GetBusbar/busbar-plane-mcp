@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { connect } from 'node:net';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -66,6 +67,49 @@ test('each half-answer gets a live child, and a later honest peer still answers'
       method: 'POST', body: JSON.stringify(request('healthy')), signal: AbortSignal.timeout(3000),
     });
     assert.equal((await response.json()).id, 'healthy');
+  } finally {
+    await stop(child);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a half-answer puts its head and its partial body on the wire before the connection breaks', { timeout: 15000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-fixture-half-answer-'));
+  const control = join(dir, 'control.json');
+  writeFileSync(control, JSON.stringify({ mode: 'half-answer', transcript: join(dir, 'transcript.jsonl') }));
+  const reserve = createServer();
+  reserve.listen(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const port = reserve.address().port;
+  await new Promise((resolve) => reserve.close(resolve));
+  const env = { ...process.env };
+  delete env.MCP_FIXTURE_TLS_CERT;
+  delete env.MCP_FIXTURE_TLS_KEY;
+  const child = spawn(process.execPath, [mirror, String(port), control], { stdio: ['ignore', 'ignore', 'pipe'], env });
+  try {
+    await new Promise((resolve, reject) => {
+      let log = '';
+      child.once('error', reject);
+      child.once('exit', (code) => reject(new Error(`mirror exited ${code}: ${log}`)));
+      child.stderr.on('data', (chunk) => {
+        log += chunk;
+        if (log.includes('listening on')) resolve();
+      });
+    });
+    const body = JSON.stringify(request('half'));
+    let received = '';
+    await new Promise((resolve) => {
+      const socket = connect(port, '127.0.0.1', () => socket.write(
+        `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`));
+      socket.setEncoding('utf8');
+      socket.setTimeout(5000, () => socket.destroy());
+      socket.on('data', (chunk) => { received += chunk; });
+      // A reset is one of the ways this connection is meant to break; `close` follows it.
+      socket.on('error', () => {});
+      socket.on('close', resolve);
+    });
+    assert.match(received, /^HTTP\/1\.1 200 /);
+    assert.ok(received.includes('"resultType":"comp'), received);
   } finally {
     await stop(child);
     rmSync(dir, { recursive: true, force: true });

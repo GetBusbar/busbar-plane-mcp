@@ -84,14 +84,44 @@ test('collision sensitivity includes missing exports and misrouting both names t
   assert.equal((await collision(['echo', 'seamright_echo'], [1, 2])).verdict, 'PASS');
 });
 
-test('credential seam needs an actual supplied Authorization witness and observes header/body leaks', async () => {
+async function withCredential(token, run) {
   const dir = mkdtempSync(join(tmpdir(), 'mcp-credential-fixture-'));
-  const token = 'valid-boot-credential-fixture';
   const saved = { file: process.env.MCP_SEAM_BEARER_FILE, front: process.env.MCP_SEAM_FRONT_TRANSCRIPT };
   process.env.MCP_SEAM_BEARER_FILE = join(dir, 'bearer');
   process.env.MCP_SEAM_FRONT_TRANSCRIPT = join(dir, 'front.jsonl');
   writeFileSync(process.env.MCP_SEAM_BEARER_FILE, token, { mode: 0o600 });
-  try {
+  try { await run(); }
+  finally {
+    if (saved.file === undefined) delete process.env.MCP_SEAM_BEARER_FILE;
+    else process.env.MCP_SEAM_BEARER_FILE = saved.file;
+    if (saved.front === undefined) delete process.env.MCP_SEAM_FRONT_TRANSCRIPT;
+    else process.env.MCP_SEAM_FRONT_TRANSCRIPT = saved.front;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('a credential forwarded on any upstream request fails the seam, not only on tools/call', async () => {
+  const token = 'valid-boot-credential-fixture';
+  await withCredential(token, async () => {
+    for (const [matches, verdict] of [[1, 'FAIL'], [0, 'PASS']]) {
+      writeFileSync(process.env.MCP_SEAM_FRONT_TRANSCRIPT, '');
+      const result = await execute('NO-CREDENTIAL-FORWARDING', {
+        send(_message, env) {
+          appendFileSync(process.env.MCP_SEAM_FRONT_TRANSCRIPT, JSON.stringify({
+            method: 'tools/call', requestIdSha256: hash('1'), suppliedAuthorizationSha256: hash(`Bearer ${token}`),
+          }) + '\n');
+          write(env, [entry(call(9, 'hello')), http(call(9, 'hello'), 1, { credentialMatches: 0 }),
+            http({ id: 8, method: 'tools/list' }, 1, { credentialMatches: matches })]);
+        },
+      });
+      assert.equal(result.verdict, verdict);
+    }
+  });
+});
+
+test('credential seam needs an actual supplied Authorization witness and observes header/body leaks', async () => {
+  const token = 'valid-boot-credential-fixture';
+  await withCredential(token, async () => {
     for (const [front, matches, headers, verdict] of [
       [false, 0, [], 'ERROR'],
       [true, null, [], 'ERROR'],
@@ -111,13 +141,7 @@ test('credential seam needs an actual supplied Authorization witness and observe
       assert.equal(result.verdict, verdict);
       assert.ok(!JSON.stringify(result).includes(token), 'credential bytes cannot enter the report');
     }
-  } finally {
-    if (saved.file === undefined) delete process.env.MCP_SEAM_BEARER_FILE;
-    else process.env.MCP_SEAM_BEARER_FILE = saved.file;
-    if (saved.front === undefined) delete process.env.MCP_SEAM_FRONT_TRANSCRIPT;
-    else process.env.MCP_SEAM_FRONT_TRANSCRIPT = saved.front;
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('cancellation waits for upstream start and measures the exact upstream id as advisory', async () => {

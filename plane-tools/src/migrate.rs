@@ -375,7 +375,9 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
                 fields.insert(String::from("upstream_credentials"), Value::from("own"));
             }
         }
-        if name == ROUTES_KEY || section.insert(String::from(name), def).is_some() {
+        if matches!(name, ROUTES_KEY | "hooks" | "upstream_credentials")
+            || section.insert(String::from(name), def).is_some()
+        {
             return Err(config_error(format!(
                 "servers.{name}: the name is reserved for a section key"
             )));
@@ -466,6 +468,23 @@ mod declared_tests {
             assert_eq!(settled.resource, Resource::default());
             let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
             assert_eq!(config, json!({"format": 2, "servers": {}}));
+        }
+    }
+
+    #[test]
+    fn a_registration_may_not_take_a_section_keys_name_even_when_the_key_is_unwritten() {
+        for bag in [
+            &br#"{"format":2,"servers":{"upstream_credentials":"connection"}}"#[..],
+            br#"{"format":2,"servers":{"hooks":["x"]}}"#,
+        ] {
+            let error = settle(bag).expect_err(std::str::from_utf8(bag).unwrap());
+            assert!(
+                error
+                    .text()
+                    .contains("the name is reserved for a section key"),
+                "{}",
+                error.text()
+            );
         }
     }
 

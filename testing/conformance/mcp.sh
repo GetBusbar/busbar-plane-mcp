@@ -2,7 +2,8 @@
 # The `mcp` conformance suite: official, independent, and real billing scenarios.
 #
 #   official control   the pinned official suite against a pinned third-party peer (testing/mcp-conformance/mcp-conformance.sh)
-#   battery control    the in-house battery against python `mcp` (the pinned SDK), run always
+#   battery control    the in-house battery against python `mcp` (the pinned SDK), run unless gate mode is on a
+#                      host the pinned wheels do not target
 #   negative control   the battery against deliberately broken peers: every one must grade red
 #   official subject  the pinned official suite against busbar (this plane in busbar at the pin)
 #   battery subject    the in-house battery against the same busbar
@@ -11,7 +12,8 @@
 # The subject is busbar built from $BUSBAR_CHECKOUT with THIS checkout's plane-tools patched in by a
 # patch in the staged distribution manifest, booted on loopback by
 # testing/mcp-conformance/mcp-subject/boot.sh. MCP_NO_SKIPS=1 holds on every subject leg: a skip is red.
-# `pass` only when every leg passed; a subject that cannot be built is `fail`, armed, with the reason.
+# `pass` only when every leg that ran passed; a subject that cannot be built is `fail`, armed, with the reason.
+# Gate mode (BUSBAR_CONFORMANCE_SUBJECT) leaves legs out, and the verdict's reason names each one.
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$here" || exit 2
@@ -24,14 +26,19 @@ KIT_NAME="@modelcontextprotocol/conformance"
 KIT_ARCHIVE_SHA256="6cd489231fe6a90de07ce940b1945ffef7d11063d17558b0a4c12a00f0e6f41f"
 
 say() { printf 'mcp: %s\n' "$*" >&2; }
-failed=""
+failed="" omitted=""
+# omit <leg> <why>: a leg this run leaves out, named in the verdict.
+omit() { say "$1: NOT RUN ($2)"; omitted="$omitted $1"; }
 
 verdict() { # <status> <reason>
-  python3 -I - "$out/verdict.json" "$1" "$2" "$SPEC_VERSION" <<'PY'
+  local plan="official suite + in-house battery rev 2026-07-28"
+  [ -z "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] \
+    || plan="official suite per revision against the gate subject; the in-house battery judges its controls only, rev 2026-07-28"
+  python3 -I - "$out/verdict.json" "$1" "$2" "$SPEC_VERSION" "$plan" <<'PY'
 import json, sys
-path, status, reason, spec = sys.argv[1:5]
+path, status, reason, spec, plan = sys.argv[1:6]
 json.dump({"suite": "mcp", "status": status, "armed": True, "standard": "Model Context Protocol",
-           "plan": "official suite + in-house battery rev 2026-07-28", "spec_version": spec,
+           "plan": plan, "spec_version": spec,
            "reason": reason}, open(path, "w"))
 PY
 }
@@ -57,7 +64,7 @@ else
   say "the harness tool (examples/mcp_harness) did not build"
 fi
 
-# The row's report.json (busbar.conformance.report/1) is written on EVERY exit, from what the kit actually
+# The row's report.json (busbar.conformance.report/1) is written on exit when the required scenario list and kit results are readable, from what the kit actually
 # wrote and the legs that actually ran: counts are the official kit's own (the checks.json of the 2026-07-28 subject run
 # of mcp-revisions.sh, Busbar fronting the kit's own reference server, over the scenarios the kit requires;
 # never the in-house official-subject leg, whose upstream is our diagnostic fixture), a leg that did not run is not-run, never a pass. No report is a not-run row.
@@ -108,13 +115,15 @@ if [ -z "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] \
   || [ -f "$here/testing/mcp-conformance/wire-baseline/original.pin.json" ] \
   || [ -n "${MCP_WIRE_ORIGINAL:-}${MCP_WIRE_ORIGINAL_EVIDENCE:-}${MCP_WIRE_CANDIDATE:-}${MCP_WIRE_CANDIDATE_EVIDENCE:-}" ]; then
   leg wire-baseline wire_baseline
+else
+  omit wire-baseline "gate mode, with no original pin and no capture input"
 fi
 
 leg official-control bash testing/mcp-conformance/mcp-conformance.sh --official-control
 _bundle_platform="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("platform",""))' "$(dirname "$MCP_CONTROL_VENV")/identity.json" 2>/dev/null || true)"
 _host_platform="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
 if [ -n "${BUSBAR_CONFORMANCE_SUBJECT:-}" ] && [ -n "$_bundle_platform" ] && [ "$_host_platform" != "$_bundle_platform" ]; then
-  say "battery-control: skipped in gate mode on ${_host_platform} (pinned python wheels target ${_bundle_platform})"
+  omit battery-control "gate mode on ${_host_platform}; the pinned python wheels target ${_bundle_platform}"
 else
   leg battery-control  bash testing/mcp-conformance/mcp-conformance.sh --battery-control
 fi
@@ -141,6 +150,11 @@ if [ -n "${BUSBAR_CONFORMANCE_SUBJECT:-}" ]; then
   bin="$BUSBAR_CONFORMANCE_SUBJECT"
   export MCP_SUBJECT_BUSBAR_BIN="$bin" MCP_NO_SKIPS=1
   leg official-revisions env MCP_REVISIONS="2026-07-28 2025-11-25 2025-06-18" MCP_REVISIONS_OUT="$out/mcp-revisions" bash testing/mcp-conformance/mcp-revisions.sh
+  for rig in testing/mcp-conformance/mcp-subject/h2-*.sh; do
+    case "$rig" in */h2-lib.sh) continue ;; esac
+    omit "$(basename "$rig" .sh)" "gate mode"
+  done
+  for name in official-subject official-client battery-subject; do omit "$name" "gate mode"; done
 else
   if [ -n "${CARGO_TARGET_DIR:-}" ]; then export CARGO_TARGET_DIR; fi
   stage="$out/subject-src"
@@ -171,6 +185,8 @@ else
 fi
 
 if [ -z "$failed" ]; then
-  verdict pass "all MCP legs passed"; exit 0
+  if [ -n "$omitted" ]; then verdict pass "every MCP leg that ran passed; not run in gate mode:$omitted"
+  else verdict pass "all MCP legs passed"; fi
+  exit 0
 fi
-verdict fail "legs failed:$failed (logs in the check output)"; exit 1
+verdict fail "legs failed:$failed (logs in the check output)${omitted:+; not run in gate mode:$omitted}"; exit 1

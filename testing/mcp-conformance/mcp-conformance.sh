@@ -373,6 +373,12 @@ official_control() {
     }
     sleep 2
   done
+  # Something answered. A peer that lost its port to another process exits shortly after it starts.
+  sleep 2
+  kill -0 "$server_pid" 2>/dev/null || {
+    tail -30 "$dir/control-server.log" >&2
+    die "the control peer exited; another process answered on its port."
+  }
   say "   control peer ready after ${waited}s"
 
   rm -rf "$dir/control"
@@ -630,8 +636,8 @@ battery_subject() {
   require_armed "battery subject" MCP_SUBJECT_BUSBAR_BIN MCP_SUBJECT_SERVER_CMD MCP_SUBJECT_CLIENT_CMD
   # THE CALLEE'S EXIT CODE IS NOT THE VERDICT (item 497) — the control leg above has never trusted
   # it, and this leg is the one that judges busbar. The reports are DELETED FIRST, so the checks
-  # after the run can only ever read what THIS run wrote: `run-subject.sh` never removes them, and
-  # a report from a previous run is exactly the evidence a gate must not believe.
+  # after the run can only ever read what THIS run wrote: `run-subject.sh` removes them only once it
+  # is armed, and a report from a previous run is exactly the evidence a gate must not believe.
   local subj_report="$MCP_BATTERY_DIR/reports/subject.json"
   local subj_diff="$MCP_BATTERY_DIR/reports/differential.json"
   rm -f "$subj_report" "$subj_diff"

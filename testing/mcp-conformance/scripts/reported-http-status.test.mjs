@@ -117,6 +117,23 @@ test('out-of-order HTTP responses keep status, id type, body and input ordinal c
   });
 });
 
+test('a tool name with outer spaces reaches Mcp-Name encoded, since HTTP trims a literal value', async () => {
+  const names = [];
+  await withHttp((message, res) => {
+    names.push(res.req.headers['mcp-name']);
+    reply(res, 200, { jsonrpc: '2.0', id: message.id, result: { resultType: 'complete', content: [] } });
+  }, async (url) => {
+    const peer = new StdioPeer(process.execPath, [bridge, url]).start();
+    try {
+      for (const [id, name] of [[1, 'echo'], [2, ' echo ']]) {
+        peer.send(request(id, 'tools/call', { name, arguments: {} }));
+        await peer.waitForId(id);
+      }
+    } finally { await peer.stop(); }
+  });
+  assert.deepEqual(names, ['echo', `=?base64?${Buffer.from(' echo ').toString('base64')}?=`]);
+});
+
 test('a broken observation pipe terminates the bridge before an unobserved body is emitted', async () => {
   await withHttp((message, res) => reply(res, 200, invalidParams(message.id)), async (url) => {
     const peer = new StdioPeer(process.execPath, [bridge, url]).start();

@@ -179,9 +179,9 @@ fi
 #
 # ...AND THE SIGNATURE DID NOT SAY WHAT THE PARAGRAPH ABOVE MEANT. `error sending request` is the
 # PREFIX busbar puts on EVERY upstream transport error, so the guard matched the two hostile modes
-# whose whole contract is that the request breaks: `stall` answers
-# `error sending request: operation timed out` and `half-answer` answers `error sending request:
-# client error (SendRequest): connection closed before message completed`. Both were retried three
+# whose whole contract is that the request breaks: `stall`, whose request times out, and
+# `half-answer`, whose peer at the time dropped the connection before any byte of its answer had
+# left (it now sends the head and the partial body first). Both were retried three
 # times. Two things followed, and both were read off one CI run rather than reasoned about:
 #
 #   1. THE FALSE OBSERVATION. `hostile.stall.clientExitedWithin25s` reported FALSE about a busbar

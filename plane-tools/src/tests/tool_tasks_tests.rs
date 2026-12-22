@@ -1327,15 +1327,66 @@ fn a_start_claims_its_id_once() {
     );
 }
 
-/// A task is addressable only in the scope of the caller it was created for: another caller's records are
-/// another scope, so its task id resolves to nothing, indistinguishably from an unknown id.
+/// A task is addressable only in the scope of the caller it was created for: every record its start commits
+/// carries the caller flag, which is what makes core file the record under that caller and no other.
 #[test]
 fn another_callers_scope_holds_no_such_task() {
-    let mut mine = Store::default();
-    started(&mut mine, true);
-    let theirs = Store::default();
-    assert!(mine.read(ID).is_some());
-    assert!(theirs.read(ID).is_none());
+    use busbar_plugin_sdk::records::{commit, tag as generic, RecPredRec, RecPutRec, Records};
+
+    let meta = Meta {
+        created_ms: T0,
+        digest: RunDigest::new("test").expect("a digest"),
+    };
+    let mut scratch = Vec::new();
+    crate::commit_writer::with_writer(&mut scratch, |writer| {
+        super::start_ops(writer, ID, &State::working(1, T0), &meta, true).unwrap();
+        let records = Records::new(writer.tail())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("the encoded commit");
+        let mut puts = 0;
+        for record in &records {
+            if record.tag == generic::REC_PUT {
+                let (put, _) = record.pod_tail::<RecPutRec>().unwrap();
+                assert_eq!(put.flags, commit::REC_CALLER);
+                puts += 1;
+            } else {
+                assert_eq!(record.tag, generic::REC_PRED);
+                let (pred, _) = record.pod_tail::<RecPredRec>().unwrap();
+                assert_eq!(pred.flags, commit::PRED_ABSENT | commit::REC_CALLER);
+            }
+        }
+        assert_eq!(puts, 4, "the state, the meta, the run claim and the lease");
+    });
+}
+
+/// A runner's clock may read earlier than the record it moves. The records a runner writes when it settles or
+/// parks a task never go back before the task's last update or its creation.
+#[test]
+fn a_settled_or_parked_task_is_never_dated_before_its_last_update_or_creation() {
+    for (updated_ms, created_ms) in [(T0 + 50, T0), (T0, T0 + 50)] {
+        let task = Task::new(
+            TaskId::new(ID).expect("well formed"),
+            State::new_active(updated_ms, [3; 16]),
+            Meta {
+                created_ms,
+                digest: RunDigest::new("test").expect("a digest"),
+            },
+        );
+        for (clock_ms, dated_ms) in [(T0 + 10, T0 + 50), (T0 + 90, T0 + 90)] {
+            for end in [
+                completed(json!({"content": []})),
+                End::Failed("the upstream is gone".into()),
+            ] {
+                let settled = TerminalRecord::new(&task, clock_ms, &end).expect("kept");
+                assert_eq!(settled.state.at_ms, dated_ms);
+            }
+            let asks = [elicitation("label")];
+            let park = Park::asks(0, &asks, raw(json!({"name":"read"})), operator_binding());
+            let bundle = ParkBundle::encode(&park, None).expect("one question");
+            let parked = task.parked(clock_ms, park, bundle).expect("park");
+            assert_eq!(parked.state.at_ms, dated_ms);
+        }
+    }
 }
 
 /// THE PRE-RELEASE V1 ACTIVE FORMAT IS NOT READ (V155-TRUTH: 1.5.5 had no MCP, so no released store holds

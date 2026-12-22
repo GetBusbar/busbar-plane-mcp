@@ -1891,12 +1891,16 @@ pub(crate) struct SseResumeMeta<'a> {
 }
 
 /// Extract the last valid `id:` and `retry:` fields from raw SSE bytes (WHATWG EventSource rules).
+/// A line ends at CR, LF or CRLF; a last line the connection cut short is not read.
 #[must_use]
 pub(crate) fn sse_resume_meta(raw: &[u8]) -> SseResumeMeta<'_> {
     const MAX_ID_BYTES: usize = 1024;
     let mut meta = SseResumeMeta::default();
-    for line in raw.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let end = raw
+        .iter()
+        .rposition(|b| matches!(b, b'\r' | b'\n'))
+        .map_or(0, |at| at + 1);
+    for line in raw[..end].split(|b| matches!(b, b'\r' | b'\n')) {
         if let Some(rest) = line.strip_prefix(b"id:") {
             let val = rest.strip_prefix(b" ").unwrap_or(rest);
             if !val.is_empty() && val.len() <= MAX_ID_BYTES && !val.contains(&0) {

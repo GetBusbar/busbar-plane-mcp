@@ -2,9 +2,9 @@
 # Controller-only public-tool preparation. Never execute inside the candidate.
 #
 # Usage: stage.sh --work <scratch> --output <bundle>
-# Run with Node 22.x (any 22 line) on PATH. --work and --output must be outside
-# the candidate checkout. Network access downloads only the locked public
-# SDK/npm/PyPI inputs. The output is a Linux x86_64/Python 3.12 bundle,
+# Run with Node 22.x (any 22 line) on PATH. --output must be outside the
+# candidate checkout, and --work outside it or under its target/. Network access
+# downloads only the locked public SDK/npm/PyPI inputs. The output is a Linux x86_64/Python 3.12 bundle,
 # independent of builder platform.
 set -euo pipefail
 
@@ -20,10 +20,14 @@ sha() {
 }
 
 # Absolute path, resolving symlinks in the existing prefix (path may not exist).
+# A `..` in the missing part is refused: it would name a directory other than the one checked.
 abspath() {
   local p=$1 rest=""
   case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
-  while [ ! -e "$p" ]; do rest="/$(basename "$p")$rest"; p=$(dirname "$p"); done
+  while [ ! -e "$p" ]; do
+    case "$(basename "$p")" in ..) die "path may not contain .. below a missing directory" ;; esac
+    rest="/$(basename "$p")$rest"; p=$(dirname "$p")
+  done
   echo "$(cd "$p" && pwd -P)$rest"
 }
 
@@ -68,6 +72,13 @@ case "$(node --version)" in v22.*) ;; *) die "stage with Node 22.x" ;; esac
 mkdir -p "$work"
 provenance=()
 fetch .conformance "$work/conformance.tar.gz"
+# The report names this archive; pnpm installs the kit by the lockfile's integrity. Both must be one package.
+integrity=$(node -e 'const { createHash } = require("node:crypto");
+console.log("sha512-" + createHash("sha512").update(require("node:fs").readFileSync(process.argv[1])).digest("base64"));' \
+  "$work/conformance.tar.gz")
+locked=$(awk '/^  .@modelcontextprotocol\/conformance@/ { hit = 1; next }
+  hit { if (match($0, /sha512-[A-Za-z0-9+\/=]+/)) print substr($0, RSTART, RLENGTH); exit }' "$HERE/pnpm-lock.yaml")
+[ "$integrity" = "$locked" ] || die "the conformance kit archive is not the package pnpm-lock.yaml installs"
 for name in pnpm sdk; do
   archive="$work/$name.tar.gz"
   fetch ".$name" "$archive"
@@ -88,6 +99,10 @@ done
 
 pnpm=(node "$work/pnpm/bin/pnpm.cjs")
 [ "$("${pnpm[@]}" --version)" = "10.26.1" ] || die "incorrect pinned pnpm"
+# A reused scratch directory is not trusted: no link planted there is written through, and no package an
+# earlier run left in the store is installed.
+rm -f "$work/empty.npmrc" "$work/empty-global.npmrc"
+rm -rf "$work/store"
 : > "$work/empty.npmrc"; : > "$work/empty-global.npmrc"
 # No user npm credentials/configuration are read by this public-only build.
 export CI=true COREPACK_ENABLE_NETWORK=0
@@ -130,6 +145,7 @@ cp "$HERE/package.json" "$HERE/pnpm-lock.yaml" "$suite/"
 # Hoisted npm packages contain no workspace links. Dereference npm bin links
 # only while copying; the resulting controller input contains regular files.
 cp -RL "$suite" "$output/official-suite"
+kit_version=$(jq -er .version "$output/official-suite/node_modules/@modelcontextprotocol/conformance/package.json")
 
 site="$output/python/site-packages"
 mkdir -p "$site" "$work/wheels"
@@ -142,7 +158,9 @@ for ((i = 0; i < count; i++)); do
     case "$entry" in /*|..|../*|*/..|*/../*) die "unsupported wheel entry" ;; esac
     case "/$entry/" in */*.data/*) die "wheel requires an unsupported installation relocation" ;; esac
   done < <(unzip -Z1 "$wheel")
-  if unzip -Z "$wheel" | grep -q '^l'; then die "unsupported wheel entry"; fi
+  # Read whole before it is searched: a listing cut short, or one that failed, must not read as link-free.
+  listing=$(unzip -Z "$wheel") || die "cannot list $wheel"
+  if grep -q '^l' <<<"$listing"; then die "unsupported wheel entry"; fi
   unzip -q -o "$wheel" -d "$site"
 done
 normalise_modes "$site"
@@ -154,7 +172,8 @@ mkdir "$output/python/bin"
 cat > "$output/python/bin/python" <<'LAUNCH'
 #!/bin/sh
 # As -I, except that PYTHONPATH names the frozen closure: no PYTHON* setting from the caller, no user
-# site (-s), no bytecode (-B), and no current directory on the path outside script mode (-P).
+# site (-s), no bytecode (-B), and no current directory on the path outside script mode (-P). The mode is
+# the first of -c, -m, - or a script name, behind any other options and the values they take.
 py="${CONFORMANCE_PYTHON:?the gate supplies the pinned interpreter}"
 case "$("$py" -V 2>&1)" in "Python 3.12."*) ;; *) echo "frozen MCP control requires Python 3.12" >&2; exit 1 ;; esac
 [ "${1:-}" = -I ] && shift
@@ -162,16 +181,25 @@ case "$("$py" -V 2>&1)" in "Python 3.12."*) ;; *) echo "frozen MCP control requi
 for name in $(env | sed -n 's/^\(PYTHON[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$name"; done
 PYTHONPATH="$(cd "$(dirname "$0")/../site-packages" && pwd -P)" || exit 1
 export PYTHONPATH
-case "$1" in
-  -c|-m|-) exec "$py" -s -B -P "$@" ;;
-  *) exec "$py" -s -B "$@" ;;
-esac
+isolate=-P skip=
+for arg in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$arg" in
+    --check-hash-based-pycs|-W|-X) skip=1 ;;
+    --*|-W*|-X*) ;;
+    -|-*c*|-*m*) break ;;
+    -*W|-*X) skip=1 ;;
+    -*) ;;
+    *) isolate=; break ;;
+  esac
+done
+exec "$py" -s -B $isolate "$@"
 LAUNCH
 chmod 755 "$output/python/bin/python"
 
-jq -n --slurpfile l "$LOCK" '$l[0] as $k | {schema: $k.schema, platform: $k.platform,
+jq -n --slurpfile l "$LOCK" --arg conformance "$kit_version" '$l[0] as $k | {schema: $k.schema, platform: $k.platform,
   python: $k.python, node: $k.node, pnpm: $k.pnpm.version, sdk: $k.sdk.revision,
-  conformance: "0.2.0-alpha.12", mcp: "2.2.0"}' > "$output/identity.json"
+  conformance: $conformance, mcp: "2.2.0"}' > "$output/identity.json"
 cp "$LOCK" "$output/sources.lock.json"
 cp "$work/sdk/pnpm-lock.yaml" "$output/sdk-pnpm-lock.yaml"
 cp "$work/sdk/LICENSE" "$output/sdk-LICENSE"

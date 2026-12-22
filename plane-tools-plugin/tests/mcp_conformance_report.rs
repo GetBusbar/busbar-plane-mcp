@@ -127,6 +127,40 @@ fn unreadable_evidence_is_an_error_never_a_count() {
     assert!(report::tally(&empty, &one).is_err());
 }
 
+/// A roster that was never written is missing evidence: no report is written, so the row reads not-run
+/// rather than a zero-case report.
+#[test]
+fn a_missing_required_roster_is_an_error_and_writes_no_report() {
+    let dir = scratch("missing-roster");
+    scenario(&dir, "ping", STAMP, &format!("[{}]", check("a", "SUCCESS")));
+    let legs = dir.join("legs.tsv");
+    fs::write(&legs, "official-control\tpass\n").expect("legs");
+    let required = dir.join("never-written.scenarios");
+    let path = |p: &Path| p.display().to_string();
+    let args = [
+        "--results".to_string(),
+        path(&dir),
+        "--required".to_string(),
+        path(&required),
+        "--legs".to_string(),
+        path(&legs),
+        "--name".to_string(),
+        "@modelcontextprotocol/conformance".to_string(),
+        "--version".to_string(),
+        "0.2.0-alpha.12".to_string(),
+        "--commit".to_string(),
+        "0".repeat(64),
+        "--out".to_string(),
+        path(&dir),
+    ];
+    let outcome = report::run(&args);
+    assert!(
+        outcome.is_err(),
+        "a roster that does not exist was read as an empty one"
+    );
+    assert!(!dir.join("report.json").exists());
+}
+
 #[test]
 fn the_controls_are_read_from_the_legs_that_ran() {
     let ran = |text: &str| report::controls(&report::legs(text));

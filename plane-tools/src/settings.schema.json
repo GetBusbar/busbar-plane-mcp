@@ -284,6 +284,39 @@
             "own",
             "connection"
           ]
+        },
+        "pools": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "members": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "repeatable": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "additionalProperties": true
+              },
+              {
+                "not": {
+                  "type": "object"
+                }
+              }
+            ]
+          },
+          "default": {}
         }
       },
       "additionalProperties": {
@@ -502,6 +535,7 @@
                 },
                 "client_identity": {
                   "$ref": "#/$defs/secret",
+                  "x-busbar-secret": true,
                   "writeOnly": true
                 }
               },

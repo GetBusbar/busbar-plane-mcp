@@ -184,11 +184,12 @@ providers:
     protocol: mcp
     url: https://mcp.anthropic.example/mcp
     auth: anthropic-mcp-outbound           # the binding (token exchange, OAuth) is the entry's, not the registration's
+    tls: { pin_spki: ["sha256/…"] }        # the far end's key; a connection key, so the entry's too
 
 tools:
   docs:
     provider: anthropic-mcp                # the connection comes from the entry
-    pin: { mechanism: cert_spki, key: "sha256/…" }   # stays on the registration
+    pin: { mechanism: cert_spki }          # stays on the registration
     tools_allow:                           # stays on the registration
       search_docs: {}
 ```
@@ -207,7 +208,8 @@ tools:
 
   acme:
     url: https://tools.acme.example/mcp
-    pin: { mechanism: cert_spki, key: "sha256/…" }   # canonical; the plain base64 alias is accepted too
+    tls: { pin_spki: ["sha256/…"] }        # canonical; the plain base64 alias is accepted too
+    pin: { mechanism: cert_spki }
     verify_ttl: 5s
     timeout: 30s
     auth: acme-outbound                    # a binding core resolves; never token_exchange or aud here

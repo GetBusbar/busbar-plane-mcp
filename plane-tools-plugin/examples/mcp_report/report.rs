@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Builds `report.json` (`busbar.conformance.report/1`) from official conformance check directories.
-//! Missing or unevaluated required scenarios count as failures; nothing is waived.
+//! Missing or unevaluated required scenarios count as failures; nothing is waived. A missing or empty
+//! required list is an error, and no report is written.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -204,11 +205,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let results = Path::new(need("results")?);
     let required = Path::new(need("required")?);
-    let t = if required.is_file() {
-        tally(results, required)?
-    } else {
-        Tally::default()
-    };
+    let t = tally(results, required)?;
     let legs = legs(&fs::read_to_string(need("legs")?).unwrap_or_default());
     let baseline = match (opts.get("baseline"), opts.get("baseline-path")) {
         (Some(file), Some(rel)) if legs.contains_key("battery-control") => {

@@ -139,6 +139,22 @@ fn member_schema_states_cores_tls_grammar() {
 }
 
 #[test]
+fn validate_section_accepts_the_pools_its_property_names_allow() {
+    let section = json!({"pools": {"p": {"members": ["a"]}}});
+    assert!(accepts(&schema_at("#/$defs/validate_section"), &section));
+    assert!(!accepts(&schema_at("#/$defs/authored_section"), &section));
+}
+
+#[test]
+fn a_members_tls_client_identity_is_annotated_as_a_secret() {
+    let document: Value = json::parse_str(crate::describe::INSTANCE_SCHEMA).unwrap();
+    let tls = &document["$defs"]["server_fields"]["properties"]["tls"]["anyOf"][0];
+    let identity = &tls["properties"]["client_identity"];
+    assert_eq!(identity["$ref"], json!("#/$defs/secret"));
+    assert_eq!(identity["x-busbar-secret"], json!(true));
+}
+
+#[test]
 fn configured_schema_envelopes_agree_with_the_published_settings_schema() {
     let tool = schema_at("#/$defs/tool");
     for (field, value, accepted) in [

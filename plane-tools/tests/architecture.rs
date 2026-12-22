@@ -129,6 +129,11 @@ fn paths(tokens: &[String], at: &mut usize, mut prefix: Vec<String>, out: &mut V
             }
             break;
         }
+        if word == "*" {
+            out.push(prefix.join("::"));
+            *at += 1;
+            break;
+        }
         if !word.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
             break;
         }
@@ -245,6 +250,139 @@ fn dependency_reader_handles_grouped_relative_and_commented_paths() {
             "client::jsonrpc::Headers".to_owned(),
             "dialects::r2024::read".to_owned(),
         ])
+    );
+}
+
+#[test]
+fn dependency_reader_follows_grouped_crate_imports_and_globs() {
+    assert_eq!(
+        dependencies(
+            "use crate::adapt::*; use crate::{codec::*, client::peer::classify};",
+            "ledger"
+        ),
+        BTreeSet::from([
+            "adapt".to_owned(),
+            "codec".to_owned(),
+            "client::peer::classify".to_owned(),
+        ])
+    );
+}
+
+fn read_repo_file(relative: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The text from the first `start` up to the first `end` after it.
+fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    let from = source
+        .find(start)
+        .unwrap_or_else(|| panic!("`{start}` is in the source"));
+    let rest = &source[from..];
+    let to = rest
+        .find(end)
+        .unwrap_or_else(|| panic!("`{end}` follows `{start}`"));
+    &rest[..to]
+}
+
+#[test]
+fn a_refused_sse_ask_records_its_audit_line() {
+    let source = read_repo_file("src/session.rs");
+    let body = between(&source, "fn fail_sse_ask(", "fn relay_sse_ask(");
+    assert!(
+        !body.contains("(refusal, _)"),
+        "the refusal's call line is discarded:\n{body}"
+    );
+    assert!(
+        body.contains("record_line("),
+        "the refusal leaves no audit row:\n{body}"
+    );
+}
+
+#[test]
+fn an_sse_ask_reply_is_redeemed_once_by_an_awaited_commit() {
+    let source = read_repo_file("src/session.rs");
+    let body = between(
+        &source,
+        "fn sse_ask_reply_loaded(",
+        "fn sse_ask_reply_upstream(",
+    );
+    assert!(
+        !body.contains("delete_caller_at"),
+        "a blind delete lets two concurrent replies both forward:\n{body}"
+    );
+    assert!(
+        body.contains("commit_redeem"),
+        "the pending ask is not redeemed by a conditional commit:\n{body}"
+    );
+}
+
+#[test]
+fn a_live_task_timer_considers_a_pending_sse_resume_before_ticking() {
+    let source = read_repo_file("src/session.rs");
+    let body = between(
+        &source,
+        "fn piece_from_core(",
+        "return self.task_tick(h, s, out);",
+    );
+    assert!(
+        body.contains("sse_resume"),
+        "a live task's timer always ticks the lease, so a waiting SSE resume is never sent"
+    );
+}
+
+#[test]
+fn an_ask_published_without_a_receipt_deletes_the_ask_it_replaces() {
+    let source = read_repo_file("src/session.rs");
+    let body = between(
+        &source,
+        "if !needs_issuance_receipt(",
+        "return self.published(",
+    );
+    assert!(
+        body.contains("delete_caller_at"),
+        "the redeemed ask stays readable after its successor is stored:\n{body}"
+    );
+}
+
+#[test]
+fn a_screened_task_read_is_retried_once() {
+    let source = read_repo_file("src/task_flow.rs");
+    let ready = between(&source, "fn task_read_ready(", "fn task_commit(");
+    let before = between(ready, "Some(Verb::Get) =>", "self.task_read_retry(");
+    let guard = before.rsplit_once("if ").map_or(before, |(_, guard)| guard);
+    let condition = guard.split('{').next().unwrap_or_default();
+    assert!(
+        condition.contains("retried"),
+        "the retry does not consult `retried`, so a screened recovery never settles: {condition}"
+    );
+}
+
+#[test]
+fn documented_certificate_pins_do_not_carry_a_refused_key() {
+    let docs = read_repo_file("../docs/mcp.md");
+    let refused: Vec<(usize, &str)> = docs
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("mechanism: cert_spki") && line.contains("key:"))
+        .map(|(index, line)| (index + 1, line))
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "`pin.key` is refused beside `cert_spki`; write `tls.pin_spki`: {refused:#?}"
+    );
+}
+
+#[test]
+fn the_dependency_policy_names_the_ed25519_version_it_requires() {
+    let policy = read_repo_file("../deny.toml");
+    assert!(
+        policy.contains("{ crate = \"ed25519-dalek:<3.0.0\""),
+        "the policy requires ed25519-dalek 3"
+    );
+    assert!(
+        !policy.contains("ed25519-dalek 2"),
+        "the policy's reasons name a version its own rows ban"
     );
 }
 

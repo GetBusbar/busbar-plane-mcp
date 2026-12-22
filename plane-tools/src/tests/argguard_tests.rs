@@ -1152,6 +1152,13 @@ fn gopher_backslash_userinfo_loopback_is_refused() {
 }
 
 #[test]
+fn a_reference_with_a_special_scheme_and_no_authority_is_refused() {
+    for value in ["file:/etc/passwd", "file:etc/passwd", "ftp:example.com/x"] {
+        assert_refused(value, &[Field::Reference]);
+    }
+}
+
+#[test]
 fn ordinary_values_beside_the_special_schemes_stay_allowed() {
     let undeclared = field_schema(Field::Undeclared);
     for judged in [

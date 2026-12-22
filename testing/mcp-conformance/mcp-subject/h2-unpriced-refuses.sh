@@ -29,8 +29,8 @@ arm_off="$(
       - { budget: 1000000, per: day }" >/dev/null 2>&1 || { echo "boot-failed"; exit 0; }
     read -r kid bound <<<"$(h2_mint h2-oracle)"
     [ -n "$bound" ] || { echo "mint-failed"; exit 0; }
-    read -r st _ <<<"$(h2_call "$bound" "billing-off")"
-    printf "%s %s\n" "$st" "$(h2_usage_field "$kid" spend_cents)"
+    h2_served "$bound" "billing-off" || { echo "call-failed"; exit 0; }
+    printf "200 %s\n" "$(h2_usage_field "$kid" spend_cents)"
   ' _ "$here" "${WORK_ROOT}/off"
 )"
 
@@ -49,8 +49,7 @@ arm_on="$(
       - { budget: 1000000, per: day }" >/dev/null 2>&1 || { echo "boot-failed"; exit 0; }
     read -r kid bound <<<"$(h2_mint h2-oracle)"
     [ -n "$bound" ] || { echo "mint-failed"; exit 0; }
-    read -r st _ <<<"$(h2_call "$bound" "billing-on-unpriced")"
-    [ "$st" = 200 ] || { echo "call-failed $st"; exit 0; }
+    h2_served "$bound" "billing-on-unpriced" || { echo "call-failed"; exit 0; }
     usage_status="$(curl -sS -m 10 -o "$work/usage.json" -w "%{http_code}" \
       -H @/dev/fd/3 3<<<"Authorization: Bearer $H2_ADMIN_TOKEN" \
       "http://127.0.0.1:${H2_ADMIN_PORT}/api/v1/admin/keys/${kid}/usage")" \

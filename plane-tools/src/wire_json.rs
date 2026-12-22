@@ -294,6 +294,10 @@ fn refused() -> json::Error {
 
 const INLINE_MEMBERS: usize = 16;
 
+/// Members one object may hold in [`Members`] before it moves to a tree: sorted insertion shifts
+/// every later entry, so an unbounded run of descending keys would cost quadratic moves.
+const WIDE_MEMBERS: usize = 64;
+
 /// Reusable member stack: keeps up to `INLINE_MEMBERS` inline on the stack before spilling to heap.
 struct Members<'s> {
     inline: [(Cow<'s, str>, Span); INLINE_MEMBERS],
@@ -563,10 +567,24 @@ fn write_object<'s>(
     // Sorted insertion by decoded key; duplicate keys overwrite the earlier value span in place.
     let base = members.len();
     let mut readable = true;
+    let mut wide: BTreeMap<Cow<'s, str>, Span> = BTreeMap::new();
     spans::scan(src, at, |m| {
-        match text(src, Span::new(m.key_start, m.key_start + m.raw_key.len())) {
-            Some(key) => members.insert_sorted(base, key, m.value()),
-            None => readable = false,
+        let Some(key) = text(src, Span::new(m.key_start, m.key_start + m.raw_key.len())) else {
+            readable = false;
+            return;
+        };
+        if !wide.is_empty() {
+            wide.insert(key, m.value());
+            return;
+        }
+        members.insert_sorted(base, key, m.value());
+        let end = members.len();
+        if end - base > WIDE_MEMBERS {
+            for i in base..end {
+                let (key, value) = members.take_entry(i);
+                wide.insert(key, value);
+            }
+            members.truncate(base);
         }
     })
     .filter(|_| readable)
@@ -574,6 +592,16 @@ fn write_object<'s>(
     let end = members.len();
     out.push(b'{');
     let mut first = true;
+    // At most one of the two holds this object's members.
+    for (key, value_span) in &wide {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        write_json_str(key, out);
+        out.push(b':');
+        write_value(src, value_span.start, out, members)?;
+    }
     for i in base..end {
         if !first {
             out.push(b',');

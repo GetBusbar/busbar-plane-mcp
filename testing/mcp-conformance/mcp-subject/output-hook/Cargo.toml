@@ -6,5 +6,4 @@ edition = "2021"
 publish = false
 
 [dependencies]
-busbar-plugin-abi = { path = "../../../crates/busbar-plugin-abi" }
-busbar-contract = { path = "../../../crates/busbar-contract" }
+busbar-plugin-sdk = { path = "../../../crates/busbar-plugin-sdk", features = ["json"] }

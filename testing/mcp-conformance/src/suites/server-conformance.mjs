@@ -57,6 +57,7 @@ test({
     // serverInfo/ttlMs/cacheScope are present. Recorded, never failed.
     ctx.variance('discover.capabilityKeys',
       Object.keys((res.result && res.result.capabilities) || {}).sort());
+    if (!res.result || typeof res.result !== 'object') return;   // failed above; nothing left to record
     ctx.variance('discover.supportedVersions', res.result.supportedVersions);
     ctx.variance('discover.hasInstructions', 'instructions' in res.result);
     ctx.variance('discover.hasTtlMs', 'ttlMs' in res.result);
@@ -398,7 +399,22 @@ test({
  *     and a schema carrying any of them at the top level yields `null`. Those keywords can make an
  *     instance that satisfies `properties` and `required` illegal anyway, so producing one would be
  *     asserting something false about the schema.
+ *   * an instance larger than MAX_SAMPLE_UNITS is not built: nested `minItems` multiply.
  */
+const MAX_SAMPLE_UNITS = 65536;
+
+/** The size of a sample: one per value, and one per character. Counting stops once past the limit. */
+function sampleUnits(value) {
+  if (typeof value === 'string') return 1 + value.length;
+  if (value === null || typeof value !== 'object') return 1;
+  let units = 1;
+  for (const [key, item] of Object.entries(value)) {
+    units += (Array.isArray(value) ? 0 : key.length) + sampleUnits(item);
+    if (units > MAX_SAMPLE_UNITS) break;
+  }
+  return units;
+}
+
 export function sampleArgsFromSchema(schema, depth = 0) {
   if (depth > 6) return null;
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return null;
@@ -414,6 +430,7 @@ export function sampleArgsFromSchema(schema, depth = 0) {
     if (v === undefined) return null;      // a required property this function cannot instantiate
     out[name] = v;
   }
+  if (sampleUnits(out) > MAX_SAMPLE_UNITS) return null;
   return validateAgainstSchema(out, schema).valid ? out : null;
 }
 
@@ -437,7 +454,8 @@ function sampleValue(s, depth = 0) {
       const min = Number.isInteger(s.minItems) ? s.minItems : 0;
       if (min === 0) return [];
       const item = sampleValue(s.items, depth + 1);
-      return item === undefined ? undefined : Array.from({ length: min }, () => item);
+      if (item === undefined || sampleUnits(item) * min > MAX_SAMPLE_UNITS) return undefined;
+      return Array.from({ length: min }, () => item);
     }
     case 'object': {
       const nested = sampleArgsFromSchema({ ...s, type: 'object' }, depth + 1);

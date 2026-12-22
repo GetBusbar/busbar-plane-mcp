@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { mkdtempSync, readFileSync, existsSync, rmSync, chmodSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -172,6 +172,28 @@ test('standalone descriptor-3 mode retains fallback authorization', { timeout: 5
       catch (error) { if (Date.now() >= deadline) throw error; await delay(10); }
     }
     assert.equal(await response.text(), `Bearer ${bearer}`);
+  } finally { await fixture.stop(); await close(upstream); }
+});
+
+test('a repeated request header reaches the upstream as it was sent, not joined into one', { timeout: 5000 }, async () => {
+  const seen = [];
+  const upstream = createServer((req, res) => {
+    seen.push(req.rawHeaders.filter((_, index) => index % 2 === 1
+      && req.rawHeaders[index - 1].toLowerCase() === 'mcp-name'));
+    res.end();
+  });
+  const fixture = start(await listen(upstream));
+  try {
+    const port = await fixture.port();
+    await writeFile(fixture.fifo, `${bearer}\n${admin}\n`, { flag: 'r+' });
+    while (existsSync(fixture.fifo)) await delay(10);
+    const outbound = httpRequest({ host: '127.0.0.1', port, path: '/mcp', method: 'POST',
+      headers: { 'mcp-name': ['first', 'second'] }, signal: AbortSignal.timeout(2000) });
+    outbound.end();
+    const [response] = await once(outbound, 'response');
+    response.resume();
+    await once(response, 'end');
+    assert.deepEqual(seen, [['first', 'second']]);
   } finally { await fixture.stop(); await close(upstream); }
 });
 

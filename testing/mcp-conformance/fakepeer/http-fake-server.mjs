@@ -375,12 +375,16 @@ const server = createServer((req, res) => {
         this.done = true;
         pending = pending.filter((x) => x !== this);
         queued = queued.filter((x) => x !== this);
+        const { socket } = res;
+        const destroy = () => { socket?.destroy(); };
+        const chunks = partial.length ? [...this.frames, partial] : this.frames;
+        if (chunks.length === 0) { destroy(); return; }
+        // Destroying a socket discards what it has not sent, so the teardown waits for the last write.
         try {
           res.writeHead(200, { 'content-type': 'application/json' });
-          for (const f of this.frames) res.write(f);
-          if (partial.length) res.write(partial);
-        } catch { /* headers already sent */ }
-        try { res.socket.destroy(); } catch { /* already gone */ }
+          for (const chunk of chunks.slice(0, -1)) res.write(chunk);
+          res.write(chunks.at(-1), destroy);
+        } catch { destroy(); }
       },
       // The mode changed under us: this request belongs to a peer that no longer exists.
       abandon() {

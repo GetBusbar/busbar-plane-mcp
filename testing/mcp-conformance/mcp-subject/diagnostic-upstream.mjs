@@ -441,7 +441,7 @@ function toolListFor(url) {
   // operator's direct listing and that /mcp/<server>/ request address the same
   // fixture registration, never the aggregate catalogue at /mcp.
   const m = /^\/mcp\/([a-z_]+)\/?(?:\?|$)/.exec(url || "");
-  const subset = m && SUBSETS[m[1]];
+  const subset = m && Object.hasOwn(SUBSETS, m[1]) && SUBSETS[m[1]];
   if (!subset) return TOOL_LIST;
   return TOOL_LIST.filter((t) => subset.includes(t.name));
 }
@@ -554,9 +554,10 @@ const server = createServer((req, res) => {
       });
     }
     if (msg.method === "tools/call") {
-      const tool = TOOLS[msg?.params?.name];
+      // Own properties only: `constructor` and its like are not tools.
+      const tool = typeof name === "string" && Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined;
       if (!tool) {
-        return rpcError(res, 200, id, -32602, `unknown tool ${msg?.params?.name}`);
+        return rpcError(res, 200, id, -32602, `unknown tool ${name}`);
       }
       if (msg.params.name === 'input_required_result_elicitation') {
         const responses = msg.params.inputResponses;

@@ -186,12 +186,15 @@ test({
 test({
   id: 'CONC.NULL-ID-REJECTED',
   title: 'a request with id null is not treated as a valid request',
-  role: 'server', area: 'concurrency', tier: 'pr', peer: 'fake',
+  role: 'server', area: 'concurrency', tier: 'pr', peer: 'fake', timing: true,
   catches: 'Accepting id:null, which MCP forbids, producing responses no client can correlate.',
   run: (ctx) => withServer(ctx, async (peer) => {
     peer.sendRaw('{"jsonrpc":"2.0","id":null,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}\n');
     peer.send(request('after-null', 'server/discover'));
     await peer.waitForId('after-null');
+    // Replies may arrive in any order, so the next answer does not rule out a later one to the null id.
+    await peer.quiesce(300);
+    await peer.stop();
     const nullReplies = peer.messages.filter((m) => m && m.id === null && 'result' in m);
     // The spec forbids the CLIENT from sending id:null. It does not state the
     // server's obligation. A successful RESULT for id:null is the bad outcome,
