@@ -518,6 +518,27 @@ fn a_resumed_call_rides_the_kept_session_or_climbs_afresh_when_it_is_gone() {
     )
     .unwrap();
     assert!(ladder.resumed());
+    let mut accepted = Ladder::resume(
+        template(),
+        Revision::R2025_06_18,
+        texts.hold(SESSION),
+        &texts,
+    )
+    .unwrap()
+    .0;
+    accepted.accept_resumed();
+    assert!(!accepted.resumed());
+    assert!(matches!(
+        accepted.called(
+            Answer {
+                status: 404,
+                raw: Vec::new(),
+                sse: false,
+            },
+            &texts,
+        ),
+        Next::Settle(_)
+    ));
     assert_eq!(ladder.rung(), Rung::Calling);
     assert_eq!(field(&call, "mcp-session-id"), Some(SESSION));
     assert_eq!(field(&call, "mcp-protocol-version"), Some("2025-06-18"));

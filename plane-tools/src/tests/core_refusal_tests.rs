@@ -153,3 +153,19 @@ fn failed_sse_reconnect_404_never_reinitializes_or_replays_cached_tool_post() {
         "ladder must never re-enter Initializing on reconnect 404"
     );
 }
+
+#[test]
+fn failed_sse_reconnect_downgrades_retryable_verdicts_to_hard() {
+    assert_eq!(
+        sse_resume_attempt_verdict(true, plane::ATT_RETRY),
+        plane::ATT_HARD
+    );
+    assert_eq!(
+        sse_resume_attempt_verdict(true, plane::ATT_HARD),
+        plane::ATT_HARD
+    );
+    assert_eq!(
+        sse_resume_attempt_verdict(false, plane::ATT_RETRY),
+        plane::ATT_RETRY
+    );
+}
