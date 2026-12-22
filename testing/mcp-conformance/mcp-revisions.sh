@@ -41,10 +41,15 @@ export MCP_SUBJECT_REFERENCE_UPSTREAM="$MCP_SDK_FIXTURE" MCP_SUBJECT_WORKDIR="$R
 peer_port="$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{const p=s.address().port;s.close(()=>console.log(p))})')"
 [ -n "$peer_port" ] || die "no free loopback port for the control peer"
 ( PORT="$peer_port" exec node "$MCP_SDK_FIXTURE" ) >"$R/peer.log" 2>&1 & PEER=$!
+peer_deadline=$((SECONDS + 240))
 until curl -s -o /dev/null --max-time 5 "http://localhost:$peer_port/mcp" -X POST -H 'content-type: application/json' -d '{}'; do
   kill -0 "$PEER" 2>/dev/null || { tail -30 "$R/peer.log" >&2; die "the control peer exited during boot"; }
+  [ "$SECONDS" -lt "$peer_deadline" ] || { tail -30 "$R/peer.log" >&2; die "the control peer never answered on port $peer_port"; }
   sleep 2
 done
+# Something answered. A peer that lost its port to another process exits shortly after it starts.
+sleep 2
+kill -0 "$PEER" 2>/dev/null || { tail -30 "$R/peer.log" >&2; die "the control peer exited; another process answered on its port"; }
 
 # shellcheck source=/dev/null
 . testing/mcp-conformance/mcp-subject/boot.sh
@@ -53,7 +58,7 @@ boot_busbar_subject
 
 printf 'revision\tleg\tselector\tscenarios_listed\tscenarios_run\tscenarios_whole\tchecks_passed\tchecks_failed\tchecks_warned\tchecks_skipped\trc\n' > "$R/summary.tsv"
 printf 'revision\tscenario\tcheck\tdescription\n' > "$R/failures.tsv"
-bad=""
+bad="" ran=0
 for rev in $REVISIONS; do
   sel=--spec-version
   [ -f "$(dirname "$MCP_OFFICIAL_CLI")/../requirements/$rev.yaml" ] && sel=--requirements
@@ -69,6 +74,7 @@ for rev in $REVISIONS; do
     printf '%s\t-\t%s\t0\t-\t-\t-\t-\t-\t-\tno third-party scenarios at this pin\n' "$rev" "$sel $rev" >> "$R/summary.tsv"
     continue
   fi
+  ran=$((ran + 1))
   n="$(awk 'END { print NR }' "$expected")"
   for leg in control subject; do
     url="http://localhost:$peer_port/mcp"; [ "$leg" = subject ] && url="$SUBJECT_URL"
@@ -86,4 +92,5 @@ done
 cat "$R/summary.tsv"
 cat "$R/failures.tsv"
 [ -z "$bad" ] || die "revisions not whole:$bad (summary.tsv and failures.tsv in $R; a red third-party row stays red)"
-say "every revision whole"
+[ "$ran" -gt 0 ] || die "no selected revision had any scenario at this pin: nothing was judged"
+say "every revision with scenarios at this pin whole"

@@ -57,9 +57,8 @@ req_before="$(h2_read_usage_field requests "$kid" <<<"$usage_before")" \
 spend_before="$(h2_read_usage_field spend_cents "$kid" <<<"$usage_before")" \
   || h2_verdict FAIL "baseline usage missing valid spend_cents"
 
-call_reply="$(h2_call "$bound" "meter")" || h2_verdict FAIL "tools/call transport failed"
-read -r meter_status meter_body <<<"$call_reply"
-[ "$meter_status" = "200" ] || { failures=$((failures+1)); detail="${detail}meter_status=${meter_status}(want 200): ${meter_body}; "; }
+# Served means the upstream's own echo came back: an RPC error can arrive with HTTP 200 too.
+h2_served "$bound" "meter" || h2_verdict FAIL "tools/call was not served by the upstream"
 
 usage_after="$(h2_usage "$kid")" || h2_verdict FAIL "post-call usage request failed"
 req_after="$(h2_read_usage_field requests "$kid" <<<"$usage_after")" \

@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
+import { formatLaunch } from '../src/core/stdio-peer.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VERSION = '2026-07-28';
@@ -22,7 +23,7 @@ if (!bearerFile || !witness || !process.env.MCP_FAKE_TRANSCRIPT) {
 }
 const bearer = readFileSync(bearerFile, 'utf8').trim();
 if (!bearer) throw new Error('reference host credential is empty');
-const expectedCommand = `${process.execPath} ${resolve(HERE, '../fakepeer/fake-server.mjs')}`;
+const expectedCommand = formatLaunch([process.execPath, resolve(HERE, '../fakepeer/fake-server.mjs')]);
 if (process.env.MCP_SEAM_UPSTREAM_CMD !== expectedCommand) {
   throw new Error('reference host supports the configured battery fake peer only');
 }
@@ -33,6 +34,9 @@ let closing = false;
 const active = new Set();
 const digest = (value) => createHash('sha256').update(value).digest('hex');
 const complete = (value) => ({ resultType: 'complete', ...value });
+// The revision requires caching hints on these results. Nothing here may be reused or shared.
+const cacheable = (value) => complete({ ttlMs: 0, cacheScope: 'private', ...value });
+const METHOD_NOT_FOUND = -32601;
 const envelope = (method, params = {}) => ({ jsonrpc: '2.0', id: randomUUID(), method,
   params: { ...params, _meta: {
     'io.modelcontextprotocol/protocolVersion': VERSION,
@@ -137,10 +141,17 @@ async function upstreamCall(url, method, params) {
   }
 }
 
+function isRpcError(text) {
+  try {
+    const message = JSON.parse(text);
+    return message?.jsonrpc === '2.0' && Number.isInteger(message.error?.code);
+  } catch { return false; }
+}
+
 async function start() {
   const upstreams = [await upstream(0), await upstream(1)];
   async function dispatch(message) {
-    if (message.method === 'server/discover') return complete({ supportedVersions: [VERSION],
+    if (message.method === 'server/discover') return cacheable({ supportedVersions: [VERSION],
       serverInfo: { name: 'independent-reference-host', version: '1.0.0' }, capabilities: { tools: {} } });
     if (message.method === 'tools/list') {
       const tools = [];
@@ -153,7 +164,7 @@ async function start() {
           inputSchema: tool.inputSchema,
           ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}) });
       }
-      return complete({ tools });
+      return cacheable({ tools });
     }
     if (message.method === 'tools/call') {
       const name = message.params?.name;
@@ -169,7 +180,7 @@ async function start() {
         return complete({ isError: true, content: [{ type: 'text', text: `Upstream call failed: ${error.message}` }] });
       }
     }
-    throw new Error(`unsupported reference-host method ${message.method}`);
+    throw Object.assign(new Error('Method not found'), { code: METHOD_NOT_FOUND });
   }
 
   front = createServer(async (req, res) => {
@@ -190,9 +201,15 @@ async function start() {
       }) + '\n', { mode: 0o600 });
       if (message.id === undefined) { res.writeHead(202).end(); return; }
       let reply;
+      let status = 200;
       try { reply = { jsonrpc: '2.0', id: message.id, result: await dispatch(message) }; }
-      catch (error) { reply = { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: error.message } }; }
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
+      catch (error) {
+        const unknown = error.code === METHOD_NOT_FOUND;
+        if (unknown) status = 404;
+        reply = { jsonrpc: '2.0', id: message.id,
+          error: { code: unknown ? METHOD_NOT_FOUND : -32603, message: error.message } };
+      }
+      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
     } catch (error) {
       res.writeHead(400).end(String(error));
     }
@@ -207,8 +224,11 @@ async function start() {
     const work = (async () => {
       const response = await fetch(frontUrl, { method: 'POST',
         headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' }, body: line });
-      if (!response.ok) throw new Error(`reference front door returned HTTP ${response.status}`);
       const text = await response.text();
+      // An unknown method is answered 404 with its JSON-RPC error, which is a reply like any other.
+      if (!response.ok && !(response.status === 404 && isRpcError(text))) {
+        throw new Error(`reference front door returned HTTP ${response.status}`);
+      }
       if (text) process.stdout.write(`${text}\n`);
     })().catch((error) => { console.error(error); void stop(1); }).finally(() => pending.delete(work));
     pending.add(work);

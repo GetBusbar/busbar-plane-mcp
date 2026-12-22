@@ -77,6 +77,8 @@ echo "subject armed: running the battery for real. A failure from here is an iss
 echo
 
 mkdir -p reports
+# A battery that refuses to run writes no report; one left by an earlier run must not be read as its answer.
+rm -f reports/subject.json reports/differential.json
 
 # PREFLIGHT. A wrong launch command is the commonest way to arm this job badly,
 # and without this check every test waits out its failsafe timeout before the

@@ -167,14 +167,27 @@ thread_local! {
     static CAPABILITIES_STAGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many bytes the last guard dropped on this thread wiped; `None` where one was left as it was.
+    static STAGE_WIPED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Overwrites every byte with zero. `black_box` keeps the write, though nothing reads it back.
+fn wipe(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
 /// Zeroizes and clears `CAPABILITIES_STAGE` on drop (including unwind), dropping buffers over `CAPABILITIES_STAGE_KEEP`.
 struct CapabilitiesStageGuard(Vec<u8>);
 
 impl Drop for CapabilitiesStageGuard {
     fn drop(&mut self) {
         let mut buf = std::mem::take(&mut self.0);
-        buf.fill(0);
-        std::hint::black_box(buf.as_mut_slice());
+        wipe(&mut buf);
+        #[cfg(test)]
+        STAGE_WIPED.set(buf.iter().all(|b| *b == 0).then_some(buf.len()));
         buf.clear();
         if buf.capacity() <= CAPABILITIES_STAGE_KEEP {
             CAPABILITIES_STAGE.set(buf);
@@ -537,11 +550,23 @@ mod capabilities_stage_tests {
     fn capabilities_stage_is_wiped_and_cleared_after_validation() {
         let body = br#"{"extensions":{"org.example/cap":{"token":"canary-secret-capability"}}}"#;
         let span = spans::Span::new(0, body.len());
+        STAGE_WIPED.set(None);
         assert!(valid_modern_capabilities(body, span));
+        assert!(
+            STAGE_WIPED.get().is_some_and(|wiped| wiped > 0),
+            "the staged capability bytes must be zero before the buffer is cleared"
+        );
         let retained = CAPABILITIES_STAGE.take();
         assert!(
             retained.is_empty(),
-            "CAPABILITIES_STAGE must not retain unwiped capability bytes after validation"
+            "CAPABILITIES_STAGE must not retain capability bytes after validation"
         );
+    }
+
+    #[test]
+    fn wipe_zeroes_every_byte() {
+        let mut buf = *b"canary-secret-capability";
+        wipe(&mut buf);
+        assert_eq!(buf, [0; 24]);
     }
 }

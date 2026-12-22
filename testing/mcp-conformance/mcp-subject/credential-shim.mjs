@@ -145,11 +145,15 @@ const server = http.createServer(async (req, res) => {
       } catch { upstream.destroy(); res.destroy(); }
     });
   }
-  const headers = { ...req.headers, host: `127.0.0.1:${upstreamPort}` };
-  // Case-insensitively, because a client may send `Authorization` in any case and Node lowercases
-  // incoming header names but a future refactor of this object must not depend on that.
-  const alreadyAuthenticated = Object.keys(headers).some((h) => h.toLowerCase() === 'authorization');
-  if (!alreadyAuthenticated) headers.authorization = `Bearer ${token}`;
+  // From the raw list: `req.headers` joins a repeated header into one, or drops the repeat, and busbar
+  // must judge the headers the client sent. Names are matched in any case.
+  const headers = Object.create(null);
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    const name = req.rawHeaders[i].toLowerCase();
+    (headers[name] ??= []).push(req.rawHeaders[i + 1]);
+  }
+  headers.host = `127.0.0.1:${upstreamPort}`;
+  headers.authorization ??= `Bearer ${token}`;
 
   const upstream = http.request(
     { host: '127.0.0.1', port: Number(upstreamPort), path: req.url, method: req.method, headers },

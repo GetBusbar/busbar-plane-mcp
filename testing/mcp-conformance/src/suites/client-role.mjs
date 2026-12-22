@@ -19,12 +19,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from '../core/runner.mjs';
+import { formatLaunch } from '../core/stdio-peer.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FAKE = resolve(HERE, '../../fakepeer/fake-server.mjs');
 
 function fakeLaunch() {
-  return `${process.execPath} ${FAKE}`;
+  return formatLaunch([process.execPath, FAKE]);
 }
 
 /**
@@ -121,7 +122,9 @@ function inputRetries(obs, inputKey, inputMethod) {
         const challenge = candidates.length === 1 ? candidates[0] : {};
         retries.push({ request: challenge.request, result: challenge.result, retry: m,
           response: m.params.inputResponses[inputKey] });
-        challenges.delete(m.method);
+        // One challenge is answered; the others still await their retries, and none can be told apart now.
+        if (candidates.length === 1) challenges.delete(m.method);
+        else challenges.set(m.method, Array.from({ length: candidates.length - 1 }, () => ({})));
       }
       sent.set(m.id, m);
     } else if (entry.direction === 'server->client' && m.id !== undefined && !m.method) {

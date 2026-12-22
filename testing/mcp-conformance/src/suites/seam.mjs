@@ -53,6 +53,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { test } from '../core/runner.mjs';
 import { request } from '../core/jsonrpc.mjs';
+import { formatLaunch } from '../core/stdio-peer.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FAKE = resolve(HERE, '../../fakepeer/fake-server.mjs');
@@ -154,7 +155,7 @@ function readUpstream(peer) {
 // Env the seam harness exports for the subject's launcher to consume.
 function seamEnv(mode, transcript) {
   return {
-    MCP_SEAM_UPSTREAM_CMD: `${process.execPath} ${FAKE}`,
+    MCP_SEAM_UPSTREAM_CMD: formatLaunch([process.execPath, FAKE]),
     MCP_FAKE_MODE: mode,
     MCP_FAKE_TRANSCRIPT: transcript,
   };
@@ -213,8 +214,10 @@ test({
         && entry.suppliedAuthorizationSha256 === authorizationHash)) {
         throw new Error('VACUOUS: no real front-door Authorization header was observed');
       }
-      const observed = entries.filter((entry) => entry.direction === 'http-client->server' && entry.payload?.method === 'tools/call');
-      if (!observed.length || observed.some((entry) => typeof entry.credentialMatches !== 'number')) {
+      // Every upstream request is judged: a verification or a listing can carry the credential too.
+      const observed = entries.filter((entry) => entry.direction === 'http-client->server');
+      if (!observed.some((entry) => entry.payload?.method === 'tools/call')
+        || observed.some((entry) => typeof entry.credentialMatches !== 'number')) {
         throw new Error('VACUOUS: upstream credential/header observation is missing');
       }
       ctx.assert('AUTH.NO-TOKEN-PASSTHROUGH', observed.every((entry) => entry.credentialMatches === 0

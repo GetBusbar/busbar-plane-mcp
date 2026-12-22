@@ -375,7 +375,9 @@ fn current(mut top: Map, format: Option<u64>) -> Result<Settled, Fail> {
                 fields.insert(String::from("upstream_credentials"), Value::from("own"));
             }
         }
-        if name == ROUTES_KEY || section.insert(String::from(name), def).is_some() {
+        if matches!(name, ROUTES_KEY | "hooks" | "upstream_credentials")
+            || section.insert(String::from(name), def).is_some()
+        {
             return Err(config_error(format!(
                 "servers.{name}: the name is reserved for a section key"
             )));

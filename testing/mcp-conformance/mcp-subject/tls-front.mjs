@@ -31,7 +31,9 @@ const server = createServer(
     front.on('error', () => back.destroy());
     back.on('error', () => front.destroy());
     front.on('close', () => back.destroy());
-    back.on('close', () => front.destroy());
+    // An upstream that ended cleanly has already ended `front` through the pipe, and `front` closes once
+    // it has written what it holds. Reading on lets the client's own end arrive; `back` takes no more.
+    back.on('close', () => { if (back.readableEnded) front.resume(); else front.destroy(); });
   },
 );
 server.on('tlsClientError', () => {});

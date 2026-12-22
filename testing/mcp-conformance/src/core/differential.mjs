@@ -66,6 +66,7 @@ export function compare(controlResults, subjectResults, opts = {}) {
   const divergences = [];
   const regressions = [];
   const incomplete = [];
+  const unmeasured = [];
   const missing = [];
   const explained = [];
 
@@ -93,9 +94,14 @@ export function compare(controlResults, subjectResults, opts = {}) {
     }
 
     // A subject error or unevaluated failure remains unresolved even if the control also failed.
-    const skippedMeasuredControl = s?.verdict === 'SKIP' && c?.verdict === 'PASS';
-    if (s && (skippedMeasuredControl || s.verdict === 'ERROR' || s.verdict === 'FAIL') && subjectFailures.length === 0) {
+    // A scenario the subject skipped was not measured, whatever the control did. Only when both sides
+    // skipped it is there nothing to hold against the subject; it is then listed, never counted as run.
+    const subjectUnmeasured = s?.verdict === 'SKIP' && c?.verdict !== 'SKIP';
+    if (s && (subjectUnmeasured || s.verdict === 'ERROR' || s.verdict === 'FAIL') && subjectFailures.length === 0) {
       incomplete.push({ testId: id, title: s.title, verdict: s.verdict, error: s.error });
+    }
+    if (s?.verdict === 'SKIP' && c?.verdict === 'SKIP') {
+      unmeasured.push({ testId: id, title: s.title, error: s.error });
     }
 
     if (!s || !c) {
@@ -153,6 +159,7 @@ export function compare(controlResults, subjectResults, opts = {}) {
       divergences: divergences.length,
       missing: missing.length,
       incomplete: incomplete.length,
+      unmeasured: unmeasured.length,
       explainedMissing: explained.length,
     },
     failures,
@@ -161,6 +168,7 @@ export function compare(controlResults, subjectResults, opts = {}) {
     missing,
     explainedMissing: explained,
     incomplete,
+    unmeasured,
   };
 }
 
@@ -172,7 +180,8 @@ export function renderDifferential(report) {
   L.push('');
   L.push(`  spec failures : ${report.counts.failures}`);
   L.push(`  regressions   : ${report.counts.regressions}  (control passed, subject did not)`);
-  L.push(`  incomplete    : ${report.counts.incomplete || 0}  (subject errors or unverified failures)`);
+  L.push(`  incomplete    : ${report.counts.incomplete || 0}  (subject errors, unverified failures, or scenarios only the subject skipped)`);
+  L.push(`  unmeasured    : ${report.counts.unmeasured || 0}  (skipped on both sides)`);
   L.push(`  divergences   : ${report.counts.divergences}  (both legal, behaviour differs)`);
   L.push(`  missing tests : ${report.counts.missing}  (ran on one side only, UNEXPLAINED — blocking)`);
   L.push(`  explained     : ${report.counts.explainedMissing || 0}  (absent because that side did not measure the role)`);
@@ -251,9 +260,12 @@ export function renderDifferential(report) {
 
   L.push('='.repeat(78));
   for (const row of report.incomplete || []) L.push(`  [${row.testId}] ${row.verdict}: ${row.error || 'subject did not complete verification'}`);
+  for (const row of report.unmeasured || []) L.push(`  [${row.testId}] skipped on both sides: ${row.error || 'no reason recorded'}`);
   const gate = report.counts.failures + report.counts.regressions + report.counts.missing + (report.counts.incomplete || 0);
+  const notRun = (report.counts.unmeasured || 0) + (report.counts.explainedMissing || 0);
   L.push(gate === 0
-    ? 'RESULT: no spec failures, no regressions, and every scenario ran on both sides.'
+    ? `RESULT: no spec failures, no regressions, and ${notRun === 0 ? 'every scenario ran on both sides'
+      : `${notRun} scenario(s) not compared (skipped on both sides, or absent with an explanation)`}.`
     : `RESULT: ${gate} blocking finding(s). See SPEC FAILURES, REGRESSIONS and MISSING above.`);
   L.push('='.repeat(78));
   return L.join('\n');

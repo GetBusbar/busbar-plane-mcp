@@ -352,7 +352,10 @@ pub(crate) mod wait {
 pub(crate) enum Stage {
     Answered,
     Gathering,
-    Redeeming { prompt: bool, roots_bound: bool },
+    Redeeming {
+        prompt: bool,
+        roots_bound: bool,
+    },
     Judging,
     AppsMap,
     AppsGrant,
@@ -363,6 +366,8 @@ pub(crate) enum Stage {
     Forwarded,
     Session,
     AskReply,
+    /// The commit that spends the pending ask an SSE reply answers is in flight.
+    AskReplyRedeeming,
     TaskRead,
     TaskCommit,
 }
@@ -538,6 +543,20 @@ struct SseResume {
     exchange: u32,
     attempts: u8,
     waiting_timer: bool,
+    /// When the reconnect may be sent (the host's monotonic clock).
+    due_ns: u64,
+}
+
+impl SseResume {
+    /// Claim a waiting reconnect whose delay has passed. A runner's timer that fires earlier is
+    /// its own tick and leaves the reconnect waiting.
+    fn take_due(&mut self, now_ns: u64) -> bool {
+        let due = self.waiting_timer && now_ns >= self.due_ns;
+        if due {
+            self.waiting_timer = false;
+        }
+        due
+    }
 }
 
 pub(crate) enum SendGate<'a> {
@@ -604,6 +623,8 @@ pub struct Call {
     // Lets a verified tool reuse an idless negotiation after its listing ladder is released.
     idless_revision: Option<crate::revision::Revision>,
     kept: Option<(crate::revision::Revision, crate::ladder::TextId)>,
+    /// Whether the record behind `kept` says its member accepts `logging/setLevel`.
+    kept_logging: bool,
     pub(crate) texts: crate::ladder::Texts,
     kept_cache: Option<crate::ladder::KeptCache>,
     kept_scope: Option<(crate::revision::Revision, crate::sessions::SessionId)>,
@@ -737,12 +758,17 @@ impl Call {
         wire::finish(out)
     }
 
-    pub(crate) fn arm_runner(&mut self, out: &mut Out<'_>, at: u64) -> Result<(), Fail> {
+    /// Arm the runner's one timer: the earliest of `at`, its lease's end and a waiting SSE reconnect.
+    pub(crate) fn arm_runner(&mut self, out: &mut impl Writer, at: u64) -> Result<(), Fail> {
         let at = self
             .task
             .as_ref()
             .filter(|t| t.live)
             .map_or(at, |t| t.limit_wake(at));
+        let at = self
+            .sse_resume
+            .filter(|resume| resume.waiting_timer)
+            .map_or(at, |resume| at.min(resume.due_ns));
         self.runner_due = Some(at);
         wire::wake_at(out, self.runner_wake(at))
     }
@@ -893,6 +919,7 @@ impl Call {
             ladder: None,
             idless_revision: None,
             kept: None,
+            kept_logging: false,
             texts: crate::ladder::Texts::default(),
             kept_cache: None,
             kept_scope: None,
@@ -2242,17 +2269,19 @@ impl Mcp {
     }
 
     fn fail_sse_ask(
+        &self,
         admitted: &AdmittedCall,
         s: &mut Call,
         begun: bool,
         refusal: &AskRefusal,
         out: &mut Out<'_>,
     ) -> Result<bool, Fail> {
-        let (refusal, _) = refusal.for_call(admitted);
+        let (refusal, line) = refusal.for_call(admitted);
         if begun {
             s.progress.begin_stream();
         }
         s.failed = true;
+        self.record_line(out, &mut s.scratch, &line)?;
         s.refuse(out, &refusal)?;
         wire::up_cut(out)?;
         Ok(false)
@@ -2271,7 +2300,7 @@ impl Mcp {
         };
         let method = crate::checks::text_member(message, "method");
         let Some(up_id) = crate::checks::member(message, "id").map(Raw::from_written) else {
-            return Self::fail_sse_ask(
+            return self.fail_sse_ask(
                 &admitted,
                 s,
                 *begun,
@@ -2290,7 +2319,7 @@ impl Mcp {
                     | crate::tools_config::ASK_ROOTS
             )
         ) {
-            return Self::fail_sse_ask(
+            return self.fail_sse_ask(
                 &admitted,
                 s,
                 *begun,
@@ -2309,7 +2338,7 @@ impl Mcp {
             .and_then(|d| d.max_input_required_rounds)
             .unwrap_or(crate::tools_config::DEFAULT_MAX_INPUT_REQUIRED_ROUNDS);
         if s.ask_rounds >= cap {
-            return Self::fail_sse_ask(
+            return self.fail_sse_ask(
                 &admitted,
                 s,
                 *begun,
@@ -2322,7 +2351,7 @@ impl Mcp {
         }
         s.ask_rounds += 1;
         if !def.is_some_and(|d| d.grants.allows(ask)) {
-            return Self::fail_sse_ask(
+            return self.fail_sse_ask(
                 &admitted,
                 s,
                 *begun,
@@ -2336,7 +2365,7 @@ impl Mcp {
         let caller_declares =
             crate::call::session_declares_ask(&admitted, s.session_caps.as_ref(), ask);
         if !caller_declares {
-            return Self::fail_sse_ask(
+            return self.fail_sse_ask(
                 &admitted,
                 s,
                 *begun,
@@ -2357,13 +2386,13 @@ impl Mcp {
                 &bounds,
                 std::iter::once(message),
             ) {
-                return Self::fail_sse_ask(&admitted, s, *begun, &refusal, out);
+                return self.fail_sse_ask(&admitted, s, *begun, &refusal, out);
             }
         }
         let req = match crate::registry::read_request(s.member_revision(), message) {
             Ok(req) => req,
             Err(err) => {
-                return Self::fail_sse_ask(
+                return self.fail_sse_ask(
                     &admitted,
                     s,
                     *begun,
@@ -2376,7 +2405,7 @@ impl Mcp {
             }
         };
         if let Err(err) = crate::registry::check_operation(s.caller_revision(), &req.operation) {
-            return Self::fail_sse_ask(
+            return self.fail_sse_ask(
                 &admitted,
                 s,
                 *begun,
@@ -2408,7 +2437,7 @@ impl Mcp {
         )
         .is_err()
         {
-            return Self::fail_sse_ask(
+            return self.fail_sse_ask(
                 &admitted,
                 s,
                 *begun,
@@ -2422,7 +2451,7 @@ impl Mcp {
         s.sse_frame_buf.clear();
         s.sse_frame_buf.extend_from_slice(b"event: message\ndata: ");
         if crate::codec::wire_json::canonical(&s.scratch, &mut s.sse_frame_buf).is_err() {
-            return Self::fail_sse_ask(
+            return self.fail_sse_ask(
                 &admitted,
                 s,
                 *begun,
@@ -2435,7 +2464,7 @@ impl Mcp {
         }
         s.sse_frame_buf.extend_from_slice(b"\n\n");
         if s.sse_frame_buf.len() > crate::call::PROGRESS_FRAME_MAX {
-            return Self::fail_sse_ask(
+            return self.fail_sse_ask(
                 &admitted,
                 s,
                 *begun,
@@ -2456,11 +2485,17 @@ impl Mcp {
         let member_rev = s.member_revision();
         s.sse_frame_buf.clear();
         let mut encoded = std::mem::take(&mut s.sse_frame_buf);
+        // The reply is a request of its own: it presents the token scope this call was sent with.
+        let scope = s
+            .up_scope
+            .as_deref()
+            .filter(|_| def.is_some_and(|d| d.exchanges_token));
         let ok = crate::sessions::PendingSseAsk::encode_borrowed_into(
             &admitted.entry.server,
             s.upstream_session_id(),
             member_rev,
             &up_id,
+            scope,
             &mut encoded,
         );
         if !ok {
@@ -2517,16 +2552,49 @@ impl Mcp {
             };
             return s.direct(out, refusal.status, &refusal.body());
         }
+        // Two replies can both read the pending ask. Only the one whose commit removes it forwards.
         let ses_key = flows::ses_id(s);
-        wire::delete_caller_at(
-            out,
+        crate::commit_writer::key_into(
             &mut s.scratch,
             format_args!("{}", crate::sessions::AskReplyKey(&ses_key, &reply.id)),
         )?;
-        wire::forward(out, &pending.member, false)?;
-        s.stage = Stage::Forwarded;
-        s.touch_session(out);
+        let key = std::str::from_utf8(&s.scratch).map_err(|_| Fail::unsupported())?;
+        wire::commit_redeem(out, COMMIT_CHECK, key, None)?;
+        s.waiting |= wait::COMMIT;
+        s.stage = Stage::AskReplyRedeeming;
         Ok(())
+    }
+
+    /// The pending ask's redemption was answered: forward the reply that spent it, and accept one
+    /// that found it spent as a reply to no pending ask is accepted.
+    fn sse_ask_reply_redeemed(
+        s: &mut Call,
+        committed: Option<CommittedRec>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        match ask_redeemed(committed, false) {
+            Ok(()) => {
+                let Some(pending) = s
+                    .sse_ask_reply
+                    .as_ref()
+                    .and_then(|reply| reply.pending.as_ref())
+                else {
+                    return Err(Fail::unsupported());
+                };
+                wire::forward(out, &pending.member, false)?;
+                s.stage = Stage::Forwarded;
+                s.touch_session(out);
+                Ok(())
+            }
+            Err(Rejected::AlreadySpent) => {
+                s.touch_session(out);
+                s.direct(out, STATUS_ACCEPTED, &[])
+            }
+            Err(why) => {
+                let refusal = ask_refusal_for(s, why);
+                s.direct(out, refusal.status, &refusal.body())
+            }
+        }
     }
 
     fn sse_ask_reply_upstream(
@@ -2563,6 +2631,15 @@ impl Mcp {
         if def.transport == Some(ServerTransport::Stdio) {
             return Err(Fail::unsupported());
         }
+        if def.exchanges_token && pending.scope.is_none() {
+            return wire::attempt(
+                out,
+                plane::ATT_HARD,
+                plane::FC_NONE,
+                0,
+                "the pending ask names no token scope for this member",
+            );
+        }
         let Some(rewritten) = busbar_plugin_sdk::spans::apply_top(
             reply.body.as_bytes(),
             &[busbar_plugin_sdk::spans::Edit::Set(
@@ -2591,6 +2668,9 @@ fn write_sse_ask_reply_request(
     let path = crate::call::into_path(url);
     out.put_text(generic::H_METHOD, "POST")?;
     out.put_text(generic::H_PATH, &path)?;
+    if let Some(scope) = pending.scope.as_deref() {
+        out.put_text(tag::UP_SCOPE, scope)?;
+    }
     out.put_pair(generic::PAIR, "content-type", b"application/json")?;
     out.put_pair(
         generic::PAIR,
@@ -3414,10 +3494,19 @@ impl Mcp {
             &lowered
         } else if let Some((revision, session)) = warm {
             let (climb, resumed) = crate::ladder::Ladder::resume_with_log(
-                template, *revision, *session, &s.texts, log_level,
+                template,
+                *revision,
+                *session,
+                &s.texts,
+                log_level.filter(|_| s.kept_logging),
             )
             .map_err(unrepresentable)?;
-            s.ladder = Some(climb);
+            // The caller's level stays with the climb: an expired session is negotiated afresh.
+            s.ladder = Some(
+                climb
+                    .with_log_level(log_level)
+                    .with_upstream_logging(s.kept_logging),
+            );
             lowered = resumed;
             &lowered
         } else if start_session {
@@ -3499,7 +3588,7 @@ impl Mcp {
                 let (climb, resumed) =
                     crate::ladder::Ladder::resume(template, *revision, *session, &s.texts)
                         .map_err(unrepresentable)?;
-                s.ladder = Some(climb);
+                s.ladder = Some(climb.with_upstream_logging(s.kept_logging));
                 lowered = resumed;
                 &lowered
             }
@@ -4026,6 +4115,7 @@ impl Mcp {
                         previous.extend_from_slice(value);
                         s.kept = crate::ladder::kept_of(value)
                             .map(|(revision, session)| (revision, s.texts.hold(session)));
+                        s.kept_logging = crate::ladder::kept_logging(value);
                     } else if let Some(reply) = s.sse_ask_reply.as_mut().filter(|r| {
                         s.ses.as_ref().is_some_and(|ses| {
                             crate::sessions::AskReplyKey(&ses.id_val(), &r.id).names(key)
@@ -4088,6 +4178,19 @@ impl Mcp {
             }
             if flags & plane::P_TIMER != 0 {
                 s.runner_due = None;
+                let now = h.mono_ns();
+                if s.channel_runner_live()
+                    && s.sse_resume
+                        .as_mut()
+                        .is_some_and(|resume| resume.take_due(now))
+                {
+                    self.send_sse_resume(h, s, out)?;
+                    if s.channel_runner_live() {
+                        let next = now.saturating_add(crate::tool_tasks::RUNNER_TICK_NS);
+                        s.arm_runner(out, next)?;
+                    }
+                    return Ok(());
+                }
                 return self.task_tick(h, s, out);
             }
             if flags & plane::P_LOOKUP != 0 {
@@ -4123,6 +4226,7 @@ impl Mcp {
             },
             Stage::Judging => self.after_judge(h, s, out),
             Stage::AskReply => self.sse_ask_reply_loaded(h, s, out),
+            Stage::AskReplyRedeeming => Self::sse_ask_reply_redeemed(s, committed, out),
             Stage::Viewing => self.render_view(s, out),
             _ => Ok(()),
         }
@@ -4294,6 +4398,7 @@ impl Mcp {
                 if let Some(value) = wire::lookup_value(bytes, &cache.key) {
                     s.kept = crate::ladder::kept_of(value)
                         .map(|(revision, session)| (revision, s.texts.hold(session)));
+                    s.kept_logging = crate::ladder::kept_logging(value);
                     if s.kept.is_some() {
                         cache.observed = Some(Vec::from(value));
                     }
@@ -4348,7 +4453,11 @@ impl Mcp {
                 if status != 200 || crate::codec::wire_json::member(&body, 0, "result").is_none() {
                     return s.answer(out, status, &body);
                 }
-                let value = crate::ladder::kept_value(revision, s.texts.get(session));
+                let logging = s
+                    .ladder
+                    .as_ref()
+                    .is_some_and(crate::ladder::Ladder::upstream_logging);
+                let value = crate::ladder::kept_record(revision, s.texts.get(session), logging);
                 if crate::ladder::kept_of(&value).is_some() {
                     cache.update(&mut s.scratch, out, Some(&value))?;
                 }
@@ -4415,7 +4524,7 @@ impl Mcp {
             let (ladder, call) =
                 crate::ladder::Ladder::resume(template, revision, session, &s.texts)
                     .map_err(unrepresentable)?;
-            s.ladder = Some(ladder);
+            s.ladder = Some(ladder.with_upstream_logging(s.kept_logging));
             resumed = call;
             &resumed
         } else {
@@ -4934,6 +5043,9 @@ impl Mcp {
                 &mint.value,
                 mint.ttl,
             )?;
+            if let Some(id) = previous {
+                wire::delete_caller_at(out, &mut s.scratch, format_args!("{}", AskKey(id)))?;
+            }
             return self.published(h, s, out, action);
         }
         let previous = previous.map(AskKey);
@@ -5682,9 +5794,18 @@ impl Mcp {
         let body_bytes = if flags & plane::P_HEAD != 0 {
             let (head_bytes, body_bytes) = wire::split_head_body(flags, bytes)?;
             let (status, sse, retry_after) = read_head(head_bytes, s.wall_ns);
+            // An acknowledged runner has no attempt left to report: a failed reconnect ends its task.
+            let ends_task =
+                is_sse_resume && s.responded && s.task.as_ref().is_some_and(|t| t.runner);
             let Some(status) = status else {
                 s.sse_resume = None;
                 s.failed = true;
+                if ends_task {
+                    let end = crate::tool_tasks::End::Failed(std::borrow::Cow::Borrowed(
+                        "the upstream head carried no status",
+                    ));
+                    return crate::task_flow::end_task(s, out, &end);
+                }
                 return wire::attempt(
                     out,
                     sse_resume_attempt_verdict(is_sse_resume, plane::ATT_RETRY),
@@ -5712,6 +5833,12 @@ impl Mcp {
             if verdict != plane::ATT_OK {
                 s.sse_resume = None;
                 s.failed = true;
+                if ends_task {
+                    let end = crate::tool_tasks::End::Failed(
+                        crate::cold::owned!("the member answered {status}").into(),
+                    );
+                    return crate::task_flow::end_task(s, out, &end);
+                }
                 if class == plane::FC_AUTH {
                     wire::member_refusal(out, head_bytes)?;
                 }
@@ -5914,6 +6041,9 @@ impl Mcp {
             climb.accept_resumed();
         }
         s.template = None;
+        let due_ns = h
+            .mono_ns()
+            .saturating_add(delay_ms.saturating_mul(1_000_000));
         s.sse_resume = Some(SseResume {
             last_event_id,
             target,
@@ -5923,11 +6053,14 @@ impl Mcp {
             exchange: next_exchange,
             attempts: prev_attempts + 1,
             waiting_timer: true,
+            due_ns,
         });
-        let wake = h
-            .mono_ns()
-            .saturating_add(delay_ms.saturating_mul(1_000_000));
-        wire::wake_at(out, wake)?;
+        if s.channel_runner_live() {
+            // The session has one timer: the runner's tick and lease share it with the reconnect.
+            s.arm_runner(out, s.runner_due.unwrap_or(due_ns))?;
+        } else {
+            wire::wake_at(out, due_ns)?;
+        }
         Ok(true)
     }
 
@@ -6860,6 +6993,53 @@ mod progress_to_tests {
 }
 
 #[cfg(test)]
+mod sse_resume_runner_tests {
+    use super::*;
+    use busbar_plugin_sdk::records::Reply;
+
+    fn running(due_ns: u64) -> Call {
+        let mut call = Call::new(false, String::new());
+        call.task = Some(crate::task_flow::TaskCall::live_for_test(0));
+        let target = call.texts.hold("/fs");
+        call.sse_resume = Some(SseResume {
+            last_event_id: call.texts.hold("evt-1"),
+            target,
+            revision: crate::revision::Revision::R2025_06_18,
+            session: None,
+            origin_exchange: 0,
+            exchange: crate::ladder::exchange::SSE_RESUME_BASE,
+            attempts: 1,
+            waiting_timer: true,
+            due_ns,
+        });
+        call
+    }
+
+    #[test]
+    fn a_runner_wakes_for_the_earlier_of_its_tick_and_a_waiting_reconnect() {
+        for (due_ns, tick_ns, wake_ns) in [(50, 100, 50), (100, 50, 50)] {
+            let mut call = running(due_ns);
+            call.arm_runner(&mut Reply::new(), tick_ns).unwrap();
+            assert_eq!(call.runner_due, Some(wake_ns));
+        }
+        let mut sent = running(50);
+        assert!(sent.sse_resume.as_mut().unwrap().take_due(50));
+        sent.arm_runner(&mut Reply::new(), 100).unwrap();
+        assert_eq!(sent.runner_due, Some(100), "a sent reconnect arms nothing");
+    }
+
+    #[test]
+    fn a_reconnect_is_claimed_once_and_only_when_it_is_due() {
+        let mut call = running(50);
+        let resume = call.sse_resume.as_mut().unwrap();
+        assert!(!resume.take_due(49));
+        assert!(resume.waiting_timer, "an earlier tick leaves it waiting");
+        assert!(resume.take_due(50));
+        assert!(!resume.take_due(51));
+    }
+}
+
+#[cfg(test)]
 #[path = "tests/stdio_greeting_tests.rs"]
 mod stdio_greeting_tests;
 
@@ -7181,6 +7361,7 @@ mod attempt_head_tests {
             session: Some(String::from("up-ses-1")),
             revision: crate::revision::Revision::R2025_06_18,
             up_id: Raw::of(&busbar_plugin_sdk::json::json!(7)),
+            scope: None,
         };
         let mut out = Reply::new();
         write_sse_ask_reply_request(

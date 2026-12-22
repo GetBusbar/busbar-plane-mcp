@@ -84,6 +84,17 @@ function summarise(results) {
 // number cannot be quoted without the direction it measured coming along with it.
 const ALL_ROLES = ['server', 'client', 'seam'];
 
+// A misspelt role selects nothing and would report a direction as covered or declared that is neither.
+function roleList(value) {
+  const roles = String(value).split(',').map((role) => role.trim()).filter(Boolean);
+  const unknown = roles.find((role) => !ALL_ROLES.includes(role));
+  if (unknown !== undefined) {
+    console.error(`FATAL: unknown role ${unknown}; expected one of ${ALL_ROLES.join(', ')}`);
+    process.exit(2);
+  }
+  return roles;
+}
+
 function renderRun(results, target, quiet, roleAudit) {
   const L = [];
   const by = summarise(results);
@@ -150,7 +161,13 @@ or set MCP_SUBJECT_SERVER_CMD / MCP_SUBJECT_CLIENT_CMD.
   const tier = args.tier || 'push,pr';
   filter.tiers = tier === 'all' ? ['push', 'pr', 'prerelease'] : String(tier).split(',');
   if (args.area) filter.areas = String(args.area).split(',');
-  if (args.role) filter.roles = String(args.role).split(',');
+  if (args.role !== undefined) {
+    filter.roles = roleList(args.role === true ? '' : args.role);
+    if (filter.roles.length === 0) {
+      console.error(`FATAL: --role names no role; expected one of ${ALL_ROLES.join(', ')}`);
+      process.exit(2);
+    }
+  }
   if (args.only) filter.only = String(args.only).split(',');
 
   // ── AN UNARMED ROLE IS A LOUD, NAMED CONDITION — NEVER A QUIET SMALLER DENOMINATOR ────────────
@@ -184,9 +201,8 @@ or set MCP_SUBJECT_SERVER_CMD / MCP_SUBJECT_CLIENT_CMD.
   };
   const unarmed = requestedRoles.filter((r) => roleIsArmed[r] === false);
   const allowedUnarmed = new Set(
-    String(args['allow-unarmed-role'] === true ? '' : (args['allow-unarmed-role']
-      || process.env.MCP_ALLOW_UNARMED_ROLES || ''))
-      .split(',').map((s) => s.trim()).filter(Boolean),
+    roleList(args['allow-unarmed-role'] === true ? '' : (args['allow-unarmed-role']
+      || process.env.MCP_ALLOW_UNARMED_ROLES || '')),
   );
   const refused = unarmed.filter((r) => !allowedUnarmed.has(r));
   filter.roles = requestedRoles.filter((r) => !unarmed.includes(r));

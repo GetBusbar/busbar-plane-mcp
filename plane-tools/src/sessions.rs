@@ -247,6 +247,8 @@ pub(crate) struct PendingSseAsk {
     pub session: Option<String>,
     pub revision: Revision,
     pub up_id: crate::raw::Raw,
+    /// The token scope the asking call was sent with, for a member that exchanges tokens.
+    pub scope: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -255,6 +257,8 @@ struct PendingSseAskWire<'a> {
     session: Option<&'a str>,
     revision: &'a str,
     up_id: &'a crate::raw::Raw,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
 }
 
 #[derive(serde::Deserialize)]
@@ -263,6 +267,8 @@ struct PendingSseAskWireOwned {
     session: Option<String>,
     revision: String,
     up_id: crate::raw::Raw,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 impl PendingSseAsk {
@@ -273,6 +279,7 @@ impl PendingSseAsk {
             session: self.session.as_deref(),
             revision: self.revision.wire(),
             up_id: &self.up_id,
+            scope: self.scope.as_deref(),
         };
         crate::raw::Raw::of(&wire).into_bytes()
     }
@@ -282,6 +289,7 @@ impl PendingSseAsk {
         session: Option<&str>,
         revision: Revision,
         up_id: &crate::raw::Raw,
+        scope: Option<&str>,
         out: &mut Vec<u8>,
     ) -> bool {
         let wire = PendingSseAskWire {
@@ -289,6 +297,7 @@ impl PendingSseAsk {
             session,
             revision: revision.wire(),
             up_id,
+            scope,
         };
         out.clear();
         busbar_plugin_sdk::json::to_writer(out, &wire).is_ok()
@@ -302,6 +311,7 @@ impl PendingSseAsk {
             session: wire.session,
             revision,
             up_id: wire.up_id,
+            scope: wire.scope,
         })
     }
 }

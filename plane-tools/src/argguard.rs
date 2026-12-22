@@ -811,7 +811,8 @@ fn judge_argument(kind: Urlish, value: &str, judge: &mut Judge<'_>) -> Result<()
         Urlish::AbsoluteUrl => judge_absolute(value, judge),
         Urlish::Reference => {
             let cleaned = whatwg_cleaned(value);
-            if opens_with_authority(&cleaned) || http_scheme(&cleaned) {
+            // `file:/path` and `ftp:host` are absolute without `//`; only http(s) may pass.
+            if opens_with_authority(&cleaned) || special_scheme(&cleaned).is_some() {
                 return judge_absolute(value, judge);
             }
 

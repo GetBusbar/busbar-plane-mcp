@@ -287,7 +287,10 @@ fn start_unavailable(id: Raw) -> Refusal {
     }
 }
 
-/// `notifications/cancelled` for the call the runner sent. Members in byte order.
+/// The notification a stopped runner sends its member's channel.
+pub(crate) const METHOD_CANCELLED: &str = "notifications/cancelled";
+
+/// [`METHOD_CANCELLED`] for the call the runner sent. Members in byte order.
 #[derive(serde::Serialize)]
 struct Cancelled {
     jsonrpc: &'static str,
@@ -331,15 +334,6 @@ pub(crate) fn well_formed(id: &str) -> bool {
 /// The host's wall clock in Unix milliseconds, read at the entry of the current callback.
 fn wall_ms(s: &Call) -> u64 {
     s.wall_ns / 1_000_000
-}
-
-/// A runner transition cannot move the task's timestamp backwards, even if the host clock did.
-#[cfg(test)]
-fn runner_transition(local: &Task, status: Status, callback_ms: u64) -> State {
-    let at = callback_ms
-        .max(local.state.at_ms)
-        .max(local.meta.created_ms);
-    local.state.moved(status, at)
 }
 
 /// A `-32602` refusal.
@@ -751,16 +745,17 @@ impl Mcp {
         let Some(t) = s.task.as_ref() else {
             return Ok(());
         };
-        let (verb, rpc_id) = (t.verb, t.rpc_id.clone());
+        let (verb, rpc_id, retried) = (t.verb, t.rpc_id.clone(), t.retried);
         let id = task.id.as_str();
         match verb {
             Some(Verb::Get) => {
                 if task.status() != Status::Working || task.leased() {
                     return answer_task(s, out, &rpc_id, &task);
                 }
-                if s.may_screen_task_writes() {
+                if s.may_screen_task_writes() && !retried {
                     // A lease lookup can be refused, and hook screening can reject an awaited
-                    // recovery before its predicates run. Re-select the task and lease once.
+                    // recovery before its predicates run. Re-select the task and lease once: a
+                    // lease still missing on the second read is settled below.
                     return self.task_read_retry(s, out);
                 }
                 let end = End::Failed("the process running this task is gone".into());
@@ -1458,7 +1453,7 @@ impl Mcp {
         {
             let cancelled = Cancelled {
                 jsonrpc: "2.0",
-                method: "notifications/cancelled",
+                method: METHOD_CANCELLED,
                 params: CancelledParams {
                     reason: "the task was cancelled",
                     request_id: id.clone(),
@@ -1730,33 +1725,33 @@ mod runner_clock_tests {
     use super::*;
 
     #[test]
-    fn runner_transitions_keep_callback_precision_and_the_held_timestamp_floor() {
+    fn runner_settles_keep_callback_precision_and_the_held_timestamp_floor() {
         let created_ms = 1_250;
-        let meta = Meta {
-            created_ms,
-            digest: tasks::RunDigest::default(),
-        };
-        let running = Task::new(
-            TaskId::new("t").expect("well formed"),
-            State::working(2, 1_600),
-            meta.clone(),
-        );
-        for status in [Status::InputRequired, Status::Completed, Status::Failed] {
-            let moved = runner_transition(&running, status, 2_345);
-            assert_eq!(moved.status, status);
-            assert_eq!(moved.gen, 2);
-            assert_eq!(moved.at_ms, 2_345);
-
-            let clock_went_back = runner_transition(&running, status, 1_500);
-            assert_eq!(clock_went_back.at_ms, 1_600);
-
-            let older_state = Task::new(
+        let updated_at = |at_ms| {
+            Task::new(
                 TaskId::new("t").expect("well formed"),
-                State::working(2, 1_000),
-                meta.clone(),
-            );
-            let moved = runner_transition(&older_state, status, 1_100);
-            assert_eq!(moved.at_ms, created_ms);
+                State::working(2, at_ms),
+                Meta {
+                    created_ms,
+                    digest: tasks::RunDigest::default(),
+                },
+            )
+        };
+        for (end, status) in [
+            (End::Completed(Raw::from_written(b"{}")), Status::Completed),
+            (End::Failed("the member is gone".into()), Status::Failed),
+        ] {
+            for (updated_ms, callback_ms, dated_ms) in [
+                (1_600, 2_345, 2_345),
+                (1_600, 1_500, 1_600),
+                (1_000, 1_100, created_ms),
+            ] {
+                let settled = TerminalRecord::new(&updated_at(updated_ms), callback_ms, &end)
+                    .expect("a kept record");
+                assert_eq!(settled.state.status, status);
+                assert_eq!(settled.state.gen, 2);
+                assert_eq!(settled.state.at_ms, dated_ms);
+            }
         }
     }
 }

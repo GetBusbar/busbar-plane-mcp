@@ -328,15 +328,17 @@ impl Mcp {
                         &crate::cold::owned!("the member handshake answered {status}"),
                     );
                 }
+                let logging = s.ladder.as_ref().is_some_and(Ladder::upstream_logging);
                 if let (Some(_), Some((revision, session))) = (
                     s.kept_cache.as_ref(),
                     s.ladder.as_ref().and_then(Ladder::kept),
                 ) {
-                    let value = ladder::kept_value(revision, s.texts.get(session));
+                    let value = ladder::kept_record(revision, s.texts.get(session), logging);
                     Self::update_kept(s, Some(value), out)?;
                 }
                 if Self::looking(s) {
                     s.kept = s.ladder.as_ref().and_then(Ladder::kept);
+                    s.kept_logging = logging;
                 }
                 s.single_piece_body = false;
                 s.status = answer.status;

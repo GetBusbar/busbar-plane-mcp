@@ -66,6 +66,7 @@ So a role you do not measure must now be named, before the run starts:
 | role **not requested** — `--role server` | allowed; `roles NOT run:` names it and the scenario count, and the totals line carries `[roles: server]` |
 | role requested but **not armed** | **exit 2**, with a message naming the role and how many scenarios would have gone unmeasured |
 | role requested, not armed, and **declared** — `--allow-unarmed-role client` | it runs, and the untested direction is printed and written to `roleAudit` in the report JSON |
+| a role the battery does not have, in either option | **exit 2**, naming it |
 
 Every result line this battery prints now carries the roles it measured, and
 `roleAudit` is persisted in the report. A conformance number that does not say
@@ -217,7 +218,8 @@ Python/npm dependencies.
 
 Before starting the candidate, the controller runs
 `testing/conformance/mcp-tools/stage.sh --work <scratch> --output <bundle>` with
-Node 22.x. Both directories must be outside the candidate checkout. Staging
+Node 22.x. The bundle must be outside the candidate checkout, and the scratch
+directory outside it or under its `target/`. Staging
 uses pnpm 10.26.1, the official SDK commit's frozen lockfile, the committed
 conformance lockfile, and the exact SHA-256-locked Python wheels in
 `sources.lock.json`. Its Linux x86_64 Python closure requires Python 3.12, the gate's pinned

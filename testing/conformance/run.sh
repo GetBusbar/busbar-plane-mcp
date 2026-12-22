@@ -38,7 +38,8 @@
 # target/conformance/verdicts/<id>.json, the check's output. A successful nonempty run also writes
 # invocation.json binding its source inputs and verdict hashes; completed failed suites also carry
 # their actual exit code. Importing PASS requires the job's green result and receipt exit zero.
-# Exit 0 only when every suite passed; an empty list exits 0 and says so. Each suite gets CONFORMANCE_TIMEOUT_SECONDS (default 1800,
+# Exit 0 only when every suite passed; an empty list exits 0 and says so. A checkout whose tracked files differ from its
+# commit is refused. Each suite, and its capability check, gets CONFORMANCE_TIMEOUT_SECONDS (default 1800,
 # valid range 1..86400); expiry refuses the verdict and terminates its complete process group.
 # Core fetches get CONFORMANCE_FETCH_TIMEOUT_SECONDS (default 300, valid range 1..3600).
 set -uo pipefail
@@ -253,10 +254,11 @@ run_suite() {
 
 # Bind a completed generation to this invocation, its exact control inputs and verdict bytes.
 # The caller must separately require the job's actual successful result before importing it.
+# invocation_receipt start | finish <exit code> <judged suite id...>
 invocation_receipt() {
-  python3 -I - "$1" "$W/invocation.json" "$OUT" "${2:-0}" <<'PYINVOCATION'
+  python3 -I - "$1" "$W/invocation.json" "$OUT" "${2:-0}" "${@:3}" <<'PYINVOCATION'
 import datetime, hashlib, json, os, pathlib, subprocess, sys, uuid
-phase, journal, output, exit_code = sys.argv[1:]
+phase, journal, output, exit_code, *judged = sys.argv[1:]
 root = pathlib.Path.cwd()
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -279,6 +281,9 @@ try:
         if record["inputs"] != inputs() or record["commit"] != head:
             raise ValueError("source or conformance inputs changed during the invocation")
         verdicts = pathlib.Path(output) / "verdicts"
+        # Suites can write beside the judge: only the verdicts of the suites judged here are attested.
+        if {p.stem for p in verdicts.glob("*.json")} != set(judged):
+            raise ValueError("the published verdicts are not those of the suites judged")
         record.update(exit_code=int(exit_code), finished_at=now(), verdicts={p.name: digest(p) for p in sorted(verdicts.glob("*.json"))})
         if not record["verdicts"]:
             raise ValueError("no verdicts to publish")
@@ -400,6 +405,8 @@ unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
 actual_head="$(git -C "$here" rev-parse HEAD)" || { say "the checkout has no source commit"; exit 2; }
 export CONF_HEAD="${MODERNCI_COMMIT:-$actual_head}"
 [ "$CONF_HEAD" = "$actual_head" ] || { say "the checkout is $actual_head, expected $CONF_HEAD"; exit 2; }
+modified="$(git -C "$here" status --porcelain --untracked-files=no)" || { say "the checkout's state cannot be read"; exit 2; }
+[ -z "$modified" ] || { say "the checkout has modified source, and would be judged as $CONF_HEAD:"; printf '%s\n' "$modified" >&2; exit 2; }
 # busbar itself carries no .busbar-ref: its core suites judge this checkout, so the pin is HEAD.
 if [ -f .busbar-ref ]; then
   sdk_pin="$(awk '{print $1; exit}' .busbar-ref)"
@@ -444,7 +451,9 @@ if [ ! -f .busbar-ref ]; then
   export BUSBAR_CHECKOUT="$here"
 elif [ -n "${BUSBAR_CHECKOUT:-}" ]; then
   [ "$(git -C "$BUSBAR_CHECKOUT" rev-parse HEAD)" = "$pin" ] || { say "supplied host checkout is not $pin"; exit 2; }
-  [ -z "$(git -C "$BUSBAR_CHECKOUT" status --porcelain --untracked-files=no)" ] || { say "supplied host checkout has modified source"; exit 2; }
+  # Untracked files count: cargo reads an untracked .cargo/config.toml.
+  modified="$(git -C "$BUSBAR_CHECKOUT" status --porcelain --untracked-files=normal)" || { say "the supplied host checkout's state cannot be read"; exit 2; }
+  [ -z "$modified" ] || { say "supplied host checkout has modified or untracked source"; exit 2; }
 else
   export BUSBAR_CHECKOUT="$W/busbar"
   mkdir -p "$BUSBAR_CHECKOUT" && git -C "$BUSBAR_CHECKOUT" init -q \
@@ -455,7 +464,7 @@ else
 fi
 if [ -f .busbar-ref ]; then
   python3 -I - "$BUSBAR_CHECKOUT/scripts/ci-product-pins.json" "$sdk_pin" "$here/Cargo.lock" <<'PYSDK' || exit 2
-import json, re, sys, tomllib
+import json, re, sys
 
 def resolve_sdk_pin(pin, lock_path):
     if re.fullmatch(r'[0-9a-f]{40}', pin):
@@ -463,16 +472,17 @@ def resolve_sdk_pin(pin, lock_path):
     if pin != 'engine-green':
         raise SystemExit(f'unsupported SDK pin: {pin}')
     try:
-        with open(lock_path, 'rb') as stream:
-            lock = tomllib.load(stream)
+        with open(lock_path, 'r', encoding='utf-8') as stream:
+            text = stream.read()
     except OSError as exc:
         raise SystemExit(f'cannot read {lock_path} to resolve {pin}: {exc}')
     revs = set()
-    for pkg in lock.get('package', ()):
-        if pkg.get('name') == 'busbar-plugin-sdk':
-            m = re.search(r'#([0-9a-f]{40})$', pkg.get('source', ''))
-            if m:
-                revs.add(m.group(1))
+    for block in re.split(r'(?m)^\[\[package\]\]\s*$', text)[1:]:
+        name_m = re.search(r'(?m)^name\s*=\s*"([^"]+)"', block)
+        if name_m and name_m.group(1) == 'busbar-plugin-sdk':
+            src_m = re.search(r'(?m)^source\s*=\s*"[^"]*#([0-9a-f]{40})"', block)
+            if src_m:
+                revs.add(src_m.group(1))
     if len(revs) != 1:
         raise SystemExit(f'could not resolve unique busbar-plugin-sdk commit from {lock_path}')
     return next(iter(revs))
@@ -496,7 +506,7 @@ if [ -z "${CONFORMANCE_CAPABILITIES+x}" ]; then
   . testing/conformance/tools.sh "${tools[@]}" || { say "the pinned tools could not be provisioned"; exit 2; }
 fi
 
-fail=0; n=0
+fail=0; n=0; judged=()
 while IFS=$'\t' read -r id cmd || [ -n "$id" ]; do
   # Blank and comment lines, leading whitespace included, as the emptiness and duplicate checks skip them.
   case "${id#"${id%%[![:space:]]*}"}" in ''|\#*) continue ;; esac
@@ -506,8 +516,8 @@ while IFS=$'\t' read -r id cmd || [ -n "$id" ]; do
   say "=== $id: $cmd"
   start=$(date +%s); rc=0
   # The capability check is plane-tools-plugin/examples/mcp_harness/capabilities.rs.
-  if [ -n "${CONFORMANCE_CAPABILITIES+x}" ] && ! cargo run --locked -q -p busbar-plane-tools-plugin \
-      --example mcp_harness -- capabilities "$id" "$dir/verdict.json"; then
+  if [ -n "${CONFORMANCE_CAPABILITIES+x}" ] && ! run_bounded "$SUITE_TIMEOUT" "capability check" \
+      cargo run --locked -q -p busbar-plane-tools-plugin --example mcp_harness -- capabilities "$id" "$dir/verdict.json"; then
     # Missing isolated fixtures are required failures, never skips or permission
     # to expose the host Docker daemon/network to candidate suite commands.
     rc=1
@@ -515,6 +525,12 @@ while IFS=$'\t' read -r id cmd || [ -n "$id" ]; do
     ( export CONFORMANCE_SUITE="$id" CONFORMANCE_OUT="$dir"; run_suite "$cmd" ) || rc=$?
   fi
   say "$id: command exit $rc after $(( $(date +%s) - start ))s"
+  # Opening a pipe would wait for a writer that never comes: anything but a file is no verdict.
+  if [ -e "$dir/verdict.json" ] && [ ! -f "$dir/verdict.json" ]; then
+    say "$id: verdict.json is not a regular file"
+    rm -rf -- "$dir/verdict.json"
+  fi
+  judged+=("$id")
   if res="$(judge "$dir/verdict.json" "$id" "$rc" "$OUT/verdicts/$id.json")"; then
     say "$id: PASS"
   else
@@ -529,5 +545,5 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob("*.json")):
         with path.open() as stream:
             print(f"{json.load(stream)['status']}  {path.stem}")
 PYSUMMARY
-invocation_receipt finish "$fail" || exit 2
+invocation_receipt finish "$fail" ${judged[@]+"${judged[@]}"} || exit 2
 exit "$fail"

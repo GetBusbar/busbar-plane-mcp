@@ -29,9 +29,8 @@ for mode in plain strict first-window permit-unread; do
   SUBJECT_ROUTE2_EXTRA=''
   read -r _ token <<<"$(h2_mint '')"
   [[ -n "$token" ]]
-  bound="$(h2_bind "$token")"
   node "$here/output-client.mjs" "$H2_CANON" "$H2_UPSTREAM_PORT" "$MCP_FIXTURE_CA_FILE" "$mode" \
-    3<<<"$bound" || status=1
+    3<<<"$token" || status=1
   h2_stop
   H2_BUSBAR_PID=''
   H2_UPSTREAM_PID=''

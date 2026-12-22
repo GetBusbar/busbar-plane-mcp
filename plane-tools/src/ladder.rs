@@ -122,19 +122,41 @@ impl KeptCache {
     }
 }
 
+/// Trailing marker of a kept record whose member declared the `logging` capability.
+const KEPT_LOGGING: &str = " logging";
+
+#[cfg(test)]
 pub(crate) fn kept_value(revision: Revision, session: &str) -> Vec<u8> {
+    kept_record(revision, session, false)
+}
+
+pub(crate) fn kept_record(revision: Revision, session: &str, logging: bool) -> Vec<u8> {
     use std::io::Write as _;
+    let marker = if logging { KEPT_LOGGING } else { "" };
     let mut value = Vec::new();
-    let _ = write!(value, "{} {session}", revision.wire());
+    let _ = write!(value, "{} {session}{marker}", revision.wire());
     value
 }
 
 pub(crate) fn kept_of(value: &[u8]) -> Option<(Revision, &str)> {
+    kept_parts(value).map(|(revision, session, _)| (revision, session))
+}
+
+/// Whether the kept record says its member accepts `logging/setLevel`; a record without the marker
+/// does not.
+pub(crate) fn kept_logging(value: &[u8]) -> bool {
+    kept_parts(value).is_some_and(|(_, _, logging)| logging)
+}
+
+fn kept_parts(value: &[u8]) -> Option<(Revision, &str, bool)> {
     let text = std::str::from_utf8(value).ok()?;
-    let (wire, session) = text.split_once(' ')?;
+    let (wire, rest) = text.split_once(' ')?;
     let revision = Revision::parse(wire).filter(|r| r.has_sessions())?;
+    let (session, logging) = rest
+        .strip_suffix(KEPT_LOGGING)
+        .map_or((rest, false), |session| (session, true));
     let fits = value.len() <= KEPT_RECORD_MAX && valid_session(session);
-    fits.then_some((revision, session))
+    fits.then_some((revision, session, logging))
 }
 
 /// Single append-only string buffer holding transient host strings (e.g. session IDs) by span.
@@ -402,6 +424,18 @@ impl Ladder {
         self
     }
 
+    /// Carry what the kept record says of the member's `logging` capability through a resume, so
+    /// the record is rewritten with the same marker.
+    pub(crate) fn with_upstream_logging(mut self, declared: bool) -> Self {
+        self.upstream_logging = declared;
+        self
+    }
+
+    /// Whether the member declared `logging`, in this climb or in the record it resumed.
+    pub(crate) fn upstream_logging(&self) -> bool {
+        self.upstream_logging
+    }
+
     pub(crate) fn keeping(mut self) -> Self {
         self.keep = true;
         self
@@ -575,7 +609,9 @@ impl Ladder {
             if crate::link::tries(answer.status, &body) {
                 return Next::Link(crate::link::open_request(&self.template));
             }
-            return Next::Settle(if (300..600).contains(&answer.status) {
+            // Status 0 marks a ladder that opened with initialize: there is no first answer to keep.
+            let unanswered = self.first.status == 0;
+            return Next::Settle(if (300..600).contains(&answer.status) || unanswered {
                 Answer::failure(answer.status)
             } else {
                 self.first.clone()
@@ -594,8 +630,13 @@ impl Ladder {
             self.rung = Rung::Failed;
             return Next::Settle(Answer::failure(502));
         }
+        let marker = if self.upstream_logging {
+            KEPT_LOGGING.len()
+        } else {
+            0
+        };
         let too_long =
-            text.is_some_and(|id| id.len() > KEPT_RECORD_MAX - revision.wire().len() - 1);
+            text.is_some_and(|id| id.len() > KEPT_RECORD_MAX - revision.wire().len() - 1 - marker);
         self.session = session;
         if self.keep && too_long {
             return self.close(Answer::failure(502), texts);

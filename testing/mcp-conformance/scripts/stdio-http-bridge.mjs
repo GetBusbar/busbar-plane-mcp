@@ -74,13 +74,13 @@ function nameSourceOf(method) {
 }
 
 /**
- * A header value must be printable ASCII with no CR/LF. A tool name that is not -- and the battery
- * sends some -- is carried in the revision's own `=?base64?...?=` sentinel, which busbar decodes
+ * A header value must be printable ASCII with no CR/LF, and HTTP strips the spaces around it. A tool
+ * name that would not survive that -- and the battery sends some -- is carried in the revision's own `=?base64?...?=` sentinel, which busbar decodes
  * before comparing. Dropping such a header instead would turn a name the client CAN mirror into a
  * header mismatch, i.e. into an answer about this file.
  */
 function headerValue(s) {
-  if (/^[\x20-\x7e]*$/.test(s) && !s.startsWith('=?base64?')) return s;
+  if (/^[\x20-\x7e]*$/.test(s) && s === s.trim() && !s.startsWith('=?base64?')) return s;
   return `=?base64?${Buffer.from(s, 'utf8').toString('base64')}?=`;
 }
 

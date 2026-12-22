@@ -43,9 +43,12 @@ Provenance can differ. No baseline is generated locally or auto-blessed by this
 tool. The existing official control, subject, revisions and client legs remain
 required independently.
 
-The required `wire-baseline` leg performs the actual comparison. It fails while
+The `wire-baseline` leg performs the actual comparison. It fails while
 `original.pin.json` or any required input is absent; format tests cannot satisfy
-this leg. No original capture has been frozen in this branch. The engine card
+this leg. In gate mode (`BUSBAR_CONFORMANCE_SUBJECT`) it runs only when
+`original.pin.json` or at least one of the capture inputs is present; with none
+of them the leg is left out, and the verdict's reason names it as not run.
+No original capture has been frozen in this branch. The engine card
 MCP-IR-S1-S2-S1-S1 must first publish complete real-binary artifacts.
 
 The capture producer must publish a completion receipt beside the original raw

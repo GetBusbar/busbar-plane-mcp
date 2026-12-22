@@ -334,6 +334,12 @@ export class StdioPeer {
   }
 }
 
+/** One launch command for an argv, quoted so that parseLaunch (or a shell) reads the same argv back. */
+export function formatLaunch(argv) {
+  return argv.map((arg) => (/^[A-Za-z0-9_@%+=:,.\/-]+$/.test(arg)
+    ? arg : `'${arg.replaceAll("'", "'\\''")}'`)).join(' ');
+}
+
 /** Parse a target spec like "python control_server.py" into command+args. */
 export function parseLaunch(launch) {
   const parts = [];
