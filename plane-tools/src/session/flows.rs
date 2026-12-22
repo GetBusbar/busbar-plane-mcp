@@ -128,6 +128,10 @@ impl Ses {
         self.opening.is_some()
     }
 
+    pub(super) fn has_open_work(&self) -> bool {
+        self.stream.is_some() || self.after_write.is_some() || self.opening.is_some()
+    }
+
     pub(super) fn deliver(
         &mut self,
         out: &mut Out<'_>,
@@ -135,9 +139,13 @@ impl Ses {
         status: u32,
         body: &[u8],
         tool_revision: Option<Revision>,
+        upstream_body: Option<&[u8]>,
     ) -> Result<(), Fail> {
         let (status, body) = sessions::lowered(status, body, tool_revision);
         if !self.to_mailbox {
+            if upstream_body.is_some_and(|up| !up.is_empty() && up == body.as_ref()) {
+                return wire::respond_unchanged(out, status, "application/json");
+            }
             return wire::respond(out, status, "application/json", &body);
         }
         self.post(out, buf, &body)?;
@@ -199,6 +207,7 @@ impl Call {
         let Some(expected) = ses.session_touch.take() else {
             return;
         };
+        self.defer_close = true;
         renew_session(&mut self.scratch, out, &ses.id, &expected);
     }
 
@@ -423,6 +432,7 @@ impl Mcp {
             return Self::unavailable(s, out, Some(opening.id));
         };
         let id = sessions::hex(&raw);
+        s.defer_close = true;
         wire::handle(out, &id)?;
         wire::store_caller_at(
             out,
@@ -488,6 +498,7 @@ impl Mcp {
         };
         let id = sessions::hex(&raw);
         let rec = SessionRec::new(Revision::R2024_11_05, true);
+        call.defer_close = true;
         wire::handle(out, &id)?;
         wire::store_caller_at(
             out,
@@ -670,6 +681,7 @@ impl Mcp {
         ses.after_write = Some((next, rec));
         s.stage = Stage::Session;
         s.waiting |= wait::COMMIT;
+        s.defer_close = true;
         Ok(())
     }
 

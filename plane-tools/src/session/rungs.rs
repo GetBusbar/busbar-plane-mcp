@@ -121,13 +121,14 @@ impl Mcp {
         }) {
             return Ok(());
         }
-        if flags & plane::P_HEAD != 0 {
+        let body_bytes = if flags & plane::P_HEAD != 0 {
+            let (head_bytes, body_bytes) = crate::wire::split_head_body(flags, bytes)?;
             s.rung_status = 0;
             s.rung_session = None;
             s.rung_sse = false;
             s.raw.clear();
             let mut retry_after = 0;
-            for rec in Records::new(bytes).flatten() {
+            for rec in Records::new(head_bytes).flatten() {
                 match rec.tag {
                     generic::H_STATUS => {
                         s.rung_status = rec.pod::<U32Rec>().map_or(0, |r| r.value);
@@ -157,7 +158,7 @@ impl Mcp {
             {
                 let status = s.rung_status;
                 s.failed = true;
-                crate::wire::member_refusal(out, bytes)?;
+                crate::wire::member_refusal(out, head_bytes)?;
                 return crate::wire::attempt(
                     out,
                     plane::ATT_HARD,
@@ -170,16 +171,21 @@ impl Mcp {
                 s.rung_backoff =
                     matches!(s.rung_status, 429 | 503).then_some((s.rung_status, retry_after));
             }
-            return Ok(());
-        }
+            if flags & (plane::P_BODY | plane::P_END | plane::P_ERROR) == 0 {
+                return Ok(());
+            }
+            body_bytes
+        } else {
+            bytes
+        };
         if flags & plane::P_ERROR != 0 {
             return self.rung_failed(h, s, out);
         }
         if flags & plane::P_BODY != 0 {
-            if s.raw.len().saturating_add(bytes.len()) > ANSWER_MAX {
+            if s.raw.len().saturating_add(body_bytes.len()) > ANSWER_MAX {
                 return self.rung_failed(h, s, out);
             }
-            s.raw.extend_from_slice(bytes);
+            s.raw.extend_from_slice(body_bytes);
         }
         if flags & plane::P_END != 0 {
             let answer = Answer {
@@ -332,6 +338,7 @@ impl Mcp {
                 if Self::looking(s) {
                     s.kept = s.ladder.as_ref().and_then(Ladder::kept);
                 }
+                s.single_piece_body = false;
                 s.status = answer.status;
                 s.sse = answer.sse;
                 self.settle(h, s, answer.status, &answer.raw, answer.sse, out)
@@ -357,6 +364,7 @@ impl Mcp {
         let Some(cache) = &mut s.kept_cache else {
             return Ok(());
         };
+        s.defer_close = true;
         crate::commit_writer::with_writer(&mut s.scratch, |w| {
             cache.change_scoped(w, s.kept_scope, next.as_deref())?;
             w.finish(out, KEPT_CHECK)
@@ -393,6 +401,7 @@ impl Mcp {
         if let Some(scope) = scope {
             out.put_text(tag::UP_SCOPE, scope)?;
         }
+        s.defer_close = true;
         for (name, value) in &exchange.call.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
@@ -450,6 +459,7 @@ impl Mcp {
             tail.as_bytes(),
         )?;
         s.held_link = true;
+        s.defer_close = true;
         Ok(())
     }
 
@@ -522,16 +532,19 @@ impl Mcp {
             } else {
                 LinkStep::Wait
             }
-        } else if flags & plane::P_HEAD != 0 {
-            let (status, _, _) = read_head(bytes, s.wall_ns);
-            link.post_head(exchange, status.unwrap_or(0));
-            LinkStep::Wait
-        } else if flags & plane::P_ERROR != 0 {
-            link.posted(exchange, 502)
-        } else if flags & plane::P_END != 0 {
-            link.post_end(exchange)
         } else {
-            LinkStep::Wait
+            if flags & plane::P_HEAD != 0 {
+                let (head_bytes, _) = crate::wire::split_head_body(flags, bytes)?;
+                let (status, _, _) = read_head(head_bytes, s.wall_ns);
+                link.post_head(exchange, status.unwrap_or(0));
+            }
+            if flags & plane::P_ERROR != 0 {
+                link.posted(exchange, 502)
+            } else if flags & plane::P_END != 0 {
+                link.post_end(exchange)
+            } else {
+                LinkStep::Wait
+            }
         };
         let notices = s
             .link
