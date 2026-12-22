@@ -57,3 +57,99 @@ fn the_id_is_null_only_where_it_cannot_be_read() {
         assert!(rendered.contains(r#""id":null"#), "{body:?}: {rendered}");
     }
 }
+
+#[test]
+fn failed_sse_reconnect_404_never_reinitializes_or_replays_cached_tool_post() {
+    use crate::ladder::{exchange, Answer, Ladder, Next, Rung};
+    use crate::revision::Revision;
+
+    static HOST: Host = Host::new(
+        0,
+        busbar_plugin_sdk::host::HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let section = crate::statement::test_support::read_tools_section(
+        br#"{"fs": {"url": "https://mcp.example/fs", "pin": {"mechanism": "unpinned"},
+            "tools_allow": {"write_file": {"schema_hash": "sha256:aa"}}}}"#,
+    )
+    .expect("section");
+    let catalogue = crate::catalogue::Catalogue::build(1, &section);
+    let entry = catalogue
+        .tool_seen("fs_write_file", |_| false)
+        .expect("tool entry");
+    let admitted = std::sync::Arc::new(AdmittedCall {
+        entry: entry.clone(),
+        arguments: Raw::empty_object(),
+        operator_answers: None,
+        roots_epoch: None,
+        id: Raw::of(&1),
+        progress_token: None,
+        capabilities: Raw::empty_object(),
+        sent_digest: String::new(),
+        initial_input_responses: None,
+        relay: None,
+    });
+
+    let mut s = Call::new(false, String::from("caller"));
+    s.admitted = Some(admitted);
+    s.status = 200;
+    s.sse = true;
+    s.http_target = Some(s.texts.hold("/fs"));
+    s.http_sent = Some(Raw::of(&"call-1"));
+    let req = crate::client::jsonrpc::OutboundRequest {
+        url: String::from("/fs"),
+        body: br#"{"jsonrpc":"2.0","id":"call-1","method":"tools/call","params":{"name":"write_file","arguments":{}}}"#.to_vec(),
+        ..Default::default()
+    };
+    let template = crate::ladder::posted(req);
+    s.template = Some(template.clone());
+    let session_id = s.texts.hold("ses-cached");
+    let (ladder, _) =
+        Ladder::resume(template, Revision::R2025_06_18, session_id, &s.texts).expect("resume");
+    assert!(ladder.resumed());
+    s.ladder = Some(ladder);
+    s.kept = Some((Revision::R2025_06_18, session_id));
+
+    // Original business POST returned HTTP 200 SSE with a priming event ID and closed before answering.
+    let mut out = Reply::new();
+    assert!(Mcp::maybe_resume_sse(&HOST, &mut s, 0, b"id: evt-1\ndata: \n\n", &mut out).unwrap());
+    let resume = s.sse_resume.expect("scheduled SSE resume");
+    assert_eq!(resume.exchange, exchange::SSE_RESUME_BASE);
+    assert_eq!(resume.origin_exchange, 0);
+    assert!(
+        !s.ladder.as_ref().expect("ladder").resumed(),
+        "accepted 200 SSE POST must disarm cached-session 404 re-climb"
+    );
+    assert!(
+        s.template.is_none(),
+        "accepted 200 SSE POST must clear template so stateless 4xx cannot re-POST"
+    );
+
+    // A subsequent reconnect GET returning 404 must settle without re-initializing or re-POSTing.
+    let next = s.ladder.as_mut().expect("ladder").called(
+        Answer {
+            status: 404,
+            raw: Vec::new(),
+            sse: false,
+        },
+        &s.texts,
+    );
+    assert!(
+        matches!(next, Next::Settle(Answer { status: 404, .. })),
+        "failed SSE reconnect 404 must settle directly rather than re-climb"
+    );
+    assert_ne!(
+        s.ladder.as_ref().map(Ladder::rung),
+        Some(Rung::Initializing),
+        "ladder must never re-enter Initializing on reconnect 404"
+    );
+}
