@@ -32,6 +32,64 @@ pub(crate) fn respond(
     Ok(())
 }
 
+/// Answer the client in `piece(FROM_UPSTREAM)` when the response body is byte-identical
+/// to the upstream response body slice handed to this `piece` call.
+pub(crate) fn respond_unchanged(
+    out: &mut Out<'_>,
+    status: u32,
+    content_type: &str,
+) -> Result<(), Fail> {
+    out.put_pod(tag::RESPOND, &Respond { status, flags: 0 })?;
+    out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
+    body_unchanged(out)?;
+    out.put(tag::END, &[])?;
+    Ok(())
+}
+
+/// Upstream exchange 0 body is byte-identical to the client request body.
+pub(crate) fn up_body_unchanged(out: &mut impl Writer) -> Result<(), Fail> {
+    out.put(tag::UP_BODY_UNCHANGED, &[])?;
+    Ok(())
+}
+
+/// Client response body is byte-identical to the upstream body slice handed to this `piece` call.
+pub(crate) fn body_unchanged(out: &mut impl Writer) -> Result<(), Fail> {
+    out.put(tag::CL_BODY_UNCHANGED, &[])?;
+    Ok(())
+}
+
+/// Emit `FINISH_CLOSED` and retire the active session slot inside this call (`request` or `piece`)
+/// so the entry shim drops the session slot before returning `Status::OK` and the host skips `end`/`cancel`.
+pub(crate) fn finish_closed(out: &mut Out<'_>) -> Result<(), Fail> {
+    out.put(tag::FINISH_CLOSED, &[])?;
+    out.mark_session_closed();
+    Ok(())
+}
+
+/// Decodes a host-provided `CANDIDATE_TARGET` from `req.identity` when `RQ_INLINE_TARGET` is set.
+pub(crate) fn candidate_target<'a>(
+    req: &'a plane::PlaneReq<'a>,
+) -> Option<plane::CandidateTarget<'a>> {
+    if req.flags & plane::RQ_INLINE_TARGET == 0 {
+        return None;
+    }
+    busbar_plugin_sdk::records::Records::new(req.identity.get())
+        .flatten()
+        .find(|r| r.tag == tag::CANDIDATE_TARGET)
+        .and_then(|r| plane::decode_candidate_target(r.body))
+}
+
+/// Splits a `FROM_UPSTREAM` piece carrying `P_HEAD` into `(head_records, body)`.
+/// Handles both split `P_HEAD` and coalesced single-ask `P_HEAD | P_BODY | [P_END]` framing.
+pub(crate) fn split_head_body(flags: u32, bytes: &[u8]) -> Result<(&[u8], &[u8]), Fail> {
+    plane::split_head_body(flags, bytes).ok_or_else(|| {
+        Fail::failed_because(
+            busbar_plugin_sdk::fail::failed::F_PROTOCOL,
+            "malformed coalesced upstream head and body",
+        )
+    })
+}
+
 /// Answer one line of the line carrier: the body alone (core writes it as one line); nothing for a
 /// notification.
 pub(crate) fn respond_line(out: &mut Out<'_>, body: &[u8]) -> Result<(), Fail> {

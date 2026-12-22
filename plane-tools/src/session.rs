@@ -622,6 +622,10 @@ pub struct Call {
     pub(crate) raw: Vec<u8>,
     pub(crate) failed: bool,
     pub(crate) responded: bool,
+    /// Set whenever the current callback emits a write or follow-up that prevents `FINISH_CLOSED`.
+    pub(super) defer_close: bool,
+    /// True when the full non-SSE upstream response body arrived in this single `piece` call.
+    pub(super) single_piece_body: bool,
     pub(crate) channel: Channel,
     channel_revision: crate::registry::Revision,
     pub(crate) slot: u64,
@@ -860,6 +864,8 @@ impl Call {
             raw: Vec::new(),
             failed: false,
             responded: false,
+            defer_close: false,
+            single_piece_body: false,
             channel: Channel::None,
             channel_revision: crate::ladder::ASKED,
             slot: 0,
@@ -927,22 +933,65 @@ impl Call {
             .map(|id| self.texts.get(id))
     }
 
+    /// True when this call has emitted its complete, terminal client response and has no pending
+    /// core intents, writes, detachments, channels, tasks, probes, or follow-up exchanges.
+    pub(super) fn can_finish_closed(&self) -> bool {
+        self.responded
+            && !self.failed
+            && !self.defer_close
+            && self.stage == Stage::Answered
+            && self.waiting == 0
+            && self.probe.is_none()
+            && self.admin.is_none()
+            && self.apps.is_none()
+            && self.task.is_none()
+            && self.hold.is_none()
+            && self.listen.is_none()
+            && self.watch.is_none()
+            && self.publication.is_none()
+            && self.channel == Channel::None
+            && !self.held_link
+            && self.link.is_none()
+            && self.sse_resume.is_none()
+            && !self
+                .ses
+                .as_ref()
+                .is_some_and(|ses| ses.has_open_work() || ses.delivers_to_mailbox())
+    }
+
     pub(crate) fn answer(
         &mut self,
         out: &mut Out<'_>,
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
-        self.answer_unheld(out, status, body)?;
+        self.answer_maybe_unchanged(out, status, body, None)
+    }
+
+    pub(super) fn answer_maybe_unchanged(
+        &mut self,
+        out: &mut Out<'_>,
+        status: u32,
+        body: &[u8],
+        upstream_body: Option<&[u8]>,
+    ) -> Result<(), Fail> {
+        self.answer_unheld(out, status, body, upstream_body)?;
         // Release a held `2024-11-05` link channel once the call answers.
         if self.held_link && self.responded && self.task.is_none() {
             self.held_link = false;
+            self.defer_close = true;
             wire::finish(out)?;
         }
         Ok(())
     }
 
-    fn answer_unheld(&mut self, out: &mut Out<'_>, status: u32, body: &[u8]) -> Result<(), Fail> {
+    fn answer_unheld(
+        &mut self,
+        out: &mut Out<'_>,
+        status: u32,
+        body: &[u8],
+        upstream_body: Option<&[u8]>,
+    ) -> Result<(), Fail> {
         if self.output
             && self
                 .ses
@@ -985,7 +1034,14 @@ impl Call {
                 out.put(tag::END, &[])?;
                 return Ok(());
             }
-            ses.deliver(out, &mut self.scratch, status, body, tool_revision)
+            ses.deliver(
+                out,
+                &mut self.scratch,
+                status,
+                body,
+                tool_revision,
+                upstream_body,
+            )
         } else if self.progress.streaming() {
             let event = self.progress.last_event(body);
             if !event.is_empty() {
@@ -993,6 +1049,8 @@ impl Call {
             }
             out.put(tag::END, &[])?;
             Ok(())
+        } else if upstream_body.is_some_and(|up| !up.is_empty() && up == body) {
+            wire::respond_unchanged(out, status, "application/json")
         } else {
             wire::respond(out, status, "application/json", body)
         }
@@ -1021,6 +1079,7 @@ impl Call {
 
     /// Move the epoch in the caller's scope so root answers sealed under the old epoch become stale.
     fn rotate_roots(&mut self, h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+        self.defer_close = true;
         let epoch = crate::roots::moved(h.random::<8>().map_err(|_| Fail::unsupported())?);
         wire::store_caller(
             out,
@@ -1405,19 +1464,23 @@ impl Plane for Mcp {
         match req.route {
             route::MCP | route::LINE => {}
             route::ADMIN_CONNECT | route::ADMIN_CHANGES | route::ADMIN_HEALTH => {
-                return self.admin_request(req, call, out);
+                let call = self.admin_request(req, call, out)?;
+                return self.finish_request(h, req, body.get(), call, out);
             }
             route::TASK_RUN => {
                 // Task continuations run on the node that received `tasks/update`; this route is unserved.
-                return self.unserved(
+                let call = self.unserved(
                     call,
                     out,
                     404,
                     "a task continues on the node that received its tasks/update; nothing is delivered here",
-                );
+                )?;
+                return self.finish_request(h, req, body.get(), call, out);
             }
             _ => {
-                return self.unserved(call, out, 501, "this route is not served by this build");
+                let call =
+                    self.unserved(call, out, 501, "this route is not served by this build")?;
+                return self.finish_request(h, req, body.get(), call, out);
             }
         }
         // Single-pass header ingestion: validate `Origin` (DNS-rebinding guard) and stably
@@ -1440,7 +1503,7 @@ impl Plane for Mcp {
                 "application/json",
                 crate::statement::forbidden_origin_body(),
             )?;
-            return Ok(call);
+            return self.finish_request(h, req, body.get(), call, out);
         }
         let body = body.get();
         if body.len() > BODY_MAX {
@@ -1452,7 +1515,7 @@ impl Plane for Mcp {
                 data: None,
             };
             call.refuse(out, &refusal)?;
-            return Ok(call);
+            return self.finish_request(h, req, body, call, out);
         }
         call.project = req.flags & plane::RQ_PROJECT != 0;
         if line {
@@ -1463,17 +1526,17 @@ impl Plane for Mcp {
             };
             call.carrier = req.carrier;
             if self.line_arrival(h, &mut call, &mut value, out)? {
-                return Ok(call);
+                return self.finish_request(h, req, body, call, out);
             }
             self.proceed(h, &mut call, value.as_ref(), out)?;
-            return Ok(call);
+            return self.finish_request(h, req, body, call, out);
         }
         let mut raw = None;
         if self.session_arrival(h, req, &mut call, body, &mut raw, out)? {
-            return Ok(call);
+            return self.finish_request(h, req, body, call, out);
         }
         self.proceed(h, &mut call, raw.as_ref(), out)?;
-        Ok(call)
+        self.finish_request(h, req, body, call, out)
     }
 
     fn upstream(
@@ -1604,6 +1667,8 @@ impl Plane for Mcp {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        s.defer_close = false;
+        s.single_piece_body = false;
         s.wall_ns = h.now_ns();
         if s.task.is_some() {
             s.callback_mono_ns = h.mono_ns();
@@ -1695,6 +1760,9 @@ impl Plane for Mcp {
                 || s.responded && s.stage == Stage::Answered)
         {
             s.finish(out)?;
+        }
+        if from == plane::FROM_UPSTREAM && s.can_finish_closed() {
+            wire::finish_closed(out)?;
         }
         Ok(())
     }
@@ -2078,6 +2146,7 @@ enum GatedStream {
 /// Refuse this call and cancel its upstream before any of those records can reach the caller.
 pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
     s.failed = true;
+    s.defer_close = true;
     s.gated_stream = GatedStream::Refused;
     s.output_answer = None;
     // A blocked upstream event stream still answers in the stream's dialect. Begin it only
@@ -2628,6 +2697,64 @@ fn end_blocked_stream(
 }
 
 impl Mcp {
+    fn finish_request(
+        &self,
+        h: &Host,
+        req: &PlaneReq<'_>,
+        raw_body: &[u8],
+        mut call: Call,
+        out: &mut Out<'_>,
+    ) -> Result<Call, Fail> {
+        self.try_inline_upstream(h, req, raw_body, &mut call, out)?;
+        if call.can_finish_closed() {
+            wire::finish_closed(out)?;
+        }
+        Ok(call)
+    }
+
+    /// Speculatively formats exchange 0 inline during `Plane::request` when the host supplied
+    /// a matching HTTP `CANDIDATE_TARGET`. On mismatch or inability to format cleanly, emits
+    /// nothing so core runs its normal walk and invokes `Plane::upstream`.
+    fn try_inline_upstream(
+        &self,
+        h: &Host,
+        req: &PlaneReq<'_>,
+        raw_body: &[u8],
+        s: &mut Call,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(cand) = wire::candidate_target(req) else {
+            return Ok(());
+        };
+        if s.stage != Stage::Forwarded
+            || s.waiting != 0
+            || s.project
+            || s.channel != Channel::None
+            || s.task.is_some()
+            || s.apps.is_some()
+            || s.sse_ask_reply.is_some()
+            || s.look.is_some()
+        {
+            return Ok(());
+        }
+        let Some(admitted) = s.admitted.clone() else {
+            return Ok(());
+        };
+        if *admitted.entry.server != *cand.upstream {
+            return Ok(());
+        }
+        let Some((def, url)) = member_def(self, cand.upstream, cand.base_path) else {
+            return Ok(());
+        };
+        if def.transport == Some(ServerTransport::Stdio) {
+            return Ok(());
+        }
+        let Some(template) = self.template(s, &admitted, cand.upstream, def, &url) else {
+            return Ok(());
+        };
+        self.send_call_with_req_body(h, s, &admitted, def, (template, Some(raw_body)), out)
+    }
+
     fn proceed(
         &self,
         h: &Host,
@@ -3037,8 +3164,9 @@ impl Mcp {
         // Verify-on-call listings fail the attempt on transport/auth/5xx errors so core's walk decides;
         // standalone operator/probe listings record failures as Sighting::Failed without ATTEMPT verdicts.
         let looking = Self::looking(s);
-        if flags & plane::P_HEAD != 0 {
-            let (status, sse, retry_after) = read_head(bytes, s.wall_ns);
+        let body_bytes = if flags & plane::P_HEAD != 0 {
+            let (head_bytes, body_bytes) = wire::split_head_body(flags, bytes)?;
+            let (status, sse, retry_after) = read_head(head_bytes, s.wall_ns);
             let Some(status) = status else {
                 s.failed = true;
                 if looking {
@@ -3063,7 +3191,7 @@ impl Mcp {
             if looking && verdict != plane::ATT_OK {
                 s.failed = true;
                 if class == plane::FC_AUTH {
-                    wire::member_refusal(out, bytes)?;
+                    wire::member_refusal(out, head_bytes)?;
                 }
                 return wire::attempt(
                     out,
@@ -3073,8 +3201,13 @@ impl Mcp {
                     &crate::cold::owned!("the member answered {status}"),
                 );
             }
-            return Ok(());
-        }
+            if flags & (plane::P_BODY | plane::P_END | plane::P_ERROR) == 0 {
+                return Ok(());
+            }
+            body_bytes
+        } else {
+            bytes
+        };
         if s.failed {
             return Ok(());
         }
@@ -3098,7 +3231,7 @@ impl Mcp {
             );
         }
         if flags & plane::P_BODY != 0 {
-            if s.raw.len().saturating_add(bytes.len()) > ANSWER_MAX {
+            if s.raw.len().saturating_add(body_bytes.len()) > ANSWER_MAX {
                 s.failed = true;
                 return self.listing_finish(
                     h,
@@ -3109,7 +3242,7 @@ impl Mcp {
                     out,
                 );
             }
-            s.raw.extend_from_slice(bytes);
+            s.raw.extend_from_slice(body_bytes);
         }
         if flags & plane::P_END != 0 {
             let raw = std::mem::take(&mut s.raw);
@@ -3236,7 +3369,19 @@ impl Mcp {
         s: &mut Call,
         admitted: &AdmittedCall,
         def: &McpServerDefCfg,
-        mut template: crate::call::OutboundCall,
+        template: crate::call::OutboundCall,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        self.send_call_with_req_body(h, s, admitted, def, (template, None), out)
+    }
+
+    fn send_call_with_req_body(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        admitted: &AdmittedCall,
+        def: &McpServerDefCfg,
+        (mut template, req_body): (crate::call::OutboundCall, Option<&[u8]>),
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let member = &*admitted.entry.server;
@@ -3310,7 +3455,11 @@ impl Mcp {
         for (name, value) in &call.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
-        out.put(tag::UP_BODY, &call.body)?;
+        if req_body.is_some_and(|orig| orig == call.body.as_slice()) {
+            wire::up_body_unchanged(out)?;
+        } else {
+            out.put(tag::UP_BODY, &call.body)?;
+        }
         s.operation_sent = true;
         s.progress.sent_http(call, s.revision);
         Ok(())
@@ -4325,12 +4474,18 @@ impl Mcp {
         ) {
             return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
-        if flags & plane::P_HEAD != 0 {
-            let (status, sse, _) = read_head(bytes, s.wall_ns);
+        let body_bytes = if flags & plane::P_HEAD != 0 {
+            let (head_bytes, body_bytes) = wire::split_head_body(flags, bytes)?;
+            let (status, sse, _) = read_head(head_bytes, s.wall_ns);
             s.status = status.unwrap_or(0);
             s.sse = sse;
-            return Ok(());
-        }
+            if flags & (plane::P_BODY | plane::P_END | plane::P_ERROR) == 0 {
+                return Ok(());
+            }
+            body_bytes
+        } else {
+            bytes
+        };
         if s.failed || s.responded {
             return Ok(());
         }
@@ -4339,7 +4494,7 @@ impl Mcp {
             return Self::apps_refused(s, out, FAILED);
         }
         if flags & plane::P_BODY != 0 {
-            if s.raw.len().saturating_add(bytes.len()) > ANSWER_MAX {
+            if s.raw.len().saturating_add(body_bytes.len()) > ANSWER_MAX {
                 s.failed = true;
                 return Self::apps_refused(
                     s,
@@ -4347,7 +4502,7 @@ impl Mcp {
                     "UI upstream response exceeds the wire byte bound.",
                 );
             }
-            s.raw.extend_from_slice(bytes);
+            s.raw.extend_from_slice(body_bytes);
         }
         if flags & plane::P_END == 0 {
             return Ok(());
@@ -4465,7 +4620,11 @@ impl Mcp {
         }
         match body {
             Ok(body) => {
-                Self::apps_records(out, &mut s.scratch, &mappings.into_inner())?;
+                let mappings = mappings.into_inner();
+                if !mappings.is_empty() {
+                    s.defer_close = true;
+                }
+                Self::apps_records(out, &mut s.scratch, &mappings)?;
                 s.answer(out, 200, &body)
             }
             Err(refusal) => s.answer(out, refusal.status, &refusal.body()),
@@ -4497,6 +4656,9 @@ impl Mcp {
             s.apps_scope(self.catalogue.generation()),
         ) {
             Ok(done) => {
+                if !done.mappings.is_empty() {
+                    s.defer_close = true;
+                }
                 Self::apps_records(out, &mut s.scratch, &done.mappings)?;
                 Ok((200, done.body))
             }
@@ -4764,6 +4926,7 @@ impl Mcp {
         };
         let bound = predicate.is_some() || mint.roots.is_some();
         if !needs_issuance_receipt(s.project, previous.is_some(), bound) {
+            s.defer_close = true;
             wire::store_caller_at(
                 out,
                 &mut s.scratch,
@@ -5401,7 +5564,7 @@ impl Mcp {
                 body: refusal.body(),
                 line: CallLine::connect_required(&admitted.entry),
             };
-            return self.conclude(h, s, &admitted, settled, None, out);
+            return self.conclude(h, s, &admitted, settled, (None, None), out);
         }
         Ok(())
     }
@@ -5516,8 +5679,9 @@ impl Mcp {
         {
             return self.piece_from_rung(h, s, exchange, flags, bytes, out);
         }
-        if flags & plane::P_HEAD != 0 {
-            let (status, sse, retry_after) = read_head(bytes, s.wall_ns);
+        let body_bytes = if flags & plane::P_HEAD != 0 {
+            let (head_bytes, body_bytes) = wire::split_head_body(flags, bytes)?;
+            let (status, sse, retry_after) = read_head(head_bytes, s.wall_ns);
             let Some(status) = status else {
                 s.sse_resume = None;
                 s.failed = true;
@@ -5529,7 +5693,7 @@ impl Mcp {
                     "the upstream head carried no status",
                 );
             };
-            for rec in Records::new(bytes).flatten() {
+            for rec in Records::new(head_bytes).flatten() {
                 if rec.tag == generic::PAIR {
                     if let Ok((name, value)) = rec.pair() {
                         if name.eq_ignore_ascii_case(crate::registry::H_SESSION_ID) {
@@ -5549,7 +5713,7 @@ impl Mcp {
                 s.sse_resume = None;
                 s.failed = true;
                 if class == plane::FC_AUTH {
-                    wire::member_refusal(out, bytes)?;
+                    wire::member_refusal(out, head_bytes)?;
                 }
                 return wire::attempt(
                     out,
@@ -5578,8 +5742,14 @@ impl Mcp {
                 s.progress.begin_stream();
             }
             // A task's caller has its answer once the member has taken the call.
-            return self.task_respond(h, s, out);
-        }
+            self.task_respond(h, s, out)?;
+            if flags & (plane::P_BODY | plane::P_END | plane::P_ERROR) == 0 {
+                return Ok(());
+            }
+            body_bytes
+        } else {
+            bytes
+        };
         if flags & plane::P_ERROR != 0 && s.task.as_ref().is_some_and(|t| t.runner) && s.responded {
             let end = crate::tool_tasks::End::Failed(std::borrow::Cow::Borrowed(
                 "the exchange with the member failed",
@@ -5604,8 +5774,9 @@ impl Mcp {
             return Ok(());
         }
         if flags & plane::P_BODY != 0 {
-            if s.raw.len().saturating_add(bytes.len()) > ANSWER_MAX {
+            if s.raw.len().saturating_add(body_bytes.len()) > ANSWER_MAX {
                 if s.progress.streaming() {
+                    s.defer_close = true;
                     wire::up_cut(out)?;
                     return self.fail_streaming(
                         h,
@@ -5623,7 +5794,10 @@ impl Mcp {
                     "the member's answer is larger than this deployment reads",
                 );
             }
-            s.raw.extend_from_slice(bytes);
+            if flags & plane::P_END != 0 && s.raw.is_empty() && !body_bytes.is_empty() && !s.sse {
+                s.single_piece_body = true;
+            }
+            s.raw.extend_from_slice(body_bytes);
             if s.sse && s.status == 200 {
                 if s.output {
                     use crate::call::GatedEvents;
@@ -5643,6 +5817,7 @@ impl Mcp {
                             self.answered(h, s, exchange, raw, out)?;
                             if s.responded {
                                 s.gated_stream = GatedStream::Settled;
+                                s.defer_close = true;
                                 return wire::up_cut(out);
                             }
                             return Ok(());
@@ -5659,6 +5834,7 @@ impl Mcp {
                                     s.sse_resume.take().map_or(exchange, |r| r.origin_exchange);
                                 let raw = std::mem::take(&mut s.raw);
                                 if flags & plane::P_END == 0 {
+                                    s.defer_close = true;
                                     wire::up_cut(out)?;
                                 }
                                 return self.answered(h, s, origin, raw, out);
@@ -5844,7 +6020,7 @@ impl Mcp {
         if !s.responded {
             if let Some(admitted) = s.admitted.clone() {
                 let settled = crate::call::upstream_failed(&admitted, WHY);
-                self.conclude(h, s, &admitted, settled, None, out)?;
+                self.conclude(h, s, &admitted, settled, (None, None), out)?;
             }
         }
         s.finish(out)
@@ -6162,7 +6338,15 @@ impl Mcp {
             let leg = crate::call::leg_of(&settled, raw, sse, &sent_id);
             return self.task_settle(h, s, &admitted, (settled, leg), bytes_in, out);
         }
-        self.conclude(h, s, &admitted, settled, Some(bytes_in), out)
+        let upstream_body = s.single_piece_body.then_some(raw);
+        self.conclude(
+            h,
+            s,
+            &admitted,
+            settled,
+            (Some(bytes_in), upstream_body),
+            out,
+        )
     }
 
     fn fail_streaming(
@@ -6177,7 +6361,7 @@ impl Mcp {
             return Ok(());
         };
         let settled = crate::call::upstream_failed(&admitted, reason);
-        self.conclude(h, s, &admitted, settled, None, out)
+        self.conclude(h, s, &admitted, settled, (None, None), out)
     }
 
     fn conclude(
@@ -6186,7 +6370,7 @@ impl Mcp {
         s: &mut Call,
         admitted: &AdmittedCall,
         settled: Settled,
-        bytes_in: Option<u64>,
+        (bytes_in, upstream_body): (Option<u64>, Option<&[u8]>),
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         match settled {
@@ -6196,7 +6380,7 @@ impl Mcp {
                     s.output_answer = None;
                 }
                 let (status, body) = self.apps_reply(s, admitted, out, status, body)?;
-                s.answer(out, status, &body)?;
+                s.answer_maybe_unchanged(out, status, &body, upstream_body)?;
                 if let Some(bytes_in) = bytes_in {
                     self.usage(out, bytes_in)?;
                 }
@@ -6210,7 +6394,7 @@ impl Mcp {
                     }
                     Err(refusal) => {
                         let refused = crate::call::ask_refused(admitted, &refusal);
-                        self.conclude(h, s, admitted, refused, bytes_in, out)
+                        self.conclude(h, s, admitted, refused, (bytes_in, None), out)
                     }
                 }
             }
@@ -7113,5 +7297,112 @@ mod attempt_head_tests {
         let mut empty = Reply::new();
         wire::member_refusal(&mut empty, oversized.as_bytes()).unwrap();
         assert!(empty.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn single_ask_candidate_target_and_coalesced_head_body_decode() {
+        use busbar_plugin_sdk::types::Slice;
+
+        let target = Target {
+            attempt: 1,
+            flags: 0,
+            protocol: Str::new("mcp"),
+            member: Str::new("fs"),
+            base_path: Str::new("/mcp"),
+            upstream: Str::new("fs"),
+            provider: Str::new("{}"),
+            params: Slice::EMPTY,
+            admission: Bytes::EMPTY,
+        };
+        let mut identity = Reply::new();
+        plane::encode_candidate_target(&mut identity, &target).unwrap();
+
+        let req_without_flag = PlaneReq {
+            route: route::MCP,
+            flags: 0,
+            auth: plane::CALLER_HOLDER,
+            _r: 0,
+            method: Str::new("POST"),
+            path: Str::new("/mcp"),
+            query: Str::EMPTY,
+            headers: Slice::EMPTY,
+            identity: Bytes::new(identity.as_bytes()),
+            request_id: 1,
+            carrier: 0,
+            work: Str::EMPTY,
+            ticket_record: Bytes::EMPTY,
+        };
+        assert!(wire::candidate_target(&req_without_flag).is_none());
+
+        let req_with_flag = PlaneReq {
+            flags: plane::RQ_INLINE_TARGET,
+            ..req_without_flag
+        };
+        let cand = wire::candidate_target(&req_with_flag).expect("CANDIDATE_TARGET");
+        assert_eq!(cand.attempt, 1);
+        assert_eq!(cand.protocol, "mcp");
+        assert_eq!(cand.member, "fs");
+        assert_eq!(cand.base_path, "/mcp");
+        assert_eq!(cand.upstream, "fs");
+
+        let mut head = Reply::new();
+        head.put_pod(generic::H_STATUS, &U32Rec { value: 200, _r: 0 })
+            .unwrap();
+        head.put_pair(generic::PAIR, "content-type", b"application/json")
+            .unwrap();
+        let body = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&u32::try_from(head.as_bytes().len()).unwrap().to_le_bytes());
+        framed.extend_from_slice(head.as_bytes());
+        framed.extend_from_slice(body);
+
+        let (split_head, split_body) =
+            wire::split_head_body(plane::P_HEAD | plane::P_BODY | plane::P_END, &framed).unwrap();
+        assert_eq!(split_head, head.as_bytes());
+        assert_eq!(split_body, body);
+
+        let (empty_head, empty_body) =
+            wire::split_head_body(plane::P_HEAD | plane::P_END, head.as_bytes()).unwrap();
+        assert_eq!(empty_head, head.as_bytes());
+        assert!(empty_body.is_empty());
+
+        assert!(wire::split_head_body(plane::P_HEAD | plane::P_BODY, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn single_ask_unchanged_markers_and_can_finish_closed_guards() {
+        let mut up = Reply::new();
+        wire::up_body_unchanged(&mut up).unwrap();
+        let up_rec = Records::new(up.as_bytes()).next().unwrap().unwrap();
+        assert_eq!(up_rec.tag, tag::UP_BODY_UNCHANGED);
+        assert!(up_rec.body.is_empty());
+
+        let mut cl = Reply::new();
+        wire::body_unchanged(&mut cl).unwrap();
+        let cl_rec = Records::new(cl.as_bytes()).next().unwrap().unwrap();
+        assert_eq!(cl_rec.tag, tag::CL_BODY_UNCHANGED);
+        assert!(cl_rec.body.is_empty());
+
+        let mut call = Call::new(false, String::new());
+        call.stage = Stage::Answered;
+        call.responded = true;
+        assert!(call.can_finish_closed());
+
+        call.defer_close = true;
+        assert!(!call.can_finish_closed());
+        call.defer_close = false;
+
+        call.channel = Channel::Calling;
+        assert!(!call.can_finish_closed());
+        call.channel = Channel::None;
+
+        call.held_link = true;
+        assert!(!call.can_finish_closed());
+        call.held_link = false;
+
+        call.ses = Some(flows::Ses::in_legacy_session());
+        assert!(!call.can_finish_closed());
+        call.ses = Some(flows::Ses::in_session());
+        assert!(call.can_finish_closed());
     }
 }

@@ -254,6 +254,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             n.put_text(tag::AR_INTO, into)
         });
     }
+    plane::single_ask(d);
 }
 
 pub(crate) const CLASS_TOOL_CALLS: &str = "tool_calls";
