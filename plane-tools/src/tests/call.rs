@@ -2459,3 +2459,16 @@ fn sse_resume_meta_parses_last_event_id_and_retry_ms() {
     assert_eq!(nul.last_event_id, None);
     assert_eq!(nul.retry_ms, Some(250));
 }
+
+#[test]
+fn sse_resume_meta_reads_carriage_return_lines() {
+    let meta = crate::call::sse_resume_meta(b"id: 5\rretry: 250\rdata: {}\r\r");
+    assert_eq!(meta.last_event_id, Some("5"));
+    assert_eq!(meta.retry_ms, Some(250));
+}
+
+#[test]
+fn sse_resume_meta_ignores_an_id_cut_off_before_its_event_ended() {
+    let meta = crate::call::sse_resume_meta(b"id: 1\ndata: \n\nid: 12");
+    assert_eq!(meta.last_event_id, Some("1"));
+}

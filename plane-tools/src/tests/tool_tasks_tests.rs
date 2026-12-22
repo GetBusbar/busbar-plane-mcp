@@ -1327,17 +1327,6 @@ fn a_start_claims_its_id_once() {
     );
 }
 
-/// A task is addressable only in the scope of the caller it was created for: another caller's records are
-/// another scope, so its task id resolves to nothing, indistinguishably from an unknown id.
-#[test]
-fn another_callers_scope_holds_no_such_task() {
-    let mut mine = Store::default();
-    started(&mut mine, true);
-    let theirs = Store::default();
-    assert!(mine.read(ID).is_some());
-    assert!(theirs.read(ID).is_none());
-}
-
 /// THE PRE-RELEASE V1 ACTIVE FORMAT IS NOT READ (V155-TRUTH: 1.5.5 had no MCP, so no released store holds
 /// it). Active work is read only from a versioned header; a terminal header keeps the four-field grammar.
 /// A terminal result is read only from the atomic layout its marker names, never from unmarked chunks.

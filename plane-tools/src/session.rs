@@ -7198,6 +7198,27 @@ mod attempt_head_tests {
     }
 
     #[test]
+    fn sse_ask_reply_request_carries_the_scope_its_ask_was_stored_with() {
+        let pending = crate::sessions::PendingSseAsk::decode(
+            br#"{"member":"test","session":null,"revision":"2025-06-18","up_id":7,"scope":"fs_read_file"}"#,
+        )
+        .expect("a stored ask");
+        let mut out = Reply::new();
+        write_sse_ask_reply_request(
+            String::from("https://upstream.invalid/mcp"),
+            &pending,
+            br#"{"id":7,"jsonrpc":"2.0","result":{}}"#,
+            &mut out,
+        )
+        .unwrap();
+        let scope = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::UP_SCOPE)
+            .expect("UP_SCOPE");
+        assert_eq!(scope.text().unwrap(), "fs_read_file");
+    }
+
+    #[test]
     fn demux_list_changed_broadcasts_on_shared_key_and_preserves_resight() {
         for (method, expected_flags) in [
             (

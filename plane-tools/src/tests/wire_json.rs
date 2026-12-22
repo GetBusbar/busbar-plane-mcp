@@ -529,6 +529,26 @@ fn canonical_writes_the_bytes_the_facade_writes_of_the_tree() {
 }
 
 #[test]
+fn an_object_whose_keys_arrive_in_descending_order_is_sorted_in_reasonable_time() {
+    const MEMBERS: usize = 200_000;
+    let mut body = String::with_capacity(MEMBERS * 12);
+    body.push('{');
+    for i in (0..MEMBERS).rev() {
+        body.push_str(&format!("\"{i:06}\":0"));
+        body.push(if i == 0 { '}' } else { ',' });
+    }
+    let started = std::time::Instant::now();
+    let written = canonical_of(body.as_bytes()).expect("a well formed object");
+    let took = started.elapsed();
+    assert!(written.starts_with(br#"{"000000":0,"000001":0,"#));
+    assert!(written.ends_with(br#","199999":0}"#));
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "{MEMBERS} descending keys took {took:?}: each insertion moves every member before it"
+    );
+}
+
+#[test]
 fn the_member_readers_read_what_a_tree_reads() {
     use super::wire_json::{at, int, text};
     for lexeme in [

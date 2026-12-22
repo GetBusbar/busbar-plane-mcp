@@ -470,6 +470,23 @@ mod declared_tests {
     }
 
     #[test]
+    fn a_registration_may_not_take_a_section_keys_name_even_when_the_key_is_unwritten() {
+        for bag in [
+            &br#"{"format":2,"servers":{"upstream_credentials":"connection"}}"#[..],
+            br#"{"format":2,"servers":{"hooks":["x"]}}"#,
+        ] {
+            let error = settle(bag).expect_err(std::str::from_utf8(bag).unwrap());
+            assert!(
+                error
+                    .text()
+                    .contains("the name is reserved for a section key"),
+                "{}",
+                error.text()
+            );
+        }
+    }
+
+    #[test]
     fn cores_tls_grammar_reaches_core_exactly_as_written() {
         const HEX: &str = "b93f9e171af474b0ef67011fbf85ab5a0ad642c87103802cc326d4dc7c405893";
         const B64: &str = "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM=";

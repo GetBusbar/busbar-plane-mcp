@@ -468,6 +468,33 @@ fn a_kept_record_reads_back_only_as_written() {
 }
 
 #[test]
+fn a_kept_record_with_a_trailing_attribute_still_names_its_session() {
+    assert_eq!(
+        kept_of(b"2025-11-25 s1 logging"),
+        Some((Revision::R2025_11_25, "s1"))
+    );
+    assert_eq!(kept_of(b"2025-11-25 two words"), None);
+}
+
+#[test]
+fn start_asked_settles_a_failure_when_initialize_answers_an_internal_error() {
+    let texts = crate::ladder::Texts::default();
+    let (mut ladder, _) = Ladder::start_asked(template(), Revision::R2025_06_18).unwrap();
+    let error = json!({"jsonrpc": "2.0", "id": compat::INITIALIZE_ID,
+        "error": {"code": -32603, "message": "internal error"}});
+    let answer = Answer {
+        status: 200,
+        raw: busbar_plugin_sdk::json::to_vec(&error).expect("an answer"),
+        sse: false,
+    };
+    assert_eq!(
+        ladder.initialized(&answer, None, &texts),
+        Next::Settle(Answer::failure(502)),
+        "no member answer precedes this climb, so the placeholder is not the call's answer"
+    );
+}
+
+#[test]
 fn cache_mutations_compare_the_exact_selected_row_or_absence() {
     use busbar_plugin_sdk::records::{commit, tag, RecPredRec, Records};
     for previous in [None, Some(b"2025-11-25 old".to_vec())] {
