@@ -371,3 +371,13 @@ fn a_legacy_transport_scope_refusal_is_counted_once_under_the_server_name() {
         "labelled by the server name alone"
     );
 }
+
+#[test]
+fn single_ask_describe_tag_matches_rev4_contract() {
+    assert_eq!(plane::tag::D_SINGLE_ASK, 0x01D0);
+    assert_eq!(plane::tag::UP_BODY_UNCHANGED, 0x0206);
+    assert_eq!(plane::tag::CL_BODY_UNCHANGED, 0x0207);
+    assert_eq!(plane::tag::CANDIDATE_TARGET, 0x0208);
+    assert_eq!(plane::tag::FINISH_CLOSED, 0x0209);
+    assert_eq!(plane::RQ_INLINE_TARGET, 32);
+}
