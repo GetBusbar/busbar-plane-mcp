@@ -7,6 +7,34 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 const fixture = fileURLToPath(new URL('../mcp-subject/diagnostic-upstream.mjs', import.meta.url));
+
+test('a name every object inherits is an unknown tool and an unknown subset, not a crash', { timeout: 10000 }, async () => {
+  const env = { ...process.env }; delete env.MCP_FIXTURE_TLS_CERT; delete env.MCP_FIXTURE_TLS_KEY;
+  const child = spawn(process.execPath, [fixture, '0'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  const closed = once(child, 'close');
+  try {
+    const lines = createInterface({ input: child.stdout });
+    const [welcome] = await once(lines, 'line', { signal: AbortSignal.timeout(3000) });
+    lines.close();
+    const port = /:(\d+)$/.exec(welcome)?.[1];
+    const ask = async (path, method, name) => {
+      const params = { ...(name ? { name, arguments: {} } : {}),
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } };
+      const response = await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST',
+        headers: { 'content-type': 'application/json', 'mcp-method': method,
+          'mcp-protocol-version': '2026-07-28', ...(name ? { 'mcp-name': name } : {}) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(3000) });
+      return response.json();
+    };
+    const answered = (path, method, name) => ask(path, method, name).catch((error) => ({ unanswered: String(error) }));
+    const unknown = await answered('/mcp/unregistered', 'tools/list');
+    assert.ok(unknown.result.tools.length > 0);
+    assert.deepEqual(await answered('/mcp/constructor', 'tools/list'), unknown);
+    assert.equal((await answered('/mcp', 'tools/call', 'constructor')).error?.code, -32602);
+    assert.deepEqual(await answered('/mcp/unregistered', 'tools/list'), unknown, 'the fixture must still be serving');
+  } finally { child.kill('SIGTERM'); await closed; }
+});
+
 test('ordinary upstream MRTR accepts known and extra answers equivalently and reasks invalid answers', async () => {
   const env = { ...process.env }; delete env.MCP_FIXTURE_TLS_CERT; delete env.MCP_FIXTURE_TLS_KEY;
   const child = spawn(process.execPath, [fixture, '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });

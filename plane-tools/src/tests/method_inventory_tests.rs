@@ -38,8 +38,6 @@ fn inventory_methods() -> std::collections::BTreeSet<String> {
 /// Client-originated inventory methods that busbar never sends upstream.
 const NOT_ISSUED: &[&str] = &[
     "completion/complete",
-    "logging/setLevel",
-    "notifications/cancelled",
     "notifications/elicitation/response",
     "notifications/progress",
     "notifications/roots/list_changed",
@@ -74,6 +72,7 @@ fn the_issued_method_set_accounts_for_the_inventory() {
         issued.insert(method.to_string());
     }
     issued.insert(crate::adapt::METHOD_PING.to_owned());
+    issued.insert(crate::task_flow::METHOD_CANCELLED.to_owned());
     let mapping = crate::apps_flow::Mapping {
         server: "fs".into(),
         tool: "fs_view".into(),
@@ -83,7 +82,22 @@ fn the_issued_method_set_accounts_for_the_inventory() {
     let resource =
         crate::apps_flow::read_request("https://fs.example/mcp", &1, &mapping, &Default::default());
     let discover = crate::client::jsonrpc::channel_discover(&crate::raw::Raw::of(&1));
-    for bytes in [resource.body, discover] {
+    let mut texts = crate::ladder::Texts::default();
+    let session = texts.hold("s1");
+    let (_, log_level) = crate::ladder::Ladder::resume_with_log(
+        crate::call::OutboundCall {
+            verb: "POST",
+            target: "/fs".into(),
+            fields: Vec::new(),
+            body: resource.body.clone(),
+        },
+        crate::revision::Revision::R2025_06_18,
+        session,
+        &texts,
+        Some(crate::ir::Severity::Debug),
+    )
+    .expect("the log level request lowers");
+    for bytes in [resource.body, discover, log_level.body] {
         let message: busbar_plugin_sdk::json::Value =
             busbar_plugin_sdk::json::parse(&bytes).expect("upstream request");
         issued.insert(message["method"].as_str().expect("method").to_owned());
@@ -101,6 +115,35 @@ fn the_issued_method_set_accounts_for_the_inventory() {
     assert_eq!(
         not_issued, named,
         "the inventory's client methods busbar does not issue must be exactly the ones named"
+    );
+}
+
+#[test]
+fn a_method_the_session_ladder_sends_is_not_named_as_never_sent() {
+    let template = crate::call::OutboundCall {
+        verb: "POST",
+        target: "/fs".into(),
+        fields: Vec::new(),
+        body: br#"{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"read_file"}}"#
+            .to_vec(),
+    };
+    let mut texts = crate::ladder::Texts::default();
+    let session = texts.hold("s1");
+    let (_, call) = crate::ladder::Ladder::resume_with_log(
+        template,
+        crate::revision::Revision::R2025_06_18,
+        session,
+        &texts,
+        Some(crate::ir::Severity::Debug),
+    )
+    .expect("the log level request lowers");
+    let message: busbar_plugin_sdk::json::Value =
+        busbar_plugin_sdk::json::parse(&call.body).expect("upstream request");
+    let method = message["method"].as_str().expect("method");
+    assert_eq!(method, "logging/setLevel");
+    assert!(
+        !NOT_ISSUED.contains(&method),
+        "busbar sends `{method}` upstream, so the inventory cannot name it as never sent"
     );
 }
 

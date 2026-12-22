@@ -68,6 +68,34 @@ test('a control clause requires an observed assertion and a skipped subject rema
   assert.equal(compare([seen], [failed]).failures[0].controlSatisfiedSameClause, true);
 });
 
+test('a scenario the subject skipped is incomplete whatever the control did', async () => {
+  const { compare, renderDifferential } = await import(new URL('src/core/differential.mjs', base));
+  const row = { id: 'sample', role: 'server', verdict: 'PASS', assertions: [], variance: [] };
+  const skipped = { ...row, verdict: 'SKIP' };
+  const failure = { clause: 'sample clause', ok: false };
+  assert.equal(compare([{ ...row, verdict: 'FAIL', assertions: [failure] }], [skipped]).counts.incomplete, 1);
+  assert.equal(compare([{ ...row, verdict: 'ERROR' }], [skipped]).counts.incomplete, 1);
+  const seam = compare([], [{ ...skipped, role: 'seam' }],
+    { controlRoleAudit: { selected: ['server'], unarmed: ['seam'] } });
+  assert.equal(seam.counts.incomplete, 1);
+  assert.doesNotMatch(renderDifferential(compare([skipped], [skipped])), /every scenario ran on both sides/);
+});
+
+test('a server without server/discover fails its clause instead of erroring the scenario', async () => {
+  const result = await run('SRV.DISCOVER.IMPLEMENTED', id => ({ jsonrpc: '2.0', id,
+    error: { code: -32601, message: 'Method not found' } }));
+  assert.equal(result.verdict, 'FAIL', String(result.error));
+  assert.ok(!result.error);
+  assert.ok(result.assertions.some(a => a.clause === 'VER.DISCOVER-REQUIRED' && !a.ok));
+});
+
+test('nested array minimums do not multiply into an unbounded sample', () => {
+  const sample = property => sampleArgsFromSchema({ type: 'object', properties: { x: property }, required: ['x'] });
+  const array = (minItems, items) => ({ type: 'array', minItems, items });
+  assert.deepEqual(sample(array(2, { type: 'integer' })), { x: [1, 1] });
+  assert.equal(sample(array(64, array(64, array(64, { type: 'integer' })))), null);
+});
+
 test('stdout checks accept legacy results and require the negotiated modern discriminator', async () => {
   const { isMcpEnvelope } = await import(new URL('src/core/jsonrpc.mjs', base));
   const response = result => ({ jsonrpc: '2.0', id: 1, result });

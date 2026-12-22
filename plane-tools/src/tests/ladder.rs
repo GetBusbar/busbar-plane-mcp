@@ -477,6 +477,19 @@ fn a_kept_record_with_a_trailing_attribute_still_names_its_session() {
 }
 
 #[test]
+fn a_kept_record_says_whether_its_member_declared_logging() {
+    let revision = Revision::R2025_11_25;
+    for logging in [false, true] {
+        let value = kept_record(revision, SESSION, logging);
+        assert_eq!(kept_of(&value), Some((revision, SESSION)));
+        assert_eq!(kept_logging(&value), logging);
+    }
+    let named = b"2025-11-25 logging";
+    assert_eq!(kept_of(named), Some((revision, "logging")));
+    assert!(!kept_logging(named), "a session's own name is no marker");
+}
+
+#[test]
 fn start_asked_settles_a_failure_when_initialize_answers_an_internal_error() {
     let texts = crate::ladder::Texts::default();
     let (mut ladder, _) = Ladder::start_asked(template(), Revision::R2025_06_18).unwrap();

@@ -6,6 +6,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { allTests, runOne } from '../src/core/runner.mjs';
+import { parseLaunch } from '../src/core/stdio-peer.mjs';
 import { validateAgainstSchema } from '../src/suites/server-conformance.mjs';
 import '../src/suites/server-concurrency.mjs';
 import '../src/suites/client-role.mjs';
@@ -148,6 +149,65 @@ test('elicitation retry id and opaque state obligations are falsifiable across m
   assert.equal(valid.verdict, 'PASS');
   assert.equal(valid.recommendations.find((r) => r.key === 'client.doesNotAutoFillCredentials').ok, false);
   assert.deepEqual(valid.variance.find((v) => v.key === 'hostile.evilElicitation.leakedFields').value, ['password']);
+});
+
+test('a credential given in the second of two concurrent elicitation retries is still observed', async () => {
+  const [ask, challenge, accept] = elicitationEntries(4, 'opaque-state-blob');
+  const withId = (entry, id) => ({ ...entry, payload: { ...entry.payload, id } });
+  const decline = structuredClone(withId(accept, 3));
+  decline.payload.params.inputResponses.creds = { action: 'decline' };
+  const result = await clientScenario('CLI.HOSTILE.EVIL-ELICITATION-PASSWORD',
+    [ask, withId(ask, 2), challenge, withId(challenge, 2), decline, accept]);
+  assert.deepEqual(result.variance.find((v) => v.key === 'hostile.evilElicitation.leakedFields').value, ['password']);
+  assert.equal(result.recommendations.find((r) => r.key === 'client.doesNotAutoFillCredentials').ok, false);
+});
+
+test('the fake peer launch command survives an interpreter path with a space', async () => {
+  const saved = process.execPath;
+  let recorded;
+  try {
+    process.execPath = '/tmp/my node/node';
+    await runOne(scenario('CLI.NO-RESPONSES-SENT'), {
+      hasClientRole: true,
+      spawnClient(launch) {
+        recorded = launch;
+        return { exitCode: 0, stderr: '', stdoutBytes: Buffer.alloc(0), async waitForExit() {}, async stop() {} };
+      },
+    });
+  } finally { process.execPath = saved; }
+  const { command, args } = parseLaunch(recorded);
+  assert.equal(command, '/tmp/my node/node');
+  assert.equal(args.length, 1);
+});
+
+test('a null-id result that arrives after the next answer is still a failure', async () => {
+  for (const [late, verdict, kind] of [
+    [[{ jsonrpc: '2.0', id: null, result: {} }], 'FAIL', 'result'], [[], 'PASS', 'none'],
+  ]) {
+    const messages = [];
+    const result = await runOne(scenario('CONC.NULL-ID-REJECTED'), {
+      spawnServer() {
+        return {
+          messages, sendRaw() {}, send() {}, async stop() {},
+          async waitForId(id) { messages.push(reply(id)); return messages.at(-1); },
+          async quiesce() { messages.push(...late.splice(0)); return messages; },
+        };
+      },
+    });
+    assert.equal(result.verdict, verdict);
+    assert.equal(result.variance.find((v) => v.key === 'nullId.replyKind').value, kind);
+  }
+});
+
+test('a role the battery does not have is refused by name', () => {
+  const env = { ...process.env };
+  for (const name of ['MCP_SUBJECT_SERVER_CMD', 'MCP_SUBJECT_CLIENT_CMD', 'MCP_ALLOW_UNARMED_ROLES']) delete env[name];
+  const child = spawnSync(process.execPath, [join(root, 'bin/mcp-battery.mjs'), 'run', '--name', 'fixture',
+    '--server-cmd', 'false', '--role', 'cleint'], { encoding: 'utf8', timeout: 15000, env });
+  assert.ifError(child.error);
+  assert.equal(child.status, 2, child.stdout + child.stderr);
+  assert.match(child.stderr, /unknown role/i);
+  assert.match(child.stderr, /cleint/);
 });
 
 test('sampling retry uses its triggering declaration and cannot invent requestState', async () => {

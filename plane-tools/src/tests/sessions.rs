@@ -1062,6 +1062,7 @@ fn step_routes_busbar_ask_reply_and_round_trips_pending_sse_ask() {
         session: Some(String::from("up-ses-1")),
         revision: Revision::R2025_06_18,
         up_id: Raw::of(&json!(7)),
+        scope: Some(String::from("fs_read_file")),
     };
     let encoded = pending.encode();
     let decoded = PendingSseAsk::decode(&encoded).expect("decode");
