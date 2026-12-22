@@ -5676,7 +5676,7 @@ impl Mcp {
         s: &mut Call,
         exchange: u32,
         raw: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<bool, Fail> {
         if s.status != 200
             || !s.sse
