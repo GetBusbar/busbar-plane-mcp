@@ -97,7 +97,7 @@ pub(crate) fn audit(
 
 /// One ATTEMPT record: what the member's answer was, for core to decide on.
 pub(crate) fn attempt(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     verdict: u32,
     class: u32,
     retry_after_s: u64,
@@ -300,7 +300,7 @@ pub(crate) fn lookup_prefix_caller(
 }
 
 /// WAKE_AT: call this session back (a `P_TIMER` piece) when the host's monotonic clock reaches `mono_ns`.
-pub(crate) fn wake_at(out: &mut Out<'_>, mono_ns: u64) -> Result<(), Fail> {
+pub(crate) fn wake_at(out: &mut impl Writer, mono_ns: u64) -> Result<(), Fail> {
     out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns })?;
     Ok(())
 }

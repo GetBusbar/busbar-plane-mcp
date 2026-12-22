@@ -170,6 +170,16 @@ fn head_verdict(status: u32) -> (u32, u32) {
     }
 }
 
+/// Never emit a retryable attempt verdict after an SSE reconnect fails: the original business
+/// POST already returned HTTP 200 and may have executed its side effects.
+fn sse_resume_attempt_verdict(is_sse_resume: bool, verdict: u32) -> u32 {
+    if is_sse_resume && verdict == plane::ATT_RETRY {
+        plane::ATT_HARD
+    } else {
+        verdict
+    }
+}
+
 fn retry_delay(value: &str, wall_ns: u64) -> u64 {
     if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
         return value.parse().unwrap_or(u64::MAX);
@@ -5509,10 +5519,11 @@ impl Mcp {
         if flags & plane::P_HEAD != 0 {
             let (status, sse, retry_after) = read_head(bytes, s.wall_ns);
             let Some(status) = status else {
+                s.sse_resume = None;
                 s.failed = true;
                 return wire::attempt(
                     out,
-                    plane::ATT_RETRY,
+                    sse_resume_attempt_verdict(is_sse_resume, plane::ATT_RETRY),
                     plane::FC_PROTOCOL,
                     0,
                     "the upstream head carried no status",
@@ -5535,13 +5546,14 @@ impl Mcp {
             s.sse = sse;
             let (verdict, class) = head_verdict(status);
             if verdict != plane::ATT_OK {
+                s.sse_resume = None;
                 s.failed = true;
                 if class == plane::FC_AUTH {
                     wire::member_refusal(out, bytes)?;
                 }
                 return wire::attempt(
                     out,
-                    verdict,
+                    sse_resume_attempt_verdict(is_sse_resume, verdict),
                     class,
                     retry_after,
                     &crate::cold::owned!("the member answered {status}"),
@@ -5578,11 +5590,11 @@ impl Mcp {
             return self.fail_streaming(h, s, "the exchange with the member failed", out);
         }
         if flags & plane::P_ERROR != 0 && !s.responded {
-            s.sse_resume = None;
+            let resume_error = s.sse_resume.take().is_some();
             s.failed = true;
             return wire::attempt(
                 out,
-                plane::ATT_RETRY,
+                sse_resume_attempt_verdict(resume_error, plane::ATT_RETRY),
                 plane::FC_SERVER,
                 0,
                 "the exchange with the member failed",
@@ -5676,7 +5688,7 @@ impl Mcp {
         s: &mut Call,
         exchange: u32,
         raw: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<bool, Fail> {
         if s.status != 200
             || !s.sse
@@ -5720,6 +5732,12 @@ impl Mcp {
             .or_else(|| s.kept.map(|(_, id)| id))
             .or(s.http_session);
         let delay_ms = meta.retry_ms.unwrap_or(0).min(10_000);
+        // The original business POST already returned 200 and opened an SSE stream; a later
+        // reconnect failure must never re-initialize or replay the original POST.
+        if let Some(climb) = s.ladder.as_mut() {
+            climb.accept_resumed();
+        }
+        s.template = None;
         s.sse_resume = Some(SseResume {
             last_event_id,
             target,
