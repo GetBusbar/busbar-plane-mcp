@@ -251,3 +251,47 @@ fn synchronous_paths_do_not_duplicate_mono_ns_reads() {
         "task_forward must read h.mono_ns() once and reuse it"
     );
 }
+
+#[test]
+fn single_ask_abi_is_advertised_and_wired_across_request_and_upstream_piece_paths() {
+    let describe = read_src("describe.rs");
+    assert!(
+        describe.contains("plane::single_ask(d);"),
+        "describe.rs must advertise D_SINGLE_ASK"
+    );
+
+    let wire = read_src("wire.rs");
+    for helper in [
+        "pub(crate) fn candidate_target<'a>(",
+        "pub(crate) fn split_head_body(",
+        "pub(crate) fn up_body_unchanged(",
+        "pub(crate) fn body_unchanged(",
+        "pub(crate) fn finish_closed(",
+    ] {
+        assert!(wire.contains(helper), "wire.rs missing {helper}");
+    }
+
+    let session = read_src("session.rs");
+    assert!(
+        session.contains("wire::candidate_target(req)"),
+        "session.rs must inspect inline CANDIDATE_TARGET in request"
+    );
+    assert!(
+        session.contains("wire::up_body_unchanged(out)"),
+        "session.rs must emit UP_BODY_UNCHANGED on unmodified request bodies"
+    );
+    assert!(
+        session.contains("wire::finish_closed(out)"),
+        "session.rs must emit FINISH_CLOSED on terminal non-streaming exchanges"
+    );
+    assert!(
+        session.matches("wire::split_head_body(").count() >= 4,
+        "session.rs must handle coalesced P_HEAD | P_BODY across upstream piece handlers"
+    );
+
+    let rungs = read_src("session/rungs.rs");
+    assert!(
+        rungs.contains("wire::split_head_body("),
+        "session/rungs.rs must handle coalesced P_HEAD | P_BODY in piece_from_rung"
+    );
+}
