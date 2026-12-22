@@ -492,6 +492,11 @@ impl Ladder {
         self.resumed
     }
 
+    /// Disarms the cached-session 404 re-climb once the original POST returned 200.
+    pub(crate) fn accept_resumed(&mut self) {
+        self.resumed = false;
+    }
+
     pub(crate) fn kept(&self) -> Option<(Revision, TextId)> {
         if !self.keep || self.rung != Rung::Calling {
             return None;
